@@ -1,14 +1,12 @@
 """Structural contracts for the published documentation.
 
 ``test_documentation_examples.py`` executes the code in the docs; this file
-checks what a reader sees around that code: tables render as tables, the
-engineering ledgers stay out of the site, the pages for pyGAM users are
-reachable, and no runnable example grid-searches a smoothing parameter or a
+checks what a reader sees around that code: tables render as tables, every page
+is reachable, and no runnable example grid-searches a smoothing parameter or a
 basis size.
 """
 from __future__ import annotations
 
-from fnmatch import fnmatch
 from pathlib import Path
 import re
 
@@ -26,20 +24,10 @@ EXECUTABLE_PYTHON = re.compile(r"^```python[ \t]*\n(?P<body>.*?)^```[ \t]*$", re
 MKDOCS = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
 
 
-def _exclude_patterns() -> list[str]:
-    block = re.search(r"^exclude_docs: \|\n((?:[ \t]+\S.*\n)+)", MKDOCS, re.MULTILINE)
-    assert block, "mkdocs.yml has no exclude_docs block"
-    return [line.strip() for line in block[1].splitlines()]
-
-
 def _nav_pages() -> list[str]:
     nav = re.search(r"^nav:\n((?:[ \t]+.*\n)+)", MKDOCS, re.MULTILINE)
     assert nav, "mkdocs.yml has no nav"
     return re.findall(r"^\s*- (?:[^:\n]+: )?(\S+\.md)\s*$", nav[1], re.MULTILINE)
-
-
-def _excluded(name: str, patterns: list[str]) -> bool:
-    return any(fnmatch(name, pattern) for pattern in patterns)
 
 
 def _table_cell_count(line: str) -> int:
@@ -90,27 +78,15 @@ def test_markdown_tables_are_well_formed(path):
     assert not problems, f"{path.relative_to(ROOT)}:\n" + "\n".join(problems)
 
 
-def test_engineering_ledgers_are_excluded_from_the_site():
-    patterns = _exclude_patterns()
-    ledgers = [
-        path.name for path in DOCS_DIR.iterdir()
-        if path.name.startswith(("issue-", "test-census-", "test-integrity", "public-api-"))
-    ]
-    assert ledgers, "the docs directory no longer carries ledgers; drop this test"
-    published = [name for name in ledgers if not _excluded(name, patterns)]
-    assert not published, f"ledgers would be published on the docs site: {published}"
-
-
-def test_pages_for_pygam_users_are_reachable():
-    patterns = _exclude_patterns()
-    nav = set(_nav_pages())
-    missing_files = sorted(page for page in nav if not (DOCS_DIR / page).is_file())
-    assert not missing_files, f"nav names pages that do not exist: {missing_files}"
+def test_nav_and_index_reach_every_page():
+    """A page is either in the site's nav or it does not belong in docs/."""
+    nav = _nav_pages()
+    pages = {path.name for path in DOCS_DIR.glob("*.md")}
+    assert not sorted(set(nav) - pages), "nav names pages that do not exist"
+    assert not sorted(pages - set(nav)), "pages missing from the mkdocs nav"
+    index = (DOCS_DIR / "README.md").read_text(encoding="utf-8")
     for page in ("tour.md", "benchmarks.md"):
-        assert page in nav, f"{page} is not in the mkdocs nav"
-    for page in ("tour.md", "benchmarks.md"):
-        assert f"({page})" in (DOCS_DIR / "README.md").read_text(encoding="utf-8"), page
-    assert not [page for page in nav if _excluded(page, patterns)]
+        assert f"({page})" in index, f"{page} is not linked from docs/README.md"
 
 
 @pytest.mark.parametrize("path", PAGES, ids=lambda path: str(path.relative_to(ROOT)))
@@ -126,15 +102,14 @@ def test_no_executable_example_grid_searches(path):
 
 
 @pytest.mark.parametrize("path", READMES, ids=lambda path: path.name)
-def test_readme_opens_with_pitch_example_and_linked_claims(path):
-    """The first screen is a pitch, a runnable example, then evidence-linked claims."""
+def test_readme_shows_real_data_and_links_its_claims(path):
+    """The first example uses real data, and every claim links to its evidence."""
     text = path.read_text(encoding="utf-8")
-    first_fence = text.index("```python")
-    claims_start = text.index("- **Smoothness is estimated, not searched.**")
-    long_list = text.index("\n## ", claims_start)
-    assert first_fence < claims_start < long_list
-    assert "Rdatasets" in text[first_fence:claims_start], "the first example must use real data"
-    claims = re.findall(r"^- \*\*.*?(?=^- \*\*|^\S|\Z)", text[claims_start:long_list], re.MULTILINE | re.DOTALL)
-    assert len(claims) == 3, claims
+    example = re.search(r"^```python\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
+    assert example and "Rdatasets" in example[1], "the first example must use real data"
+    section = re.search(r"^## Why use it\n(.*?)^## ", text, re.MULTILINE | re.DOTALL)
+    assert section, "the README has no 'Why use it' section"
+    claims = re.findall(r"^- \*\*.*?(?=^- \*\*|^\S|\Z)", section[1], re.MULTILINE | re.DOTALL)
+    assert claims
     for claim in claims:
         assert re.search(r"\]\((?:https?://|docs/)[^)]+\)", claim), f"claim without evidence link: {claim[:60]}"

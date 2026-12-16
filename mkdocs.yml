@@ -8,15 +8,6 @@ edit_uri: edit/main/docs/
 
 docs_dir: docs
 
-# Engineering notes (issue progress notes, test censuses, removal policy)
-# live beside the user docs in the repository but are not part of the
-# published site.
-exclude_docs: |
-  issue-*.md
-  test-census-*
-  test-integrity.md
-  public-api-*
-
 extra_css:
   - stylesheets/extra.css
 
@@ -125,37 +116,38 @@ markdown_extensions:
 
 nav:
   - Home: README.md
-  - Getting started:
-    - Install and first model: getting-started.md
+  - Start here:
+    - Getting started: getting-started.md
     - A tour on real data: tour.md
-    - Data input formats: data-input.md
-    - CLI reference: cli.md
-  - Building a model:
-    - Formula DSL: formulas.md
-    - Difference smooths: difference-smooths.md
-    - Families and link functions: families-and-links.md
-    - Manifold smooths gallery: manifold-smooths.md
-    - Manifold SAE dictionary: manifold-sae.md
-    - Survival models: survival.md
-    - Event histories: event-history.md
-    - Marginal-slope models: marginal-slope.md
+  - Describe a model:
+    - Formulas: formulas.md
+    - Families and links: families-and-links.md
     - Location-scale models: location-scale.md
-    - Response geometry: response-geometry.md
-  - Using a fitted model:
+    - Survival models: survival.md
+    - Marginal-slope models: marginal-slope.md
+    - Event histories: event-history.md
+    - Circles, cylinders and spheres: manifold-smooths.md
+    - Responses on manifolds: response-geometry.md
+    - Manifold SAE dictionary: manifold-sae.md
+  - Use a fitted model:
     - Predictions: predictions.md
-    - Inspecting terms: partial-effects.md
+    - Term effects: partial-effects.md
+    - Checking a fit: diagnostics.md
+    - p-values: pvalues.md
     - Posterior sampling: posterior-sampling.md
-    - Diagnostics, summaries, reports: diagnostics.md
-    - p-values and calibration: pvalues.md
-    - scikit-learn integration: sklearn.md
-    - PyTorch integration: torch.md
-    - Save and load: persistence.md
-  - Reference:
-    - API reference: api-reference.md
-    - Exceptions: exceptions.md
-    - Cookbook: cookbook.md
-    - Benchmarks against pyGAM: benchmarks.md
-    - GPU acceleration: gpu_acceleration.md
-    - Threads: threads.md
-    - REML scaling: reml_scaling.md
+    - scikit-learn: sklearn.md
+    - PyTorch: torch.md
+    - Saving and loading: persistence.md
+  - Look something up:
+    - Command line: cli.md
+    - Input data: data-input.md
+    - Python API: api-reference.md
+    - Rust: rust-library-surface.md
+    - Errors: exceptions.md
+    - Threads and GPUs: performance.md
+    - Benchmarks: benchmarks.md
   - Changelog: changelog.md
+  - Design notes:
+    - Latent event signatures: latent-signatures.md
+    - In-frame curved atoms: inframe-curved-frames.md
+    - Block REML in PyTorch: reml_scaling.md
