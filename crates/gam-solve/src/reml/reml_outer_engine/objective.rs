@@ -76,7 +76,7 @@ pub(crate) fn reml_laml_evaluate(
                 + firth.map_or(0.0, ExactJeffreysTerm::cost)
         }
     };
-    record_penalty_energy(solution, &lambdas, profiled.as_ref());
+    record_penalty_energy(solution, &lambdas);
     if let Some((prior, _, _)) = &prior_cost_gradient {
         cost += prior;
     }
@@ -270,25 +270,16 @@ fn priced_logdet_h(solution: &InnerSolution<'_>) -> f64 {
 
 /// Give an armed audit both spellings of `β̂ᵀSβ̂`: the inner solve's, which the value reads, and the
 /// sum over the penalties, which the gradient reads (#2454).
-fn record_penalty_energy(
-    solution: &InnerSolution<'_>,
-    lambdas: &[f64],
-    profiled: Option<&ProfiledGaussianScale>,
-) {
+fn record_penalty_energy(solution: &InnerSolution<'_>, lambdas: &[f64]) {
     if !rho_outer_audit_enabled() {
         return;
     }
     let penalties = lambdas.iter().zip(&solution.penalty_coords);
-    let deviance = -2.0 * solution.log_likelihood + solution.penalty_quadratic;
     record_rho_penalty_energy(PenaltyEnergyAudit {
         stable: solution.penalty_quadratic,
         block_sum: penalties
             .map(|(&lambda, coord)| lambda * coord.shifted_quadratic(&solution.beta, 1.0))
             .sum(),
-        dp_raw: profiled.map_or(deviance, |profile| profile.raw_deviance),
-        dp_floored: profiled.map_or(deviance, |profile| profile.deviance),
-        dp_cgrad: profiled.map_or(1.0, |profile| profile.deviance_gradient),
-        phi: profiled.map_or(1.0, |profile| profile.scale),
     });
 }
 

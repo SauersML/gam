@@ -369,8 +369,6 @@ pub(crate) fn profiled_gaussian_residual_dof(
 /// its own rounding ([`crate::estimate::smooth_floor_dp`]), and `ν = n − M_p` is the
 /// residual degrees of freedom the scale is estimated from.
 pub(crate) struct ProfiledGaussianScale {
-    /// `D_p` before the floor, which the ρ audit reports beside the floored value.
-    pub(crate) raw_deviance: f64,
     /// The floored `D_p` and the floor's first and second derivatives in the raw deviance.
     pub(crate) deviance: f64,
     pub(crate) deviance_gradient: f64,
@@ -423,7 +421,6 @@ pub(crate) fn profiled_gaussian_scale(
         crate::estimate::smooth_floor_dp(raw_deviance, deviance_floor_scale);
     let residual_dof = profiled_gaussian_residual_dof(n_observations, nullspace_dim)?;
     Ok(ProfiledGaussianScale {
-        raw_deviance,
         deviance,
         deviance_gradient,
         deviance_curvature,
