@@ -36,9 +36,9 @@ on:
   # Periodic dashboard rather than per-commit: building+running the heavy
   # grouped quality target is too expensive to do on every quality-test push, and
   # the concurrent src/ churn would otherwise re-trigger it constantly. The
-  # schedule gives a warm-cache run every few hours; dispatch is on-demand.
+  # schedule gives one run a day; dispatch is on-demand.
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 18 * * *"
   workflow_dispatch: {}
   push:
     branches: [main]
@@ -91,7 +91,15 @@ concurrency:
 # aggregate and the single published record.
 
 jobs:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
   plan:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     name: Plan quality shards
     runs-on: ubuntu-latest
     outputs:
@@ -236,6 +244,8 @@ jobs:
           path: /tmp/shard-plan.tsv
 
   build:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     name: Build quality binaries once
     runs-on: ubuntu-latest
     # The build is the long pole and runs once for every shard. Keep a backstop
@@ -958,12 +968,12 @@ jobs:
     permissions:
       contents: write
       actions: read
-    needs: [plan, quality]
+    needs: [changed, plan, quality]
     # `always()`: a shard that was cancelled or hit its cap still uploaded the
     # rows it measured, and those are usually the interesting ones. Merging only
     # on success would discard them for the same reason the unsharded job used
     # to discard its tail.
-    if: always()
+    if: always() && needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
