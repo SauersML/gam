@@ -23,7 +23,6 @@ pub use manifold::{GeometryError, GeometryResult, ManifoldSpec, RiemannianManifo
 pub use manifolds::{
     CircleManifold, ConstantCurvature, EuclideanManifold, GrassmannManifold, ProductManifold,
     SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
-    constant_curvature_dirichlet_penalty, constant_curvature_dirichlet_penalty_kappa_derivative,
     distance_kappa_jet,
 };
 pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};
