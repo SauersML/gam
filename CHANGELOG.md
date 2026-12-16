@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **The smoothing of a binary marginal-slope fit is chosen by a criterion without holes.** Where two
+  solutions of the coefficients meet, the usual approximation of the marginal likelihood falls
+  without bound, and a search could end there. Where it is off by more than it resolves, the
+  criterion now averages over the direction in which the coefficients are least determined.
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
   time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
