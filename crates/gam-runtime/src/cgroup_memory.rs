@@ -54,7 +54,7 @@ fn memory_of(membership: &str, mounts: &str) -> Option<CgroupMemory> {
     let version_1 = path_of(true).is_some();
     let path = path_of(version_1)?;
     let files = if version_1 { V1 } else { V2 };
-    let (root, mount) = mounts.lines().find_map(|line| {
+    let places = mounts.lines().filter_map(|line| {
         let (place, kind) = line.split_once(" - ")?;
         let mut kind = kind.split(' ');
         let found = if version_1 {
@@ -64,9 +64,13 @@ fn memory_of(membership: &str, mounts: &str) -> Option<CgroupMemory> {
         };
         let mut place = place.split(' ').skip(3);
         found.then_some((place.next()?, Path::new(place.next()?)))
-    })?;
-    // Inside a container the mount can show only the tree below the container's own group.
-    let below = path.strip_prefix(root.trim_end_matches('/')).unwrap_or("");
+    });
+    // Inside a container the mount can show only the tree below the container's own group, and
+    // the path can lie outside it.
+    let (below, mount) = places
+        .map(|(root, mount)| (path.strip_prefix(root.trim_end_matches('/')), mount))
+        .reduce(|first, next| if first.0.is_some() || next.0.is_none() { first } else { next })?;
+    let below = below.unwrap_or("");
     mount
         .join(below.trim_start_matches('/'))
         .ancestors()
@@ -161,6 +165,10 @@ mod tests {
         write_group(&mount, &V1, "4096", 0, 0);
         let mounts = format!("9 8 0:30 /docker/ab {} rw - cgroup cgroup rw,memory\n", mount.display());
         assert_eq!(memory_of("5:memory:/docker/ab\n", &mounts), limits(4096, 4096));
+        let foreign = temp.path().join("foreign");
+        write_group(&foreign, &V1, "10", 0, 0);
+        let both = format!("7 8 0:30 /other {} rw - cgroup cgroup rw,memory\n{mounts}", foreign.display());
+        assert_eq!(memory_of("5:memory:/docker/ab\n", &both), limits(4096, 4096));
         // No memory controller in sight: the host's memory is the only bound.
         assert_eq!(memory_of("8:pids:/docker/ab\n0::/docker/ab\n", &mounts), None);
     }
