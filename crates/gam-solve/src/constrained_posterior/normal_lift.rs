@@ -1,5 +1,5 @@
-//! The least curvature a constrained mode is priced with along the normals of its binding rows
-//! (gam#3173).
+//! The curvature a constrained mode is priced with along the normals of its binding rows, where the
+//! precision's own is negative (gam#3173).
 //!
 //! # What it is for
 //!
@@ -19,16 +19,23 @@
 //! `tᵀXt = min{δᵀMδ : Bδ = t}`; one row has `X = σ/μ²`. The precision that is priced is
 //!
 //! ```text
-//! M' = M + Bᵀh(X)B,    h(x) = w³/(w² + κ²),  w = max(0, −x − κ),
+//! M' = M + Bᵀh(X)B,    h(x) = 2w³/(w² + s²),  w = max(0, −x − κ),  s = 1/4,
 //! ```
 //!
 //! with `h` a matrix function. An eigenvalue at or above `−κ` stays as it is. One far below is
-//! priced at `−κ`, and none below `−1.5κ`. `h` has two continuous derivatives, so the criterion
-//! keeps its gradient and Hessian where an eigenvalue passes `−κ`. A row that leaves the face takes
-//! `μ_i → 0` and its share of `Bᵀh(X)B` with it.
+//! priced at its size, `|x| − 2κ`, and none below `−0.09`. `h` has two continuous derivatives, so
+//! the criterion keeps its gradient and Hessian where an eigenvalue passes `−κ`.
 //!
 //! `κ = 1/(2 ln(1/ε))` is where the tail `e^{−1/(2|x|)}` falls under the rounding `ε`: down to
-//! there the continuation is one number, and it is priced exactly.
+//! there the continuation is one number, and it is priced exactly. The turn to `|x|` is centred on
+//! the `1/4` below which no tilted variance is left to continue. At `x = −0.1` the priced mass is
+//! still within 5% of the continued one.
+//!
+//! Far below, `μ` is no longer the scale the posterior falls off on. A row about to leave the face
+//! has `μ → 0` at a finite `σ`, and any price that is a multiple of `μ²` there gives it the mass
+//! `1/μ`: a criterion of minus infinity at an ordinary smoothing strength. `|σ|` is the scale that
+//! is left, and the mass goes to `√(π/(2|σ|))`. How far the density really reaches depends on
+//! derivatives that `M` does not hold, so this is a size and not an approximation with an order.
 //!
 //! # How it is computed
 //!
@@ -49,26 +56,30 @@ fn resolved_curvature() -> f64 {
     -0.5 / f64::EPSILON.ln()
 }
 
+/// `s²`: the lift passes half of `2w` at `w = s`.
+const TURN_SQUARED: f64 = 1.0 / 16.0;
+
 /// `h` in `w = −x − κ`.
-fn lift(w: f64, kappa: f64) -> f64 {
-    if w > 0.0 { w * w * w / (w * w + kappa * kappa) } else { 0.0 }
+fn lift(w: f64) -> f64 {
+    if w > 0.0 { 2.0 * w * w * w / (w * w + TURN_SQUARED) } else { 0.0 }
 }
 
-/// `h[w₁, w₂]`. Where both are lifted, `h(w) = w − κ²·Re 1/(w + iκ)` gives it without a difference.
-fn lift_difference(a: f64, b: f64, kappa: f64) -> f64 {
+/// `h[w₁, w₂]`. Where both are lifted, `h(w) = 2w − 2s²·Re 1/(w + is)` gives it without a
+/// difference.
+fn lift_difference(a: f64, b: f64) -> f64 {
     let (a, b) = (a.max(b), a.min(b));
     if a <= 0.0 {
         return 0.0;
     }
     if b <= 0.0 {
-        return lift(a, kappa) / (a - b);
+        return lift(a) / (a - b);
     }
-    let k2 = kappa * kappa;
-    1.0 - k2 * (k2 - a * b) / ((a * a + k2) * (b * b + k2))
+    let s2 = TURN_SQUARED;
+    2.0 - 2.0 * s2 * (s2 - a * b) / ((a * a + s2) * (b * b + s2))
 }
 
 /// `h[w₁, w₂, w₃]`.
-fn lift_second_difference(w: [f64; 3], kappa: f64) -> f64 {
+fn lift_second_difference(w: [f64; 3]) -> f64 {
     let mut w = w;
     w.sort_by(|a, b| b.total_cmp(a));
     let [a, b, c] = w;
@@ -76,10 +87,10 @@ fn lift_second_difference(w: [f64; 3], kappa: f64) -> f64 {
         return 0.0;
     }
     if c > 0.0 {
-        let k2 = kappa * kappa;
-        return -k2 * (a * b * c - k2 * (a + b + c)) / ((a * a + k2) * (b * b + k2) * (c * c + k2));
+        let s2 = TURN_SQUARED;
+        return -2.0 * s2 * (a * b * c - s2 * (a + b + c)) / ((a * a + s2) * (b * b + s2) * (c * c + s2));
     }
-    (lift_difference(a, b, kappa) - lift_difference(b, c, kappa)) / (a - c)
+    (lift_difference(a, b) - lift_difference(b, c)) / (a - c)
 }
 
 /// The rows at zero slack with what the lift reads of the mode there.
@@ -96,7 +107,6 @@ pub(super) struct BindingFace<'a> {
 /// `Bᵀh(X)B` at one mode where it is not zero, with what its derivatives read.
 #[derive(Clone, Debug)]
 pub(super) struct NormalLift {
-    kappa: f64,
     rows: Array2<f64>,
     sources: Vec<usize>,
     norms: Vec<f64>,
@@ -229,7 +239,7 @@ impl NormalLift {
         if !excess.iter().any(|&w| w > 0.0) {
             return Ok(None);
         }
-        let heights = Array1::from_iter(excess.iter().map(|&w| lift(w, kappa)));
+        let heights = Array1::from_iter(excess.iter().map(|&w| lift(w)));
         let curvature = basis.dot(&scaled_rows(&heights, &basis.t().to_owned()));
         let (normal_values, normal_vectors) = symmetric(&rows.t().dot(&rows))
             .eigh(Side::Lower)
@@ -242,7 +252,6 @@ impl NormalLift {
             .iter()
             .fold((0.0_f64, f64::INFINITY), |(widest, narrowest), &pivot| (widest.max(pivot), narrowest.min(pivot)));
         Ok(Some(Self {
-            kappa,
             potential: normal_inverse.dot(gradient),
             coupled_error: accumulation_growth(3 * p + n + 1) * (widest / narrowest).powi(2) * values[n - 1],
             rows,
@@ -272,9 +281,9 @@ impl NormalLift {
         let (s_i, s_j) = (self.reciprocal[i], self.reciprocal[j]);
         let (w_i, w_j) = (self.excess[i], self.excess[j]);
         match (s_i.is_finite(), s_j.is_finite()) {
-            (true, true) => s_i * s_j * lift_difference(w_i, w_j, self.kappa),
-            (true, false) => s_i * lift(w_i, self.kappa),
-            (false, true) => s_j * lift(w_j, self.kappa),
+            (true, true) => s_i * s_j * lift_difference(w_i, w_j),
+            (true, false) => s_i * lift(w_i),
+            (false, true) => s_j * lift(w_j),
             (false, false) => 0.0,
         }
     }
@@ -293,13 +302,10 @@ impl NormalLift {
         let [(s_i, w_i), (s_j, w_j), (s_k, w_k)] = finite;
         match count {
             3 => {
-                s_i * s_j
-                    * s_k
-                    * (s_i * lift_second_difference([w_i, w_j, w_k], self.kappa)
-                        - lift_difference(w_j, w_k, self.kappa))
+                s_i * s_j * s_k * (s_i * lift_second_difference([w_i, w_j, w_k]) - lift_difference(w_j, w_k))
             }
-            2 => s_i * s_j * (s_i * lift_difference(w_i, w_j, self.kappa) - lift(w_j, self.kappa)),
-            1 => s_i * s_i * lift(w_i, self.kappa),
+            2 => s_i * s_j * (s_i * lift_difference(w_i, w_j) - lift(w_j)),
+            1 => s_i * s_i * lift(w_i),
             _ => 0.0,
         }
     }
@@ -329,11 +335,10 @@ impl NormalLift {
 
 /// The converged posterior a [`LiftedPosterior`] reads.
 pub(super) struct ConvergedSites<'a> {
-    /// The retained unit rows `A`, their caller rows, site precisions and solves `R = Λ⁻¹Aᵀ`.
+    /// The retained unit rows `A`, their caller rows and site precisions.
     pub rows: &'a Array2<f64>,
     pub sources: &'a [usize],
     pub tau: &'a Array1<f64>,
-    pub normal_solves: &'a Array2<f64>,
     pub inverse: &'a Array2<f64>,
     pub mean_offset: &'a Array1<f64>,
 }

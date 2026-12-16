@@ -8,7 +8,8 @@
   refused, often at its only starting point. Five refused points of real link-warp fits, with that
   ratio between -0.22 and -46, all have a value, a gradient and a Hessian now. The curvature is
   used as it is down to -1/72 of the squared multiplier, where the integral is still determined to
-  rounding, and never below -1/48. Fits whose curvature lies above -1/72 keep their numbers.
+  rounding. Far below that its size is used, which stays finite where the fit leaves the constraint.
+  Fits whose curvature lies above -1/72 keep their numbers.
 
 - **The standard fit was reviewed for wrong answers.** These results change:
   - *Coefficients under constraints.* A standard fit with `shape=`, `nonnegative()`,

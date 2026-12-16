@@ -46,14 +46,14 @@
 //!   `−μ²`.
 //! - **Curvature past the continuation.** A multiplier alone makes a strict minimum of a mode with
 //!   any curvature along its normals. Where that curvature is too negative for the half-line's
-//!   expansion to say anything, `M` is priced with the least curvature it still resolves
+//!   expansion to say anything, `M` is priced with the curvature's size
 //!   ([`super::normal_lift`]), and everything here reads that precision as `M`.
 //! - **Continuation.** A cavity with non-positive precision along its normal reads its tilted
 //!   moments off the principal-value continuation of the half-line integral, which is exact for
 //!   one row on either side of `σ = 0`.
 //! - **The fold.** A continued tilted variance that is not positive is refused by name
 //!   ([`ConeLaplaceRefusal::Fold`]). The starting cavities are far from one, since no curvature along
-//!   the binding normals is priced below `−1.5κ` of the multipliers' own; on the way to the fixed
+//!   the binding normals is priced below `−0.09` of the multipliers' own; on the way to the fixed
 //!   point the sites may go negative and a cavity can still reach it.
 //!
 //! # Where EP starts
@@ -1136,7 +1136,6 @@ impl ConeLaplace {
                 rows: &self.rows,
                 sources: &self.sources,
                 tau: &self.tau,
-                normal_solves: &self.normal_solves,
                 inverse: &self.inverse,
                 mean_offset: &self.mean_offset,
             },
@@ -2421,28 +2420,40 @@ mod tests {
         assert!(gap <= 1e-10 * largest(&direct), "{gap:e} on {:e}", largest(&direct));
     }
 
-    /// One active row whose curvature along its normal runs from inside the continuation to twice
-    /// past the point where the multiplier alone holds the quadratic: `L = ½ln 2π − ln J(μ, σ')`,
-    /// `σ'` the curvature as priced, which is `σ` itself down to `−κμ²` and never below `−1.5κμ²`.
-    /// Far down it is `−κμ²`, so `L` stays by `ln μ + ½ln 2π`, the boundary's leading order.
+    /// One active row whose curvature along its normal runs from inside the continuation to far past
+    /// the point where the multiplier alone holds the quadratic: `L = ½ln 2π − ln J(μ, σ')`, `σ'` the
+    /// curvature as priced, which is `σ` itself down to `−κμ²`, never below `−0.09μ²`, and `|σ|` far
+    /// down.
     #[test]
     fn a_binding_row_is_priced_at_any_curvature_along_its_normal_3173() {
         let mu = 2.0_f64;
         let kappa = -0.5 / f64::EPSILON.ln();
-        let leading = mu.ln() + 0.5 * (2.0 * std::f64::consts::PI).ln();
-        for ratio in [-0.5 * kappa, -kappa, -1.5 * kappa, -0.1, -0.16, -0.5, -1.0, -2.0] {
+        for ratio in [-0.5 * kappa, -kappa, -1.5 * kappa, -0.1, -0.16, -0.5, -1.0, -2.0, -46.0] {
             let m = array![[ratio * mu * mu, 0.0], [0.0, 1.0]];
             let term =
                 ConeLaplace::evaluate(&array![[1.0, 0.0]], &array![0.0], &array![0.0, 0.0], &array![mu, 0.0], &m)
                     .unwrap_or_else(|refusal| panic!("curvature {ratio}μ²: {refusal}"));
             let w = (-ratio - kappa).max(0.0);
-            let priced = (ratio + w * w * w / (w * w + kappa * kappa)) * mu * mu;
-            assert!(priced >= -1.5001 * kappa * mu * mu, "{ratio}μ² is priced at {priced}");
+            let priced = (ratio + 2.0 * w * w * w / (w * w + 0.0625)) * mu * mu;
+            assert!(priced >= -0.09 * mu * mu, "{ratio}μ² is priced at {priced}");
             let jet = half_line_gaussian_log_jet(mu, priced).expect("an active row's half-line mass");
             let exact = 0.5 * (2.0 * std::f64::consts::PI).ln() - jet[0];
             let bar = term.value_band() + accumulation_growth(64) * exact.abs();
             assert!((term.value() - exact).abs() <= bar, "{ratio}μ²: L {} against {exact}, bar {bar:e}", term.value());
-            assert!((term.value() - leading).abs() < 0.03, "{ratio}μ²: L {} against {leading}", term.value());
+        }
+    }
+
+    /// A row about to leave the face: `μ → 0` at the curvature `−1` along its normal. `L` goes to
+    /// `½ln 2π − ln√(π/2) = ln 2`. A price that is a multiple of `μ²` goes to minus infinity here.
+    #[test]
+    fn a_row_that_leaves_the_face_has_a_finite_price_3173() {
+        let limit = std::f64::consts::LN_2;
+        for mu in [1e-2, 1e-4, 1e-6] {
+            let m = array![[-1.0, 0.0], [0.0, 1.0]];
+            let term =
+                ConeLaplace::evaluate(&array![[1.0, 0.0]], &array![0.0], &array![0.0, 0.0], &array![mu, 0.0], &m)
+                    .unwrap_or_else(|refusal| panic!("multiplier {mu}: {refusal}"));
+            assert!((term.value() - limit).abs() <= mu, "multiplier {mu}: L {} against {limit}", term.value());
         }
     }
 
