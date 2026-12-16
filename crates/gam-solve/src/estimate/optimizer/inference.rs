@@ -4,7 +4,7 @@
 
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
 use super::*;
-use crate::constrained_posterior::ConstrainedPosteriorGeometry;
+use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
 use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
@@ -333,10 +333,10 @@ impl FittedDispersion {
 }
 
 /// The posterior of a fit under inequality constraints: the Gaussian its score and its
-/// Hessian give, moved to its nearest feasible point.
+/// Hessian give, conditioned on them.
 ///
 /// Its moments are taken in the original basis, from one solve a row and no dense
-/// inverse. Where the dispersion is zero, the moved mode is the whole law.
+/// inverse. Where the dispersion is zero, the constrained mode is the whole law.
 pub(super) fn constrained_posterior(
     pirls: &PirlsResult,
     nearest: &NearestFeasible,
@@ -359,8 +359,9 @@ pub(super) fn constrained_posterior(
         )?;
         qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
     };
-    ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, normals)
-        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))
+    let correction = constrained_posterior_correction(normals.view(), &center, constraints)
+        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
+    Ok(ConstrainedPosteriorGeometry::with_moments(constraints.clone(), mode, center, correction))
 }
 
 /// `Vb·Aᵀ` in the original basis.

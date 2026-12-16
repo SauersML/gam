@@ -1,6 +1,6 @@
 //! A coefficient that `linear(x, min, max)` holds in a box has the law of the fit without
-//! the box, moved to the nearest point of the box. For one coefficient that is a clamped
-//! normal, whose moments have a closed form. The reported coefficient is its mean (#2705),
+//! the box, restricted to it. For one coefficient that is a truncated normal, whose moments
+//! have a closed form. The reported coefficient is its mean (#2705),
 //! on the scale of the covariate as given (#791). Posterior draws stay in the box and
 //! follow the same law (#1507), and what the box takes out of the fit is not counted as
 //! noise.
@@ -20,19 +20,21 @@ fn fitted(formula: &str, data: &EncodedDataset) -> FittedModel {
     FittedModel::from_payload(payload)
 }
 
-/// Mean and variance of a standard normal clamped to `[low, high]`.
-fn clamped(low: f64, high: f64) -> (f64, f64) {
-    let (below, above) = (normal_cdf(low), normal_cdf(-high));
-    let (at_low, at_high) = (normal_pdf(low), normal_pdf(high));
-    let mean = low * below + high * above + at_low - at_high;
-    let second = low * low * below + high * high * above + (1.0 - below - above)
-        + low * at_low
-        - high * at_high;
+/// Mean and variance of a standard normal restricted to `[low, high]`.
+fn truncated(low: f64, high: f64) -> (f64, f64) {
+    // The mass as a difference of the smaller tails, which keeps its digits.
+    let mass = if low > 0.0 {
+        normal_cdf(-low) - normal_cdf(-high)
+    } else {
+        normal_cdf(high) - normal_cdf(low)
+    };
+    let mean = (normal_pdf(low) - normal_pdf(high)) / mass;
+    let second = 1.0 + (low * normal_pdf(low) - high * normal_pdf(high)) / mass;
     (mean, second - mean * mean)
 }
 
 #[test]
-fn a_boxed_coefficient_has_the_clamped_law_of_the_free_fit() {
+fn a_boxed_coefficient_has_the_truncated_law_of_the_free_fit() {
     init_parallelism();
     // An even grid over [-1, 1], so the intercept does not move with the slope.
     let rows: Vec<[f64; 2]> = (0..41)
@@ -63,7 +65,7 @@ fn a_boxed_coefficient_has_the_clamped_law_of_the_free_fit() {
             &data,
         );
         let fit = model.unified().expect("a standard fit");
-        let (mean, variance) = clamped(low, high);
+        let (mean, variance) = truncated(low, high);
         let reported = (fit.beta[1] - center) / sd;
         assert!((reported - mean).abs() < 5e-3, "[{low}, {high}]: mean {reported}, not {mean}");
         let spread = fit.beta_covariance().expect("a covariance")[[1, 1]] / (sd * sd);
@@ -82,31 +84,23 @@ fn a_boxed_coefficient_has_the_clamped_law_of_the_free_fit() {
         );
 
         let config = NutsConfig { n_samples: 2000, seed: 1507, ..NutsConfig::for_dimension(2) };
-        let draws = sample_saved_model(
+        let sample = sample_saved_model(
             &model,
             data.values.view(),
             &data.column_map(),
             model.training_headers.as_ref(),
             &config,
         )
-        .expect("posterior draws")
-        .samples
-        .column(1)
-        .mapv(|slope| (slope - center) / sd);
-        let count = draws.len() as f64;
+        .expect("posterior draws");
+        let draws = sample.samples.column(1).mapv(|slope| (slope - center) / sd);
         assert!(
             draws.iter().all(|&draw| draw > low - 1e-6 && draw < high + 1e-6),
             "[{low}, {high}]: a draw left the box"
         );
-        let drawn = draws.sum() / count;
+        let drawn = draws.sum() / draws.len() as f64;
         assert!(
-            (drawn - mean).abs() < 5e-3 + 5.0 * (variance / count).sqrt(),
+            (drawn - mean).abs() < 5.0 * (variance / sample.ess).sqrt(),
             "[{low}, {high}]: the draws average {drawn}, not {mean}"
-        );
-        let on_bound = draws.iter().filter(|&&draw| draw < low + 1e-6).count() as f64 / count;
-        assert!(
-            (on_bound - normal_cdf(low)).abs() < 2.5 / count.sqrt(),
-            "[{low}, {high}]: a share {on_bound} of the draws sits on the lower bound"
         );
     }
 }

@@ -205,9 +205,11 @@ fn bounded_shrinkage_is_equivariant_in_the_units_of_the_response() {
 ///
 /// Both were the same prior, flat on the box, so there is one spelling,
 /// `prior=uniform` (`none` is refused with a pointer to it), and it is the
-/// box-constrained linear term. Its mode is the constrained MLE, and what it
-/// publishes is the mean of the posterior without the box, moved to the nearest
-/// point of the box. Inside a box that does not bind it is the
+/// box-constrained linear term: flat on the box of the coefficient itself, a
+/// proper posterior because the box is bounded. Its mode is the constrained
+/// MLE, and what it publishes is that truncated posterior's mean (SPEC:
+/// "Posterior mean must always be the default (never MAP)"), which sits
+/// strictly inside the box. Inside a box that does not bind it is the
 /// unconstrained unpenalised fit, the same numbers as `linear(x, min, max,
 /// double_penalty=false)` there too.
 #[test]
@@ -245,8 +247,9 @@ fn bounded_unpenalised_fit_is_the_box_constrained_linear_posterior() {
 
     let reported = bounded.fit.beta[1];
     assert!(
-        (1.0 - 1e-12..3.0).contains(&reported),
-        "the published coefficient must lie in the box; got {reported:.17}"
+        reported > 1.0 && reported < 3.0,
+        "the published coefficient is the truncated posterior's mean, strictly inside the \
+         box; got {reported:.17}"
     );
     assert!(
         reported == linear.fit.beta[1],
