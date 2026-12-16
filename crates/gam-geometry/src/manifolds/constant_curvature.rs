@@ -95,14 +95,8 @@ const T_SERIES_W_MAX: f64 = 0.25;
 
 /// Order-≤2 derivative stack `[T, T′, T″]` (in `w`) of
 /// `T(w) = atan(√w)/√w | artanh(√−w)/√−w` — the *exact* prefix the
-/// second-order κ-jets consume. Defined for `w > −1`.
-///
-/// The κ-jets ride [`Tower2`], whose `compose_unary` reads only `d[0..=2]`; the
-/// `T‴`/`T⁗` slots are pure waste on that path (in the series branch each is its
-/// own series). Each slot `j` is an
-/// independent series, and the closed-form recurrence advances one slot at a
-/// time, so these three entries are exactly the first three slots of the full
-/// five-slot stack.
+/// second-order κ-jets consume. Defined for `w > −1`. Each slot `j` is a series
+/// of its own near zero; the closed form advances one slot at a time.
 pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
     if w.abs() <= T_SERIES_W_MAX {
         let mut t = [0.0; 3];
@@ -150,16 +144,8 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
     }
 }
 
-/// Order-≤2 slices `([C,C′,C″], [S,S′,S″])` of [`cs_stacks`] — the *exact*
-/// prefix the second-order κ-jets consume.
-///
-/// As with [`t_stacks3`], the [`Tower2`] `compose_unary` reads only `d[0..=2]`,
-/// so the `C‴/C⁗`, `S‴/S⁗` slots [`cs_stacks`] builds (each a fresh series in
-/// the small-`u` branch) are never read on the jet path. Both `C` and
-/// `S` value-channels are still computed (so the closed-form `___sincos`
-/// pairing — and hence the value channel — is bit-for-bit identical), and the
-/// per-slot series / one-step recurrence make the first three orders identical
-/// to [`cs_stacks`]; only the two discarded high orders are dropped.
+/// `([C,C′,C″], [S,S′,S″])` in `u`, as the second-order κ-jets consume them,
+/// slot by slot like [`t_stacks3`].
 pub(crate) fn cs_stacks3(u: f64) -> ([f64; 3], [f64; 3]) {
     if u.abs() <= CS_SERIES_U_MAX {
         let mut c = [0.0; 3];
@@ -263,12 +249,10 @@ pub(crate) fn t0(w: f64) -> f64 {
     }
 }
 
-/// Value-only `(C(u), S(u))` — bit-for-bit `(cs_stacks(u).0[0], cs_stacks(u).1[0])`.
+/// Value-only `(C(u), S(u))` — bit-for-bit `(cs_stacks3(u).0[0], cs_stacks3(u).1[0])`.
 ///
 /// The exp map's generalized tangent `tn_κ = t·S/C` needs both values; the radial
-/// Jacobian needs only `S`; neither needs the four derivative slots [`cs_stacks`]
-/// builds. This evaluates just the two `j = 0` series with the identical
-/// arithmetic and the same no-op tail prune as [`t0`].
+/// Jacobian needs only `S`; neither needs a derivative.
 pub(crate) fn cs_val(u: f64) -> (f64, f64) {
     if u.abs() <= CS_SERIES_U_MAX {
         let mut term_c = 1.0;
