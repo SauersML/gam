@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 /// Words of `product()` on a fresh pool of `width` threads.
 fn words_at_width<T: Sync>(
     width: usize,

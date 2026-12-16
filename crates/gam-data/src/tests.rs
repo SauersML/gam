@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::error::shared_prefix;
 use crate::load::{DataFormat, detect_format, projected_headers, resolve_requested_columns};
