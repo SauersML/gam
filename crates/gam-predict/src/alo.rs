@@ -22,7 +22,6 @@ use gam_models::survival::{
     latent_binary_alo_row_geometry, latent_survival_alo_row_geometry,
     replay_saved_survival_marginal_slope_alo, require_saved_survival_likelihood_mode,
     survival_event_code_from_value, survival_location_scale_alo_row_geometry,
-    survival_location_scale_time_wiggle_basis_authority,
 };
 use gam_models::transformation_normal::{
     CTN_LOCATION_COLUMNS, TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalAloRowInput,
@@ -197,10 +196,8 @@ impl SavedSurvivalAffineBlockAloInput {
 
 /// Exact saved-row carrier for a survival location-scale fit.
 ///
-/// `time_base` contains only the affine pre-time-wiggle coefficients. The
-/// baseline time-wiggle tail is deliberately reconstructed by the fitting row
-/// program, alongside the link wiggle, so its score-times-map-Hessian term is
-/// retained in observed row curvature.
+/// The link wiggle is deliberately reconstructed by the fitting row program, so
+/// its score-times-map-Hessian term is retained in observed row curvature.
 pub struct SavedLocationScaleSurvivalAloInput {
     event: Array1<f64>,
     /// Whether each row entered after the origin; a row entering at the origin
@@ -2415,17 +2412,7 @@ fn compute_saved_location_scale_survival_alo(
         )));
     }
 
-    let time_wiggle_width = runtime
-        .baseline_time_wiggle
-        .as_ref()
-        .map_or(0, |wiggle| wiggle.beta.len());
-    if time_wiggle_width >= time_range.len() && time_wiggle_width != 0 {
-        return Err(invalid(format!(
-            "saved survival location-scale ALO time-wiggle width {time_wiggle_width} must leave a non-empty affine time block within {} coefficients",
-            time_range.len(),
-        )));
-    }
-    let time_base_width = time_range.len() - time_wiggle_width;
+    let time_base_width = time_range.len();
     if input.time_base.design_exit.ncols() != time_base_width {
         return Err(invalid(format!(
             "saved survival location-scale ALO affine time design has {} columns; fitted base time block has {time_base_width}",
@@ -2434,7 +2421,7 @@ fn compute_saved_location_scale_survival_alo(
     }
     let beta_time_base = fit
         .beta
-        .slice(s![time_range.start..time_range.start + time_base_width])
+        .slice(s![time_range.clone()])
         .to_owned();
     let (h_base_entry, h_base_exit, hdot_base_exit) = input
         .time_base
@@ -2453,14 +2440,6 @@ fn compute_saved_location_scale_survival_alo(
         gam_models::survival::SurvivalLocationScaleTimeParameterization::ReducedParametricAft
     );
     if reduced_parametric_aft {
-        // The saved threshold rows carry the `−log t` shift, so a link wiggle
-        // composes on the same `q₀` the fit used (#3006); only a time wiggle is
-        // outside the collapsed regime.
-        if runtime.baseline_time_wiggle.is_some() {
-            return Err(invalid(
-                "saved reduced parametric-AFT location-scale ALO cannot carry a time wiggle",
-            ));
-        }
         for (label, design) in [
             ("entry", &input.time_base.design_entry),
             ("exit", &input.time_base.design_exit),
@@ -2481,35 +2460,6 @@ fn compute_saved_location_scale_survival_alo(
             ));
         }
     }
-
-    let time_wiggle_beta = fit
-        .beta
-        .slice(s![time_range.start + time_base_width..time_range.end]);
-    let time_wiggle_basis = match runtime.baseline_time_wiggle.as_ref() {
-        Some(wiggle) => {
-            if wiggle.beta.as_slice() != time_wiggle_beta.as_slice().unwrap_or(&[]) {
-                return Err(invalid(
-                    "saved survival location-scale ALO time-wiggle runtime disagrees with the fitted time-block tail",
-                ));
-            }
-            let knots = Array1::from_vec(wiggle.knots.clone());
-            Some(
-                survival_location_scale_time_wiggle_basis_authority(
-                    h_base_entry.view(),
-                    h_base_exit.view(),
-                    &knots,
-                    wiggle.degree,
-                    time_wiggle_width,
-                )
-                .map_err(|reason| {
-                    invalid(format!(
-                        "saved survival location-scale ALO time-wiggle basis: {reason}"
-                    ))
-                })?,
-            )
-        }
-        None => None,
-    };
 
     let inv_sigma_entry =
         eta_log_sigma_entry.mapv(gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar);
@@ -2586,9 +2536,6 @@ fn compute_saved_location_scale_survival_alo(
     let link_exit_d2 = link_exit_d2.map_err(|error| map_link_basis_error("exit d2", error))?;
     let link_exit_d3 = link_exit_d3.map_err(|error| map_link_basis_error("exit d3", error))?;
     let link_wiggle_beta = link_wiggle.map_or(&[][..], |wiggle| wiggle.beta.as_slice());
-    let time_wiggle_beta = time_wiggle_beta
-        .as_slice()
-        .expect("fitted beta slice contiguous");
 
     let parameter_dimension = fit.beta.len();
     let geometry = require_saved_geometry(model, class, parameter_dimension)?;
@@ -2600,33 +2547,6 @@ fn compute_saved_location_scale_survival_alo(
         // row-kernel call; taking a slice directly from the temporary view
         // would manufacture a reference whose owner is dropped at the end of
         // the field initializer.
-        let time_wiggle_rows = time_wiggle_basis.as_ref().map(|basis| {
-            (
-                basis.entry.value.row(row),
-                basis.entry.d1.row(row),
-                basis.entry.d2.row(row),
-                basis.entry.d3.row(row),
-                basis.exit.value.row(row),
-                basis.exit.d1.row(row),
-                basis.exit.d2.row(row),
-                basis.exit.d3.row(row),
-            )
-        });
-        let time_wiggle_row = time_wiggle_rows.as_ref().map(
-            |(entry, entry_d1, entry_d2, entry_d3, exit, exit_d1, exit_d2, exit_d3)| {
-                SurvivalLocationScaleAloWiggleInput {
-                    beta: time_wiggle_beta,
-                    entry_basis: entry.as_slice().expect("basis row contiguous"),
-                    entry_basis_d1: entry_d1.as_slice().expect("basis row contiguous"),
-                    entry_basis_d2: entry_d2.as_slice().expect("basis row contiguous"),
-                    entry_basis_d3: entry_d3.as_slice().expect("basis row contiguous"),
-                    exit_basis: exit.as_slice().expect("basis row contiguous"),
-                    exit_basis_d1: exit_d1.as_slice().expect("basis row contiguous"),
-                    exit_basis_d2: exit_d2.as_slice().expect("basis row contiguous"),
-                    exit_basis_d3: exit_d3.as_slice().expect("basis row contiguous"),
-                }
-            },
-        );
         let link_wiggle_rows = (
             link_entry.row(row),
             link_entry_d1.row(row),
@@ -2664,7 +2584,6 @@ fn compute_saved_location_scale_survival_alo(
                 eta_log_sigma_entry: eta_log_sigma_entry[row],
                 eta_log_sigma_derivative_exit: eta_log_sigma_derivative_exit[row],
                 entry_active: input.entry_active[row],
-                time_wiggle: time_wiggle_row,
                 link_wiggle: link_wiggle_row,
             })
             .map_err(|reason| {
@@ -2692,7 +2611,7 @@ fn compute_saved_location_scale_survival_alo(
                 input.time_base.design_exit.clone(),
                 input.time_base.design_derivative_exit.clone(),
             ],
-            time_range.start..time_range.start + time_base_width,
+            time_range,
         )
     };
     let mut coordinate_designs = vec![
@@ -2726,12 +2645,6 @@ fn compute_saved_location_scale_survival_alo(
         "log-sigma-entry".to_string(),
         "log-sigma-derivative-exit".to_string(),
     ];
-    for coefficient in 0..time_wiggle_width {
-        coordinate_designs.push(constant_scalar_design(n));
-        let raw = time_range.start + time_base_width + coefficient;
-        coordinate_ranges.push(raw..raw + 1);
-        coordinate_names.push(format!("time-wiggle[{coefficient}]"));
-    }
     if let Some(range) = link_range {
         if range.len() != link_wiggle_beta.len() {
             return Err(invalid(format!(

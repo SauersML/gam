@@ -180,9 +180,9 @@ fn softplus_diff(a: f64, b: f64) -> f64 {
 ///
 /// | idx | predictor       | design                              | feeds |
 /// |-----|-----------------|-------------------------------------|-------|
-/// | 0   | h0  (time entry)| `time_jac_entry`                    | u0    |
-/// | 1   | h1  (time exit) | `time_jac_exit`                     | u1, g |
-/// | 2   | d_raw (time dot)| `time_jac_deriv`                    | g     |
+/// | 0   | h0  (time entry)| `x_time_entry`                      | u0    |
+/// | 1   | h1  (time exit) | `x_time_exit`                       | u1, g |
+/// | 2   | d_raw (time dot)| `x_time_deriv`                      | g     |
 /// | 3   | eta_t_exit      | `x_threshold`                       | u1, g |
 /// | 4   | eta_t_entry     | `x_threshold_entry` (or threshold)  | u0    |
 /// | 5   | eta_t_deriv     | `x_threshold_deriv` (or none)       | g     |
@@ -247,9 +247,9 @@ impl SurvivalLsRowKernel<'_> {
     pub(crate) fn channel_row(&self, ch: usize, row: usize) -> Option<Array1<f64>> {
         let fam = self.family;
         match ch {
-            0 => Some(self.dynamic.time_jac_entry.row(row).to_owned()),
-            1 => Some(self.dynamic.time_jac_exit.row(row).to_owned()),
-            2 => Some(self.dynamic.time_jac_deriv.row(row).to_owned()),
+            0 => Some(fam.x_time_entry.row(row).to_owned()),
+            1 => Some(fam.x_time_exit.row(row).to_owned()),
+            2 => Some(fam.x_time_deriv.row(row).to_owned()),
             3 => Some(design_dense_row(&fam.x_threshold, row)),
             4 => Some(design_dense_row(
                 Self::entry_design(&fam.x_threshold_entry, &fam.x_threshold),
@@ -1279,7 +1279,7 @@ pub(crate) fn design_dense_row(d: &DesignMatrix, row: usize) -> Array1<f64> {
 
 /// Accumulate `alpha * jac[row, :]` into the coefficient slice `out` for a dense
 /// time Jacobian (the survival time block is materialized densely as
-/// `time_jac_*`, so it has no sparse axpy primitive).
+/// `x_time_*`, so it has no sparse axpy primitive).
 #[inline]
 pub(crate) fn axpy_dense_row_into(jac: &Array2<f64>, row: usize, alpha: f64, out: &mut [f64]) {
     if alpha == 0.0 {
@@ -1456,14 +1456,13 @@ pub(crate) fn sls_row_nll_wiggle<'arena, S: RuntimeJetScalar<'arena>>(
     nll
 }
 
-/// One saved monotone warp of a survival location-scale ALO row: its
-/// coefficients, and its basis and derivatives at the unwarped entry and exit
-/// indices of that row.
+/// The saved link warp of a survival location-scale ALO row: its coefficients,
+/// and its basis and derivatives at the unwarped entry and exit indices of that
+/// row.
 ///
-/// The time warp composes `h = h_base + B(h_base) beta` and
-/// `h_dot = (1 + B'(h_base) beta) h_dot_base`; the link warp does the same to the
-/// standardized residual. The row program composes them inside its order-two
-/// jet, because a post-warp Jacobian alone omits score-times-map-Hessian
+/// The warp composes `q = q_base + B(q_base) beta` and
+/// `q_dot = (1 + B'(q_base) beta) q_dot_base`. The row program composes it inside
+/// its order-two jet, because a post-warp Jacobian alone omits score-times-map-Hessian
 /// curvature. The exit third derivative is needed at order two because the
 /// event-rate multiplier contains `B'`.
 pub struct SurvivalLocationScaleAloWiggleInput<'a> {
@@ -1480,12 +1479,12 @@ pub struct SurvivalLocationScaleAloWiggleInput<'a> {
 
 impl SurvivalLocationScaleAloWiggleInput<'_> {
     /// The warp's coefficient count, once every basis row has that many entries.
-    fn dimension(&self, warp: &str) -> Result<usize, String> {
+    fn dimension(&self) -> Result<usize, String> {
         let dimension = self.beta.len();
         if dimension == 0 {
-            return Err(format!(
-                "survival location-scale ALO {warp} metadata has zero coefficients"
-            ));
+            return Err(
+                "survival location-scale ALO link-wiggle metadata has zero coefficients".to_string(),
+            );
         }
         for (label, values) in [
             ("entry basis", self.entry_basis),
@@ -1499,7 +1498,7 @@ impl SurvivalLocationScaleAloWiggleInput<'_> {
         ] {
             if values.len() != dimension {
                 return Err(format!(
-                    "survival location-scale ALO {warp} {label} has {} entries; beta has {dimension}",
+                    "survival location-scale ALO link-wiggle {label} has {} entries; beta has {dimension}",
                     values.len()
                 ));
             }
@@ -1515,7 +1514,7 @@ impl SurvivalLocationScaleAloWiggleInput<'_> {
 ///
 /// `[h_entry, h_exit, hdot_exit, eta_t_exit, eta_t_entry, eta_t_dot_exit,
 ///   eta_log_sigma_exit, eta_log_sigma_entry, eta_log_sigma_dot_exit,
-///   time_wiggle_beta..., link_wiggle_beta...]`.
+///   link_wiggle_beta...]`.
 ///
 /// These are deliberately the affine predictor channels, not the post-warp
 /// indices `(u_entry, u_exit, g)`: the latter have a nonlinear parameter map
@@ -1537,7 +1536,6 @@ pub struct SurvivalLocationScaleAloRowInput<'a> {
     /// Whether the row entered after the origin, so its likelihood conditions on
     /// surviving to its entry (`SurvivalLocationScaleFamily::entry_active`).
     pub entry_active: bool,
-    pub time_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
     pub link_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
 }
 
@@ -1563,15 +1561,11 @@ pub fn survival_location_scale_alo_row_geometry(
             input.prior_weight
         ));
     }
-    let time_wiggle_dimension = match input.time_wiggle.as_ref() {
-        Some(wiggle) => wiggle.dimension("time-wiggle")?,
-        None => 0,
-    };
     let link_wiggle_dimension = match input.link_wiggle.as_ref() {
-        Some(wiggle) => wiggle.dimension("link-wiggle")?,
+        Some(wiggle) => wiggle.dimension()?,
         None => 0,
     };
-    let dimension = SLS_ROW_K + time_wiggle_dimension + link_wiggle_dimension;
+    let dimension = SLS_ROW_K + link_wiggle_dimension;
     let mut coordinate_values = vec![
         input.h_entry,
         input.h_exit,
@@ -1583,9 +1577,6 @@ pub fn survival_location_scale_alo_row_geometry(
         input.eta_log_sigma_entry,
         input.eta_log_sigma_derivative_exit,
     ];
-    if let Some(wiggle) = input.time_wiggle.as_ref() {
-        coordinate_values.extend_from_slice(wiggle.beta);
-    }
     if let Some(wiggle) = input.link_wiggle.as_ref() {
         coordinate_values.extend_from_slice(wiggle.beta);
     }
@@ -1604,21 +1595,6 @@ pub fn survival_location_scale_alo_row_geometry(
         ));
     }
 
-    let (h_entry, h_exit, hdot_exit) = match input.time_wiggle.as_ref() {
-        Some(wiggle) => {
-            let mut h_entry = input.h_entry;
-            let mut h_exit = input.h_exit;
-            let mut derivative_multiplier = 1.0;
-            for coefficient in 0..time_wiggle_dimension {
-                let beta = wiggle.beta[coefficient];
-                h_entry += beta * wiggle.entry_basis[coefficient];
-                h_exit += beta * wiggle.exit_basis[coefficient];
-                derivative_multiplier += beta * wiggle.exit_basis_d1[coefficient];
-            }
-            (h_entry, h_exit, derivative_multiplier * input.hdot_exit)
-        }
-        None => (input.h_entry, input.h_exit, input.hdot_exit),
-    };
     let inv_sigma_entry = exp_sigma_inverse_from_eta_scalar(input.eta_log_sigma_entry);
     let inv_sigma_exit = exp_sigma_inverse_from_eta_scalar(input.eta_log_sigma_exit);
     let q_base_entry = -input.eta_threshold_entry * inv_sigma_entry;
@@ -1643,9 +1619,9 @@ pub fn survival_location_scale_alo_row_geometry(
     // The scale divides the time transform too (#2695): `u = h·e^{−η_ls} + q`
     // and `du1/dt = e^{−η_ls}·g` with `g = (hdot − h·η_ls') + qdot`.
     let state = survival_predictor_state(
-        h_entry * inv_sigma_entry,
-        h_exit * inv_sigma_exit,
-        hdot_exit - h_exit * input.eta_log_sigma_derivative_exit,
+        input.h_entry * inv_sigma_entry,
+        input.h_exit * inv_sigma_exit,
+        input.hdot_exit - input.h_exit * input.eta_log_sigma_derivative_exit,
         q_entry,
         q_exit,
         qdot_exit,
@@ -1663,8 +1639,8 @@ pub fn survival_location_scale_alo_row_geometry(
     )?
     .expect("positive-weight ALO row produces an exact kernel");
 
-    let (score, hessian) = match (input.time_wiggle.as_ref(), input.link_wiggle.as_ref()) {
-        (None, None) => {
+    let (score, hessian) = match input.link_wiggle.as_ref() {
+        None => {
             let primary: [f64; SLS_ROW_K] = coordinate_values
                 .as_slice()
                 .expect("owned ALO coordinates are contiguous")
@@ -1680,94 +1656,34 @@ pub fn survival_location_scale_alo_row_geometry(
                 .expect("fixed survival location-scale Hessian shape"),
             )
         }
-        (time_wiggle, link_wiggle) => {
+        Some(wiggle) => {
             let arena = DynamicJetArena::new();
             let variables = arena.alloc_slice_fill_with(dimension, |axis| {
                 DynamicOrder2::variable(coordinate_values[axis], axis, dimension, &arena)
             });
-            let (time_entry, time_exit, time_derivative) = match time_wiggle {
-                None => (
-                    variables[0].clone(),
-                    variables[1].clone(),
-                    variables[2].clone(),
-                ),
-                Some(wiggle) => {
-                    let mut entry = variables[0].clone();
-                    let mut exit = variables[1].clone();
-                    let mut derivative_multiplier = variables[0].constant_like(1.0);
-                    for coefficient in 0..time_wiggle_dimension {
-                        let beta = &variables[SLS_ROW_K + coefficient];
-                        entry = entry.add(&beta.mul(&variables[0].compose_unary([
-                            wiggle.entry_basis[coefficient],
-                            wiggle.entry_basis_d1[coefficient],
-                            wiggle.entry_basis_d2[coefficient],
-                            wiggle.entry_basis_d3[coefficient],
-                            0.0,
-                        ])));
-                        exit = exit.add(&beta.mul(&variables[1].compose_unary([
-                            wiggle.exit_basis[coefficient],
-                            wiggle.exit_basis_d1[coefficient],
-                            wiggle.exit_basis_d2[coefficient],
-                            wiggle.exit_basis_d3[coefficient],
-                            0.0,
-                        ])));
-                        derivative_multiplier =
-                            derivative_multiplier.add(&beta.mul(&variables[1].compose_unary([
-                                wiggle.exit_basis_d1[coefficient],
-                                wiggle.exit_basis_d2[coefficient],
-                                wiggle.exit_basis_d3[coefficient],
-                                0.0,
-                                0.0,
-                            ])));
-                    }
-                    (entry, exit, derivative_multiplier.mul(&variables[2]))
-                }
+            // The ALO lowering is an ORDER-2 jet, so `compose_unary` reads
+            // slots 0..=2 only and the top slots are inert. They are filled
+            // with the third derivative the ALO input carries rather than
+            // with a fresh literal, so this site states no fourth or fifth
+            // derivative it does not have (gam#2695).
+            let basis = SlsWiggleRowBasis {
+                b_u0: [
+                    wiggle.entry_basis,
+                    wiggle.entry_basis_d1,
+                    wiggle.entry_basis_d2,
+                    wiggle.entry_basis_d3,
+                    wiggle.entry_basis_d3,
+                ],
+                b_u1: [
+                    wiggle.exit_basis,
+                    wiggle.exit_basis_d1,
+                    wiggle.exit_basis_d2,
+                    wiggle.exit_basis_d3,
+                    wiggle.exit_basis_d3,
+                    wiggle.exit_basis_d3,
+                ],
             };
-            let mut likelihood_variables = Vec::with_capacity(SLS_ROW_K + link_wiggle_dimension);
-            likelihood_variables.push(time_entry);
-            likelihood_variables.push(time_exit);
-            likelihood_variables.push(time_derivative);
-            likelihood_variables.extend(variables[3..SLS_ROW_K].iter().cloned());
-            likelihood_variables.extend(
-                variables[SLS_ROW_K + time_wiggle_dimension..]
-                    .iter()
-                    .cloned(),
-            );
-            let empty: &[f64] = &[];
-            let basis = match link_wiggle {
-                None => SlsWiggleRowBasis {
-                    b_u0: [empty, empty, empty, empty, empty],
-                    b_u1: [empty, empty, empty, empty, empty, empty],
-                },
-                // The ALO lowering is an ORDER-2 jet, so `compose_unary` reads
-                // slots 0..=2 only and the top slots are inert. They are filled
-                // with the third derivative the ALO input carries rather than
-                // with a fresh literal, so this site states no fourth or fifth
-                // derivative it does not have (gam#2695).
-                Some(wiggle) => SlsWiggleRowBasis {
-                    b_u0: [
-                        wiggle.entry_basis,
-                        wiggle.entry_basis_d1,
-                        wiggle.entry_basis_d2,
-                        wiggle.entry_basis_d3,
-                        wiggle.entry_basis_d3,
-                    ],
-                    b_u1: [
-                        wiggle.exit_basis,
-                        wiggle.exit_basis_d1,
-                        wiggle.exit_basis_d2,
-                        wiggle.exit_basis_d3,
-                        wiggle.exit_basis_d3,
-                        wiggle.exit_basis_d3,
-                    ],
-                },
-            };
-            let result = sls_row_nll_wiggle(
-                &likelihood_variables,
-                &kernel,
-                link_wiggle_dimension,
-                &basis,
-            );
+            let result = sls_row_nll_wiggle(variables, &kernel, link_wiggle_dimension, &basis);
             (
                 Array1::from_vec(result.g().to_vec()),
                 Array2::from_shape_vec((dimension, dimension), result.h().to_vec())
@@ -2400,9 +2316,9 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
             .as_ref()
             .map_or(0.0, |d| d.dot_row_view(row, d_ls));
         [
-            self.dynamic.time_jac_entry.row(row).dot(&d_time),
-            self.dynamic.time_jac_exit.row(row).dot(&d_time),
-            self.dynamic.time_jac_deriv.row(row).dot(&d_time),
+            self.family.x_time_entry.row(row).dot(&d_time),
+            self.family.x_time_exit.row(row).dot(&d_time),
+            self.family.x_time_deriv.row(row).dot(&d_time),
             fam.x_threshold.dot_row_view(row, d_thr),
             t_entry.dot_row_view(row, d_thr),
             ch5,
@@ -2417,9 +2333,9 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         // Time block: channels 0,1,2 via the dense time Jacobians.
         {
             let time = &mut out[self.offsets[0]..self.offsets[1]];
-            axpy_dense_row_into(&self.dynamic.time_jac_entry, row, v[0], time);
-            axpy_dense_row_into(&self.dynamic.time_jac_exit, row, v[1], time);
-            axpy_dense_row_into(&self.dynamic.time_jac_deriv, row, v[2], time);
+            axpy_dense_row_into(&self.family.x_time_entry, row, v[0], time);
+            axpy_dense_row_into(&self.family.x_time_exit, row, v[1], time);
+            axpy_dense_row_into(&self.family.x_time_deriv, row, v[2], time);
         }
         // Threshold block: channels 3 (exit), 4 (entry), 5 (deriv).
         {
@@ -3055,9 +2971,9 @@ impl SurvivalLocationScaleFamily {
             .map(DesignMatrix::to_dense_cow);
 
         let designs: [Option<&Array2<f64>>; SLS_ROW_K] = [
-            Some(&dynamic.time_jac_entry),
-            Some(&dynamic.time_jac_exit),
-            Some(&dynamic.time_jac_deriv),
+            Some(self.x_time_entry.as_ref()),
+            Some(self.x_time_exit.as_ref()),
+            Some(self.x_time_deriv.as_ref()),
             Some(threshold_exit.as_ref()),
             Some(
                 threshold_entry
@@ -3418,13 +3334,6 @@ impl SurvivalLocationScaleFamily {
         }
     }
 
-    #[inline]
-    pub(crate) fn time_wiggle_range(&self) -> std::ops::Range<usize> {
-        let p_total = self.x_time_exit.ncols();
-        let p_w = self.time_wiggle_ncols.min(p_total);
-        p_total - p_w..p_total
-    }
-
     pub(crate) fn max_feasible_time_step(
         &self,
         beta: &Array1<f64>,
@@ -3545,8 +3454,7 @@ impl SurvivalLocationScaleFamily {
         let (Some(knots), Some(degree)) = (self.wiggle_knots.as_ref(), self.wiggle_degree) else {
             return Ok(None);
         };
-        let [basis, basis_d1, basis_d2, basis_d3] =
-            survival_wiggle_derivatives(q0, knots, degree)?;
+        let [basis, basis_d1, basis_d2] = survival_wiggle_derivatives(q0, knots, degree)?;
         if basis.ncols() != beta_w.len() {
             return Err(SurvivalLocationScaleError::DimensionMismatch {
                 reason: format!(
@@ -3559,44 +3467,11 @@ impl SurvivalLocationScaleFamily {
         }
         let dq_dq0 = fast_av(&basis_d1, &beta_w) + 1.0;
         let d2q_dq02 = fast_av(&basis_d2, &beta_w);
-        let d3q_dq03 = fast_av(&basis_d3, &beta_w);
         Ok(Some(SurvivalWiggleGeometry {
             basis,
             basis_d1,
-            basis_d2,
             dq_dq0,
             d2q_dq02,
-            d3q_dq03,
-        }))
-    }
-
-    pub(crate) fn time_wiggle_geometry(
-        &self,
-        h0: ndarray::ArrayView1<'_, f64>,
-        beta_w: ndarray::ArrayView1<'_, f64>,
-    ) -> Result<Option<SurvivalWiggleGeometry>, String> {
-        let (Some(knots), Some(degree)) =
-            (self.time_wiggle_knots.as_ref(), self.time_wiggle_degree)
-        else {
-            return Ok(None);
-        };
-        let stack = build_survival_location_scale_time_wiggle_basis_stack(
-            h0,
-            knots,
-            degree,
-            beta_w.len(),
-            "fitting",
-        )?;
-        let dq = fast_av(&stack.d1, &beta_w) + 1.0;
-        let d2 = fast_av(&stack.d2, &beta_w);
-        let d3 = fast_av(&stack.d3, &beta_w);
-        Ok(Some(SurvivalWiggleGeometry {
-            basis: stack.value,
-            basis_d1: stack.d1,
-            basis_d2: stack.d2,
-            dq_dq0: dq,
-            d2q_dq02: d2,
-            d3q_dq03: d3,
         }))
     }
 
@@ -3730,7 +3605,7 @@ impl SurvivalLocationScaleFamily {
         // index was evaluated at the entry predictor and vice versa. That swap
         // left the *value* path self-consistent (every consumer saw the same
         // transposed pair) but mis-paired each index with its design Jacobian
-        // (`time_jac_entry`/`time_jac_exit`), so the time-block gradient/Hessian
+        // (`x_time_entry`/`x_time_exit`), so the time-block gradient/Hessian
         // disagreed with a finite-difference of the likelihood whenever the
         // entry and exit designs differ — and the structural-time monotonicity
         // guard saw the wrong exit derivative.
@@ -6443,7 +6318,7 @@ mod patterned_order2_perf_tests {
         });
     }
 
-    /// #932 release speed gate for the runtime-width SLS link/time-wiggle kernel
+    /// #932 release speed gate for the runtime-width SLS link-wiggle kernel
     /// ([`SurvivalLsWiggleRowKernel`], primary width `KW = SLS_ROW_K + pw`). The
     /// three ungated production lowerings over `sls_row_nll_wiggle` — the order-2
     /// joint Hessian (`DynamicOrder2`, consumed by `hessian_dense`), the

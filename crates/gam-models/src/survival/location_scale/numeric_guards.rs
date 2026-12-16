@@ -3,7 +3,7 @@
 //!
 //! Pure relocation from `survival_location_scale.rs` (issue #780
 //! decomposition): the layered overflow guards (`safe_product`, `safe_sum2/3`,
-//! `safe_product3`, `safe_hadamard_product`), the
+//! `safe_product3`), the
 //! numerically stable `softplus`, the finite row-weight gate, and the
 //! compensated (two-difference) subtraction carrying an explicit roundoff
 //! slack into the monotonicity gate. These are domain-agnostic numerical
@@ -71,26 +71,6 @@ pub(super) fn safe_product3(a: f64, b: f64, c: f64) -> f64 {
     let mut factors = [a, b, c];
     factors.sort_by(|lhs, rhs| lhs.abs().total_cmp(&rhs.abs()));
     safe_product(safe_product(factors[0], factors[1]), factors[2])
-}
-
-pub(super) fn safe_hadamard_product(
-    lhs: &Array1<f64>,
-    rhs: &Array1<f64>,
-) -> Result<Array1<f64>, SurvivalLocationScaleError> {
-    if lhs.len() != rhs.len() {
-        bail_dim_sls!(
-            "safe_hadamard_product length mismatch: lhs has {}, rhs has {}",
-            lhs.len(),
-            rhs.len()
-        );
-    }
-    let out = Array1::from_shape_fn(lhs.len(), |i| safe_product(lhs[i], rhs[i]));
-    if out.iter().any(|value| value.is_nan()) {
-        return Err(SurvivalLocationScaleError::NumericalFailure {
-            reason: "safe_hadamard_product produced NaN values".to_string(),
-        });
-    }
-    Ok(out)
 }
 
 /// Refuse a non-finite per-row weight or row-scaling coefficient.

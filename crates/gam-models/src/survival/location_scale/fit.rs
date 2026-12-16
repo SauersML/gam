@@ -354,11 +354,9 @@ pub(crate) fn survival_location_scale_terms_collapse_time_warp(
     data: ndarray::ArrayView2<'_, f64>,
     spec: &SurvivalLocationScaleTermSpec,
 ) -> Result<bool, FitFailure> {
-    let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
-    if protected_timewiggle_cols != 0
-        || !build_term_collection_design(data, &spec.log_sigmaspec)?
-            .penalties
-            .is_empty()
+    if !build_term_collection_design(data, &spec.log_sigmaspec)?
+        .penalties
+        .is_empty()
     {
         return Ok(false);
     }
@@ -371,7 +369,6 @@ pub(crate) fn survival_location_scale_terms_collapse_time_warp(
     let time_block = prepare_identified_time_block(
         &spec.time_block,
         spec.derivative_guard,
-        protected_timewiggle_cols,
         true,
         log_time(&spec.age_entry).view(),
         log_time(&spec.age_exit).view(),
@@ -464,7 +461,6 @@ pub(crate) fn fit_survival_location_scale_terms(
     // #736/#735/#721). `survival_time_rho_count` is the single source of truth
     // shared with the inner block preparation so the two layouts always agree.
     let constant_scale = log_sigma_boot_design.penalties.is_empty();
-    let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
     // Full warp exit design + log-t at exit (same `SURVIVAL_TIME_FLOOR` map the
     // inner `prepare_survival_location_scale_model` uses), so the OUTER ρ count
     // and the reduced-parametric dispatch consult the SAME log-t-baseline
@@ -478,7 +474,6 @@ pub(crate) fn fit_survival_location_scale_terms(
         &spec.time_block.penalties,
         spec.time_block.design_exit.ncols(),
         constant_scale,
-        protected_timewiggle_cols,
         &time_design_exit,
         log_time_exit.view(),
     );
@@ -508,7 +503,6 @@ pub(crate) fn fit_survival_location_scale_terms(
         &spec.time_block.penalties,
         spec.time_block.design_exit.ncols(),
         constant_scale,
-        protected_timewiggle_cols,
         &threshold_boot_design.nullspace_dims,
         threshold_boot_design.penalties.len(),
         &log_sigma_boot_design.nullspace_dims,
@@ -620,8 +614,8 @@ pub(crate) fn fit_survival_location_scale_terms(
         // `if layout.k_time > 0` arm is skipped — the reduced block is
         // unpenalized and carries no ρ at all). This seed therefore only covers
         // the residual constant-scale case where the time penalty has no affine
-        // null space to collapse onto (or a timewiggle keeps the flexibility),
-        // pinning that surviving time ρ at the strong-smoothing limit.
+        // null space to collapse onto, pinning that surviving time ρ at the
+        // strong-smoothing limit.
         if constant_scale {
             // Seed AT the custom-family outer box ceiling (not interior, as the
             // prior ρ = 8 seed was) so the box constraint is active from
@@ -824,7 +818,6 @@ pub(crate) fn fit_survival_location_scale_terms(
             },
             threshold_block,
             log_sigma_block,
-            timewiggle_block: spec.timewiggle_block.clone(),
             linkwiggle_block,
             baseline_theta_tangents: baseline.map(|b| Arc::new(b.tangents.clone())),
             cache_session: spec.cache_session.clone(),

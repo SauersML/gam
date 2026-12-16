@@ -1234,14 +1234,6 @@ pub(crate) fn truncated_survival_response_bands(
     x_log_sigma_dense: &Array2<f64>,
     level: f64,
 ) -> Result<Option<(Array1<f64>, Array1<f64>)>, String> {
-    if input.time_wiggle_ncols > 0 {
-        return Err(SurvivalLocationScaleError::InvalidConfiguration {
-            reason: "survival location-scale truncated band: the row law reads the time block \
-                     without its time wiggle, so a time-wiggle model has no band on it"
-                .to_string(),
-        }
-        .into());
-    }
     let n = input.x_time_exit.nrows();
     let tangent_dimension = 3 + usize::from(fit.beta_link_wiggle().is_some());
     let Some(law) = build_truncated_coefficient_law(fit, covariance, tangent_dimension)? else {
@@ -1887,9 +1879,6 @@ mod tests {
         let input = SurvivalLocationScalePredictInput {
             x_time_exit: array![[1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5]],
             eta_time_offset_exit,
-            time_wiggle_knots: None,
-            time_wiggle_degree: None,
-            time_wiggle_ncols: 0,
             x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 x_threshold_dense.clone(),
             )),

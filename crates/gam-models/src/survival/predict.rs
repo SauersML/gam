@@ -5443,7 +5443,7 @@ fn predict_survival_location_scale_batch(
     // The reduced-AFT regime has no structural time warp (the monotone baseline
     // rides the location channel), so the structural-basis requirement does not
     // apply to it.
-    if !model.has_baseline_time_wiggle() && !reduced_parametric_aft {
+    if !reduced_parametric_aft {
         require_structural_survival_time_basis(&time_build.basisname, "saved survival sampling")?;
     }
     let saved_inverse_link = resolve_survival_inverse_link_from_saved(model)?;
@@ -5514,8 +5514,6 @@ fn predict_survival_location_scale_batch(
         eta_offset_exit = Array1::<f64>::zeros(eval_exit.len());
     }
 
-    let saved_timewiggle_runtime = model.saved_baseline_time_wiggle()?;
-
     // Build threshold + log-sigma designs from the frozen saved specs. Re-using
     // resolve_termspec_for_prediction guarantees we honor the predict-data's
     // column layout via the model's training_headers.
@@ -5540,19 +5538,10 @@ fn predict_survival_location_scale_batch(
         )
         .map_err(|error| error.to_string())?;
 
-    let x_time_exit_dense = time_build
+    let x_time_exit = time_build
         .x_exit_time
         .try_to_dense_by_chunks("survival location-scale prediction time-exit design")?;
     let total_rows = eval_exit.len();
-    let x_time_exit = if let Some(runtime) = saved_timewiggle_runtime.as_ref() {
-        let mut full =
-            Array2::<f64>::zeros((total_rows, x_time_exit_dense.ncols() + runtime.beta.len()));
-        full.slice_mut(s![.., 0..x_time_exit_dense.ncols()])
-            .assign(&x_time_exit_dense);
-        full
-    } else {
-        x_time_exit_dense
-    };
 
     let repeat_rows =
         |matrix: &DesignMatrix, label: &str| -> Result<DesignMatrix, SurvivalPredictError> {
@@ -5631,14 +5620,6 @@ fn predict_survival_location_scale_batch(
         .as_ref()
         .map(|k| Array1::from_vec(k.clone()));
     let link_wiggle_degree = model.linkwiggle_degree;
-    let time_wiggle_knots = saved_timewiggle_runtime
-        .as_ref()
-        .map(|w| Array1::from_vec(w.knots.clone()));
-    let time_wiggle_degree = saved_timewiggle_runtime.as_ref().map(|w| w.degree);
-    let time_wiggle_ncols = saved_timewiggle_runtime
-        .as_ref()
-        .map_or(0, |w| w.beta.len());
-
     // Threshold (location) offset. In the reduced parametric-AFT regime the
     // σ-scaled `log t` baseline rides the location channel: shift the effective
     // location `η_t → η_t − log t` per query time so the predicted standardized
@@ -5661,9 +5642,6 @@ fn predict_survival_location_scale_batch(
     let pred_input = SurvivalLocationScalePredictInput {
         x_time_exit,
         eta_time_offset_exit: eta_offset_exit.clone(),
-        time_wiggle_knots: time_wiggle_knots.clone(),
-        time_wiggle_degree,
-        time_wiggle_ncols,
         x_threshold: threshold_replay.design_exit.clone(),
         eta_threshold_offset: threshold_replay.offset.clone(),
         x_log_sigma: sigma_replay.design_exit.clone(),
@@ -5783,11 +5761,6 @@ fn predict_survival_location_scale_batch(
                 &eval_exit,
                 x_time_derivative,
                 &derivative_offset_exit,
-                &pred_input.x_time_exit,
-                &pred_input.eta_time_offset_exit,
-                time_wiggle_knots.as_ref(),
-                time_wiggle_degree,
-                time_wiggle_ncols,
                 fit,
             )?,
         };
@@ -5820,15 +5793,11 @@ fn predict_survival_location_scale_batch(
         // The scale divides the time transform too (#2695):
         // `g = e^{−η_σ}·(ḣ − h·η_σ') + qdot`, with `h` the same exit-time channel
         // the predicted residual reads.
-        let h_exit = location_scale_time_warp_components(
+        let h_exit = location_scale_time_transform(
             &pred_input.x_time_exit,
             &pred_input.eta_time_offset_exit,
-            time_wiggle_knots.as_ref(),
-            time_wiggle_degree,
-            time_wiggle_ncols,
             fit,
-        )?
-        .h;
+        )?;
         Ok(&inv_sigma * &(&hdot - &(&h_exit * &eta_log_sigma_derivative)) + qdot)
     };
     let eta_derivative_full = index_rate(&saved_fit)?;
@@ -6034,120 +6003,34 @@ fn predict_survival_location_scale_batch(
 
 pub(crate) struct LocationScaleEtaComponents {
     pub h: Array1<f64>,
-    pub time_jac: Array2<f64>,
     pub eta_t: Array1<f64>,
     pub eta_ls: Array1<f64>,
     pub inv_sigma: Array1<f64>,
 }
 
-pub(crate) struct LocationScaleTimeWarpComponents {
-    pub(crate) h: Array1<f64>,
-    pub(crate) time_jac: Array2<f64>,
-    pub(crate) time_wiggle_dq: Option<Array1<f64>>,
-}
-
-pub(crate) fn location_scale_time_warp_components(
+/// The time transform `h` at the rows of a time design.
+fn location_scale_time_transform(
     x_time_exit: &Array2<f64>,
     eta_time_offset_exit: &Array1<f64>,
-    time_wiggle_knots: Option<&Array1<f64>>,
-    time_wiggle_degree: Option<usize>,
-    time_wiggle_ncols: usize,
     fit: &UnifiedFitResult,
-) -> Result<LocationScaleTimeWarpComponents, String> {
-    let n = x_time_exit.nrows();
-    if eta_time_offset_exit.len() != n {
-        return Err("survival location-scale time-warp row mismatch across inputs".to_string());
+) -> Result<Array1<f64>, String> {
+    if eta_time_offset_exit.len() != x_time_exit.nrows() {
+        return Err("survival location-scale time transform row mismatch across inputs".to_string());
     }
     let beta_time = fit.beta_time();
     if x_time_exit.ncols() != beta_time.len() {
         return Err(format!(
-            "survival location-scale time-warp design mismatch: x_exit={} beta_time={}",
+            "survival location-scale time design mismatch: x_exit={} beta_time={}",
             x_time_exit.ncols(),
             beta_time.len()
         ));
     }
-
-    let p_time_total = beta_time.len();
-    let p_wiggle = time_wiggle_ncols.min(p_time_total);
-    let p_base = p_time_total - p_wiggle;
-    let beta_base = beta_time.slice(s![..p_base]).to_owned();
-    let h_base = if p_base > 0 {
-        x_time_exit.slice(s![.., ..p_base]).dot(&beta_base) + eta_time_offset_exit
-    } else {
-        eta_time_offset_exit.clone()
-    };
-    let mut h = h_base.clone();
-    let mut time_jac = x_time_exit.clone();
-    let mut time_wiggle_dq = None;
-    if p_wiggle > 0 {
-        if x_time_exit
-            .slice(s![.., p_base..p_time_total])
-            .iter()
-            .any(|&value| value != 0.0)
-        {
-            return Err(
-                "survival location-scale timewiggle prediction requires zero placeholder tail columns"
-                    .to_string(),
-            );
-        }
-        let knots = time_wiggle_knots.ok_or_else(|| {
-            "survival location-scale time-warp: timewiggle coefficients are missing knot metadata"
-                .to_string()
-        })?;
-        let degree = time_wiggle_degree.ok_or_else(|| {
-            "survival location-scale time-warp: timewiggle coefficients are missing degree metadata"
-                .to_string()
-        })?;
-        let beta_w = beta_time.slice(s![p_base..p_time_total]).to_owned();
-        let time_basis = crate::wiggle::monotone_wiggle_basis_with_derivative_order(
-            h_base.view(),
-            knots,
-            degree,
-            0,
-        )?;
-        let time_basis_d1 = crate::wiggle::monotone_wiggle_basis_with_derivative_order(
-            h_base.view(),
-            knots,
-            degree,
-            1,
-        )?;
-        if time_basis.ncols() != p_wiggle || time_basis_d1.ncols() != p_wiggle {
-            return Err(format!(
-                "survival location-scale time-warp timewiggle mismatch: value basis has {} columns, derivative basis has {}, beta has {}",
-                time_basis.ncols(),
-                time_basis_d1.ncols(),
-                p_wiggle
-            ));
-        }
-        let dq = time_basis_d1.dot(&beta_w) + 1.0;
-        h = &h_base + &time_basis.dot(&beta_w);
-        time_jac = Array2::<f64>::zeros((n, p_time_total));
-        if p_base > 0 {
-            let scaled_base = crate::survival::location_scale::scale_dense_rows(
-                &x_time_exit.slice(s![.., ..p_base]).to_owned(),
-                &dq,
-            )?;
-            time_jac.slice_mut(s![.., ..p_base]).assign(&scaled_base);
-        }
-        time_jac
-            .slice_mut(s![.., p_base..p_time_total])
-            .assign(&time_basis);
-        time_wiggle_dq = Some(dq);
-    }
-
-    Ok(LocationScaleTimeWarpComponents {
-        h,
-        time_jac,
-        time_wiggle_dq,
-    })
+    Ok(x_time_exit.dot(&beta_time) + eta_time_offset_exit)
 }
 
 pub(crate) fn location_scale_eta_components(
     x_time_exit: &Array2<f64>,
     eta_time_offset_exit: &Array1<f64>,
-    time_wiggle_knots: Option<&Array1<f64>>,
-    time_wiggle_degree: Option<usize>,
-    time_wiggle_ncols: usize,
     x_threshold: &gam_linalg::matrix::DesignMatrix,
     eta_threshold_offset: &Array1<f64>,
     x_log_sigma: &gam_linalg::matrix::DesignMatrix,
@@ -6162,22 +6045,14 @@ pub(crate) fn location_scale_eta_components(
     {
         return Err("survival location-scale eta component row mismatch across inputs".to_string());
     }
-    let time_components = location_scale_time_warp_components(
-        x_time_exit,
-        eta_time_offset_exit,
-        time_wiggle_knots,
-        time_wiggle_degree,
-        time_wiggle_ncols,
-        fit,
-    )?;
+    let h = location_scale_time_transform(x_time_exit, eta_time_offset_exit, fit)?;
     let beta_threshold = fit.beta_threshold();
     let beta_log_sigma = fit.beta_log_sigma();
     let eta_t = x_threshold.matrixvectormultiply(&beta_threshold) + eta_threshold_offset;
     let eta_ls = x_log_sigma.matrixvectormultiply(&beta_log_sigma) + eta_log_sigma_offset;
     let inv_sigma = eta_ls.mapv(crate::sigma_link::exp_sigma_inverse_from_eta_scalar);
     Ok(LocationScaleEtaComponents {
-        h: time_components.h,
-        time_jac: time_components.time_jac,
+        h,
         eta_t,
         eta_ls,
         inv_sigma,
@@ -6189,76 +6064,35 @@ fn location_scale_eta_derivative_components(
     eval_exit: &Array1<f64>,
     x_time_derivative: &Array2<f64>,
     derivative_offset_exit: &Array1<f64>,
-    x_time_exit: &Array2<f64>,
-    eta_time_offset_exit: &Array1<f64>,
-    time_wiggle_knots: Option<&Array1<f64>>,
-    time_wiggle_degree: Option<usize>,
-    time_wiggle_ncols: usize,
     fit: &UnifiedFitResult,
 ) -> Result<Array1<f64>, String> {
-    let n = x_time_exit.nrows();
-    if x_time_derivative.nrows() != n
-        || eval_entry.len() != n
-        || eval_exit.len() != n
-        || derivative_offset_exit.len() != n
-        || eta_time_offset_exit.len() != n
-    {
+    let n = x_time_derivative.nrows();
+    if eval_entry.len() != n || eval_exit.len() != n || derivative_offset_exit.len() != n {
         return Err(
             "survival location-scale hazard derivative row mismatch across inputs".to_string(),
         );
     }
     let beta_time = fit.beta_time();
-    let p_time_total = beta_time.len();
-    let p_wiggle = time_wiggle_ncols.min(p_time_total);
-    let p_base = p_time_total - p_wiggle;
-    if x_time_exit.ncols() != p_time_total || x_time_derivative.ncols() != p_base {
+    if x_time_derivative.ncols() != beta_time.len() {
         return Err(format!(
-            "survival location-scale hazard derivative design mismatch: x_exit={} beta_time={} x_derivative={} base={}",
-            x_time_exit.ncols(),
-            p_time_total,
+            "survival location-scale hazard derivative design mismatch: x_derivative={} beta_time={}",
             x_time_derivative.ncols(),
-            p_base
+            beta_time.len()
         ));
     }
-
-    let time_components = location_scale_time_warp_components(
-        x_time_exit,
-        eta_time_offset_exit,
-        time_wiggle_knots,
-        time_wiggle_degree,
-        time_wiggle_ncols,
-        fit,
-    )?;
-    let beta_base = beta_time.slice(s![..p_base]).to_owned();
-    let mut eta_derivative = if p_base > 0 {
-        x_time_derivative.dot(&beta_base) + derivative_offset_exit
-    } else {
-        derivative_offset_exit.clone()
-    };
-    if let Some(dq) = time_components.time_wiggle_dq.as_ref() {
-        eta_derivative *= dq;
-    }
+    let eta_derivative = x_time_derivative.dot(&beta_time) + derivative_offset_exit;
     if let Some(row) = eta_derivative
         .iter()
         .position(|value| !(value.is_finite() && *value > 0.0))
     {
-        let basis_part = if p_base > 0 {
-            x_time_derivative.row(row).dot(&beta_base)
-        } else {
-            0.0
-        };
         return Err(format!(
             "survival location-scale hazard derivative must be finite and positive: row {row} \
-             (entry={:.6}, exit={:.6}) has dη/dt={:.6e} (basis part {basis_part:.6e}, offset part \
-             {:.6e}, time-wiggle dq {:?})",
+             (entry={:.6}, exit={:.6}) has dη/dt={:.6e} (basis part {:.6e}, offset part {:.6e})",
             eval_entry[row],
             eval_exit[row],
             eta_derivative[row],
+            x_time_derivative.row(row).dot(&beta_time),
             derivative_offset_exit[row],
-            time_components
-                .time_wiggle_dq
-                .as_ref()
-                .map(|dq| dq[row]),
         ));
     }
     Ok(eta_derivative)

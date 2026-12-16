@@ -123,7 +123,6 @@ pub(crate) struct SurvivalLocationScaleSpec {
     pub time_block: TimeBlockInput,
     pub threshold_block: CovariateBlockKind,
     pub log_sigma_block: CovariateBlockKind,
-    pub timewiggle_block: Option<TimeWiggleBlockInput>,
     pub linkwiggle_block: Option<LinkWiggleBlockInput>,
     /// Per-row θ-tangents of the time offsets when a nonlinear baseline's shape
     /// is an outer hyper coordinate (#3413); `None` for a fixed baseline.
@@ -178,7 +177,6 @@ pub struct SurvivalLocationScaleTermSpec {
     pub log_sigma_offset: Array1<f64>,
     pub threshold_template: SurvivalCovariateTermBlockTemplate,
     pub log_sigma_template: SurvivalCovariateTermBlockTemplate,
-    pub timewiggle_block: Option<TimeWiggleBlockInput>,
     pub linkwiggle_block: Option<LinkWiggleBlockInput>,
     /// Frozen nonlinear-baseline offset chart (#3413). When `Some`, the
     /// time block's offsets are the chart's realization at the baseline θ,
@@ -877,9 +875,6 @@ pub fn survival_fit_from_parts(
 pub struct SurvivalLocationScalePredictInput {
     pub x_time_exit: Array2<f64>,
     pub eta_time_offset_exit: Array1<f64>,
-    pub time_wiggle_knots: Option<Array1<f64>>,
-    pub time_wiggle_degree: Option<usize>,
-    pub time_wiggle_ncols: usize,
     pub x_threshold: DesignMatrix,
     pub eta_threshold_offset: Array1<f64>,
     pub x_log_sigma: DesignMatrix,

@@ -10,9 +10,6 @@ pub(crate) struct SurvivalLocationScaleFamily {
     pub(crate) x_time_entry: Arc<Array2<f64>>,
     pub(crate) x_time_exit: Arc<Array2<f64>>,
     pub(crate) x_time_deriv: Arc<Array2<f64>>,
-    pub(crate) time_wiggle_knots: Option<Array1<f64>>,
-    pub(crate) time_wiggle_degree: Option<usize>,
-    pub(crate) time_wiggle_ncols: usize,
     pub(crate) time_linear_constraints: Option<LinearInequalityConstraints>,
     /// Exit design for threshold block (always present; used as main design).
     pub(crate) x_threshold: DesignMatrix,

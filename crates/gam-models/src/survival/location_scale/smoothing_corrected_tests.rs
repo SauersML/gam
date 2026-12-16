@@ -155,7 +155,6 @@ fn penalized_location_spec(x: &Array1<f64>, age_exit: &Array1<f64>) -> SurvivalL
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,

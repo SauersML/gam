@@ -390,11 +390,6 @@ impl<'a> SurvivalResponseRowLaw<'a> {
         x_log_sigma_dense: &Array2<f64>,
         row: usize,
     ) -> Result<Self, String> {
-        if input.time_wiggle_ncols > 0 {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration { reason: "predict_survival_location_scale: exact response moments are not implemented for time-wiggle models"
-                    .to_string(), }.into());
-        }
-
         let beta_time = fit.beta_time();
         let beta_threshold = fit.beta_threshold();
         let beta_log_sigma = fit.beta_log_sigma();

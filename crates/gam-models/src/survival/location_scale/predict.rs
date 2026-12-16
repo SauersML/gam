@@ -8,9 +8,6 @@ pub(crate) fn prediction_linear_predictors(
     let components = location_scale_eta_components(
         &input.x_time_exit,
         &input.eta_time_offset_exit,
-        input.time_wiggle_knots.as_ref(),
-        input.time_wiggle_degree,
-        input.time_wiggle_ncols,
         &input.x_threshold,
         &input.eta_threshold_offset,
         &input.x_log_sigma,
@@ -33,7 +30,6 @@ pub(crate) fn prediction_linear_predictors_from_eta_components(
 ) -> Result<PredictionLinearPredictors, String> {
     prediction_linear_predictors_from_parts(
         components.h,
-        components.time_jac,
         components.eta_t,
         components.eta_ls,
         components.inv_sigma,
@@ -45,7 +41,6 @@ pub(crate) fn prediction_linear_predictors_from_eta_components(
 
 pub(crate) fn prediction_linear_predictors_from_parts(
     h: Array1<f64>,
-    time_jac: Array2<f64>,
     eta_t: Array1<f64>,
     eta_ls: Array1<f64>,
     inv_sigma: Array1<f64>,
@@ -55,7 +50,7 @@ pub(crate) fn prediction_linear_predictors_from_parts(
 ) -> Result<PredictionLinearPredictors, String> {
     let n = h.len();
     let beta_link_wiggle = fit.beta_link_wiggle();
-    if time_jac.nrows() != n || eta_t.len() != n || eta_ls.len() != n || inv_sigma.len() != n {
+    if eta_t.len() != n || eta_ls.len() != n || inv_sigma.len() != n {
         return Err(SurvivalLocationScaleError::DimensionMismatch {
             reason: "predict_survival_location_scale: row mismatch across inputs".to_string(),
         }
@@ -95,7 +90,6 @@ pub(crate) fn prediction_linear_predictors_from_parts(
     };
     Ok(PredictionLinearPredictors {
         h,
-        time_jac,
         eta_t,
         inv_sigma,
         etaw,
@@ -231,7 +225,7 @@ pub fn predict_survival_location_scalewith_uncertainty(
                 for (local_row, row_grad) in grad_chunk.chunks_mut(p_total).enumerate() {
                     let i = row_start + local_row;
                     for j in 0..p_time {
-                        row_grad[j] = inv_sigma[i] * predictors.time_jac[[i, j]];
+                        row_grad[j] = inv_sigma[i] * input.x_time_exit[[i, j]];
                     }
                     let scale = dq_dq0.map_or(1.0, |v| v[i]);
                     for j in 0..p_t {
@@ -252,7 +246,7 @@ pub fn predict_survival_location_scalewith_uncertainty(
     } else {
         for i in 0..n {
             for j in 0..p_time {
-                grad[[i, j]] = inv_sigma[i] * predictors.time_jac[[i, j]];
+                grad[[i, j]] = inv_sigma[i] * input.x_time_exit[[i, j]];
             }
             let scale = dq_dq0.map_or(1.0, |v| v[i]);
             for j in 0..p_t {
@@ -574,7 +568,6 @@ pub(crate) fn linear_predictor_se(
 
 pub(crate) struct PredictionLinearPredictors {
     pub(crate) h: Array1<f64>,
-    pub(crate) time_jac: Array2<f64>,
     pub(crate) eta_t: Array1<f64>,
     pub(crate) inv_sigma: Array1<f64>,
     pub(crate) etaw: Option<Array1<f64>>,

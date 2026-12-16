@@ -428,50 +428,6 @@ pub(crate) fn structural_time_coefficient_lower_bounds(
     Ok(Some(lower_bounds))
 }
 
-pub(crate) fn structural_time_coefficient_lower_bounds_with_monotone_time_wiggle(
-    design_value_entry: &DesignMatrix,
-    design_value_exit: &DesignMatrix,
-    design_derivative_exit: &DesignMatrix,
-    derivative_offset_exit: &Array1<f64>,
-    lower_bound: f64,
-    monotone_time_wiggle_ncols: usize,
-) -> Result<Option<Array1<f64>>, String> {
-    let mut lower_bounds = structural_time_coefficient_lower_bounds(
-        design_value_entry,
-        design_value_exit,
-        design_derivative_exit,
-        derivative_offset_exit,
-        lower_bound,
-    )?;
-    let Some(bounds) = lower_bounds.as_mut() else {
-        return Ok(None);
-    };
-    if monotone_time_wiggle_ncols == 0 {
-        return Ok(lower_bounds);
-    }
-    if monotone_time_wiggle_ncols > bounds.len() {
-        return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-            "structural time coefficient bounds cannot reserve {monotone_time_wiggle_ncols} monotone wiggle columns from {} coefficients",
-            bounds.len()
-        ) }.into());
-    }
-
-    // Time wiggle columns are appended as zero-derivative tail columns in the
-    // linear time block, but they re-enter through a monotone I-spline
-    // composition h = h_base + I(h_base) @ beta_w. For that composition,
-    // beta_w >= 0 implies dq/dh_base = 1 + I'(h_base) @ beta_w >= 1 because
-    // I' is an M-spline and therefore non-negative. The sign of the baseline
-    // hazard trend does not change this requirement: negative beta_w is the
-    // wrong monotonicity direction for the time wiggle in every case.
-    let tail_start = bounds.len() - monotone_time_wiggle_ncols;
-    for col in tail_start..bounds.len() {
-        if !bounds[col].is_finite() || bounds[col] < 0.0 {
-            bounds[col] = 0.0;
-        }
-    }
-    Ok(lower_bounds)
-}
-
 /// Project `beta0` (or the origin when `beta0` is `None`) onto the feasible
 /// polytope `{x : A x >= b}`.
 ///
@@ -733,7 +689,7 @@ pub(crate) fn time_parametric_null_space_basis(
     Some(evecs.select(ndarray::Axis(1), &null_cols))
 }
 
-/// Does a certified constant-scale AFT (no timewiggle) carry the `log t`
+/// Does a certified constant-scale AFT carry the `log t`
 /// baseline in its FULL time-warp design span, so the whole warp can collapse to
 /// the σ-scaled log-t LOCATION offset regardless of how the penalty's affine
 /// null space spectrally resolves?
@@ -749,8 +705,8 @@ pub(crate) fn time_parametric_null_space_basis(
 /// common factor and aliases the threshold intercept against the warp constant,
 /// collapsing the lowest-leverage interaction to 0 (the lognormal-AFT defect).
 ///
-/// The `reduce_to_parametric` regime is ALREADY certified constant-scale with no
-/// timewiggle, and the survival time basis is built over `log t`
+/// The `reduce_to_parametric` regime is ALREADY certified constant-scale,
+/// and the survival time basis is built over `log t`
 /// (survival_construction.rs), so the parametric-AFT baseline IS exactly `log t`.
 /// This predicate confirms `log t` is recoverable from the full warp design
 /// image (`reduced_warp_logt_baseline_usable` on the identity basis — i.e. the
@@ -761,11 +717,10 @@ pub(crate) fn time_parametric_null_space_basis(
 /// representation the rank-1 gauge produces, robust to the spectral fragility.
 pub(crate) fn time_block_collapses_to_logt_baseline(
     constant_scale: bool,
-    protected_timewiggle_cols: usize,
     design_exit: &Array2<f64>,
     log_time_exit: ndarray::ArrayView1<f64>,
 ) -> bool {
-    if !constant_scale || protected_timewiggle_cols != 0 {
+    if !constant_scale {
         return false;
     }
     let p = design_exit.ncols();
@@ -783,8 +738,7 @@ pub(crate) fn time_block_collapses_to_logt_baseline(
 /// (`prepare_identified_time_block`) and the OUTER ρ layout
 /// (`SurvivalLambdaLayout`) consult so they agree on the reduced time block's
 /// smoothing-parameter count. The reduction fires when the regime is
-/// constant-scale with no monotone timewiggle reintroducing flexibility AND
-/// either the time penalty has a spectrally-resolved affine null space to
+/// constant-scale AND either the time penalty has a spectrally-resolved affine null space to
 /// collapse onto OR the full warp design carries the `log t` baseline
 /// (`time_block_collapses_to_logt_baseline`, robust to the spectral fragility of
 /// the high-knot-count null-space re-derivation). When it fires the reduced
@@ -795,16 +749,13 @@ pub(crate) fn time_block_reduces_to_parametric(
     time_penalties: &[Array2<f64>],
     time_ncols: usize,
     constant_scale: bool,
-    protected_timewiggle_cols: usize,
     design_exit: &Array2<f64>,
     log_time_exit: ndarray::ArrayView1<f64>,
 ) -> bool {
     constant_scale
-        && protected_timewiggle_cols == 0
         && (time_parametric_null_space_basis(time_penalties, time_ncols).is_some()
             || time_block_collapses_to_logt_baseline(
                 constant_scale,
-                protected_timewiggle_cols,
                 design_exit,
                 log_time_exit,
             ))
@@ -818,7 +769,6 @@ pub(crate) fn survival_time_rho_count(
     time_penalties: &[Array2<f64>],
     time_ncols: usize,
     constant_scale: bool,
-    protected_timewiggle_cols: usize,
     design_exit: &Array2<f64>,
     log_time_exit: ndarray::ArrayView1<f64>,
 ) -> usize {
@@ -826,7 +776,6 @@ pub(crate) fn survival_time_rho_count(
         time_penalties,
         time_ncols,
         constant_scale,
-        protected_timewiggle_cols,
         design_exit,
         log_time_exit,
     ) {
@@ -846,9 +795,8 @@ pub(crate) fn survival_time_rho_count(
 ///
 /// The conditions are:
 ///   * the time-warp has collapsed to its identifiable affine null space
-///     (`survival_time_rho_count == 0`), i.e. constant scale with no protected
-///     timewiggle;
-///   * there is no link-wiggle and no monotone time-wiggle;
+///     (`survival_time_rho_count == 0`), i.e. constant scale;
+///   * there is no link-wiggle;
 ///   * every threshold and every log-σ penalty is a full-rank parametric ridge
 ///     (`nullspace_dim == 0`) — NEVER a wiggliness/smoothing penalty, whose
 ///     structural null space (the unpenalized polynomial/affine subspace) is
@@ -869,14 +817,13 @@ pub(crate) fn survival_time_rho_count(
 /// absent or length-mismatched (so a null space cannot be certified zero) the
 /// regime is NOT recognized and the fit stays on the full coupled path. A
 /// genuinely flexible fit (smooth mean `~ s(z)`, smooth scale
-/// `noise_formula = s(...)`, a link-wiggle, an active timewiggle, or a varying
+/// `noise_formula = s(...)`, a link-wiggle, or a varying
 /// scale) carries a wiggliness penalty with `nullspace_dim > 0` or a surviving
 /// time ρ, so it never matches here.
 pub(crate) fn survival_reduced_parametric_aft_regime(
     time_penalties: &[Array2<f64>],
     time_ncols: usize,
     constant_scale: bool,
-    protected_timewiggle_cols: usize,
     threshold_nullspace_dims: &[usize],
     threshold_npenalties: usize,
     log_sigma_nullspace_dims: &[usize],
@@ -885,14 +832,13 @@ pub(crate) fn survival_reduced_parametric_aft_regime(
     design_exit: &Array2<f64>,
     log_time_exit: ndarray::ArrayView1<f64>,
 ) -> bool {
-    if has_linkwiggle || protected_timewiggle_cols > 0 {
+    if has_linkwiggle {
         return false;
     }
     if survival_time_rho_count(
         time_penalties,
         time_ncols,
         constant_scale,
-        protected_timewiggle_cols,
         design_exit,
         log_time_exit,
     ) != 0
@@ -1164,14 +1110,13 @@ pub(crate) fn reduced_warp_logt_baseline_usable(
 pub(crate) fn prepare_identified_time_block(
     input: &TimeBlockInput,
     derivative_guard: f64,
-    monotone_time_wiggle_ncols: usize,
     reduce_to_parametric: bool,
     log_time_entry: ndarray::ArrayView1<f64>,
     log_time_exit: ndarray::ArrayView1<f64>,
 ) -> Result<TimeBlockPrepared, String> {
     let p = input.design_exit.ncols();
     // Materialize to dense at the location-scale boundary — the hot path
-    // uses dense matrix operations (scale_dense_rows, weighted_crossprod_dense_with_parallelism).
+    // uses dense matrix operations (weighted_crossprod_dense_with_parallelism).
     let design_entry = input.design_entry.to_dense();
     let design_exit = input.design_exit.to_dense();
     let design_derivative_exit = input.design_derivative_exit.to_dense();
@@ -1415,7 +1360,7 @@ pub(crate) fn prepare_identified_time_block(
     // (`location_logt_offset_time_block`). The OUTER ρ layout agrees because
     // `survival_time_rho_count` ORs the same predicate, so both see `k_time == 0`.
     if reduce_to_parametric
-        && time_block_collapses_to_logt_baseline(true, 0, &design_exit, log_time_exit)
+        && time_block_collapses_to_logt_baseline(true, &design_exit, log_time_exit)
     {
         return Ok(location_logt_offset_time_block(
             &design_entry,
@@ -1426,13 +1371,12 @@ pub(crate) fn prepare_identified_time_block(
     }
 
     let penalties = input.penalties.clone();
-    let coefficient_lower_bounds = structural_time_coefficient_lower_bounds_with_monotone_time_wiggle(
+    let coefficient_lower_bounds = structural_time_coefficient_lower_bounds(
         &input.design_entry,
         &input.design_exit,
         &input.design_derivative_exit,
         &input.derivative_offset_exit,
         derivative_guard,
-        monotone_time_wiggle_ncols,
     )?
     .ok_or_else(|| {
         "structural time block requires derivative offsets to encode the derivative guard and a non-negative derivative basis"

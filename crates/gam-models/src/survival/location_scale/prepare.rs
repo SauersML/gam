@@ -24,9 +24,8 @@ impl PreparedSurvivalLocationScaleModel {
     /// scale is a single constant log-σ (`k_log_sigma == 0`), the mean is rigid
     /// or a plain parametric covariate effect whose default shrinkage ridge has
     /// been dropped by `survival_reduced_parametric_aft_regime` (`k_threshold ==
-    /// 0`), and there is no link-wiggle or monotone time-wiggle (`k_wiggle ==
-    /// 0`, `x_link_wiggle == None`, `time_wiggle_ncols == 0`). Every block is
-    /// therefore parametric and UNPENALIZED — zero smoothing parameters — so the
+    /// 0`), and there is no link-wiggle (`k_wiggle == 0`, `x_link_wiggle ==
+    /// None`). Every block is therefore parametric and UNPENALIZED — zero smoothing parameters — so the
     /// model is a plain few-parameter AFT MLE (loglogistic / lognormal, exactly
     /// what `survreg`/`lifelines` fit, including a parametric `~ age` effect) and
     /// the REML/LAML outer search is vacuous. Such fits are routed to a direct,
@@ -36,8 +35,8 @@ impl PreparedSurvivalLocationScaleModel {
     ///
     /// Any genuinely flexible/penalized survival LS fit — smooth scale
     /// (`noise_formula = s(...)`, log_sigma smoothing penalties), smooth mean
-    /// (`threshold ~ s(z)` wiggliness penalties), a link-wiggle, or an active
-    /// monotone time-wiggle — keeps at least one nonzero `k_*` (the ridge-drop
+    /// (`threshold ~ s(z)` wiggliness penalties), or a link-wiggle — keeps at
+    /// least one nonzero `k_*` (the ridge-drop
     /// predicate excludes any block carrying a `nullspace_dim > 0` smoothing
     /// penalty) and so does NOT match here, keeping the full coupled exact-joint
     /// path unchanged.
@@ -47,15 +46,14 @@ impl PreparedSurvivalLocationScaleModel {
             && self.k_log_sigma == 0
             && self.k_wiggle == 0
             && self.family.x_link_wiggle.is_none()
-            && self.family.time_wiggle_ncols == 0
     }
 
     /// The time axis this preparation fits, which saved replay must reproduce.
     ///
     /// The warp is removed and `−log t` rides the σ-scaled location channel
     /// exactly when the family carries the #892 location log-time offset. That
-    /// collapse needs only a constant scale and no time wiggle, so it also
-    /// happens beside a penalized threshold (`~ s(x)`, a Duchon smooth), where
+    /// collapse needs only a constant scale, so it also happens beside a
+    /// penalized threshold (`~ s(x)`, a Duchon smooth), where
     /// [`Self::is_reduced_parametric_aft`] is false. Reading the smoothing
     /// layout instead recorded such fits as `MonotoneWarp`, and their predicted
     /// survival lost its whole time dependence.
@@ -108,7 +106,6 @@ pub(crate) fn validate_survival_location_scale_spec(
     spec: &SurvivalLocationScaleSpec,
 ) -> Result<(), SurvivalLocationScaleError> {
     let n = spec.event_target.len();
-    let monotone_time_wiggle_ncols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
     match &spec.inverse_link {
         InverseLink::Standard(
             link @ (StandardLink::Log
@@ -150,39 +147,9 @@ pub(crate) fn validate_survival_location_scale_spec(
             ),
         });
     }
-    validate_time_block(
-        n,
-        &spec.time_block,
-        spec.derivative_guard,
-        monotone_time_wiggle_ncols,
-    )?;
+    validate_time_block(n, &spec.time_block, spec.derivative_guard)?;
     validate_cov_block_kind("threshold_block", n, &spec.threshold_block)?;
     validate_cov_block_kind("log_sigma_block", n, &spec.log_sigma_block)?;
-    if let Some(w) = spec.timewiggle_block.as_ref() {
-        if w.ncols == 0 {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: "timewiggle_block must have at least one coefficient".to_string(),
-            });
-        }
-        if w.ncols >= spec.time_block.design_exit.ncols() {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: format!(
-                    "timewiggle_block.ncols must be smaller than time_block columns: wiggle={}, total={}",
-                    w.ncols,
-                    spec.time_block.design_exit.ncols()
-                ),
-            });
-        }
-        if w.knots.len() < 2 * (w.degree + 1) {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: format!(
-                    "timewiggle_block knot vector is too short for degree {}: got {} knots",
-                    w.degree,
-                    w.knots.len()
-                ),
-            });
-        }
-    }
     if let Some(w) = spec.linkwiggle_block.as_ref() {
         validatewiggle_block(n, w)?;
     }
@@ -227,18 +194,16 @@ pub(crate) fn prepare_survival_location_scale_model(
 ) -> Result<PreparedSurvivalLocationScaleModel, SurvivalLocationScaleError> {
     validate_survival_location_scale_spec(spec)?;
     let n = spec.event_target.len();
-    let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
     // Constant-scale AFT regime: a single global σ identifies the time baseline
     // only through its affine `1 + log t` transform (the parametric AFT), so the
     // flexible I-spline time-warp's non-affine deviation is statistically
-    // unidentified (issue #736/#735/#721). When there is also no monotone
-    // timewiggle reintroducing flexibility, reduce the time block to its
+    // unidentified (issue #736/#735/#721). The time block then reduces to its
     // identifiable parametric (affine null-space) rank so the inner coupled
     // exact-joint solve has no unconstrained free direction to choke on. A
     // genuinely flexible scale (`noise_formula = s(...)`, log_sigma penalties
-    // present) or an active timewiggle keeps the full monotone I-spline because
-    // the varying σ / wiggle DOES identify the non-affine baseline shape.
-    let reduce_time_to_parametric = survival_constant_scale(spec) && protected_timewiggle_cols == 0;
+    // present) keeps the full monotone I-spline because the varying σ DOES
+    // identify the non-affine baseline shape.
+    let reduce_time_to_parametric = survival_constant_scale(spec);
     // Log entry/exit times for the canonical unit-log-t warp pin (issue #892).
     // The reduced AFT warp is folded into the geometry offsets as the EXACT
     // `log t` transform built straight from the event times — `log t` value at
@@ -257,7 +222,6 @@ pub(crate) fn prepare_survival_location_scale_model(
     let mut time_prepared = prepare_identified_time_block(
         &spec.time_block,
         spec.derivative_guard,
-        protected_timewiggle_cols,
         reduce_time_to_parametric,
         log_time_entry.view(),
         log_time_exit.view(),
@@ -586,7 +550,6 @@ pub(crate) fn prepare_survival_location_scale_model(
         &spec.time_block.penalties,
         spec.time_block.design_exit.ncols(),
         survival_constant_scale(spec),
-        protected_timewiggle_cols,
         &threshold_prep.nullspace_dims,
         threshold_prep.penalties.len(),
         &log_sigma_prep.nullspace_dims,
@@ -739,9 +702,6 @@ pub(crate) fn prepare_survival_location_scale_model(
         x_time_entry: Arc::new(time_prepared.design_entry.clone()),
         x_time_exit: Arc::new(time_prepared.design_exit.clone()),
         x_time_deriv: Arc::new(time_prepared.design_derivative_exit.clone()),
-        time_wiggle_knots: spec.timewiggle_block.as_ref().map(|w| w.knots.clone()),
-        time_wiggle_degree: spec.timewiggle_block.as_ref().map(|w| w.degree),
-        time_wiggle_ncols: protected_timewiggle_cols,
         time_linear_constraints: time_prepared.linear_constraints.clone(),
         x_threshold: threshold_design,
         x_threshold_entry: threshold_entry_design,
@@ -786,7 +746,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         // Source it from `survival_time_rho_count` — the single source of truth
         // for that decision — evaluated on the SAME un-reduced inputs the outer
         // layout uses (`spec.time_block.penalties`, the original time width, the
-        // constant-scale/timewiggle regime). Deriving it here from
+        // constant-scale regime). Deriving it here from
         // `time_prepared.penalties.len()` instead made `k_time` depend on whether
         // the inner reduction branch inside `prepare_identified_time_block`
         // happened to fire and clear the projected-to-zero penalties; when that
@@ -801,7 +761,6 @@ pub(crate) fn prepare_survival_location_scale_model(
             &spec.time_block.penalties,
             spec.time_block.design_exit.ncols(),
             survival_constant_scale(spec),
-            protected_timewiggle_cols,
             &spec.time_block.design_exit.to_dense(),
             log_time_exit.view(),
         ),
@@ -1093,7 +1052,6 @@ pub(crate) fn validate_time_block(
     n: usize,
     b: &TimeBlockInput,
     derivative_guard: f64,
-    monotone_time_wiggle_ncols: usize,
 ) -> Result<(), SurvivalLocationScaleError> {
     if b.design_entry.nrows() != n
         || b.design_exit.nrows() != n
@@ -1108,13 +1066,12 @@ pub(crate) fn validate_time_block(
     if b.design_entry.ncols() != p || b.design_derivative_exit.ncols() != p {
         bail_dim_sls!("time_block design column mismatch across entry/exit/derivative");
     }
-    structural_time_coefficient_lower_bounds_with_monotone_time_wiggle(
+    structural_time_coefficient_lower_bounds(
         &b.design_entry,
         &b.design_exit,
         &b.design_derivative_exit,
         &b.derivative_offset_exit,
         derivative_guard,
-        monotone_time_wiggle_ncols,
     )?;
     if let Some(beta0) = &b.initial_beta
         && beta0.len() != p

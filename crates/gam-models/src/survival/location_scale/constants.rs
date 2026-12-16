@@ -63,6 +63,4 @@ pub(crate) const LOCATION_SCALE_GUARD_POLICY: GuardPolicy = GuardPolicy::NonNega
 
 pub(crate) const DENSE_WEIGHTED_CROSSPROD_PARALLEL_FLOP_THRESHOLD: u64 = 200_000;
 
-pub(crate) const DENSE_ROW_SCALE_PARALLEL_ELEM_THRESHOLD: usize = 100_000;
-
 pub(crate) const DENSE_ROW_CHUNKS_PER_THREAD: usize = 4;

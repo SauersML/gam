@@ -540,9 +540,6 @@ fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
         x_time_entry: Arc::new(array![[1.0], [1.0], [1.0]]),
         x_time_exit: Arc::new(array![[1.2], [0.9], [1.4]]),
         x_time_deriv: Arc::new(array![[1.0], [1.0], [1.0]]),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         time_linear_constraints: lower_bound_constraints(&array![0.0]),
         x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
             [1.0],
@@ -1299,9 +1296,6 @@ fn survival_ls_default_guard_unit_family() -> SurvivalLocationScaleFamily {
         x_time_entry: Arc::new(array![[1.0]]),
         x_time_exit: Arc::new(array![[1.0]]),
         x_time_deriv: Arc::new(array![[1.0]]),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         time_linear_constraints: lower_bound_constraints(&array![0.0]),
         x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
             1.0
@@ -1418,9 +1412,6 @@ fn survival_ls_joint_oracle_family(
         x_time_entry: Arc::new(col(0)),
         x_time_exit: Arc::new(col(1)),
         x_time_deriv: Arc::new(col(2)),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         time_linear_constraints: lower_bound_constraints(&array![0.0]),
         x_threshold: dense(3),
         x_threshold_entry: Some(dense(4)),
@@ -2520,19 +2511,6 @@ fn weighted_crossprod_dense_falls_back_when_row_scaled_product_would_overflow() 
 }
 
 #[test]
-fn scale_dense_rows_saturates_without_nan_when_coefficients_are_huge() {
-    let mat = array![[1.0e200], [2.0e-200]];
-    let coeffs = array![1.0e200, 1.0e200];
-
-    let scaled = scale_dense_rows(&mat, &coeffs)
-        .expect("row scaling should saturate overflow instead of producing NaN");
-
-    assert!(scaled.iter().all(|value| value.is_finite()));
-    assert!(scaled[[0, 0]] > 1.0e300);
-    assert!((scaled[[1, 0]] - 2.0).abs() <= 1e-12);
-}
-
-#[test]
 fn dense_row_weighting_refuses_non_finite_row_weights() {
     // #3650: a NaN row weight used to drop the row (NaN -> 0) and an infinite
     // one to report the finite f64::MAX; both are numerical failures.
@@ -2544,15 +2522,6 @@ fn dense_row_weighting_refuses_non_finite_row_weights() {
         assert!(
             crossprod.as_ref().is_err_and(|err| err.contains("row 1")),
             "weight {bad}: {crossprod:?}"
-        );
-        let scaled = scale_dense_rows(&design, &weights);
-        assert!(
-            matches!(
-                scaled,
-                Err(SurvivalLocationScaleError::NumericalFailure { ref reason })
-                    if reason.contains("row 1")
-            ),
-            "coefficient {bad}: {scaled:?}"
         );
     }
     // A zero weight still drops its row exactly.
@@ -3527,7 +3496,6 @@ fn heart_failure_full_fit_structural_time_coefficients() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -3613,9 +3581,6 @@ fn heart_failure_structural_time_small() {
         x_time_entry: Arc::new(x_entry),
         x_time_exit: Arc::new(x_exit.clone()),
         x_time_deriv: Arc::new(x_deriv.clone()),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         time_linear_constraints: lower_bound_constraints(&array![0.0, 0.0]),
         x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             Array2::ones((n, 1)),
@@ -3745,9 +3710,6 @@ fn evaluate_survival_location_scale_rejects_non_finite_d_eta_dt() {
         x_time_entry: Arc::new(Array2::zeros((n, 1))),
         x_time_exit: Arc::new(Array2::ones((n, 1))),
         x_time_deriv: Arc::new(Array2::ones((n, 1))),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         time_linear_constraints: lower_bound_constraints(&array![0.0]),
         x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             Array2::ones((n, 1)),
@@ -5417,7 +5379,6 @@ fn reduced_parametric_aft_converges_and_recovers_lognormal_mle_2112() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -5570,7 +5531,6 @@ fn reduced_aft_lognormal_spec(
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -7253,9 +7213,6 @@ pub(crate) fn near_wall_wiggle_coordinate_keeps_cross_covariance_in_moments_2390
     let input = SurvivalLocationScalePredictInput {
         x_time_exit: array![[1.0, 0.5]],
         eta_time_offset_exit: array![0.2],
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             x_threshold_dense.clone(),
         )),
@@ -7408,9 +7365,6 @@ fn nested_response_moment_rule_reproduces_the_scalar_gaussian_law_2446() {
     let input = SurvivalLocationScalePredictInput {
         x_time_exit: array![[1.0, 0.5]],
         eta_time_offset_exit,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
         x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             x_threshold_dense.clone(),
         )),
@@ -7685,83 +7639,6 @@ fn a_row_entering_at_the_origin_carries_no_entry_factor_2695() {
             !on,
             "row {row}: entry stack {entry_stack:?} with entry_active={on}"
         );
-    }
-}
-
-/// The time wiggle bends the time transform, so the Hessian has the score times
-/// that bend's own second derivative besides the products of the warped designs.
-#[test]
-fn the_time_wiggle_hessian_is_the_derivative_of_the_gradient() {
-    use crate::custom_family::CustomFamily;
-
-    let seed = Array1::linspace(-2.0, 3.0, 40);
-    let knots = gam_terms::basis::initializewiggle_knots_from_seed(seed.view(), 3, 2)
-        .expect("time wiggle knots");
-    let width = monotone_wiggle_basis_with_derivative_order(seed.view(), &knots, 3, 0)
-        .expect("time wiggle basis")
-        .ncols();
-    let base = survival_exact_newton_test_family();
-    let n = base.n;
-    // The wiggle's columns are placeholders: its design depends on the base transform.
-    let widened = |design: &Array2<f64>| {
-        let mut widened = Array2::<f64>::zeros((n, 1 + width));
-        widened.column_mut(0).assign(&design.column(0));
-        Arc::new(widened)
-    };
-    let family = SurvivalLocationScaleFamily {
-        x_time_entry: widened(&base.x_time_entry),
-        x_time_exit: widened(&base.x_time_exit),
-        x_time_deriv: widened(&base.x_time_deriv),
-        time_linear_constraints: None,
-        time_wiggle_knots: Some(knots),
-        time_wiggle_degree: Some(3),
-        time_wiggle_ncols: width,
-        jeffreys_armed: false,
-        ..base.clone()
-    };
-    let total = 3 + width;
-    let beta = Array1::from_shape_fn(total, |j| match j {
-        0 => 0.9,
-        j if j <= width => 0.15 + 0.05 * j as f64,
-        j if j == width + 1 => 0.35,
-        _ => -0.4,
-    });
-    let states = |beta: &Array1<f64>| {
-        let mut states =
-            survival_exact_newton_test_states(&base, beta[0], beta[width + 1], beta[width + 2]);
-        states[0].beta = beta.slice(s![..=width]).to_owned();
-        states
-    };
-    let gradient = |beta: &Array1<f64>| -> Array1<f64> {
-        let (_, blocks) = family
-            .evaluate_log_likelihood_and_block_gradients(&states(beta))
-            .expect("gradient");
-        blocks.iter().flat_map(|block| block.iter().map(|&g| -g)).collect()
-    };
-    let hessian = family
-        .exact_newton_joint_hessian(&states(&beta))
-        .expect("joint Hessian")
-        .expect("joint Hessian present");
-    let h = 1e-3;
-    let central = |j: usize, h: f64| {
-        let shifted = |step: f64| {
-            let mut shifted = beta.clone();
-            shifted[j] += step;
-            gradient(&shifted)
-        };
-        (shifted(h) - shifted(-h)) / (2.0 * h)
-    };
-    let scale = hessian.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
-    for j in 0..total {
-        let want = (central(j, 0.5 * h) * 4.0 - central(j, h)) / 3.0;
-        for i in 0..total {
-            assert!(
-                (hessian[[i, j]] - want[i]).abs() <= 1e-7 * scale,
-                "Hessian entry ({i}, {j}) is {:.9e}, the gradient's derivative {:.9e}",
-                hessian[[i, j]],
-                want[i]
-            );
-        }
     }
 }
 

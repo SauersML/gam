@@ -13,8 +13,8 @@
 //! - `row_kernel`       — the exact-Newton per-row likelihood kernel, the
 //!                          `RowKernel<9>` adapter, joint-quantity collection, and the
 //!                          ratio / log-pdf / survival-derivative math.
-//! - `wiggle_geometry`  — dynamic (link/time-wiggle) geometry assembly.
-//! - `dense_linalg`     — weighted cross-product, row-scaling, and block-assignment
+//! - `wiggle_geometry`  — dynamic (link-wiggle) geometry assembly.
+//! - `dense_linalg`     — weighted cross-product and block-assignment
 //!                          dense linear-algebra helpers.
 //! - `covariate_blocks` — covariate-block preparation, time-varying tensor designs,
 //!                          and the spatial-ψ transform.
@@ -109,8 +109,8 @@ mod numeric_guards;
 // can reach them through `use super::*` exactly as the pre-split single
 // namespace did. The primitives themselves are `pub(super)` in `numeric_guards`.
 pub(in crate::survival::location_scale) use numeric_guards::{
-    compensated_difference, require_finite_row_weights, safe_hadamard_product, safe_product,
-    safe_product3, safe_sum2, softplus,
+    compensated_difference, require_finite_row_weights, safe_product, safe_product3, safe_sum2,
+    softplus,
 };
 
 mod baseline_theta;

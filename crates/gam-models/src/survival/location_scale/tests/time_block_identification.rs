@@ -422,7 +422,6 @@ fn identified_time_block_preserves_input_designs() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         false,
         array![-1.0_f64, -0.5, 0.0].view(),
         array![0.0_f64, 0.5, 1.0].view(),
@@ -454,7 +453,6 @@ fn identified_time_block_preserves_expected_nullspace_dimension() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         false,
         array![-1.0_f64, -0.5, 0.0].view(),
         array![0.0_f64, 0.5, 1.0].view(),
@@ -516,7 +514,6 @@ fn identified_time_block_can_reduce_to_parametric_penalty_nullspace() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         true,
         log_time_entry.view(),
         log_time_exit.view(),
@@ -591,7 +588,6 @@ fn pinned_time_warp_affine_lift_round_trips() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         true,
         log_time_entry.view(),
         log_time_exit.view(),
@@ -682,7 +678,6 @@ fn rank1_reduced_time_warp_removes_warp_and_flags_location_log_time() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         true,
         log_time_entry.view(),
         log_time_exit.view(),
@@ -740,7 +735,6 @@ fn identified_time_block_uses_structural_coefficient_constraints() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         false,
         array![-1.0_f64, -0.5, 0.0].view(),
         array![0.0_f64, 0.5, 1.0].view(),
@@ -760,49 +754,6 @@ fn identified_time_block_uses_structural_coefficient_constraints() {
     assert_eq!(constraints.a, array![[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     assert_eq!(constraints.b, Array1::<f64>::zeros(2));
     assert_eq!(prepared.initial_beta, Some(array![-0.5, 0.2, 0.0]));
-}
-
-#[test]
-fn identified_time_block_constrains_monotone_timewiggle_tail_coefficients() {
-    let design_derivative_exit = array![
-        [0.0, 1.0, 0.2, 0.0],
-        [0.0, 1.0, 0.3, 0.0],
-        [0.0, 1.0, 0.4, 0.0]
-    ];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(array![
-            [1.0, 0.0, 0.2, 0.0],
-            [1.0, 1.0, 0.5, 0.0],
-            [1.0, 2.0, 1.0, 0.0]
-        ]),
-        design_exit: DesignMatrix::from(array![
-            [1.0, 0.5, 0.3, 0.0],
-            [1.0, 1.5, 0.8, 0.0],
-            [1.0, 2.5, 1.4, 0.0]
-        ]),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![Array2::eye(4)],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: Some(array![-0.5, 0.2, -1.5, -2.0]),
-    };
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        1,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
-    )
-    .expect("prepare time block");
-    assert_eq!(
-        prepared.coefficient_lower_bounds,
-        Some(array![f64::NEG_INFINITY, 0.0, 0.0, 0.0])
-    );
-    assert_eq!(prepared.initial_beta, Some(array![-0.5, 0.2, 0.0, 0.0]));
 }
 
 /// #2332 regression: a genuine monotone I-spline SHAPE column whose M-spline
@@ -914,7 +865,6 @@ fn identified_time_block_rejects_offsets_below_derivative_guard() {
     let err = match prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         false,
         array![-1.0_f64, -0.5, 0.0].view(),
         array![0.0_f64, 0.5, 1.0].view(),
@@ -968,7 +918,6 @@ fn prepare_model_accepts_time_initializer_when_offset_completes_guard() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -1042,7 +991,6 @@ fn prepare_model_seeds_structural_time_initializer_when_offset_equals_guard() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -1113,7 +1061,6 @@ fn prepare_model_assigns_distinct_descending_gauge_priorities() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -1197,7 +1144,6 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        timewiggle_block: None,
         linkwiggle_block: None,
         cache_session: None,
         persistent_warm_start_store: None,
@@ -1283,7 +1229,6 @@ fn identified_time_block_degenerate_entry_preserves_full_dimension() {
     let prepared = prepare_identified_time_block(
         &time_block,
         1e-6,
-        0,
         false,
         array![-1.0_f64, -0.5, 0.0].view(),
         array![0.0_f64, 0.5, 1.0].view(),
@@ -1471,7 +1416,6 @@ fn flexible_time_block_declares_its_coordinate_cone_once_3037() {
     let prepared = prepare_identified_time_block(
         &time_block,
         guard,
-        0,
         false,
         age_entry.mapv(f64::ln).view(),
         age_exit.mapv(f64::ln).view(),

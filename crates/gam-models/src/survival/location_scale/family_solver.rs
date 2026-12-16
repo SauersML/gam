@@ -153,8 +153,7 @@ impl SurvivalLocationScaleFamily {
     ///
     /// This mirrors the static-geometry branch of the inner solver's
     /// `refresh_all_block_etas`: in the reduced constant-scale parametric-AFT
-    /// regime there is no link-wiggle and no monotone time-wiggle, so the
-    /// family geometry is static and `solver_design()`/`solver_offset()`
+    /// regime there is no link-wiggle, so the family geometry is static and `solver_design()`/`solver_offset()`
     /// (the stacked `[entry; exit; deriv]` channels) map β to η directly. Each
     /// block's β is passed through `post_update_block_beta` so the time-warp
     /// monotonicity constraints are validated exactly as the coupled path does.
@@ -839,9 +838,9 @@ impl SurvivalLocationScaleFamily {
             .and(&dynamic.inv_sigma_exit)
             .and(&dynamic.eta_ls_deriv_exit)
             .for_each(|out, &gu, &gg, &s, &lsd| *out = s * gu - lsd * gg);
-        let grad_time = dynamic.time_jac_entry.t().dot(&grad_time_eta_h0)
-            + dynamic.time_jac_exit.t().dot(&time_row_exit)
-            + dynamic.time_jac_deriv.t().dot(&grad_time_eta_d);
+        let grad_time = self.x_time_entry.t().dot(&grad_time_eta_h0)
+            + self.x_time_exit.t().dot(&time_row_exit)
+            + self.x_time_deriv.t().dot(&grad_time_eta_d);
 
         // #2342: stable combined index-derivative sum `S1 = d1_q0 + d1_q1` for
         // the far-tail rows whose entry (`d1_q0 = w·A′(u0)`) and exit
@@ -1353,7 +1352,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
                     "time_transform" => 0,
                     "threshold" => 1,
                     "log_sigma" => 2,
-                    // The link-wiggle / time-wiggle corrections perturb the
+                    // The link-wiggle corrections perturb the
                     // time/location-side inverse link; anchor them on the time
                     // channel.
                     _ => 0,
@@ -2200,9 +2199,6 @@ mod post_update_roundoff_floor_symmetry_2722_tests {
             x_time_entry: Arc::new(array![[1.0], [1.0], [1.0]]),
             x_time_exit: Arc::new(array![[1.2], [0.9], [1.4]]),
             x_time_deriv: Arc::new(array![[1.0], [1.0], [1.0]]),
-            time_wiggle_knots: None,
-            time_wiggle_degree: None,
-            time_wiggle_ncols: 0,
             time_linear_constraints: lower_bound_constraints(&array![0.0]),
             x_threshold: dense(array![[1.0], [0.4], [-0.6]]),
             x_threshold_entry: None,

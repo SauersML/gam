@@ -245,18 +245,13 @@ impl SurvivalLocationScaleFamily {
 
     /// The designs of the nine primaries. A tied entry channel has none, and
     /// neither has the rate of a block that does not vary with time.
-    fn primary_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        policy: &ResourcePolicy,
-    ) -> Result<Vec<ChannelDesign>, String> {
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let time = [dynamic.time_jac_entry, dynamic.time_jac_exit, dynamic.time_jac_deriv];
+    fn primary_designs(&self, policy: &ResourcePolicy) -> Result<Vec<ChannelDesign>, String> {
+        let time = [&self.x_time_entry, &self.x_time_exit, &self.x_time_deriv];
         let mut designs: Vec<ChannelDesign> = time
             .into_iter()
             .enumerate()
             .map(|(copy, design)| ChannelDesign {
-                design: Arc::new(design),
+                design: Arc::clone(design),
                 block: Self::BLOCK_TIME,
                 copy,
                 copies: 3,
@@ -295,11 +290,11 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
 
     fn channel_designs(
         &self,
-        block_states: &[ParameterBlockState],
+        _: &[ParameterBlockState],
         _: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.primary_designs(block_states, policy)
+        self.primary_designs(policy)
     }
 
     fn likelihood_rows(
@@ -334,11 +329,11 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
 
     fn channel_designs(
         &self,
-        block_states: &[ParameterBlockState],
+        _: &[ParameterBlockState],
         _: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.primary_designs(block_states, policy)
+        self.primary_designs(policy)
     }
 
     /// The rows are as deep for one direction as for two.
