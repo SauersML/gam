@@ -248,33 +248,6 @@ fn materialized_survival_time_basis_carries_the_left_truncated_anchor_2470() {
     );
 }
 
-/// A left-truncated `Surv(...)` fixture whose earliest entry (0.5) and median
-/// exit (3.0) are far apart, so which anchor a path chose is unambiguous.
-fn left_truncated_survival_dataset() -> gam_data::EncodedDataset {
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("left_truncated_anchor_2631.csv");
-    fs::write(
-        &data_path,
-        "entry,exit,event,x\n\
-         0.5,1.0,1,-0.8\n\
-         0.5,2.0,0,0.4\n\
-         0.5,3.0,1,-0.2\n\
-         0.5,4.0,1,0.7\n\
-         0.5,5.0,0,0.1\n",
-    )
-    .expect("write left-truncated csv");
-    load_dataset_projected(
-        &data_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-        ],
-    )
-    .expect("load left-truncated dataset")
-}
-
 /// An absent `warm_start_from` leaves every custom-family request without a cache
 /// session, so the default fit is unchanged.
 #[test]

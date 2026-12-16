@@ -1,7 +1,7 @@
 use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
     BlockRole, CliError, CliFirthValidation,
-    FittedFamily, LikelihoodSpec, LinkChoice, LinkMode,
+    FittedFamily, LikelihoodSpec, LinkChoice,
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     SurvivalLikelihoodMode, build_survival_time_basis,
     compact_fit_result_for_batch,

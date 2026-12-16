@@ -399,7 +399,6 @@ fn resolve_training_time_basis(
         SurvivalLikelihoodMode::LocationScale,
         train_entry,
         train_exit,
-        None,
     )
     .expect("survival time anchor");
     let anchor_row =
