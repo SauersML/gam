@@ -141,6 +141,7 @@ pub(crate) fn time_derivative_guard_constraints(
         derivative_guard,
         MARGINAL_SLOPE_GUARD_POLICY,
     )
+    .map(|guard| guard.map(|rows| rows.constraints))
     .map_err(map_guard_constraint_failure)
 }
 
