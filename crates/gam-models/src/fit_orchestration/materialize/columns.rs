@@ -42,7 +42,9 @@ pub fn fit_required_columns(
     parsed: &ParsedFormula,
     config: &FitConfig,
 ) -> Result<BTreeSet<String>, WorkflowError> {
-    use gam_terms::inference::formula_dsl::{parse_formula, parse_matching_auxiliary_formula};
+    use gam_terms::inference::formula_dsl::{
+        formula_with_response, parse_formula, parse_matching_auxiliary_formula,
+    };
     let mut required = formula_columns(parsed)?;
     if let Some(noise_formula) = config.noise_formula.as_deref() {
         let (_, parsed_noise) =
@@ -60,10 +62,10 @@ pub fn fit_required_columns(
     required.extend(config.offset_column.iter().cloned());
     required.extend(config.noise_offset_column.iter().cloned());
     if let Some(stage1) = config.ctn_stage1.as_ref() {
-        let parsed_stage1 = parse_formula(&format!(
-            "{} ~ {}",
-            stage1.response_column, stage1.covariate_formula_rhs
-        ))?;
+        let parsed_stage1 = parse_formula(&formula_with_response(
+            &stage1.response_column,
+            &stage1.covariate_formula_rhs,
+        )?)?;
         required.extend(formula_columns(&parsed_stage1)?);
         required.extend(stage1.weight_column.iter().cloned());
         required.extend(stage1.offset_column.iter().cloned());

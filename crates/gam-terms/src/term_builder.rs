@@ -102,9 +102,6 @@ pub enum TermBuilderError {
     /// Input data is degenerate for the requested term (constant column,
     /// non-finite categorical entries, ...).
     DegenerateData { reason: String },
-    /// Term-collection-stage formula error — a node that the caller was
-    /// supposed to resolve upstream reached the builder.
-    MalformedFormula { reason: String },
     /// A term that needs a numeric coordinate (`s(...)`, `te(...)`, the
     /// continuous operand of `fs`/`sz`, an explicit `linear(...)`) names a
     /// categorical column. Fitting it would smooth over the arbitrary level
@@ -143,8 +140,7 @@ impl std::fmt::Display for TermBuilderError {
             | TermBuilderError::IncompatibleConfig { reason }
             | TermBuilderError::InvalidOption { reason }
             | TermBuilderError::UnsupportedFeature { reason }
-            | TermBuilderError::DegenerateData { reason }
-            | TermBuilderError::MalformedFormula { reason } => f.write_str(reason),
+            | TermBuilderError::DegenerateData { reason } => f.write_str(reason),
             TermBuilderError::Data(source) => std::fmt::Display::fmt(source, f),
             TermBuilderError::CategoricalCoordinate {
                 term,
@@ -265,7 +261,6 @@ impl TermBuilderError {
             | Self::IncompatibleConfig { .. }
             | Self::InvalidOption { .. }
             | Self::UnsupportedFeature { .. }
-            | Self::MalformedFormula { .. }
             | Self::CategoricalCoordinate { .. } => ErrorCategory::Formula,
             Self::DegenerateData { .. } => ErrorCategory::Data,
             // The column-kind table disagreeing with the column map it was
@@ -285,7 +280,6 @@ impl TermBuilderError {
             Self::InvalidOption { .. } => "TermBuilderError::InvalidOption",
             Self::UnsupportedFeature { .. } => "TermBuilderError::UnsupportedFeature",
             Self::DegenerateData { .. } => "TermBuilderError::DegenerateData",
-            Self::MalformedFormula { .. } => "TermBuilderError::MalformedFormula",
             Self::CategoricalCoordinate { .. } => "TermBuilderError::CategoricalCoordinate",
             Self::Data(source) => source.variant_name(),
         }
@@ -331,12 +325,6 @@ impl TermBuilderError {
     #[inline]
     fn degenerate_data(reason: impl Into<String>) -> Self {
         TermBuilderError::DegenerateData {
-            reason: reason.into(),
-        }
-    }
-    #[inline]
-    fn malformed_formula(reason: impl Into<String>) -> Self {
-        TermBuilderError::MalformedFormula {
             reason: reason.into(),
         }
     }
@@ -898,20 +886,9 @@ pub fn build_termspec(
                     });
                 }
             }
-            ParsedTerm::LinkWiggle { .. }
-            | ParsedTerm::TimeWiggle { .. }
-            | ParsedTerm::LinkConfig { .. }
-            | ParsedTerm::SurvivalConfig { .. } => {
-                // Consumed at formula level, not design terms.
-            }
             ParsedTerm::NoIntercept => {
                 // Model-level switch, resolved into `spec.level` below once
                 // every term is known.
-            }
-            ParsedTerm::SlopeSurface { .. } => {
-                return Err(TermBuilderError::malformed_formula(
-                    "slope(...) declarations must be resolved by the marginal-slope formula path before building a term spec",
-                ));
             }
             ParsedTerm::Interaction {
                 vars,

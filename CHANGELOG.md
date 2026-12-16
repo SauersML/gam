@@ -39,6 +39,15 @@
   fits that row, so its smooth keeps no coefficient. The fit was refused with "the balanced metric
   on the kept span has eigenvalue 0".
 
+- **A formula says what is wrong with it, and nothing written in it is ignored.** A syntax error
+  named grammar rules; it now names what is missing and shows what to write. Text that was accepted
+  and dropped is refused: `s(g, bs="re", by=x)` fitted a random intercept and lost `x` (write
+  `s(x, g, bs="re")`), a repeated option kept its last value, and unknown options of `link()` and
+  `survmodel()`, named arguments of `Surv()` and a `bs=` that contradicts `fs()` or `sz()` were
+  never read. `s(log(x))` is refused where it is written, not as a missing column named `log(x)`.
+  A response in backticks works with `.`, `noise_formula`, `slope_formula` and `ctn_stage1`, and
+  `.` quotes a column name that needs it.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

@@ -4552,7 +4552,7 @@ fn parse_linkwiggle_rejects_unknown_options() {
         .expect_err("unknown linkwiggle options should be rejected");
     assert!(
         err.to_string()
-            .contains("linkwiggle() does not support option(s) knots")
+            .contains("linkwiggle() does not accept option `knots`")
     );
 }
 
@@ -4687,7 +4687,7 @@ fn parse_timewiggle_rejects_unknown_options() {
         .expect_err("unknown timewiggle options should be rejected");
     assert!(
         err.to_string()
-            .contains("timewiggle() does not support option(s) knots")
+            .contains("timewiggle() does not accept option `knots`")
     );
 }
 
@@ -8083,19 +8083,6 @@ fn saved_linkwiggle_derivative_matches_exact_constrained_basis_chain_rule() {
             expected[i]
         );
     }
-}
-
-#[test]
-fn parse_formula_allows_nested_expression_arguments_in_smooth_calls() {
-    let parsed = parse_formula("y ~ s(log(x + 1), bs=duchon, centers=12, power=0, order=1)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
-    let ParsedTerm::Smooth { vars, options, .. } = &parsed.terms[0] else {
-        panic!("expected smooth term");
-    };
-    assert_eq!(vars, &vec!["log(x + 1)".to_string()]);
-    assert_eq!(options.get("bs").map(String::as_str), Some("duchon"));
-    assert_eq!(options.get("power").map(String::as_str), Some("0"));
-    assert_eq!(options.get("order").map(String::as_str), Some("1"));
 }
 
 #[test]

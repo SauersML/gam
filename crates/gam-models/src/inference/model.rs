@@ -23,8 +23,9 @@ use gam_solve::estimate::{BlockRole, FittedLinkState, UnifiedFitResult};
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec};
 use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::{
-    inverse_link_supports_joint_wiggle, joint_wiggle_unsupported_link_message, parse_formula,
-    parse_surv_interval_response, parse_surv_response, parsed_term_column_names,
+    formula_with_response, inverse_link_supports_joint_wiggle,
+    joint_wiggle_unsupported_link_message, parse_formula, parse_surv_interval_response,
+    parse_surv_response, parsed_term_column_names,
 };
 use gam_terms::smooth::TermCollectionSpec;
 // The data-schema value types live in the `gam-data` foundation crate; they
@@ -3935,7 +3936,7 @@ impl FittedModel {
         let formula = if trimmed.contains('~') {
             trimmed.to_string()
         } else {
-            format!("{response} ~ {trimmed}")
+            formula_with_response(response, trimmed)?
         };
         let parsed = parse_formula(formula.as_str()).map_err(|e| e.to_string())?;
         parsed_term_column_names(&parsed.terms, required);

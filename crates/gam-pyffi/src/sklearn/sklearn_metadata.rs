@@ -9,17 +9,16 @@
 
 use gam::solver::fit_orchestration::formula_columns;
 use gam::terms::inference::formula_dsl::{
-    AUTOMATIC_REST_TERM, formula_response_column, parse_formula,
+    AUTOMATIC_REST_TERM, FormulaDslError, formula_response_column, formula_with_response,
+    parse_formula,
 };
 use pyo3::prelude::*;
 
 use crate::py_value_error;
 
-pub(crate) fn sklearn_resolved_formula(formula: &str, target_name: &str) -> String {
-    match formula.split_once('~') {
-        Some((_lhs, rhs)) => format!("{target_name} ~ {}", rhs.trim()),
-        None => format!("{target_name} ~ {}", formula.trim()),
-    }
+fn sklearn_resolved_formula(formula: &str, target_name: &str) -> Result<String, FormulaDslError> {
+    let terms = formula.split_once('~').map_or(formula, |(_, terms)| terms);
+    formula_with_response(target_name, terms.trim())
 }
 
 /// First name of the form `sample_weight`, `sample_weight_1`, ... that is
@@ -96,6 +95,7 @@ pub(crate) fn sklearn_fit_metadata(
 
     let fit_formula = if has_external_target || has_target_column {
         sklearn_resolved_formula(formula, &target_name)
+            .map_err(|error| py_value_error(error.to_string()))?
     } else {
         formula.to_string()
     };

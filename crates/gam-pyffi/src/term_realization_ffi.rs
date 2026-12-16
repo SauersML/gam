@@ -144,11 +144,8 @@ fn realize_smooth_term(
         .collect();
 
     let formula = format!("{RESPONSE_COLUMN} ~ {term}");
-    // `FormulaDslError` carries no `Display`, so the debug form is the error's
-    // own text rather than a paraphrase of it.
-    let parsed = parse_formula(&formula).map_err(|error| {
-        format!("smooth_term_realized_penalties: formula {formula:?}: {error:?}")
-    })?;
+    let parsed = parse_formula(&formula)
+        .map_err(|error| format!("smooth_term_realized_penalties: formula {formula:?}: {error}"))?;
     let mut notes: Vec<String> = Vec::new();
     let mut spec = build_termspec(&parsed.terms, &data, &column_map, &mut notes)
         .map_err(|error| format!("smooth_term_realized_penalties: {error}"))?;
