@@ -10,6 +10,7 @@ from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 
+from ._matplotlib import pyplot
 from .errors import FormulaError
 from ._partial_effect import PartialEffect
 
@@ -29,8 +30,7 @@ def plot_terms(
     n_points: int,
     axes: Any | None,
 ) -> list[Any]:
-    import matplotlib.pyplot as plt
-
+    plt = pyplot()
     if terms is None:
         names = [block.name for block in model.term_blocks if block.kind != "intercept"]
     elif isinstance(terms, str):

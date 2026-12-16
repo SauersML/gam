@@ -75,9 +75,13 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
             format_significant,
         ),
     );
+    let score = criterion_row(summary.reml_score, summary.raw_reml_score, format_significant);
     line(
         "REML score",
-        criterion_row(summary.reml_score, summary.raw_reml_score, format_significant),
+        match summary.reml_score_unavailable {
+            Some(reason) if summary.raw_reml_score.is_some() => format!("{score} ({reason})"),
+            _ => score,
+        },
     );
     line(
         "Log-likelihood",
@@ -397,10 +401,8 @@ mod tests {
             reml_score: Some(81.75),
             raw_reml_score: Some(80.5),
             reml_score_unavailable: None,
-            null_space_logdet: None,
             null_dim: None,
             edf_total: Some(6.875),
-            edf_rank_bound: Vec::new(),
             information_criteria: SummaryInformationCriteria {
                 aic_conditional: Some(155.5),
                 edf_corrected: Some(7.75),

@@ -983,6 +983,88 @@ pub(crate) fn weighted_fused_kernel_coalesced_same_span_pair_beats_naive() {
     assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0);
 }
 
+/// Three groups of modes: 20 under a penalty of 1e12, 279 under one of 8, and one that the second
+/// penalty holds at 8e-4 only. The assembled `Σ λ_k S_k` rounds the last one away. The criterion's
+/// `log|S|₊` counts it, so the gradient has to count it as well: it was ½ too high, and a search
+/// could not end where the criterion is flat.
+#[test]
+fn a_mode_lost_in_the_assembled_penalty_stays_in_the_smoothing_gradient() {
+    let p = 300usize;
+    let rho = [12.0 * std::f64::consts::LN_10, 8.0_f64.ln()];
+    let lambdas = rho.map(f64::exp);
+    let direction = Array1::from_shape_fn(p, |i| (1.0 + i as f64).sqrt());
+    let turn = Array2::<f64>::eye(p)
+        - Array2::from_shape_fn((p, p), |(i, j)| {
+            2.0 * direction[i] * direction[j] / direction.dot(&direction)
+        });
+    let first = turn.slice(ndarray::s![..20, ..]).to_owned();
+    let mut second = turn.slice(ndarray::s![20.., ..]).to_owned();
+    second.row_mut(279).mapv_inplace(|v| 1e-2 * v);
+    let assembled = first.t().dot(&first) * lambdas[0] + second.t().dot(&second) * lambdas[1];
+    let lossy = super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(
+        assembled.clone(),
+        None,
+    )
+    .expect("the assembled penalty");
+    assert_eq!(lossy.rank(), p - 1, "the assembled penalty has to lose the weak mode");
+
+    let solution = InnerSolution {
+        cone_normalizer: None,
+        log_likelihood: -5.0,
+        penalty_quadratic: 0.0,
+        hessian_op: Arc::new(
+            DenseSpectralOperator::from_symmetric(&(assembled + Array2::<f64>::eye(p)))
+                .expect("a positive definite Hessian"),
+        ),
+        mode_response_op: None,
+        beta: Array1::zeros(p),
+        penalty_coords: vec![
+            PenaltyCoordinate::from_dense_root(first),
+            PenaltyCoordinate::from_dense_root(second),
+        ],
+        penalty_logdet: PenaltyLogdetDerivs {
+            value: 20.0 * rho[0] + 280.0 * rho[1] + 1e-4_f64.ln(),
+            first: array![20.0, 280.0],
+            second: None,
+        },
+        deriv_provider: Box::new(GaussianDerivatives),
+        firth: None,
+        hessian_logdet_correction: 0.0,
+        penalty_subspace_trace: None,
+        rho_curvature_scale: 1.0,
+        rho_prior: gam_problem::RhoPrior::Flat,
+        n_observations: 1000,
+        nullspace_dim: 0.0,
+        gaussian_weight_log_sum_half: 0.0,
+        dp_floor_scale: 1.0,
+        dispersion: DispersionHandling::ProfiledGaussian,
+        ext_coords: Vec::new(),
+        ext_coord_pair_fn: None,
+        rho_ext_pair_fn: None,
+        fixed_drift_deriv: None,
+        contracted_psi_second_order: None,
+        barrier_config: None,
+        kkt_residual: None,
+        active_constraints: None,
+    };
+    let gradient = reml_laml_evaluate(&solution, &rho, EvalMode::ValueAndGradient, None)
+        .expect("the criterion")
+        .gradient
+        .expect("its gradient");
+    let share = |penalty: f64| penalty / (penalty + 1.0);
+    let expected = [
+        10.0 * (share(lambdas[0]) - 1.0),
+        0.5 * (279.0 * share(lambdas[1]) + share(1e-4 * lambdas[1]) - 280.0),
+    ];
+    // The assembled Hessian itself moves the second one by a few thousandths.
+    for (found, expected) in gradient.iter().zip(expected) {
+        assert!(
+            (found - expected).abs() < 0.05,
+            "the smoothing gradient is {gradient:?}, not {expected}"
+        );
+    }
+}
+
 // ─── #2354: fused rank-deficient logdet-gradient matches a central difference
 // of the HardPseudo cost across a masked null space ───
 //
@@ -8653,8 +8735,7 @@ fn barrier_recognizes_a_box_row_that_carries_a_unit_entry() {
 fn barrier_recognizes_a_column_conditioned_box_row_2705() {
     // The production path: the SAME row, pushed through the SAME transform the
     // optimizer applies. `x` on an even grid over [-1, 1] has population mean 0
-    // and std 1/sqrt(3), which is the fixture in
-    // `tests/regressions/misc/linear_box_constraint_violated_by_internal_scaling.rs`.
+    // and std 1/sqrt(3).
     let scale = (1.0_f64 / 3.0).sqrt();
     let conditioning = crate::estimate::penalty::ParametricColumnConditioning {
         intercept_idx: Some(0),
@@ -9215,6 +9296,8 @@ struct ConeFaceSwitchFixture {
     /// truncates the objective's own posterior; at profiled dispersion it truncates `N(·, φ̂M⁻¹)`
     /// and `φ̂` moves with ρ (gam#3234).
     profiled: bool,
+    /// `c` of the further summand `−½c(a₀ᵀβ − b₀)²` of the objective, on the first row.
+    dent: f64,
 }
 
 impl ConeFaceSwitchFixture {
@@ -9243,7 +9326,21 @@ impl ConeFaceSwitchFixture {
             bounds,
             switch,
             profiled: false,
+            dent: 0.0,
         }
+    }
+
+    /// The first row binds, one posterior standard deviation from the free mode, and the
+    /// objective curves down across it. The further summand and its slope vanish on the row's
+    /// face, so the mode and its multiplier `μ = 1/sd` stay. The curvature across the row falls
+    /// from `1/sd²` to `−2μ²`, which the term lifts (gam#3173).
+    fn dented(profiled: bool) -> Self {
+        let mut fixture = Self { profiled, ..Self::new() };
+        let row = fixture.rows.row(0).to_owned();
+        let variance = row.dot(&fixture.factor(&fixture.switch).solve(&row));
+        fixture.bounds[0] += variance.sqrt();
+        fixture.dent = 3.0 / variance;
+        fixture
     }
 
     /// The same fixture with the Gaussian scale profiled out.
@@ -9354,12 +9451,20 @@ impl ConeFaceSwitchFixture {
                 constraint_motion: None,
                 profiled_scale,
             };
-            let precision = self.precision(rho);
+            let first = self.rows.slice(ndarray::s![0..1, ..]);
+            let precision = self.precision(rho) - &(first.t().dot(&first) * self.dent);
             let (term, lambda) = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
                 .unwrap_or_else(|refusal| {
                     panic!("the fixture's constrained mode prices its term at {rho:?}: {refusal}")
                 });
-            solution.mode_response_op = Some(Arc::clone(&solution.hessian_op));
+            assert_eq!(
+                term.laplace.pair_loads().ncols() > 1,
+                self.dent > 0.0,
+                "the term lifts a curvature exactly where the objective curves down, at {rho:?}"
+            );
+            solution.mode_response_op = Some(Arc::new(
+                DenseSpectralOperator::from_symmetric(&precision).expect("a finite precision"),
+            ));
             solution.hessian_op = Arc::new(
                 DenseSpectralOperator::from_symmetric_with_mode(
                     &lambda,
@@ -9398,6 +9503,16 @@ impl ConeFaceSwitchFixture {
         moved[coordinate] += step;
         moved
     }
+}
+
+/// The slope of `f` at zero from central differences at steps `h` and `h/2`, Richardson-combined,
+/// with a bar of the two estimates' disagreement plus the rounding the coarse one amplifies.
+fn richardson(f: &dyn Fn(f64) -> f64, h: f64) -> (f64, f64) {
+    let (plus, minus) = (f(h), f(-h));
+    let coarse = (plus - minus) / (2.0 * h);
+    let fine = (f(0.5 * h) - f(-0.5 * h)) / h;
+    let rounding = f64::EPSILON * (plus.abs() + minus.abs()) / h;
+    ((4.0 * fine - coarse) / 3.0, (fine - coarse).abs() + 4.0 * rounding)
 }
 
 /// gam#2765: the constrained Laplace term through the engine, next to a switch of the active set.
@@ -9440,15 +9555,6 @@ fn assert_cone_outer_derivatives_match_central_differences(fixture: ConeFaceSwit
     // The fixed-dispersion criterion is twice differentiable across the switch (the term
     // smooths the face kink); the profiled one is not (see the #3234 test).
     let hessian_crosses_the_switch = !fixture.profiled;
-    // Central differences at steps h and h/2, their Richardson combination, and a bar of the two
-    // estimates' disagreement plus the rounding of the coarse one.
-    let richardson = |f: &dyn Fn(f64) -> f64, h: f64| {
-        let (plus, minus) = (f(h), f(-h));
-        let coarse = (plus - minus) / (2.0 * h);
-        let fine = (f(0.5 * h) - f(-0.5 * h)) / h;
-        let rounding = f64::EPSILON * (plus.abs() + minus.abs()) / h;
-        ((4.0 * fine - coarse) / 3.0, (fine - coarse).abs() + 4.0 * rounding)
-    };
     let step = 1.0e-2;
     let offset = 0.25 * step;
     let switch = fixture.switch;
@@ -9564,6 +9670,43 @@ fn assert_cone_outer_derivatives_match_central_differences(fixture: ConeFaceSwit
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// gam#3173: a mode whose objective curves down across its binding row has a term of finite size,
+/// and the criterion's derivatives there are those of its value. The lift adds the second drift
+/// of the precision, read on loads of its own, to the outer Hessian.
+#[test]
+pub(crate) fn the_cone_normalizer_outer_derivatives_hold_where_a_normal_curvature_is_lifted_3173() {
+    let step = 1.0e-2;
+    for profiled in [false, true] {
+        let fixture = ConeFaceSwitchFixture::dented(profiled);
+        for point in [fixture.switch, [-0.4, 1.0]] {
+            assert_eq!(fixture.constrained_mode(&point).1, vec![0], "the first row alone binds");
+            let gradient = fixture.gradient(&point, true);
+            let hessian = fixture.hessian(&point, true);
+            for coordinate in 0..point.len() {
+                let cost = |t| fixture.cost(&fixture.displaced(&point, coordinate, t), true);
+                let (slope, bar) = richardson(&cost, step);
+                assert!(
+                    (gradient[coordinate] - slope).abs() <= bar,
+                    "profiled {profiled}, {point:?}, gradient {coordinate}: {} against {slope} \
+                     (bar {bar})",
+                    gradient[coordinate]
+                );
+                for row in 0..point.len() {
+                    let entry =
+                        |t| fixture.gradient(&fixture.displaced(&point, coordinate, t), true)[row];
+                    let (slope, bar) = richardson(&entry, step);
+                    assert!(
+                        (hessian[[row, coordinate]] - slope).abs() <= bar,
+                        "profiled {profiled}, {point:?}, hessian [{row},{coordinate}]: {} against \
+                         {slope} (bar {bar})",
+                        hessian[[row, coordinate]]
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// gam#2765 / gam#3234: across a change of the active face's DIMENSION the constrained criterion
 /// moves by what a continuous function can move over that gap, and the face determinant it
 /// replaces cannot.
@@ -9670,18 +9813,6 @@ pub(crate) fn the_profiled_constrained_criterion_is_differentiable_across_a_face
             .dot(&unit_row)
             .ln()
             .abs();
-    // Central differences at steps h and h/2, Richardson-combined, with a bar of the two
-    // estimates' disagreement plus the rounding the coarse quotient amplifies.
-    let richardson = |f: &dyn Fn(f64) -> f64, h: f64| {
-        let (plus, minus) = (f(h), f(-h));
-        let coarse = (plus - minus) / (2.0 * h);
-        let fine = (f(0.5 * h) - f(-0.5 * h)) / h;
-        let rounding = f64::EPSILON * (plus.abs() + minus.abs()) / h;
-        (
-            (4.0 * fine - coarse) / 3.0,
-            (fine - coarse).abs() + 4.0 * rounding,
-        )
-    };
     let step = 1.0e-2;
     let offset = 0.25 * step;
     let mut failures = Vec::new();

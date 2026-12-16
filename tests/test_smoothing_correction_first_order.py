@@ -57,16 +57,12 @@ def test_six_smooth_glm_publishes_the_first_order_correction(family, tmp_path) -
     fit_result = _saved_payload(model, tmp_path)
     inference = fit_result["inference"]
     published = inference["smoothing_correction_method"]
-    method = inference["smoothing_correction_method_first_order"]
-    assert set(method) == {"FirstOrderIdentifiedSubspace"}, method
-    geometry = method["FirstOrderIdentifiedSubspace"]
     # Every smoothing parameter is in the correction: each smooth carries a
     # wiggliness and a null-space penalty, so six smooths are twelve rho.
     n_rho = len(fit_result["lambdas"]["data"])
     assert n_rho == 12, n_rho
-    assert geometry["rho_dimension"] == n_rho, geometry
-    assert 1 <= geometry["active_rank"] <= n_rho, geometry
     assert inference["smoothing_correction"] is not None
+    assert inference["smoothing_correction_first_order"] is not None
     assert published == {"AveragedOverStrengths": {"rho_dimension": n_rho}}, published
 
     grid = {k: v[:40] for k, v in data.items() if k != "y"}

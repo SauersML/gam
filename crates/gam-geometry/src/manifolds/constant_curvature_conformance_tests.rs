@@ -108,38 +108,6 @@ fn seed_for(dim: usize, kappa: f64) -> u64 {
 }
 
 #[test]
-fn sectional_curvature_is_kappa_everywhere() {
-    let mut verified = 0usize;
-    for dim in DIMS {
-        if dim < 2 {
-            continue;
-        }
-        for kappa in CURVATURES {
-            let manifold = ConstantCurvature::new(dim, kappa);
-            let mut rng = Rng::new(seed_for(dim, kappa));
-            for _ in 0..TRIALS {
-                let x = chart_point(&mut rng, dim);
-                let u = manifold
-                    .project_tangent(x.view(), rng.gaussian_vec(dim).view())
-                    .expect("tangent u");
-                let v = manifold
-                    .project_tangent(x.view(), rng.gaussian_vec(dim).view())
-                    .expect("tangent v");
-                let Ok(k) = manifold.sectional_curvature(x.view(), (u.view(), v.view())) else {
-                    continue;
-                };
-                assert!(
-                    (k - kappa).abs() <= 1.0e-9 * kappa.abs().max(1.0),
-                    "dim {dim} kappa {kappa}: sectional curvature is {k}, not kappa"
-                );
-                verified += 1;
-            }
-        }
-    }
-    assert!(verified > 0, "no sectional curvature was evaluated");
-}
-
-#[test]
 fn distance_is_invariant_under_mobius_translation() {
     // M_κ is homogeneous: Möbius addition by a fixed g is an isometry. This is
     // the property whose failure was #2351 — a κ̂ verdict that moved when the

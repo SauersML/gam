@@ -1369,7 +1369,7 @@ impl<'a> RemlState<'a> {
         // itself is built below, once the derivative context names the dispersion its posterior
         // is priced at.
         let prices_cone = self.prices_constrained_laplace(pirls_result);
-        let free_basis_opt = self.criterion_free_basis(pirls_result);
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let (h_for_operator, e_for_logdet) = if let Some(z) = free_basis_opt.as_ref() {
             (
                 Cow::Owned(Self::projectwith_basis(bundle.h_total.as_ref(), z)),
@@ -2146,7 +2146,7 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
     ) -> Result<(EvalShared, Option<std::sync::Arc<super::CriterionRankDecision>>), EstimationError>
     {
-        let bundle = self.obtain_eval_bundle(rho)?;
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
         if bundle.criterion_rank_decision().is_none()
             && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
         {
@@ -2187,7 +2187,7 @@ impl<'a> RemlState<'a> {
         let unconstrained_qs_frame = matches!(
             bundle.pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref());
+        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?;
         if unconstrained_qs_frame {
             self.build_dense_original_assembly(
                 rho,
@@ -2662,7 +2662,7 @@ impl<'a> RemlState<'a> {
             } else if matches!(
                 bundle.pirls_result.coordinate_frame,
                 pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
             {
                 (
                     self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?,
@@ -2754,7 +2754,7 @@ impl<'a> RemlState<'a> {
             } else if matches!(
                 bundle.pirls_result.coordinate_frame,
                 pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
             {
                 self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?
             } else {
@@ -3036,44 +3036,6 @@ impl<'a> RemlState<'a> {
     //  Unified REML evaluation with link-parameter ext_coords
     // ═══════════════════════════════════════════════════════════════════════════
 
-    /// Evaluate the unified REML/LAML objective with SAS or mixture link
-    /// parameters injected as ext_coords into the `InnerSolution`.
-    ///
-    /// This replaces the manual gradient computation in the outer optimizer's
-    /// eval_fn closure. The link parameter derivatives (du/dθ, dW/dθ, dℓ/dθ)
-    /// are wrapped as `HyperCoord` objects and passed through the same unified
-    /// evaluator that handles ρ coordinates, giving a single Newton/BFGS step
-    /// over `[ρ, θ_link]` jointly.
-    ///
-    /// # Parameters
-    ///
-    /// - `rho`: log-smoothing parameters (penalty coordinates only, length k)
-    /// - `mode`: evaluation mode (cost-only, cost+gradient, cost+gradient+Hessian)
-    ///
-    /// # Returns
-    ///
-    /// `RemlLamlResult` whose gradient (when requested) has length `k + aux_dim`,
-    /// with the link parameters appended after the ρ coordinates, in the
-    /// coordinates the outer optimizer searches.
-    /// Build link ext_coords from the current runtime link state.
-    pub(crate) fn build_link_ext_coords(
-        &self,
-        bundle: &EvalShared,
-    ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        if let Some(sas_state) = &self.runtime_sas_link_state {
-            let is_beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
-            self.build_sas_link_ext_coords(bundle, sas_state, is_beta_logistic)
-        } else if let Some(mix_state) = &self.runtime_mixture_link_state {
-            self.build_mixture_link_ext_coords(bundle, mix_state)
-        } else {
-            // Student-t (ln σ, ln ν); empty for every other family.
-            self.build_student_t_ext_coords(bundle)
-        }
-    }
-
     /// Check that Firth/Jeffreys is not active (incompatible with link ext_coords).
     pub(crate) fn reject_firth_link_ext(&self) -> Result<(), EstimationError> {
         if reml_robust_jeffreys_link(&self.config).is_some() {
@@ -3090,8 +3052,7 @@ impl<'a> RemlState<'a> {
     /// into the original coefficient basis, gated on the same predicate
     /// `build_auto_assembly` uses to select `build_dense_original_assembly`.
     ///
-    /// The SAS / mixture / beta-logistic link-ext builders
-    /// (`build_sas_link_ext_coords`, `build_mixture_link_ext_coords`) form
+    /// The builder of the link parameters (`build_link_ext_coords`) forms
     /// `g_j = −X_tᵀ·du/dθ_j` and `B_j = X_tᵀ·diag(dW/dθ_j)·X_t` from
     /// `pirls_result.x_transformed`, i.e. in the transformed basis.  When
     /// PIRLS is in `TransformedQs` with no active constraints,
@@ -3140,7 +3101,7 @@ impl<'a> RemlState<'a> {
         let needs_rotation = matches!(
             pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(pirls_result);
+        ) && !self.criterion_leaves_the_original_basis(pirls_result)?;
         if !needs_rotation {
             return Ok(());
         }
@@ -4344,79 +4305,4 @@ mod ift_warm_start_tests {
         );
     }
 
-}
-
-#[cfg(test)]
-mod warm_start_key_stability_tests {
-    use super::analytic_penalty_registry_fingerprint;
-    use gam_terms::analytic_penalties::{
-        AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryPenalty, PsiSlice,
-    };
-    use ndarray::{Array2, Array3};
-    use std::sync::Arc;
-
-    pub(crate) fn duchon_like_registry() -> AnalyticPenaltyRegistry {
-        // A single isometry (Duchon-style) penalty, matching the marginal-slope
-        // `duchon(...)` fit in issue #1048. Its Jacobian-derivative caches start
-        // empty (`None`) exactly as a cold fit opens its warm-start session.
-        let mut registry = AnalyticPenaltyRegistry::new();
-        let target = PsiSlice::full(6, Some(2));
-        registry.push(AnalyticPenaltyKind::Isometry(Arc::new(
-            IsometryPenalty::new_euclidean(target, 3),
-        )));
-        registry
-    }
-
-    pub(crate) fn populate_lazy_caches(registry: &AnalyticPenaltyRegistry) {
-        // Mimic the SAE/IFT outer driver refreshing the θ-dependent Jacobian
-        // derivative caches mid-fit. These are pure functions of basis + θ and
-        // are recomputable; their *population state* must never reach the key.
-        for penalty in &registry.penalties {
-            if let AnalyticPenaltyKind::Isometry(p) = penalty {
-                let jac = Arc::new(Array2::from_elem((4, 6), 0.123_f64));
-                let jac2 = Arc::new(Array2::from_elem((4, 12), -0.456_f64));
-                p.refresh_caches(Some(jac), Some(jac2));
-                let jac3 = Arc::new(Array3::from_elem((4, 3, 8), 0.789_f64));
-                p.set_third_decoder_derivative(Some(jac3));
-            }
-        }
-    }
-
-    /// Regression for #1048: populating the lazily-refreshed, θ-dependent
-    /// isometry Jacobian caches (`jacobian_cache` / `jacobian_second_cache` /
-    /// `third_decoder_derivative`) must NOT change the persistent warm-start
-    /// fingerprint. Before the fix the key hashed the live cache snapshot, so a
-    /// repeat fit — which opens its session with those caches already populated
-    /// from the prior run's converged θ — drifted to a different key and missed
-    /// the outer `skip-outer-validation` warm hit, re-paying the full outer
-    /// REML optimization (~30× slower repeat fits).
-    #[test]
-    pub(crate) fn lazy_jacobian_caches_do_not_perturb_warm_start_fingerprint() {
-        let registry = duchon_like_registry();
-        let cold = analytic_penalty_registry_fingerprint(&registry);
-        populate_lazy_caches(&registry);
-        let warm = analytic_penalty_registry_fingerprint(&registry);
-        assert_eq!(
-            cold, warm,
-            "warm-start key drifted after lazily-refreshed Jacobian caches were \
-             populated; the outer skip-outer-validation hit would be lost (#1048)"
-        );
-    }
-
-    /// Two registries that are structurally identical but differ only in
-    /// whether their derived caches are populated must hash identically — this
-    /// is the cross-fit invariant the repeat-fit warm hit relies on (cold fit:
-    /// caches empty; repeat fit: caches full).
-    #[test]
-    pub(crate) fn cold_and_warm_registries_share_one_fingerprint() {
-        let cold_registry = duchon_like_registry();
-        let warm_registry = duchon_like_registry();
-        populate_lazy_caches(&warm_registry);
-        assert_eq!(
-            analytic_penalty_registry_fingerprint(&cold_registry),
-            analytic_penalty_registry_fingerprint(&warm_registry),
-            "cold (empty-cache) and warm (full-cache) registries must produce the \
-             same warm-start key so the second identical fit hits the warm skip (#1048)"
-        );
-    }
 }

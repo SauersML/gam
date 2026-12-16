@@ -52,8 +52,6 @@ use gam_inference::probability::{
     poisson_moment_matched_interval, tweedie_moment_matched_content,
     tweedie_moment_matched_interval,
 };
-use faer::Side;
-use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::utils::predict_gam_dimension_mismatch_message;
 use gam_math::probability::{is_binomial_trial_count, normal_cdf};
@@ -68,14 +66,12 @@ use gam_models::inference::model::{
 };
 use gam_problem::{BlockRole, EstimationError};
 use gam_runtime::resource::prediction_chunk_rows;
-use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorGeometry, ConstrainedProjectionLaw,
-};
+use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
 use gam_solve::mixture_link::{
     InverseLinkJet, beta_logistic_inverse_link_jetwith_param_partials,
     mixture_inverse_link_jetwith_rho_partials_into, sas_inverse_link_jetwith_param_partials,
 };
-use gam_solve::model_types::{FitGeometry, FittedLinkState, UnifiedFitResult};
+use gam_solve::model_types::{FittedLinkState, UnifiedFitResult, reduced_factor};
 use gam_solve::quadrature::QuadratureContext;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
@@ -487,41 +483,6 @@ pub fn smoothing_corrected_factorized_backend<'a>(
         ))
     })?;
     Ok(Some(backend))
-}
-
-/// Carry a square-root factor saved in the raw frame (`B_raw = T·B`, so that
-/// `B_raw·B_rawᵀ = T·(B·Bᵀ)·Tᵀ` is the gauge congruence every saved
-/// covariance-like matrix receives) back into the active frame:
-/// `B = T⁺·B_raw`, `T⁺ = (TᵀT)⁻¹Tᵀ`, exact because `T` has full column rank.
-fn reduced_factor(
-    gauge: &gam_problem::gauge::Gauge,
-    raw: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    if raw.nrows() != gauge.raw_total() {
-        return Err(EstimationError::InvalidInput(format!(
-            "raw-frame factor has {} rows but the coefficient gauge lifts {} rows",
-            raw.nrows(),
-            gauge.raw_total()
-        )));
-    }
-    if gauge.is_identity() {
-        return Ok(raw.clone());
-    }
-    let t = &gauge.t_full;
-    let gram = t.t().dot(t);
-    let factor = gram.cholesky(Side::Lower).map_err(|error| {
-        EstimationError::InvalidInput(format!(
-            "coefficient gauge Gram matrix is not positive definite: {error:?}"
-        ))
-    })?;
-    let projected = t.t().dot(raw);
-    let mut reduced = Array2::<f64>::zeros((gauge.reduced_total(), raw.ncols()));
-    for column in 0..raw.ncols() {
-        reduced
-            .column_mut(column)
-            .assign(&factor.solvevec(&projected.column(column).to_owned()));
-    }
-    Ok(reduced)
 }
 
 /// Source of posterior covariance for uncertainty prediction.
@@ -1722,96 +1683,6 @@ fn predict_gam_posterior_mean_from_backend(
     })
 }
 
-fn constrained_ambient_covariance(
-    fit: &UnifiedFitResult,
-    geometry: &FitGeometry,
-) -> Result<Array2<f64>, EstimationError> {
-    fit.require_posterior_mean("constrained prediction uncertainty")?;
-    geometry
-        .coefficient_gauge
-        .validate()
-        .map_err(EstimationError::InvalidInput)?;
-    let active_dimension = geometry.coefficient_gauge.reduced_total();
-    let posterior = geometry.constrained_posterior.as_ref().ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "constrained ambient covariance requested without a persisted constrained posterior"
-                .to_string(),
-        )
-    })?;
-    posterior
-        .validate_for_dimension(active_dimension)
-        .map_err(EstimationError::InvalidInput)?;
-    let scale = fit.coefficient_covariance_scale()?;
-    let ambient_backend = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-        SymmetricMatrix::Dense(geometry.penalized_hessian.as_array().clone()),
-        scale,
-    )
-    .map_err(EstimationError::InvalidInput)?;
-    ambient_backend
-        .apply_columns(&Array2::eye(active_dimension))
-        .map_err(EstimationError::InvalidInput)
-}
-
-/// The inequality-truncated posterior law of a constrained fit under one
-/// covariance definition: the untruncated ambient covariance in the active
-/// coefficient frame, and the posterior it is truncated to.
-///
-/// The conditional law is the persisted geometry itself. The smoothing-corrected
-/// one is that posterior widened to the ambient covariance `Σ + C`, by the call the
-/// fit published its smoothing-corrected covariance with.
-struct ConstrainedLaw<'a> {
-    ambient: Array2<f64>,
-    geometry: std::borrow::Cow<'a, ConstrainedPosteriorGeometry>,
-}
-
-fn constrained_law<'a>(
-    fit: &UnifiedFitResult,
-    geometry: &'a FitGeometry,
-    mode: InferenceCovarianceMode,
-) -> Result<ConstrainedLaw<'a>, EstimationError> {
-    let posterior = geometry.constrained_posterior.as_ref().ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "constrained law requested without a persisted constrained posterior".to_string(),
-        )
-    })?;
-    let conditional = constrained_ambient_covariance(fit, geometry)?;
-    if mode == InferenceCovarianceMode::Conditional {
-        return Ok(ConstrainedLaw {
-            ambient: conditional,
-            geometry: std::borrow::Cow::Borrowed(posterior),
-        });
-    }
-    // `C`, kept whole or as its factor `B` (#3283), in the active frame.
-    let gauge = &geometry.coefficient_gauge;
-    let correction = if let Some(correction) = fit.smoothing_correction() {
-        reduced_factor(gauge, &reduced_factor(gauge, correction)?.reversed_axes())?
-    } else if let Some(factorized) = fit.smoothing_correction_factorized() {
-        let factor = reduced_factor(gauge, &factorized.factor)?;
-        factor.dot(&factor.t())
-    } else {
-        return Err(EstimationError::InvalidInput(
-            match fit.smoothing_correction_absence() {
-                Some(absence) => format!(
-                    "fit result does not contain a smoothing-corrected constrained law: {absence}"
-                ),
-                None => "fit result does not contain a smoothing-corrected constrained law"
-                    .to_string(),
-            },
-        ));
-    };
-    let (ambient, corrected) = posterior
-        .slope_at_mode(
-            geometry.penalized_hessian.as_array(),
-            fit.coefficient_covariance_scale()?,
-        )
-        .and_then(|slope| posterior.smoothing_corrected(&conditional, &correction, &slope))
-        .map_err(EstimationError::InvalidInput)?;
-    Ok(ConstrainedLaw {
-        ambient,
-        geometry: std::borrow::Cow::Owned(corrected),
-    })
-}
-
 fn constrained_linear_predictor_intervals(
     fit: &UnifiedFitResult,
     design: &DesignMatrix,
@@ -1844,12 +1715,12 @@ fn constrained_linear_predictor_intervals(
             design.nrows()
         )));
     }
-    let law = constrained_law(fit, geometry, covariance_mode)?;
+    let (ambient, posterior) = fit.constrained_law(covariance_mode)?;
     // The projection law, with its certified orthant cubature, is a property of
     // the fit, not of the row, so it is prepared once and every row reads it. Peak
     // cubature storage is one node set, independent of the prediction batch,
     // chunk size and worker count.
-    let projection_law = ConstrainedProjectionLaw::new(&law.ambient, &law.geometry)
+    let projection_law = ConstrainedProjectionLaw::new(&ambient, &posterior)
         .map_err(EstimationError::InvalidInput)?;
     let n_rows = design.nrows();
     let mut lower = Array1::<f64>::zeros(n_rows);
@@ -2784,7 +2655,7 @@ where
     let constrained_fit = source.constrained_fit_result();
     if constrained_fit.is_some() {
         // The truncated law is formed under the REQUESTED covariance definition
-        // by `constrained_law`: conditional from the persisted moments,
+        // by `UnifiedFitResult::constrained_law`: conditional from the persisted moments,
         // smoothing-corrected at `Vp`, whose covariance `summary()` reports.
         if options.extrapolation_variance.is_some() {
             return Err(EstimationError::InvalidInput(
@@ -3421,7 +3292,7 @@ mod tests {
         let posterior_variance = 1.0 - 2.0 / std::f64::consts::PI;
         let mut fit =
             test_fit_with_covariance(array![posterior_mean], array![[posterior_variance]]);
-        fit.geometry = Some(FitGeometry {
+        fit.geometry = Some(gam_solve::model_types::FitGeometry {
             coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
             penalized_hessian: array![[1.0]].into(),
             constrained_posterior: Some(
@@ -3459,20 +3330,14 @@ mod tests {
             penalty_block_trace: vec![0.0],
             edf_rank_bound: Vec::new(),
             edf_total: 0.0,
-            smoothing_correction: Some(smoothing_correction.clone()),
+            smoothing_correction: Some(smoothing_correction),
             smoothing_correction_method: Some(
                 SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                     active_rank: 1,
                     rho_dimension: 1,
                 },
             ),
-            smoothing_correction_first_order: Some(smoothing_correction),
-            smoothing_correction_method_first_order: Some(
-                SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                },
-            ),
+            smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: array![[1.0]].into(),
             reparam_qs: None,
@@ -3486,16 +3351,6 @@ mod tests {
             working_residual: None,
         });
         fit
-    }
-
-    #[test]
-    fn constrained_conditional_law_keeps_its_persisted_geometry() {
-        let fit = half_normal_constrained_fit();
-        let geometry = fit.geometry.as_ref().expect("fit geometry");
-        let law = constrained_law(&fit, geometry, InferenceCovarianceMode::Conditional)
-            .expect("conditional constrained law");
-        assert_eq!(law.ambient, array![[1.0]]);
-        assert!(matches!(law.geometry, std::borrow::Cow::Borrowed(_)));
     }
 
     /// #3283: a fit whose inference stayed factorized applies the corrected law it
@@ -3518,8 +3373,6 @@ mod tests {
         factorized.covariance_corrected = None;
         let inference = factorized.inference.as_mut().expect("fit inference");
         inference.smoothing_correction = None;
-        inference.smoothing_correction_first_order = None;
-        inference.smoothing_correction_method_first_order = None;
         inference.factorized_standard_errors = Some(conditional);
         inference.smoothing_correction_factorized =
             Some(gam_solve::model_types::FactorizedSmoothingCorrection {
@@ -3543,10 +3396,10 @@ mod tests {
             "factorized {truncated:.17e} against dense {published:.17e}"
         );
         for fit in [&dense, &factorized] {
-            let geometry = fit.geometry.as_ref().expect("fit geometry");
-            let law = constrained_law(fit, geometry, InferenceCovarianceMode::SmoothingCorrected)
+            let (ambient, _) = fit
+                .constrained_law(InferenceCovarianceMode::SmoothingCorrected)
                 .expect("the corrected constrained law");
-            assert_eq!(law.ambient, array![[1.5625]]);
+            assert_eq!(ambient, array![[1.5625]]);
         }
 
         // Without constraints the backend is `Vb + B·Bᵀ`, exact here.
@@ -4505,7 +4358,6 @@ mod tests {
             smoothing_correction: None,
             smoothing_correction_method: None,
             smoothing_correction_first_order: None,
-            smoothing_correction_method_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: Array2::<f64>::eye(p).into(),
             reparam_qs: None,

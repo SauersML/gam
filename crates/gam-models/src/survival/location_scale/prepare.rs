@@ -883,24 +883,18 @@ pub(crate) fn finalize_survival_location_scale_fit(
         .as_ref()
         .map(|cov_reduced| lift_conditional_covariance(cov_reduced, &finalization_gauge))
         .transpose()?;
-    let smoothing_correction = fit
-        .inference
-        .as_ref()
+    let lift =
+        |correction: &Array2<f64>| lift_conditional_covariance(correction, &finalization_gauge);
+    let inference = fit.inference.as_ref();
+    let smoothing_correction = inference
         .and_then(|inference| {
-            let averaged = inference.smoothing_correction.as_ref();
-            let first_order = inference.smoothing_correction_first_order.as_ref();
-            Some([
-                averaged.zip(inference.smoothing_correction_method)?,
-                first_order.zip(inference.smoothing_correction_method_first_order)?,
-            ])
+            inference.smoothing_correction.as_ref().zip(inference.smoothing_correction_method)
         })
-        .map(|corrections| {
-            let [averaged, first_order] = corrections.map(|(correction, method)| {
-                lift_conditional_covariance(correction, &finalization_gauge)
-                    .map(|lifted| (lifted, method))
-            });
-            Ok::<_, String>([averaged?, first_order?])
-        })
+        .map(|(correction, method)| Ok::<_, String>((lift(correction)?, method)))
+        .transpose()?;
+    let smoothing_correction_first_order = inference
+        .and_then(|inference| inference.smoothing_correction_first_order.as_ref())
+        .map(lift)
         .transpose()?;
     let geometry = fit
         .geometry
@@ -960,6 +954,7 @@ pub(crate) fn finalize_survival_location_scale_fit(
         covariance_conditional,
         covariance_corrected,
         smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence: fit.smoothing_correction_absence().cloned(),
         geometry,
         // Per-penalty trace / effective-d.f. from the inner blockwise fit,

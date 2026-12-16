@@ -124,8 +124,7 @@ fn resolved_wiggle_inverse_link(
 
 type StandardBaseFit = crate::fit_orchestration::drivers::FittedTermCollectionWithSpec;
 
-/// Run the base standard fit: the three-way latent / coefficient-group /
-/// spatial dispatch.
+/// Run the base standard fit: with coefficient groups or by the spatial search.
 ///
 /// `realized_design` is the design already realized from `request.spec`,
 /// `request.data` and `options.resource_policy`, when a caller holds one. Only
@@ -143,26 +142,7 @@ fn fit_standard_base(
                 .to_string(),
         ));
     }
-    if let Some(latent_coord) = request.latent_coord.as_ref() {
-        if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
-        {
-            return Err(gam_solve::estimate::EstimationError::InvalidInput(
-                "latent-coordinate standard fits do not support coefficient_groups or \
-                 penalty_block_gamma_priors in the same request"
-                    .to_string(),
-            ));
-        }
-        fit_term_collectionwith_latent_coord_optimization(
-            request.data.view(),
-            request.y.as_ref().clone(),
-            request.weights.as_ref().clone(),
-            request.offset.as_ref().clone(),
-            &request.spec,
-            latent_coord,
-            family.clone(),
-            options,
-        )
-    } else if !request.coefficient_groups.is_empty() {
+    if !request.coefficient_groups.is_empty() {
         let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
             request.data.view(),
             request.y.view(),
@@ -485,7 +465,7 @@ pub(crate) fn fit_standard_model_on_design(
     // spacing) and the response screen. Which one a model got depended on which
     // branch of the dispatch below it happened to take — the screen ran inside
     // `fit_term_collectionwith_spatial_length_scale_optimization`, so a
-    // collection carrying a latent coordinate or coefficient groups was resolved
+    // collection carrying coefficient groups was resolved
     // by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
     // cannot move a span, so that is not a tuning difference between branches;
     // it is a different model. One sentinel gets one resolver, and it runs where
@@ -1365,7 +1345,13 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         if let Some(cov) = inference.beta_covariance_frequentist.as_mut() {
             rescale_covariance_coordinates(cov, &row_factors);
         }
-        if let Some(correction) = inference.smoothing_correction.as_mut() {
+        for correction in [
+            inference.smoothing_correction.as_mut(),
+            inference.smoothing_correction_first_order.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             rescale_covariance_coordinates(correction, &row_factors);
         }
         if let Some(se) = inference.factorized_standard_errors.as_mut() {
@@ -2774,12 +2760,6 @@ fn survival_unified_fit_result(
     // coefficients (gam#2921).
     evaluate_at: &dyn Fn(&Array1<f64>) -> Result<gam_solve::pirls::WorkingState, String>,
 ) -> Result<UnifiedFitResult, String> {
-    if state.eta.len() != training_sample_size {
-        return Err(format!(
-            "survival transformation state has {} rows but the training data has {training_sample_size}",
-            state.eta.len()
-        ));
-    }
     let log_lambdas = Array1::from_vec(
         lambdas
             .iter()
@@ -2949,14 +2929,17 @@ fn survival_unified_fit_result(
                 let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
                 let failed =
                     |reason: String| format!("survival transformation smoothing correction: {reason}");
-                match gam_custom_family::identified_theta_covariance(
+                match gam_solve::estimate::invert_identified_rho_hessian(
                     outer_hessian,
+                    0,
                     gradient,
+                    None,
                     &excluded,
+                    &[],
                 ) {
-                    Ok((rho_covariance, active_rank)) => {
-                        let response = ambient_conditional.dot(&u_mat);
-                        let mut first_order = response.dot(&rho_covariance).dot(&response.t());
+                    Ok(inverted) => {
+                        let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
+                        let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
                         let averaged = gam_solve::strength_average::QuadraticFit {
                             gram: &weighted_gram,
@@ -2966,11 +2949,18 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .smoothing_correction(&ambient_conditional, &rho_covariance)
+                        .smoothing_correction(&ambient_conditional, &inverted.inverse())
                         .map_err(failed)?;
-                        (Some((averaged, first_order, active_rank)), None)
+                        (Some((averaged, first_order)), None)
                     }
-                    Err(absence) => (None, Some(absence)),
+                    Err(refusal) => (
+                        None,
+                        Some(
+                            gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
+                                refusal,
+                            },
+                        ),
+                    ),
                 }
             }
             (None, _) => {
@@ -2995,7 +2985,7 @@ fn survival_unified_fit_result(
         Some(covariance_conditional.clone())
     } else {
         match (smoothing_corrected.as_ref(), constrained_posterior.as_ref()) {
-            (Some((correction, ..)), Some(geometry)) => {
+            (Some((correction, _)), Some(geometry)) => {
                 let truncated = geometry
                     .slope_at_mode(penalized_hessian.as_array(), 1.0)
                     .and_then(|slope| {
@@ -3014,7 +3004,7 @@ fn survival_unified_fit_result(
                     }
                 }
             }
-            (terms, _) => terms.map(|(correction, ..)| &ambient_conditional + correction),
+            (terms, _) => terms.map(|(correction, _)| &ambient_conditional + correction),
         }
     };
     covariance_corrected
@@ -3024,29 +3014,20 @@ fn survival_unified_fit_result(
         .map_err(|reason| {
             format!("survival transformation corrected standard errors are invalid: {reason}")
         })?;
+    let (smoothing_correction, smoothing_correction_first_order) = smoothing_corrected.unzip();
 
     let inference = gam_solve::estimate::FitInference {
         edf_by_block: edf_by_block.clone(),
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        smoothing_correction: smoothing_corrected.as_ref().map(|(averaged, ..)| averaged.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|_| {
+        smoothing_correction_method: smoothing_correction.as_ref().map(|_| {
             gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
                 rho_dimension: lambdas.len(),
             }
         }),
-        smoothing_correction_first_order: smoothing_corrected
-            .as_ref()
-            .map(|(_, first_order, _)| first_order.clone()),
-        smoothing_correction_method_first_order: smoothing_corrected.as_ref().map(
-            |&(.., active_rank)| {
-                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank,
-                    rho_dimension: lambdas.len(),
-                }
-            },
-        ),
+        smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,
@@ -4335,7 +4316,7 @@ pub(crate) fn fit_survival_transformation_model(
         &summary,
         &state,
         &likelihood,
-        spec.age_exit.len(),
+        gam_solve::model_types::weighted_row_count(spec.weights.view()),
         survival_identity,
         &penalty_blocks,
         survival_outer_iterations,

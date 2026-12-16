@@ -50,13 +50,10 @@ pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
-pub mod row_metric;
 pub mod saved_model;
 pub mod schedule;
-// JSON-representation contracts for numeric payloads: `serde_extended_real`
-// gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
-// OTHER non-finite float structurally, naming its path (#2601).
-pub mod serde_extended_real;
+// JSON has no non-finite float: `serde_finite` refuses each one structurally,
+// naming its path (#2601).
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
 #[cfg(test)]
@@ -67,7 +64,6 @@ pub mod solver_contract;
 // downstream crates' test builds reach them through a leaf dependency instead of
 // the model-layer `gam-test-support` crate.
 pub mod test_support;
-pub mod topology_certificates;
 pub mod types;
 
 pub use row_measure::RowSubsampleMask;
@@ -88,7 +84,6 @@ pub use block_spec::{
     ParameterBlockState,
 };
 pub use constraint_set::{
-    ConstraintRowId,
     ConstraintSet,
     ContractFeasibleStep,
     ContractFeasibleStepError,
@@ -124,8 +119,6 @@ pub use estimation_error::{
     FixedLambdaSolverStage,
     FixedLambdaStallReason,
     FixedLambdaStationarityEvidence,
-    NegbinRootDisplacementGap,
-    NegbinThetaRootDisplacement,
     StationarityRung,
     StationarityStandard,
 };
@@ -201,12 +194,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiSecondOrderTerms,
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
-};
-pub use row_metric::{
-    FisherFactorKind,
-    MetricProvenance,
-    RowMetric,
-    WeightField,
 };
 pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;

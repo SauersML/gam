@@ -4,7 +4,7 @@ That combination reaches the multi-scale draw selection in
 ``smooth_term_lr.rs``: a ``te(x, z)`` term carries one smoothing scale per
 margin, so the replay's per-draw selection sweeps TWO open axes rather than the
 single axis a ``s(x)`` term gives it. #4563 records that no test on main drove
-the surviving production entry (``smooth_term_lr_inference_json``, reached from
+the surviving production entry (``smooth_significance``, reached from
 this method) on that shape at all, so the route with more than one scale was
 exercised by nothing. The branch's own reproducer drove
 ``smooth_term_summary_rows``, whose smooth row comes from the variance-component
@@ -68,7 +68,7 @@ def _te_row(frame: dict[str, list[float]]) -> dict[str, Any]:
     assert len(rows) == 1, f"expected the tensor term alone as a penalized smooth; got {rows}"
     row = rows[0]
     assert "te(" in row["name"], f"the tested smooth must be the tensor term; got {row['name']}"
-    assert "p_value_unavailable" not in row, (
+    assert row["unavailable_reason"] is None, (
         f"the tensor term beside a factor must be testable, not withheld: {row}"
     )
     p_value = float(row["p_value"])

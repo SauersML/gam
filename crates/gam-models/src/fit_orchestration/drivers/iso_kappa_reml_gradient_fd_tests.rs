@@ -575,7 +575,6 @@ fn iso_kappa_fd_variant_driver_on(
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -903,7 +902,7 @@ fn iso_kappa_duchon_order0_power9_2d_gaussian_identity_fd() {
 /// farthest-point centers, and enough rows that every row-center sweep runs
 /// through the certified radial profile rather than pairwise exact kernel
 /// evaluation (`RADIAL_PROFILE_MIN_PAIRS`). The 1-D and 2-D order-0 gates pass;
-/// the shipped `gam fit --transformation-normal` and the standard Gaussian
+/// a transformation-normal `gam fit` and the standard Gaussian
 /// joint search both fail their strong-Wolfe searches at THIS shape, so this is
 /// the gate that has to fail before any repair is believed.
 #[test]
@@ -1285,7 +1284,6 @@ fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -2379,7 +2377,6 @@ fn zz_measure_monotone_fixture_through_checkable_evaluator_2454() {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -2692,7 +2689,6 @@ fn rho_gradient_part_ladder_family_2454(
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -3440,7 +3436,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                 &frozen_design.design,
                 &frozen_design.penalties,
                 &frozen_design.nullspace_dims,
-                frozen_design.linear_constraints.clone(),
                 &theta,
                 rho_dim,
                 Vec::new(),
@@ -4076,7 +4071,6 @@ fn iso_kappa_duchon_psi_gradient_is_certified_at_a_saturated_rho_2461() {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,

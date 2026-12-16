@@ -9,11 +9,9 @@
 //! and the loop ground to `max_iter` (200) without converging, the #1082
 //! `gam_tensor_te_2d_negbin` wall-clock timeout.
 //!
-//! Fix: freeze `theta` for the duration of the smoothing-parameter lambda search
-//! (`GlmLikelihoodSpec::with_negbin_theta_frozen_for_search`, driven by the REML
-//! state's `frozen_negbin_theta`), so `F(rho) = REML(rho, theta_frozen)` is a
-//! stationary function of rho and the loop converges quickly. `theta` is still
-//! ML-refreshed at the single final, reported accept-fit.
+//! Fix: `ln theta` is a coordinate of the outer search and every inner solve holds
+//! it, so the criterion is one function of `(rho, ln theta)` and the loop converges
+//! quickly.
 //!
 //! This is intentionally a standalone integration test, not a module in
 //! `tests/regressions.rs`: the guard is small and pure Rust, so it should be

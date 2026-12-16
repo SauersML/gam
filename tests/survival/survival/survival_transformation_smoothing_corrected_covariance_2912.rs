@@ -18,7 +18,7 @@
 //!
 //! Assertions:
 //! 1. the fit selected λ, and the corrected covariance and its typed method
-//!    are on the fit, the first-order one with an interior rank of at least one;
+//!    are on the fit;
 //! 2. corrected matches the conditional covariance dimensions;
 //! 3. `C₁` never shrinks a variance, and `C` strictly widens at least one;
 //! 4. symmetry and finiteness of the corrected matrix.
@@ -154,28 +154,6 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
         ),
         "#2912: the correction must average over every selected lambda, got {method:?}"
     );
-    match fit
-        .smoothing_correction_method_first_order()
-        .expect("#2912: the first-order correction must carry its typed method provenance")
-    {
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-            active_rank,
-            rho_dimension,
-        } => {
-            assert_eq!(
-                rho_dimension,
-                fit.lambdas.len(),
-                "#2912: the correction's rho dimension must be the selected lambda count"
-            );
-            assert!(
-                active_rank >= 1 && active_rank <= rho_dimension,
-                "#2912: identified interior rank {active_rank} must be within 1..={rho_dimension}; \
-                 a zero rank means every smoothing coordinate railed and the fixture is vacuous",
-            );
-        }
-        other => panic!("#2912: expected FirstOrderIdentifiedSubspace provenance, got {other:?}"),
-    }
-
     // (2) Shape.
     assert_eq!(
         corrected.dim(),

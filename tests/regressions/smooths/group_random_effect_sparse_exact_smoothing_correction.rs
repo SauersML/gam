@@ -7,7 +7,7 @@
 //! geometry carried a *placeholder* empty (0x0) dense inner Hessian in the
 //! eval bundle, and `RemlState::objective_innerhessian` returned it verbatim.
 //! The post-fit first-order smoothing correction
-//! (`compute_smoothing_correction`) then Cholesky-factored that 0x0 matrix
+//! (`first_order_correction`) then Cholesky-factored that 0x0 matrix
 //! (faer happily produces an `n = 0` factor, so the existing `Err` guard never
 //! fired) and solved it against a length-`p` right-hand side, tripping faer's
 //! `rhs.nrows() == n` assertion and aborting the whole fit.
@@ -96,7 +96,7 @@ fn group_random_intercept_fits_above_sparse_exact_threshold() {
 
     // The exact root cause: the smoothing-parameter uncertainty correction must
     // actually run on the sparse-exact geometry. `covariance_corrected` (Vp) is
-    // the product of `compute_smoothing_correction` — the function that aborted
+    // the product of `first_order_correction` — the function that aborted
     // pre-fix. Its presence (finite, symmetric, p x p) proves the real inner
     // Hessian was materialized for the sparse-exact path.
     let vp = fit

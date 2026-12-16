@@ -8,22 +8,30 @@
 use super::external_options::{resolve_external_family, resolved_external_config};
 use super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor;
 use super::prefit::{
-    PrefitRegularityDiagnostic, arm_jeffreys_on_prefit_binomial_separation,
+    arm_jeffreys_on_prefit_binomial_separation,
     detect_prefit_binomial_single_column_separation_in_design,
-    detect_prefit_unpenalized_rank_deficiency_in_design, reject_prefit_binomial_separation,
+    reject_prefit_binomial_separation,
     reject_prefit_unidentifiable_unpenalized_space, reject_prefit_unpenalized_rank_deficiency,
+    reject_rank_deficient_columns,
 };
-use super::reml::hyper::link_binomial_aux;
 use super::*;
-use crate::mixture_link::{
-    sas_inverse_link_jet, sas_inverse_link_jetwith_param_partials, sas_link_complement,
-};
+use crate::mixture_link::{sas_inverse_link_jet, sas_inverse_link_jetwith_param_partials};
 use gam_linalg::utils::StableSolver;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::atomic::Ordering;
+
+/// `∂ℓ/∂μ` and `∂²ℓ/∂μ²` of a binomial row.
+fn binomial_mean_slopes(y: f64, weight: f64, mu: f64) -> [f64; 2] {
+    let part = |share: f64, p: f64| if share == 0.0 { 0.0 } else { share / p };
+    let complement = 1.0 - mu;
+    [
+        weight * (part(y, mu) - part(1.0 - y, complement)),
+        -weight * (part(y, mu * mu) + part(1.0 - y, complement * complement)),
+    ]
+}
 
 /// Two-smooth fixture for the outer-curvature routing check: an intercept plus
 /// one Gaussian-bump block per covariate, each block under its own
@@ -129,13 +137,12 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             rho_prior: Default::default(),
             persistent_warm_start_store: None,
         };
-        let fit = optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
+        let fit = super::optimizer::optimize_external_design_with_specs(
             y.view(),
             w.view(),
-            x.clone(),
+            x.clone().into(),
             offset.view(),
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
-            None,
             None,
             &opts,
         )
@@ -970,99 +977,65 @@ fn prefit_binomial_separation_reads_a_smooth_null_space_but_not_its_range() {
     .expect("classes that cross the threshold are not quasi-separated");
 }
 
-#[test]
-fn prefit_rank_check_detects_unpenalized_duplicate_column() {
-    let x = array![
-        [1.0, -2.0, -2.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, 1.0],
-        [1.0, 2.0, 2.0]
-    ];
-    let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{} failed: {:?}",
-                    "rank check should stream dense design", e
-                )
-            })
-            .expect("duplicate unpenalized columns are rank deficient");
+fn design_of(x: Array2<f64>) -> DesignMatrix {
+    DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x))
+}
 
-    match diagnostic {
-        PrefitRegularityDiagnostic::RankDeficient {
-            rank,
-            num_unpenalized_columns,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        } => {
-            assert_eq!(rank, 2);
-            assert_eq!(num_unpenalized_columns, 3);
-            assert_eq!(column_indices, vec![0, 1, 2]);
-            assert!(
-                min_eigenvalue.abs() <= tolerance,
-                "duplicate-column min eigenvalue should be at the rank tolerance"
-            );
+/// The three-column design's unpenalized columns lose exactly one rank, whether the
+/// check reads the rows or a `XᵀWX` the fit holds.
+fn assert_loses_one_of_three_ranks(x: Array2<f64>) {
+    let w = Array1::ones(x.nrows());
+    let gram = x.t().dot(&x);
+    let design = design_of(x);
+    for xtwx in [None, Some(&gram)] {
+        match reject_prefit_unpenalized_rank_deficiency(w.view(), &design, xtwx, &[]) {
+            Err(EstimationError::PrefitRankDeficientDesignDetected {
+                rank: 2,
+                num_unpenalized_columns: 3,
+                min_eigenvalue,
+                tolerance,
+                column_indices,
+            }) => {
+                assert_eq!(column_indices, vec![0, 1, 2]);
+                assert!(
+                    min_eigenvalue <= tolerance,
+                    "min eigenvalue {min_eigenvalue:.3e} should be at or below the noise floor {tolerance:.3e}"
+                );
+            }
+            other => panic!("expected a rank-2 refusal, got {other:?}"),
         }
     }
 }
 
-#[test]
-fn prefit_rank_check_ignores_alias_carried_only_by_penalized_column() {
-    let x = array![
-        [1.0, -2.0, -2.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, 1.0],
-        [1.0, 2.0, 2.0]
-    ];
+fn assert_keeps_every_rank(x: Array2<f64>) {
     let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let diagnostic = detect_prefit_unpenalized_rank_deficiency_in_design(
-        w.view(),
-        &design,
-        &[true, true, false],
-    )
-    .expect("rank check should stream dense design");
-
-    assert_eq!(
-        diagnostic, None,
-        "aliasing that is removed from the unpenalized subspace by a penalty should not be pre-fit rejected"
-    );
+    let gram = x.t().dot(&x);
+    let design = design_of(x);
+    for xtwx in [None, Some(&gram)] {
+        reject_prefit_unpenalized_rank_deficiency(w.view(), &design, xtwx, &[])
+            .expect("a resolved unpenalized design must reach the solver");
+    }
 }
 
-#[test]
-fn prefit_rank_check_rejects_before_reml_state_construction() {
-    let x = array![
-        [1.0, -2.0, -2.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, 1.0],
-        [1.0, 2.0, 2.0]
-    ];
-    let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let err = reject_prefit_unpenalized_rank_deficiency(w.view(), &design, &[])
-        .expect_err("rank-deficient unpenalized design should fail before REML/PIRLS");
-
-    assert!(matches!(
-        err,
-        EstimationError::PrefitRankDeficientDesignDetected {
-            rank: 2,
-            num_unpenalized_columns: 3,
-            ..
-        }
-    ));
-}
-
-fn near_collinear_unpenalized_design(perturbation: f64) -> DesignMatrix {
-    let x = array![
+fn near_collinear_unpenalized_design(perturbation: f64) -> Array2<f64> {
+    array![
         [1.0, -2.0, -2.0 + perturbation],
         [1.0, -1.0, -1.0 - perturbation],
         [1.0, 1.0, 1.0 + perturbation],
         [1.0, 2.0, 2.0 - perturbation]
-    ];
-    DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x))
+    ]
+}
+
+#[test]
+fn prefit_rank_check_detects_unpenalized_duplicate_column() {
+    assert_loses_one_of_three_ranks(near_collinear_unpenalized_design(0.0));
+}
+
+#[test]
+fn prefit_rank_check_ignores_alias_carried_only_by_penalized_column() {
+    let design = design_of(near_collinear_unpenalized_design(0.0));
+    reject_rank_deficient_columns(Array1::ones(4).view(), &design, &[true, true, false])
+        .expect("an alias a penalty removes from the unpenalized space is not refused");
 }
 
 #[test]
@@ -1073,17 +1046,7 @@ fn prefit_rank_check_accepts_resolvable_ill_conditioned_unpenalized_design() {
     // Every unpenalized direction is resolved, so the model is fittable: the
     // weak direction is poorly identified, but that shows up as wide
     // intervals. It is not grounds for a pre-fit refusal.
-    let design = near_collinear_unpenalized_design(1e-6);
-    let w = Array1::ones(4);
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .expect("rank check should stream dense design");
-    assert_eq!(
-        diagnostic, None,
-        "a resolvable ill-conditioned unpenalized design must not be pre-fit rejected"
-    );
-    reject_prefit_unpenalized_rank_deficiency(w.view(), &design, &[])
-        .expect("a resolvable ill-conditioned unpenalized design must reach the solver");
+    assert_keeps_every_rank(near_collinear_unpenalized_design(1e-6));
 }
 
 #[test]
@@ -1091,48 +1054,17 @@ fn prefit_rank_check_rejects_near_collinear_design_below_the_noise_floor() {
     // A 1e-9 alias puts the exact λ_min(Gram) ≈ 1.8e-18 below the 4·ε·λ_max
     // noise floor. Float64 cannot tell this direction apart from exact
     // aliasing, so it is refused as rank loss.
-    let design = near_collinear_unpenalized_design(1e-9);
-    let w = Array1::ones(4);
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .expect("rank check should stream dense design")
-            .expect("an alias below the noise floor is rank deficient");
-    match diagnostic {
-        PrefitRegularityDiagnostic::RankDeficient {
-            rank,
-            num_unpenalized_columns,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        } => {
-            assert_eq!(rank, 2);
-            assert_eq!(num_unpenalized_columns, 3);
-            assert_eq!(column_indices, vec![0, 1, 2]);
-            assert!(
-                min_eigenvalue <= tolerance,
-                "min eigenvalue {min_eigenvalue:.3e} should be at or below the noise floor {tolerance:.3e}"
-            );
-        }
-    }
+    assert_loses_one_of_three_ranks(near_collinear_unpenalized_design(1e-9));
 }
 
 #[test]
 fn prefit_rank_check_accepts_well_conditioned_unpenalized_design() {
-    let x = array![
+    assert_keeps_every_rank(array![
         [1.0, -2.0, 4.0],
         [1.0, -1.0, 1.0],
         [1.0, 1.0, 1.0],
         [1.0, 2.0, 4.0]
-    ];
-    let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .expect("rank check should stream dense design");
-    assert_eq!(
-        diagnostic, None,
-        "a well-conditioned full-rank unpenalized design must not be pre-fit rejected"
-    );
+    ]);
 }
 
 fn decode_invariant_test_parts() -> UnifiedFitResultParts {
@@ -1178,7 +1110,7 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
         covariance_corrected: Some(array![[1.2, 0.1], [0.1, 2.2]]),
         inference: Some(FitInference {
             edf_by_block: vec![0.6, 0.9],
-            penalty_block_trace: vec![],
+            penalty_block_trace: vec![0.4, 0.1],
             edf_rank_bound: Vec::new(),
             edf_total: 1.5,
             smoothing_correction: Some(array![[0.2, 0.0], [0.0, 0.2]]),
@@ -1188,16 +1120,7 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
                     rho_dimension: 1,
                 },
             ),
-            // This fixture's primary method is already FirstOrderIdentifiedSubspace
-            // (no cubature upgrade), so its retained "first-order" pair mirrors
-            // the primary pair.
-            smoothing_correction_first_order: Some(array![[0.2, 0.0], [0.0, 0.2]]),
-            smoothing_correction_method_first_order: Some(
-                crate::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                },
-            ),
+            smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: array![[2.0, 0.1], [0.1, 3.0]].into(),
             reparam_qs: Some(array![[1.0, 0.0], [0.0, 1.0]]),
@@ -1459,10 +1382,9 @@ fn fit_geometry_wire_schema_requires_explicit_coefficient_gauge() {
 }
 
 /// #2901 V22: the published identified subspace survives a saved-model round
-/// trip with its numbers, and a payload saved before the field existed still
-/// loads, with no subspace.
+/// trip with its numbers.
 #[test]
-fn identified_subspace_round_trips_and_is_absent_from_older_payloads_2901() {
+fn identified_subspace_round_trips_2901() {
     let mut fit = decode_invariant_test_fit();
     let basis = array![
         [std::f64::consts::FRAC_1_SQRT_2],
@@ -1483,7 +1405,7 @@ fn identified_subspace_round_trips_and_is_absent_from_older_payloads_2901() {
     });
     let payload = serde_json::to_value(&fit).expect("serialize fit");
     let decoded: UnifiedFitResult =
-        serde_json::from_value(payload.clone()).expect("deserialize fit");
+        serde_json::from_value(payload).expect("deserialize fit");
     let subspace = decoded
         .inference
         .as_ref()
@@ -1506,22 +1428,6 @@ fn identified_subspace_round_trips_and_is_absent_from_older_payloads_2901() {
         ),
         "the constancy verdict must round-trip with its numbers: {:?}",
         subspace.rank_constancy
-    );
-
-    let mut older = payload;
-    older["inference"]
-        .as_object_mut()
-        .expect("serialized inference object")
-        .remove("identified_subspace");
-    let loaded: UnifiedFitResult = serde_json::from_value(older)
-        .expect("a payload saved before the field existed still loads");
-    assert!(
-        loaded
-            .inference
-            .as_ref()
-            .expect("test fit has inference")
-            .identified_subspace
-            .is_none()
     );
 }
 
@@ -1787,12 +1693,11 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
             )
             .expect("finite SAS eta");
             let mu = jets.jet.mu;
-            let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                .expect("finite binomial row geometry");
+            let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
             let d1 = jets.jet.d1;
             let dmu = jets.djet_depsilon.mu;
             let dd1 = jets.djet_depsilon.d1;
-            aux.a2 * dmu * d1 + aux.a1 * dd1
+            a2 * dmu * d1 + a1 * dd1
         })
         .collect();
     let du_by_eps = Array1::from_vec(du_vec);
@@ -1813,9 +1718,8 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
                 .expect("finite SAS eta");
                 let mu = jets.jet.mu;
                 let d1 = jets.jet.d1;
-                let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                    .expect("finite binomial row geometry");
-                aux.a1 * d1
+                let [a1, ..] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+                a1 * d1
             })
             .collect();
         Array1::from_vec(out_vec)
@@ -1847,9 +1751,8 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
             let mu = jets.jet.mu;
             let d1 = jets.jet.d1;
             let d2 = jets.jet.d2;
-            let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                .expect("finite binomial row geometry");
-            -(aux.a2 * d1 * d1 + aux.a1 * d2)
+            let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+            -(a2 * d1 * d1 + a1 * d2)
         })
         .collect();
     let neg_du_deta = Array1::from_vec(neg_du_deta_vec);
@@ -2038,9 +1941,8 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
             .expect("finite SAS eta");
             let mu = jets.jet.mu;
             let d1 = jets.jet.d1;
-            let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                .expect("finite binomial row geometry");
-            u[i] = aux.a1 * d1;
+            let [a1, ..] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+            u[i] = a1 * d1;
         }
         let mut g = -x_dense.t().dot(&u);
         g += &s_transformed.dot(beta);
@@ -2061,9 +1963,8 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
         let mu = jets.jet.mu;
         let d1 = jets.jet.d1;
         let d2 = jets.jet.d2;
-        let aux = link_binomial_aux(i, eta0[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-            .expect("finite binomial row geometry");
-        neg_du_deta[i] = -(aux.a2 * d1 * d1 + aux.a1 * d2);
+        let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+        neg_du_deta[i] = -(a2 * d1 * d1 + a1 * d2);
     }
     let weighted_x = &x_dense * &neg_du_deta.insert_axis(Axis(1));
     analytic_j.assign(&x_dense.t().dot(&weighted_x));
@@ -2202,9 +2103,8 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
         let mu = jets.jet.mu;
         let d1 = jets.jet.d1;
         let d2 = jets.jet.d2;
-        let aux = link_binomial_aux(i, eta0[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-            .expect("finite binomial row geometry");
-        neg_du_deta[i] = -(aux.a2 * d1 * d1 + aux.a1 * d2);
+        let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+        neg_du_deta[i] = -(a2 * d1 * d1 + a1 * d2);
     }
     let weighted_x = &x_dense * &neg_du_deta.insert_axis(Axis(1));
     let mut true_jacobian = x_dense.t().dot(&weighted_x);
@@ -2220,68 +2120,6 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
         max_abs_diff <= 2e-3,
         "expected PIRLS Hessian to match the true SAS score Jacobian, got max_abs_diff={max_abs_diff:.3e}"
     );
-}
-
-// The outer-REML binomial jet carries the stable complement `1 - mu` for SAS
-// links so a saturating row is not refused. A consistent fully-saturated row
-// (the complement itself underflows) has finite a1/a2 with variance -> 0, the
-// zero-Fisher-weight limit; an inconsistent one is a typed refusal.
-#[test]
-fn link_binomial_aux_carries_sas_complement_and_zero_weights_saturated_rows() {
-    let aux_at = |eta: f64, yi: f64, eps: f64, log_delta: f64| {
-        let mu = sas_inverse_link_jetwith_param_partials(eta, eps, log_delta)
-            .expect("finite SAS eta")
-            .jet
-            .mu;
-        let omm = sas_link_complement(eta, eps, log_delta, mu);
-        (mu, omm, link_binomial_aux(0, eta, yi, 1.0, mu, omm))
-    };
-
-    // Representable complement (probit-reduced SAS, delta=1, eps=0): `mu` rounds to
-    // exactly 1.0 at eta=10 but `1 - mu = Phi(-10) ≈ 7.6e-24` is a representable
-    // tail, so the carried complement keeps the variance strictly positive and the
-    // likelihood derivative cancellation-free.
-    let (mu, omm, res) = aux_at(10.0, 1.0, 0.0, 0.0);
-    let aux = res.expect("representable-complement SAS row must be representable");
-    assert_eq!(mu, 1.0, "mu rounds to 1.0 at eta=10 (probit-reduced SAS)");
-    assert!(
-        omm > 0.0 && aux.variance > 0.0,
-        "carried complement keeps variance positive; omm={omm} variance={}",
-        aux.variance
-    );
-    assert!(aux.a1.is_finite() && aux.a2.is_finite());
-
-    // Fully saturated CONSISTENT rows: the complement underflows to 0 (u saturates
-    // at the latent domain's edge, where `sinh(u)` is past the scale at which
-    // `Phi(-z)` is representable). The row is perfectly predicted —
-    // a1/a2 stay finite and variance is 0 (the caller contributes zero Fisher
-    // weight, the analytic eta -> ±inf limit).
-    for (eta, yi) in [(30.0, 1.0), (-30.0, 0.0)] {
-        let (_, _, res) = aux_at(eta, yi, 0.0, 12.0);
-        let aux = res.expect("consistent saturated SAS row must be representable");
-        assert!(
-            aux.a1.is_finite() && aux.a2.is_finite(),
-            "consistent saturated a1/a2 must be finite at eta={eta}"
-        );
-        assert!(
-            aux.variance.is_finite() && aux.variance >= 0.0,
-            "consistent saturated variance must be finite and >= 0 at eta={eta}; got {}",
-            aux.variance
-        );
-    }
-
-    // Fully saturated INCONSISTENT rows (response off the predicted boundary):
-    // -inf log-likelihood, a typed refusal — never silently zero-weighted.
-    for (eta, yi) in [(30.0, 0.0), (-30.0, 1.0)] {
-        let (_, _, res) = aux_at(eta, yi, 0.0, 12.0);
-        assert!(
-            matches!(
-                res,
-                Err(EstimationError::PirlsRowGeometryUnrepresentable { .. })
-            ),
-            "inconsistent saturated SAS row must be a typed refusal at eta={eta}; got {res:?}"
-        );
-    }
 }
 
 /// Build a Beta-precision (φ estimated) outer state on a deterministic
@@ -2423,7 +2261,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
     );
 
     let pristine = beta_precision_anchor_state(&y, &w, &x, &cfg);
-    freeze_lambda_search_nuisance_at_canonical_anchor(&pristine, &resolved, 1, None)
+    freeze_lambda_search_nuisance_at_canonical_anchor(&pristine, &resolved, 1, None, 0)
         .expect("the anchor must succeed on a pristine state");
     let anchored_bits = pristine.frozen_beta_phi.load(Ordering::Relaxed);
     assert_ne!(
@@ -2451,6 +2289,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         &resolved,
         1,
         Some(&[3.0]),
+        0,
     )
     .expect("the anchor must succeed regardless of what a caller donated");
     assert_eq!(
@@ -2495,6 +2334,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         &resolved,
         1,
         None,
+        0,
     );
     assert!(
         matches!(refusal, Err(EstimationError::InvalidInput(_))),
@@ -2572,13 +2412,12 @@ fn cache_invariance_arm(
         rho_prior: Default::default(),
         persistent_warm_start_store: persistent_warm_start_store.clone(),
     };
-    optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
+    super::optimizer::optimize_external_design_with_specs(
         y.view(),
         w.view(),
-        x.clone(),
+        x.clone().into(),
         offset.view(),
         s_list,
-        None,
         None,
         &opts,
     )

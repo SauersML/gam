@@ -1,5 +1,4 @@
 use super::*;
-use gam_problem::OrderedRhoBounds;
 use std::sync::RwLock;
 
 /// A certified positive-definite factor of one of the Firth Laplace
@@ -207,25 +206,13 @@ impl<'a> RemlState<'a> {
             );
             return;
         }
-        let polished_solution_beta = solution_beta - polish_step;
-        let pirls_result = bundle.pirls_result.as_ref();
-        let beta_original = match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                if self.criterion_leaves_the_original_basis(pirls_result) {
-                    return;
-                }
-                polished_solution_beta
-            }
-            pirls::PirlsCoordinateFrame::TransformedQs => {
-                if self.criterion_leaves_the_original_basis(pirls_result)
-                    || polished_solution_beta.len() != self.p
-                {
-                    return;
-                }
-                polished_solution_beta
-            }
-        };
-        if beta_original.len() != self.p || beta_original.iter().any(|v| !v.is_finite()) {
+        let beta_original = solution_beta - polish_step;
+        if beta_original.len() != self.p
+            || beta_original.iter().any(|v| !v.is_finite())
+            || self
+                .criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+                .unwrap_or(true)
+        {
             return;
         }
         // The unified evaluator already paid for w = H^{-1}r to form the IFT
@@ -2660,7 +2647,7 @@ impl<'a> RemlState<'a> {
             );
         }
 
-        let free_basis_opt = self.criterion_free_basis(pirls_result);
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let use_original_basis = matches!(
             pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
@@ -2958,7 +2945,9 @@ impl<'a> RemlState<'a> {
         match bundle.pirls_result.coordinate_frame {
             pirls::PirlsCoordinateFrame::OriginalSparseNative => Some(cols.clone()),
             pirls::PirlsCoordinateFrame::TransformedQs
-                if !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref()) =>
+                if !self
+                    .criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+                    .unwrap_or(true) =>
             {
                 // `build_auto_assembly` routes this case through
                 // `build_dense_original_assembly`, so evaluator columns are
@@ -3032,8 +3021,9 @@ impl<'a> RemlState<'a> {
             self.clear_joint_ift_mode_response_cache();
             return;
         }
-        let active_constraints =
-            self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref());
+        let active_constraints = self
+            .criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            .unwrap_or(true);
         if active_constraints {
             self.clear_joint_ift_mode_response_cache();
             log::debug!(
@@ -3284,43 +3274,28 @@ impl<'a> RemlState<'a> {
         self.invalidate_link_dependent_state();
     }
 
-    /// Install the Student-t `(σ, ν)` the next evaluation is taken at. They are
-    /// outer hyperparameters on the same footing as a flexible link's shape, so
-    /// a change invalidates exactly what [`Self::set_link_states`] does.
-    pub(crate) fn set_student_t_state(
-        &mut self,
-        sigma: f64,
-        nu: f64,
-    ) -> Result<(), EstimationError> {
-        if self.config.likelihood.student_t_parameters().is_none() {
-            crate::bail_invalid_estim!(
-                "Student-t (sigma, nu) installed on a {} fit",
-                self.config.likelihood.spec.response.name()
-            );
+    /// Take the next evaluation at the parameters of `likelihood` that are searched
+    /// with ρ, the Student-t `(σ, ν)` or an estimated negative-binomial `θ`; a no-op
+    /// for every other family. They are outer hyperparameters on the same footing
+    /// as a flexible link's shape, so a change invalidates exactly what
+    /// [`Self::set_link_states`] does.
+    pub(crate) fn set_likelihood_parameters(&mut self, likelihood: &GlmLikelihoodSpec) {
+        match likelihood.spec.response {
+            ResponseFamily::StudentT { .. } => {}
+            // Every inner solve holds `θ` where this pins it.
+            ResponseFamily::NegativeBinomial {
+                theta,
+                theta_fixed: false,
+            } => self
+                .frozen_negbin_theta
+                .store(theta.to_bits(), Ordering::Relaxed),
+            _ => return,
         }
-        self.install_student_t_state(sigma, nu);
-        Ok(())
-    }
-
-    /// Restore the Student-t `(σ, ν)` carried by `likelihood` — the outer
-    /// seed-reset hook's counterpart of [`Self::set_student_t_state`]. A no-op
-    /// for every other family.
-    pub(crate) fn restore_student_t_state(&mut self, likelihood: &GlmLikelihoodSpec) {
-        if self.config.likelihood.student_t_parameters().is_some()
-            && let Some(Ok((sigma, nu))) = likelihood.student_t_parameters()
-        {
-            self.install_student_t_state(sigma, nu);
-        }
-    }
-
-    fn install_student_t_state(&mut self, sigma: f64, nu: f64) {
-        if let Some(Ok(current)) = self.config.likelihood.student_t_parameters()
-            && current == (sigma, nu)
-        {
+        if self.config.likelihood.spec.response == likelihood.spec.response {
             return;
         }
         let mut config = self.config.as_ref().clone();
-        config.likelihood = config.likelihood.clone().with_student_t(sigma, nu);
+        config.likelihood = likelihood.clone();
         self.config = Arc::new(config);
         *self
             .persistent_warm_start_key
@@ -3638,6 +3613,17 @@ impl<'a> RemlState<'a> {
         })
     }
 
+    /// The residual variance of the least-squares fit, and the energy `β̂ᵀSβ̂` it gives to each
+    /// penalty. `None` for a fit without products, so for every family but the Gaussian.
+    pub(crate) fn least_squares_energies(&self) -> Option<(f64, Vec<f64>)> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let fit = products.reference.as_ref()?;
+        let (deviance, ..) =
+            crate::estimate::smooth_floor_dp(fit.weighted_rss, self.gaussian_dp_floor_scale());
+        let energies = self.canonical_penalties.iter().map(|penalty| penalty.quadratic(&fit.beta, 1.0));
+        Some((deviance / self.positive_weight_observation_count() as f64, energies.collect()))
+    }
+
     /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
     /// the smooths leaves: those without a penalty, and the linear terms with a ridge of their own.
     /// In a model of linear terms alone the ridges are all there is to choose, and they count.
@@ -3775,20 +3761,8 @@ impl<'a> RemlState<'a> {
         let resolved_likelihood_scale = likelihood
             .resolved_scale()
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // Negative-Binomial λ-search θ freeze (#1082). With θ estimated,
-        // the inner solver re-derives θ from each outer iterate's warm-start
-        // η, so the NB working response / deviance / penalty-logdet — and
-        // thus the REML criterion — drift every outer evaluation, defeating
-        // the projected-gradient convergence test and grinding the loop to
-        // max_iter. Once the first non-screening solve has fixed a
-        // data-driven θ (captured into `frozen_negbin_theta` by
-        // `execute_pirls_if_needed`), pin every subsequent λ-search inner
-        // solve to that value so
-        // `F(ρ) = REML(ρ, θ_frozen)` is a stationary function of ρ. θ is
-        // still ML-refreshed at the single final reported fit (the
-        // `refine_dispersion_at_converged_eta = true` accept-fit in
-        // `optimizer.rs`), exactly as the dispersion-at-converged-η contract
-        // requires. No effect on non-NB or user-fixed-θ specs.
+        // The criterion is a function of (ρ, θ), so an inner solve holds θ where the
+        // search put it (#1082).
         apply_frozen_search_scale(
             likelihood,
             matches!(
@@ -3899,107 +3873,6 @@ impl<'a> RemlState<'a> {
             |likelihood, value| likelihood.with_dispersion_phi_frozen_for_search(value),
         )?;
         Ok(())
-    }
-
-    /// The row weights `W` of the data curvature `XᵀWX` that the λ search's
-    /// penalized Hessian `XᵀWX + S_λ` starts from: the Fisher working weight
-    /// `w·(dμ/dη)²/V(μ)` at the cold P-IRLS start, under the search's likelihood
-    /// with every captured λ-search nuisance pinned
-    /// ([`pirls::start_working_weights`]). No inner solve runs, so the weights
-    /// exist at every ρ, including where the solve refuses; they refuse only when
-    /// the start itself is outside the family's domain (a non-positive mean
-    /// under a reciprocal link), where no fit exists either.
-    pub(crate) fn start_curvature_weights(&self) -> Result<Array1<f64>, EstimationError> {
-        let mut pirls_config = self.config.as_pirls_config();
-        pirls_config.link_kind = self.runtime_inverse_link();
-        self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
-        pirls::start_working_weights(
-            self.x(),
-            self.y,
-            self.weights,
-            self.offset.view(),
-            &pirls_config,
-        )
-    }
-
-    /// mgcv-style analytic initial smoothing-parameter seed (`initial.sp`).
-    ///
-    /// For each penalty block `j` this sets
-    /// `ρ_j = ln( tr(XᵀWX over block j's columns) / tr(S_j) )` — the
-    /// *commensurate-curvature* start that balances the Fisher-information block
-    /// against the penalty block, so `λ_j S_j` and the data curvature enter the
-    /// penalized Hessian `XᵀWX + λ_j S_j` at the same scale. Because `tr(XᵀWX)`
-    /// carries the working-weight magnitude, `exp(ρ_j)` is already the correctly
-    /// scaled `λ_j` (no separate weight anchoring needed).
-    ///
-    /// `W` is the Fisher working weight `w·(dμ/dη)²/V(μ)` at the cold P-IRLS
-    /// start ([`Self::start_curvature_weights`]), not the prior weight: only a
-    /// working weight makes the seed equivariant under a change of units of
-    /// `y`. Rescaling `y → c·y` scales the working weight of a non-log link by a
-    /// power of `c` (`μ³/4` for the inverse-Gaussian `1/μ²` link, `μ²` for the
-    /// Gamma inverse link) and the optimal `λ` with it; a prior-weight seed
-    /// stays put, so in small units it sits on the over-smoothing plateau
-    /// `λ → ∞`, where the REML gradient vanishes and the outer solve certifies
-    /// the intercept-only fit. The start weight needs no pilot solve, so the
-    /// seed exists even where the inner solve at `base` refuses, which is where
-    /// a second start matters most.
-    ///
-    /// This replaces the banned log-λ **grid** prepass (#2069 / #1575): a single
-    /// data-derived estimate, no lattice search. A smooth whose penalized
-    /// subspace carries little data support has a small `tr(XᵀWX)` there and so
-    /// receives a *large* `λ_j` by construction — landing the high-λ
-    /// (over-smoothing) basin of a double-penalty null-space smooth (#1266) or a
-    /// collapsing-kernel spatial smooth (#1464) analytically, which is exactly
-    /// what the grid was bolted on to reach.
-    ///
-    /// `ρ[j] ↔ canonical_penalties[j]` for the leading smoothing coordinates (the
-    /// same 1:1 layout the λ-assembly uses); any trailing ext/ψ coordinates in
-    /// `base` are not smoothing parameters and are passed through unchanged.
-    /// Returns `Ok(None)` only when there is no smoothing coordinate to seed.
-    /// Every failure is an `Err` with its own type: a start outside the
-    /// family's domain (no inner solve could start from that data either), the
-    /// design Gram diagonal, and a Gram whose length disagrees with the
-    /// problem's.
-    pub(crate) fn analytic_initial_sp_rho(
-        &self,
-        base: &Array1<f64>,
-        bounds: OrderedRhoBounds,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        let n_pen = self.canonical_penalties.len();
-        let n_rho = base.len().min(n_pen);
-        if n_rho == 0 {
-            return Ok(None);
-        }
-        let weights = self.start_curvature_weights()?;
-        let gram_diag = self.x.diag_gram(&weights).map_err(|reason| {
-            EstimationError::RemlOptimizationFailed(format!(
-                "analytic initial-sp seed: design Gram diagonal unavailable: {reason}"
-            ))
-        })?;
-        if gram_diag.len() != self.p {
-            return Err(EstimationError::LayoutError(format!(
-                "analytic initial-sp seed: design Gram diagonal has {} entries, expected {}",
-                gram_diag.len(),
-                self.p
-            )));
-        }
-        // `bounds` is ordered by construction (`OrderedRhoBounds`); no defensive
-        // swap — an inverted box was refused where the start bounds are built (#2379).
-        let mut rho = base.clone();
-        for j in 0..n_rho {
-            let pen = &self.canonical_penalties[j];
-            // tr(S_j): the penalty is PSD, so its trace is the sum of its
-            // positive eigenvalues (cached at construction).
-            let tr_s: f64 = pen.positive_eigenvalues.iter().sum();
-            if let Some(rho_j) = crate::seeding::commensurate_curvature_rho(
-                gram_diag.view(),
-                pen.col_range.clone(),
-                tr_s,
-            ) {
-                rho[j] = bounds.clamp(rho_j);
-            }
-        }
-        Ok(Some(rho))
     }
 
     /// Returns the effective Hessian and the ridge value used (if any).
@@ -4172,9 +4045,6 @@ impl<'a> RemlState<'a> {
             glm_first_step_gram: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
             persistent_warm_start_key: RwLock::new(None),
-            persistent_latent_values_fingerprint: None,
-            persistent_latent_values_cache: RwLock::new(PersistentLatentValuesCache::default()),
-            analytic_penalty_registry_fingerprint: 0,
             persistent_warm_start_loaded: AtomicBool::new(false),
             persistent_warm_start_store_suppression: AtomicUsize::new(0),
             persistent_warm_start_store: std::sync::OnceLock::new(),
@@ -4400,26 +4270,6 @@ impl<'a> RemlState<'a> {
             .store(false, Ordering::Relaxed);
     }
 
-    pub(in crate::estimate) fn set_analytic_penalty_registry_fingerprint(
-        &mut self,
-        fingerprint: u64,
-    ) {
-        if self.analytic_penalty_registry_fingerprint == fingerprint {
-            return;
-        }
-        self.analytic_penalty_registry_fingerprint = fingerprint;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_persistent_latent_values_fingerprint(&mut self, fingerprint: u64) {
-        self.persistent_latent_values_fingerprint = Some(fingerprint);
-    }
-
     /// Creates a sanitized cache key from rho values.
     /// Returns None if any component is NaN, in which case caching is skipped.
     /// Maps -0.0 to 0.0 to ensure consistency in caching.
@@ -4591,7 +4441,7 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
-        let bundle = self.obtain_eval_bundle(rho)?;
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
         if let Some(sparse) = bundle.sparse_exact.as_ref() {
             let h = gam_linalg::sparse_exact::assemble_sparse_factor_h_dense(&sparse.factor)?;
             if h.nrows() != self.p || h.ncols() != self.p {
@@ -4689,8 +4539,12 @@ impl<'a> RemlState<'a> {
     /// bounds and mode live in (gam#2765). Every consumer that asks "are these coefficient-space
     /// columns already in the original basis?" reads this one predicate, so a fit cannot be
     /// assembled in one frame and warm-started from another.
-    pub(crate) fn criterion_leaves_the_original_basis(&self, pr: &PirlsResult) -> bool {
-        self.prices_constrained_laplace(pr) || self.active_constraint_free_basis(pr).is_some()
+    pub(crate) fn criterion_leaves_the_original_basis(
+        &self,
+        pr: &PirlsResult,
+    ) -> Result<bool, EstimationError> {
+        Ok(self.prices_constrained_laplace(pr)
+            || self.active_constraint_free_basis(pr)?.is_some())
     }
 
     /// The free basis this fit's CRITERION is reduced onto, or `None` where it is not reduced.
@@ -4700,30 +4554,25 @@ impl<'a> RemlState<'a> {
     /// from — the Hessian, the penalty roots, the design the Firth operator is built on, the
     /// Tierney-Kadane correction's own evaluation basis — must read the same answer, or two of
     /// them describe different spaces.
-    pub(crate) fn criterion_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
+    pub(crate) fn criterion_free_basis(
+        &self,
+        pr: &PirlsResult,
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
         if self.prices_constrained_laplace(pr) {
-            None
+            Ok(None)
         } else {
             self.active_constraint_free_basis(pr)
         }
     }
 
-    pub(crate) fn active_constraint_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
-        let lin = pr.linear_constraints_transformed.as_ref()?;
-        // The active face the constrained solver and the outer KKT gate certify:
-        // scaled slack `(aᵢᵀβ − bᵢ)/‖aᵢ‖` within the primal feasibility contract, on
-        // unit-scaled rows (#2469).
-        let face = crate::active_set::active_face(pr.beta_transformed.as_ref(), lin)?;
-        if face.active_idx.is_empty() {
-            return None;
-        }
-        // Orthonormal basis for null(A_active): the SVD's own rank band, completed by
-        // pivoted Gram-Schmidt with no cutoff on an accepted residual.
-        let (rank, null_basis) = crate::active_set::null_space_of_rows(&face.a_active)?;
-        if rank == 0 {
-            return None;
-        }
-        Some(null_basis)
+    pub(crate) fn active_constraint_free_basis(
+        &self,
+        pr: &PirlsResult,
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
+        let Some(rows) = pr.linear_constraints_transformed.as_ref() else {
+            return Ok(None);
+        };
+        crate::active_set::free_basis_of_active_rows(pr.beta_transformed.as_ref(), rows)
     }
 
     /// Construct a `BarrierConfig` from linear inequality constraints `A β ≥ b`
@@ -4739,28 +4588,6 @@ impl<'a> RemlState<'a> {
     pub(super) fn enforce_constraint_kkt(&self, pr: &PirlsResult) -> Result<(), EstimationError> {
         let Some(kkt) = pr.constraint_kkt.as_ref() else {
             return Ok(());
-        };
-        // On a genuinely degenerate boundary face (linearly-dependent active
-        // rows), the active-row multipliers are non-unique and a strict 5e-6
-        // stationarity check is unreachable by construction. The inner
-        // active-set solver already certifies such iterates via its
-        // `degenerate_boundary_ok` clause at the relaxed
-        // `ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL` tolerance — without
-        // matching that here, the outer startup gate would refuse a
-        // legitimately converged constrained optimum. This relaxation is gated
-        // strictly on `working_set_rank_deficient`; it does NOT fire for
-        // `shape=concave`/`shape=convex`, whose active rows are independent
-        // coordinate lower bounds `γ_j ≥ 0` (full rank). Those converge from a
-        // strictly-interior cold seed (`project_point_strictly_into_feasible_cone`)
-        // and are held to the strict tolerance — their cold-vs-warm cache
-        // divergence (#873) was a seed problem, not a degeneracy. Primal / dual
-        // / complementarity stay on their strict tolerances; only the
-        // stationarity channel — the one mathematically unreachable on a
-        // rank-deficient face — gets the matching relaxation.
-        let stationarity_tol = if kkt.working_set_rank_deficient {
-            crate::active_set::ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL
-        } else {
-            KKT_TOL_STAT
         };
         // Scale-invariant stationarity, matching the inner active-set solver's
         // own acceptance contract: the stationarity residual `‖grad − Aᵀλ‖∞` is
@@ -4792,7 +4619,7 @@ impl<'a> RemlState<'a> {
         if kkt.primal_feasibility > KKT_TOL_PRIMAL
             || exceeds(kkt.dual_feasibility, KKT_TOL_DUAL)
             || exceeds(kkt.complementarity, KKT_TOL_COMP)
-            || exceeds(kkt.stationarity, stationarity_tol)
+            || exceeds(kkt.stationarity, KKT_TOL_STAT)
         {
             let mut worstrow_msg = String::new();
             if let Some(lin) = pr.linear_constraints_transformed.as_ref() {
@@ -4839,18 +4666,13 @@ impl<'a> RemlState<'a> {
                 })
                 .unwrap_or_default();
             return Err(EstimationError::ParameterConstraintViolation(format!(
-                "KKT residuals exceed tolerance: primal={:.3e}, dual={:.3e}, comp={:.3e}, stat={:.3e} (stat_rel={:.3e} vs tol={:.3e}{}; gradient_scale={:.3e}); active={}/{}{}{}{}",
+                "KKT residuals exceed tolerance: primal={:.3e}, dual={:.3e}, comp={:.3e}, stat={:.3e} (stat_rel={:.3e} vs tol={:.3e}; gradient_scale={:.3e}); active={}/{}{}{}{}",
                 kkt.primal_feasibility,
                 kkt.dual_feasibility,
                 kkt.complementarity,
                 kkt.stationarity,
                 kkt.stationarity / gradient_scale,
-                stationarity_tol,
-                if kkt.working_set_rank_deficient {
-                    ", degenerate face"
-                } else {
-                    ""
-                },
+                KKT_TOL_STAT,
                 kkt.gradient_scale,
                 kkt.n_active,
                 kkt.n_constraints,
@@ -5098,7 +4920,7 @@ impl<'a> RemlState<'a> {
             h_proj_inverse[[out_col, out_col]] = 1.0 / h_evals[src_col];
         }
         // The eigenpairs the kernel drops, from the same decomposition: its derivative couples
-        // them to the kept ones (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
+        // them to the kept ones (`PenaltySubspaceTrace::pseudo_logdet_cross`).
         let dropped: Vec<usize> = (0..p).filter(|index| !kept.contains(index)).collect();
         let mut dropped_basis = Array2::<f64>::zeros((p, dropped.len()));
         let mut dropped_eigenvalues = Array1::<f64>::zeros(dropped.len());
@@ -5397,8 +5219,6 @@ impl<'a> RemlState<'a> {
             return None;
         }
         hash_canonical_penalties(&mut hasher, self.canonical_penalties.as_ref());
-        // Analytic penalties alter the realized fit even when X and canonical S match.
-        hasher.write_u64(self.analytic_penalty_registry_fingerprint);
         hasher.write_usize(self.nullspace_dims.len());
         for &dim in &self.nullspace_dims {
             hasher.write_usize(dim);
@@ -5424,40 +5244,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned")
             .replace(key.clone());
         Some(key)
-    }
-
-    pub(crate) fn persistent_latent_values_cache_key(&self) -> Option<String> {
-        let latent_fingerprint = self.persistent_latent_values_fingerprint?;
-        self.persistent_warm_start_cache_key()
-            .map(|key| format!("persistent-latent-values-v2:{key}:{latent_fingerprint:016x}"))
-    }
-
-    pub(crate) fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let key = self.persistent_latent_values_cache_key()?;
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .lookup(&key, n_obs, latent_dim)
-    }
-
-    pub(crate) fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(key) = self.persistent_latent_values_cache_key() else {
-            return;
-        };
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .insert(key, values.clone());
     }
 
     pub(crate) fn load_persistent_warm_start_once(&self) {
@@ -7260,8 +7046,7 @@ impl<'a> RemlState<'a> {
             .likelihood
             .resolved_scale()
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // Capture the data-driven NB θ from the first converged λ-search solve
-        // and freeze it for the rest of the search (#1082).
+        // A search over ρ alone takes θ from its first converged solve (#1082).
         if matches!(
             resolved_likelihood_scale,
             gam_problem::ResolvedLikelihoodScale::NegativeBinomial {

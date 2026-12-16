@@ -36,7 +36,7 @@ def _sample(family: str) -> Any:
 )
 def test_method_names_the_sampler_that_ran(family: str, method: str, exact: bool) -> None:
     posterior = _sample(family)
-    assert (posterior.method, posterior.is_exact) == (method, exact)
+    assert (posterior.method, posterior.exact) == (method, exact)
     if method == "laplace":
         assert (posterior.rhat, posterior.ess) == (1.0, posterior.n_draws)
         assert posterior.acceptance_rate is None

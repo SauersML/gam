@@ -10,6 +10,7 @@
 //! criterion certificate, the smoothing forensics, the anisotropic scales, the
 //! measure-jet spectrum and the residual-cascade route.
 
+use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, PredictModelClass,
     SavedDeploymentExtension,
@@ -30,34 +31,10 @@ use serde::Serialize;
 /// The model-class label a saved model publishes in its prediction, sampling
 /// and summary payloads and on its report card.
 pub fn prediction_model_class_label(model: &FittedModel) -> String {
-    let payload = model.payload();
-    match &payload.family_state {
-        FittedFamily::Survival { .. } => match payload.survival_likelihood() {
-            _ if payload
-                .survival_cause_count
-                .is_some_and(|cause_count| cause_count > 1) =>
-            {
-                "competing risks survival".to_string()
-            }
-            Some("marginal-slope") => "survival marginal-slope".to_string(),
-            Some("location-scale") => "survival location-scale".to_string(),
-            None
-            | Some("latent")
-            | Some("latent-binary")
-            | Some("transformation")
-            | Some("weibull")
-            | Some("royston-parmar")
-            | Some(_) => model.predict_model_class().name().to_string(),
-        },
-        FittedFamily::LatentSurvival { .. } => "latent survival".to_string(),
-        FittedFamily::LatentBinary { .. } => "latent binary".to_string(),
-        FittedFamily::Standard { .. }
-        | FittedFamily::LocationScale { .. }
-        | FittedFamily::MarginalSlope { .. }
-        | FittedFamily::TransformationNormal { .. } => {
-            model.predict_model_class().name().to_string()
-        }
-    }
+    model
+        .survival_names()
+        .map_or(model.predict_model_class().name(), |(_, class)| class)
+        .to_string()
 }
 
 /// Synthesize a small representative data matrix from saved per-axis training
@@ -181,7 +158,7 @@ struct SummaryTermTables {
 }
 
 /// The saved training feature ranges every predictor's replay reads.
-fn summary_training_ranges(model: &FittedModel) -> Result<&[(f64, f64)], String> {
+pub(super) fn summary_training_ranges(model: &FittedModel) -> Result<&[(f64, f64)], String> {
     let payload = model.payload();
     let Some(ranges) = payload.training_feature_ranges.as_ref() else {
         return Err("model was saved without training feature ranges; refit to recover the \
@@ -205,11 +182,11 @@ fn summary_training_ranges(model: &FittedModel) -> Result<&[(f64, f64)], String>
 
 /// One predictor the per-smooth table presents: its frozen spec, and where its
 /// block sits in the fit's flat coefficient and penalty layouts.
-struct SummaryPredictorBlock<'a> {
+pub(super) struct SummaryPredictorBlock<'a> {
     /// The predictor's name on each of its rows, `None` for a single-predictor
     /// fit, whose rows need no qualifier.
-    predictor: Option<&'static str>,
-    spec: &'a TermCollectionSpec,
+    pub(super) predictor: Option<&'static str>,
+    pub(super) spec: &'a TermCollectionSpec,
     /// The payload field `spec` was read from, for the absence reasons.
     spec_field: &'static str,
     offset: gam_solve::estimate::SummaryBlockOffset,
@@ -238,11 +215,31 @@ enum SummaryBlockPlacement<'a> {
 
 impl SummaryPredictorBlock<'_> {
     /// How an absence reason names this predictor.
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         match self.predictor {
             Some(predictor) => format!("{predictor} predictor (`{}`)", self.spec_field),
             None => format!("`{}`", self.spec_field),
         }
+    }
+
+    /// The fit's coefficient at the first of the `columns` columns of this predictor's design,
+    /// which must fill its place in the fit block.
+    pub(super) fn first_coefficient(&self, columns: usize) -> Result<usize, String> {
+        let (time_columns, block) = match self.placement {
+            SummaryBlockPlacement::Leading => return Ok(self.offset.coefficients),
+            SummaryBlockPlacement::Whole(block) => (0, block),
+            SummaryBlockPlacement::CovariateTail { block, time_columns } => (time_columns, block),
+        };
+        if time_columns + columns != block.beta.len() {
+            return Err(format!(
+                "{}: the fit's {} block has {} coefficients, not the {time_columns} of a time \
+                 basis and the {columns} of the rebuilt design",
+                self.label(),
+                block.role.name(),
+                block.beta.len()
+            ));
+        }
+        Ok(self.offset.coefficients + time_columns)
     }
 }
 
@@ -272,12 +269,17 @@ impl SummaryPredictorBlock<'_> {
 /// such block (a competing-risks fit, whose covariates live inside every
 /// cause's time block) has no one block the spec builds, and is refused with
 /// its block roles rather than read at 0.
-fn summary_predictor_blocks<'a>(
+pub(super) fn summary_predictor_blocks<'a>(
     model: &'a FittedModel,
     fit: &'a gam_solve::estimate::UnifiedFitResult,
 ) -> Result<Vec<SummaryPredictorBlock<'a>>, String> {
     use gam_solve::estimate::{BlockRole, SummaryBlockOffset};
     let payload = model.payload();
+    if matches!(payload.family_state, FittedFamily::TransformationNormal { .. }) {
+        return Err("a term of a transformation-normal model has coefficients for every basis \
+                    function of the response, so it has no table of its own"
+            .to_string());
+    }
     let frozen = |spec: Option<&'a TermCollectionSpec>, field: &'static str| {
         let spec = spec.ok_or_else(|| {
             format!("model was saved without `{field}`; refit to recover the per-smooth table")
@@ -426,39 +428,7 @@ fn replay_predictor<'a>(
     let data = representative_data_from_ranges(ranges, &factor_levels);
     let design = gam_terms::smooth::build_term_collection_design(data.view(), predictor.spec)
         .map_err(|err| format!("{}: frozen-basis design replay failed: {err}", predictor.label()))?;
-    // Both term tables index the fit's coefficients through the design's
-    // columns, so a replay whose width does not fill its place in the block is
-    // refused for both, not only for the smooth table.
-    let columns = design.design.ncols();
-    match predictor.placement {
-        SummaryBlockPlacement::Leading => {}
-        SummaryBlockPlacement::Whole(block) => {
-            if columns != block.beta.len() {
-                return Err(format!(
-                    "{}: the rebuilt design has {columns} coefficients but the fit's {} block \
-                     has {}",
-                    predictor.label(),
-                    block.role.name(),
-                    block.beta.len()
-                ));
-            }
-        }
-        SummaryBlockPlacement::CovariateTail {
-            block,
-            time_columns,
-        } => {
-            if time_columns + columns != block.beta.len() {
-                return Err(format!(
-                    "{}: the fit's {} block has {} coefficients, not the {time_columns} of its \
-                     time prologue plus the {columns} of the rebuilt covariate design",
-                    predictor.label(),
-                    block.role.name(),
-                    block.beta.len()
-                ));
-            }
-            predictor.offset.coefficients += time_columns;
-        }
-    }
+    predictor.offset.coefficients = predictor.first_coefficient(design.design.ncols())?;
     Ok(ReplayedPredictor { predictor, design })
 }
 
@@ -628,7 +598,7 @@ fn predictor_block_smooth_terms(
 /// surfacing it is a pure read — no refit, no original data needed. The verdict
 /// here is the point-estimate sign tag only; the level-α geometry decision
 /// (and the κ = 0 flatness p-value) is the profile-CI from
-/// `curvature_inference_json`, which re-profiles `V_p(κ)` against the data.
+/// `gam_inference::term_reports::term_curvatures`, which re-profiles `V_p(κ)` against the data.
 fn summary_curvature_estimands(model: &FittedModel) -> Vec<SummaryCurvatureRow> {
     use gam_terms::smooth::SmoothBasisSpec;
     let payload = model.payload();
@@ -863,12 +833,13 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         view.covariance
             .map(|cov| (view.definition.as_str().to_string(), cov))
     });
-    let coefficients = fit
-        .beta
-        .iter()
+    let coefficients = coefficient_names(model, &fit)
+        .into_iter()
+        .zip(&fit.beta)
         .enumerate()
-        .map(|(index, estimate)| SummaryCoefficientRow {
+        .map(|(index, (name, estimate))| SummaryCoefficientRow {
             index,
+            name,
             estimate: *estimate,
             std_error: standard_errors.and_then(|values| values.get(index).copied()),
         })
@@ -887,6 +858,11 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     // family resolves one or the summary refuses.
     let scale = fit.scalar_dispersion_phi()?;
     let information_criteria = summary_information_criteria(&fit)?;
+    let mut notes = summary_notes(model);
+    let constrained = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
+    if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
+        notes.push(HELD_BY_A_CONSTRAINT.to_string());
+    }
     Ok(SummaryPayload {
         formula: model.payload().formula.clone(),
         family_name: model.display_family_name(),
@@ -909,15 +885,9 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         response_fingerprint: fit.training_response_fingerprint(),
         reml_score,
         raw_reml_score,
-        reml_score_unavailable: match (raw_reml_score, reml_score) {
-            (None, _) => Some(gam_solve::estimate::NO_CRITERION_AT_EXACT_FIT),
-            (Some(_), None) => Some(gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE),
-            (Some(_), Some(_)) => None,
-        },
-        null_space_logdet: fit.artifacts.null_space_logdet,
+        reml_score_unavailable: fit.no_comparable_criterion(),
         null_dim: fit.artifacts.null_space_dim.map(|dim| dim as f64),
         edf_total: fit.edf_total(),
-        edf_rank_bound: fit.edf_rank_bound().to_vec(),
         information_criteria,
         lambdas: fit.lambdas.to_vec(),
         coefficients,
@@ -932,7 +902,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         covariance: covariance.map(|(_, matrix)| matrix.to_owned()),
         coefficient_se_source: display_uncertainty.map(|view| view.definition.as_str().to_string()),
         convergence: summary_convergence(&fit),
-        notes: summary_notes(model),
+        notes,
     })
 }
 
@@ -1023,8 +993,17 @@ fn serialize_rows<S: serde::Serializer>(
 /// own reason it has no corrected AIC to rank on.
 fn comparison_candidate(
     name: String,
-    summary: SummaryPayload,
+    model: &FittedModel,
 ) -> Result<gam_solve::evidence::ComparisonCandidate, String> {
+    let summary = saved_model_summary(model).map_err(|error| error.to_string())?;
+    // A survival model goes by its baseline or its predictors, and these are what two models of
+    // one likelihood may differ in.
+    let family = match &model.payload().family_state {
+        FittedFamily::Survival { .. } | FittedFamily::LatentSurvival { .. } => {
+            model.likelihood().pretty_name().to_string()
+        }
+        _ => summary.family_name,
+    };
     let criteria = summary.information_criteria;
     let (Some(aic_corrected), Some(edf_corrected), Some(aic_conditional)) = (
         criteria.aic_corrected,
@@ -1043,7 +1022,7 @@ fn comparison_candidate(
         .ok_or_else(|| format!("compare_models: model '{name}' publishes no edf_total"))?;
     Ok(gam_solve::evidence::ComparisonCandidate {
         name,
-        family: summary.family_name,
+        family,
         n_obs: summary.n_obs,
         response_fingerprint: summary.response_fingerprint,
         null_deviance: summary.null_deviance,
@@ -1051,6 +1030,7 @@ fn comparison_candidate(
         aic_conditional,
         edf_corrected,
         edf_conditional,
+        coefficients: summary.coefficients.len(),
         reml_score: summary.reml_score,
     })
 }
@@ -1062,10 +1042,7 @@ pub fn compare_saved_models(
 ) -> Result<gam_solve::evidence::ModelComparison, String> {
     let candidates = models
         .iter()
-        .map(|(name, model)| {
-            let summary = saved_model_summary(model).map_err(|err| err.to_string())?;
-            comparison_candidate(name.clone(), summary)
-        })
+        .map(|(name, model)| comparison_candidate(name.clone(), model))
         .collect::<Result<Vec<_>, String>>()?;
     gam_solve::evidence::compare_models(candidates)
 }
@@ -1073,6 +1050,7 @@ pub fn compare_saved_models(
 #[derive(Serialize)]
 pub struct SummaryCoefficientRow {
     pub index: usize,
+    pub name: String,
     pub estimate: f64,
     pub std_error: Option<f64>,
 }
@@ -1091,7 +1069,7 @@ pub struct SummaryCoefficientRow {
 /// built from a saved model without the training rows, so it cannot run the
 /// per-term constrained refits the second-order test needs. The
 /// **second-order-accurate, Bartlett-corrected likelihood-ratio** p-value is
-/// computed on demand by `smooth_term_lr_inference_json` (Python
+/// computed on demand by `gam_inference::term_reports::smooth_significance` (Python
 /// `Model.smooth_significance(data)`), which auto-applies the exact Lawley
 /// factor whenever the family carries closed-form cumulant jets (#939/#1063).
 #[derive(Serialize)]
@@ -1142,7 +1120,7 @@ fn serialize_smooth_pvalue_unavailable<S: serde::Serializer>(
 /// estimate the fit ALREADY produced and is surfaced with zero refit. The
 /// profile-CI and the interior κ = 0 flatness LR test require re-profiling
 /// `V_p(κ)` against the original data and are produced on demand by the
-/// `curvature_inference_json` entry (which the data-carrying caller invokes).
+/// `gam_inference::term_reports::term_curvatures` entry (which the data-carrying caller invokes).
 #[derive(Serialize)]
 pub struct SummaryCurvatureRow {
     /// `curv(...)` term name.
@@ -1153,7 +1131,7 @@ pub struct SummaryCurvatureRow {
     pub kappa_hat: f64,
     /// Sign-of-κ̂ geometry tag: `"spherical"` (κ̂>0), `"flat"` (κ̂=0), or
     /// `"hyperbolic"` (κ̂<0). A point estimate only — the level-α verdict comes
-    /// from the profile-CI endpoints via `curvature_inference_json`.
+    /// from the profile-CI endpoints via `gam_inference::term_reports::term_curvatures`.
     pub geometry: &'static str,
 }
 
@@ -1262,13 +1240,15 @@ pub struct SummaryPayload {
     /// Cross-model comparable criterion: `raw_reml_score` plus the rank-aware
     /// Tierney-Kadane normalizer over the penalty null space.
     ///
-    /// `null` in two cases, each named by `reml_score_unavailable`, and no
+    /// `null` in three cases, each named by `reml_score_unavailable`, and no
     /// surface substitutes a number for it:
     /// - the fit has **no** criterion at all (`raw_reml_score` is `null` too),
     ///   which is a different statement from "not recorded": an
     ///   exactly-interpolating Gaussian fit has `φ̂ = 0`, so its restricted
     ///   likelihood is unbounded and every score derived from it is undefined
     ///   (#2595);
+    /// - the fit obeys inequality constraints, and its criterion leaves out what
+    ///   they rule out;
     /// - the fit has a raw criterion but no penalty null-space metadata, so the
     ///   normalizer cannot be formed and no score comparable across fits exists
     ///   (#2627).
@@ -1279,14 +1259,8 @@ pub struct SummaryPayload {
     /// Why `reml_score` is `null`. Present iff `reml_score` is `null`, so a
     /// reader never sees an absence without its reason.
     pub reml_score_unavailable: Option<&'static str>,
-    pub null_space_logdet: Option<f64>,
     pub null_dim: Option<f64>,
     pub edf_total: Option<f64>,
-    /// Each penalty block's rank-bound status beside the EDF fields (#2901). An
-    /// `Uncertified` or `NotAssessed` block's trace and EDF are published unclamped,
-    /// and so is `edf_total` when any block is not certified. Empty when the fit
-    /// recorded none.
-    pub edf_rank_bound: Vec<gam_solve::estimate::EdfRankBound>,
     /// Conditional and smoothing-corrected AIC, flattened into the summary.
     #[serde(flatten)]
     pub information_criteria: SummaryInformationCriteria,
@@ -1318,7 +1292,7 @@ pub struct SummaryPayload {
     /// Fitted curvature estimates for any `curv(...)` constant-curvature smooths
     /// (#944). Empty when the model has no constant-curvature term. κ̂ is the
     /// estimate the fit already produced; the CI and flatness p-value are
-    /// produced on demand by `curvature_inference_json`.
+    /// produced on demand by `gam_inference::term_reports::term_curvatures`.
     pub curvature_estimands: Vec<SummaryCurvatureRow>,
     /// Per-smooth basis-adequacy evidence (#2774): does the fit's residual still
     /// carry structure in each smooth's covariates that its realized basis
@@ -1341,11 +1315,16 @@ pub struct SummaryPayload {
     pub convergence: SummaryConvergence,
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
-    /// (`informational_notes`: defaults chosen on the user's behalf), then
-    /// what is known about the intervals of a flexible link. Empty when there
-    /// is nothing to say.
+    /// (`informational_notes`: defaults chosen on the user's behalf), and last
+    /// what is known about its intervals: under a flexible link, and where a
+    /// constraint holds the fit. Empty when there is nothing to say.
     pub notes: Vec<String>,
 }
+
+/// Simulated 95 % intervals beside a bound that holds the curve covered as little as 53 %
+/// (docs/formulas.md, shape-constrained smooths).
+const HELD_BY_A_CONSTRAINT: &str = "A constraint holds this fit back from what the data alone \
+     would give. Where it does, the intervals can be far too narrow.";
 
 /// The measured coverage of a flexible link's intervals, from the table under
 /// `flexible(base)` in `docs/families-and-links.md`.
@@ -1727,39 +1706,19 @@ fn residual_cascade_report_input(
     feature_columns: &[String],
     fit: &gam_solve::residual_cascade::ResidualCascadeFit,
 ) -> ReportInput {
-    use gam_solve::residual_cascade::LogdetMethod;
     let lambda = fit.lambda();
     let mut notes = vec![format!(
-        "Exact O(n log n) multiresolution residual cascade for s({features}): \
-         λ={lambda:.4e}, σ²={sigma2:.4e}, levels={levels}, centers={centers}, \
-         coeffs={coeffs}. CG backward error={cg_resid:.2e} over {cg_iters} \
-         iterations. The cascade retains the multilevel Wendland posterior, not \
-         a dense design/Gram, so no coefficient table is shown.",
+        "Multiresolution residual cascade for s({features}): λ={lambda:.4e}, \
+         σ²={sigma2:.4e}, levels={levels}, centers={centers}, coeffs={coeffs}. \
+         Coefficients, log-determinant and posterior variance come from one exact \
+         sparse Cholesky factor. The coefficients weight nested bumps and have no \
+         reading one by one, so no coefficient table is shown.",
         features = feature_columns.join(", "),
         sigma2 = fit.sigma2,
         levels = fit.num_levels(),
         centers = fit.num_centers(),
         coeffs = fit.num_coeffs(),
-        cg_resid = fit.certificate.solve_rel_residual,
-        cg_iters = fit.certificate.solve_iters,
     )];
-    // Which machinery selected λ is a property of the fit a reader cannot infer
-    // from the numbers above: past the dense sizing cap the profiled residual and
-    // its λ derivatives come from a Golub–Meurant quadrature whose own convergence
-    // admitted it, or — when none did — from a solve at every λ. Those are
-    // different criteria and the report says which one this fit was selected on.
-    notes.push(
-        match fit.certificate.logdet_method {
-            LogdetMethod::DenseExact | LogdetMethod::SparseExact => {
-                "The smoothing criterion was computed exactly."
-            }
-            LogdetMethod::Slq => {
-                "The smoothing criterion uses a randomized estimate of a log-determinant, with \
-                 fixed random numbers."
-            }
-        }
-        .to_string(),
-    );
     if let Some(refinement) = fit.refinement.as_ref() {
         notes.push(format!(
             "Refinement stopped because one more level would improve the penalized objective by \

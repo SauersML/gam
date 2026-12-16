@@ -182,7 +182,7 @@ impl AutoSmooth {
         let filled = format!("{function}({})", arguments.join(", "));
         let mut terms: Vec<&str> = self.terms.iter().map(String::as_str).collect();
         terms[self.position] = &filled;
-        Ok(assemble_formula(&self.response, &terms))
+        assemble_formula(&self.response, &terms)
     }
 }
 

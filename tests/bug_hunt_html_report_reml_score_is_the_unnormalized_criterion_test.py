@@ -27,14 +27,10 @@ value equalled ``summary().raw_reml_score`` to its printed precision in every ro
     y ~ w + v + s(x)            170.03508              163.44422        6.591      3
     y ~ w + v + z + s(x)        174.09721              166.55231        7.545      4
 
-The gap is exactly the normalizer the summary applies,
-``0.5*null_space_logdet - 0.5*null_dim*log(2*pi)``. At 69befd10c5 every formula
-above reports ``null_dim == 1``, so the gap measured 2.188 in all six rows, but the
-two surfaces still disagreed on the one label they share.
+The gap is exactly the normalizer the summary applied at the time.
 
 The comparable criterion is now one Rust function,
-``gam_solve::topology_selector::comparable_reml_score`` (reached through
-``UnifiedFitResult::comparable_reml_score``). The summary, ``compare_models``, and
+``UnifiedFitResult::comparable_reml_score``. The summary, ``compare_models``, and
 both report producers (``gam report`` and ``Model.report()``) read it, so the
 report's ``REML / LAML`` row is the criterion ``summary()`` calls ``reml_score``.
 """
@@ -42,7 +38,6 @@ report's ``REML / LAML`` row is the criterion ``summary()`` calls ``reml_score``
 from __future__ import annotations
 
 import importlib
-import math
 import re
 from typing import Any
 
@@ -119,10 +114,7 @@ def test_control_the_report_value_is_the_raw_criterion_plus_the_normalizer(
     model = gamfit.fit(_data(), formula, family="gaussian")
     summary = model.summary()
     rows = _report_rows(model, tmp_path)
-    null_dim = float(summary.null_dim)
-    normalizer = 0.5 * float(summary.null_space_logdet) - 0.5 * null_dim * math.log(
-        2.0 * math.pi
-    )
+    normalizer = float(summary.reml_score) - float(summary.raw_reml_score)
     assert abs(normalizer) > 1.0e-2, (
         f"{formula}: normalizer {normalizer} is too small to tell the raw criterion apart"
     )

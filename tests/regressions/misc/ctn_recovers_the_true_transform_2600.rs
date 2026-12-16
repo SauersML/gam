@@ -96,7 +96,7 @@ fn ctn_recovers_the_true_lognormal_transform_2600() {
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode lognormal column");
     let cfg = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("y ~ 1", &data, &cfg).expect(
@@ -104,7 +104,7 @@ fn ctn_recovers_the_true_lognormal_transform_2600() {
          density it had none at any smoothing strength and this fit refused at seed validation",
     );
     let FitResult::TransformationNormal(fit) = result else {
-        panic!("expected a TransformationNormal fit result for transformation_normal=true");
+        panic!("expected a TransformationNormal fit result for the transformation-normal family");
     };
     let block = fit
         .fit

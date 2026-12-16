@@ -153,7 +153,7 @@ fn improper_cone_posterior_evidence(fit: &UnifiedFitResult) -> Option<JeffreysAr
     };
     (certificate.is_proper() == Some(false)).then(|| {
         JeffreysArmingEvidence::ImproperConePosterior {
-            ambient_negative: certificate.ambient_inertia.negative,
+            ambient_negative: certificate.ambient_inertia().negative,
             reduced_negative: certificate.reduced_inertia.negative,
             lineality_negative: certificate.lineality_inertia.negative,
             copositive_minimum: certificate.copositive_minimum,

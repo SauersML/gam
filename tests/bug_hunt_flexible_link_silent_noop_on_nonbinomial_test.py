@@ -29,8 +29,7 @@ def test_flexible_link_kwarg_is_rejected_on_gaussian():
             df,
             "y ~ x",
             family="gaussian",
-            link="identity",
-            flexible_link=True,
+            link="flexible(identity)",
         )
 
 

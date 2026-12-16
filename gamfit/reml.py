@@ -26,7 +26,6 @@ __all__ = [
     "gaussian_reml_fit_blocks",
     "gaussian_reml_fit_blocks_orthogonal",
     "gaussian_reml_fit_constrained",
-    "gaussian_reml_optimize_latent",
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
 ]
@@ -188,78 +187,4 @@ def gaussian_weighted_ridge_batch(
     """
     return rust_module().gaussian_weighted_ridge_batch(
         x, y, penalty, weights, ridge_lambda, row_counts
-    )
-
-
-def gaussian_reml_optimize_latent(
-    y: ArrayLike,
-    centers: ArrayLike,
-    *,
-    t: ArrayLike | None = None,
-    m: int = 2,
-    manifold: str = "euclidean",
-    weights: ArrayLike | None = None,
-    aux_u: ArrayLike | None = None,
-    aux_family: str = "ridge",
-    aux_strength: float | None = None,
-    dim_selection_log_precision: ArrayLike | None = None,
-    max_iter: int = 200,
-    grad_tol: float = 1.0e-8,
-    stationarity_reference: float | None = None,
-) -> dict[str, Any]:
-    """Fits ``y ≈ f(t)`` where the coordinates ``t`` of the rows are estimated too.
-
-    ``f`` is a :class:`gamfit.smooth.Duchon` smooth of order ``m`` on ``centers``, ``(K, d)``. A
-    trust region moves ``t`` down the REML score of the fit, with the smoothing parameter and the
-    coefficients at their optimum for every ``t``. The score has many local minima, and ``t`` is
-    found only up to a smooth reparametrization of ``f``.
-
-    Parameters
-    ----------
-    y : array of shape ``(n, p)``
-    t : array of shape ``(n, d)``, optional
-        Where the solve starts. By default it starts from Laplacian eigenmaps of ``y``, which
-        order the rows along a curve or surface; a ``"sphere"`` has no such start.
-    manifold : ``"euclidean"``, ``"circle"``, ``"torus"`` or ``"sphere"``
-        A torus has one angle per coordinate, a circle is a torus with one; the points of a
-        sphere are unit vectors.
-    aux_u, aux_family, aux_strength : optional
-        Pull ``t`` towards its regression on the covariates ``aux_u``, ``(n, q)``, by a Gaussian
-        prior with precision ``aux_strength``, by default the one that REML selects.
-    dim_selection_log_precision : array of length d, optional
-        The log precision of a zero-mean Gaussian prior on each coordinate.
-    grad_tol : positive float
-        How far the norm of the gradient in ``t`` must fall, relative to its value at the start or
-        to 1 where that is larger.
-    stationarity_reference : float, optional
-        The gradient norm that ``grad_tol`` is relative to, for a solve that goes on from another.
-
-    Returns
-    -------
-    dict
-        The outputs of :func:`gaussian_reml_fit` but ``state``; ``t``, ``(n, d)``;
-        ``aux_strength`` with ``aux_u``; and ``grad_t_norm``, ``grad_t_norm_init`` and
-        ``grad_t_norm_scaled``, the test that ``grad_tol`` applies to.
-
-    Raises
-    ------
-    gamfit.errors.ConvergenceError
-        If ``max_iter`` iterations do not reach ``grad_tol``. The error has the three gradient
-        norms, the ``reml_score`` and the last coordinates ``checkpoint_t``. To go on, pass
-        ``checkpoint_t`` as ``t`` and ``grad_t_norm_init`` as ``stationarity_reference``.
-    """
-    return rust_module().gaussian_reml_optimize_latent(
-        y,
-        centers,
-        t,
-        m,
-        manifold,
-        weights,
-        aux_u,
-        aux_family,
-        aux_strength,
-        dim_selection_log_precision,
-        max_iter,
-        grad_tol,
-        stationarity_reference,
     )
