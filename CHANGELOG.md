@@ -7,6 +7,11 @@
   the interpolant from both sides between and beyond the nodes, and the filter now holds it there.
   The order ladder no longer stops at a rounding bound that this makes obsolete: it stops where the
   next order does not fit in memory, and reports the rank's growth as unresolved.
+- **An event-history rank step reads the finer order once.** Whether to add a latent factor used to
+  be computed in full at two Gauss-Hermite orders, and again at every order above. It is now
+  computed at the fit's order and checked against the next one at the loading where the decision
+  turns. Each entry of `rank_path` carries one outcome, and `growth_unresolved` says which integral
+  the step could not resolve.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

@@ -113,8 +113,11 @@ differentiating the computed augmented-factor likelihood. It integrates the
 existing latent process and includes derivatives of reference centring.
 Sampled likelihood profiles along the resulting eigen-directions propose a
 loading prior. Their product is an approximation used to initialise the joint
-fit. Final candidate acceptance compares the joint solver's LAML criterion;
-the reported accepted gain comes from that comparison.
+fit. The profiles are sampled at the fit's own Gauss-Hermite order. The next
+order is read once, at the loading where the decision turns, and the order is
+raised only where that reading would change whether the factor is taken. Final
+candidate acceptance compares the joint solver's LAML criterion; the reported
+accepted gain comes from that comparison.
 
 LAML is a Laplace approximation, not exact Bayesian evidence. The rate search,
 the prior choices, and numerical quadrature also affect the comparison.
