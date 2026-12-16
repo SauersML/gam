@@ -573,14 +573,12 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// hyper-derivatives are required to produce a correct cost. Skipping
     /// the hyper_dir validation and the per-direction conditioning loop is
     /// what makes line-search probes cheap in the iso/aniso joint paths.
-    pub(crate) fn prepare_eval_state_cost_only(
+    fn prepare_eval_state_cost_only(
         &mut self,
         x: &DesignMatrix,
         s_list: &[BlockwisePenalty],
         nullspace_dims: &[usize],
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-        theta: &Array1<f64>,
-        rho_dim: usize,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
         context: &str,
         design_revision: Option<u64>,
@@ -665,8 +663,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             s_list,
             nullspace_dims,
             linear_constraints,
-            theta,
-            rho_dim,
             warm_start_beta,
             context,
             design_revision,

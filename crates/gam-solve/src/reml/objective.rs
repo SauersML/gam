@@ -2676,31 +2676,8 @@ impl<'a> RemlState<'a> {
                 let (coords, epf, repf, fixed_drift_deriv) =
                     self.build_tau_unified_objects_from_bundle(rho, &bundle, hyper_dirs)?;
                 (coords, Some(epf), Some(repf), fixed_drift_deriv)
-            } else if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
-                (
-                    self.build_tau_hyper_coords_sparse_exact(rho, &bundle, hyper_dirs, false)?,
-                    None,
-                    None,
-                    None,
-                )
-            } else if matches!(
-                bundle.pirls_result.coordinate_frame,
-                pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
-            {
-                (
-                    self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?,
-                    None,
-                    None,
-                    None,
-                )
             } else {
-                (
-                    self.build_tau_hyper_coords(rho, &bundle, hyper_dirs, false)?,
-                    None,
-                    None,
-                    None,
-                )
+                (self.tau_hyper_coords(rho, &bundle, hyper_dirs)?, None, None, None)
             }
         } else {
             (Vec::new(), None, None, None)
@@ -2794,17 +2771,7 @@ impl<'a> RemlState<'a> {
         };
 
         let ext_coords = if !hyper_dirs.is_empty() {
-            if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
-                self.build_tau_hyper_coords_sparse_exact(rho, &bundle, hyper_dirs, false)?
-            } else if matches!(
-                bundle.pirls_result.coordinate_frame,
-                pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
-            {
-                self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?
-            } else {
-                self.build_tau_hyper_coords(rho, &bundle, hyper_dirs, false)?
-            }
+            self.tau_hyper_coords(rho, &bundle, hyper_dirs)?
         } else {
             Vec::new()
         };

@@ -1329,8 +1329,7 @@ impl<'a> RemlState<'a> {
         let backend_label;
         let result = if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
             backend_label = "sparse_exact";
-            let ext_coords =
-                self.build_tau_hyper_coords_sparse_exact(rho, bundle, hyper_dirs, true)?;
+            let ext_coords = self.build_tau_hyper_coords_original_basis(rho, bundle, hyper_dirs)?;
             let (ext_pair_fn, rho_ext_pair_fn) =
                 self.build_tau_pair_callbacks_sparse_exact(rho, bundle, hyper_dirs)?;
             let fixed_drift_deriv = if self.config.likelihood.spec.is_gaussian_identity()
@@ -1348,8 +1347,7 @@ impl<'a> RemlState<'a> {
             .is_none()
         {
             backend_label = "original_basis";
-            let ext_coords =
-                self.build_tau_hyper_coords_original_basis(rho, bundle, hyper_dirs, true)?;
+            let ext_coords = self.build_tau_hyper_coords_original_basis(rho, bundle, hyper_dirs)?;
             let (ext_pair_fn, rho_ext_pair_fn) =
                 self.build_tau_pair_callbacks_original_basis(rho, bundle, hyper_dirs)?;
             let fixed_drift_deriv = if self.config.likelihood.spec.is_gaussian_identity()
@@ -1361,7 +1359,7 @@ impl<'a> RemlState<'a> {
             Ok((ext_coords, ext_pair_fn, rho_ext_pair_fn, fixed_drift_deriv))
         } else {
             backend_label = "generic";
-            let ext_coords = self.build_tau_hyper_coords(rho, bundle, hyper_dirs, true)?;
+            let ext_coords = self.build_tau_hyper_coords(rho, bundle, hyper_dirs)?;
             let (ext_pair_fn, rho_ext_pair_fn) =
                 self.build_tau_pair_callbacks(rho, bundle, hyper_dirs)?;
             let fixed_drift_deriv = if self.config.likelihood.spec.is_gaussian_identity()
@@ -1411,7 +1409,6 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         bundle: &EvalShared,
         hyper_dirs: &[DirectionalHyperParam],
-        for_hessian: bool,
     ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
         let psi_dim = hyper_dirs.len();
         let lambdas =
@@ -2029,7 +2026,6 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         bundle: &EvalShared,
         hyper_dirs: &[DirectionalHyperParam],
-        for_hessian: bool,
     ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
         let psi_dim = hyper_dirs.len();
 
@@ -2225,17 +2221,25 @@ impl<'a> RemlState<'a> {
         )
     }
 
-    pub(crate) fn build_tau_hyper_coords_sparse_exact(
+    /// One coordinate per ψ direction, built in the frame the criterion was
+    /// priced in.
+    pub(crate) fn tau_hyper_coords(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
         hyper_dirs: &[DirectionalHyperParam],
-        for_hessian: bool,
     ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        if bundle.sparse_exact.is_none() {
-            crate::bail_invalid_estim!("missing sparse exact evaluation payload");
+        let pirls_result = bundle.pirls_result.as_ref();
+        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd
+            || (matches!(
+                pirls_result.coordinate_frame,
+                crate::pirls::PirlsCoordinateFrame::TransformedQs
+            ) && !self.criterion_leaves_the_original_basis(pirls_result))
+        {
+            self.build_tau_hyper_coords_original_basis(rho, bundle, hyper_dirs)
+        } else {
+            self.build_tau_hyper_coords(rho, bundle, hyper_dirs)
         }
-        self.build_tau_hyper_coords_original_basis(rho, bundle, hyper_dirs, for_hessian)
     }
 
     /// Sparse-exact τ×τ and ρ×τ pair callbacks in original coordinates.
