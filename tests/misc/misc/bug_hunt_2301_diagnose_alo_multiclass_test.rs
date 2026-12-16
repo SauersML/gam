@@ -298,15 +298,9 @@ fn assert_alo_matches_brute_force_loo(
     for &(row, brute) in brute_force {
         let alo = diag.diagnostics.eta_tilde[row][0];
         // Per-row bound scale: the coordinate's POSTERIOR PREDICTIVE SE
-        // √(x_dᵀH⁻¹x_d) — the genuine model-based uncertainty. The previous
-        // scale, √alo_variance, is NOT an uncertainty: with the rank-1
-        // self-score covariance of a single deletion it collapses exactly to
-        // |Δη| (the ALO correction itself), so the gate degenerated to
-        // |ALO − refit| ≤ 4·|ALO| and was guaranteed fragile at boundary rows
-        // where the exact refit's smoothing RESELECTION (a global effect the
-        // fixed-smoothing ALO correctly does not model) dominates the local
-        // deletion correction (#2301: 0.117 vs 0.102 at the worst-leverage
-        // row). The posterior SE is legitimately large exactly at those rows,
+        // √(x_dᵀH⁻¹x_d). An exact refit also reselects the smoothing, a global
+        // effect that the fixed-smoothing ALO does not model and that is
+        // largest at boundary rows (#2301), where this SE is large too,
         // bounding the reselection shift on a derived basis.
         let se = diag.diagnostics.predictive_variance[row][0].sqrt();
         let gap = (alo - brute).abs();

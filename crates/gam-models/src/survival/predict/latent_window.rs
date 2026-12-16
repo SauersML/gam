@@ -12,6 +12,7 @@ use crate::fit_orchestration::PreparedSurvivalTimeStack;
 use crate::survival::construction::SurvivalTimeBasisConfig;
 use crate::survival::lognormal_kernel::{HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet};
 use gam_solve::quadrature::QuadratureContext;
+use gam_terms::inference::formula_dsl::{parse_formula, parse_surv_interval_response};
 use ndarray::Axis;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::ops::Range;
@@ -43,6 +44,29 @@ pub struct LatentWindowBand {
     pub standard_error: Array1<f64>,
     pub lower: Array1<f64>,
     pub upper: Array1<f64>,
+}
+
+/// The right ends of the rows of a `SurvInterval(L, R, event)` fit, whose exits are `left`. A row
+/// without an event is censored at `L`, and its own `R` is not read.
+fn interval_right_ends(
+    req: &SurvivalPredictRequest<'_>,
+    left: &Array1<f64>,
+) -> Result<Option<Array1<f64>>, SurvivalPredictError> {
+    let response = parse_formula(&req.model.formula).map_err(|error| error.to_string())?.response;
+    let columns = parse_surv_interval_response(&response).map_err(|error| error.to_string())?;
+    let Some((_, right, event)) = columns else {
+        return Ok(None);
+    };
+    let right = req.data.column(resolve_role_col(req.col_map, &right, "interval right")?);
+    let event = req.data.column(resolve_role_col(req.col_map, &event, "survival event")?);
+    let end = |row: usize| match (left[row], right[row]) {
+        (left, _) if event[row] < 0.5 => Ok(left),
+        (left, right) if right.is_finite() && right > left => Ok(right),
+        (left, right) => Err(SurvivalPredictError::InvalidInput {
+            reason: format!("row {row} has the interval ({left}, {right}], which is not one"),
+        }),
+    };
+    (0..left.len()).map(end).collect::<Result<_, _>>().map(Some)
 }
 
 /// A saved latent-window model on a request's rows.
@@ -206,10 +230,21 @@ impl LatentWindows {
         Ok(stack)
     }
 
-    /// The baseline and covariate blocks of the fitted rows.
-    pub(super) fn fitted_rows(self) -> Result<LatentWindowRows, SurvivalPredictError> {
+    /// The baseline and covariate blocks of the fitted rows of `req`, the request `self` is of.
+    pub(super) fn fitted_rows(
+        self,
+        req: &SurvivalPredictRequest<'_>,
+    ) -> Result<LatentWindowRows, SurvivalPredictError> {
         let stack = self.time_stack(&self.entry, &self.exit)?;
+        let right = interval_right_ends(req, &self.exit)?
+            .map(|right| self.time_stack(&self.entry, &right))
+            .transpose()?;
         Ok(LatentWindowRows {
+            right: right.map(|right| IntervalRightEnds {
+                design: right.time_design_exit,
+                offset: right.eta_offset_exit,
+                unloaded_mass: right.unloaded_mass_exit,
+            }),
             time: EntryExitBlock {
                 entry: stack.time_design_entry,
                 exit: stack.time_design_exit,

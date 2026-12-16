@@ -54,8 +54,8 @@ use log_hazard::*;
 use surface::*;
 pub use bands::CompetingRisksBands;
 pub use fitted_rows::{
-    EntryExitBlock, FittedSurvivalBlocks, FittedSurvivalRows, LatentWindowRows, LocationScaleRows,
-    LogHazardRows, MarginalSlopeRows, fitted_survival_rows,
+    EntryExitBlock, FittedSurvivalBlocks, FittedSurvivalRows, IntervalRightEnds, LatentWindowRows,
+    LocationScaleRows, LogHazardRows, MarginalSlopeRows, fitted_survival_rows,
 };
 pub use latent_window::{
     LatentWindowBand, LatentWindowPosterior, LatentWindowSurvivalResult,

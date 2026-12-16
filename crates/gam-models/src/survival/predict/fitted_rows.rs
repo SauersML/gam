@@ -94,11 +94,20 @@ pub struct MarginalSlopeRows {
 
 pub struct LatentWindowRows {
     pub time: EntryExitBlock,
+    /// The right ends of the intervals of a `SurvInterval(L, R, event)` fit, whose exit is `L`.
+    pub right: Option<IntervalRightEnds>,
     pub covariates: DesignMatrix,
     pub offset: Array1<f64>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub unloaded_hazard_exit: Array1<f64>,
+}
+
+/// The loaded index and the unloaded mass at the right end of each row's interval.
+pub struct IntervalRightEnds {
+    pub design: DesignMatrix,
+    pub offset: Array1<f64>,
+    pub unloaded_mass: Array1<f64>,
 }
 
 /// Rebuild the rows `req.model`'s likelihood has on `req`'s table. Only the table and the offsets of
@@ -119,7 +128,7 @@ pub fn fitted_survival_rows(
             FittedSurvivalBlocks::MarginalSlope(marginal_slope_rows(req, &entry, &exit)?)
         }
         SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => {
-            FittedSurvivalBlocks::Latent(LatentWindows::new(req)?.fitted_rows()?)
+            FittedSurvivalBlocks::Latent(LatentWindows::new(req)?.fitted_rows(req)?)
         }
     };
     Ok(FittedSurvivalRows {

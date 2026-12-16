@@ -22,7 +22,7 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec!["row", "leverage", "alo_coordinates", "alo_se", "cook"]);
     for row in rows.into_iter().take(12) {
-        let standard_errors = diagnostics.alo_variance[row].mapv(|variance| variance.sqrt());
+        let standard_errors = diagnostics.predictive_variance[row].mapv(f64::sqrt);
         table.add_row(Row::from(vec![
             Cell::new(row),
             Cell::new(format!("{:.4}", diagnostics.leverage[row])),

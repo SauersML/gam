@@ -1,9 +1,10 @@
 //! Leave-one-out replay of the saved survival likelihoods.
 
 use gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar;
-use gam_models::inference::model::FittedModelError;
 use gam_models::quadrature::QuadratureContext;
-use gam_models::survival::latent::fixed_latent_hazard_frailty;
+use gam_models::survival::latent::{
+    LATENT_SURVIVAL_EVENT_INTERVAL, fixed_latent_hazard_frailty,
+};
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use gam_models::survival::predict::{
     FittedSurvivalBlocks, LatentWindowRows, LocationScaleRows, LogHazardRows, MarginalSlopeRows,
@@ -19,9 +20,7 @@ use gam_models::survival::{
     survival_location_scale_alo_row_geometry, survival_location_scale_time_wiggle_basis_authority,
 };
 use gam_problem::BlockRole;
-use gam_solve::model_types::UnifiedFitResult;
 use ndarray::Axis;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::*;
 
@@ -30,14 +29,6 @@ pub(super) fn compute_saved_survival_alo(
     rows: &FittedSurvivalRows,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let n = rows.entry_at_origin.len();
-    if observations.response.len() != n || observations.prior_weights.len() != n {
-        return Err(invalid(format!(
-            "saved survival ALO row mismatch: rows={n}, response={}, weights={}",
-            observations.response.len(),
-            observations.prior_weights.len(),
-        )));
-    }
     match &rows.blocks {
         FittedSurvivalBlocks::LogHazard(blocks) => {
             log_hazard_alo(model, blocks, &rows.entry_at_origin, observations)
@@ -72,12 +63,6 @@ fn event_codes(
         .collect()
 }
 
-fn fitted(model: &FittedModel) -> Result<&UnifiedFitResult, EstimationError> {
-    let fit = model.payload().fit_result.as_ref();
-    fit.ok_or_else(|| invalid("saved survival ALO requires a canonical fitted coefficient state"))
-}
-
-/// The coefficients of the block fitted for `role`.
 fn block_range(fit: &UnifiedFitResult, role: BlockRole) -> Option<Range<usize>> {
     let mut start = 0;
     fit.blocks.iter().find_map(|block| {
@@ -90,78 +75,6 @@ fn block_range(fit: &UnifiedFitResult, role: BlockRole) -> Option<Range<usize>> 
 fn require_block(fit: &UnifiedFitResult, role: BlockRole) -> Result<Range<usize>, EstimationError> {
     let missing = || invalid(format!("saved survival ALO is missing its {} block", role.name()));
     block_range(fit, role).ok_or_else(missing)
-}
-
-/// A local coordinate: its name, its row design and the coefficients that design spans.
-type Coordinate = (String, DesignMatrix, Range<usize>);
-
-fn coordinate(name: &str, design: &DesignMatrix, range: &Range<usize>) -> Coordinate {
-    (name.to_string(), design.clone(), range.clone())
-}
-
-/// One coordinate per coefficient of `range`, which the row program reads directly.
-fn coefficient_coordinates(
-    rows: usize,
-    label: &'static str,
-    range: Range<usize>,
-) -> impl Iterator<Item = Coordinate> {
-    let design = constant_scalar_design(rows);
-    range.enumerate().map(move |(index, column)| {
-        (format!("{label}[{index}]"), design.clone(), column..column + 1)
-    })
-}
-
-/// A row's observed information, score and coordinate values.
-type RowGeometry = (Array2<f64>, Array1<f64>, Array1<f64>);
-
-fn replay(
-    model: &FittedModel,
-    coordinates: Vec<Coordinate>,
-    rows: usize,
-    row: impl Fn(usize) -> Result<RowGeometry, String> + Sync,
-) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let rows = (0..rows)
-        .into_par_iter()
-        .map(|index| {
-            row(index).map_err(|reason| invalid(format!("saved survival ALO row {index}: {reason}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    diagnostics(model, coordinates, rows)
-}
-
-fn diagnostics(
-    model: &FittedModel,
-    coordinates: Vec<Coordinate>,
-    rows: Vec<RowGeometry>,
-) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::Survival;
-    let geometry = require_saved_geometry(model, class, fitted(model)?.beta.len())?;
-    let mut observed_hessians = Vec::with_capacity(rows.len());
-    let mut scores = Vec::with_capacity(rows.len());
-    let mut values = Vec::with_capacity(rows.len());
-    for (observed_hessian, score, value) in rows {
-        observed_hessians.push(observed_hessian);
-        scores.push(score);
-        values.push(value);
-    }
-    let mut names = Vec::with_capacity(coordinates.len());
-    let mut designs = Vec::with_capacity(coordinates.len());
-    let mut ranges = Vec::with_capacity(coordinates.len());
-    for (name, design, range) in coordinates {
-        names.push(name);
-        designs.push(design);
-        ranges.push(range);
-    }
-    compute_saved_multicoordinate_core(
-        class,
-        names,
-        designs,
-        ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        values,
-    )
 }
 
 fn log_hazard_alo(
@@ -193,7 +106,7 @@ fn log_hazard_alo(
         }
     }
     let width = coordinates.len();
-    replay(model, coordinates, events.len(), |row| {
+    multicoordinate_alo(model, events.len(), coordinates, |row| {
         let mut observed_hessian = Array2::zeros((width, width));
         let mut score = Array1::zeros(width);
         let mut values = Array1::zeros(width);
@@ -218,7 +131,11 @@ fn log_hazard_alo(
                 }
             }
         }
-        Ok((observed_hessian, score, values))
+        Ok(AloRowGeometry {
+            nll_score: score,
+            observed_hessian,
+            coordinate_values: values,
+        })
     })
 }
 
@@ -229,6 +146,7 @@ fn latent_alo(
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let LatentWindowRows {
         time,
+        right,
         covariates,
         offset,
         unloaded_mass_entry,
@@ -239,7 +157,8 @@ fn latent_alo(
     let events = event_codes(observations, 1)?;
     let time_range = require_block(fit, BlockRole::Time)?;
     let mean_range = require_block(fit, BlockRole::Mean)?;
-    let [q_entry, q_exit, qdot_exit] = time.at(fit.beta.slice(s![time_range.clone()]));
+    let time_beta = fit.beta.slice(s![time_range.clone()]).to_owned();
+    let [q_entry, q_exit, qdot_exit] = time.at(time_beta.view());
     let mu = covariates.dot(&fit.beta.slice(s![mean_range.clone()]).to_owned()) + offset;
     let frailty = model.payload().family_state.frailty();
     let frailty = frailty.ok_or_else(|| invalid("saved latent ALO is missing its frailty"))?;
@@ -254,8 +173,8 @@ fn latent_alo(
         .map_err(|error| invalid(format!("saved survival ALO likelihood mode: {error}")))?;
     if mode == SurvivalLikelihoodMode::LatentBinary {
         coordinates.push(coordinate("mu", covariates, &mean_range));
-        return replay(model, coordinates, events.len(), |row| {
-            let geometry = latent_binary_alo_row_geometry(LatentBinaryAloRowInput {
+        return multicoordinate_alo(model, events.len(), coordinates, |row| {
+            latent_binary_alo_row_geometry(LatentBinaryAloRowInput {
                 quadrature: &quadrature,
                 hazard_loading,
                 event: events[row],
@@ -266,15 +185,22 @@ fn latent_alo(
                 sigma,
                 unloaded_mass_entry: unloaded_mass_entry[row],
                 unloaded_mass_exit: unloaded_mass_exit[row],
-            })?;
-            Ok((geometry.observed_hessian, geometry.nll_score, geometry.coordinate_values))
+            })
         });
     }
     coordinates.push(coordinate("qdot-exit", &time.exit_rate, &time_range));
+    // The row program's own coordinates. The fourth is the right end of an interval, which only an
+    // interval-censored fit has.
+    let mut live = vec![0, 1, 2];
+    if let Some(right) = right {
+        coordinates.push(coordinate("q-right", &right.design, &time_range));
+        live.push(3);
+    }
+    let right = right.as_ref();
+    let right =
+        right.map(|right| (right.design.dot(&time_beta) + &right.offset, &right.unloaded_mass));
     coordinates.push(coordinate("mu", covariates, &mean_range));
-    // The row program's own coordinates. The fourth is the right end of an interval-censored row,
-    // which a saved fit never has.
-    let mut live = vec![0, 1, 2, 4];
+    live.push(4);
     let sigma = match block_range(fit, BlockRole::Scale) {
         Some(range) => {
             let log_sigma = fit.beta[range.start];
@@ -284,34 +210,35 @@ fn latent_alo(
         }
         None => LatentSurvivalAloSigma::Fixed(sigma),
     };
-    replay(model, coordinates, events.len(), |row| {
+    multicoordinate_alo(model, events.len(), coordinates, |row| {
         let geometry = latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
             quadrature: &quadrature,
             hazard_loading,
-            event_code: events[row],
+            event_code: match (&right, events[row]) {
+                (Some(_), 1) => LATENT_SURVIVAL_EVENT_INTERVAL,
+                (_, event) => event,
+            },
             prior_weight: observations.prior_weights[row],
             q_entry: q_entry[row],
             q_exit: q_exit[row],
             qdot_exit: qdot_exit[row],
-            q_right: q_exit[row],
+            q_right: right.as_ref().map_or(q_exit[row], |(q_right, _)| q_right[row]),
             mu: mu[row],
             sigma,
             unloaded_mass_entry: unloaded_mass_entry[row],
             unloaded_mass_exit: unloaded_mass_exit[row],
-            unloaded_mass_right: 0.0,
+            unloaded_mass_right: right.as_ref().map_or(0.0, |(_, mass)| mass[row]),
             unloaded_hazard_exit: unloaded_hazard_exit[row],
         })?;
-        Ok((
-            geometry.observed_hessian.select(Axis(0), &live).select(Axis(1), &live),
-            geometry.nll_score.select(Axis(0), &live),
-            geometry.coordinate_values.select(Axis(0), &live),
-        ))
+        Ok(AloRowGeometry {
+            nll_score: geometry.nll_score.select(Axis(0), &live),
+            observed_hessian: geometry
+                .observed_hessian
+                .select(Axis(0), &live)
+                .select(Axis(1), &live),
+            coordinate_values: geometry.coordinate_values.select(Axis(0), &live),
+        })
     })
-}
-
-/// Row `index` of a basis.
-fn basis_row(basis: &Array2<f64>, index: usize) -> &[f64] {
-    basis.row(index).to_slice().expect("a basis is stored by row")
 }
 
 fn location_scale_alo(
@@ -364,28 +291,12 @@ fn location_scale_alo(
     let link_wiggle = match &runtime.link_wiggle {
         None => None,
         Some(wiggle) => {
-            // The wiggle's basis and its first three derivatives where the residual index is `q₀`.
-            let orders = |location: &Array1<f64>,
-                          log_scale: &Array1<f64>|
-             -> Result<[Array2<f64>; 4], FittedModelError> {
+            // The basis and its first three derivatives where the residual index is `q₀`.
+            let at = |location: &Array1<f64>, log_scale: &Array1<f64>| {
                 let q0 = -location * &log_scale.mapv(exp_sigma_inverse_from_eta_scalar);
-                wiggle.derivative_q0(&q0)?;
-                let basis = |derivative_order| {
-                    wiggle.constrained_basis(
-                        &q0,
-                        BasisOptions {
-                            derivative_order,
-                            ..BasisOptions::value()
-                        },
-                    )
-                };
-                Ok([basis(0)?, basis(1)?, basis(2)?, basis(3)?])
+                warp_bases(Some(wiggle), &q0, 3)
             };
-            let ends = orders(&location_entry, &log_scale_entry)
-                .and_then(|entry| Ok((entry, orders(&location_exit, &log_scale_exit)?)))
-                .map_err(|error| {
-                    invalid(format!("saved location-scale survival ALO link wiggle: {error}"))
-                })?;
+            let ends = (at(&location_entry, &log_scale_entry)?, at(&location_exit, &log_scale_exit)?);
             Some((wiggle.beta.as_slice(), ends))
         }
     };
@@ -418,8 +329,8 @@ fn location_scale_alo(
 
     let derivative_guard =
         survival_derivative_guard_for_likelihood(SurvivalLikelihoodMode::LocationScale);
-    replay(model, coordinates, n, |row| {
-        let geometry = survival_location_scale_alo_row_geometry(SurvivalLocationScaleAloRowInput {
+    multicoordinate_alo(model, n, coordinates, |row| {
+        survival_location_scale_alo_row_geometry(SurvivalLocationScaleAloRowInput {
             inverse_link: &inverse_link,
             prior_weight: observations.prior_weights[row],
             event: f64::from(events[row]),
@@ -460,8 +371,7 @@ fn location_scale_alo(
                     exit_basis_d3: basis_row(&exit[3], row),
                 }
             }),
-        })?;
-        Ok((geometry.observed_hessian, geometry.nll_score, geometry.coordinate_values))
+        })
     })
 }
 
@@ -685,7 +595,5 @@ fn marginal_slope_alo(
             fit.beta.len(),
         )));
     }
-    let rows = replay.rows.into_iter();
-    let rows = rows.map(|row| (row.observed_hessian, row.nll_score, row.coordinate_values));
-    diagnostics(model, coordinates, rows.collect())
+    multicoordinate_alo(model, n, coordinates, replay.row)
 }

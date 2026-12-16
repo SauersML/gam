@@ -9,7 +9,7 @@ use gam_models::gamlss::{
     gaussian_location_scale_alo_row_geometry,
 };
 use gam_models::inference::model::{
-    FittedModel, PredictModelClass, binomial_location_scale_threshold_beta,
+    FittedModel, PredictModelClass, SavedLinkWiggleRuntime, binomial_location_scale_threshold_beta,
     gaussian_location_scale_mean_beta, location_scale_noise_beta,
 };
 use gam_models::survival::predict::{
@@ -22,15 +22,16 @@ use gam_models::transformation_normal::{
 };
 use gam_problem::{EstimationError, Gauge, ResponseFamily};
 use gam_solve::inference::alo::{
-    AloInput, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_alo_from_input,
+    AloInput, AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_alo_from_input,
     compute_multiblock_alo,
 };
+use gam_solve::model_types::UnifiedFitResult;
 use gam_problem::GlmLikelihoodSpec;
 use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::parse_formula;
 use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam_terms::term_builder::resolve_role_col;
-use ndarray::{Array1, Array2, s};
+use ndarray::{Array1, Array2, arr1, arr2, s};
 
 use crate::{FittedModelPredictExt, PredictInput, PredictOptions};
 
@@ -160,109 +161,92 @@ fn invalid(reason: impl Into<String>) -> EstimationError {
     EstimationError::InvalidInput(reason.into())
 }
 
-fn require_location_scale_inputs<'a>(
-    class: PredictModelClass,
-    input: &'a PredictInput,
-    observations: &SavedAloObservations,
-) -> Result<&'a DesignMatrix, EstimationError> {
-    let n = observations.response.len();
-    if n == 0 {
-        return Err(invalid(format!(
-            "saved {} ALO requires at least one observation",
-            class.name()
-        )));
-    }
-    if observations.prior_weights.len() != n || input.design.nrows() != n || input.offset.len() != n
-    {
-        return Err(invalid(format!(
-            "saved {} ALO row mismatch: response={n}, weights={}, primary_design={}, primary_offset={}",
-            class.name(),
-            observations.prior_weights.len(),
-            input.design.nrows(),
-            input.offset.len(),
-        )));
-    }
-    if let Some((row, weight)) = observations
-        .prior_weights
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(_, weight)| !weight.is_finite() || *weight < 0.0)
-    {
-        return Err(invalid(format!(
-            "saved {} ALO prior weight[{row}] must be finite and non-negative, got {weight}",
-            class.name()
-        )));
-    }
-    let noise_design = input.design_noise.as_ref().ok_or_else(|| {
-        invalid(format!(
-            "saved {} ALO requires the persisted secondary design",
-            class.name()
-        ))
-    })?;
-    if noise_design.nrows() != n {
-        return Err(invalid(format!(
-            "saved {} ALO secondary design has {} rows; expected {n}",
-            class.name(),
-            noise_design.nrows()
-        )));
-    }
-    if let Some(offset) = input.offset_noise.as_ref()
-        && offset.len() != n
-    {
-        return Err(invalid(format!(
-            "saved {} ALO secondary offset has {} rows; expected {n}",
-            class.name(),
-            offset.len()
-        )));
-    }
-    Ok(noise_design)
+fn fitted(model: &FittedModel) -> Result<&UnifiedFitResult, EstimationError> {
+    let fit = model.payload().fit_result.as_ref();
+    fit.ok_or_else(|| invalid("saved-model ALO requires a canonical fitted coefficient state"))
 }
 
-fn secondary_eta(input: &PredictInput, design: &DesignMatrix, beta: &Array1<f64>) -> Array1<f64> {
+/// The design and the linear predictor of a model's second affine index.
+fn secondary_index<'a>(
+    input: &'a PredictInput,
+    beta: &Array1<f64>,
+) -> Result<(&'a DesignMatrix, Array1<f64>), EstimationError> {
+    let design = input.design_noise.as_ref();
+    let design = design.ok_or_else(|| invalid("saved ALO requires the persisted secondary design"))?;
     let mut eta = design.dot(beta);
     if let Some(offset) = input.offset_noise.as_ref() {
         eta += offset;
     }
-    eta
+    Ok((design, eta))
 }
 
-fn score_outer_product(score: &Array1<f64>) -> Array2<f64> {
-    Array2::from_shape_fn((score.len(), score.len()), |(row, column)| {
-        score[row] * score[column]
-    })
+/// A local likelihood coordinate: its name, its design, and the coefficients the design reads.
+type Coordinate = (String, DesignMatrix, Range<usize>);
+
+fn coordinate(name: &str, design: &DesignMatrix, range: &Range<usize>) -> Coordinate {
+    (name.to_string(), design.clone(), range.clone())
 }
 
 fn constant_scalar_design(n: usize) -> DesignMatrix {
     DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((n, 1))))
 }
 
-fn location_scale_coordinate_layout(
-    primary_design: &DesignMatrix,
-    secondary_design: &DesignMatrix,
-    primary_dimension: usize,
-    secondary_dimension: usize,
-    wiggle_dimension: usize,
-    primary_name: &str,
-    secondary_name: &str,
-) -> (Vec<DesignMatrix>, Vec<Range<usize>>, Vec<String>) {
-    let n = primary_design.nrows();
-    let mut designs = Vec::with_capacity(2 + wiggle_dimension);
-    let mut ranges = Vec::with_capacity(2 + wiggle_dimension);
-    let mut names = Vec::with_capacity(2 + wiggle_dimension);
-    designs.push(primary_design.clone());
-    ranges.push(0..primary_dimension);
-    names.push(primary_name.to_string());
-    designs.push(secondary_design.clone());
-    ranges.push(primary_dimension..primary_dimension + secondary_dimension);
-    names.push(secondary_name.to_string());
-    for coordinate in 0..wiggle_dimension {
-        let coefficient = primary_dimension + secondary_dimension + coordinate;
-        designs.push(constant_scalar_design(n));
-        ranges.push(coefficient..coefficient + 1);
-        names.push(format!("link-wiggle[{coordinate}]"));
-    }
-    (designs, ranges, names)
+/// One coordinate per coefficient of `range`, which the row program reads directly.
+fn coefficient_coordinates(
+    rows: usize,
+    label: &'static str,
+    range: Range<usize>,
+) -> impl Iterator<Item = Coordinate> {
+    let design = constant_scalar_design(rows);
+    range.enumerate().map(move |(index, column)| {
+        (format!("{label}[{index}]"), design.clone(), column..column + 1)
+    })
+}
+
+/// The coordinates of a location-scale likelihood: two affine indices and the link warp's own
+/// coefficients.
+fn location_scale_coordinates(
+    (primary_name, primary): (&str, &DesignMatrix),
+    (secondary_name, secondary): (&str, &DesignMatrix),
+    warp: usize,
+) -> Vec<Coordinate> {
+    let split = primary.ncols();
+    let end = split + secondary.ncols();
+    let mut coordinates = vec![
+        coordinate(primary_name, primary, &(0..split)),
+        coordinate(secondary_name, secondary, &(split..end)),
+    ];
+    coordinates.extend(coefficient_coordinates(primary.nrows(), "link-wiggle", end..end + warp));
+    coordinates
+}
+
+/// Row `index` of a basis.
+fn basis_row(basis: &Array2<f64>, index: usize) -> &[f64] {
+    basis.row(index).to_slice().expect("a basis is stored by row")
+}
+
+/// The basis of a saved link warp and its first `derivatives` derivatives at `index`, without
+/// columns for a model that has no warp.
+fn warp_bases(
+    warp: Option<&SavedLinkWiggleRuntime>,
+    index: &Array1<f64>,
+    derivatives: usize,
+) -> Result<Vec<Array2<f64>>, EstimationError> {
+    let Some(warp) = warp else {
+        return Ok(vec![Array2::zeros((index.len(), 0)); derivatives + 1]);
+    };
+    warp.derivative_q0(index)
+        .and_then(|_| {
+            let basis = |derivative_order| {
+                let options = BasisOptions {
+                    derivative_order,
+                    ..BasisOptions::value()
+                };
+                warp.constrained_basis(index, options)
+            };
+            (0..=derivatives).map(basis).collect()
+        })
+        .map_err(|error| invalid(format!("saved ALO link warp: {error}")))
 }
 
 struct SavedAloGeometry<'a> {
@@ -452,27 +436,6 @@ fn compute_saved_standard_alo(
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let class = PredictModelClass::Standard;
     let n = observations.response.len();
-    if n == 0
-        || observations.prior_weights.len() != n
-        || input.design.nrows() != n
-        || input.offset.len() != n
-    {
-        return Err(invalid(format!(
-            "saved standard ALO row mismatch: response={n}, weights={}, design={}, offset={}",
-            observations.prior_weights.len(),
-            input.design.nrows(),
-            input.offset.len(),
-        )));
-    }
-    if input.design_noise.is_some()
-        || input.offset_noise.is_some()
-        || input.auxiliary_scalar.is_some()
-        || input.auxiliary_matrix.is_some()
-    {
-        return Err(invalid(
-            "saved standard ALO received non-standard secondary or auxiliary coordinates",
-        ));
-    }
     // `require_saved_hessian` below is the saved *unconstrained* penalized
     // Hessian: `compute_alo_from_input` feeds it straight into the classical
     // one-step leave-one-out formula, which assumes a single quadratic
@@ -495,21 +458,7 @@ fn compute_saved_standard_alo(
              constraint",
         ));
     }
-    if let Some((row, weight)) = observations
-        .prior_weights
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(_, weight)| !weight.is_finite() || *weight < 0.0)
-    {
-        return Err(invalid(format!(
-            "saved standard ALO prior weight[{row}] must be finite and non-negative, got {weight}"
-        )));
-    }
-
-    let fit = model.payload().fit_result.as_ref().ok_or_else(|| {
-        invalid("saved standard ALO requires a canonical fitted coefficient state")
-    })?;
+    let fit = fitted(model)?;
     if fit.blocks.len() != 1 {
         return Err(invalid(format!(
             "saved standard ALO requires exactly one affine coefficient block; got {}",
@@ -573,12 +522,6 @@ fn compute_saved_standard_alo(
         .copied()
         .map(|value| Array1::from_vec(vec![value]))
         .collect::<Vec<_>>();
-    let alo_variance = scalar
-        .se_sandwich
-        .iter()
-        .copied()
-        .map(|standard_error| Array1::from_vec(vec![standard_error * standard_error]))
-        .collect::<Vec<_>>();
     // Model-based posterior predictive variance: the scalar path's Bayesian
     // SE squared (cov_scale·x_iᵀH⁻¹x_i), the same quantity the multi-block core
     // surfaces as diag(A_i) (#2301).
@@ -610,44 +553,43 @@ fn compute_saved_standard_alo(
         diagnostics: MultiBlockAloDiagnostics {
             eta_tilde,
             leverage: scalar.leverage,
-            alo_variance,
             predictive_variance,
             cook_distance,
         },
     })
 }
 
-fn compute_saved_multicoordinate_core(
-    class: PredictModelClass,
-    coordinate_names: Vec<String>,
-    coordinate_designs: Vec<DesignMatrix>,
-    coordinate_ranges: Vec<Range<usize>>,
-    geometry: SavedAloGeometry<'_>,
-    observed_hessians: Vec<Array2<f64>>,
-    scores: Vec<Array1<f64>>,
-    coordinate_values: Vec<Array1<f64>>,
+/// The diagnostics of `rows` rows whose likelihood `row` reads in the local `coordinates`, which
+/// together span the fitted coefficients.
+fn multicoordinate_alo(
+    model: &FittedModel,
+    rows: usize,
+    coordinates: Vec<Coordinate>,
+    row: impl Fn(usize) -> Result<AloRowGeometry, String> + Sync,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let (active_designs, active_ranges) = pullback_saved_coordinate_designs(
-        class,
-        geometry.gauge,
-        coordinate_designs,
-        coordinate_ranges,
-    )?;
-    let score_covariances = scores.iter().map(score_outer_product).collect::<Vec<_>>();
+    let class = model.predict_model_class();
+    let width = coordinates.iter().map(|(_, _, range)| range.end).max().unwrap_or(0);
+    let geometry = require_saved_geometry(model, class, width)?;
+    let mut names = Vec::with_capacity(coordinates.len());
+    let mut designs = Vec::with_capacity(coordinates.len());
+    let mut ranges = Vec::with_capacity(coordinates.len());
+    for (name, design, range) in coordinates {
+        names.push(name);
+        designs.push(design);
+        ranges.push(range);
+    }
+    let (designs, ranges) =
+        pullback_saved_coordinate_designs(class, geometry.gauge, designs, ranges)?;
     let diagnostics = compute_multiblock_alo(&MultiBlockAloInput {
-        n_obs: scores.len(),
-        n_coordinates: coordinate_names.len(),
-        coordinate_designs: &active_designs,
-        coordinate_coefficient_ranges: &active_ranges,
+        n_obs: rows,
+        coordinate_designs: &designs,
+        coordinate_coefficient_ranges: &ranges,
         penalized_hessian: geometry.penalized_hessian,
-        observed_hessians: &observed_hessians,
-        score_covariances: &score_covariances,
-        scores: &scores,
-        coordinate_values: &coordinate_values,
+        row: &row,
     })?;
     Ok(SavedModelAloDiagnostics {
         model_class: class,
-        coordinate_names,
+        coordinate_names: names,
         diagnostics,
     })
 }
@@ -657,11 +599,7 @@ fn compute_gaussian_location_scale_alo(
     input: &PredictInput,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::GaussianLocationScale;
-    let secondary_design = require_location_scale_inputs(class, input, observations)?;
-    let fit = model.payload().fit_result.as_ref().ok_or_else(|| {
-        invalid("saved Gaussian location-scale ALO requires a canonical fit result")
-    })?;
+    let fit = fitted(model)?;
     let beta_mean = gaussian_location_scale_mean_beta(fit)
         .ok_or_else(|| invalid("saved Gaussian location-scale ALO is missing the mean block"))?;
     let beta_scale = location_scale_noise_beta(fit).ok_or_else(|| {
@@ -672,53 +610,24 @@ fn compute_gaussian_location_scale_alo(
             "saved Gaussian location-scale ALO runtime: {error}"
         ))
     })?;
-    let wiggle = runtime.link_wiggle;
-    let wiggle_beta = wiggle
-        .as_ref()
-        .map_or(&[][..], |runtime| runtime.beta.as_slice());
-    let parameter_dimension = beta_mean.len() + beta_scale.len() + wiggle_beta.len();
-    let geometry = require_saved_geometry(model, class, parameter_dimension)?;
+    let warp = runtime.link_wiggle.as_ref();
+    let wiggle_beta = warp.map_or(&[][..], |warp| warp.beta.as_slice());
     let base_mean = input.design.dot(&beta_mean) + &input.offset;
-    let eta_scale = secondary_eta(input, secondary_design, &beta_scale);
-    let n = observations.response.len();
-    let (basis, basis_d1, basis_d2) = match wiggle.as_ref() {
-        Some(runtime) => {
-            runtime.derivative_q0(&base_mean).map_err(|error| {
-                invalid(format!("saved Gaussian location-scale ALO warp: {error}"))
-            })?;
-            (
-                runtime.constrained_basis(&base_mean, BasisOptions::value()),
-                runtime.constrained_basis(&base_mean, BasisOptions::first_derivative()),
-                runtime.constrained_basis(&base_mean, BasisOptions::second_derivative()),
-            )
-        }
-        None => (
-            Ok(Array2::zeros((n, 0))),
-            Ok(Array2::zeros((n, 0))),
-            Ok(Array2::zeros((n, 0))),
-        ),
-    };
-    let basis =
-        basis.map_err(|error| invalid(format!("saved Gaussian ALO warp basis: {error}")))?;
-    let basis_d1 =
-        basis_d1.map_err(|error| invalid(format!("saved Gaussian ALO warp d1: {error}")))?;
-    let basis_d2 =
-        basis_d2.map_err(|error| invalid(format!("saved Gaussian ALO warp d2: {error}")))?;
+    let (secondary_design, eta_scale) = secondary_index(input, &beta_scale)?;
+    let bases = warp_bases(warp, &base_mean, 2)?;
     let response_scale =
         gam_models::inference::model::gaussian_location_scale_saved_response_scale(model.payload())
             .map_err(|error| invalid(format!("saved Gaussian location-scale ALO: {error}")))?;
     let sigma_floor =
         gam_models::inference::model::gaussian_location_scale_saved_sigma_floor(model.payload())
             .map_err(|error| invalid(format!("saved Gaussian location-scale ALO: {error}")))?;
-
-    let mut observed_hessians = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut coordinate_values = Vec::with_capacity(n);
-    for row in 0..n {
-        let basis_row = basis.row(row);
-        let basis_d1_row = basis_d1.row(row);
-        let basis_d2_row = basis_d2.row(row);
-        let geometry = gaussian_location_scale_alo_row_geometry(GaussianLocationScaleAloRowInput {
+    let coordinates = location_scale_coordinates(
+        ("mean-base", &input.design),
+        ("log-sigma", secondary_design),
+        wiggle_beta.len(),
+    );
+    multicoordinate_alo(model, base_mean.len(), coordinates, |row| {
+        gaussian_location_scale_alo_row_geometry(GaussianLocationScaleAloRowInput {
             row,
             y: observations.response[row],
             base_mean: base_mean[row],
@@ -726,45 +635,12 @@ fn compute_gaussian_location_scale_alo(
             prior_weight: observations.prior_weights[row],
             response_scale,
             sigma_floor,
-            wiggle_basis: basis_row.as_slice().expect("basis row contiguous"),
-            wiggle_basis_d1: basis_d1_row
-                .as_slice()
-                .expect("basis derivative row contiguous"),
-            wiggle_basis_d2: basis_d2_row
-                .as_slice()
-                .expect("basis second derivative row contiguous"),
+            wiggle_basis: basis_row(&bases[0], row),
+            wiggle_basis_d1: basis_row(&bases[1], row),
+            wiggle_basis_d2: basis_row(&bases[2], row),
             wiggle_beta,
         })
-        .map_err(|reason| invalid(format!("saved Gaussian ALO row {row}: {reason}")))?;
-        observed_hessians.push(geometry.observed_hessian);
-        scores.push(geometry.nll_score);
-        let mut values = Array1::<f64>::zeros(2 + wiggle_beta.len());
-        values[0] = base_mean[row];
-        values[1] = eta_scale[row];
-        for (coordinate, &value) in wiggle_beta.iter().enumerate() {
-            values[2 + coordinate] = value;
-        }
-        coordinate_values.push(values);
-    }
-    let (designs, ranges, names) = location_scale_coordinate_layout(
-        &input.design,
-        secondary_design,
-        beta_mean.len(),
-        beta_scale.len(),
-        wiggle_beta.len(),
-        "mean-base",
-        "log-sigma",
-    );
-    compute_saved_multicoordinate_core(
-        class,
-        names,
-        designs,
-        ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        coordinate_values,
-    )
+    })
 }
 
 fn compute_binomial_location_scale_alo(
@@ -772,11 +648,7 @@ fn compute_binomial_location_scale_alo(
     input: &PredictInput,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::BinomialLocationScale;
-    let secondary_design = require_location_scale_inputs(class, input, observations)?;
-    let fit = model.payload().fit_result.as_ref().ok_or_else(|| {
-        invalid("saved binomial location-scale ALO requires a canonical fit result")
-    })?;
+    let fit = fitted(model)?;
     let beta_threshold = binomial_location_scale_threshold_beta(fit).ok_or_else(|| {
         invalid("saved binomial location-scale ALO is missing the threshold block")
     })?;
@@ -791,14 +663,10 @@ fn compute_binomial_location_scale_alo(
     let inverse_link = runtime.inverse_link.ok_or_else(|| {
         invalid("saved binomial location-scale ALO is missing its resolved inverse link")
     })?;
-    let wiggle = runtime.link_wiggle;
-    let wiggle_beta = wiggle
-        .as_ref()
-        .map_or(&[][..], |runtime| runtime.beta.as_slice());
-    let parameter_dimension = beta_threshold.len() + beta_scale.len() + wiggle_beta.len();
-    let geometry = require_saved_geometry(model, class, parameter_dimension)?;
+    let warp = runtime.link_wiggle.as_ref();
+    let wiggle_beta = warp.map_or(&[][..], |warp| warp.beta.as_slice());
     let threshold_eta = input.design.dot(&beta_threshold) + &input.offset;
-    let eta_scale = secondary_eta(input, secondary_design, &beta_scale);
+    let (secondary_design, eta_scale) = secondary_index(input, &beta_scale)?;
     // Replay the fitted binomial map exactly. This deliberately does not use
     // the survival prediction saturation helper: a non-representable q0 is a
     // factual saved-row geometry failure here, not a value to replace before
@@ -806,83 +674,25 @@ fn compute_binomial_location_scale_alo(
     let q0 = Array1::from_shape_fn(threshold_eta.len(), |row| {
         -threshold_eta[row] * (-eta_scale[row]).exp()
     });
-    let n = observations.response.len();
-    let (basis, basis_d1, basis_d2) = match wiggle.as_ref() {
-        Some(runtime) => {
-            runtime.derivative_q0(&q0).map_err(|error| {
-                invalid(format!("saved binomial location-scale ALO warp: {error}"))
-            })?;
-            (
-                runtime.constrained_basis(&q0, BasisOptions::value()),
-                runtime.constrained_basis(&q0, BasisOptions::first_derivative()),
-                runtime.constrained_basis(&q0, BasisOptions::second_derivative()),
-            )
-        }
-        None => (
-            Ok(Array2::zeros((n, 0))),
-            Ok(Array2::zeros((n, 0))),
-            Ok(Array2::zeros((n, 0))),
-        ),
-    };
-    let basis =
-        basis.map_err(|error| invalid(format!("saved binomial ALO warp basis: {error}")))?;
-    let basis_d1 =
-        basis_d1.map_err(|error| invalid(format!("saved binomial ALO warp d1: {error}")))?;
-    let basis_d2 =
-        basis_d2.map_err(|error| invalid(format!("saved binomial ALO warp d2: {error}")))?;
-
-    let mut observed_hessians = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut coordinate_values = Vec::with_capacity(n);
-    for row in 0..n {
-        let basis_row = basis.row(row);
-        let basis_d1_row = basis_d1.row(row);
-        let basis_d2_row = basis_d2.row(row);
-        let geometry = binomial_location_scale_alo_row_geometry(BinomialLocationScaleAloRowInput {
+    let bases = warp_bases(warp, &q0, 2)?;
+    let coordinates = location_scale_coordinates(
+        ("threshold", &input.design),
+        ("log-sigma", secondary_design),
+        wiggle_beta.len(),
+    );
+    multicoordinate_alo(model, q0.len(), coordinates, |row| {
+        binomial_location_scale_alo_row_geometry(BinomialLocationScaleAloRowInput {
             y: observations.response[row],
             threshold_eta: threshold_eta[row],
             eta_log_sigma: eta_scale[row],
             prior_weight: observations.prior_weights[row],
             inverse_link: &inverse_link,
-            wiggle_basis: basis_row.as_slice().expect("basis row contiguous"),
-            wiggle_basis_d1: basis_d1_row
-                .as_slice()
-                .expect("basis derivative row contiguous"),
-            wiggle_basis_d2: basis_d2_row
-                .as_slice()
-                .expect("basis second derivative row contiguous"),
+            wiggle_basis: basis_row(&bases[0], row),
+            wiggle_basis_d1: basis_row(&bases[1], row),
+            wiggle_basis_d2: basis_row(&bases[2], row),
             wiggle_beta,
         })
-        .map_err(|reason| invalid(format!("saved binomial ALO row {row}: {reason}")))?;
-        observed_hessians.push(geometry.observed_hessian);
-        scores.push(geometry.nll_score);
-        let mut values = Array1::<f64>::zeros(2 + wiggle_beta.len());
-        values[0] = threshold_eta[row];
-        values[1] = eta_scale[row];
-        for (coordinate, &value) in wiggle_beta.iter().enumerate() {
-            values[2 + coordinate] = value;
-        }
-        coordinate_values.push(values);
-    }
-    let (designs, ranges, names) = location_scale_coordinate_layout(
-        &input.design,
-        secondary_design,
-        beta_threshold.len(),
-        beta_scale.len(),
-        wiggle_beta.len(),
-        "threshold",
-        "log-sigma",
-    );
-    compute_saved_multicoordinate_core(
-        class,
-        names,
-        designs,
-        ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        coordinate_values,
-    )
+    })
 }
 
 fn dispersion_kind(response: &ResponseFamily) -> Result<DispersionFamilyKind, EstimationError> {
@@ -902,26 +712,21 @@ fn compute_dispersion_location_scale_alo(
     input: &PredictInput,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::DispersionLocationScale;
-    let secondary_design = require_location_scale_inputs(class, input, observations)?;
-    let fit = model.payload().fit_result.as_ref().ok_or_else(|| {
-        invalid("saved dispersion location-scale ALO requires a canonical fit result")
-    })?;
+    let fit = fitted(model)?;
     let beta_mean = gaussian_location_scale_mean_beta(fit)
         .ok_or_else(|| invalid("saved dispersion location-scale ALO is missing the mean block"))?;
     let beta_dispersion = location_scale_noise_beta(fit).ok_or_else(|| {
         invalid("saved dispersion location-scale ALO is missing the precision block")
     })?;
-    let parameter_dimension = beta_mean.len() + beta_dispersion.len();
-    let geometry = require_saved_geometry(model, class, parameter_dimension)?;
     let eta_mean = input.design.dot(&beta_mean) + &input.offset;
-    let eta_dispersion = secondary_eta(input, secondary_design, &beta_dispersion);
+    let (secondary_design, eta_dispersion) = secondary_index(input, &beta_dispersion)?;
     let kind = dispersion_kind(&model.payload().family_state.likelihood().response)?;
-    let n = observations.response.len();
-    let mut observed_hessians = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut coordinate_values = Vec::with_capacity(n);
-    for row in 0..n {
+    let coordinates = location_scale_coordinates(
+        ("mean", &input.design),
+        ("log-precision", secondary_design),
+        0,
+    );
+    multicoordinate_alo(model, eta_mean.len(), coordinates, |row| {
         let geometry = dispersion_alo_row_geometry(
             kind,
             row,
@@ -929,64 +734,13 @@ fn compute_dispersion_location_scale_alo(
             eta_mean[row],
             eta_dispersion[row],
             observations.prior_weights[row],
-        )
-        .map_err(|reason| invalid(format!("saved dispersion ALO row {row}: {reason}")))?;
-        let score = Array1::from_vec(geometry.nll_score.to_vec());
-        let hessian = Array2::from_shape_vec(
-            (2, 2),
-            geometry.observed_hessian.into_iter().flatten().collect(),
-        )
-        .expect("fixed 2x2 dispersion geometry");
-        observed_hessians.push(hessian);
-        scores.push(score);
-        coordinate_values.push(Array1::from_vec(vec![eta_mean[row], eta_dispersion[row]]));
-    }
-    let (designs, ranges, names) = location_scale_coordinate_layout(
-        &input.design,
-        secondary_design,
-        beta_mean.len(),
-        beta_dispersion.len(),
-        0,
-        "mean",
-        "log-precision",
-    );
-    compute_saved_multicoordinate_core(
-        class,
-        names,
-        designs,
-        ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        coordinate_values,
-    )
-}
-
-/// Dispatch exact saved-H ALO for every location-scale model class.
-///
-/// This path never refits and never substitutes another model. The saved
-/// penalized Hessian, row likelihood and coefficient topology must all be
-/// present and dimensionally aligned or the request fails factually.
-fn compute_saved_location_scale_alo(
-    model: &FittedModel,
-    input: &PredictInput,
-    observations: &SavedAloObservations,
-) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    match model.predict_model_class() {
-        PredictModelClass::GaussianLocationScale => {
-            compute_gaussian_location_scale_alo(model, input, observations)
-        }
-        PredictModelClass::BinomialLocationScale => {
-            compute_binomial_location_scale_alo(model, input, observations)
-        }
-        PredictModelClass::DispersionLocationScale => {
-            compute_dispersion_location_scale_alo(model, input, observations)
-        }
-        class => Err(invalid(format!(
-            "saved location-scale ALO dispatcher received model class {}",
-            class.name()
-        ))),
-    }
+        )?;
+        Ok(AloRowGeometry {
+            nll_score: arr1(&geometry.nll_score),
+            observed_hessian: arr2(&geometry.observed_hessian),
+            coordinate_values: arr1(&[eta_mean[row], eta_dispersion[row]]),
+        })
+    })
 }
 
 /// Replay exact saved-H ALO for every fitted Bernoulli marginal-slope mode.
@@ -995,120 +749,31 @@ fn compute_saved_bernoulli_marginal_slope_alo(
     input: &PredictInput,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::BernoulliMarginalSlope;
-    if model.predict_model_class() != class {
-        return Err(invalid(format!(
-            "saved marginal-slope ALO dispatcher received model class {}",
-            model.predict_model_class().name()
-        )));
-    }
-    let n = observations.response.len();
-    if n == 0
-        || observations.prior_weights.len() != n
-        || input.design.nrows() != n
-        || input
-            .design_noise
-            .as_ref()
-            .is_none_or(|design| design.nrows() != n)
-    {
-        return Err(invalid(format!(
-            "saved marginal-slope ALO row mismatch: response={n}, weights={}, marginal_design={}, slope_design={}",
-            observations.prior_weights.len(),
-            input.design.nrows(),
-            input.design_noise.as_ref().map_or(0, DesignMatrix::nrows),
-        )));
-    }
-    if let Some((row, weight)) = observations
-        .prior_weights
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(_, weight)| !weight.is_finite() || *weight < 0.0)
-    {
-        return Err(invalid(format!(
-            "saved marginal-slope ALO prior weight[{row}] must be finite and non-negative, got {weight}"
-        )));
-    }
     let predictor = model
         .bernoulli_marginal_slope_predictor()
         .map_err(|reason| invalid(format!("saved marginal-slope ALO predictor: {reason}")))?;
     let replay =
         predictor.saved_alo_replay(input, &observations.response, &observations.prior_weights)?;
-    let marginal_dimension = predictor.beta_marginal.len();
-    let slope_dimension = predictor.beta_slope.len();
-    let parameter_dimension = marginal_dimension
-        + slope_dimension
-        + replay.residual_dimension
-        + replay.score_warp_dimension
-        + replay.link_deviation_dimension;
-    let geometry = require_saved_geometry(model, class, parameter_dimension)?;
-    let mut observed_hessians = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut coordinate_values = Vec::with_capacity(n);
-    if replay.rows.len() != n {
-        return Err(invalid(format!(
-            "saved marginal-slope ALO replay returned {} rows; expected {n}",
-            replay.rows.len(),
-        )));
+    let slope_design = input.design_noise.as_ref();
+    let slope_design =
+        slope_design.ok_or_else(|| invalid("saved marginal-slope ALO requires its slope design"))?;
+    let rows = input.design.nrows();
+    let marginal = 0..predictor.beta_marginal.len();
+    let slope = marginal.end..marginal.end + predictor.beta_slope.len();
+    let mut end = slope.end;
+    let mut coordinates = vec![
+        coordinate("marginal-eta", &input.design, &marginal),
+        coordinate("slope", slope_design, &slope),
+    ];
+    for (label, width) in [
+        ("residual-repair", replay.residual_dimension),
+        ("score-warp", replay.score_warp_dimension),
+        ("link-deviation", replay.link_deviation_dimension),
+    ] {
+        coordinates.extend(coefficient_coordinates(rows, label, end..end + width));
+        end += width;
     }
-    for geometry in replay.rows {
-        scores.push(geometry.nll_score);
-        observed_hessians.push(geometry.observed_hessian);
-        coordinate_values.push(geometry.coordinate_values);
-    }
-    let secondary_design = input
-        .design_noise
-        .as_ref()
-        .expect("validated marginal-slope design");
-    let mut coordinate_designs = Vec::with_capacity(
-        2 + replay.residual_dimension
-            + replay.score_warp_dimension
-            + replay.link_deviation_dimension,
-    );
-    let mut coordinate_ranges = Vec::with_capacity(coordinate_designs.capacity());
-    let mut coordinate_names = Vec::with_capacity(coordinate_designs.capacity());
-    coordinate_designs.push(input.design.clone());
-    coordinate_ranges.push(0..marginal_dimension);
-    coordinate_names.push("marginal-eta".to_string());
-    coordinate_designs.push(secondary_design.clone());
-    coordinate_ranges.push(marginal_dimension..marginal_dimension + slope_dimension);
-    coordinate_names.push("slope".to_string());
-    let mut coefficient = marginal_dimension + slope_dimension;
-    for coordinate in 0..replay.residual_dimension {
-        // gam#2924: each residual coefficient is its own row primary with a
-        // unit design, exactly like the flex coordinates below.
-        coordinate_designs.push(constant_scalar_design(n));
-        coordinate_ranges.push(coefficient..coefficient + 1);
-        coordinate_names.push(format!("residual-repair[{coordinate}]"));
-        coefficient += 1;
-    }
-    for coordinate in 0..replay.score_warp_dimension {
-        coordinate_designs.push(constant_scalar_design(n));
-        coordinate_ranges.push(coefficient..coefficient + 1);
-        coordinate_names.push(format!("score-warp[{coordinate}]"));
-        coefficient += 1;
-    }
-    for coordinate in 0..replay.link_deviation_dimension {
-        coordinate_designs.push(constant_scalar_design(n));
-        coordinate_ranges.push(coefficient..coefficient + 1);
-        coordinate_names.push(format!("link-deviation[{coordinate}]"));
-        coefficient += 1;
-    }
-    if coefficient != parameter_dimension {
-        return Err(invalid(format!(
-            "saved marginal-slope ALO coordinate layout ends at {coefficient}; fitted parameter dimension is {parameter_dimension}"
-        )));
-    }
-    compute_saved_multicoordinate_core(
-        class,
-        coordinate_names,
-        coordinate_designs,
-        coordinate_ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        coordinate_values,
-    )
+    multicoordinate_alo(model, rows, coordinates, replay.row)
 }
 
 /// Replay exact saved-H ALO for a finite-support transformation-normal fit.
@@ -1118,26 +783,7 @@ fn compute_saved_transformation_normal_alo(
     additive_offset: &Array1<f64>,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::TransformationNormal;
-    if model.predict_model_class() != class {
-        return Err(invalid(format!(
-            "saved transformation-normal ALO dispatcher received model class {}",
-            model.predict_model_class().name()
-        )));
-    }
     let n = observations.response.len();
-    if n == 0
-        || observations.prior_weights.len() != n
-        || covariate_design.nrows() != n
-        || additive_offset.len() != n
-    {
-        return Err(invalid(format!(
-            "saved transformation-normal ALO row mismatch: response={n}, weights={}, design={}, offset={}",
-            observations.prior_weights.len(),
-            covariate_design.nrows(),
-            additive_offset.len(),
-        )));
-    }
     let payload = model.payload();
     let knots = payload
         .transformation_response_knots
@@ -1211,9 +857,7 @@ fn compute_saved_transformation_normal_alo(
     }
     let (lower_basis, upper_basis) = ctn_endpoint_bases(&transform);
 
-    let fit = payload.fit_result.as_ref().ok_or_else(|| {
-        invalid("saved transformation-normal ALO requires a canonical fit result")
-    })?;
+    let fit = fitted(model)?;
     if fit.blocks.len() != 1 {
         return Err(invalid(format!(
             "saved transformation-normal ALO requires one coefficient block, got {}",
@@ -1229,7 +873,6 @@ fn compute_saved_transformation_normal_alo(
             beta.len()
         )));
     }
-    let geometry = require_saved_geometry(model, class, parameter_dimension)?;
     let mut alpha = Array2::<f64>::zeros((n, response_dimension));
     for component in 0..response_dimension {
         let start = component * covariate_dimension;
@@ -1249,67 +892,36 @@ fn compute_saved_transformation_normal_alo(
     let upper_basis_slice = upper_basis
         .as_slice()
         .expect("owned upper basis contiguous");
-    let mut observed_hessians = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut coordinate_values = Vec::with_capacity(n);
-    for row in 0..n {
-        let response_value_row = response_value_basis.row(row);
-        let response_derivative_row = response_derivative_basis.row(row);
-        let alpha_row = alpha.row(row);
+    let coordinates = (0..response_dimension)
+        .map(|component| {
+            let start = component * covariate_dimension;
+            let name = match component {
+                0 => "location-gamma".to_string(),
+                _ => format!("shape-gamma[{component}]"),
+            };
+            (name, covariate_design.clone(), start..start + covariate_dimension)
+        })
+        .collect();
+    multicoordinate_alo(model, n, coordinates, |row| {
         let geometry = transformation_normal_alo_row_geometry(TransformationNormalAloRowInput {
-            response_value_basis: response_value_row
-                .as_slice()
-                .expect("response value row contiguous"),
-            response_derivative_basis: response_derivative_row
-                .as_slice()
-                .expect("response derivative row contiguous"),
+            response_value_basis: basis_row(&response_value_basis, row),
+            response_derivative_basis: basis_row(&response_derivative_basis, row),
             response_lower_basis: lower_basis_slice,
             response_upper_basis: upper_basis_slice,
-            alpha: alpha_row.as_slice().expect("alpha row contiguous"),
+            alpha: basis_row(&alpha, row),
             additive_offset: additive_offset[row],
             response_floor_offset: TRANSFORMATION_MONOTONICITY_EPS
                 * (observations.response[row] - response_median),
             response_lower_floor_offset: lower_floor,
             response_upper_floor_offset: upper_floor,
             prior_weight: observations.prior_weights[row],
-        })
-        .map_err(|reason| {
-            invalid(format!(
-                "saved transformation-normal ALO row {row}: {reason}"
-            ))
         })?;
-        observed_hessians.push(geometry.observed_hessian);
-        scores.push(geometry.nll_score);
-        coordinate_values.push(alpha_row.to_owned());
-    }
-    let coordinate_designs = (0..response_dimension)
-        .map(|_| covariate_design.clone())
-        .collect::<Vec<_>>();
-    let coordinate_ranges = (0..response_dimension)
-        .map(|component| {
-            let start = component * covariate_dimension;
-            start..start + covariate_dimension
+        Ok(AloRowGeometry {
+            nll_score: geometry.nll_score,
+            observed_hessian: geometry.observed_hessian,
+            coordinate_values: alpha.row(row).to_owned(),
         })
-        .collect::<Vec<_>>();
-    let coordinate_names = (0..response_dimension)
-        .map(|component| {
-            if component == 0 {
-                "location-gamma".to_string()
-            } else {
-                format!("shape-gamma[{component}]")
-            }
-        })
-        .collect::<Vec<_>>();
-    compute_saved_multicoordinate_core(
-        class,
-        coordinate_names,
-        coordinate_designs,
-        coordinate_ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        coordinate_values,
-    )
+    })
 }
 
 /// Replay exact ALO from one saved-model authority for every fitted class.
@@ -1324,57 +936,105 @@ pub fn compute_saved_model_alo(
     input: &SavedModelAloInput,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    match model.predict_model_class() {
-        PredictModelClass::Standard => compute_saved_standard_alo(
-            model,
-            input
-                .require_affine(PredictModelClass::Standard)
-                .map_err(invalid)?,
-            observations,
-        ),
-        PredictModelClass::GaussianLocationScale
-        | PredictModelClass::BinomialLocationScale
-        | PredictModelClass::DispersionLocationScale => {
-            let class = model.predict_model_class();
-            compute_saved_location_scale_alo(
-                model,
-                input.require_affine(class).map_err(invalid)?,
-                observations,
-            )
+    let class = model.predict_model_class();
+    let n = observations.response.len();
+    let rows = match input {
+        SavedModelAloInput::Affine(input) => input.design.nrows(),
+        SavedModelAloInput::Survival(rows) => rows.entry_at_origin.len(),
+    };
+    if n == 0 || rows != n || observations.prior_weights.len() != n {
+        return Err(invalid(format!(
+            "saved {} ALO row mismatch: rows={rows}, responses={n}, weights={}",
+            class.name(),
+            observations.prior_weights.len()
+        )));
+    }
+    let mut weights = observations.prior_weights.iter().enumerate();
+    if let Some((row, weight)) = weights.find(|(_, weight)| !weight.is_finite() || **weight < 0.0) {
+        return Err(invalid(format!(
+            "saved {} ALO prior weight[{row}] must be finite and non-negative, got {weight}",
+            class.name()
+        )));
+    }
+    if let SavedModelAloInput::Survival(rows) = input {
+        return survival::compute_saved_survival_alo(model, rows, observations);
+    }
+    let input = input.require_affine(class).map_err(invalid)?;
+    match class {
+        PredictModelClass::Standard => compute_saved_standard_alo(model, input, observations),
+        PredictModelClass::GaussianLocationScale => {
+            compute_gaussian_location_scale_alo(model, input, observations)
         }
-        PredictModelClass::BernoulliMarginalSlope => compute_saved_bernoulli_marginal_slope_alo(
-            model,
-            input
-                .require_affine(PredictModelClass::BernoulliMarginalSlope)
-                .map_err(invalid)?,
-            observations,
-        ),
+        PredictModelClass::BinomialLocationScale => {
+            compute_binomial_location_scale_alo(model, input, observations)
+        }
+        PredictModelClass::DispersionLocationScale => {
+            compute_dispersion_location_scale_alo(model, input, observations)
+        }
+        PredictModelClass::BernoulliMarginalSlope => {
+            compute_saved_bernoulli_marginal_slope_alo(model, input, observations)
+        }
         PredictModelClass::TransformationNormal => compute_saved_transformation_normal_alo(
             model,
-            &input
-                .require_affine(PredictModelClass::TransformationNormal)
-                .map_err(invalid)?
-                .design,
-            &input
-                .require_affine(PredictModelClass::TransformationNormal)
-                .map_err(invalid)?
-                .offset,
+            &input.design,
+            &input.offset,
             observations,
         ),
-        PredictModelClass::Survival => match input {
-            SavedModelAloInput::Survival(rows) => {
-                survival::compute_saved_survival_alo(model, rows, observations)
-            }
-            SavedModelAloInput::Affine(_) => Err(invalid(
-                "saved survival ALO requires typed entry/exit/derivative row geometry",
-            )),
-        },
+        PredictModelClass::Survival => Err(invalid(
+            "saved survival ALO requires typed entry/exit/derivative row geometry",
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_data::encode_recordswith_inferred_schema;
+    use gam_models::fit_orchestration::FitConfig;
+    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+    use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
+
+    /// The rows of an interval-censored fit are replayed with the likelihood it was fitted by: the
+    /// saved Hessian is their information plus the penalty, so their leverages sum to the fit's
+    /// effective degrees of freedom.
+    #[test]
+    fn interval_censored_leverages_sum_to_the_effective_degrees_of_freedom() {
+        crate::test_support::init_parallelism();
+        let records = (0..90)
+            .map(|row| {
+                let x = (row % 6) as f64 / 5.0;
+                let quantile = (0.5 + ((37 * row) % 90) as f64) / 90.0;
+                let time = -2.0 * (1.0 - quantile).ln() * (-0.6 * x).exp();
+                let (left, event) = if time < 4.0 { ((2.0 * time).floor() / 2.0, 1) } else { (4.0, 0) };
+                let left = left.max(1.0e-3);
+                let fields = [left, left + 0.5, f64::from(event), x];
+                csv::StringRecord::from(fields.map(|field| field.to_string()).to_vec())
+            })
+            .collect();
+        let headers = ["L", "R", "event", "x"].map(str::to_string).to_vec();
+        let table = encode_recordswith_inferred_schema(headers, records).expect("table");
+        let config = FitConfig {
+            survival_likelihood: Some("latent".to_string()),
+            baseline_target: "weibull".to_string(),
+            time_basis: "ispline".to_string(),
+            frailty: FrailtySpec::HazardMultiplier {
+                scale: FrailtyScale::Fixed { sigma: 0.4 },
+                loading: HazardLoading::Full,
+            },
+            ..FitConfig::default()
+        };
+        let formula = "SurvInterval(L, R, event) ~ x".to_string();
+        let model = FittedModel::from_payload(
+            fit_formula_to_payload(formula, &table, &config).expect("interval-censored fit"),
+        );
+        let observed = SavedAloObservations::read(&model, &table).expect("observations");
+        let input = saved_alo_input(&model, &table).expect("rows");
+        let alo = compute_saved_model_alo(&model, &input, &observed).expect("replay");
+        assert_eq!(alo.coordinate_names, ["q-entry", "q-exit", "qdot-exit", "q-right", "mu"]);
+        let sum = alo.diagnostics.leverage.sum();
+        let edf = fitted(&model).expect("fit").edf_total().expect("degrees of freedom");
+        assert!((sum - edf).abs() <= 1.0e-6 * edf, "leverages sum to {sum}, the fit has {edf}");
+    }
 
     #[test]
     fn saved_alo_pulls_raw_rows_through_rectangular_gauge() {
