@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
+  The saved deviation block was checked again for every evaluated value, which took 94 % of the
+  time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
+  predicted on one core and now uses all of them. No predicted value changes.
 - **A fit searched from several starts publishes the same result on every run.** Which searches
   were released early depended on which finished first, and so could the published fit. The runs
   are now read in the order of their starts, and a confirmed optimum is replaced only by a value
