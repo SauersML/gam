@@ -11,11 +11,9 @@ pub(super) fn residual_cascade_failure(
     let category = match &error {
         // "Invalid input or a numerical failure": prose from two kinds.
         E::Computation(_) => FailureCategory::Unclassified,
-        E::RemlScoreProofUnavailable { .. }
-        | E::RemlOptimumResolutionFlat { .. }
-        | E::RemlScoreSearchUndecomposable { .. }
-        | E::RemlValueOrderingUnresolved { .. }
-        | E::Underresolved { .. } => FailureCategory::Convergence,
+        E::RemlScoreProofUnavailable { .. } | E::Underresolved { .. } => {
+            FailureCategory::Convergence
+        }
     };
     raised_fit_failure(category, error.to_string())
 }

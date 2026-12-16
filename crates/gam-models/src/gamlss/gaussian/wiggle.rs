@@ -761,28 +761,3 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             )
     }
 }
-
-impl CustomFamilyGenerative for GaussianLocationScaleWiggleFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String> {
-        validate_block_count::<GamlssError>(
-            "GaussianLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        let eta_mu = &block_states[Self::BLOCK_MU].eta;
-        let eta_wiggle = &block_states[Self::BLOCK_WIGGLE].eta;
-        let eta_log_sigma = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let n = eta_mu.len();
-        let mean = gamlss_rowwise_map(n, |i| eta_mu[i] + eta_wiggle[i]);
-        let sigma = gamlss_rowwise_map(n, |i| {
-            logb_sigma_from_eta_scalar(self.sigma_floor, eta_log_sigma[i])
-        });
-        Ok(GenerativeSpec {
-            mean,
-            noise: NoiseModel::Gaussian { sigma },
-        })
-    }
-}

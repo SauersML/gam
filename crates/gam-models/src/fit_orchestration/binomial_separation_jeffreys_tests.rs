@@ -81,9 +81,6 @@ fn install_production_correctors() {
     drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
         gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
     )));
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(Box::new(
-        gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator,
-    )));
 }
 
 fn assert_certified_proper_fit(label: &str, xs: &[f64], ys: &[f64], firth: bool) {

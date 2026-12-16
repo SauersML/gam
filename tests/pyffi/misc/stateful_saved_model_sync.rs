@@ -62,7 +62,8 @@ const EXPECTED_SAVED_MODEL_ROOT_FIELD_COUNT: usize = 3;
 // cannot be persisted without a sync arm. Schema 17 re-reads a beta-logistic
 // `sas_state` as the standardized link, and it syncs through the `BetaLogistic`
 // arm into the same `sas_state` slot this file pins for SAS. Schema 18 adds
-// `rho_posterior` inside the fit artifacts, not a payload key. Schema 19 deletes
+// `rho_posterior` inside the fit artifacts, not a payload key, and schema 42 drops
+// it. Schema 19 deletes
 // `FitInference`'s four covariance/SE copies inside the fit result (#2955).
 // Schema 20 adds `FitInference::edf_rank_bound` there (#2901). Neither is a
 // payload key or a stateful-link slot.

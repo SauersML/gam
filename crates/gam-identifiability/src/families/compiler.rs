@@ -55,9 +55,6 @@ pub trait RowJacobianOperator: Send + Sync {
     /// Number of training rows.
     fn nrows(&self) -> usize;
 
-    /// Apply the row Jacobian: writes `J_i · δβ ∈ R^K` for `row` into `out`.
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]);
-
     /// Materialise the full operator as an `(n_rows × ncols × K)` tensor.
     fn evaluate_full(&self) -> Array3<f64>;
 
@@ -80,43 +77,6 @@ pub trait RowJacobianOperator: Send + Sync {
     /// [`evaluate_full`]: RowJacobianOperator::evaluate_full
     fn scaled_design_by_sqrt_h(&self, h_full: &Array3<f64>) -> Result<Array2<f64>, CompilerError> {
         scale_block_by_sqrt_h(&self.evaluate_full(), h_full)
-    }
-
-    /// Write the channel-flattened column `col` — the `(n_rows · K)` vector
-    /// whose entry `i·K + ch` is `J[i, col, ch]` — into `out`.
-    ///
-    /// This is the representation the identifiability *audit* actually consumes
-    /// (per-column leverage statistics and pairwise overlaps), as opposed to the
-    /// dense `(n, p, K)` tensor. Requesting a column directly lets an operator
-    /// that has a structured / streaming form supply it without materialising
-    /// and cloning the whole `O(n·p·K)` tensor on every audit pass; the default
-    /// implementation routes through [`evaluate_full`] so existing operators
-    /// remain correct unchanged. (#738: a capability is not a representation —
-    /// the audit asks for the column view it needs, not the tensor.)
-    ///
-    /// [`evaluate_full`]: RowJacobianOperator::evaluate_full
-    fn channel_flattened_column(&self, col: usize, out: &mut [f64]) {
-        let k = self.k();
-        let n = self.nrows();
-        assert!(
-            col < self.ncols(),
-            "channel_flattened_column col {col} out of range {}",
-            self.ncols()
-        );
-        assert_eq!(
-            out.len(),
-            n * k,
-            "channel_flattened_column out length {} != n*k = {}*{}",
-            out.len(),
-            n,
-            k
-        );
-        let full = self.evaluate_full();
-        for i in 0..n {
-            for ch in 0..k {
-                out[i * k + ch] = full[[i, col, ch]];
-            }
-        }
     }
 
     /// Write channel-flattened rows for `rows` into `out`.
@@ -274,8 +234,6 @@ pub enum CompilerError {
     FullyAliased { block_idx: usize, reason: String },
     /// A linear-algebra step failed (Gram solve, eigendecomposition, QR).
     LinalgFailure(String),
-    /// CUDA was configured for this compile, but probing the runtime failed.
-    GpuFailure(String),
 }
 
 impl std::fmt::Display for CompilerError {
@@ -287,7 +245,6 @@ impl std::fmt::Display for CompilerError {
                 write!(f, "block {block_idx} fully aliased: {reason}")
             }
             CompilerError::LinalgFailure(msg) => write!(f, "linalg failure: {msg}"),
-            CompilerError::GpuFailure(msg) => write!(f, "GPU failure: {msg}"),
         }
     }
 }
@@ -1136,16 +1093,12 @@ fn audit_and_drop_trailing_pivots(
 ///
 /// `compiled_block_ranges[b]` gives the column range inside `T` (and inside
 /// the compiled-width coefficient vector) attributable to raw block `b`.
-/// `raw_block_ranges[b]` gives the corresponding raw-width column range.
 #[derive(Debug)]
 pub struct CompiledMap {
     /// `(p_raw × p_compiled)` raw-from-compiled reparam matrix.
     pub raw_from_compiled: Array2<f64>,
-    /// Per-block compiled-width column ranges, parallel to
-    /// `raw_block_ranges`. Same length as the input `ordering`.
+    /// Per-block compiled-width column ranges. Same length as the input `ordering`.
     pub compiled_block_ranges: Vec<std::ops::Range<usize>>,
-    /// Per-block raw-width column ranges (copied through from input).
-    pub raw_block_ranges: Vec<std::ops::Range<usize>>,
 }
 
 /// Closed-form Gram-based identifiability compile.
@@ -1238,7 +1191,6 @@ pub(crate) fn compile_from_raw_grams_protected(
         return Ok(CompiledMap {
             raw_from_compiled: Array2::<f64>::zeros((0, 0)),
             compiled_block_ranges: Vec::new(),
-            raw_block_ranges: Vec::new(),
         });
     }
     // Validate contiguous ranges from 0.
@@ -1399,7 +1351,6 @@ pub(crate) fn compile_from_raw_grams_protected(
     Ok(CompiledMap {
         raw_from_compiled: t_cum,
         compiled_block_ranges,
-        raw_block_ranges: raw_block_ranges.to_vec(),
     })
 }
 
@@ -1662,14 +1613,6 @@ mod tests {
         }
         fn nrows(&self) -> usize {
             self.design.nrows()
-        }
-        fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-            assert_eq!(out.len(), 1);
-            let mut acc = 0.0;
-            for (j, &b) in delta_beta.iter().enumerate() {
-                acc += self.design[[row, j]] * b;
-            }
-            out[0] = acc;
         }
         fn evaluate_full(&self) -> Array3<f64> {
             let n = self.design.nrows();

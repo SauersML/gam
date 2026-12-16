@@ -733,8 +733,6 @@ pub fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
 pub struct QualityDiagnostics {
     pub label: String,
     pub rmse_vs_truth: Option<f64>,
-    pub rmse_vs_reference: Option<f64>,
-    pub reference_rmse_vs_truth: Option<f64>,
     pub edf_total: Option<f64>,
     pub rho: Vec<f64>,
     pub lambda: Vec<f64>,
@@ -795,8 +793,6 @@ impl QualityDiagnostics {
         Self {
             label: label.into(),
             rmse_vs_truth: None,
-            rmse_vs_reference: None,
-            reference_rmse_vs_truth: None,
             edf_total,
             rho: rho.to_vec(),
             lambda: lambda.to_vec(),
@@ -814,12 +810,6 @@ impl QualityDiagnostics {
         let mut out = format!("[quality-diagnostics] label={}", self.label);
         if let Some(v) = self.rmse_vs_truth {
             out.push_str(&format!(" rmse_truth={v:.6}"));
-        }
-        if let Some(v) = self.rmse_vs_reference {
-            out.push_str(&format!(" rmse_reference_gap={v:.6}"));
-        }
-        if let Some(v) = self.reference_rmse_vs_truth {
-            out.push_str(&format!(" reference_rmse_truth={v:.6}"));
         }
         if let Some(v) = self.edf_total {
             out.push_str(&format!(" edf_total={v:.3}"));

@@ -1267,10 +1267,6 @@ impl CustomFamily for BinomialLocationScaleFamily {
         Self::joint_matrix_from_rows(&x_t, &x_ls, &rows).map(Some)
     }
 
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     /// The expected information's third directional derivative is formed exactly on the dense
     /// designs the block specs always supply (#2677).
     fn jeffreys_third_information_derivative(
@@ -1362,33 +1358,5 @@ impl CustomFamily for BinomialLocationScaleFamily {
         }
         let n = self.y.len();
         specs[Self::BLOCK_T].design.nrows() == n && specs[Self::BLOCK_LOG_SIGMA].design.nrows() == n
-    }
-}
-
-impl CustomFamilyGenerative for BinomialLocationScaleFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String> {
-        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != self.y.len() || eta_ls.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily generative size mismatch".to_string(),
-            }
-            .into());
-        }
-        let mean = gamlss_rowwise_map_result(self.y.len(), |i| {
-            let sigma = exp_sigma_from_eta_scalar(eta_ls[i]);
-            let q = binomial_location_scale_q0(eta_t[i], sigma);
-            let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q)
-                .map_err(|e| format!("location-scale inverse-link evaluation failed: {e}"))?;
-            Ok(jet.mu)
-        })?;
-        Ok(GenerativeSpec {
-            mean,
-            noise: NoiseModel::Bernoulli,
-        })
     }
 }

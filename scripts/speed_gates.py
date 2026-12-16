@@ -62,7 +62,7 @@ def target_for(crate_dir, file):
     return None
 
 
-def test_fns_with_marker(source):
+def marked_tests(source):
     """Yield the name of every `#[test]` fn whose body contains MARKER."""
     for attr in TEST_ATTR.finditer(source):
         head = FN_HEAD.search(source, attr.end())
@@ -115,7 +115,7 @@ def derive(root):
             continue
         if crate_dir not in packages:
             packages[crate_dir] = package_name(crate_dir)
-        names = list(test_fns_with_marker(source))
+        names = list(marked_tests(source))
         target = target_for(crate_dir, file)
         if target is None:
             # A non-test file may USE the harness (the `paired_timing_report`

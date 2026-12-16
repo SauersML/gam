@@ -4738,9 +4738,6 @@ impl<'d> LatentJointContext<'d> {
             .hyper_dirs()
             .map_err(EstimationError::InvalidInput)?;
         let design_revision = Some(self.cache.design_revision());
-        let registry_for_key = self.cache.analytic_penalties();
-        self.evaluator
-            .set_analytic_penalty_registry(registry_for_key.as_deref());
         let mut eval = evaluate_joint_reml_outer_eval_at_theta(
             &mut self.evaluator,
             self.cache.design(),
@@ -4752,7 +4749,7 @@ impl<'d> LatentJointContext<'d> {
             design_revision,
         )?;
         let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-        if let Some(registry) = registry_for_key {
+        if let Some(registry) = self.cache.analytic_penalties() {
             add_analytic_penalty_objective_to_eval(
                 theta,
                 self.rho_dim,
@@ -4777,11 +4774,10 @@ impl<'d> LatentJointContext<'d> {
         theta: &Array1<f64>,
     ) -> Result<gam_problem::EfsEval, EstimationError> {
         self.cache.ensure_theta(theta)?;
-        let registry_for_key = self.cache.analytic_penalties();
         let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
         if latent_joint_criterion_has_driver_terms(
             latent.id_mode(),
-            registry_for_key.is_some(),
+            self.cache.analytic_penalties().is_some(),
         ) {
             // The outer problem disables the fixed point for this
             // criterion (see `latent_joint_criterion_has_driver_terms`),
@@ -4796,8 +4792,6 @@ impl<'d> LatentJointContext<'d> {
             .cache
             .hyper_dirs()
             .map_err(EstimationError::InvalidInput)?;
-        self.evaluator
-            .set_analytic_penalty_registry(registry_for_key.as_deref());
         evaluate_joint_reml_efs_at_theta(
             &mut self.evaluator,
             self.cache.design(),
@@ -4817,9 +4811,6 @@ impl<'d> LatentJointContext<'d> {
             .ensure_theta(theta)
             .map_err(classify_spatial_value_probe_failure)?;
         let design_revision = Some(self.cache.design_revision());
-        let registry_for_key = self.cache.analytic_penalties();
-        self.evaluator
-            .set_analytic_penalty_registry(registry_for_key.as_deref());
         let design = self.cache.design();
         let mut cost = self
             .evaluator
@@ -4836,7 +4827,7 @@ impl<'d> LatentJointContext<'d> {
             )
             .map_err(classify_spatial_value_probe_failure)?;
         let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-        if let Some(registry) = registry_for_key {
+        if let Some(registry) = self.cache.analytic_penalties() {
             cost += analytic_penalty_objective_contribution(
                 theta,
                 self.rho_dim,
@@ -4917,8 +4908,7 @@ fn try_exact_joint_latent_coord_optimization(
     lower.slice_mut(s![..rho_dim]).assign(&rho_lower);
     upper.slice_mut(s![..rho_dim]).assign(&rho_upper);
     // The rest of theta, `[t | analytic rho | direct hypers]`, is domained
-    // below, once the persistent latent cache has placed the latent seed the
-    // search actually starts from.
+    // below.
     let direct_slots =
         latent_coord_direct_hyper_slots(latent.values.id_mode(), latent.values.latent_dim());
     if direct_slots.len() != direct_hypers.len() {
@@ -4953,24 +4943,6 @@ fn try_exact_joint_latent_coord_optimization(
             "latent-coordinate-joint",
         )?,
     };
-    let registry_for_key = ctx.cache.analytic_penalties();
-    ctx.evaluator
-        .set_analytic_penalty_registry(registry_for_key.as_deref());
-    ctx.evaluator
-        .set_persistent_latent_values_fingerprint(latent.values.id_mode());
-    if let Some(cached_t) = ctx
-        .evaluator
-        .load_persistent_latent_values(latent.values.n_obs(), latent.values.latent_dim())
-    {
-        let cached_t: Array2<f64> = cached_t;
-        for (dst, src) in theta0
-            .slice_mut(s![rho_dim..rho_dim + latent_flat_dim])
-            .iter_mut()
-            .zip(cached_t.iter())
-        {
-            *dst = *src;
-        }
-    }
     let (auxiliary_lower, auxiliary_upper) = latent_joint_auxiliary_domain(
         theta0.slice(s![rho_dim..]),
         latent_flat_dim,
@@ -5087,8 +5059,6 @@ fn try_exact_joint_latent_coord_optimization(
         family,
         options,
     )?;
-    ctx.evaluator
-        .store_persistent_latent_values(&fitted.as_matrix());
     let mut fit = optimized.fit;
     fit.set_criterion(Some(result.final_value));
     Ok(FittedTermCollectionWithSpec {
@@ -5641,7 +5611,6 @@ fn spatial_kappa_incumbent(
         }
     }
 
-    let baseline_options = superseded_fit_options(options);
     let best = fit_term_collection_forspec(
         data,
         y.view(),
@@ -5649,7 +5618,7 @@ fn spatial_kappa_incumbent(
         offset.view(),
         &resolvedspec,
         family.clone(),
-        &baseline_options,
+        options,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
     // The freeze step can rewrite a term's basis variant — most notably when
@@ -5681,7 +5650,7 @@ fn spatial_kappa_incumbent(
         resolvedspec,
         best,
         &family,
-        &baseline_options,
+        options,
         &spatial_terms,
     )?;
     resolvedspec = next_spec;

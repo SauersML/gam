@@ -56,14 +56,12 @@ fn analytic_gradient_matchescost_trend() {
             InverseLink::Standard(StandardLink::Logit),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         tol: 1e-10,
         max_iter: 500,
         nullspace_dims: vec![1],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
 
     let analytic = evaluate_externalgradient(
@@ -144,14 +142,12 @@ fn hypothesis_analytic_gradient_matchescost_trend() {
             InverseLink::Standard(StandardLink::Logit),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         tol: 1e-10,
         max_iter: 500,
         nullspace_dims: vec![1],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
 
     let mut same_sign = 0usize;

@@ -491,7 +491,6 @@ impl<'a> SurvivalModel<'a, '_> {
                 weibull_seed,
                 penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
             },
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
         };
         Ok((FitRequest::SurvivalTransformation(request), saved))
     }
@@ -628,9 +627,6 @@ impl<'a> SurvivalModel<'a, '_> {
                 timewiggle_block: stack.timewiggle_block,
                 linkwiggle_block: None,
                 baseline_chart,
-                cache_session: None,
-                persistent_warm_start_store: config.persistent_warm_start_store.clone(),
-                cache_mirror_sessions: Vec::new(),
             },
             wiggle,
             kappa_options: config.spatial_optimization.clone(),
@@ -808,7 +804,6 @@ impl<'a> SurvivalModel<'a, '_> {
                 link_dev: routing.link_dev,
                 latent_z_policy: config.marginal_slope_latent_policy(),
                 declared_latent_law: config.declared_latent_law_grid()?,
-                score_influence_jacobian: None,
             },
             options: blockwise_fit_options(config),
             kappa_options: config.spatial_optimization.clone(),
@@ -936,7 +931,8 @@ pub(crate) fn materialize_survival<'a>(
     )?;
     let mode = resolve_survival_mode(parsed, config)?;
     let cause_count =
-        crate::survival::cause_count_from_event_codes(rows.codes.view()).into_workflow_result()?;
+        crate::survival::cause_count_from_event_codes(rows.codes.view())
+            .map_err(|error| error.to_string())?;
     let interval = rows.right.is_some();
     refuse_what_the_likelihood_does_not_read(parsed, config, mode, interval, cause_count)?;
     rows.require_events(mode, cause_count)?;

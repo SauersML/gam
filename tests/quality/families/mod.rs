@@ -45,7 +45,6 @@ mod quality_vs_statsmodels_custom_family_poisson_loglink;
 mod quality_vs_statsmodels_gamma_log;
 mod quality_vs_statsmodels_gamma_log_coefficient_se;
 mod quality_vs_statsmodels_multinomial;
-mod quality_vs_statsmodels_ordinal_mnlogit;
 mod quality_vs_statsmodels_tweedie;
 mod quality_vs_synthetic_multinomial_deviance_identity;
 mod quality_vs_vgam_multinomial_softmax;

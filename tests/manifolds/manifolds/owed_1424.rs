@@ -114,7 +114,7 @@ fn high_dim_hybrid_data() -> Array2<f64> {
             v.push(radical_inverse(i + 1, base));
         }
     }
-    Array2::from_shape_vec((n, d), v).unwrap()
+    Array2::from_shape_vec((n, d), v).expect("one value per entry")
 }
 
 fn radical_inverse(mut i: usize, base: usize) -> f64 {

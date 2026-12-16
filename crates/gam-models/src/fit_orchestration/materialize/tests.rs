@@ -342,12 +342,11 @@ fn survival_time_anchor_rejected_on_nonsurvival_response_2631() {
     );
 }
 
-/// An absent `warm_start_from` leaves every custom-family request without a cache
-/// session, so the default fit is unchanged.
+/// An absent `warm_start_from` leaves every custom-family request without a warm
+/// start, so the default fit is unchanged.
 #[test]
-fn an_absent_warm_start_attaches_no_cache_session() {
-    let absent = blockwise_fit_options(&FitConfig::default());
-    assert!(absent.cache_session.is_none() && absent.warm_start.is_none());
+fn an_absent_warm_start_attaches_none() {
+    assert!(blockwise_fit_options(&FitConfig::default()).warm_start.is_none());
 }
 
 /// The carrier is survival-only: a standard fit has no survival time basis to
@@ -3955,9 +3954,8 @@ fn monotone_parity_dataset() -> Dataset {
 /// with the CLI's request-specific inputs and asserts the resulting options are
 /// byte-for-byte identical (Debug form, since `FitOptions` is not `PartialEq`)
 /// to the options `materialize` actually puts on the `StandardFitRequest`.
-/// Before #1196 the CLI used `tol: 1e-6` / `skip_rho_posterior_inference:
-/// false` while the formula path used `1e-10`/`true`, so this would have
-/// diverged — the exact class of defect #1191 exposed.
+/// Before #1196 the CLI used `tol: 1e-6` while the formula path used `1e-10`,
+/// so this would have diverged — the exact class of defect #1191 exposed.
 #[test]
 fn issue_1196_cli_and_formula_standard_fit_options_match() {
     let data = monotone_parity_dataset();
@@ -3987,12 +3985,8 @@ fn issue_1196_cli_and_formula_standard_fit_options_match() {
         "CLI and formula entry points must build identical standard FitOptions (#1196)"
     );
 
-    // The policy fields that diverged pre-#1196 are now the single-sourced
-    // canonical values for BOTH paths.
-    assert!(
-        request.options.skip_rho_posterior_inference,
-        "canonical formula/CLI policy skips the live-rho posterior path"
-    );
+    // The tolerance that diverged pre-#1196 is now the single-sourced canonical
+    // value for BOTH paths.
     assert_eq!(
         request.options.tol, 1e-10,
         "canonical outer-REML tolerance is the gam#893 value, not the stale CLI 1e-6"

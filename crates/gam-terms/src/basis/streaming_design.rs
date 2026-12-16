@@ -992,10 +992,10 @@ impl StreamingRadialState {
         let pair_radius = |i: usize, j: usize| -> f64 {
             let mut r2 = 0.0_f64;
             for a in 0..dim {
-                // Streaming constructors set n=data.nrows(), n_knots=centers.nrows(),
+                // SAFETY: the constructors set n=data.nrows(), n_knots=centers.nrows(),
                 // and require dim=data.ncols()=centers.ncols(); the loop ranges
                 // therefore keep both uget reads in-bounds.
-                let h = unsafe { self.data.uget((i, a)) - self.centers.uget((j, a)) }; // SAFETY: bounds per the comment immediately above
+                let h = unsafe { self.data.uget((i, a)) - self.centers.uget((j, a)) };
                 r2 += metric_weights[a] * h * h;
             }
             r2.sqrt()

@@ -9,11 +9,11 @@ use gam_gpu::{GpuAvailabilityRef, GpuError, GpuRuntime};
 
 fn main() -> Result<(), GpuError> {
     let strategy = if cfg!(panic = "abort") { "abort" } else { "unwind" };
-    println!("panic={strategy}");
+    eprintln!("panic={strategy}");
     match GpuRuntime::availability()? {
-        GpuAvailabilityRef::Absent(absence) => println!("absent: {absence}"),
+        GpuAvailabilityRef::Absent(absence) => eprintln!("absent: {absence}"),
         GpuAvailabilityRef::Available(runtime) => {
-            println!("available: {}", runtime.devices.len());
+            eprintln!("available: {}", runtime.devices.len());
         }
     }
     Ok(())

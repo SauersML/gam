@@ -137,15 +137,6 @@ pub struct BernoulliMarginalSlopeTermSpec {
     pub score_warp: Option<DeviationBlockConfig>,
     pub link_dev: Option<DeviationBlockConfig>,
     pub latent_z_policy: LatentZPolicy,
-    /// Out-of-fold Stage-1 score-influence Jacobian `J = ∂z/∂θ₁` (n × p₁)
-    /// from cross-fitting a CTN transformation-normal Stage-1 model (#461).
-    /// When `Some`, the realized leakage directions `Z_infl = diag(s_f·β̂₀)·J`
-    /// are absorbed as a null-penalized block so the joint solve makes the
-    /// β estimating equation orthogonal to `span(Z_infl)` — the x-dependent
-    /// realization of `ψ − Π_η[ψ]`. `None` ⇒ raw `--z-column` with no CTN
-    /// Stage-1, in which case the free 1-D `score_warp` spline is the
-    /// fallback basis (it spans only the x-free leakage column).
-    pub score_influence_jacobian: Option<Array2<f64>>,
     /// Residual genetic repair block (gam#2924): `K` conditionally centred
     /// features entering the genetic drive with constant, ridge-shrunk
     /// coefficients, the anchor integrating the joint `(z, r)` law. `None` is
@@ -4341,8 +4332,7 @@ mod residual_score_zeta_2985_tests;
 mod normal_screen_2926_tests;
 mod standard_normal_flex_fifth;
 // #932 BMS flex single-source jet substrate (runtime-dimension `Jet2` + IFT
-// lift + cell base-moment jets). A bare `#[cfg(test)] mod` with an allowed name
-// so the build.rs ban-scanner exempts it; shared by its own FD gates and the
+// lift + cell base-moment jets). Shared by its own FD gates and the
 // `cell_moment_assembly` flex-fixture oracle gate as a private child of `bms`.
 #[cfg(test)]
 mod test_support;
@@ -4350,10 +4340,7 @@ mod test_support;
 // finite-difference oracle on the production compiled lowering
 // `lower_bms_flex_row_order2_from_parts` of the canonical BMS FLEX program,
 // plus a moving-edge Leibniz
-// cross-check + a planted-corruption tripwire. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it; owned solely by
-// the verifier (never edits the implementer's row_primary_hessian /
-// gradient_paths / cell_moment_assembly).
+// cross-check + a planted-corruption tripwire.
 pub(crate) mod custom_family_impl;
 #[cfg(test)]
 mod flex_verify_932_tests;
@@ -4370,20 +4357,17 @@ mod thread_count_sums_tests;
 #[cfg(test)]
 mod factored_link_block_3290_tests;
 // gam#2768 unit gates on the shared latent-measure decision and the conditional
-// location-scale calibration it escalates to. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it.
+// location-scale calibration it escalates to.
 #[cfg(test)]
 mod latent_measure_2768_tests;
 // gam#979: the rigid ψ axis contractions against the materialized all-beta-axes
-// tensors. Bare `#[cfg(test)] mod` with the allowed `*_tests` name.
+// tensors.
 #[cfg(test)]
 mod psi_axis_contractions_979_tests;
-// gnomon#2359: a multistart member reuses only its own same-β stores. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+// gnomon#2359: a multistart member reuses only its own same-β stores.
 #[cfg(test)]
 mod multistart_member_2359_tests;
-// gam#3022: the rigid row kernel's per-row tensor tables. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+// gam#3022: the rigid row kernel's per-row tensor tables.
 #[cfg(test)]
 mod rigid_row_tensors_3022_tests;
 pub(crate) mod row_primary_hessian;

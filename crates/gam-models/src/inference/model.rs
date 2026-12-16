@@ -56,7 +56,12 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-pub const MODEL_PAYLOAD_VERSION: u32 = 43;
+/// Since 42 a file states each fact once, and an unknown field is refused. 43
+/// has no exact spline scan any more. 44 records where the posterior of a
+/// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
+/// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
+/// coefficients and the sparse posterior precision.
+pub const MODEL_PAYLOAD_VERSION: u32 = 45;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -383,14 +388,6 @@ pub struct FittedModelPayload {
     pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
     pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
     pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
-    /// Width `p₁` of the survival marginal-slope absorbed Stage-1 influence block
-    /// (#461) when present (the dedicated trailing absorber block). Predict drops
-    /// its `γ`; this records the column count so the predictor can account for
-    /// the extra block and slice `γ` out of the joint covariance.
-    pub influence_absorber_width: Option<usize>,
-    /// Exact residualized training-row design paired with the trailing
-    /// survival marginal-slope influence block; `None` without an absorber.
-    pub influence_absorber_design: Option<Vec<Vec<f64>>>,
     /// Exact latent-score covariance used by the fitted survival
     /// marginal-slope preservation map.
     pub survival_marginal_slope_score_covariance: Option<Vec<Vec<f64>>>,
@@ -638,8 +635,6 @@ impl FittedModelPayload {
             slope_time_basis: None,
             score_warp_runtime: None,
             link_deviation_runtime: None,
-            influence_absorber_width: None,
-            influence_absorber_design: None,
             survival_marginal_slope_score_covariance: None,
             survival_marginal_slope_joint_latent_law: None,
             survival_entry: None,
@@ -1027,16 +1022,6 @@ pub struct SavedPredictionRuntime {
     /// `Some`, the predictor replaces the normalized `z` by `ζ = (z−m(C))/√v(C)`
     /// using the marginal prediction design as the conditioning span.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    /// Width `p₁` of the absorbed Stage-1 influence block (#461) when the
-    /// survival marginal-slope fit hosted a dedicated additive absorber (the
-    /// trailing block). `None` when no CTN Stage-1 chain produced an influence
-    /// Jacobian. At predict the absorber's `γ` is DROPPED (the orthogonalized
-    /// β̂ is a training-fit property), so the predictor uses this width only to
-    /// (a) account for the extra trailing block in the saved block count and
-    /// (b) slice `γ`'s rows/cols out of the joint covariance. Survival hosts the
-    /// absorber as its own block (unlike the BMS A2 widened-marginal design),
-    /// so it never widens any persisted prediction design.
-    pub influence_absorber_width: Option<usize>,
     /// The residual genetic repair geometry (gam#2924) carried into the
     /// Bernoulli marginal-slope predictor build. `None` for every other model
     /// and for fits without a residual block.
@@ -1380,7 +1365,6 @@ fn validate_marginal_slope_saved_fit(
         "bernoulli",
         2,
         "marginal, slope",
-        None,
     )
 }
 
@@ -1398,7 +1382,6 @@ fn validate_survival_marginal_slope_saved_fit(
         "survival",
         3,
         "time, marginal, slope",
-        payload.influence_absorber_width,
     )
     .and_then(|()| validate_survival_marginal_slope_replay_state(payload, fit, fit_label))
 }
@@ -1419,13 +1402,11 @@ fn validate_marginal_slope_saved_fit_impl(
     family_kind: &str,
     base_block_count: usize,
     base_block_role_list: &str,
-    influence_absorber_width: Option<usize>,
 ) -> Result<(), FittedModelError> {
     let expected_blocks = base_block_count
         + usize::from(residual_width.is_some())
         + usize::from(score_warp.is_some())
-        + usize::from(link_deviation.is_some())
-        + usize::from(influence_absorber_width.is_some());
+        + usize::from(link_deviation.is_some());
     if fit.blocks.len() != expected_blocks {
         let residual_suffix = if residual_width.is_some() {
             ", residual-repair"
@@ -1442,14 +1423,9 @@ fn validate_marginal_slope_saved_fit_impl(
         } else {
             ""
         };
-        let influence_suffix = if influence_absorber_width.is_some() {
-            ", influence-absorber"
-        } else {
-            ""
-        };
         return Err(FittedModelError::SchemaMismatch {
             reason: format!(
-                "{family_kind} marginal-slope saved {fit_label} requires {expected_blocks} blocks [{base_block_role_list}{residual_suffix}{score_warp_suffix}{link_deviation_suffix}{influence_suffix}], got {}",
+                "{family_kind} marginal-slope saved {fit_label} requires {expected_blocks} blocks [{base_block_role_list}{residual_suffix}{score_warp_suffix}{link_deviation_suffix}], got {}",
                 fit.blocks.len(),
             ),
         });
@@ -1489,19 +1465,6 @@ fn validate_marginal_slope_saved_fit_impl(
                     "{family_kind} marginal-slope saved {fit_label} link-deviation coefficient mismatch: beta has {} entries but runtime expects {}",
                     beta.len(),
                     runtime.basis_dim
-                ),
-            });
-        }
-    }
-    if let Some(width) = influence_absorber_width {
-        let idx = base_block_count
-            + usize::from(score_warp.is_some())
-            + usize::from(link_deviation.is_some());
-        if width == 0 || fit.blocks[idx].beta.len() != width {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} influence absorber width is {width}, but its fitted block has {} coefficients",
-                    fit.blocks[idx].beta.len(),
                 ),
             });
         }
@@ -1601,33 +1564,6 @@ fn validate_survival_marginal_slope_replay_state(
             });
         }
     }
-    match (
-        payload.influence_absorber_width,
-        payload.influence_absorber_design.as_ref(),
-    ) {
-        (None, None) => {}
-        (Some(width), Some(rows)) => {
-            if rows.is_empty()
-                || rows
-                    .iter()
-                    .any(|row| row.len() != width || row.iter().any(|value| !value.is_finite()))
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "survival marginal-slope saved {fit_label} influence absorber must be a non-empty finite rectangular matrix with width {width}"
-                    ),
-                });
-            }
-        }
-        _ => {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} influence absorber width and exact training-row design must be present together"
-                ),
-            });
-        }
-    }
-
     let timewiggle_metadata = (
         payload.baseline_timewiggle_knots.as_ref(),
         payload.baseline_timewiggle_degree,
@@ -3677,8 +3613,11 @@ impl FittedModel {
     ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
     ///   * Royston–Parmar (curved survival-probability inverse link).
     /// The integral collapses to the plug-in (so the cheaper plug-in path is
-    /// exact and taken instead) only for the linear identity-link Gaussian. Any model carrying a link wiggle or baseline-time wiggle is
-    /// curved regardless of family. This curvature partition mirrors
+    /// exact and taken instead) only for the linear identity-link Gaussian. Any
+    /// model carrying a link wiggle or baseline-time wiggle is curved regardless
+    /// of family, and so is a transformation-normal one: its mean `E[h⁻¹(Z)]` is
+    /// curved in the coefficients of `h`, though its saved likelihood is the
+    /// Gaussian of the latent `Z`. This curvature partition mirrors
     /// `families::family_runtime::posterior_mean`, the compute path that produces the
     /// corrected mean for each of these families.
     ///
@@ -3719,7 +3658,10 @@ impl FittedModel {
                     | InverseLink::LatentCLogLog(_)
             ),
         };
-        curved_family || self.has_link_wiggle() || self.has_baseline_time_wiggle()
+        curved_family
+            || self.has_link_wiggle()
+            || self.has_baseline_time_wiggle()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
     }
 
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
@@ -3754,7 +3696,6 @@ impl FittedModel {
                 .payload()
                 .latent_z_conditional_calibration
                 .clone(),
-            influence_absorber_width: self.payload().influence_absorber_width,
             residual_repair: self.payload().residual_repair.clone(),
         };
         if matches!(
@@ -3996,20 +3937,14 @@ impl FittedModel {
     /// η-variance scale. Terms not yet frozen (no `frozen_quadrature` or
     /// non-`UserProvided` centers) are skipped with a warning. Returns
     /// `Ok(None)` when no measure-jet term contributes, so the request's
-    /// `extrapolation_variance` stays `None`. A model whose predictor cannot add
-    /// the term to its band (any class but `Standard`, or a link wiggle: their
-    /// generic interval drivers refuse it) also returns `Ok(None)`, with a
-    /// warning that its band omits the term.
+    /// `extrapolation_variance` stays `None`.
     ///
     /// `data` must be the RAW (unclipped) prediction matrix in prediction
     /// column order — clipping to the training ranges would freeze the
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
-    /// the design builder). `gam predict` and the Python `predict` call this
-    /// when an interval is requested and hand the result to
-    /// `gam_predict::interval_policy::PredictionRequest`; the fusion in
-    /// `predict_gamwith_uncertainty` adds the array AFTER its multiplicative
-    /// inflations: `Var_total = Var_Vp·inflation + Var_extrap`.
+    /// the design builder). [`FittedModel::extrapolation_variance`] is what predictions read; they
+    /// add it to that of the coefficients: `Var_total = Var_Vp + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -4029,17 +3964,6 @@ impl FittedModel {
                 .iter()
                 .any(|t| matches!(t.basis, SmoothBasisSpec::MeasureJet { .. }))
         {
-            return Ok(None);
-        }
-        // Only `predict_gamwith_uncertainty` adds this term to a band. Every other
-        // predictor goes through the generic interval drivers, which refuse it, so
-        // pricing it here would turn such a model's interval into an error.
-        if self.predict_model_class() != PredictModelClass::Standard || self.has_link_wiggle() {
-            log::debug!(
-                "measure-jet extrapolation variance is fused only by the standard, \
-                 link-wiggle-free predictor; the {:?} model's interval omits it",
-                self.predict_model_class()
-            );
             return Ok(None);
         }
         let fit = self
@@ -5070,7 +4994,11 @@ impl FittedModel {
     /// else is rejected at save/load time rather than failing on the first
     /// prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        if !self.prediction_uses_posterior_mean() {
+        // A transformation-normal model without a covariance still serves scores and draws; its
+        // prediction refuses by name.
+        if !self.prediction_uses_posterior_mean()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
+        {
             return Ok(());
         }
         let fit = self
@@ -5562,30 +5490,7 @@ mod tests {
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
             constraint_kkt: None,
-            artifacts: FitArtifacts {
-                pirls: None,
-                null_space_logdet: None,
-                null_space_dim: None,
-                survival_link_wiggle_knots: None,
-                survival_link_wiggle_degree: None,
-                criterion_certificate: None,
-                lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
-                rho_covariance: None,
-                joint_log_lambdas: None,
-                firth_bias_reduction: false,
-                covariance_declined: None,
-                jeffreys_arming_evidence: None,
-                improper_penalty_null_posterior: None,
-                outer_warm_start: None,
-                null_deviance: None,
-                binomial_trial_counts: false,
-                coefficient_mode_selection:
-                    gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                random_effect_tests: Vec::new(),
-                linear_term_tests: Vec::new(),
-            },
+            artifacts: FitArtifacts::default(),
             inner_cycles: 0,
         })
         .expect("test fixture fit must assemble")

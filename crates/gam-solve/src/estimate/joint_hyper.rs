@@ -360,9 +360,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             config.link_kind.mixture_state().cloned(),
             config.link_kind.sas_state().copied(),
         );
-        if let Some(store) = opts.persistent_warm_start_store.clone() {
-            reml_state.attach_persistent_warm_start_store(store);
-        }
 
         Ok(Self {
             conditioning,
@@ -421,13 +418,9 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// construction design, before any trial point has moved the surface.
     /// `reset_surface` keeps the freeze, and later calls return without solving.
     ///
-    /// The joint evaluator attaches persistent warm-start storage at
-    /// construction time, so the fixed-design precondition ("anchor before the
-    /// disk layer exists") is no longer available here. Suspend that layer for
-    /// the canonical `rho = 0` solve instead. The shared anchor clears every
-    /// in-memory predictor and adaptive signal before solving, which makes the
-    /// resulting nuisance a function of the data, the model spec and the
-    /// construction design alone.
+    /// The shared anchor clears every in-memory predictor and adaptive signal
+    /// before solving, which makes the resulting nuisance a function of the data,
+    /// the model spec and the construction design alone.
     fn anchor_fit_nuisance(
         &self,
         external_hyper_count: usize,
@@ -440,15 +433,13 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
         let k = self.reml_state.canonical_penalties.len();
 
-        self.reml_state.without_persistent_warm_start_store(|| {
-            super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
-                &self.reml_state,
-                &resolved_likelihood_scale,
-                k,
-                None,
-                external_hyper_count,
-            )
-        })
+        super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
+            &self.reml_state,
+            &resolved_likelihood_scale,
+            k,
+            None,
+            external_hyper_count,
+        )
     }
 
     /// Stage (or clear) the frozen-weight GLM first-Fisher-step Gram for the
@@ -472,47 +463,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// derivative is never consumed.
     pub fn stage_glm_psi_gram_deriv(&mut self, deriv: Option<(Array2<f64>, Array1<f64>)>) {
         self.pending_glm_psi_gram_deriv = deriv.map(std::sync::Arc::new);
-    }
-
-    pub fn set_analytic_penalty_registry(
-        &mut self,
-        registry: Option<&gam_terms::AnalyticPenaltyRegistry>,
-    ) {
-        let fingerprint = registry
-            .map(crate::estimate::reml::outer_eval::analytic_penalty_registry_fingerprint)
-            .unwrap_or(0);
-        crate::estimate::reml::RemlState::set_analytic_penalty_registry_fingerprint(
-            &mut self.reml_state,
-            fingerprint,
-        );
-    }
-
-    pub fn set_persistent_latent_values_fingerprint(
-        &mut self,
-        id_mode: &gam_terms::latent::LatentIdMode,
-    ) {
-        let fingerprint =
-            crate::estimate::reml::outer_eval::latent_id_mode_cache_fingerprint(id_mode);
-        crate::estimate::reml::RemlState::set_persistent_latent_values_fingerprint(
-            &mut self.reml_state,
-            fingerprint,
-        );
-    }
-
-    pub fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        crate::estimate::reml::RemlState::load_persistent_latent_values(
-            &self.reml_state,
-            n_obs,
-            latent_dim,
-        )
-    }
-
-    pub fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        crate::estimate::reml::RemlState::store_persistent_latent_values(&self.reml_state, values);
     }
 
     /// Build and attach a certified ψ-Gram tensor (#1033b) for the single

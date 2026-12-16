@@ -370,30 +370,6 @@ impl RowJacobianOperator for SlopeOperator {
     fn nrows(&self) -> usize {
         self.phi.nrows()
     }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 3);
-        // Compute only the single-row scalar (g, c1) for this row.
-        let gi: f64 = self
-            .phi
-            .row(row)
-            .iter()
-            .zip(self.beta.iter())
-            .map(|(&x, &b)| x * b)
-            .sum();
-        let obs_g = self.s_f * gi;
-        let ci = (1.0 + obs_g * obs_g).sqrt();
-        let c1i = self.s_f * self.s_f * gi / ci;
-        let mut dg = 0.0;
-        for (j, &db) in delta_beta.iter().enumerate() {
-            dg += self.phi[[row, j]] * db;
-        }
-        let scale_eta0 = self.q0[row] * c1i + self.s_f * self.z[row];
-        let scale_eta1 = self.q1[row] * c1i + self.s_f * self.z[row];
-        let scale_ad1 = self.qd1[row] * c1i;
-        out[0] = scale_eta0 * dg;
-        out[1] = scale_eta1 * dg;
-        out[2] = scale_ad1 * dg;
-    }
     fn evaluate_full(&self) -> Array3<f64> {
         let n = self.phi.nrows();
         let p = self.phi.ncols();
@@ -427,18 +403,6 @@ impl RowJacobianOperator for MarginalOperator {
     }
     fn nrows(&self) -> usize {
         self.phi.nrows()
-    }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 3);
-        // marginal block contributes to η0 and η1 via dq (= c * design · dβ)
-        // and zero contribution to ad1 from this block.
-        let mut dq = 0.0;
-        for (j, &db) in delta_beta.iter().enumerate() {
-            dq += self.phi[[row, j]] * db;
-        }
-        out[0] = self.c[row] * dq;
-        out[1] = self.c[row] * dq;
-        out[2] = 0.0;
     }
     fn evaluate_full(&self) -> Array3<f64> {
         let n = self.phi.nrows();

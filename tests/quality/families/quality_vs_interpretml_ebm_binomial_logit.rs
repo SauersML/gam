@@ -89,7 +89,7 @@ fn deviance_terms(prob: &[f64], y: &[f64]) -> Vec<f64> {
 /// average ranks. Pure rank agreement of a probability score against truth.
 fn auc(scores: &[f64], labels: &[f64]) -> f64 {
     let mut idx: Vec<usize> = (0..scores.len()).collect();
-    idx.sort_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap());
+    idx.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]));
     let mut ranks = vec![0.0f64; scores.len()];
     let mut i = 0;
     while i < idx.len() {

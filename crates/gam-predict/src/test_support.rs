@@ -8,7 +8,7 @@ const RAYON_WORKER_STACK_SIZE: usize = gam_runtime::parallel::WORKER_STACK_SIZE;
 
 /// The root crate's `gam::init_parallelism` without its CUDA GEMM dispatch hook,
 /// which lives in the root crate and is out of gam-predict's reach. It registers
-/// the deterministic Laplace marginal corrector and the rho-posterior escalator.
+/// the deterministic Laplace marginal corrector.
 /// The tests call engine functions directly rather than through
 /// `gam_runtime::parallel::install`, so their parallel work lands on rayon's
 /// global pool, which this builds with the process pool's worker stack. Only
@@ -21,9 +21,6 @@ pub(crate) fn init_parallelism() {
                 gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
             )),
         );
-        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-        ));
         drop(
             rayon::ThreadPoolBuilder::new()
                 .stack_size(RAYON_WORKER_STACK_SIZE)

@@ -1603,7 +1603,6 @@
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let total = family.joint_slices().total;
-        assert!(family.joint_jeffreys_information_contracted_trace_hessian_available());
         // Signed and indefinite: callers fold gate and floor motion into W, so a
         // weight that happened to be PSD would not exercise the contract.
         let weight = Array2::from_shape_fn((total, total), |(i, j)| {

@@ -418,8 +418,7 @@ impl FormulaFitResult {
                 data.schema.clone(),
                 data.headers.clone(),
                 data.feature_ranges(),
-            )
-            .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?,
+            ),
             FitResult::ExpectileLocationScale(result) => {
                 payload_for_joint_expectile(formula, data, config, result)?
             }

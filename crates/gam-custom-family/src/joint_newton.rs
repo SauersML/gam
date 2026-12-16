@@ -522,13 +522,9 @@ pub(crate) fn symmetrized_square_matrix(
     Ok(matrix)
 }
 
-/// Try exact Newton joint Hessian first, then surrogate. Returns `None` if
-/// neither path provides a joint Hessian. When successful, returns the joint
-/// Hessian source, flat beta, and boxed closures for computing directional
-/// derivatives `dH[v]` and `d²H[u,v]`.
-///
-/// This eliminates the previously duplicated exact-Newton and surrogate
-/// code blocks in `outerobjectivegradienthessian_internal`.
+/// The family's exact Newton joint Hessian: its source, the flat beta, and boxed
+/// closures for the directional derivatives `dH[v]` and `d²H[u,v]`. `None` when
+/// the family has no joint Hessian.
 pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &'a F,
     block_states: &'a [ParameterBlockState],
@@ -538,7 +534,6 @@ pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + 
     preferred_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     eval_mode: EvalMode,
 ) -> Result<Option<JointHessianBundle<'a>>, CustomFamilyError> {
-    // Path 1: exact Newton joint Hessian (preferred).
     let beta_flat = flatten_state_betas(block_states, specs);
     let synced = Arc::new(synchronized_states_from_flat_beta(
         family,
@@ -710,120 +705,6 @@ pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + 
         }));
     }
 
-    // Path 2: surrogate joint Hessian (fallback).
-    if let Some(h_joint_unpen) = family
-        .joint_outer_hyper_surrogate_hessian_with_specs(block_states, specs)?
-        .map(|h| {
-            symmetrized_square_matrix(
-                h,
-                total,
-                "joint outer-hyper surrogate Hessian shape mismatch",
-            )
-        })
-        .transpose()?
-    {
-        let beta_flat = flatten_state_betas(block_states, specs);
-
-        let compute_dh = Box::new(
-            move |v_k: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                let h_rho = family
-                    .joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-                        block_states,
-                        specs,
-                        v_k,
-                    )?;
-                match h_rho {
-                    Some(h) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h,
-                        total,
-                        "joint surrogate dH shape mismatch",
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: "joint surrogate dH unavailable for analytic outer gradient"
-                            .to_string(),
-                    }),
-                }
-            },
-        );
-        let compute_d2h = Box::new(
-            move |u: &Array1<f64>, v: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family
-                    .joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-                        block_states,
-                        specs,
-                        u,
-                        v,
-                    )? {
-                    Some(m) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        m,
-                        total,
-                        "joint surrogate d2H shape mismatch",
-                    )?))),
-                    None => Ok(None),
-                }
-            },
-        );
-        let family_owned = family.clone();
-        let states_owned = block_states.to_vec();
-        let specs_owned = specs.to_vec();
-        let owned_compute_dh = Arc::new(
-            move |v_k: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family_owned
-                    .joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-                        &states_owned,
-                        &specs_owned,
-                        v_k,
-                    )? {
-                    Some(h) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h,
-                        total,
-                        "joint surrogate dH shape mismatch",
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: "joint surrogate dH unavailable for analytic outer gradient"
-                            .to_string(),
-                    }),
-                }
-            },
-        );
-        let family_owned = family.clone();
-        let states_owned = block_states.to_vec();
-        let specs_owned = specs.to_vec();
-        let owned_compute_d2h = Arc::new(
-            move |u: &Array1<f64>, v: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family_owned
-                    .joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-                        &states_owned,
-                        &specs_owned,
-                        u,
-                        v,
-                    )? {
-                    Some(m) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        m,
-                        total,
-                        "joint surrogate d2H shape mismatch",
-                    )?))),
-                    None => Ok(None),
-                }
-            },
-        );
-        return Ok(Some(JointHessianBundle {
-            source: JointHessianSource::Dense(h_joint_unpen),
-            beta_flat,
-            compute_dh,
-            compute_dh_many: None,
-            compute_d2h,
-            compute_d2h_many: None,
-            owned_compute_dh: Some(owned_compute_dh),
-            owned_compute_dh_many: None,
-            owned_compute_d2h: Some(owned_compute_d2h),
-            owned_compute_d2h_many: None,
-            owned_second_correction_traces: None,
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-        }));
-    }
-
     Ok(None)
 }
 
@@ -883,11 +764,9 @@ pub(crate) fn exact_newton_dh_apply<F: CustomFamily + Sync>(
     // family (spatial-adaptive, survival/bernoulli marginal-slope). Pass through.
     let mode_response = v_k.clone();
     if use_outer_curvature_derivatives {
-        let h_rho = family.exact_newton_outer_curvature_directional_derivative_with_specs(
-            synced_states,
-            specs,
-            &mode_response,
-        )?;
+        // The family returns this derivative in the scale of its outer curvature.
+        let h_rho =
+            family.exact_newton_joint_hessian_directional_derivative(synced_states, &mode_response)?;
         return match h_rho {
             Some(h) => finalize_dh_dense(h, total, scale, check_finite),
             None => Err(CustomFamilyError::UnsupportedConfiguration {
@@ -981,12 +860,9 @@ pub(crate) fn exact_newton_d2h_apply<F: CustomFamily + Sync>(
     v: &Array1<f64>,
 ) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
     if use_outer_curvature_derivatives {
-        return match family.exact_newton_outer_curvature_second_directional_derivative_with_specs(
-            synced_states,
-            specs,
-            u,
-            v,
-        )? {
+        return match family
+            .exact_newton_joint_hessiansecond_directional_derivative(synced_states, u, v)?
+        {
             Some(m) => {
                 let mut sym =
                     symmetrized_square_matrix(m, total, "joint exact-newton d2H shape mismatch")?;

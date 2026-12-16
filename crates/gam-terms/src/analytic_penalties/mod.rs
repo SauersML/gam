@@ -136,7 +136,6 @@ pub(crate) use ndarray::{
 };
 pub(crate) use std::sync::{Arc, RwLock};
 
-pub use self::manifest::PenaltyManifest;
 pub use self::op::PenaltyOp;
 pub(crate) use self::op::ScaledPenaltyOp;
 pub use self::sheaf::{EdgeRestriction, SheafConsistencyPenalty};
@@ -148,10 +147,8 @@ mod penalty_trait;
 
 mod ard;
 mod block_sparsity;
-pub mod equivariant_penalty;
 mod harmonic_roughness;
 mod isometry;
-mod manifest;
 mod nested_prefix;
 pub mod normalized_gram;
 mod nuclear_norm;

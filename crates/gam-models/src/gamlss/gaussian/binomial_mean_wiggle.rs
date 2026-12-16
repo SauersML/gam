@@ -585,32 +585,6 @@ impl CustomFamily for BinomialMeanWiggleFamily {
     design_motion_hooks!();
 }
 
-impl CustomFamilyGenerative for BinomialMeanWiggleFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        if eta.len() != self.y.len() || etaw.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily generative size mismatch".to_string(),
-            }
-            .into());
-        }
-        let mean = gamlss_rowwise_map_result(self.y.len(), |i| {
-            let jet = inverse_link_jet_for_inverse_link(&self.link_kind, eta[i] + etaw[i])
-                .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
-            Ok(jet.mu)
-        })?;
-        Ok(GenerativeSpec {
-            mean,
-            noise: NoiseModel::Bernoulli,
-        })
-    }
-}
-
 #[cfg(test)]
 mod exact_frozen_monotonicity_tests {
     use super::*;

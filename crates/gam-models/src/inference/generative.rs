@@ -1,6 +1,5 @@
 use crate::inference::predict_io::PredictResult;
 use crate::transformation_normal::CtnTransformTable;
-use gam_custom_family::{CustomFamily, ParameterBlockState};
 use gam_problem::types::{
     LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily, is_valid_tweedie_power,
 };
@@ -1141,15 +1140,6 @@ pub fn sampleobservation_seeded_replicates(
         },
     )?;
     Ok(out)
-}
-
-/// Extension trait for custom multi-block families that provide explicit
-/// generative semantics (mean + observation noise) at a fitted state.
-pub trait CustomFamilyGenerative: CustomFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String>;
 }
 
 #[cfg(test)]

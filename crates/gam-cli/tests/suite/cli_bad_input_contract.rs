@@ -14,7 +14,7 @@ fn stderr(output: &Output) -> String {
 /// The exit code of each `ErrorCategory`, so a code in an assertion is the
 /// category's own number rather than a copy of it.
 fn exit_code(category: gam::ErrorCategory) -> Option<i32> {
-    Some(category.exit_code())
+    Some(category.exit_code().into())
 }
 
 #[test]

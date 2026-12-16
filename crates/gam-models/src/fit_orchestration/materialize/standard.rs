@@ -214,7 +214,6 @@ pub(crate) fn materialize_standard<'a>(
                 link_kind,
                 wiggle,
                 refit_options: BlockwiseFitOptions {
-                    persistent_warm_start_store: config.persistent_warm_start_store.clone(),
                     ..BlockwiseFitOptions::default()
                 },
             })

@@ -1337,7 +1337,7 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
 
     let err = err.to_string();
     assert!(
-        err.contains("NUTS n_samples"),
+        err.contains("n_samples must be"),
         "bounded sample dispatch should reach sampler validation, got {err}"
     );
     assert!(
@@ -4556,7 +4556,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
     resolved_marginalspec: TermCollectionSpec,
     resolved_slopespec: TermCollectionSpec,
     fit_result: gam::estimate::UnifiedFitResult,
-    p_marginal: usize,
     baseline_marginal: f64,
     baseline_slope: f64,
     latent_z_normalization: SavedLatentZNormalization,
@@ -4577,7 +4576,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
             resolved_marginalspec,
             resolved_slopespec,
             fit_result,
-            p_marginal,
             baseline_marginal,
             baseline_slope,
             latent_z_normalization,
@@ -4619,9 +4617,6 @@ fn bernoulli_marginal_slope_saved_model_persists_exact_kernel_metadata_only() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.2, sd: 1.3 },
@@ -4702,9 +4697,6 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber ⇒ truncation
-        // is a no-op (p_marginal == block-0 width).
-        p_marginal: 1,
         baseline_marginal: -0.2,
         baseline_slope: 0.7,
         latent_z_normalization: SavedLatentZNormalization { mean: 1.1, sd: 2.2 },
@@ -4841,9 +4833,6 @@ fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
         empty_termspec(),
         empty_termspec(),
         fit_result,
-        // Block-0 ("Mean") has a single coefficient — no influence absorber
-        // is present in the fixture, so p_marginal == block-0 width = 1.
-        1,
         0.0,
         1.0,
         SavedLatentZNormalization { mean: 1.0, sd: 2.0 },
@@ -4939,9 +4928,6 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
@@ -7238,37 +7224,29 @@ fn structural_survival_fit_is_time_unit_invariant() {
                 })
                 .collect(),
         );
-        let event_competing = Array1::zeros(age_entry.len());
         let weights = Array1::ones(age_entry.len());
-        let eta_offset_entry = Array1::zeros(age_entry.len());
-        let eta_offset_exit = Array1::zeros(age_entry.len());
-        let derivative_offset_exit = Array1::zeros(age_entry.len());
-        let tb_entry_d = time_build.x_entry_time.to_dense();
-        let tb_exit_d = time_build.x_exit_time.to_dense();
-        let tb_deriv_d = time_build.x_derivative_time.to_dense();
-        let mut model = gam::families::survival::royston_parmar::working_model_from_flattened(
-            penalties,
-            gam::families::survival::SurvivalMonotonicityPenalty { tolerance: 0.0 },
-            gam::families::survival::SurvivalSpec::Net,
-            gam::families::survival::royston_parmar::RoystonParmarInputs {
+        let no_offset = Array1::zeros(age_entry.len());
+        let mut model = gam::families::survival::WorkingModelSurvival::from_time_and_covariates(
+            gam::families::survival::SurvivalTimeCovarInputs {
                 age_entry: age_entry.view(),
                 age_exit: age_exit.view(),
                 event_target: event_target.view(),
-                event_competing: event_competing.view(),
-                weights: weights.view(),
-                x_entry: tb_entry_d.view(),
-                x_exit: tb_exit_d.view(),
-                x_derivative: tb_deriv_d.view(),
-                monotonicity_constraint_rows: None,
-                monotonicity_constraint_offsets: None,
-                eta_offset_entry: Some(eta_offset_entry.view()),
-                eta_offset_exit: Some(eta_offset_exit.view()),
-                derivative_offset_exit: Some(derivative_offset_exit.view()),
+                sampleweight: weights.view(),
+                time_entry: time_build.x_entry_time.to_dense(),
+                time_exit: time_build.x_exit_time.to_dense(),
+                time_derivative: time_build.x_derivative_time.to_dense(),
+                covariates: Arc::new(Array2::zeros((age_entry.len(), 0))),
             },
+            gam::families::survival::SurvivalBaselineOffsets {
+                eta_entry: no_offset.view(),
+                eta_exit: no_offset.view(),
+                derivative_exit: no_offset.view(),
+            },
+            penalties,
         )
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "construct structural survival model", e));
         model
-            .set_structural_monotonicity(true, p_time)
+            .set_structural_monotonicity(p_time)
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "enable structural monotonicity", e));
         let mut beta0 = Array1::<f64>::zeros(p_time);
         beta0.fill(0.1);

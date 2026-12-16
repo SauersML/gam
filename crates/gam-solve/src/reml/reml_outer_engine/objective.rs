@@ -239,7 +239,7 @@ pub(crate) fn reml_laml_evaluate(
             // rescale) cancels the inflation, so the ProfiledGaussian cost
             // VALUE — not just its argmin — is exactly invariant, matching mgcv
             // (the profiled σ̂² absorbs the c factor).
-            // `dp_raw = deviance + penalty = −2ℓ + βᵀSβ`. The atom carries the
+            // The penalized deviance is `deviance + penalty = −2ℓ + βᵀSβ`. The atom carries the
             // ½-scaled penalty energy, so the deviance-scale (un-halved) penalty
             // is `2 · penalty_quad_value`.
             //
@@ -253,7 +253,6 @@ pub(crate) fn reml_laml_evaluate(
                 solution.nullspace_dim,
                 solution.dp_floor_scale,
             )?;
-            let dp_raw = profiled.raw_deviance;
             let (dp_c, dp_cgrad, dp_cgrad2) = (
                 profiled.deviance,
                 profiled.deviance_gradient,
@@ -281,8 +280,6 @@ pub(crate) fn reml_laml_evaluate(
                     crate::estimate::outer_eval_capture::PenaltyEnergyAudit {
                         stable: solution.penalty_quadratic,
                         block_sum,
-                        dp_raw,
-                        dp_floored: dp_c,
                         dp_cgrad,
                         phi,
                     },
@@ -354,21 +351,16 @@ pub(crate) fn reml_laml_evaluate(
             // `DispersionHandling::Fixed` scales the LIKELIHOOD, not this term).
             // Recording 1.0/1.0 keeps one reconstruction formula true on both
             // arms rather than making the audit's meaning branch-dependent.
-            // `dp_raw`/`dp_floored` carry the deviance-scale penalized deviance
-            // for context; no criterion term on this arm reads them.
             if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
                 let block_sum: f64 = lambdas
                     .iter()
                     .zip(solution.penalty_coords.iter())
                     .map(|(&lambda, coord)| lambda * coord.shifted_quadratic(&solution.beta, 1.0))
                     .sum();
-                let dp_raw = -2.0 * solution.log_likelihood + 2.0 * penalty_quad_value;
                 crate::estimate::outer_eval_capture::record_rho_penalty_energy(
                     crate::estimate::outer_eval_capture::PenaltyEnergyAudit {
                         stable: solution.penalty_quadratic,
                         block_sum,
-                        dp_raw,
-                        dp_floored: dp_raw,
                         dp_cgrad: 1.0,
                         phi: 1.0,
                     },
@@ -932,17 +924,7 @@ pub(crate) fn reml_laml_evaluate(
                 hop.dim(),
                 correction_work
             );
-            // Named heartbeat scope so the active-scope line attributes the
-            // coord_corrections wall time (the biobank's dominant REML stage).
-            let coord_corr_scope = gam_runtime::process_monitor::track_scope(format!(
-                "reml_laml coord_corrections batched k={k} ext_dim={ext_dim} n={} dim={}",
-                solution.n_observations,
-                hop.dim()
-            ));
-            let coord_corrections_result =
-                effective_deriv.hessian_derivative_corrections_result(&correction_vs);
-            drop(coord_corr_scope);
-            coord_corrections_result?
+            effective_deriv.hessian_derivative_corrections_result(&correction_vs)?
         } else {
             // Fallback for providers without a fused hook: each
             // `hessian_derivative_correction_result` is an `Xᵀ·diag(c⊙Xvₖ)·X`
@@ -2019,77 +2001,6 @@ pub(crate) fn reml_laml_evaluate(
     let (hessian, hessian_absence) = if mode == EvalMode::ValueGradientHessian
         && !envelope_suppresses_outputs
     {
-        // First, allow the family to short-circuit with its own exact outer
-        // Hv operator.  Default `None` keeps the fall-through identical to
-        // the historical kernel-based assembly path; CTN/survival/GAMLSS
-        // families that implement a directional θθ HVP will return Some(op)
-        // here and skip the kernel-based dispatch entirely.
-        if let Some(family_op) = effective_deriv.family_outer_hessian_operator() {
-            // Family's own exact Hv operator. Emit the same routing markers
-            // as the kernel-based path so the bench runner's outer_h
-            // aggregation captures this route too — without these the
-            // family-op count silently disappears from the verdict, and
-            // CTN/survival/GAMLSS fits look like they never built an outer
-            // Hessian at all. The "family_op" reason is distinguishable
-            // from the kernel-based reasons so the analyzer can tell which
-            // representation a particular fit actually used.
-            let n_obs = effective_deriv
-                .scalar_glm_ingredients()
-                .map(|ing| ing.x.nrows())
-                .unwrap_or(solution.n_observations);
-            let p_dim = hop.dim();
-            let k_outer = k + solution.ext_coords.len();
-            log::debug!(
-                "[OUTER hessian-route] choice=operator reason=family_op \
-                 n={n_obs} p={p_dim} k={k_outer} \
-                 callback_kernel=false subspace_trace={subspace} \
-                 scale_prefers_operator=irrelevant",
-                subspace = solution.penalty_subspace_trace.is_some(),
-            );
-            if family_op.dim() != k_outer {
-                return Err(RemlError::DimensionMismatch {
-                    reason: format!(
-                        "family outer Hessian operator dimension mismatch: got {}, expected {}",
-                        family_op.dim(),
-                        k_outer
-                    ),
-                }
-                .into());
-            }
-            let assembly_start = std::time::Instant::now();
-            let mut hessian = gam_problem::HessianValue::Operator(family_op);
-            // Full-θ correction: the matrix spans (ρ ‖ ψ) = the operator's whole
-            // dimension, so this folds the cross-ρψ and ψψ blocks too, not just ρρ.
-            if let Some(kkt_hessian) = kkt_theta_corrections
-                .as_ref()
-                .and_then(|corrections| corrections.hessian.as_ref())
-            {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, kkt_hessian)?;
-            }
-            if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, ph)?;
-            }
-            if let Some(ref normalizer_hessian) = cone_hessian {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, normalizer_hessian)?;
-            }
-            log::debug!(
-                "[OUTER hessian-elapsed] choice=operator reason=family_op \
-                 n={n_obs} p={p_dim} k={k_outer} elapsed={:.3}s",
-                assembly_start.elapsed().as_secs_f64(),
-            );
-            return Ok(RemlLamlResult {
-                cost,
-                criterion_components,
-                ift_residual_energy,
-                inner_polish_step,
-                gradient: Some(grad),
-                hessian,
-                hessian_absence: None,
-                rho_mode_response_cols,
-                ext_mode_response_cols,
-                inner_mode_fold,
-            });
-        }
         let hessian_kernel = effective_deriv.outer_hessian_derivative_kernel();
         // Cost selects representation (operator vs dense), not capability.
         // Both representations build the same drifts and pair traces and the

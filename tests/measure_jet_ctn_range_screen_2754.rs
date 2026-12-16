@@ -56,7 +56,7 @@ impl log::Log for ScreenSink {
         if line.contains("[#2750] screened the representer range")
             && line.contains("transformation-normal")
         {
-            println!("[2754-ctn]   {line}");
+            eprintln!("[2754-ctn]   {line}");
             SCREENED_RECORDS.fetch_add(1, Ordering::Relaxed);
         }
     }

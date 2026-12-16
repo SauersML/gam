@@ -66,7 +66,6 @@ fn blockwise_fit_options(config: &FitConfig) -> BlockwiseFitOptions {
     with_caller_warm_start(
         BlockwiseFitOptions {
             compute_covariance: config.compute_covariance.unwrap_or(true),
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             ..BlockwiseFitOptions::default()
         },
         config,

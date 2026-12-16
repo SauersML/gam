@@ -75,14 +75,12 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2],
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the external config resolves")

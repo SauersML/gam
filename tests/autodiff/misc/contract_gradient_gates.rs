@@ -192,14 +192,12 @@ fn glm_reml_outer_row() -> Vec<GradientChannel> {
             InverseLink::Standard(StandardLink::Identity),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 1000,
         tol: 1.0e-9,
         nullspace_dims: vec![2, 2],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = array![0.15, 0.1501];
     let analytic = evaluate_externalgradient(
@@ -306,14 +304,12 @@ fn glm_reml_binomial_noncanonical_outer_row() -> Vec<GradientChannel> {
             InverseLink::Standard(StandardLink::Probit),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1.0e-12,
         nullspace_dims: vec![2, 2],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     // Moderate-smoothing ρ: keeps the fit away from both the λ→0 (interpolating,
     // ill-conditioned) and λ→∞ (degenerate null-space) corners.

@@ -86,14 +86,12 @@ fn fixture(n: usize, k: usize, amp: f64) -> Fixture {
             InverseLink::Standard(StandardLink::Logit),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1.0e-12,
         nullspace_dims: vec![2, 2],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     Fixture {
         y,
