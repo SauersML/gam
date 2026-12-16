@@ -1,9 +1,7 @@
 mod beta_phi_smooth_plus_parametric;
 mod convex_shape_smooth_parks_in_linear_corner_1654;
 mod cyclic_bs_cc_outer_loop_terminates;
-mod double_penalty_concurvity_collapse_1476;
-mod double_penalty_inflates_edf_instead_of_shrinking;
-mod double_penalty_shrinks_irrelevant_covariate_1266;
+pub(crate) mod double_penalty;
 mod duchon_collocation_symmetry_psd_regression;
 mod duchon_hybrid_length_scale_default;
 mod duchon_replay_penalty_topology_2433;

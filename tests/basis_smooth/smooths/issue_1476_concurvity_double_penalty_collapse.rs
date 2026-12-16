@@ -22,7 +22,7 @@
 //! assert gam recovers the truth and is no worse than mgcv by more than 25%. This
 //! test FAILS on current `main` and is the gate the nullspace fix must turn green.
 
-use super::issue_1476_concurvity_dp_toggle::rank_to_unit;
+use crate::regressions::smooths::double_penalty::rank_to_unit;
 use crate::common::dataset as encode;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;

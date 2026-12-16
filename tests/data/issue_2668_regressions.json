@@ -31,7 +31,7 @@
   },
   {
     "original": "families::small_n_gaussian_double_penalty_terminates::wine_shaped_double_penalty_fit_converges_promptly",
-    "test": "wine_shaped_double_penalty_fit_converges_promptly",
+    "test": "five_smooths_of_thirty_rows_end_1089",
     "harness": "suite"
   },
   {
@@ -111,7 +111,7 @@
   },
   {
     "original": "smooths::double_penalty_shrinks_irrelevant_covariate_1266::default_double_penalty_shrinks_irrelevant_covariate_edf_below_one",
-    "test": "default_double_penalty_shrinks_irrelevant_covariate_edf_below_one",
+    "test": "a_smooth_without_a_signal_is_removed_1266",
     "harness": "suite"
   },
   {

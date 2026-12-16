@@ -29,6 +29,5 @@ mod negative_binomial_theta_frozen_at_one;
 mod poisson_observation_interval_below_support;
 mod regression_apply_inverse_link_probit_independent_reference;
 mod sample_generative_polya_gamma;
-mod small_n_gaussian_double_penalty_terminates;
 mod solver_links_and_topology;
 mod tweedie_dispersion;
