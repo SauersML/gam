@@ -716,7 +716,6 @@ mod certified_shape_tests {
             sas_link: Some(start),
             optimize_sas,
             compute_inference: false,
-            skip_rho_posterior_inference: true,
             max_iter: 200,
             tol: 1e-8,
             nullspace_dims: vec![0],

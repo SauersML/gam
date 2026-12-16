@@ -2384,7 +2384,7 @@ mod tests {
                     for side in [BernoulliSide::Success, BernoulliSide::Failure] {
                         let jet = sas_log_jet6(eta, epsilon, log_delta, side).expect("a jet");
                         if !jet.iter().all(|value| value.is_finite()) {
-                            bad.push(format!("{at}, {side:?}: {jet:e?}"));
+                            bad.push(format!("{at}, {side:?}: {jet:?}"));
                         }
                     }
                     let link = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)

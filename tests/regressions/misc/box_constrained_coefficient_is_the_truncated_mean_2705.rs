@@ -83,7 +83,7 @@ fn a_boxed_coefficient_has_the_truncated_law_of_the_free_fit() {
             fit.deviance
         );
 
-        let config = NutsConfig { n_samples: 2000, seed: 1507, ..NutsConfig::for_dimension(2) };
+        let config = NutsConfig { n_samples: 2000, seed: 1507 };
         let sample = sample_saved_model(
             &model,
             data.values.view(),

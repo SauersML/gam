@@ -7,8 +7,7 @@
 //!
 //! The COMPUTATION (NUTS, importance sampling, the directional-cubic eigen
 //! diagnostic) is irreducibly above gam-solve and STAYS UP in `hmc_io`. Only
-//! the neutral surface is contract-downed here, mirroring the `rho_posterior`
-//! data-down (#1521):
+//! the neutral surface is contract-downed here:
 //!
 //! * the plain-DATA result carriers gam-solve reads
 //!   ([`BlockQuadratureMarginal`], [`BlockQuadratureMoments`],

@@ -1,43 +1,12 @@
-//! Gaussian (and adjacent log-link) location-scale family concern, decomposed
-//! into genuine sub-concern modules.
+//! The Gaussian location-scale families and the binomial mean wiggle.
 //!
-//! This was historically a single ~9k-line file. The math is one tightly-coupled
-//! namespace (every family shares the location-scale joint-ψ machinery, the
-//! shared weight/Hessian assembly, and the matrix-free operator), so each
-//! sub-concern module opens with `use super::*;` and this root forwards the
-//! parent gamlss flat namespace down via `pub(crate) use super::*;` and
-//! re-exports each sub-concern flat via `pub use <module>::*`. Item visibility is
-//! preserved exactly: originally-`pub` family/spec types stay crate-public, and
-//! `pub(crate)` helpers stay crate-internal.
-//!
-//! - [`joint_psi`]              — the shared location-scale joint-ψ trait,
-//!                                direction/drift carriers, the per-family
-//!                                workspace, both Gaussian
-//!                                `LocationScaleJointPsiFamily` impls, the
-//!                                Gaussian joint row-scalar / directional-weight /
-//!                                joint-Hessian assembly free functions, and the
-//!                                `exp_sigma` derivative helper.
-//! - [`location_scale`]         — the `GaussianLocationScaleFamily` itself: its
-//!                                inherent math impl, the channel-Hessian view,
-//!                                and the `CustomFamily` / `CustomFamilyGenerative`
-//!                                implementations.
-//! - [`row_coeff_operator`]     — the matrix-free `RowCoeffOperator` /
-//!                                `DesignTwoBlockRowCoeffOperator` HyperOperators,
-//!                                the Gaussian exact-Newton Hessian workspace, and
-//!                                the two-block operator constructors.
-//! - [`wiggle`]                 — the `GaussianLocationScaleWiggleFamily` variant
-//!                                (geometry, row pieces, inherent math, directional
-//!                                coefficients, `CustomFamily` /
-//!                                `CustomFamilyGenerative` impls, and its Hessian
-//!                                workspace).
-//! - [`binomial_mean_wiggle`]   — the `BinomialMeanWiggleFamily` mean-only wiggle
-//!                                family and its workspace.
-//! - [`binomial_locscale_decl`] — the `BinomialLocationScaleFamily` struct
-//!                                declaration plus the macro that wires both
-//!                                Binomial location-scale families into the shared
-//!                                joint-ψ trait and their workspace type aliases
-//!                                (the families' math lives in the sibling
-//!                                `binomial` concern).
+//! - [`joint_psi`]            — the Gaussian location-scale likelihood row and its
+//!                              joint-Hessian assembly on dense or operator designs.
+//! - [`location_scale`]       — `GaussianLocationScaleFamily`.
+//! - [`row_coeff_operator`]   — the matrix-free `RowCoeffOperator` and the
+//!                              non-wiggle Hessian workspace.
+//! - [`wiggle`]               — `GaussianLocationScaleWiggleFamily`.
+//! - [`binomial_mean_wiggle`] — `BinomialMeanWiggleFamily`.
 
 // Forward the parent gamlss flat namespace down to every sub-concern so their
 // `use super::*;` resolves the cross-stack symbols, exactly as this module's
@@ -58,6 +27,3 @@ pub use wiggle::*;
 
 mod binomial_mean_wiggle;
 pub use binomial_mean_wiggle::*;
-
-mod binomial_locscale_decl;
-pub use binomial_locscale_decl::*;

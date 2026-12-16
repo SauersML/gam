@@ -73,10 +73,6 @@ pub struct ExternalOptimOptions {
     pub sas_link: Option<SasLinkSpec>,
     pub optimize_sas: bool,
     pub compute_inference: bool,
-    /// Internal lifecycle knob for fits whose result will be immediately
-    /// superseded. Keeps ordinary inference work but skips the live-objective
-    /// rho posterior adequacy diagnostic/escalation until the returned model is known.
-    pub skip_rho_posterior_inference: bool,
     pub max_iter: usize,
     pub tol: f64,
     pub nullspace_dims: Vec<usize>,
@@ -87,8 +83,8 @@ pub struct ExternalOptimOptions {
     /// - `Some(false)`: force Firth off
     /// - `None`: use family default behavior
     pub firth_bias_reduction: Option<bool>,
-    /// Fixed prior on smoothing parameters for explicit joint HMC sampling
-    /// flows. Standard fitting stays on the REML/Laplace path.
+    /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
+    /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Explicit cross-process warm-start capability for this fit. `None` is
     /// disk-silent; clones share one caller-configured store handle.

@@ -53,7 +53,7 @@ cohort = pd.DataFrame({"entry": 0.0, "exit": np.minimum(time, censored),
 
 model = gamfit.fit(cohort, "Surv(entry, exit, event) ~ s(age)",
                    survival_likelihood="location-scale", noise_formula="s(age)")
-prediction = model.predict(cohort.head(3), interval=0.95)
+prediction = model.predict(cohort.head(3), interval=0.95, time_grid=[1, 5, 10])
 print(prediction.survival_at([1, 5, 10]))
 lower, upper = prediction.survival_interval_at([1, 5, 10])
 ```

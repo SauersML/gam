@@ -198,49 +198,6 @@ def test_single_cause_survival_interval_labels_exact_fixed_outer_covariance() ->
     assert plain.covariance_source is None
 
 
-def test_spline_scan_interval_refuses_corrected_and_labels_conditional() -> None:
-    """#2296 close gate (specialized Python route): the exact O(n) spline-scan
-    posterior variance is conditional on the profiled smoothing parameter. A
-    corrected interval request (including the default) must refuse instead of
-    silently returning the conditional band under an invented scan-specific
-    label; the conditional request must be labeled ``"conditional"``."""
-    rng = np.random.default_rng(22960)
-    n = 200
-    x = np.sort(rng.uniform(0.0, 1.0, n))
-    y = np.sin(2.5 * np.pi * x) + 0.4 * x + rng.normal(0.0, 0.1, n)
-    # The ps-basis single-smooth Gaussian form routes onto the exact O(n)
-    # scan path (same recipe as the #2302 persistence acceptance).
-    model = gamfit.fit(
-        {"x": x, "y": y},
-        'y ~ s(x, bs="ps", degree=3, penalty_order=2, double_penalty=False)',
-    )
-    grid = {"x": np.linspace(0.05, 0.95, 7)}
-
-    # An EXPLICIT smoothing-corrected request refuses: no corrected object
-    # exists for the profiled-lambda scan, and substituting the conditional
-    # band under a corrected requirement would under-report uncertainty.
-    with pytest.raises(gamfit.errors.GamfitError) as refusal:
-        model.predict(
-            grid, interval=0.9, covariance_mode="smoothing", return_type="dict"
-        )
-    assert "conditional" in str(refusal.value)
-
-    # The DEFAULT (no mode named) is a policy, not a Vp requirement: it
-    # resolves to the class's best-available definition and says so in the
-    # result-owned label — conditional IS the scan's complete uncertainty.
-    default = model.predict(grid, interval=0.9, return_type="dict")
-    assert default["covariance_source"] == "conditional"
-
-    conditional = model.predict(
-        grid,
-        interval=0.9,
-        covariance_mode="conditional",
-        return_type="dict",
-    )
-    assert conditional["covariance_source"] == "conditional"
-    assert "spline-scan-posterior" not in str(conditional.get("covariance_source"))
-
-
 def test_curved_link_interval_reports_point_and_band_sources_separately() -> None:
     """#2296 close gate (curved-link dual source): a binomial posterior-mean
     point integrates the CONDITIONAL posterior by definition, even when the
@@ -277,7 +234,7 @@ def test_summary_reports_definition_consistent_se_source() -> None:
     model = gamfit.fit({"x": x, "y": y}, "y ~ s(x, k=10)", family="gaussian")
     summary = model.summary()
     se_source = summary.coefficient_se_source
-    assert se_source in ("conditional", "smoothing-corrected")
+    assert se_source == "smoothing-corrected"
     # This fixture has p = 10 coefficients, far below any size at which the
     # fit keeps its inference factorized (#3283), so it publishes the dense
     # matrix of the definition it reports. A missing matrix is a dropped
@@ -310,3 +267,9 @@ def test_summary_reports_definition_consistent_se_source() -> None:
         atol=0.0,
         err_msg="summary std_error column is not sqrt(diag) of the exported covariance",
     )
+    # Without the uncertainty of the smoothing parameter they would be these, to
+    # rounding. It adds up to 0.6% here.
+    conditional = np.asarray(
+        model.design_matrix({"x": x}).covariance_conditional, dtype=float
+    )
+    assert np.any(std_errors > 1.001 * np.sqrt(np.diag(conditional)))

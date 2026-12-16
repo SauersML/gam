@@ -1,7 +1,7 @@
 //! The encoded table a fit or a prediction reads, and the schema that types it.
 
 use crate::blocks::BLOCK_ROWS;
-use crate::error::DataError;
+use crate::error::{DataError, not_binary};
 use ndarray::{Array2, Axis};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -223,9 +223,14 @@ impl EncodedDataset {
                 .enumerate()
                 .find(|(_, value)| !value.is_finite())
             {
+                let found = if self.column_kinds.get(index) == Some(&ColumnKindTag::Categorical) {
+                    "no value".to_string()
+                } else {
+                    format!("non-finite value {value}")
+                };
                 return Err(DataError::DegenerateColumn {
                     column: name.clone(),
-                    problem: format!("has non-finite value {value} at row {}", row + 1),
+                    problem: format!("has {found} at row {}; fill in the value or drop the row", row + 1),
                 });
             }
         }
@@ -447,19 +452,14 @@ pub fn project_encoded_to_schema(
             (ColumnKindTag::Continuous | ColumnKindTag::Binary, ColumnKindTag::Categorical) => {
                 return Err(DataError::SchemaMismatch {
                     reason: format!(
-                        "column '{name}' is {} in schema but the data column is categorical",
-                        if sc.kind == ColumnKindTag::Binary {
-                            "binary"
-                        } else {
-                            "continuous"
-                        }
+                        "column '{name}' holds numbers in the training data, but text here; convert it to numbers"
                     ),
                 });
             }
             (ColumnKindTag::Categorical, ColumnKindTag::Continuous | ColumnKindTag::Binary) => {
                 return Err(DataError::SchemaMismatch {
                     reason: format!(
-                        "column '{name}' is categorical in schema but the data column is numeric"
+                        "column '{name}' holds text in the training data, but numbers here; convert it to text"
                     ),
                 });
             }
@@ -473,13 +473,7 @@ pub fn project_encoded_to_schema(
                         .iter()
                         .position(|value| !is_binary_value(*value))
                 {
-                    return Err(DataError::SchemaMismatch {
-                        reason: format!(
-                            "column '{name}' is binary in schema but row {} has value {}; expected 0 or 1",
-                            row + 1,
-                            values[[row, j]]
-                        ),
-                    });
+                    return Err(not_binary(row + 1, name, values[[row, j]]));
                 }
             }
             (ColumnKindTag::Categorical, ColumnKindTag::Categorical) => {
