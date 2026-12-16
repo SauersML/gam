@@ -294,7 +294,7 @@ fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn((n, 3), |(i, j)| {
             0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
         }))),
-        time_linear_constraints: None,
+        time_derivative_guard_rows: None,
         quadctx: Arc::new(QuadratureContext::new()),
         baseline_theta_rows: None,
         jeffreys_armed: true,
@@ -385,7 +385,7 @@ fn binary_family() -> LatentBinaryFamily {
         x_time_entry: array![[1.0, -0.2], [0.4, 0.7], [0.6, 0.3]],
         x_time_exit: array![[1.3, 0.1], [0.9, 1.0], [1.1, 0.5]],
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9], [0.5, 0.4]])),
-        time_linear_constraints: None,
+        time_derivative_guard_rows: None,
         quadctx: Arc::new(QuadratureContext::new()),
         baseline_theta_rows: None,
         jeffreys_armed: true,

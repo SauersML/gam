@@ -395,13 +395,9 @@ fn predict_columns(
     // a requirement and refuses when the fit cannot supply it.
     let covariance_mode = options.covariance_mode
         .unwrap_or_else(|| fit.published_covariance_mode());
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows;
-    // the predict input above clips the design input to the training ranges.
-    // Only an interval consumes it.
-    let extrapolation_variance = if options.interval.is_some() {
-        model
-            .measure_jet_extrapolation_variance(dataset.values.view(), &col_map)
-            .map_err(String::from)?
+    // Over the raw rows: the predict input above clips its design to the training ranges.
+    let extrapolation_variance = if options.interval.is_some() || uses_posterior_mean {
+        model.extrapolation_variance(dataset.values.view(), &col_map)?
     } else {
         None
     };
@@ -863,23 +859,11 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     Ok(out.into_any().unbind())
 }
 
-fn resolve_nuts_config(
-    model: &FittedModel,
-    samples: Option<usize>,
-    seed: Option<u64>,
-) -> NutsConfig {
-    // Mirror the CLI's adaptive sizing: NUTS draws needed grow with the
-    // coefficient count, so we anchor on the saved beta length.
-    let n_base_params = model
-        .fit_result
-        .as_ref()
-        .map(|fr| fr.beta.len())
-        .unwrap_or(0);
-    let adaptive = NutsConfig::for_dimension(n_base_params);
+fn resolve_nuts_config(samples: Option<usize>, seed: Option<u64>) -> NutsConfig {
+    let default = NutsConfig::default();
     NutsConfig {
-        n_samples: samples.unwrap_or(adaptive.n_samples),
-        seed: seed.unwrap_or(adaptive.seed),
-        ..adaptive
+        n_samples: samples.unwrap_or(default.n_samples),
+        seed: seed.unwrap_or(default.seed),
     }
 }
 

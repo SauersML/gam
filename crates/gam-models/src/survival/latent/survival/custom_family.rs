@@ -311,12 +311,53 @@ impl CustomFamily for LatentSurvivalFamily {
         }
         if block_idx == Self::BLOCK_TIME {
             Ok(self
-                .time_linear_constraints
-                .clone()
-                .map(ConstraintSet::Dense))
+                .time_derivative_guard_rows
+                .as_ref()
+                .map(|rows| ConstraintSet::Dense(rows.constraints.clone())))
         } else {
             Ok(None)
         }
+    }
+
+    /// A chart axis moves the guard's offsets `o_D`, and with them the bounds alone.
+    fn block_linear_constraint_psi_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry.derivative_offset_exit_theta.column(axis),
+        )
+    }
+
+    fn block_linear_constraint_psi_second_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis_i) = self.baseline_theta_family_axis(hyper_layout, psi_index_i)?;
+        let (_, axis_j) = self.baseline_theta_family_axis(hyper_layout, psi_index_j)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry
+                .derivative_offset_exit_theta_theta
+                .slice(s![.., axis_i, axis_j]),
+        )
     }
 
     fn exact_newton_joint_hessian(
@@ -720,12 +761,53 @@ impl CustomFamily for LatentBinaryFamily {
         }
         if block_idx == Self::BLOCK_TIME {
             Ok(self
-                .time_linear_constraints
-                .clone()
-                .map(ConstraintSet::Dense))
+                .time_derivative_guard_rows
+                .as_ref()
+                .map(|rows| ConstraintSet::Dense(rows.constraints.clone())))
         } else {
             Ok(None)
         }
+    }
+
+    /// A chart axis moves the guard's offsets `o_D`, and with them the bounds alone.
+    fn block_linear_constraint_psi_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry.derivative_offset_exit_theta.column(axis),
+        )
+    }
+
+    fn block_linear_constraint_psi_second_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis_i) = self.baseline_theta_family_axis(hyper_layout, psi_index_i)?;
+        let (_, axis_j) = self.baseline_theta_family_axis(hyper_layout, psi_index_j)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry
+                .derivative_offset_exit_theta_theta
+                .slice(s![.., axis_i, axis_j]),
+        )
     }
 
     fn exact_newton_joint_hessian(
