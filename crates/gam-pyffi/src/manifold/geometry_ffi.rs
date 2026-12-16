@@ -1100,17 +1100,6 @@ fn response_geometry_sphere_exp_map<'py>(
     Ok(out.into_pyarray(py).unbind())
 }
 
-#[pyfunction]
-fn response_geometry_sphere_normalize_base<'py>(
-    py: Python<'py>,
-    base: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let owned = base.as_array().to_owned();
-    let normalized = py.detach_on_pool(move || gam::geometry::response_geometry::normalize_sphere_base(owned.view()));
-    let normalized = normalized.map_err(PyValueError::new_err)?;
-    Ok(normalized.into_pyarray(py).unbind())
-}
-
 // ── Torch compositional-geometry surface (ILR chart + autograd jets) ─────────
 //
 // These back `gamfit.torch.geometry`. The ILR chart, its inverse, and the ALR
@@ -1553,16 +1542,6 @@ fn sinkhorn_barycenter_vjp<'py>(
     let d_atoms = result.d_atoms.into_pyarray(py).unbind();
     let d_weights = result.d_weights.into_pyarray(py).unbind();
     Ok((d_atoms, d_weights))
-}
-
-#[pyfunction]
-fn numerics_sigmoid_stable<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArrayDyn<'py, f64>,
-) -> PyResult<Py<PyArrayDyn<f64>>> {
-    let owned = x.as_array().to_owned();
-    let out = py.detach_on_pool(move || owned.mapv(sigmoid_stable));
-    Ok(out.into_pyarray(py).unbind())
 }
 
 #[pyfunction]
@@ -4379,7 +4358,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ProductManifold>()?;
     module.add_class::<PyEncodedTable>()?;
     module.add_function(wrap_pyfunction!(sae_observe_atlas_topology, module)?)?;
-    module.add_function(wrap_pyfunction!(fit_penalized_multinomial_pyfunc, module)?)?;
     module.add_function(wrap_pyfunction!(
         predict_multinomial_formula_pyfunc,
         module
@@ -4428,11 +4406,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     module.add_function(wrap_pyfunction!(marginal_slope_clip_probabilities, module)?)?;
     module.add_function(wrap_pyfunction!(column_stack_f64, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        survival_prediction_payload_from_json,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(flat_to_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     module.add_function(wrap_pyfunction!(torch_from_fitted, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
@@ -4449,17 +4422,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(build_extend_group_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(extend_model_with_group, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        apply_shape_constraints_to_formula,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        formula_validation_supported_by_python_json,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(formula_validation_repr_json, module)?)?;
-    module.add_function(wrap_pyfunction!(formula_validation_html_json, module)?)?;
-    module.add_function(wrap_pyfunction!(build_predict_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(build_model_predict_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;
@@ -4476,10 +4438,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(generative_replicate_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        competing_risks_prediction_payload_from_json,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(
         competing_risks_cif_from_predictions,
         module
@@ -4515,13 +4473,11 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(periodic_spline_curve_basis, module)?)?;
     module.add_function(wrap_pyfunction!(weighted_sum_to_zero_transform, module)?)?;
     module.add_function(wrap_pyfunction!(cyclic_bspline_roughness_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_basis_with_jet, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_basis_with_jets, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_basis, module)?)?;
     module.add_function(wrap_pyfunction!(matern_basis, module)?)?;
     module.add_function(wrap_pyfunction!(smoothness_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_function_norm_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_operator_penalties, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_size, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_with_centers, module)?)?;
@@ -4533,17 +4489,13 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sphere_basis_jet, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_jet_with_centers, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_hessian, module)?)?;
-    module.add_function(wrap_pyfunction!(thin_plate_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_basis_locations_1d, module)?)?;
-    module.add_function(wrap_pyfunction!(_block_diag, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_array, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_batch, module)?)?;
     module.add_function(wrap_pyfunction!(
         gaussian_weighted_ridge_batch_backward,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_score, module)?)?;
-    module.add_function(wrap_pyfunction!(tierney_kadane_normalized_score, module)?)?;
     module.add_function(wrap_pyfunction!(torch_smooth_dispatch_key, module)?)?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -4595,7 +4547,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_optimize_latent, module)?)?;
-    module.add_function(wrap_pyfunction!(register_analytic_penalties, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_hvp, module)?)?;
     module.add_function(wrap_pyfunction!(gumbel_schedule_tau, module)?)?;
@@ -4668,10 +4619,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(response_geometry_log_map, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_exp_map, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_fit_curvature, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        response_geometry_sphere_normalize_base,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(sae_circular_concordance, module)?)?;
     module.add_function(wrap_pyfunction!(sae_row_trust_scores, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_circular_cost, module)?)?;
@@ -4679,7 +4626,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sinkhorn_geodesic_sphere_cost, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_barycenter_forward, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_barycenter_vjp, module)?)?;
-    module.add_function(wrap_pyfunction!(numerics_sigmoid_stable, module)?)?;
     module.add_function(wrap_pyfunction!(numerics_inverse_softplus, module)?)?;
     module.add_function(wrap_pyfunction!(
         response_geometry_normalize_fisher_rao,
@@ -4738,8 +4684,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(posterior_credible_interval, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_coefficient_names_json, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_trace_selection_json, module)?)?;
-    module.add_function(wrap_pyfunction!(apply_inverse_link_array, module)?)?;
-    module.add_function(wrap_pyfunction!(summary_json, module)?)?;
     module.add_function(wrap_pyfunction!(curvature_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(smooth_term_lr_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
@@ -4754,13 +4698,11 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(term_blocks_for_model, module)?)?;
     module.add_function(wrap_pyfunction!(model_partial_effect, module)?)?;
     module.add_function(wrap_pyfunction!(model_variance_share, module)?)?;
-    module.add_function(wrap_pyfunction!(difference_smooth_json, module)?)?;
     module.add_function(wrap_pyfunction!(difference_smooth_rows, module)?)?;
     module.add_function(wrap_pyfunction!(
         cross_fit_shared_precision_groups_json,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(check_json, module)?)?;
     module.add_function(wrap_pyfunction!(check_payload_from_model, module)?)?;
     module.add_function(wrap_pyfunction!(report_html, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_from_predictions, module)?)?;
@@ -4795,17 +4737,8 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // only contracts the returned tensors with upstream gradients.
     module.add_function(wrap_pyfunction!(matern_input_location_first_jet, module)?)?;
     module.add_function(wrap_pyfunction!(matern_input_location_hessian, module)?)?;
-    module.add_function(wrap_pyfunction!(matern_basis_gradient_streaming, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        sphere_input_location_first_derivative,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(
         periodic_bspline_input_location_first_derivative,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        bspline_tensor_input_location_first_derivative,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(mechanism_sparsity_jacobian, module)?)?;
@@ -6654,10 +6587,10 @@ fn validate_formula_dataset_json_impl(
     // Structural-only: validate must NOT fit. The survival baseline-θ resolution
     // (a real BFGS-over-`fit_model` inner fit for location-scale / latent modes)
     // is skipped, so a non-converging baseline fit can no longer surface as a
-    // validation error. Metadata (family / model_class / support / schema) is
+    // validation error. Metadata (family / model_class / schema) is
     // unchanged by the baseline-θ optimization, so the payload is identical.
     let materialized = materialize_structural(&formula, &dataset, &fit_config)?;
-    let (family_name, model_class, supported_by_python) = request_metadata(&materialized.request);
+    let (family_name, model_class) = request_metadata(&materialized.request);
     let response_column = response_column_name(&formula);
     let payload = ValidationPayload {
         formula,
@@ -6667,130 +6600,9 @@ fn validate_formula_dataset_json_impl(
         columns: dataset.headers.clone(),
         n_rows: dataset.values.nrows(),
         n_columns: dataset.values.ncols(),
-        supported_by_python,
     };
     serde_json::to_string(&payload)
         .map_err(|err| format!("failed to serialize validation payload: {err}"))
-}
-
-fn parse_formula_validation_payload_json(
-    payload_json: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let payload: serde_json::Value = serde_json::from_str(payload_json)
-        .map_err(|err| format!("failed to parse FormulaValidation payload: {err}"))?;
-    match payload {
-        serde_json::Value::Object(map) => Ok(map),
-        _ => Err("FormulaValidation payload must be a JSON object".to_string()),
-    }
-}
-
-fn json_payload_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => {
-            value.as_f64().map(|number| number != 0.0).unwrap_or(true)
-        }
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(value) => !value.is_empty(),
-        serde_json::Value::Object(value) => !value.is_empty(),
-    }
-}
-
-fn python_repr_json_value(value: Option<&serde_json::Value>) -> String {
-    match value {
-        None | Some(serde_json::Value::Null) => "None".to_string(),
-        Some(serde_json::Value::Bool(value)) => {
-            if *value {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        Some(serde_json::Value::Number(value)) => value.to_string(),
-        Some(serde_json::Value::String(value)) => python_repr_string(value),
-        Some(value @ serde_json::Value::Array(_)) | Some(value @ serde_json::Value::Object(_)) => {
-            python_str_json_value(value)
-        }
-    }
-}
-
-fn python_repr_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => {
-                out.push_str(&format!("\\x{:02x}", ch as u32));
-            }
-            ch => out.push(ch),
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn python_str_json_value(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "None".to_string(),
-        serde_json::Value::Bool(value) => {
-            if *value {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Array(values) => {
-            let inner = values
-                .iter()
-                .map(|value| match value {
-                    serde_json::Value::String(value) => python_repr_string(value),
-                    value => python_str_json_value(value),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("[{inner}]")
-        }
-        serde_json::Value::Object(values) => {
-            let inner = values
-                .iter()
-                .map(|(key, value)| {
-                    format!(
-                        "{}: {}",
-                        python_repr_string(key),
-                        match value {
-                            serde_json::Value::String(value) => python_repr_string(value),
-                            value => python_str_json_value(value),
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{{{inner}}}")
-        }
-    }
-}
-
-fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            ch => out.push(ch),
-        }
-    }
-    out
 }
 
 fn predict_encoded_table_configured_impl(

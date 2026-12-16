@@ -419,7 +419,6 @@ struct ValidationPayload {
     columns: Vec<String>,
     n_rows: usize,
     n_columns: usize,
-    supported_by_python: bool,
 }
 
 // The gamfit exception hierarchy and the typed engine→Python error
@@ -459,97 +458,6 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     info.set_item(
         "model_payload_version",
         gam::inference::model::MODEL_PAYLOAD_VERSION,
-    )?;
-    info.set_item(
-        "capabilities",
-        vec![
-            "fit",
-            "fit_array",
-            "load",
-            "extend_with_group",
-            "torch_from_fitted",
-            "predict",
-            "transformation_score",
-            "latent_conditional_residual",
-            "predict_array",
-            "predict_conformal",
-            "build_predict_payload_json",
-            "interpolate_rows",
-            "survival_chunk_defaults",
-            "survival_chunk_ranges",
-            "survival_should_chunk",
-            "survival_chunk_iter_collect",
-            "write_survival_csv",
-            "competing_risks_cif",
-            "competing_risks_cif_from_predictions",
-            "survival_prediction_payload_from_json",
-            "competing_risks_prediction_payload_from_json",
-            "sample",
-            "summary",
-            "summary_html",
-            "check",
-            "report",
-            "sklearn_fit_metadata",
-            "cross_fit_shared_precision_groups",
-            "save",
-            "validate_formula",
-            "formula_validation_repr",
-            "formula_validation_html",
-            "design_matrix_array",
-            "basis",
-            "basis_with_jet",
-            "duchon_function_norm_penalty",
-            "duchon_operator_penalties",
-            "thin_plate_penalty",
-            "gaussian_weighted_ridge_array",
-            "gaussian_weighted_ridge_batch",
-            "gaussian_weighted_ridge_batch_backward",
-            "gaussian_reml_score",
-            "gaussian_reml_fit",
-            "gaussian_reml_fit_backward",
-            "gaussian_reml_fit_batched",
-            "gaussian_reml_fit_batched_backward",
-            "gaussian_reml_fit_positions",
-            "gaussian_reml_fit_positions_backward",
-            "gaussian_reml_fit_positions_batched",
-            "gaussian_reml_fit_positions_batched_backward",
-            "gaussian_reml_fit_latent",
-            "gaussian_reml_fit_latent_backward",
-            "glm_reml_fit_latent",
-            "glm_reml_fit_latent_backward",
-            "_block_diag",
-            "tierney_kadane_normalized_score",
-            "gaussian_reml_fit_formula_table",
-            "gaussian_reml_fit_with_constraints_forward",
-            "gaussian_reml_fit_with_constraints_backward",
-            "sphere_frechet_mean",
-            "response_geometry_closure",
-            "response_geometry_clr",
-            "response_geometry_alr",
-            "response_geometry_inverse_alr",
-            "response_geometry_simplex_frechet_mean",
-            "response_geometry_simplex_log_map",
-            "response_geometry_simplex_exp_map",
-            "response_geometry_sphere_log_map",
-            "response_geometry_sphere_exp_map",
-            "response_geometry_ilr",
-            "response_geometry_inverse_ilr",
-            "response_geometry_aitchison_metric",
-            "response_geometry_clr_jet",
-            "response_geometry_simplex_log_map_jet",
-            "response_geometry_simplex_exp_map_jet",
-            "response_geometry_sphere_exp_map_jet",
-            "response_geometry_fit_curvature",
-            "response_geometry_normalize_fisher_rao",
-            "equivariant_rho_so2",
-            "equivariant_rho_so2_jvp",
-            "equivariant_rho_so3",
-            "equivariant_rho_so3_jvp",
-            "equivariant_gauge_companion_loss",
-            "psd_top_eigenpairs",
-            "psd_deflated_trace",
-            "smooth_term_realized_penalties",
-        ],
     )?;
     info.set_item(
         "supported_model_classes",
@@ -1025,26 +933,6 @@ fn column_stack_f64<'py>(py: Python<'py>, columns: Vec<Vec<f64>>) -> PyResult<Py
     Ok(out.into_pyarray(py).unbind())
 }
 
-#[pyfunction]
-fn flat_to_matrix_f64<'py>(
-    py: Python<'py>,
-    flat: Vec<f64>,
-    n_rows: usize,
-    n_cols: usize,
-) -> PyResult<Py<PyArray2<f64>>> {
-    if flat.len() != n_rows * n_cols {
-        return Err(py_value_error(format!(
-            "design matrix FFI payload shape mismatch: got {} floats, expected {} * {}",
-            flat.len(),
-            n_rows,
-            n_cols
-        )));
-    }
-    let out = Array2::from_shape_vec((n_rows, n_cols), flat)
-        .map_err(|err| py_value_error(format!("failed to reshape design matrix: {err}")))?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
 fn survival_prediction_matrix_from_rows(rows: Vec<Vec<f64>>, label: &str) -> PyResult<Array2<f64>> {
     if rows.is_empty() {
         return Ok(Array2::<f64>::zeros((0, 0)));
@@ -1123,7 +1011,6 @@ fn set_survival_prediction_matrix<'py>(
     }
 }
 
-#[pyfunction]
 fn survival_prediction_payload_from_json(py: Python<'_>, raw: &str) -> PyResult<PyObject> {
     let payload: SurvivalPredictionJsonPayload = serde_json::from_str(raw).map_err(|err| {
         py_value_error(format!(
@@ -1168,7 +1055,6 @@ fn survival_prediction_payload_from_json(py: Python<'_>, raw: &str) -> PyResult<
     Ok(out.into_any().unbind())
 }
 
-#[pyfunction]
 fn competing_risks_prediction_payload_from_json(py: Python<'_>, raw: &str) -> PyResult<PyObject> {
     let payload: serde_json::Value = serde_json::from_str(raw)
         .map_err(|err| py_value_error(format!("invalid competing-risks prediction JSON: {err}")))?;
@@ -1610,21 +1496,6 @@ fn extend_model_with_group(
     Ok(PyBytes::new(py, &out).unbind())
 }
 
-/// Rewrite smooth-term calls in `formula` so each named smooth carries a
-/// `shape=<kind>` DSL option, given a `constraints` mapping serialized as a list
-/// of `(term_text, kind)` pairs. All alias normalization, smooth-term scanning,
-/// and paren-matching live in
-/// [`gam::terms::smooth::apply_shape_constraints_to_formula`]; the Python
-/// wrapper only marshals the dict across the FFI.
-#[pyfunction]
-fn apply_shape_constraints_to_formula(
-    formula: String,
-    constraints: Vec<(String, String)>,
-) -> PyResult<String> {
-    gam::terms::smooth::apply_shape_constraints_to_formula(&formula, &constraints)
-        .map_err(py_value_error)
-}
-
 #[pyfunction]
 fn validate_formula_json(
     py: Python<'_>,
@@ -1638,72 +1509,6 @@ fn validate_formula_json(
     detach_py_result(py, "validate_formula_json", move || {
         validate_formula_dataset_json_impl(dataset, formula, config_json.as_deref())
     })
-}
-
-#[pyfunction]
-fn formula_validation_supported_by_python_json(payload_json: String) -> PyResult<bool> {
-    let payload = parse_formula_validation_payload_json(&payload_json).map_err(py_value_error)?;
-    Ok(payload
-        .get("supported_by_python")
-        .map(json_payload_truthy)
-        .unwrap_or(false))
-}
-
-#[pyfunction]
-fn formula_validation_repr_json(payload_json: String) -> PyResult<String> {
-    let payload = parse_formula_validation_payload_json(&payload_json).map_err(py_value_error)?;
-    let supported_by_python = payload
-        .get("supported_by_python")
-        .map(json_payload_truthy)
-        .unwrap_or(false);
-    Ok(format!(
-        "FormulaValidation(formula={}, model_class={}, family_name={}, supported_by_python={})",
-        python_repr_json_value(payload.get("formula")),
-        python_repr_json_value(payload.get("model_class")),
-        python_repr_json_value(payload.get("family_name")),
-        if supported_by_python { "True" } else { "False" },
-    ))
-}
-
-#[pyfunction]
-fn formula_validation_html_json(payload_json: String) -> PyResult<String> {
-    // Pure presentation layer; no math.
-    let payload = parse_formula_validation_payload_json(&payload_json).map_err(py_value_error)?;
-    let mut rows = String::new();
-    for (key, value) in payload.iter() {
-        rows.push_str("<tr>");
-        rows.push_str("<th style='text-align:left;padding:0.25rem 0.75rem 0.25rem 0;'>");
-        rows.push_str(&escape_html(key));
-        rows.push_str("</th><td style='padding:0.25rem 0;'>");
-        rows.push_str(&escape_html(&python_str_json_value(value)));
-        rows.push_str("</td></tr>");
-    }
-    Ok(format!(
-        "<div style='font-family: ui-sans-serif, system-ui, sans-serif;'>\
-<h3 style='margin:0 0 0.5rem 0;'>Formula Validation</h3>\
-<table style='border-collapse:collapse;'>{rows}</table></div>"
-    ))
-}
-
-#[pyfunction(signature = (interval, time_grid, covariance_mode=None, observation_interval=None))]
-fn build_predict_payload_json(
-    interval: Option<f64>,
-    time_grid: Option<Vec<f64>>,
-    covariance_mode: Option<String>,
-    observation_interval: Option<bool>,
-) -> PyResult<String> {
-    // Validate the covariance-mode string here (before transport) so a typo
-    // surfaces as a clear error at the predict call site rather than as an
-    // opaque deserialization failure later.
-    parse_covariance_mode(covariance_mode.as_deref()).map_err(py_value_error)?;
-    let payload = PyPredictOptionsPayload {
-        interval,
-        time_grid,
-        covariance_mode,
-        observation_interval,
-    };
-    serde_json::to_string(&payload)
-        .map_err(|err| py_value_error(format!("failed to serialize predict payload: {err}")))
 }
 
 #[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=None))]
@@ -1731,7 +1536,16 @@ fn build_model_predict_payload_json(
     } else {
         None
     };
-    build_predict_payload_json(interval, time_grid, covariance_mode, observation_interval)
+    // A misspelled covariance mode is refused here, at the predict call, and not
+    // later as a deserialization failure.
+    parse_covariance_mode(covariance_mode.as_deref()).map_err(py_value_error)?;
+    serde_json::to_string(&PyPredictOptionsPayload {
+        interval,
+        time_grid,
+        covariance_mode,
+        observation_interval,
+    })
+    .map_err(|err| py_value_error(format!("failed to serialize predict payload: {err}")))
 }
 
 #[pyfunction(signature = (model, headers, rows, interval, covariance_mode=None, observation_interval=None, time_grid=None))]
@@ -2478,7 +2292,6 @@ fn periodic_basis_with_jet<'py>(
     ))
 }
 
-#[pyfunction(signature = (points, centers, m = 2))]
 fn duchon_basis_with_jet<'py>(
     py: Python<'py>,
     points: PyReadonlyArray2<'py, f64>,
@@ -3176,47 +2989,6 @@ fn smoothness_penalty<'py>(
     ))
 }
 
-#[pyfunction(signature = (centers, m = 2, periodic = false, period = None))]
-fn duchon_operator_penalties<'py>(
-    py: Python<'py>,
-    centers: PyReadonlyArray1<'py, f64>,
-    m: usize,
-    periodic: bool,
-    period: Option<f64>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    if periodic {
-        return Err(py_value_error(
-            "periodic Duchon operator penalties are not defined for the triple-operator collocation constructor"
-                .to_string(),
-        ));
-    } else {
-        validate_position_period("duchon", centers.as_array(), false, period)
-            .map_err(py_value_error)?;
-    }
-    if m == 0 {
-        return Err(py_value_error("Duchon m must be at least 1".to_string()));
-    }
-    let center_matrix = column_array(centers.as_array());
-    let matrices = py
-        .detach_on_pool(|| {
-            build_duchon_operator_penalty_matrices(
-                center_matrix.view(),
-                None,
-                None,
-                0.0,
-                duchon_nullspace_order_from_m(m),
-                None,
-                None,
-            )
-        })
-        .map_err(basis_error_to_pyerr)?;
-    Ok((
-        matrices.mass.into_pyarray(py).unbind(),
-        matrices.tension.into_pyarray(py).unbind(),
-        matrices.stiffness.into_pyarray(py).unbind(),
-    ))
-}
-
 #[pyfunction(signature = (
     centers,
     m = 2,
@@ -3739,130 +3511,6 @@ fn ambient_sphere_basis_with_jet<'py>(
         jet.into_pyarray(py).unbind(),
         penalty.into_pyarray(py).unbind(),
     ))
-}
-
-#[pyfunction(signature = (centers, m = 2, length_scale = 1.0))]
-fn thin_plate_penalty<'py>(
-    py: Python<'py>,
-    centers: PyReadonlyArray2<'py, f64>,
-    m: usize,
-    length_scale: f64,
-) -> PyResult<Py<PyArray2<f64>>> {
-    if m != 2 {
-        return Err(py_value_error(
-            "thin_plate_penalty currently supports only the canonical m=2 penalty".to_string(),
-        ));
-    }
-    let matrix = build_thin_plate_penalty_matrix(centers.as_array(), length_scale)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(matrix.penalty.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn _block_diag<'py>(
-    py: Python<'py>,
-    blocks: Vec<PyReadonlyArray2<'py, f64>>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let mut total = 0_usize;
-    for (idx, block) in blocks.iter().enumerate() {
-        let view = block.as_array();
-        if view.nrows() != view.ncols() {
-            return Err(py_value_error(format!(
-                "_block_diag block {idx} must be square; got shape ({}, {})",
-                view.nrows(),
-                view.ncols()
-            )));
-        }
-        total += view.nrows();
-    }
-
-    let mut out = Array2::<f64>::zeros((total, total));
-    let mut cursor = 0_usize;
-    for block in blocks {
-        let view = block.as_array();
-        let width = view.nrows();
-        out.slice_mut(s![cursor..cursor + width, cursor..cursor + width])
-            .assign(&view);
-        cursor += width;
-    }
-    Ok(out.into_pyarray(py).unbind())
-}
-
-#[pyfunction(signature = (x, y, coefficients, log_lambda, penalty, weights = None, by = None, by_start_col = 0))]
-fn gaussian_reml_score<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray2<'py, f64>,
-    y: PyReadonlyArray2<'py, f64>,
-    coefficients: PyReadonlyArray2<'py, f64>,
-    log_lambda: f64,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-    by: Option<PyReadonlyArray1<'py, f64>>,
-    by_start_col: usize,
-) -> PyResult<Py<PyDict>> {
-    let x_values = x.as_array().to_owned();
-    let y_values = y.as_array().to_owned();
-    let coefficient_values = coefficients.as_array().to_owned();
-    let penalty_values = penalty.as_array().to_owned();
-    let weight_values = weights.as_ref().map(|w| w.as_array().to_owned());
-    let by_values = by.as_ref().map(|b| b.as_array().to_owned());
-    // Use the typed detacher so any `EstimationError` raised by
-    // `gaussian_reml_free_b_score` reaches Python as its specific
-    // subclass (RemlConvergenceError, IllConditionedError, …) instead
-    // of being flattened to a generic ValueError. The `apply_by_gate`
-    // input-validation errors are wrapped into `EstimationError::InvalidInput`
-    // so the closure's error type stays uniform.
-    let score = detach_estimation_result(py, "gaussian_reml_score", move || {
-        let gated_x = gate_design_for_forward(
-            x_values.view(),
-            by_values.as_ref().map(|b| b.view()),
-            by_start_col,
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        let fit_x = gated_x.as_ref().map_or(x_values.view(), |g| g.view());
-        let gated_weights = gate_weights_for_forward(
-            weight_values.as_ref().map(|w| w.view()),
-            by_values.as_ref().map(|b| b.view()),
-            x_values.nrows(),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        gaussian_reml_free_b_score(
-            fit_x,
-            y_values.view(),
-            coefficient_values.view(),
-            log_lambda,
-            penalty_values.view(),
-            gated_weights.as_ref().map(|w| w.view()),
-        )
-    })?;
-    let out = PyDict::new(py);
-    out.set_item("reml_score", score.reml_score)?;
-    out.set_item(
-        "grad_coefficients",
-        score.grad_coefficients.into_pyarray(py),
-    )?;
-    out.set_item("grad_penalty", score.grad_penalty.into_pyarray(py))?;
-    out.set_item("grad_log_lambda", score.grad_log_lambda)?;
-    out.set_item("fitted", score.fitted.into_pyarray(py))?;
-    out.set_item("sigma2", score.sigma2.into_pyarray(py))?;
-    out.set_item("edf", score.edf)?;
-    Ok(out.unbind())
-}
-
-#[pyfunction]
-fn tierney_kadane_normalized_score(
-    raw_reml: f64,
-    null_dim: f64,
-    null_space_logdet: Option<f64>,
-) -> PyResult<f64> {
-    gam::solver::topology_selector::tk_normalized_score(
-        raw_reml,
-        null_dim,
-        null_space_logdet,
-        1,
-        gam::solver::evidence::TopologyScoreScale::PerObservation,
-    )
-    .map_err(PyValueError::new_err)
 }
 
 /// String dispatch for the torch fit entry — translate a Python `Smooth`

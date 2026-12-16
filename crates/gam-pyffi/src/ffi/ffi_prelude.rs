@@ -19,13 +19,11 @@ pub(crate) use gam::linalg::faer_ndarray::{
     array2_to_matmut, factorize_symmetricwith_fallback,
 };
 
-pub(crate) use gam::families::inverse_link::{apply_inverse_link_spec_vec, apply_inverse_link_vec};
-
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
 pub(crate) use gam::solver::gaussian_reml::{
     GaussianRemlMultiBackwardProblem,
-    gaussian_reml_blocks_orthogonal_shared_scale, gaussian_reml_free_b_score,
+    gaussian_reml_blocks_orthogonal_shared_scale,
     gaussian_reml_multi_closed_form_backward, gaussian_reml_multi_closed_form_backward_batch,
     gaussian_reml_multi_closed_form_backward_from_fit, gaussian_reml_multi_closed_form_with_cache,
 };
@@ -94,18 +92,17 @@ pub(crate) use gam::terms::basis::{
     DuchonOperatorPenaltySpec, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
     OneDimensionalBoundary, OperatorPenaltySpec, PeriodicBSplineBasisSpec, SpatialIdentifiability,
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
-    bspline_derivative_penalty_matrix, bspline_tensor_first_derivative, build_duchon_basis,
+    bspline_derivative_penalty_matrix, build_duchon_basis,
     build_duchon_basis_mixed_periodicity_auto, build_duchon_basis_spec_chart,
-    build_duchon_operator_penalty_matrices,
     build_matern_basis_literal_aniso, build_periodic_bspline_basis_1d,
-    build_spherical_spline_basis, build_thin_plate_penalty_matrix, create_basis,
+    build_spherical_spline_basis, create_basis,
     cyclic_bspline_derivative_penalty_matrix,
     duchon_nullspace_order_from_m,
     duchon_sae_atom_basis_with_jet,
     matern_input_location_hessian_nd, matern_input_location_jet_nd,
     periodic_bspline_derivative_nd,
     periodic_bspline_first_derivative_nd,
-    resolve_duchon_orders, select_spherical_farthest_point_centers, sphere_first_derivative_nd,
+    resolve_duchon_orders, select_spherical_farthest_point_centers,
     spherical_spline_design_hessian, spherical_spline_design_jet,
 };
 
@@ -161,9 +158,6 @@ pub(crate) use gam::terms::sae::manifold::{
 
 pub(crate) use gam::terms::smooth::BlockwisePenalty;
 
-pub(crate) use gam::terms::basis::matern_gradient::{
-    MaternBasisGradientTarget, StreamingMaternBasisGradientEvaluator,
-};
 pub(crate) use gam::terms::decoders::gated_decoder::GatedSAEDecoder;
 pub(crate) use gam::terms::{
     AnalyticPenalty as AnalyticPenaltyTrait, AnalyticPenaltyKind, AnalyticPenaltyRegistry,

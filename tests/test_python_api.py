@@ -102,8 +102,6 @@ def test_build_info_reports_real_extension() -> None:
     info = gamfit.build_info()
     assert info["available"] is True
     assert info["module"] == "gamfit._rust"
-    assert "fit" in info["capabilities"]
-    assert "validate_formula" in info["capabilities"]
     # gam#3007: the build names its commit, so engines that share a version
     # string can be told apart. The tests run from a gam checkout.
     commit = info["commit"]
@@ -155,11 +153,10 @@ def test_validate_formula_reports_model_metadata() -> None:
     # metadata reporting for an identity-link Gaussian model.
     validation = gamfit.validate_formula(training_rows(), "y ~ x", family="gaussian")
 
-    assert validation["formula"] == "y ~ x"
-    assert validation["model_class"] == "standard"
-    assert validation["family_name"] == "Gaussian Identity"
-    assert validation["response_column"] == "y"
-    assert validation.supported_by_python is True
+    assert validation.formula == "y ~ x"
+    assert validation.model_class == "standard"
+    assert validation.family_name == "Gaussian Identity"
+    assert validation.response_column == "y"
 
 
 def test_fit_predict_summary_check_report_and_roundtrip(tmp_path: pathlib.Path) -> None:
@@ -2220,11 +2217,7 @@ def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> N
         "y": x ** 2 + 0.02 * rng.standard_normal(n),
     })
 
-    model = gamfit.fit(
-        frame,
-        "y ~ s(x)",
-        constraints={"s(x)": "monotone_increasing"},
-    )
+    model = gamfit.fit(frame, "y ~ s(x, shape=monotone_increasing)")
     fitted = np.asarray(model.predict(frame), dtype=float)
     assert fitted.shape == (n,)
     diffs = np.diff(fitted)
@@ -2262,7 +2255,7 @@ def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None
     y = 2.0 * x + rng.normal(0.0, 0.1, n)
     frame = pd.DataFrame({"y": y, "x": x})
 
-    model = gamfit.fit(frame, "y ~ s(x)", constraints={"s(x)": kind})
+    model = gamfit.fit(frame, f"y ~ s(x, shape={kind})")
     fitted = np.asarray(model.predict(frame), dtype=float)
     assert fitted.shape == (n,)
     assert np.all(np.isfinite(fitted)), (

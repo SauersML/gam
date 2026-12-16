@@ -28,9 +28,8 @@ train = {"x": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
          "y": [1.2, 1.9, 3.1, 4.5, 5.2, 6.3, 7.1, 7.8, 8.0, 7.7, 7.2, 6.5]}
 
 v = gamfit.validate_formula(train, "y ~ s(x)")
-assert v.supported_by_python
-assert v["model_class"] == "standard"
-assert v["family_name"] == "Gaussian Identity"
+assert v.model_class == "standard"
+assert v.family_name == "Gaussian Identity"
 ```
 
 ## Mixed input shapes

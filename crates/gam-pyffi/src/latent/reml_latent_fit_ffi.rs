@@ -3000,50 +3000,6 @@ fn posterior_trace_selection_json(request_json: &str) -> PyResult<String> {
     posterior_trace_selection_json_impl(request_json).map_err(py_value_error)
 }
 
-#[pyfunction]
-#[pyo3(signature = (eta, family_kind, link_spec=None))]
-fn apply_inverse_link_array(
-    py: Python<'_>,
-    eta: PyReadonlyArray2<'_, f64>,
-    family_kind: String,
-    link_spec: Option<String>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let eta = owned_row_major_f64(eta.as_array());
-    let shape = eta.dim();
-    let values = eta.into_raw_vec_and_offset().0;
-    let transformed = detach_py_result(py, "apply_inverse_link_array", move || {
-        apply_inverse_link_with_optional_spec(&values, &family_kind, link_spec.as_deref())
-    })?;
-    let result = Array2::from_shape_vec(shape, transformed)
-        .map_err(|err| py_value_error(format!("failed to shape inverse-link result: {err}")))?;
-    Ok(result.into_pyarray(py).unbind())
-}
-
-/// Apply the inverse link to `eta`, preferring the typed `link_spec` (a
-/// serialized [`InverseLink`]) when present. The parameterized links (`Sas`,
-/// `Mixture`, `LatentCLogLog`, `BetaLogistic`) carry per-fit state the bare
-/// `family_kind` tag drops, so they are only fully evaluable via the spec; when
-/// no spec is supplied the call falls back to the string-tag path, which still
-/// covers every `Standard` link (issue #1133).
-fn apply_inverse_link_with_optional_spec(
-    eta: &[f64],
-    family_kind: &str,
-    link_spec: Option<&str>,
-) -> Result<Vec<f64>, String> {
-    if let Some(spec_json) = link_spec {
-        let link: InverseLink = serde_json::from_str(spec_json)
-            .map_err(|err| format!("failed to parse link_spec for inverse link: {err}"))?;
-        return apply_inverse_link_spec_vec(eta, &link);
-    }
-    apply_inverse_link_vec(eta, family_kind)
-}
-
-#[pyfunction]
-fn summary_json(model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
-    serde_json::to_string(model.summary_value()?)
-        .map_err(|err| py_value_error(format!("failed to serialize summary: {err}")))
-}
-
 /// #944 curvature-as-an-estimand report for every `curv(...)` constant-curvature
 /// smooth in a fitted model: κ̂, its profile-likelihood CI, the interior κ = 0
 /// likelihood-ratio flatness test, and the sign-of-CI geometry verdict.
@@ -3726,18 +3682,6 @@ fn term_blocks_for_model(
 }
 
 #[pyfunction]
-fn difference_smooth_json(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    request_json: String,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    detach_py_result(py, "difference_smooth_json", move || {
-        difference_smooth_json_impl(&model, &request_json)
-    })
-}
-
-#[pyfunction]
 fn difference_smooth_rows(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
@@ -3891,21 +3835,6 @@ fn cross_fit_shared_precision_groups_json(
             gam::inference::shared_precision::shared_precision_updates(&fits, &request.groups)?;
         serde_json::to_string(&updates)
             .map_err(|err| format!("failed to serialize shared precision result: {err}"))
-    })
-}
-
-#[pyfunction]
-fn check_json(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    detach_py_result(py, "check_json", move || {
-        check_dataset_json_impl(&model, dataset)
     })
 }
 
@@ -4241,96 +4170,6 @@ fn matern_input_location_hessian<'py>(
     Ok(out.into_pyarray(py).unbind())
 }
 
-/// Streaming closed-form `dK/dtheta` for Matérn basis values.
-///
-/// `target="log_kappa"` returns the global scale derivative. `target="aniso"`
-/// requires `axis` and returns the derivative for that axis' log-scale.
-#[pyfunction(signature = (
-    data,
-    centers,
-    length_scale,
-    nu = "3/2",
-    target = "log_kappa",
-    axis = None,
-    aniso_log_scales = None,
-    chunk_size = None
-))]
-fn matern_basis_gradient_streaming<'py>(
-    py: Python<'py>,
-    data: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    length_scale: f64,
-    nu: &str,
-    target: &str,
-    axis: Option<usize>,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
-    chunk_size: Option<usize>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let nu_parsed = parse_matern_nu_py("matern_basis_gradient_streaming", nu)?;
-    let target = match target
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .as_str()
-    {
-        "log_kappa" | "kappa" | "scale" => MaternBasisGradientTarget::LogKappa,
-        "aniso" | "aniso_log_scale" | "axis" => {
-            MaternBasisGradientTarget::AnisoLogScale(axis.ok_or_else(|| {
-                py_value_error(
-                    "matern_basis_gradient_streaming: axis is required for target='aniso'"
-                        .to_string(),
-                )
-            })?)
-        }
-        other => {
-            return Err(py_value_error(format!(
-                "matern_basis_gradient_streaming: target must be 'log_kappa' or 'aniso'; got {other:?}"
-            )));
-        }
-    };
-    let aniso = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?;
-    let evaluator = StreamingMaternBasisGradientEvaluator::new(
-        centers.as_array(),
-        length_scale,
-        nu_parsed,
-        aniso,
-        chunk_size,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    let out = evaluator
-        .evaluate(data.as_array(), target)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-/// Closed-form `(N, n_centers, dim)` jet of the Sobolev sphere kernel
-/// w.r.t. ambient coordinates `t_n ∈ S^{dim-1}`.
-///
-/// The returned jet is tangent-projected by default for the intrinsic
-/// Riemannian gradient (`g − (g · t) t`) used by embedded sphere updates.
-/// Pass `project_to_tangent = false` to receive the ambient gradient.
-#[pyfunction(signature = (points, centers, penalty_order = 2, project_to_tangent = true))]
-fn sphere_input_location_first_derivative<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    penalty_order: usize,
-    project_to_tangent: bool,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let jet = sphere_first_derivative_nd(
-        points.as_array(),
-        centers.as_array(),
-        penalty_order,
-        project_to_tangent,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
-}
-
 /// Closed-form `(N, num_basis, 1)` jet of the cyclic-B-spline basis w.r.t.
 /// the scalar latent coordinate. `t` is `(N, 1)`.
 #[pyfunction]
@@ -4349,56 +4188,6 @@ fn periodic_bspline_input_location_first_derivative<'py>(
         num_basis,
     )
     .map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
-}
-
-/// Closed-form `(N, K_total, n_axes)` tensor-product B-spline derivative
-/// jet, via the product rule. `knots_concat` is the per-axis knot vectors
-/// flattened together; `knot_offsets` is `[0, len_axis_0, len_axis_0 +
-/// len_axis_1, ...]` (length `n_axes + 1`) — i.e. the standard CSR-style
-/// concat. `degrees` is per-axis.
-#[pyfunction]
-fn bspline_tensor_input_location_first_derivative<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray2<'py, f64>,
-    knots_concat: PyReadonlyArray1<'py, f64>,
-    knot_offsets: Vec<usize>,
-    degrees: Vec<usize>,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let n_axes = degrees.len();
-    if knot_offsets.len() != n_axes + 1 {
-        return Err(py_value_error(format!(
-            "bspline_tensor_input_location_first_derivative: knot_offsets must have \
-             length n_axes + 1 = {}, got {}",
-            n_axes + 1,
-            knot_offsets.len()
-        )));
-    }
-    if t.as_array().ncols() != n_axes {
-        return Err(py_value_error(format!(
-            "bspline_tensor_input_location_first_derivative: t has {} cols but \
-             degrees has {} entries",
-            t.as_array().ncols(),
-            n_axes
-        )));
-    }
-    let knots_concat_view = knots_concat.as_array();
-    // Slice the concatenated knot vector into per-axis views.
-    let mut per_axis_views: Vec<ArrayView1<'_, f64>> = Vec::with_capacity(n_axes);
-    for a in 0..n_axes {
-        let lo = knot_offsets[a];
-        let hi = knot_offsets[a + 1];
-        if hi > knots_concat_view.len() || lo > hi {
-            return Err(py_value_error(format!(
-                "bspline_tensor_input_location_first_derivative: knot_offsets axis {a} \
-                 out of range (lo={lo}, hi={hi}, total={})",
-                knots_concat_view.len()
-            )));
-        }
-        per_axis_views.push(knots_concat_view.slice(s![lo..hi]));
-    }
-    let jet = bspline_tensor_first_derivative(t.as_array(), &per_axis_views, &degrees)
-        .map_err(basis_error_to_pyerr)?;
     Ok(jet.into_pyarray(py).unbind())
 }
 

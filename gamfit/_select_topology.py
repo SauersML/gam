@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol, TypeAlias, cast
 
 from ._binding import rust_module
 from ._exceptions import map_exception
+from ._fit_request import fit_request
 from ._model import Model
 from ._tables import normalize_table, table_columns
 from .smooth import (
@@ -270,10 +271,9 @@ def _run_selection(
 ) -> _Selection:
     """Marshal one selection to the Rust owner (``gam_predict::topology_selection``),
     which fits every candidate and ranks their evidence."""
-    from ._api import _fit_request_document
 
     headers, rows, table_kind = normalize_table(data)
-    document = _fit_request_document(fit_kwargs)
+    document = fit_request(fit_kwargs, caller="select_topology")
     document["training_table_kind"] = table_kind
     try:
         raw, fits, fit_errors = _topology_rust().select_topology_table(

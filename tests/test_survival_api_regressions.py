@@ -148,7 +148,7 @@ def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
             "Surv(entry, exit, event) ~ age",
             survival_likelihood=likelihood_mode,
         )
-        assert validation["model_class"] == "competing risks survival"
+        assert validation.model_class == "competing risks survival"
 
         model = gamfit.fit(
             train,
@@ -305,8 +305,7 @@ def test_latent_survival_accepts_frailty_kwargs() -> None:
         frailty_kind="hazard-multiplier",
         hazard_loading="full",
     )
-    assert validation["model_class"] == "latent survival"
-    assert validation.supported_by_python is True
+    assert validation.model_class == "latent survival"
 
 
 def test_survival_at_accepts_array_like_times() -> None:

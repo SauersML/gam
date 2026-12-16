@@ -1053,34 +1053,6 @@ fn build_analytic_penalty_registry_json(
     })
 }
 
-#[pyfunction(signature = (latents_json, penalties_json))]
-fn register_analytic_penalties(latents_json: &str, penalties_json: &str) -> PyResult<String> {
-    let latents: serde_json::Value = serde_json::from_str(latents_json)
-        .map_err(|err| py_value_error(format!("invalid latents json: {err}")))?;
-    let penalties: serde_json::Value = serde_json::from_str(penalties_json)
-        .map_err(|err| py_value_error(format!("invalid penalties json: {err}")))?;
-    let registry = build_analytic_penalty_registry_from_json(Some(&latents), Some(&penalties))
-        .map_err(py_value_error)?;
-    let layout = registry
-        .rho_layout()
-        .into_iter()
-        .map(|(range, tier, name)| {
-            serde_json::json!({
-                "name": name,
-                "tier": format!("{tier:?}"),
-                "rho_start": range.start,
-                "rho_end": range.end,
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::to_string(&serde_json::json!({
-        "penalty_count": registry.penalties.len(),
-        "rho_count": registry.total_rho_count(),
-        "layout": layout,
-    }))
-    .map_err(serde_json_error_to_pyerr)
-}
-
 /// Smooth threshold activation value and exact gradients.
 ///
 /// Returns `(value, dphi_dz, dphi_dtau)`, all shaped like `z` `(N, F)`, where
@@ -1892,19 +1864,19 @@ fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {
     gam::config_resolve::parse_fit_config_json(config_json)
 }
 
-fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str, bool) {
+fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str) {
     match request {
         FitRequest::Standard(standard_request) => {
-            (standard_request.family.pretty_name(), "standard", true)
+            (standard_request.family.pretty_name(), "standard")
         }
         FitRequest::GaussianLocationScale(_) => {
-            ("Gaussian location-scale", "gaussian location-scale", true)
+            ("Gaussian location-scale", "gaussian location-scale")
         }
         FitRequest::BinomialLocationScale(_) => {
-            ("Binomial location-scale", "binomial location-scale", true)
+            ("Binomial location-scale", "binomial location-scale")
         }
         FitRequest::SurvivalLocationScale(_) => {
-            ("Survival location-scale", "survival location-scale", true)
+            ("Survival location-scale", "survival location-scale")
         }
         FitRequest::SurvivalTransformation(request) => {
             // cause_count is Result<usize, SurvivalError>; on error fall through
@@ -1914,31 +1886,30 @@ fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str, bo
             )
             .unwrap_or(1);
             if cause_count > 1 {
-                ("Cause-specific survival", "competing risks survival", true)
+                ("Cause-specific survival", "competing risks survival")
             } else {
                 match request.spec.likelihood_mode {
                     gam::families::survival::construction::SurvivalLikelihoodMode::Weibull => {
-                        ("Survival Weibull", "survival", true)
+                        ("Survival Weibull", "survival")
                     }
-                    _ => ("Survival", "survival", true),
+                    _ => ("Survival", "survival"),
                 }
             }
         }
         FitRequest::BernoulliMarginalSlope(_) => {
-            ("Bernoulli marginal-slope", "bernoulli marginal-slope", true)
+            ("Bernoulli marginal-slope", "bernoulli marginal-slope")
         }
         FitRequest::SurvivalMarginalSlope(_) => {
-            ("Survival marginal-slope", "survival marginal-slope", true)
+            ("Survival marginal-slope", "survival marginal-slope")
         }
-        FitRequest::LatentSurvival(_) => ("Latent survival", "latent survival", true),
-        FitRequest::LatentBinary(_) => ("Latent binary", "latent binary", true),
+        FitRequest::LatentSurvival(_) => ("Latent survival", "latent survival"),
+        FitRequest::LatentBinary(_) => ("Latent binary", "latent binary"),
         FitRequest::TransformationNormal(_) => {
-            ("Transformation-normal", "transformation-normal", true)
+            ("Transformation-normal", "transformation-normal")
         }
         FitRequest::DispersionLocationScale(_) => (
             "Dispersion location-scale",
             "dispersion location-scale",
-            true,
         ),
     }
 }

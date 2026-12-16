@@ -161,7 +161,7 @@ fn realize_smooth_term(
     }
 
     // The descriptor registry is keyed by the comma-joined covariate names, the
-    // form `gamfit._api._normalize_smooths` sends and `apply_smooth_overrides`
+    // form `gamfit._fit_request.smooth_documents` sends and `apply_smooth_overrides`
     // matches on. Every tunable the Python spec carries reaches the term
     // through this one path, so an override that would change the fit changes
     // the penalties here too.

@@ -225,7 +225,7 @@ class Smooth(_BasisDescriptor):
             # name against the data headers and wraps the inner basis in the
             # `SmoothBasisSpec::ByVariable` envelope. (Raw per-row `by` arrays
             # are the contract of the primitive numpy API, not this path; they
-            # are rejected with a pointer in `_normalize_smooths`.)
+            # are rejected with a pointer in `_fit_request.smooth_documents`.)
             out["by"] = str(self.by)
         return out
 

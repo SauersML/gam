@@ -93,15 +93,12 @@ __all__ = [
     "_JointEventModel",
     "__doc__",
     "__version__",
-    "_block_diag",
     "adjudicate_atom_shape",
     "affine_design_array",
     "affine_design_table",
     "ambient_sphere_basis_with_jet",
     "analytic_penalty_hvp",
     "analytic_penalty_value_grad",
-    "apply_inverse_link_array",
-    "apply_shape_constraints_to_formula",
     "atlas_nerve_diagram",
     "auc_from_predictions",
     "audit_sae",
@@ -121,18 +118,15 @@ __all__ = [
     "bspline_basis",
     "bspline_basis_derivative",
     "bspline_shape_constraints",
-    "bspline_tensor_input_location_first_derivative",
     "build_analytic_penalty_registry_json",
     "build_difference_smooth_request_json",
     "build_extend_group_payload_json",
     "build_info",
     "build_model_predict_payload_json",
-    "build_predict_payload_json",
     "build_sample_payload_json",
     "certify_chart_transfer",
     "chart_interp_score",
     "chart_transfer_operator",
-    "check_json",
     "check_payload_from_model",
     "classification_metrics",
     "coefficient_state_json",
@@ -140,7 +134,6 @@ __all__ = [
     "compare_models",
     "competing_risks_cif",
     "competing_risks_cif_from_predictions",
-    "competing_risks_prediction_payload_from_json",
     "compile_model",
     "compose_contracts",
     "conditional_coactivation_influence",
@@ -158,15 +151,12 @@ __all__ = [
     "diagnostics_concat_decoder_blocks",
     "diagnostics_from_predictions",
     "diagnostics_jacobian_sparsity",
-    "difference_smooth_json",
     "difference_smooth_rows",
     "dimension_spectrometer",
     "dose_response_calibration",
     "duchon_basis",
-    "duchon_basis_with_jet",
     "duchon_basis_with_jets",
     "duchon_function_norm_penalty",
-    "duchon_operator_penalties",
     "e_bh_dictionary_certificate",
     "effect_weighted_retention",
     "encoded_table_from_arrow",
@@ -184,15 +174,10 @@ __all__ = [
     "fit_array",
     "fit_event_history",
     "fit_joint_event_model",
-    "fit_penalized_multinomial_pyfunc",
     "fit_response_geometry_table",
     "fit_table",
     "fit_transport",
     "fixed_budget_block_sparse_dictionary_fit",
-    "flat_to_matrix_f64",
-    "formula_validation_html_json",
-    "formula_validation_repr_json",
-    "formula_validation_supported_by_python_json",
     "gated_sae_decode",
     "gaussian_log_loss_from_predictions",
     "gaussian_prediction_scores_from_predictions",
@@ -213,7 +198,6 @@ __all__ = [
     "gaussian_reml_fit_with_constraints_backward",
     "gaussian_reml_fit_with_constraints_forward",
     "gaussian_reml_optimize_latent",
-    "gaussian_reml_score",
     "gaussian_weighted_ridge_array",
     "gaussian_weighted_ridge_batch",
     "gaussian_weighted_ridge_batch_backward",
@@ -256,7 +240,6 @@ __all__ = [
     "manifold_metric_tensor",
     "marginal_slope_clip_probabilities",
     "matern_basis",
-    "matern_basis_gradient_streaming",
     "matern_input_location_first_jet",
     "matern_input_location_hessian",
     "mechanism_sparsity_jacobian",
@@ -272,7 +255,6 @@ __all__ = [
     "numeric_matrix_f64",
     "numeric_matrix_validate",
     "numerics_inverse_softplus",
-    "numerics_sigmoid_stable",
     "partial_supervision_solve",
     "periodic_basis_with_jet",
     "periodic_bspline_input_location_first_derivative",
@@ -320,7 +302,6 @@ __all__ = [
     "randomization_p_value",
     "rank_charge_dof",
     "recover_spikes",
-    "register_analytic_penalties",
     "report_html",
     "required_model_columns",
     "residuals_table",
@@ -348,7 +329,6 @@ __all__ = [
     "response_geometry_sphere_exp_map",
     "response_geometry_sphere_exp_map_jet",
     "response_geometry_sphere_log_map",
-    "response_geometry_sphere_normalize_base",
     "response_geometry_summary",
     "riemannian_gradient_step",
     "routability_audit",
@@ -390,7 +370,6 @@ __all__ = [
     "sinkhorn_euclidean_cost",
     "sinkhorn_geodesic_sphere_cost",
     "sklearn_fit_metadata",
-    "skovgaard_r_star",
     "smooth_term_lr_inference_json",
     "smooth_term_realized_penalties",
     "smooth_threshold_gate_value_grad",
@@ -407,7 +386,6 @@ __all__ = [
     "sphere_basis_size",
     "sphere_basis_with_centers",
     "sphere_frechet_mean",
-    "sphere_input_location_first_derivative",
     "sphere_select_farthest_point_centers",
     "split_likelihood_log_e",
     "stack_topologies_gaussian",
@@ -415,7 +393,6 @@ __all__ = [
     "stacking_weights_from_log_density",
     "student_t_parameters_from_model",
     "summary_html",
-    "summary_json",
     "summary_payload_from_model",
     "summary_repr",
     "survival_block",
@@ -433,14 +410,11 @@ __all__ = [
     "survival_lifted_metrics_from_predictions",
     "survival_null_curve_from_train",
     "survival_parameters_matrix",
-    "survival_prediction_payload_from_json",
     "survival_score_grid_from_times",
     "survival_should_chunk",
     "sync_log_level_from_python",
     "term_blocks_for_model",
-    "thin_plate_penalty",
     "thin_svd_scores",
-    "tierney_kadane_normalized_score",
     "torch_from_fitted",
     "torch_smooth_dispatch_key",
     "transformation_score_table",
@@ -1545,8 +1519,6 @@ class _JointEventModel:
     def mark_names(self) -> list[str]: ...
     def save(self, path: str) -> None: ...
 
-def _block_diag(blocks: Sequence[NDArray[np.float64]]) -> NDArray[np.float64]: ...
-
 def adjudicate_atom_shape(coords: NDArray[np.float64], folds: int = ..., seed: int = ..., mean_l0: float | None = ..., matched_controls: bool = ..., n_eff: float | None = ..., ambient_p: float | None = ..., dispersion_r: float | None = ...) -> dict[Any, Any]: ...
 
 def affine_design_array(model: _FittedModel, x: NDArray[np.float64]) -> dict[Any, Any]: ...
@@ -1558,10 +1530,6 @@ def ambient_sphere_basis_with_jet(t: NDArray[np.float64], degree: int = ...) -> 
 def analytic_penalty_hvp(latents_json: str, penalties_json: str, target: NDArray[np.float64], v: NDArray[np.float64], rho: NDArray[np.float64] | None = ..., isometry_jacobian: NDArray[np.float64] | None = ..., isometry_jacobian_second: NDArray[np.float64] | None = ..., isometry_jacobian_third: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
 
 def analytic_penalty_value_grad(latents_json: str, penalties_json: str, target: NDArray[np.float64], rho: NDArray[np.float64] | None = ..., isometry_jacobian: NDArray[np.float64] | None = ..., isometry_jacobian_second: NDArray[np.float64] | None = ...) -> tuple[float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None]: ...
-
-def apply_inverse_link_array(eta: NDArray[np.float64], family_kind: str, link_spec: str | None = ...) -> NDArray[np.float64]: ...
-
-def apply_shape_constraints_to_formula(formula: str, constraints: Sequence[tuple[str, str]]) -> str: ...
 
 def atlas_nerve_diagram(indices: NDArray[np.uint32], values: NDArray[np.float32], n_units: int, block_size: int, blocks: Sequence[int] | None = ..., observations: NDArray[np.float64] | None = ..., familywise_alpha: float | None = ...) -> dict[Any, Any]: ...
 
@@ -1601,8 +1569,6 @@ def bspline_basis_derivative(t: NDArray[np.float64], knots: NDArray[np.float64],
 
 def bspline_shape_constraints(knots: NDArray[np.float64], degree: int, shape: str) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
-def bspline_tensor_input_location_first_derivative(t: NDArray[np.float64], knots_concat: NDArray[np.float64], knot_offsets: Sequence[int], degrees: Sequence[int]) -> NDArray[np.float64]: ...
-
 def build_analytic_penalty_registry_json(latents_json: str, descriptors_json: str) -> str: ...
 
 def build_difference_smooth_request_json(view: str, group: str | None, pairs: Sequence[tuple[str, str]] | None, n: int, level: float | None, simultaneous: bool, n_sim: int | None, seed: int | None, marginalise_random: bool, group_means: bool, template: dict[str, str] | None) -> str: ...
@@ -1613,8 +1579,6 @@ def build_info() -> dict[Any, Any]: ...
 
 def build_model_predict_payload_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, interval: float | None, covariance_mode: str | None = ..., observation_interval: bool | None = ...) -> str: ...
 
-def build_predict_payload_json(interval: float | None, time_grid: Sequence[float] | None, covariance_mode: str | None = ..., observation_interval: bool | None = ...) -> str: ...
-
 def build_sample_payload_json(samples: int | None, seed: int | None) -> str: ...
 
 def certify_chart_transfer(operator: NDArray[np.float64], input_generator: NDArray[np.float64], output_generator: NDArray[np.float64]) -> dict[Any, Any]: ...
@@ -1622,8 +1586,6 @@ def certify_chart_transfer(operator: NDArray[np.float64], input_generator: NDArr
 def chart_interp_score(observations: Sequence[tuple[float, float, float]], null_observation_draws: Sequence[Sequence[tuple[float, float, float]]], null_protocol: str, readout: str, null_seed: int, expected_draws: int, significance_level: float) -> dict[Any, Any]: ...
 
 def chart_transfer_operator(output_chart_jets: NDArray[np.float64], ambient_jvps: NDArray[np.float64], weights: NDArray[np.float64] | None = ...) -> dict[Any, Any]: ...
-
-def check_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> str: ...
 
 def check_payload_from_model(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> Any: ...
 
@@ -1638,8 +1600,6 @@ def compare_models(fits: Sequence[object], names: Sequence[str] | None = ...) ->
 def competing_risks_cif(times: NDArray[np.float64], cumulative_hazards: Sequence[NDArray[np.float64]]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 def competing_risks_cif_from_predictions(times: NDArray[np.float64], cumulative_hazards: Sequence[NDArray[np.float64]], endpoint_names: Sequence[str]) -> tuple[Any, Any]: ...
-
-def competing_risks_prediction_payload_from_json(raw: str) -> Any: ...
 
 def compile_model(model_bytes: Sequence[int]) -> _FittedModel: ...
 
@@ -1675,8 +1635,6 @@ def diagnostics_from_predictions(observed: Sequence[float], predicted_mean: Sequ
 
 def diagnostics_jacobian_sparsity(jacobians_flat: NDArray[np.float64], n_samples: int, zero_threshold: float) -> dict[Any, Any]: ...
 
-def difference_smooth_json(model: _FittedModel, request_json: str) -> str: ...
-
 def difference_smooth_rows(model: _FittedModel, request_json: str) -> Any: ...
 
 def dimension_spectrometer(data: NDArray[np.float32], k_min: int = ..., n_doublings: int = ..., active: int = ..., minibatch: int = ..., max_epochs: int = ..., score_tile: int = ..., tolerance: float = ..., score_mode: str = ...) -> dict[Any, Any]: ...
@@ -1685,13 +1643,9 @@ def dose_response_calibration(observations: Sequence[tuple[float, float, float, 
 
 def duchon_basis(points: NDArray[np.float64], centers: NDArray[np.float64], m: int = ..., periodic_per_axis: Sequence[bool] | None = ..., length_scale: float | None = ..., nullspace_order: str | None = ..., power: float | None = ...) -> NDArray[np.float64]: ...
 
-def duchon_basis_with_jet(points: NDArray[np.float64], centers: NDArray[np.float64], m: int = ...) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
-
 def duchon_basis_with_jets(points: NDArray[np.float64], centers: NDArray[np.float64], m: int = ..., periodic_per_axis: Sequence[bool] | None = ..., length_scale: float | None = ..., nullspace_order: str | None = ..., power: float | None = ...) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
 
 def duchon_function_norm_penalty(centers: NDArray[np.float64], m: int = ..., period: float | None = ..., periodic_per_axis: Sequence[bool] | None = ..., length_scale: float | None = ..., nullspace_order: str | None = ..., power: float | None = ...) -> NDArray[np.float64]: ...
-
-def duchon_operator_penalties(centers: NDArray[np.float64], m: int = ..., periodic: bool = ..., period: float | None = ...) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
 
 def e_bh_dictionary_certificate(log_e_values: Sequence[float], alpha: float) -> list[int]: ...
 
@@ -1727,8 +1681,6 @@ def fit_event_history(declared_marks: Sequence[tuple[str, str]] | None, covariat
 
 def fit_joint_event_model(declared_marks: Sequence[tuple[str, str]] | None, subject_ids: Sequence[str], entry: Sequence[float], exit: Sequence[float], event_subject: Sequence[str], event_time: Sequence[float], event_marks: Sequence[str]) -> _JointEventModel: ...
 
-def fit_penalized_multinomial_pyfunc(design: NDArray[np.float64], y_one_hot: NDArray[np.float64], penalty: NDArray[np.float64], lambdas: NDArray[np.float64], row_weights: NDArray[np.float64] | None = ..., max_iter: int = ..., tol: float = ...) -> dict[Any, Any]: ...
-
 def fit_response_geometry_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str | None, geometry: str, response_columns: Sequence[str], coordinates: str | None = ..., reference: int = ..., fisher_rao_w: NDArray[np.float64] | None = ...) -> bytes: ...
 
 def fit_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str | None = ..., fisher_rao_w: NDArray[np.float64] | None = ..., warm_start_model: Sequence[int] | None = ...) -> bytes: ...
@@ -1736,14 +1688,6 @@ def fit_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_
 def fit_transport(coords_from: NDArray[np.float64], coords_to: NDArray[np.float64], topology_from: str = ..., topology_to: str = ..., pairs: str = ...) -> FittedTransport: ...
 
 def fixed_budget_block_sparse_dictionary_fit(x: NDArray[np.float32], n_atoms: int, active: int, block_size: int, max_epochs: int = ..., minibatch: int = ..., block_tile: int = ..., frame_ridge: float = ..., aux_k: int = ..., matryoshka_prefix: bool = ..., tolerance: float = ...) -> dict[Any, Any]: ...
-
-def flat_to_matrix_f64(flat: Sequence[float], n_rows: int, n_cols: int) -> NDArray[np.float64]: ...
-
-def formula_validation_html_json(payload_json: str) -> str: ...
-
-def formula_validation_repr_json(payload_json: str) -> str: ...
-
-def formula_validation_supported_by_python_json(payload_json: str) -> bool: ...
 
 def gated_sae_decode(x: NDArray[np.float64], w_gate: NDArray[np.float64], w_amp: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
@@ -1784,8 +1728,6 @@ def gaussian_reml_fit_with_constraints_backward(x: NDArray[np.float64], y: NDArr
 def gaussian_reml_fit_with_constraints_forward(x: NDArray[np.float64], y: NDArray[np.float64], penalty: NDArray[np.float64], weights: NDArray[np.float64] | None = ..., init_log_lambda: float | None = ..., a_inequality: NDArray[np.float64] | None = ..., b_inequality: NDArray[np.float64] | None = ...) -> dict[Any, Any]: ...
 
 def gaussian_reml_optimize_latent(t: NDArray[np.float64], y: NDArray[np.float64], n_obs: int, latent_dim: int, centers: NDArray[np.float64], penalty: NDArray[np.float64], m: int = ..., weights: NDArray[np.float64] | None = ..., fisher_w: NDArray[np.float64] | None = ..., init_lambda: float | None = ..., aux_u: NDArray[np.float64] | None = ..., aux_family: str = ..., aux_strength: float | None = ..., dim_selection_log_precision: NDArray[np.float64] | None = ..., basis_kind: str = ..., tensor_knots_concat: NDArray[np.float64] | None = ..., tensor_knot_offsets: Sequence[int] | None = ..., tensor_degrees: Sequence[int] | None = ..., manifold: str = ..., max_iter: int = ..., grad_tol: float = ..., stationarity_reference: float | None = ..., init: str = ...) -> dict[Any, Any]: ...
-
-def gaussian_reml_score(x: NDArray[np.float64], y: NDArray[np.float64], coefficients: NDArray[np.float64], log_lambda: float, penalty: NDArray[np.float64], weights: NDArray[np.float64] | None = ..., by: NDArray[np.float64] | None = ..., by_start_col: int = ...) -> dict[Any, Any]: ...
 
 def gaussian_weighted_ridge_array(x: NDArray[np.float64], y: NDArray[np.float64], penalty: NDArray[np.float64], weights: NDArray[np.float64], ridge_lambda: float) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
@@ -1871,8 +1813,6 @@ def marginal_slope_clip_probabilities(values: NDArray[np.float64]) -> NDArray[np
 
 def matern_basis(points: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float = ..., nu: str = ..., aniso_log_scales: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
 
-def matern_basis_gradient_streaming(data: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float, nu: str = ..., target: str = ..., axis: int | None = ..., aniso_log_scales: NDArray[np.float64] | None = ..., chunk_size: int | None = ...) -> NDArray[np.float64]: ...
-
 def matern_input_location_first_jet(t: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float, nu: str = ..., aniso_log_scales: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
 
 def matern_input_location_hessian(t: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float, nu: str = ..., aniso_log_scales: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
@@ -1902,8 +1842,6 @@ def numeric_matrix_f64(values: object, label: str) -> NDArray[np.float64]: ...
 def numeric_matrix_validate(values: object, label: str) -> NDArray[np.float64]: ...
 
 def numerics_inverse_softplus(x: NDArray[np.float64]) -> NDArray[np.float64]: ...
-
-def numerics_sigmoid_stable(x: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
 def partial_supervision_solve(t_sup: NDArray[np.float64], aux: NDArray[np.float64], t_free: NDArray[np.float64], method: str, anchor_idx: Sequence[int], free_constraint: str) -> dict[Any, Any]: ...
 
@@ -1999,8 +1937,6 @@ def rank_charge_dof(gram: NDArray[np.float64], decoder: NDArray[np.float64], n_e
 
 def recover_spikes(fourier_coeffs: Sequence[tuple[float, float]], sigma: float = ...) -> dict[Any, Any]: ...
 
-def register_analytic_penalties(latents_json: str, penalties_json: str) -> str: ...
-
 def report_html(model: _FittedModel) -> str: ...
 
 def required_model_columns(model: _FittedModel, observed_score: bool) -> list[str] | None: ...
@@ -2054,8 +1990,6 @@ def response_geometry_sphere_exp_map(tangent: NDArray[np.float64], base: NDArray
 def response_geometry_sphere_exp_map_jet(tangent: NDArray[np.float64], base: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 def response_geometry_sphere_log_map(values: NDArray[np.float64], base: NDArray[np.float64]) -> NDArray[np.float64]: ...
-
-def response_geometry_sphere_normalize_base(base: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
 def response_geometry_summary(model_bytes: Sequence[int]) -> Any: ...
 
@@ -2139,8 +2073,6 @@ def sinkhorn_geodesic_sphere_cost(directions: NDArray[np.float64]) -> NDArray[np
 
 def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target_column: str | None = ..., has_external_target: bool = ..., has_sample_weight: bool = ...) -> tuple[str, list[str], str, str | None]: ...
 
-def skovgaard_r_star(contrast: NDArray[np.float64], beta_hat: NDArray[np.float64], beta_null: NDArray[np.float64], observed_info_hat: NDArray[np.float64], observed_info_null: NDArray[np.float64], expected_info: NDArray[np.float64], score_covariance: NDArray[np.float64], loglik_covariance: NDArray[np.float64], row_scores_hat: NDArray[np.float64], row_scores_null: NDArray[np.float64], row_loglik_diff: NDArray[np.float64], lr_statistic: float) -> dict[Any, Any]: ...
-
 def smooth_term_lr_inference_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> str: ...
 
 def smooth_term_realized_penalties(points: NDArray[np.float64], term: str, descriptor_json: str) -> tuple[NDArray[np.float64], list[NDArray[np.float64]]]: ...
@@ -2173,8 +2105,6 @@ def sphere_basis_with_centers(points: NDArray[np.float64], centers: NDArray[np.f
 
 def sphere_frechet_mean(values: NDArray[np.float64], weights: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
 
-def sphere_input_location_first_derivative(points: NDArray[np.float64], centers: NDArray[np.float64], penalty_order: int = ..., project_to_tangent: bool = ...) -> NDArray[np.float64]: ...
-
 def sphere_select_farthest_point_centers(points: NDArray[np.float64], n_centers: int, radians: bool = ...) -> NDArray[np.float64]: ...
 
 def split_likelihood_log_e(log_lik_alternative_on_eval: float, log_lik_null_sup_on_eval: float) -> float: ...
@@ -2188,8 +2118,6 @@ def stacking_weights_from_log_density(names: Sequence[str], log_density_rows: Se
 def student_t_parameters_from_model(model: _FittedModel) -> tuple[float, float] | None: ...
 
 def summary_html(payload: dict[Any, Any]) -> str: ...
-
-def summary_json(model: _FittedModel) -> str: ...
 
 def summary_payload_from_model(model: _FittedModel) -> Any: ...
 
@@ -2225,8 +2153,6 @@ def survival_null_curve_from_train(train_times: Sequence[float], train_events: S
 
 def survival_parameters_matrix(parameters: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
-def survival_prediction_payload_from_json(raw: str) -> Any: ...
-
 def survival_score_grid_from_times(train_times: Sequence[float]) -> NDArray[np.float64]: ...
 
 def survival_should_chunk(n_rows: int, n_times: int) -> bool: ...
@@ -2235,11 +2161,7 @@ def sync_log_level_from_python(effective_level: int) -> None: ...
 
 def term_blocks_for_model(model: _FittedModel) -> list[tuple[str, str, int, int]]: ...
 
-def thin_plate_penalty(centers: NDArray[np.float64], m: int = ..., length_scale: float = ...) -> NDArray[np.float64]: ...
-
 def thin_svd_scores(x: NDArray[np.float64], k: int) -> NDArray[np.float64]: ...
-
-def tierney_kadane_normalized_score(raw_reml: float, null_dim: float, null_space_logdet: float | None) -> float: ...
 
 def torch_from_fitted(module_cls: object, model: object) -> Any: ...
 
