@@ -68,7 +68,8 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
-  - `gamfit.inference` keeps `cross_fit_shared_precision_groups`. `glm_full_conformal`,
+  - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
+    `SharedPrecisionGroup` objects only. `glm_full_conformal`,
     `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a
     penalty and a linear predictor by hand. A model has all of them:
     `predict(..., interval="conformal", training_data=...)` and `smooth_significance(...)`.
