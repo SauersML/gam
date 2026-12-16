@@ -277,3 +277,17 @@ def test_recovers_tweedie_dispersion(quality: Quality) -> None:
     fits = [predict(fit(s, "y ~ s(x)", family="tweedie(p=1.5)", noise_formula="s(x)"), grid) for s in replicates(simulate, 8, seed=7)]
     quality.bar("log_mu_rmse_to_truth", float(np.mean([rmse(np.log(p["mean"]), np.log(mu)) for p in fits])), most=0.15)
     quality.bar("log_sd_rmse_to_truth", float(np.mean([rmse(np.log(p["noise_scale"]), log_sd) for p in fits])), most=0.20)
+
+
+@pytest.mark.parametrize("data", ["simulated", "prostate"])
+def test_refuses_smooth_scale_for_single_trials(quality: Quality, data: str) -> None:
+    """0/1 outcomes identify only location over scale, so a smooth scale is refused."""
+    if data == "prostate":
+        frame, terms = dataset("prostate.csv"), "s(pc1, bs='tps') + s(pc2, bs='tps')"
+    else:
+        rng = np.random.default_rng(33)
+        x = rng.uniform(-2, 2, 100)
+        frame, terms = pd.DataFrame({"x": x, "y": rng.binomial(1, logistic(0.7 * np.sin(x)))}), "s(x, bs='tps')"
+    with pytest.raises(Exception, match="identify only the composite"):
+        fit(Split(frame, frame), f"y ~ {terms}", family="binomial", noise_formula=terms)
+    quality.bar("refused", 1.0, least=1.0)

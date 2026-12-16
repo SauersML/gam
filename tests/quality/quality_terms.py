@@ -251,3 +251,29 @@ def test_transformation_is_calibrated(quality: Quality) -> None:
         distances.append(float(stats.kstest(scores, "norm").statistic))
     # 1.63 / sqrt(n) is the 1% point of the statistic for one test set.
     quality.bar("ks_distance", float(np.mean(distances)), most=1.63 / np.sqrt(250))
+
+
+@pytest.mark.parametrize("sample", ["wine_prices", "skewed"])
+def test_transformation_normalizes_a_skewed_sample(quality: Quality, sample: str) -> None:
+    """Held-out scores against the Yeo-Johnson transformation fitted to the same rows."""
+    from scipy import stats
+
+    if sample == "wine_prices":
+        data = pd.DataFrame({"y": dataset("wine.csv")["price"].dropna().astype(float)}).reset_index(drop=True)
+        splits = folds(data, 3, seed=36)
+    else:
+
+        def simulate(rng: np.random.Generator) -> Split:
+            y = np.exp(rng.normal(0, 0.8, 600)) + 0.3 * rng.exponential(size=600)
+            return Split(pd.DataFrame({"y": y[:400]}), pd.DataFrame({"y": y[400:]}))
+
+        splits = replicates(simulate, 6, seed=37)
+    gam, reference = [], []
+    for split in splits:
+        scores = np.asarray(fit(split, "y ~ 1", transformation_normal=True).transformation_score(split.test), float)
+        fitted, power = stats.yeojohnson(split.train["y"].to_numpy())
+        other = (stats.yeojohnson(split.test["y"].to_numpy(), power) - fitted.mean()) / fitted.std()
+        gam.append(float(stats.kstest(scores, "norm").statistic))
+        reference.append(float(stats.kstest(other, "norm").statistic))
+    quality.bar("ks_distance", float(np.mean(gam)), most=1.63 / np.sqrt(len(splits[0].test)))
+    quality.versus("scipy_yeojohnson", "ks_distance", gam, reference)

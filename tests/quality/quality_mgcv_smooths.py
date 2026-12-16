@@ -36,6 +36,8 @@ class Case:
     bar: float
     ranges: tuple[tuple[float, float], ...] = ((0.0, 1.0),)
     replicates: int = 8
+    # Share of the first covariate mixed into the others.
+    concurvity: float = 0.0
 
 
 def simulated(case: Case) -> list[Split]:
@@ -47,6 +49,7 @@ def simulated(case: Case) -> list[Split]:
 
     def draw(rng: np.random.Generator) -> Split:
         columns = [rng.uniform(low, high, case.n) for low, high in case.ranges]
+        columns[1:] = [case.concurvity * columns[0] + (1 - case.concurvity) * column for column in columns[1:]]
         train = pd.DataFrame(dict(zip(names, columns)))
         train["y"] = case.truth(*columns) + rng.normal(0.0, case.noise, case.n)
         return Split(train, test, {"mean": case.truth(*grid)})
@@ -89,6 +92,22 @@ def three_way(x: np.ndarray, z: np.ndarray, w: np.ndarray) -> np.ndarray:
     return 0.5 * np.sin(2 * PI * x) + 0.3 * np.cos(2 * PI * z) + 0.4 * np.sin(2 * PI * x) * z * w
 
 
+def line(x: np.ndarray) -> np.ndarray:
+    return 1 + 2 * x
+
+
+def two_smooths(x: np.ndarray, z: np.ndarray) -> np.ndarray:
+    return np.sin(2 * PI * x) + (2 * z - 1) ** 2
+
+
+def smooth_and_surface(x: np.ndarray, z: np.ndarray, w: np.ndarray) -> np.ndarray:
+    return np.sin(2 * PI * x) + np.sin(PI * z) * np.cos(PI * w)
+
+
+def fast_cylinder(theta: np.ndarray, z: np.ndarray) -> np.ndarray:
+    return np.sin(4 * theta) * np.cos(PI * z)
+
+
 def cylinder(theta: np.ndarray, z: np.ndarray) -> np.ndarray:
     return np.sin(2 * theta) * (1 + z)
 
@@ -124,6 +143,11 @@ CASES = [
     Case("tensor_2d", product_wave, 0.1, 300, "y ~ te(x, z, k=7)", mgcv("y ~ te(x, z, k = 7)"), 0.1, (UNIT, UNIT)),
     Case("tensor_interaction", pure_interaction, 0.1, 400, "y ~ ti(x, z, k=6)", mgcv("y ~ ti(x, z, bs = 'ps', k = 6)"), 0.1, (UNIT, UNIT)),
     Case("tensor_3d", three_way, 0.1, 500, "y ~ te(x, z, w, k=5)", mgcv("y ~ te(x, z, w, k = 5)"), 0.1, (UNIT, UNIT, UNIT), 4),
+    Case("thin_plate_linear_truth", line, 0.3, 200, "y ~ s(x, bs='tps', k=20, double_penalty=false)", mgcv("y ~ s(x, bs = 'tp', k = 20)"), 0.06),
+    Case("smooth_plus_linear", two_waves, 0.1, 300, "y ~ s(x, bs='cr', k=15) + linear(x)", mgcv("y ~ s(x, bs = 'cr', k = 15) + x"), 0.06),
+    Case("concurvity", two_smooths, 0.2, 400, "y ~ s(x, bs='cr', k=10) + s(z, bs='cr', k=10)", mgcv("y ~ s(x, bs = 'cr', k = 10) + s(z, bs = 'cr', k = 10)"), 0.15, (UNIT, UNIT), concurvity=0.8),
+    Case("smooth_plus_tensor", smooth_and_surface, 0.1, 500, "y ~ s(x) + te(z, w, k=6)", mgcv("y ~ s(x) + te(z, w, k = 6)"), 0.08, (UNIT, UNIT, UNIT), 4),
+    Case("cylinder_high_frequency", fast_cylinder, 0.1, 576, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=12)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(12, 12))", more=KNOTS), 0.08, (CIRCLE, UNIT), 4),
     Case("cylinder", cylinder, 0.1, 300, f"y ~ {CYLINDER}", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(8, 8))", more=KNOTS), 0.1, (CIRCLE, UNIT)),
     Case("torus", torus, 0.1, 400, f"y ~ {TORUS}", mgcv("y ~ te(x, z, bs = c('cc', 'cc'), k = c(9, 9))", more=KNOTS_2D), 0.12, (CIRCLE, CIRCLE)),
 ]

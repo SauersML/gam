@@ -278,6 +278,48 @@ def test_interval_censoring(quality: Quality) -> None:
     quality.versus("survreg", "survival_rmse_to_truth", gam, reference)
 
 
+def test_noise_covariate_stays_flat(quality: Quality) -> None:
+    """Transplant survival with an invented covariate: log cumulative hazard should not bend with it."""
+    bone = dataset("bone.csv")
+    time, event = bone["t"].astype(float), bone["d"].astype(int)
+    grid = pd.DataFrame({"x": np.linspace(-1.3, 1.3, 14)})
+    middle = np.array([float(time[event == 1].median())])
+
+    def simulate(rng: np.random.Generator) -> Split:
+        return Split(pd.DataFrame({"t": time, "event": event, "x": rng.normal(size=len(bone))}), grid)
+
+    splits = replicates(simulate, 8, seed=34)
+
+    def bend(survival: np.ndarray) -> float:
+        return float(np.log(-np.log(np.clip(survival, 1e-12, 1 - 1e-12))).std())
+
+    gam = [bend(curves(fit(s, "Surv(t, event) ~ s(x)", survival_likelihood="transformation"), grid, middle)) for s in splits]
+    reference = [bend(r["s"]) for r in run_r(r_times(middle) + pstpm2("Surv(t, event) ~ 1", "~ s(log(t), k = 5) + s(x)"), splits, ["rstpm2"])]
+    quality.bar("log_hazard_sd", float(np.mean(gam)), most=0.5)
+    # The bends of a null effect are near zero, where ratios say nothing.
+    quality.versus("rstpm2", "log_hazard_sd", gam, reference, scale="nll")
+
+
+def test_group_effects_are_pooled(quality: Quality) -> None:
+    """Random intercepts on the log hazard beat one free coefficient per group."""
+    names = np.array([f"g{i:02d}" for i in range(20)])
+    grid = pd.DataFrame({"x": 0.0, "g": names})
+
+    def simulate(rng: np.random.Generator) -> Split:
+        effects, g = rng.normal(0, 0.5, 20), np.arange(200) % 20
+        x = pd.DataFrame({"x": rng.normal(size=200), "g": names[g]})
+        time = (rng.exponential(size=200) / np.exp(0.5 * x["x"].to_numpy() + effects[g])) ** (1 / 1.5)
+        truth = np.exp(-np.exp(effects)[:, None] * TIMES[None, :] ** 1.5)
+        return Split(censored(rng, x, time, rng.exponential(3.0, 200)), grid, {"s": truth})
+
+    splits = replicates(simulate, 6, seed=35)
+    gam = [rmse(curves(fit(s, "Surv(t, event) ~ x + group(g)", survival_likelihood="weibull"), grid, TIMES), s.truth["s"]) for s in splits]
+    results = run_r(r_times(TIMES) + survreg("Surv(t, event) ~ x + g", "weibull"), splits, ["survival"])
+    reference = [rmse(r["s"].reshape(20, TIMES.size), s.truth["s"]) for r, s in zip(results, splits)]
+    quality.bar("survival_rmse_to_truth", float(np.mean(gam)), most=0.12)
+    quality.versus("survreg_fixed_effects", "survival_rmse_to_truth", gam, reference)
+
+
 @dataclass(frozen=True)
 class Real:
     name: str
@@ -297,6 +339,12 @@ def veteran() -> pd.DataFrame:
 def heart() -> pd.DataFrame:
     data = dataset("heart_failure_clinical_records_dataset.csv")
     return data[["age", "ejection_fraction", "serum_creatinine"]].assign(t=data["time"].astype(float), event=data["DEATH_EVENT"])
+
+
+def cirrhosis() -> pd.DataFrame:
+    data = dataset("cirrhosis.csv")
+    out = pd.DataFrame({"age": data["Age"] / 365.25, "bilirubin": np.log(data["Bilirubin"]), "albumin": data["Albumin"]})
+    return out.assign(t=data["N_Days"] / 365.25, event=(data["Status"] == "D").astype(int)).dropna().reset_index(drop=True)
 
 
 REAL = [
@@ -322,6 +370,13 @@ REAL = [
             "coxph": (COXPH % "Surv(t, event) ~ pspline(age, df = 0) + pspline(ejection_fraction, df = 0) + serum_creatinine", ("survival",)),
             "rstpm2": (pstpm2("Surv(t, event) ~ serum_creatinine", "~ s(log(t)) + s(age) + s(ejection_fraction)"), ("rstpm2",)),
         }, 0.62,
+    ),
+    Real(
+        "cirrhosis_flexible", cirrhosis, "Surv(t, event) ~ s(bilirubin) + age + albumin", {"survival_likelihood": "transformation"},
+        {
+            "flexsurv": (flexsurv("Surv(t, event) ~ bilirubin + age + albumin", 3), ("flexsurv",)),
+            "rstpm2": (pstpm2("Surv(t, event) ~ age + albumin", "~ s(log(t)) + s(bilirubin)"), ("rstpm2",)),
+        }, 0.75,
     ),
 ]
 
