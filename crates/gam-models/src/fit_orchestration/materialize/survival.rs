@@ -781,6 +781,7 @@ impl<'a> SurvivalModel<'a, '_> {
                 slope_offset,
                 score_warp: routing.score_warp,
                 link_dev: routing.link_dev,
+                score_influence_jacobian: None,
                 latent_z_policy: config.marginal_slope_latent_policy(),
                 declared_latent_law: config.declared_latent_law_grid()?,
             },

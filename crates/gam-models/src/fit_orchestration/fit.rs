@@ -3465,7 +3465,6 @@ pub(crate) fn fit_survival_transformation_model(
     } else {
         fit_single_hazard(
             &spec,
-            &fixed,
             model,
             penalty_blocks,
             beta0,
@@ -3590,7 +3589,6 @@ fn profile_survival_baseline(
 /// strengths and assemble the fit. Also returns the time block's fitted coefficients.
 fn fit_single_hazard(
     spec: &SurvivalTransformationTermSpec,
-    fixed: &SurvivalFixedPredictor,
     mut model: crate::survival::WorkingModelSurvival,
     mut penalty_blocks: Vec<PenaltyBlock>,
     beta0: Array1<f64>,

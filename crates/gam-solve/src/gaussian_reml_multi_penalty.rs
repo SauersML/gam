@@ -1656,7 +1656,6 @@ mod tests {
         );
     }
 
-    #[test]
     /// The value, its slope and its curvature in `ρ` belong together, and the value is known more finely than the
     /// `1/(2n)` that the outer search falls back to without an error of its own (#3455).
     #[test]
