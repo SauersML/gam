@@ -980,7 +980,7 @@ pub(crate) fn dispersion_row_loglik(
 // fourth order: the contracted fourth surface is the observed Hessian's second
 // directional derivative, which the exact outer rho-Hessian consumes. A surface of
 // order `k` reads the stack entries through `k`, so the entries above the
-// requested order are zero and only the fourth surface reads the fifth-order ones.
+// requested order are zero.
 // ============================================================================
 
 // NB2: ℓ = ln Γ(θ + y) − ln Γ(θ) − ln Γ(y + 1) + θ ln r + y ln q, with
@@ -993,62 +993,21 @@ pub(crate) fn dispersion_row_loglik(
 // stacks leaves the η_d score and curvature with no correct digits.
 row_program! {
     fn negative_binomial_row_program(
-        delta_mu,
-        delta_d;
-        theta,
-        count,
-        ln_gamma_count,
-        ln_gamma_gap,
-        digamma_gap,
-        trigamma_gap,
-        tetragamma_gap,
-        pentagamma_gap,
-        neg_log_theta_share,
-        neg_log_mu_share,
-        mu_share,
-        theta_share
+        delta_mu, delta_d;
+        theta, count, ln_gamma_count, ln_gamma_gap: stack, theta_gap: stack, mu_gap: stack
     )
     emit [order2, third, fourth];
-    leaves {
-        unit_exponential => supplied,
-        ln_gamma_gap_at_precision => supplied,
-        softplus_at_log_ratio => supplied,
-        softplus_at_negative_log_ratio => supplied,
-    }
+    leaves { exponential => supplied }
     witnesses [];
     {
-        let precision_ratio = compose(unit_exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let precision_ratio = compose(exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
         let precision = scale(precision_ratio, theta);
-        let ln_gamma_ratio = compose(
-            ln_gamma_gap_at_precision,
-            precision,
-            ln_gamma_gap,
-            digamma_gap,
-            trigamma_gap,
-            tetragamma_gap,
-            pentagamma_gap
-        );
-        let spread = add(delta_mu, neg(delta_d));
-        let theta_gap = compose(
-            softplus_at_log_ratio,
-            spread,
-            neg_log_theta_share,
-            mu_share,
-            mu_share * theta_share,
-            mu_share * theta_share * (theta_share - mu_share),
-            mu_share * theta_share * (1.0 - 6.0 * mu_share * theta_share)
-        );
-        let reverse_spread = neg(spread);
-        let mu_gap = compose(
-            softplus_at_negative_log_ratio,
-            reverse_spread,
-            neg_log_mu_share,
-            theta_share,
-            mu_share * theta_share,
-            mu_share * theta_share * (mu_share - theta_share),
-            mu_share * theta_share * (1.0 - 6.0 * mu_share * theta_share)
-        );
-        let log_shares = add(mul(precision, theta_gap), scale(mu_gap, count));
+        let ln_gamma_ratio = compose(ln_gamma_gap, precision);
+        let log_ratio = add(delta_mu, neg(delta_d));
+        let reverse_log_ratio = neg(log_ratio);
+        let neg_log_r = compose(theta_gap, log_ratio);
+        let neg_log_q = compose(mu_gap, reverse_log_ratio);
+        let log_shares = add(mul(precision, neg_log_r), scale(neg_log_q, count));
         return add_constant(add(ln_gamma_ratio, neg(log_shares)), -ln_gamma_count);
     }
 }
@@ -1064,47 +1023,17 @@ row_program! {
 // once ν passes 1/ε; the gap form carries no such cancellation.
 row_program! {
     fn gamma_row_program(
-        delta_mu,
-        delta_d;
-        shape,
-        response_fit,
-        response_excess,
-        response_ratio,
-        log_response,
-        shape_gap,
-        shape_gap_first,
-        shape_gap_second,
-        shape_gap_third,
-        shape_gap_fourth
+        delta_mu, delta_d;
+        shape, response_fit: stack, shape_gap: stack, log_response
     )
     emit [order2, third, fourth];
-    leaves {
-        unit_exponential => supplied,
-        stirling_gap_at_shape => supplied,
-        response_fit_at_mean => supplied,
-    }
+    leaves { exponential => supplied }
     witnesses [];
     {
-        let shape_ratio = compose(unit_exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let shape_ratio = compose(exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
         let precision = scale(shape_ratio, shape);
-        let gap = compose(
-            stirling_gap_at_shape,
-            precision,
-            shape_gap,
-            shape_gap_first,
-            shape_gap_second,
-            shape_gap_third,
-            shape_gap_fourth
-        );
-        let fit = compose(
-            response_fit_at_mean,
-            delta_mu,
-            response_fit,
-            response_excess,
-            -response_ratio,
-            response_ratio,
-            -response_ratio
-        );
+        let gap = compose(shape_gap, precision);
+        let fit = compose(response_fit, delta_mu);
         return add_constant(add(gap, mul(precision, fit)), -log_response);
     }
 }
@@ -1121,93 +1050,27 @@ row_program! {
 // O(φ ln φ) magnitudes down to the O(ln φ) gaps and the O(φ (y − μ)²) divergence.
 row_program! {
     fn beta_row_program(
-        delta_mu,
-        delta_d;
-        precision,
-        mean,
-        mean_first,
-        mean_second,
-        mean_third,
-        mean_fourth,
-        log_response,
-        log_complement,
-        divergence,
-        divergence_first,
-        divergence_second,
-        divergence_third,
-        divergence_fourth,
-        precision_gap,
-        precision_gap_first,
-        precision_gap_second,
-        precision_gap_third,
-        precision_gap_fourth,
-        first_shape_gap,
-        first_shape_gap_first,
-        first_shape_gap_second,
-        first_shape_gap_third,
-        first_shape_gap_fourth,
-        second_shape_gap,
-        second_shape_gap_first,
-        second_shape_gap_second,
-        second_shape_gap_third,
-        second_shape_gap_fourth
+        delta_mu, delta_d;
+        phi, mean: stack, divergence: stack, precision_gap: stack, first_gap: stack,
+        second_gap: stack, log_responses
     )
     emit [order2, third, fourth];
-    leaves {
-        unit_exponential => supplied,
-        logistic => supplied,
-        divergence_at_mean => supplied,
-        stirling_gap_at_precision => supplied,
-        stirling_gap_at_first_shape => supplied,
-        stirling_gap_at_second_shape => supplied,
-    }
+    leaves { exponential => supplied }
     witnesses [];
     {
-        let mean_jet = compose(logistic, delta_mu, mean, mean_first, mean_second, mean_third, mean_fourth);
-        let complement = add_constant(neg(mean_jet), 1.0);
-        let precision_ratio = compose(unit_exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
-        let precision_jet = scale(precision_ratio, precision);
-        let first_shape = mul(mean_jet, precision_jet);
-        let second_shape = mul(complement, precision_jet);
-        let precision_gap_jet = compose(
-            stirling_gap_at_precision,
-            precision_jet,
-            precision_gap,
-            precision_gap_first,
-            precision_gap_second,
-            precision_gap_third,
-            precision_gap_fourth
-        );
-        let first_gap_jet = compose(
-            stirling_gap_at_first_shape,
-            first_shape,
-            first_shape_gap,
-            first_shape_gap_first,
-            first_shape_gap_second,
-            first_shape_gap_third,
-            first_shape_gap_fourth
-        );
-        let second_gap_jet = compose(
-            stirling_gap_at_second_shape,
-            second_shape,
-            second_shape_gap,
-            second_shape_gap_first,
-            second_shape_gap_second,
-            second_shape_gap_third,
-            second_shape_gap_fourth
-        );
-        let divergence_jet = compose(
-            divergence_at_mean,
-            mean_jet,
-            divergence,
-            divergence_first,
-            divergence_second,
-            divergence_third,
-            divergence_fourth
-        );
-        let gaps = add(add(first_gap_jet, second_gap_jet), neg(precision_gap_jet));
-        let density = add(gaps, neg(mul(precision_jet, divergence_jet)));
-        return add_constant(density, -(log_response + log_complement));
+        let mu = compose(mean, delta_mu);
+        let complement = add_constant(neg(mu), 1.0);
+        let precision_ratio = compose(exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let precision = scale(precision_ratio, phi);
+        let first_shape = mul(mu, precision);
+        let second_shape = mul(complement, precision);
+        let gap_at_precision = compose(precision_gap, precision);
+        let gap_at_first = compose(first_gap, first_shape);
+        let gap_at_second = compose(second_gap, second_shape);
+        let spread = compose(divergence, mu);
+        let gaps = add(add(gap_at_first, gap_at_second), neg(gap_at_precision));
+        let density = add(gaps, neg(mul(precision, spread)));
+        return add_constant(density, -log_responses);
     }
 }
 
@@ -1221,106 +1084,39 @@ row_program! {
 // `A (2−p)^k` and `B (1−p)^k`. μ does not enter W, and η_d enters each term only
 // linearly through `j η_d/(p−1)`, so `ln W` is the cumulant generating function
 // of the series index `j`: its k-th η_d-derivative is `κ_k(j)/(p−1)^k` under
-// π_j ∝ e^{z_j} (see `tweedie_series`). The caller supplies that stack as
-// `series_first..series_fourth`; `series_value` is `ln W` and `log_normalizer`
-// is `−ln y` at the row, both value-only.
+// π_j ∝ e^{z_j} (see `tweedie_series`), the supplied `log_series`. Its value and
+// `log_response = ln y` reach the value channel only.
 row_program! {
     fn tweedie_positive_row_program(
-        delta_mu,
-        delta_d;
-        kappa,
-        mean_term,
-        mean_first,
-        mean_second,
-        mean_third,
-        mean_fourth,
-        response_term,
-        response_first,
-        response_second,
-        response_third,
-        response_fourth,
-        series_value,
-        series_first,
-        series_second,
-        series_third,
-        series_fourth,
-        log_normalizer
+        delta_mu, delta_d;
+        kappa, mean_term: stack, response_term: stack, log_series: stack, log_response
     )
     emit [order2, third, fourth];
-    leaves {
-        unit_exponential => supplied,
-        mean_power => supplied,
-        response_power => supplied,
-        series_cgf => supplied,
-    }
+    leaves { exponential => supplied }
     witnesses [];
     {
-        let precision_ratio = compose(unit_exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let precision_ratio = compose(exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
         let precision = scale(precision_ratio, kappa);
-        let mean_jet = compose(
-            mean_power,
-            delta_mu,
-            mean_term,
-            mean_first,
-            mean_second,
-            mean_third,
-            mean_fourth
-        );
-        let response_jet = compose(
-            response_power,
-            delta_mu,
-            response_term,
-            response_first,
-            response_second,
-            response_third,
-            response_fourth
-        );
-        let kernel = add(mean_jet, neg(response_jet));
-        let series = compose(
-            series_cgf,
-            delta_d,
-            series_value,
-            series_first,
-            series_second,
-            series_third,
-            series_fourth
-        );
-        return add_constant(add(neg(mul(precision, kernel)), series), log_normalizer);
+        let mean_power = compose(mean_term, delta_mu);
+        let response_power = compose(response_term, delta_mu);
+        let kernel = add(mean_power, neg(response_power));
+        let series = compose(log_series, delta_d);
+        return add_constant(add(neg(mul(precision, kernel)), series), -log_response);
     }
 }
 
 // Tweedie, y = 0 (exact point mass): ℓ = −κ μ^{2−p}/(2−p), κ = e^{η_d}. About the
 // row μ^{2−p}/(2−p) = A e^{(2−p)δ_μ}, and the caller supplies the stack `A (2−p)^k`.
 row_program! {
-    fn tweedie_zero_row_program(
-        delta_mu,
-        delta_d;
-        kappa,
-        mean_term,
-        mean_first,
-        mean_second,
-        mean_third,
-        mean_fourth
-    )
+    fn tweedie_zero_row_program(delta_mu, delta_d; kappa, mean_term: stack)
     emit [order2, third, fourth];
-    leaves {
-        unit_exponential => supplied,
-        mean_power => supplied,
-    }
+    leaves { exponential => supplied }
     witnesses [];
     {
-        let precision_ratio = compose(unit_exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let precision_ratio = compose(exponential, delta_d, 1.0, 1.0, 1.0, 1.0, 1.0);
         let precision = scale(precision_ratio, kappa);
-        let mean_jet = compose(
-            mean_power,
-            delta_mu,
-            mean_term,
-            mean_first,
-            mean_second,
-            mean_third,
-            mean_fourth
-        );
-        return neg(mul(precision, mean_jet));
+        let mean_power = compose(mean_term, delta_mu);
+        return neg(mul(precision, mean_power));
     }
 }
 
@@ -1334,85 +1130,66 @@ enum DispersionRowStacks {
         theta: f64,
         count: f64,
         ln_gamma_count: f64,
-        ln_gamma_gap: f64,
-        digamma_gap: f64,
-        trigamma_gap: f64,
-        tetragamma_gap: f64,
-        pentagamma_gap: f64,
-        neg_log_theta_share: f64,
-        neg_log_mu_share: f64,
-        mu_share: f64,
-        theta_share: f64,
+        ln_gamma_gap: [f64; 5],
+        /// `−ln r` in `x = η_μ − η_d`.
+        theta_gap: [f64; 5],
+        /// `−ln q` in `−x`.
+        mu_gap: [f64; 5],
     },
     Gamma {
         shape: f64,
-        response_fit: f64,
-        response_excess: f64,
-        response_ratio: f64,
+        response_fit: [f64; 5],
+        shape_gap: [f64; 5],
         log_response: f64,
-        shape_gap: f64,
-        shape_gap_first: f64,
-        shape_gap_second: f64,
-        shape_gap_third: f64,
-        shape_gap_fourth: f64,
     },
     Beta {
-        precision: f64,
-        mean: f64,
-        mean_first: f64,
-        mean_second: f64,
-        mean_third: f64,
-        mean_fourth: f64,
-        log_response: f64,
-        log_complement: f64,
-        divergence: f64,
-        divergence_first: f64,
-        divergence_second: f64,
-        divergence_third: f64,
-        divergence_fourth: f64,
-        precision_gap: f64,
-        precision_gap_first: f64,
-        precision_gap_second: f64,
-        precision_gap_third: f64,
-        precision_gap_fourth: f64,
-        first_shape_gap: f64,
-        first_shape_gap_first: f64,
-        first_shape_gap_second: f64,
-        first_shape_gap_third: f64,
-        first_shape_gap_fourth: f64,
-        second_shape_gap: f64,
-        second_shape_gap_first: f64,
-        second_shape_gap_second: f64,
-        second_shape_gap_third: f64,
-        second_shape_gap_fourth: f64,
+        phi: f64,
+        mean: [f64; 5],
+        divergence: [f64; 5],
+        /// The Stirling gaps at `φ`, `μφ` and `(1 − μ)φ`.
+        gaps: [[f64; 5]; 3],
+        /// `ln y + ln(1 − y)`.
+        log_responses: f64,
     },
     TweediePositive {
         kappa: f64,
-        mean_term: f64,
-        mean_first: f64,
-        mean_second: f64,
-        mean_third: f64,
-        mean_fourth: f64,
-        response_term: f64,
-        response_first: f64,
-        response_second: f64,
-        response_third: f64,
-        response_fourth: f64,
-        series_value: f64,
-        series_first: f64,
-        series_second: f64,
-        series_third: f64,
-        series_fourth: f64,
-        log_normalizer: f64,
+        mean_term: [f64; 5],
+        response_term: [f64; 5],
+        log_series: [f64; 5],
+        log_response: f64,
     },
     TweedieZero {
         kappa: f64,
-        mean_term: f64,
-        mean_first: f64,
-        mean_second: f64,
-        mean_third: f64,
-        mean_fourth: f64,
+        mean_term: [f64; 5],
     },
+}
+
+/// The derivatives through fourth order of `softplus(x) = −ln(1 − share)` at
+/// `share = logistic(x)`, whose value the caller has.
+#[inline(always)]
+fn softplus_stack(value: f64, share: f64, complement: f64) -> [f64; 5] {
+    let product = share * complement;
+    [
+        value,
+        share,
+        product,
+        product * (complement - share),
+        product * (1.0 - 6.0 * product),
+    ]
+}
+
+/// A value and its derivatives through fourth order as one stack.
+#[inline(always)]
+fn through_fourth((value, [first, second, third, fourth, _]): (f64, [f64; 5])) -> [f64; 5] {
+    [value, first, second, third, fourth]
+}
+
+/// `term·rate^k`, from the value and the first derivative.
+#[inline(always)]
+fn exponential_stack(term: f64, first: f64, rate: f64) -> [f64; 5] {
+    let second = first * rate;
+    let third = second * rate;
+    [term, first, second, third, third * rate]
 }
 
 impl DispersionRowStacks {
@@ -1437,15 +1214,8 @@ impl DispersionRowStacks {
             DispersionFamilyKind::Beta => {
                 let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
                 let phi = ed.exp();
-                Self::beta(
-                    yi,
-                    &logit,
-                    phi,
-                    stirling_gap_stack(phi, order),
-                    stirling_gap_stack(logit.mu * phi, order),
-                    stirling_gap_stack((1.0 - logit.mu) * phi, order),
-                    [0.0, 0.0],
-                )
+                let shapes = [phi, logit.mu * phi, (1.0 - logit.mu) * phi];
+                Self::beta(yi, &logit, phi, shapes.map(|x| stirling_gap_stack(x, order)), 0.0)
             }
             DispersionFamilyKind::Tweedie { p } => Self::tweedie(
                 yi,
@@ -1460,20 +1230,15 @@ impl DispersionRowStacks {
     /// `gap` is the shift-gap stack `[ψ(θ + y) − ψ(θ), ψ₁(θ + y) − ψ₁(θ), …]`.
     #[inline(always)]
     fn negative_binomial(yi: f64, mu: f64, theta: f64, gap: [f64; 5]) -> Self {
-        let [digamma_gap, trigamma_gap, tetragamma_gap, pentagamma_gap, _] = gap;
+        let mu_share = positive_share(mu, theta);
+        let theta_share = positive_share(theta, mu);
         Self::NegativeBinomial {
             theta,
             count: yi,
             ln_gamma_count: 0.0,
-            ln_gamma_gap: 0.0,
-            digamma_gap,
-            trigamma_gap,
-            tetragamma_gap,
-            pentagamma_gap,
-            neg_log_theta_share: -log_positive_share(theta, mu),
-            neg_log_mu_share: 0.0,
-            mu_share: positive_share(mu, theta),
-            theta_share: positive_share(theta, mu),
+            ln_gamma_gap: through_fourth((0.0, gap)),
+            theta_gap: softplus_stack(-log_positive_share(theta, mu), mu_share, theta_share),
+            mu_gap: softplus_stack(0.0, theta_share, mu_share),
         }
     }
 
@@ -1481,99 +1246,32 @@ impl DispersionRowStacks {
     /// or zero when the caller does not read the value channel.
     #[inline(always)]
     fn gamma(yi: f64, mu: f64, nu: f64, shape: (f64, [f64; 5]), log_response: f64) -> Self {
-        let (
-            shape_gap,
-            [shape_gap_first, shape_gap_second, shape_gap_third, shape_gap_fourth, _],
-        ) = shape;
         let (ratio, excess) = gamma_response_ratio(yi, mu);
         Self::Gamma {
             shape: nu,
-            response_fit: log1p_minus_x(excess),
-            response_excess: excess,
-            response_ratio: ratio,
+            response_fit: [log1p_minus_x(excess), excess, -ratio, ratio, -ratio],
+            shape_gap: through_fourth(shape),
             log_response,
-            shape_gap,
-            shape_gap_first,
-            shape_gap_second,
-            shape_gap_third,
-            shape_gap_fourth,
         }
     }
 
-    /// `precision`, `first_shape` and `second_shape` are the Stirling-gap stacks at
-    /// `φ`, `μφ` and `(1 − μ)φ`. `log_responses` is `[ln y, ln(1 − y)]`, or zeros when
-    /// the caller does not read the value channel.
+    /// `gaps` are the Stirling-gap stacks at `φ`, `μφ` and `(1 − μ)φ`.
+    /// `log_responses` is `ln y + ln(1 − y)`, or zero when the caller does not
+    /// read the value channel.
     #[inline(always)]
     fn beta(
         yi: f64,
         logit: &gam_solve::mixture_link::LogitJet5,
         phi: f64,
-        precision: (f64, [f64; 5]),
-        first_shape: (f64, [f64; 5]),
-        second_shape: (f64, [f64; 5]),
-        log_responses: [f64; 2],
+        gaps: [(f64, [f64; 5]); 3],
+        log_responses: f64,
     ) -> Self {
-        let (
-            precision_gap,
-            [precision_gap_first, precision_gap_second, precision_gap_third, precision_gap_fourth, _],
-        ) = precision;
-        let (
-            first_shape_gap,
-            [
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                _,
-            ],
-        ) = first_shape;
-        let (
-            second_shape_gap,
-            [
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-                _,
-            ],
-        ) = second_shape;
-        let [log_response, log_complement] = log_responses;
-        let [
-            divergence,
-            divergence_first,
-            divergence_second,
-            divergence_third,
-            divergence_fourth,
-        ] = beta_divergence_stack(yi, logit.mu, 1.0 - logit.mu);
         Self::Beta {
-            precision: phi,
-            mean: logit.mu,
-            mean_first: logit.d1,
-            mean_second: logit.d2,
-            mean_third: logit.d3,
-            mean_fourth: logit.d4,
-            log_response,
-            log_complement,
-            divergence,
-            divergence_first,
-            divergence_second,
-            divergence_third,
-            divergence_fourth,
-            precision_gap,
-            precision_gap_first,
-            precision_gap_second,
-            precision_gap_third,
-            precision_gap_fourth,
-            first_shape_gap,
-            first_shape_gap_first,
-            first_shape_gap_second,
-            first_shape_gap_third,
-            first_shape_gap_fourth,
-            second_shape_gap,
-            second_shape_gap_first,
-            second_shape_gap_second,
-            second_shape_gap_third,
-            second_shape_gap_fourth,
+            phi,
+            mean: [logit.mu, logit.d1, logit.d2, logit.d3, logit.d4],
+            divergence: beta_divergence_stack(yi, logit.mu, 1.0 - logit.mu),
+            gaps: gaps.map(through_fourth),
+            log_responses,
         }
     }
 
@@ -1584,45 +1282,23 @@ impl DispersionRowStacks {
     #[inline(always)]
     fn tweedie(yi: f64, p: f64, mu: f64, kappa: f64, series: Option<TweedieSeries>) -> Self {
         let two_minus_p = 2.0 - p;
-        let mean_power_two = mu.powf(two_minus_p);
-        let mean_term = mean_power_two * (1.0 / two_minus_p);
-        let mean_second = mean_power_two * two_minus_p;
-        let mean_third = mean_second * two_minus_p;
-        let mean_fourth = mean_third * two_minus_p;
-        if let Some(series) = series {
-            let one_minus_p = 1.0 - p;
-            let mean_power_one = mu.powf(one_minus_p);
-            let response_first = yi * mean_power_one;
-            let response_second = response_first * one_minus_p;
-            let response_third = response_second * one_minus_p;
-            Self::TweediePositive {
-                kappa,
-                mean_term,
-                mean_first: mean_power_two,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term: mean_power_one * (yi / one_minus_p),
-                response_first,
-                response_second,
-                response_third,
-                response_fourth: response_third * one_minus_p,
-                series_value: 0.0,
-                series_first: series.derivatives[0],
-                series_second: series.derivatives[1],
-                series_third: series.derivatives[2],
-                series_fourth: series.derivatives[3],
-                log_normalizer: 0.0,
-            }
-        } else {
-            Self::TweedieZero {
-                kappa,
-                mean_term,
-                mean_first: mean_power_two,
-                mean_second,
-                mean_third,
-                mean_fourth,
-            }
+        let mean_power = mu.powf(two_minus_p);
+        let mean_term = exponential_stack(mean_power * (1.0 / two_minus_p), mean_power, two_minus_p);
+        let Some(TweedieSeries { derivatives: [first, second, third, fourth], .. }) = series else {
+            return Self::TweedieZero { kappa, mean_term };
+        };
+        let one_minus_p = 1.0 - p;
+        let response_power = mu.powf(one_minus_p);
+        Self::TweediePositive {
+            kappa,
+            mean_term,
+            response_term: exponential_stack(
+                response_power * (yi / one_minus_p),
+                yi * response_power,
+                one_minus_p,
+            ),
+            log_series: [0.0, first, second, third, fourth],
+            log_response: 0.0,
         }
     }
 
@@ -1631,177 +1307,27 @@ impl DispersionRowStacks {
     #[inline(always)]
     fn order2(self) -> (f64, [f64; 2], [[f64; 2]; 2]) {
         let (value, gradient, hessian, []) = match self {
-            Self::NegativeBinomial {
-                theta,
-                count,
-                ln_gamma_count,
-                ln_gamma_gap,
-                digamma_gap,
-                trigamma_gap,
-                tetragamma_gap,
-                pentagamma_gap,
-                neg_log_theta_share,
-                neg_log_mu_share,
-                mu_share,
-                theta_share,
-            } => negative_binomial_row_program_order2(
-                0.0,
-                0.0,
-                theta,
-                count,
-                ln_gamma_count,
-                ln_gamma_gap,
-                digamma_gap,
-                trigamma_gap,
-                tetragamma_gap,
-                pentagamma_gap,
-                neg_log_theta_share,
-                neg_log_mu_share,
-                mu_share,
-                theta_share,
-            ),
-            Self::Gamma {
-                shape,
-                response_fit,
-                response_excess,
-                response_ratio,
-                log_response,
-                shape_gap,
-                shape_gap_first,
-                shape_gap_second,
-                shape_gap_third,
-                shape_gap_fourth,
-            } => gamma_row_program_order2(
-                0.0,
-                0.0,
-                shape,
-                response_fit,
-                response_excess,
-                response_ratio,
-                log_response,
-                shape_gap,
-                shape_gap_first,
-                shape_gap_second,
-                shape_gap_third,
-                shape_gap_fourth,
-            ),
-            Self::Beta {
-                precision,
-                mean,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                log_response,
-                log_complement,
-                divergence,
-                divergence_first,
-                divergence_second,
-                divergence_third,
-                divergence_fourth,
-                precision_gap,
-                precision_gap_first,
-                precision_gap_second,
-                precision_gap_third,
-                precision_gap_fourth,
-                first_shape_gap,
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                second_shape_gap,
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-            } => beta_row_program_order2(
-                0.0,
-                0.0,
-                precision,
-                mean,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                log_response,
-                log_complement,
-                divergence,
-                divergence_first,
-                divergence_second,
-                divergence_third,
-                divergence_fourth,
-                precision_gap,
-                precision_gap_first,
-                precision_gap_second,
-                precision_gap_third,
-                precision_gap_fourth,
-                first_shape_gap,
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                second_shape_gap,
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-            ),
-            Self::TweediePositive {
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term,
-                response_first,
-                response_second,
-                response_third,
-                response_fourth,
-                series_value,
-                series_first,
-                series_second,
-                series_third,
-                series_fourth,
-                log_normalizer,
-            } => tweedie_positive_row_program_order2(
-                0.0,
-                0.0,
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term,
-                response_first,
-                response_second,
-                response_third,
-                response_fourth,
-                series_value,
-                series_first,
-                series_second,
-                series_third,
-                series_fourth,
-                log_normalizer,
-            ),
-            Self::TweedieZero {
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-            } => tweedie_zero_row_program_order2(
-                0.0,
-                0.0,
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-            ),
+            Self::NegativeBinomial { theta, count, ln_gamma_count, ln_gamma_gap, theta_gap, mu_gap } => {
+                negative_binomial_row_program_order2(
+                    0.0, 0.0, theta, count, ln_gamma_count, ln_gamma_gap, theta_gap, mu_gap
+                )
+            }
+            Self::Gamma { shape, response_fit, shape_gap, log_response } => {
+                gamma_row_program_order2(0.0, 0.0, shape, response_fit, shape_gap, log_response)
+            }
+            Self::Beta { phi, mean, divergence, gaps: [precision, first, second], log_responses } => {
+                beta_row_program_order2(
+                    0.0, 0.0, phi, mean, divergence, precision, first, second, log_responses
+                )
+            }
+            Self::TweediePositive { kappa, mean_term, response_term, log_series, log_response } => {
+                tweedie_positive_row_program_order2(
+                    0.0, 0.0, kappa, mean_term, response_term, log_series, log_response
+                )
+            }
+            Self::TweedieZero { kappa, mean_term } => {
+                tweedie_zero_row_program_order2(0.0, 0.0, kappa, mean_term)
+            }
         };
         (value, gradient, hessian)
     }
@@ -1811,182 +1337,27 @@ impl DispersionRowStacks {
     #[inline(always)]
     fn third_contracted(self, direction: &[f64; 2]) -> [[f64; 2]; 2] {
         match self {
-            Self::NegativeBinomial {
-                theta,
-                count,
-                ln_gamma_count,
-                ln_gamma_gap,
-                digamma_gap,
-                trigamma_gap,
-                tetragamma_gap,
-                pentagamma_gap,
-                neg_log_theta_share,
-                neg_log_mu_share,
-                mu_share,
-                theta_share,
-            } => negative_binomial_row_program_third_contracted(
-                0.0,
-                0.0,
-                theta,
-                count,
-                ln_gamma_count,
-                ln_gamma_gap,
-                digamma_gap,
-                trigamma_gap,
-                tetragamma_gap,
-                pentagamma_gap,
-                neg_log_theta_share,
-                neg_log_mu_share,
-                mu_share,
-                theta_share,
-                direction,
-            ),
-            Self::Gamma {
-                shape,
-                response_fit,
-                response_excess,
-                response_ratio,
-                log_response,
-                shape_gap,
-                shape_gap_first,
-                shape_gap_second,
-                shape_gap_third,
-                shape_gap_fourth,
-            } => gamma_row_program_third_contracted(
-                0.0,
-                0.0,
-                shape,
-                response_fit,
-                response_excess,
-                response_ratio,
-                log_response,
-                shape_gap,
-                shape_gap_first,
-                shape_gap_second,
-                shape_gap_third,
-                shape_gap_fourth,
-                direction,
-            ),
-            Self::Beta {
-                precision,
-                mean,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                log_response,
-                log_complement,
-                divergence,
-                divergence_first,
-                divergence_second,
-                divergence_third,
-                divergence_fourth,
-                precision_gap,
-                precision_gap_first,
-                precision_gap_second,
-                precision_gap_third,
-                precision_gap_fourth,
-                first_shape_gap,
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                second_shape_gap,
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-            } => beta_row_program_third_contracted(
-                0.0,
-                0.0,
-                precision,
-                mean,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                log_response,
-                log_complement,
-                divergence,
-                divergence_first,
-                divergence_second,
-                divergence_third,
-                divergence_fourth,
-                precision_gap,
-                precision_gap_first,
-                precision_gap_second,
-                precision_gap_third,
-                precision_gap_fourth,
-                first_shape_gap,
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                second_shape_gap,
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-                direction,
-            ),
-            Self::TweediePositive {
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term,
-                response_first,
-                response_second,
-                response_third,
-                response_fourth,
-                series_value,
-                series_first,
-                series_second,
-                series_third,
-                series_fourth,
-                log_normalizer,
-            } => tweedie_positive_row_program_third_contracted(
-                0.0,
-                0.0,
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term,
-                response_first,
-                response_second,
-                response_third,
-                response_fourth,
-                series_value,
-                series_first,
-                series_second,
-                series_third,
-                series_fourth,
-                log_normalizer,
-                direction,
-            ),
-            Self::TweedieZero {
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-            } => tweedie_zero_row_program_third_contracted(
-                0.0,
-                0.0,
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                direction,
-            ),
+            Self::NegativeBinomial { theta, count, ln_gamma_count, ln_gamma_gap, theta_gap, mu_gap } => {
+                negative_binomial_row_program_third_contracted(
+                    0.0, 0.0, theta, count, ln_gamma_count, ln_gamma_gap, theta_gap, mu_gap, direction
+                )
+            }
+            Self::Gamma { shape, response_fit, shape_gap, log_response } => {
+                gamma_row_program_third_contracted(0.0, 0.0, shape, response_fit, shape_gap, log_response, direction)
+            }
+            Self::Beta { phi, mean, divergence, gaps: [precision, first, second], log_responses } => {
+                beta_row_program_third_contracted(
+                    0.0, 0.0, phi, mean, divergence, precision, first, second, log_responses, direction
+                )
+            }
+            Self::TweediePositive { kappa, mean_term, response_term, log_series, log_response } => {
+                tweedie_positive_row_program_third_contracted(
+                    0.0, 0.0, kappa, mean_term, response_term, log_series, log_response, direction
+                )
+            }
+            Self::TweedieZero { kappa, mean_term } => {
+                tweedie_zero_row_program_third_contracted(0.0, 0.0, kappa, mean_term, direction)
+            }
         }
     }
 
@@ -1994,189 +1365,29 @@ impl DispersionRowStacks {
     /// directions, `Σ_cd ℓ_abcd u_c v_d` in `(η_μ, η_d)`: the member's contracted
     /// fourth surface, read from stacks built through order four.
     #[inline(always)]
-    fn fourth_contracted(self, direction_u: &[f64; 2], direction_v: &[f64; 2]) -> [[f64; 2]; 2] {
+    fn fourth_contracted(self, u: &[f64; 2], v: &[f64; 2]) -> [[f64; 2]; 2] {
         match self {
-            Self::NegativeBinomial {
-                theta,
-                count,
-                ln_gamma_count,
-                ln_gamma_gap,
-                digamma_gap,
-                trigamma_gap,
-                tetragamma_gap,
-                pentagamma_gap,
-                neg_log_theta_share,
-                neg_log_mu_share,
-                mu_share,
-                theta_share,
-            } => negative_binomial_row_program_fourth_contracted(
-                0.0,
-                0.0,
-                theta,
-                count,
-                ln_gamma_count,
-                ln_gamma_gap,
-                digamma_gap,
-                trigamma_gap,
-                tetragamma_gap,
-                pentagamma_gap,
-                neg_log_theta_share,
-                neg_log_mu_share,
-                mu_share,
-                theta_share,
-                direction_u,
-                direction_v,
-            ),
-            Self::Gamma {
-                shape,
-                response_fit,
-                response_excess,
-                response_ratio,
-                log_response,
-                shape_gap,
-                shape_gap_first,
-                shape_gap_second,
-                shape_gap_third,
-                shape_gap_fourth,
-            } => gamma_row_program_fourth_contracted(
-                0.0,
-                0.0,
-                shape,
-                response_fit,
-                response_excess,
-                response_ratio,
-                log_response,
-                shape_gap,
-                shape_gap_first,
-                shape_gap_second,
-                shape_gap_third,
-                shape_gap_fourth,
-                direction_u,
-                direction_v,
-            ),
-            Self::Beta {
-                precision,
-                mean,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                log_response,
-                log_complement,
-                divergence,
-                divergence_first,
-                divergence_second,
-                divergence_third,
-                divergence_fourth,
-                precision_gap,
-                precision_gap_first,
-                precision_gap_second,
-                precision_gap_third,
-                precision_gap_fourth,
-                first_shape_gap,
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                second_shape_gap,
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-            } => beta_row_program_fourth_contracted(
-                0.0,
-                0.0,
-                precision,
-                mean,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                log_response,
-                log_complement,
-                divergence,
-                divergence_first,
-                divergence_second,
-                divergence_third,
-                divergence_fourth,
-                precision_gap,
-                precision_gap_first,
-                precision_gap_second,
-                precision_gap_third,
-                precision_gap_fourth,
-                first_shape_gap,
-                first_shape_gap_first,
-                first_shape_gap_second,
-                first_shape_gap_third,
-                first_shape_gap_fourth,
-                second_shape_gap,
-                second_shape_gap_first,
-                second_shape_gap_second,
-                second_shape_gap_third,
-                second_shape_gap_fourth,
-                direction_u,
-                direction_v,
-            ),
-            Self::TweediePositive {
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term,
-                response_first,
-                response_second,
-                response_third,
-                response_fourth,
-                series_value,
-                series_first,
-                series_second,
-                series_third,
-                series_fourth,
-                log_normalizer,
-            } => tweedie_positive_row_program_fourth_contracted(
-                0.0,
-                0.0,
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                response_term,
-                response_first,
-                response_second,
-                response_third,
-                response_fourth,
-                series_value,
-                series_first,
-                series_second,
-                series_third,
-                series_fourth,
-                log_normalizer,
-                direction_u,
-                direction_v,
-            ),
-            Self::TweedieZero {
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-            } => tweedie_zero_row_program_fourth_contracted(
-                0.0,
-                0.0,
-                kappa,
-                mean_term,
-                mean_first,
-                mean_second,
-                mean_third,
-                mean_fourth,
-                direction_u,
-                direction_v,
-            ),
+            Self::NegativeBinomial { theta, count, ln_gamma_count, ln_gamma_gap, theta_gap, mu_gap } => {
+                negative_binomial_row_program_fourth_contracted(
+                    0.0, 0.0, theta, count, ln_gamma_count, ln_gamma_gap, theta_gap, mu_gap, u, v
+                )
+            }
+            Self::Gamma { shape, response_fit, shape_gap, log_response } => {
+                gamma_row_program_fourth_contracted(0.0, 0.0, shape, response_fit, shape_gap, log_response, u, v)
+            }
+            Self::Beta { phi, mean, divergence, gaps: [precision, first, second], log_responses } => {
+                beta_row_program_fourth_contracted(
+                    0.0, 0.0, phi, mean, divergence, precision, first, second, log_responses, u, v
+                )
+            }
+            Self::TweediePositive { kappa, mean_term, response_term, log_series, log_response } => {
+                tweedie_positive_row_program_fourth_contracted(
+                    0.0, 0.0, kappa, mean_term, response_term, log_series, log_response, u, v
+                )
+            }
+            Self::TweedieZero { kappa, mean_term } => {
+                tweedie_zero_row_program_fourth_contracted(0.0, 0.0, kappa, mean_term, u, v)
+            }
         }
     }
 }
@@ -2470,23 +1681,12 @@ pub(super) fn dispersion_row_kernel(
             // The scores are the row program's gradient in (η_μ, η_d) and the
             // log-likelihood its value. One stack at each of φ, a and b carries the
             // value's g, the score's g′ and the information's g″.
-            let phi_stack = gam_math::special::stirling_gap_stack(phi, 2);
-            let a_stack = gam_math::special::stirling_gap_stack(a, 2);
-            let b_stack = gam_math::special::stirling_gap_stack(b, 2);
-            let (value, [score_mu, score_eta], _) = DispersionRowStacks::beta(
-                yi,
-                &logit,
-                phi,
-                phi_stack,
-                a_stack,
-                b_stack,
-                [yi.ln(), (-yi).ln_1p()],
-            )
-            .order2();
+            let gaps = [phi, a, b].map(|x| gam_math::special::stirling_gap_stack(x, 2));
+            let log_responses = yi.ln() + (-yi).ln_1p();
+            let (value, [score_mu, score_eta], _) =
+                DispersionRowStacks::beta(yi, &logit, phi, gaps, log_responses).order2();
             let loglik = wi * value;
-            let curvature_a = a_stack.1[1];
-            let curvature_b = b_stack.1[1];
-            let curvature_phi = phi_stack.1[1];
+            let [curvature_phi, curvature_a, curvature_b] = gaps.map(|(_, derivatives)| derivatives[1]);
             let info_mu = phi * phi * (a.recip() + b.recip() - curvature_a - curvature_b);
             let info_phi = -(mu * mu * curvature_a + one_minus_mu * one_minus_mu * curvature_b
                 - curvature_phi);

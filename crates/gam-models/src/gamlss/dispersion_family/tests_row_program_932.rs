@@ -543,112 +543,26 @@ fn retired_surfaces(row: Row) -> [f64; 9] {
     ]
 }
 
-/// The row's stacks with every supplied derivative entry and every jet-multiplying
-/// value moved by one part per million: the smallest stack error the agreement
-/// band has to resolve.
+/// The row's stacks with every entry the surfaces read moved by one part per
+/// million: the smallest stack error the agreement band has to resolve. The Beta
+/// mean and second-shape gap stay, so its two shapes don't move alike.
 fn corrupted(mut stacks: DispersionRowStacks) -> DispersionRowStacks {
-    let bump = 1.0 + 1e-6;
+    let bump = |stack: &mut [f64]| stack.iter_mut().for_each(|entry| *entry *= 1.0 + 1e-6);
     match &mut stacks {
-        DispersionRowStacks::NegativeBinomial {
-            digamma_gap,
-            trigamma_gap,
-            tetragamma_gap,
-            neg_log_theta_share,
-            mu_share,
-            theta_share,
-            ..
-        } => {
-            *digamma_gap *= bump;
-            *trigamma_gap *= bump;
-            *tetragamma_gap *= bump;
-            *neg_log_theta_share *= bump;
-            *mu_share *= bump;
-            *theta_share *= bump;
+        DispersionRowStacks::NegativeBinomial { ln_gamma_gap, theta_gap, mu_gap, .. } => {
+            [ln_gamma_gap, theta_gap, mu_gap].map(|stack| bump(stack));
         }
-        DispersionRowStacks::Gamma {
-            response_fit,
-            response_excess,
-            response_ratio,
-            shape_gap_first,
-            shape_gap_second,
-            shape_gap_third,
-            ..
-        } => {
-            *response_fit *= bump;
-            *response_excess *= bump;
-            *response_ratio *= bump;
-            *shape_gap_first *= bump;
-            *shape_gap_second *= bump;
-            *shape_gap_third *= bump;
+        DispersionRowStacks::Gamma { response_fit, shape_gap, .. } => {
+            [response_fit, shape_gap].map(|stack| bump(stack));
         }
-        DispersionRowStacks::Beta {
-            mean_first,
-            mean_second,
-            mean_third,
-            divergence,
-            divergence_first,
-            divergence_second,
-            divergence_third,
-            precision_gap_first,
-            precision_gap_second,
-            precision_gap_third,
-            first_shape_gap_first,
-            first_shape_gap_second,
-            first_shape_gap_third,
-            ..
-        } => {
-            *mean_first *= bump;
-            *mean_second *= bump;
-            *mean_third *= bump;
-            *divergence *= bump;
-            *divergence_first *= bump;
-            *divergence_second *= bump;
-            *divergence_third *= bump;
-            *precision_gap_first *= bump;
-            *precision_gap_second *= bump;
-            *precision_gap_third *= bump;
-            *first_shape_gap_first *= bump;
-            *first_shape_gap_second *= bump;
-            *first_shape_gap_third *= bump;
+        DispersionRowStacks::Beta { mean, divergence, gaps: [precision, first, _], .. } => {
+            bump(&mut mean[1..]);
+            [divergence, precision, first].map(|stack| bump(stack));
         }
-        DispersionRowStacks::TweediePositive {
-            mean_term,
-            mean_first,
-            mean_second,
-            mean_third,
-            response_term,
-            response_first,
-            response_second,
-            response_third,
-            series_first,
-            series_second,
-            series_third,
-            ..
-        } => {
-            *mean_term *= bump;
-            *mean_first *= bump;
-            *mean_second *= bump;
-            *mean_third *= bump;
-            *response_term *= bump;
-            *response_first *= bump;
-            *response_second *= bump;
-            *response_third *= bump;
-            *series_first *= bump;
-            *series_second *= bump;
-            *series_third *= bump;
+        DispersionRowStacks::TweediePositive { mean_term, response_term, log_series, .. } => {
+            [mean_term, response_term, log_series].map(|stack| bump(stack));
         }
-        DispersionRowStacks::TweedieZero {
-            mean_term,
-            mean_first,
-            mean_second,
-            mean_third,
-            ..
-        } => {
-            *mean_term *= bump;
-            *mean_first *= bump;
-            *mean_second *= bump;
-            *mean_third *= bump;
-        }
+        DispersionRowStacks::TweedieZero { mean_term, .. } => bump(mean_term),
     }
     stacks
 }
@@ -662,51 +576,26 @@ fn with_values(mut stacks: DispersionRowStacks, row: Row) -> DispersionRowStacks
             count,
             ln_gamma_count,
             ln_gamma_gap,
-            neg_log_mu_share,
+            mu_gap,
             ..
         } => {
             *ln_gamma_count = ln_gamma(*count + 1.0);
-            *ln_gamma_gap = gam_math::special::ln_gamma_shift_gap(*theta, *count);
-            *neg_log_mu_share = -log_positive_share(row.eta_mu.exp(), *theta);
+            ln_gamma_gap[0] = gam_math::special::ln_gamma_shift_gap(*theta, *count);
+            mu_gap[0] = -log_positive_share(row.eta_mu.exp(), *theta);
         }
-        DispersionRowStacks::Gamma {
-            shape,
-            log_response,
-            shape_gap,
-            ..
-        } => {
-            *log_response = row.y.ln();
-            *shape_gap = stirling_gap(*shape);
+        DispersionRowStacks::Gamma { log_response, .. } => *log_response = row.y.ln(),
+        DispersionRowStacks::Beta { log_responses, .. } => {
+            *log_responses = row.y.ln() + (-row.y).ln_1p();
         }
-        DispersionRowStacks::Beta {
-            precision,
-            mean,
-            log_response,
-            log_complement,
-            precision_gap,
-            first_shape_gap,
-            second_shape_gap,
-            ..
-        } => {
-            *log_response = row.y.ln();
-            *log_complement = (-row.y).ln_1p();
-            *precision_gap = stirling_gap(*precision);
-            *first_shape_gap = stirling_gap(*mean * *precision);
-            *second_shape_gap = stirling_gap((1.0 - *mean) * *precision);
-        }
-        DispersionRowStacks::TweediePositive {
-            series_value,
-            log_normalizer,
-            ..
-        } => {
+        DispersionRowStacks::TweediePositive { log_series, log_response, .. } => {
             // A Tweedie stack comes only from a Tweedie row; any other kind poisons
             // the value channel instead of passing silently.
             let power = match row.kind {
                 DispersionFamilyKind::Tweedie { p } => p,
                 _ => f64::NAN,
             };
-            *series_value = tweedie_series(row.y, power, row.eta_d).log_series;
-            *log_normalizer = -row.y.ln();
+            log_series[0] = tweedie_series(row.y, power, row.eta_d).log_series;
+            *log_response = row.y.ln();
         }
         DispersionRowStacks::TweedieZero { .. } => {}
     }

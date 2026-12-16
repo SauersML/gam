@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use syn::parse::{Parse, ParseStream};
 use syn::{
     BinOp, Expr, ExprBinary, ExprCall, ExprGroup, ExprLit, ExprParen, ExprPath, ExprUnary, Lit,
-    Path, Result, Token, UnOp, Visibility, braced, bracketed, parenthesized,
+    Path, Result, Token, UnOp, Visibility, braced, bracketed, parenthesized, parse_quote,
 };
 
 struct Leaf {
@@ -186,14 +186,29 @@ impl EmissionSurfaces {
     }
 }
 
+/// What a declared constant is.
+enum Role {
+    Scalar,
+    /// `name: sign`, a value in `{-1, +1}`: its square is one, so a composition
+    /// on `scale(x, s)` reads `f''` unscaled.
+    Sign,
+    /// `name: stack`, the derivative stack `compose(name, x)` applies: one array
+    /// parameter whose entries are the scalars `name_0`, `name_1`, ….
+    Stack,
+}
+
+/// A leaf a `compose` can name, with the entries it reads when the call lists
+/// none of its own.
+struct LeafReference {
+    index: usize,
+    entries: Vec<Ident>,
+}
+
 pub(crate) struct Input {
     visibility: Visibility,
     name: Ident,
     primaries: Vec<Ident>,
-    constants: Vec<Ident>,
-    /// Constants declared `name: sign`: a value in `{-1, +1}`, so its square
-    /// is one and a composition on `scale(x, s)` reads `f''` unscaled.
-    signs: Vec<Ident>,
+    constants: Vec<(Ident, Role)>,
     emissions: EmissionSurfaces,
     leaves: Vec<Leaf>,
     witnesses: Vec<Ident>,
@@ -218,23 +233,27 @@ impl Parse for Input {
             }
         }
         let mut constants = Vec::new();
-        let mut signs = Vec::new();
         if arguments.peek(Token![;]) {
             arguments.parse::<Token![;]>()?;
             while !arguments.is_empty() {
                 let constant = arguments.parse::<Ident>()?;
+                let mut role = Role::Scalar;
                 if arguments.peek(Token![:]) {
                     arguments.parse::<Token![:]>()?;
-                    let role = arguments.parse::<Ident>()?;
-                    if role != "sign" {
-                        return Err(syn::Error::new_spanned(
-                            role,
-                            "row_program constant roles: `sign` (a value in {-1, +1})",
-                        ));
-                    }
-                    signs.push(constant.clone());
+                    let word = arguments.parse::<Ident>()?;
+                    role = match word.to_string().as_str() {
+                        "sign" => Role::Sign,
+                        "stack" => Role::Stack,
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                word,
+                                "row_program constant roles: `sign` (a value in {-1, +1}) and \
+                                 `stack` (a supplied derivative stack)",
+                            ));
+                        }
+                    };
                 }
-                constants.push(constant);
+                constants.push((constant, role));
                 if arguments.peek(Token![,]) {
                     arguments.parse::<Token![,]>()?;
                 } else {
@@ -396,7 +415,6 @@ impl Parse for Input {
             name,
             primaries,
             constants,
-            signs,
             emissions,
             leaves,
             witnesses,
@@ -513,7 +531,7 @@ fn parse_program_expr(
     expression: &Expr,
     bindings: &HashSet<String>,
     constants: &HashSet<String>,
-    leaves: &HashMap<String, usize>,
+    leaves: &HashMap<String, LeafReference>,
 ) -> Result<ProgramExpr> {
     match expression {
         Expr::Path(path) => {
@@ -567,15 +585,12 @@ fn parse_program_expr(
                         ));
                     };
                     let leaf_ident = path_ident(leaf_path)?;
-                    let leaf = leaves
-                        .get(&leaf_ident.to_string())
-                        .copied()
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(
-                                leaf_ident,
-                                format!("unknown row_program leaf `{leaf_ident}`"),
-                            )
-                        })?;
+                    let leaf = leaves.get(&leaf_ident.to_string()).ok_or_else(|| {
+                        syn::Error::new_spanned(
+                            leaf_ident,
+                            format!("unknown row_program leaf `{leaf_ident}`"),
+                        )
+                    })?;
                     let Expr::Path(value_path) = arguments[1] else {
                         return Err(syn::Error::new_spanned(
                             arguments[1],
@@ -594,8 +609,12 @@ fn parse_program_expr(
                         validate_scalar(argument, constants)?;
                         scalar_arguments.push((*argument).clone());
                     }
+                    if scalar_arguments.is_empty() {
+                        let entries = leaf.entries.iter();
+                        scalar_arguments = entries.map(|entry| parse_quote!(#entry)).collect();
+                    }
                     Ok(ProgramExpr::Compose {
-                        leaf,
+                        leaf: leaf.index,
                         value,
                         arguments: scalar_arguments,
                         information: operation == "information",
@@ -4836,13 +4855,42 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         visibility,
         name,
         primaries,
-        constants,
-        signs,
+        constants: declared,
         emissions,
-        leaves,
+        mut leaves,
         witnesses,
         body,
     } = input;
+
+    // The fifth derivative reads one more entry of every stack.
+    let depth = if emissions.fifth || emissions.fifth_contracted { 6 } else { 5 };
+    let mut constants = Vec::new();
+    let mut constant_parameters = Vec::new();
+    let mut parameter_scalars = Vec::new();
+    let mut sign_names = HashSet::new();
+    let mut stacks = HashMap::new();
+    for (constant, role) in declared {
+        if matches!(role, Role::Stack) {
+            let entries: Vec<Ident> = (0..depth)
+                .map(|entry| format_ident!("{constant}_{entry}"))
+                .collect();
+            constant_parameters.push(quote!([#(#entries),*]: [f64; #depth]));
+            constants.extend(entries.iter().cloned());
+            parameter_scalars.push(entries[0].to_string());
+            stacks.insert(constant.to_string(), entries);
+            leaves.push(Leaf {
+                alias: constant,
+                kind: LeafKind::Supplied,
+            });
+            continue;
+        }
+        if matches!(role, Role::Sign) {
+            sign_names.insert(constant.to_string());
+        }
+        constant_parameters.push(quote!(#constant: f64));
+        parameter_scalars.push(constant.to_string());
+        constants.push(constant);
+    }
 
     let mut all_names = HashSet::new();
     for name in primaries.iter().chain(constants.iter()) {
@@ -4857,13 +4905,11 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         .iter()
         .map(ToString::to_string)
         .collect::<HashSet<_>>();
-    let sign_names = signs
-        .iter()
-        .map(ToString::to_string)
-        .collect::<HashSet<_>>();
     let mut leaf_indices = HashMap::new();
     for (index, leaf) in leaves.iter().enumerate() {
-        if leaf_indices.insert(leaf.alias.to_string(), index).is_some() {
+        let alias = leaf.alias.to_string();
+        let entries = stacks.remove(&alias).unwrap_or_default();
+        if leaf_indices.insert(alias, LeafReference { index, entries }).is_some() {
             return Err(syn::Error::new_spanned(
                 &leaf.alias,
                 "row_program leaf aliases must be unique",
@@ -4993,7 +5039,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 S: ::gam_math::jet_scalar::JetScalar<__ROW_PROGRAM_DERIVATIVE_DIMENSION>,
             >(
                 #(#primaries: &S,)*
-                #(#constants: f64),*
+                #(#constant_parameters),*
             ) -> (S, [f64; #witness_count]) {
                 #(#rust_statements)*
                 let emitted_row_program_value = #rust_result;
@@ -5039,7 +5085,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #runtime_name<'arena, S: ::gam_math::jet_scalar::RuntimeJetScalar<'arena>>(
                 #(#primaries: &S,)*
-                #(#constants: f64,)*
+                #(#constant_parameters,)*
                 __row_program_dimension: usize,
                 __row_program_workspace: &'arena S::Workspace,
             ) -> (S, [f64; #witness_count]) {
@@ -5069,7 +5115,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #order2_name(
                 #(#order2_primaries: f64,)*
-                #(#constants: f64),*
+                #(#constant_parameters),*
             ) -> (
                 f64,
                 [f64; #dimension],
@@ -5107,7 +5153,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #third_name(
                 #(#third_primaries: f64,)*
-                #(#constants: f64,)*
+                #(#constant_parameters,)*
                 direction_u: &[f64; #dimension],
             ) -> [[f64; #dimension]; #dimension] #third_body
         }
@@ -5141,7 +5187,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #fourth_name(
                 #(#fourth_primaries: f64,)*
-                #(#constants: f64,)*
+                #(#constant_parameters,)*
                 direction_u: &[f64; #dimension],
                 direction_v: &[f64; #dimension],
             ) -> [[f64; #dimension]; #dimension] #fourth_body
@@ -5165,7 +5211,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #fifth_name(
                 #(#fifth_primaries: f64,)*
-                #(#constants: f64),*
+                #(#constant_parameters),*
             ) -> [[[[[f64; #dimension]; #dimension]; #dimension]; #dimension]; #dimension]
                 #fifth_body
         }
@@ -5193,7 +5239,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #fifth_name(
                 #(#fifth_primaries: f64,)*
-                #(#constants: f64,)*
+                #(#constant_parameters,)*
                 direction_u: &[f64; #dimension],
                 direction_v: &[f64; #dimension],
                 direction_w: &[f64; #dimension],
@@ -5228,13 +5274,13 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             #[inline(always)]
             #visibility fn #third_full_name(
                 #(#third_full_primaries: f64,)*
-                #(#constants: f64),*
+                #(#constant_parameters),*
             ) -> [[[f64; #dimension]; #dimension]; #dimension] #third_full_body
 
             #[inline(always)]
             #visibility fn #fourth_full_name(
                 #(#fourth_full_primaries: f64,)*
-                #(#constants: f64),*
+                #(#constant_parameters),*
             ) -> [[[[f64; #dimension]; #dimension]; #dimension]; #dimension]
                 #fourth_full_body
         }
@@ -5289,14 +5335,17 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             .collect::<Vec<_>>();
         let scalar_witness_primaries =
             primary_parameters(&scalar_witness_dependent, &scalar_witness_body);
-        let scalar_witness_constants = constants
+        // A composition reads its whole stack, so the first entry speaks for it.
+        let scalar_witness_constants = constant_parameters
             .iter()
-            .filter(|constant| scalar_witness_scalar_dependencies.contains(&constant.to_string()));
+            .zip(&parameter_scalars)
+            .filter(|(_, scalar)| scalar_witness_scalar_dependencies.contains(*scalar))
+            .map(|(parameter, _)| parameter);
         quote! {
             #[inline(always)]
             #visibility fn #scalar_witness_name(
                 #(#scalar_witness_primaries: f64,)*
-                #(#scalar_witness_constants: f64),*
+                #(#scalar_witness_constants),*
             ) -> [f64; #witness_count] {
                 #scalar_witness_body
             }
@@ -6008,6 +6057,62 @@ mod tests {
         .expect("parse row program");
         let error = expand(short).expect_err("a two-entry supplied stack is refused");
         assert!(error.to_string().contains("five or six entries"), "{error}");
+    }
+
+    /// A constant declared `: stack` is one array parameter and otherwise the
+    /// five entries of a supplied leaf (#932).
+    #[test]
+    fn a_declared_stack_is_a_supplied_leaf_in_one_parameter() {
+        let program = |constants: TokenStream2, leaves: TokenStream2, compose: TokenStream2| {
+            quote! {
+                fn given(x, y; #constants)
+                emit [generic, runtime, order2, third, fourth, full, witnesses, cuda];
+                leaves { #leaves }
+                witnesses [out];
+                {
+                    let product = mul(x, y);
+                    let out = #compose;
+                    return scale(out, weight);
+                }
+            }
+        };
+        let declared = program(
+            quote!(weight, link: stack),
+            quote!(),
+            quote!(compose(link, product)),
+        );
+        let spelled = program(
+            quote!(weight, link_0, link_1, link_2, link_3, link_4),
+            quote!(link => supplied),
+            quote!(compose(link, product, link_0, link_1, link_2, link_3, link_4)),
+        );
+        let expansion = |program: TokenStream2| {
+            let input = syn::parse2::<Input>(program).expect("parse row program");
+            expand(input).expect("expand row program").to_string()
+        };
+        let scalars = quote!(link_0: f64, link_1: f64, link_2: f64, link_3: f64, link_4: f64);
+        let array = quote!([link_0, link_1, link_2, link_3, link_4]: [f64; 5usize]);
+        let declared = expansion(declared);
+        assert_eq!(declared.matches(&array.to_string()).count(), 8, "{declared}");
+        assert_eq!(
+            declared.replace(&array.to_string(), &scalars.to_string()),
+            expansion(spelled)
+        );
+        // The fifth derivative reads a sixth entry.
+        let fifth = emitted_function(
+            quote! {
+                fn given(x, y; link: stack)
+                emit [fifth];
+                leaves {}
+                witnesses [];
+                {
+                    let product = mul(x, y);
+                    return compose(link, product);
+                }
+            },
+            "given_fifth_full",
+        );
+        assert!(fifth.contains("link_5] : [f64 ; 6usize]"), "{fifth}");
     }
 
     /// An information keeps `f(q)·q_a·q_b` apart from a composition's `f·q_ab`,

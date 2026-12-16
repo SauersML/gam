@@ -2674,6 +2674,10 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// writes it. The generic and directional surfaces need no such knowledge
 /// (`s·s` is exactly one in floating point), so every surface still agrees.
 ///
+/// A constant declared `name: stack` is a whole supplied stack: one `[f64; 5]`
+/// parameter (`[f64; 6]` with a fifth-order surface), its own leaf in
+/// `compose(name, x)`, and readable by entry as the scalars `name_0`, `name_1`, ….
+///
 /// `information(leaf, q, ...)` returns the expected information `f(q)·q_a·q_b`
 /// whose weight's stack `(f, f′, …)` is the leaf's. It is not the Hessian of a
 /// scalar, so it has no value, no gradient and no generic surface: `order2`
