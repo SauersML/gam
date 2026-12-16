@@ -1412,15 +1412,17 @@ impl BlockwisePenalty {
         }
     }
 
-    /// Attach the energy factor `A` of this accumulated penalty, `AᵀA = local`.
+    /// The block of a smooth's realized penalty, with the factor of this same matrix.
     ///
-    /// `None` leaves the hint alone, so a block whose factory has no factor
-    /// keeps whatever closed-form hint it already carries.
-    pub(crate) fn with_energy_factor(mut self, factor: Option<Array2<f64>>) -> Self {
-        if let Some(factor) = factor {
-            self.structure_hint = Some(PenaltyStructureHint::EnergyFactor(factor));
+    /// A trial of a length-scale search replaces the whole block through this. The solver takes
+    /// the rank and the root of a penalty from its factor, so a factor left over from another
+    /// length scale would be priced in place of the new matrix.
+    pub fn from_active(col_range: Range<usize>, active: &ActivePenalty) -> Self {
+        let factor = active.info.energy_factor.clone();
+        Self {
+            structure_hint: factor.map(PenaltyStructureHint::EnergyFactor),
+            ..Self::new(col_range, active.matrix.clone())
         }
-        self
     }
 
     pub fn ridge(col_range: Range<usize>, scale: f64) -> Self {

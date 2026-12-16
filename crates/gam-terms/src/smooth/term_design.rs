@@ -234,10 +234,9 @@ fn build_planned_term_collection(
     let smooth_start = p_intercept + p_lin + p_rand;
     for term in &smooth.terms {
         let columns = smooth_start + term.coeff_range.start..smooth_start + term.coeff_range.end;
-        for ActivePenalty { matrix, nullity, info, .. } in &term.active_penalties {
-            let penalty = BlockwisePenalty::new(columns.clone(), matrix.clone())
-                .with_energy_factor(info.energy_factor.clone());
-            own(penalty, *nullity, Some(term.name.clone()), info.clone());
+        for active in &term.active_penalties {
+            let penalty = BlockwisePenalty::from_active(columns.clone(), active);
+            own(penalty, active.nullity, Some(term.name.clone()), active.info.clone());
         }
     }
 

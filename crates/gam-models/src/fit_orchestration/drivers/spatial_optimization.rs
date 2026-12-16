@@ -3981,7 +3981,8 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
 
         self.design.smooth.term_designs[term_idx] = design_local;
         for (penalty_idx, active) in penalty_range.zip(&active_penalties) {
-            self.design.penalties[penalty_idx].local.assign(&active.matrix);
+            let block = &mut self.design.penalties[penalty_idx];
+            *block = gam_terms::smooth::BlockwisePenalty::from_active(block.col_range.clone(), active);
             self.design.nullspace_dims[penalty_idx] = active.nullity;
             self.design.penaltyinfo[penalty_idx].penalty = active.info.clone();
         }
