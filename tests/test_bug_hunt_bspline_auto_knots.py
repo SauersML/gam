@@ -128,12 +128,3 @@ def test_periodic_auto_knot_is_partition_of_unity() -> None:
     basis = gamfit.basis.bspline_basis(t, knots=8, degree=3, periodic=True)
     assert np.all(np.isfinite(basis))
     np.testing.assert_allclose(basis.sum(axis=1), 1.0, atol=1e-12)
-
-
-def test_reml_positions_auto_knot_path_runs() -> None:
-    """The REML positions entrypoint was silently broken the same way (#459)."""
-    rng = np.random.default_rng(0)
-    t = np.sort(rng.uniform(0.0, 1.0, 80))
-    y = np.sin(2.0 * np.pi * t) + 0.05 * rng.standard_normal(80)
-    out = gamfit.reml.gaussian_reml_fit_positions(t, y.reshape(-1, 1))
-    assert "coefficients" in out or "fitted" in out or "basis_kind" in out

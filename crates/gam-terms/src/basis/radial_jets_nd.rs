@@ -289,8 +289,7 @@ pub(crate) fn radial_basis_cartesian_derivative(
 /// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}` (see
 /// `crate::latent::LatentCoordValues::design_gradient_wrt_t`).
 ///
-/// `length_scale = None` selects the scale-free pure-Duchon spectrum
-/// (matches `gam_pyffi::position_basis_derivative` for the 1-D case).
+/// `length_scale = None` selects the scale-free pure-Duchon spectrum.
 ///
 /// Thin adapter over `duchon_radial_jets_nd`.
 pub fn duchon_radial_first_derivative_nd(

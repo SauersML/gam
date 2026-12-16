@@ -866,8 +866,8 @@ fn apply_bspline_1d(
         }
         let knots = parse_f64_vec(knots_val, "knots", symbol)?;
         // With `periodic=True` the array is the cyclic grid the evaluator reads
-        // (`BSpline.evaluate`, `resolve_position_basis`): one period from its
-        // first to its last point, one cyclic control per interval.
+        // (`BSpline.evaluate`): one period from its first to its last point, one
+        // cyclic control per interval.
         if descriptor_bool(descriptor, "periodic", symbol)? == Some(true) {
             let (start, end, num_basis) = cyclic_grid_domain(&knots, symbol)?;
             spec.knotspec = BSplineKnotSpec::PeriodicUniform {

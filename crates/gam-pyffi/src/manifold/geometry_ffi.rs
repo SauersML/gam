@@ -649,7 +649,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(compare_models, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_backward, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_formula_table, module)?)?;
     module.add_function(wrap_pyfunction!(fit_response_geometry_table, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_summary, module)?)?;
@@ -671,19 +670,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_batched, module)?)?;
     module.add_function(wrap_pyfunction!(
         gaussian_reml_fit_batched_backward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_positions, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_positions_backward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_positions_batched,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_positions_batched_backward,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent, module)?)?;

@@ -1,8 +1,7 @@
 /// Backward pass: compute `grad_t` and the standard REML adjoint
 /// gradients at the current latent `t`.
 ///
-/// The construction mirrors `gaussian_reml_fit_positions_backward`:
-/// the inner adjoint produces `grad_x` (= ∂L/∂Φ); we then contract
+/// The inner adjoint produces `grad_x` (= ∂L/∂Φ); we then contract
 /// against the N-D radial derivative jet to obtain
 /// `grad_t ∈ ℝ^{n_obs × latent_dim}`.
 ///
