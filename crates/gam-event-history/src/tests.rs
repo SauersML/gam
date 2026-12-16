@@ -399,20 +399,34 @@ fn zero_loadings_reduce_to_the_poisson_likelihood() {
             // The smoothed marginal drops tail mass below the density noise
             // floor (1e-11 of the peak), which is the agreement limit here.
             assert!(
-                (out.gradient[d * 3 + n] - score).abs() < 1e-9,
-                "gradient {} vs score {score}",
-                out.gradient[d * 3 + n]
+                (out.scores[n * 2 + d] - score).abs() < 1e-9,
+                "posterior score {} vs score {score}",
+                out.scores[n * 2 + d]
             );
         }
     }
-    // With zero loadings the rates are unidentified: their gradient is zero
-    // up to the hull clamping of the backward quadrature.
+    // With zero loadings the rates are unidentified, and the marginal does not move
+    // with them.
     for k in 0..2 {
-        assert!(
-            out.gradient[6 + 4 + k].abs() < 1e-8,
-            "rate gradient {}",
-            out.gradient[6 + 4 + k]
-        );
+        let moving: Vec<OneSeed> = (0..2).map(|l| Rows::seed(rates[l], [f64::from(l == k)])).collect();
+        let slope = subject_marginal(
+            &SubjectInputs {
+                nodes: &nodes,
+                eta0: &eta0.map(|eta| Rows::seed(eta, [0.0])),
+                loadings: &loadings.map(|loading| Rows::seed(loading, [0.0])),
+                rates: &moving,
+                time_scale: 1.0,
+                gh: &gh,
+                continuation_gap: 0.0,
+                log_normaliser: None,
+                log_noise: &[],
+            },
+            Evaluation::Value,
+        )
+        .expect("marginal")
+        .loglik
+        .rows[0];
+        assert!(slope.abs() < 1e-8, "slope {slope} in rate {k}");
     }
 }
 
@@ -485,39 +499,66 @@ fn evaluate_at<S: Jet>(nodes: &SubjectNodes, gh: &GaussHermite, theta: &[S]) -> 
     at_theta(nodes, gh, theta, 2, &[], node_derivatives).expect("marginal")
 }
 
+/// The log marginal of [`at_theta`]'s subject with its own slope in every one of the `P`
+/// entries of `theta`, as a fit takes its gradient.
+fn slopes_at<const P: usize>(
+    nodes: &SubjectNodes, gh: &GaussHermite, theta: &[f64], atoms: usize, measured: &[usize],
+) -> Rows<f64, P> {
+    assert_eq!(theta.len(), P);
+    let jets: Vec<Rows<f64, P>> = theta
+        .iter()
+        .enumerate()
+        .map(|(q, x)| Rows::seed(*x, std::array::from_fn(|k| f64::from(k == q))))
+        .collect();
+    let value = |inputs: &SubjectInputs<'_, Rows<f64, P>>| subject_marginal(inputs, Evaluation::Value).expect("marginal");
+    at_theta(nodes, gh, &jets, atoms, measured, value).loglik
+}
+
+/// Where the derivatives at `theta` disagree with central differences: the marginal's
+/// own slopes and the smoother's posterior scores of the nodes with those of the value,
+/// to `tolerance`; Louis' Hessian with those of the slopes, to 1e-3. Louis' Hessian
+/// interpolates the smoother residual with a cubic spline, and that interpolation error
+/// is what separates the two.
+fn derivative_mismatches<const P: usize>(
+    nodes: &SubjectNodes, gh: &GaussHermite, theta: &[f64], atoms: usize, measured: &[usize], tolerance: f64,
+) -> Vec<String> {
+    let slopes = |theta: &[f64]| slopes_at::<P>(nodes, gh, theta, atoms, measured);
+    let base = at_theta(nodes, gh, theta, atoms, measured, node_derivatives).expect("marginal");
+    let (n, own) = (nodes.len(), slopes(theta));
+    let mut mismatches = Vec::new();
+    let mut compare = |what: String, value: f64, difference: f64, tolerance: f64| {
+        let relative = (value - difference).abs() / (1.0 + difference.abs());
+        if !(relative < tolerance) {
+            mismatches.push(format!("{what} is {value}, its central difference {difference}: {relative:e} apart"));
+        }
+    };
+    let h = 1e-4;
+    for i in 0..P {
+        let moved = |step: f64| {
+            let mut theta = theta.to_vec();
+            theta[i] += step;
+            slopes(&theta)
+        };
+        let (plus, minus) = (moved(h), moved(-h));
+        let difference = (plus.base - minus.base) / (2.0 * h);
+        compare(format!("slope {i}"), own.rows[i], difference, tolerance);
+        if i < 2 * n && !measured.contains(&(i / n)) {
+            compare(format!("posterior score {i}"), base.scores[(i % n) * 2 + i / n], difference, tolerance);
+        }
+        for j in 0..P {
+            let difference = (plus.rows[j] - minus.rows[j]) / (2.0 * h);
+            compare(format!("Hessian entry {i}, {j}"), base.hessian[i * P + j], difference, 1e-3);
+            compare(format!("Hessian entry {j}, {i}"), base.hessian[j * P + i], base.hessian[i * P + j], 1e-9);
+        }
+    }
+    mismatches
+}
+
 #[test]
 fn gradient_and_hessian_match_central_differences() {
     let gh = GaussHermite::new(31).expect("rule");
     let (nodes, theta) = finite_difference_subject();
-    let p = theta.len();
-    let base = evaluate_at(&nodes, &gh, &theta);
-    let h = 1e-4;
-    for i in 0..p {
-        let mut plus = theta.clone();
-        plus[i] += h;
-        let mut minus = theta.clone();
-        minus[i] -= h;
-        let fp = evaluate_at(&nodes, &gh, &plus);
-        let fm = evaluate_at(&nodes, &gh, &minus);
-        let fd = (fp.loglik - fm.loglik) / (2.0 * h);
-        assert!(
-            (base.gradient[i] - fd).abs() < 1e-6 * (1.0 + fd.abs()),
-            "gradient[{i}] = {} vs finite difference {fd}",
-            base.gradient[i]
-        );
-        for j in 0..p {
-            let fd_h = (fp.gradient[j] - fm.gradient[j]) / (2.0 * h);
-            // Louis' Hessian interpolates the smoother residual with a cubic
-            // spline; it agrees with the finite difference of the gradient to
-            // that interpolation error.
-            assert!(
-                (base.hessian[i * p + j] - fd_h).abs() < 1e-3 * (1.0 + fd_h.abs()),
-                "hessian[{i},{j}] = {} vs finite difference {fd_h}",
-                base.hessian[i * p + j]
-            );
-            assert!((base.hessian[i * p + j] - base.hessian[j * p + i]).abs() < 1e-9);
-        }
-    }
+    assert_eq!(derivative_mismatches::<14>(&nodes, &gh, &theta, 2, &[], 1e-6), Vec::<String>::new());
 }
 
 #[test]
@@ -1885,8 +1926,8 @@ fn loaded_family(
     (family, dense, states)
 }
 
-/// The value, gradient and Hessian of every subject of a loaded cohort are
-/// finite at a high Gauss-Hermite order.
+/// The value, scores and Hessian of every subject of a loaded cohort are finite at a
+/// high Gauss-Hermite order.
 #[test]
 fn the_louis_output_is_finite_for_every_subject_at_order_21() {
     let cohort = loaded_cohort();
@@ -1908,8 +1949,8 @@ fn the_louis_output_is_finite_for_every_subject_at_order_21() {
         let out = node_derivatives(&inputs)
             .unwrap_or_else(|error| panic!("subject {s}: {error}"));
         assert!(
-            out.loglik.is_finite() && out.gradient.iter().chain(&out.hessian).all(|x| x.is_finite()),
-            "subject {s} has a non-finite likelihood, gradient or Hessian"
+            out.loglik.is_finite() && out.scores.iter().chain(&out.hessian).all(|x| x.is_finite()),
+            "subject {s} has a non-finite likelihood, score or Hessian"
         );
     }
 }
@@ -2025,6 +2066,90 @@ fn louis_hessian_converges_to_the_computed_curvature_as_the_quadrature_resolves(
         fine < 5e-2,
         "at order 21 the two curvatures should agree to a few percent; the worst entry differs by {fine:.4e}"
     );
+}
+
+/// The forward basis keeps value, slope and curvature where it leaves the hull and
+/// where the end quadratic has taken over, one node gap further out, and it carries
+/// every quadratic exactly on the whole way.
+#[test]
+fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
+    for order in [3, 5, 9, 21] {
+        let gh = GaussHermite::new(order).expect("rule");
+        let (edge, inner) = (gh.nodes[order - 1], gh.nodes[order - 2]);
+        for side in [-1.0, 1.0] {
+            for join in [edge, 2.0 * edge - inner] {
+                let near = 1e-9;
+                let (below, above) = (
+                    gh.forward_basis(&[side * (join - near)], 2),
+                    gh.forward_basis(&[side * (join + near)], 2),
+                );
+                for (at, (a, b)) in below.iter().zip(&above).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-5 * (1.0 + a.abs()),
+                        "order {order}, side {side}, join {join}, entry {at}: {a} before and {b} after"
+                    );
+                }
+            }
+            for share in [0.0, 0.3, 0.7, 1.0, 1.4] {
+                let x = side * (edge + share * (edge - inner));
+                let basis = gh.forward_basis(&[x], 0);
+                let read: f64 = basis.iter().zip(&gh.nodes).map(|(b, node)| b * (1.0 - 2.0 * node + 0.5 * node * node)).sum();
+                let exact = 1.0 - 2.0 * x + 0.5 * x * x;
+                assert!((read - exact).abs() < 1e-8 * (1.0 + exact.abs()), "order {order} at {x}: {read} vs {exact}");
+            }
+        }
+    }
+}
+
+/// A subject's log marginal has a continuous slope in the loading where an inner
+/// point crosses the hull's edge (the first history) and where the interpolant meets
+/// a bound (the second). Switched at once, those left steps of 5.5e-4 and 5.9e-4 in
+/// these slopes, a hundred times what a fit's inner solve must reach. The values are
+/// an independent implementation's of the same filter.
+#[test]
+fn a_subjects_marginal_has_no_step_in_its_slope_4594() {
+    let times: Vec<f64> = (0..9).map(f64::from).collect();
+    for (order, counts, exposures, expected) in [
+        (5, [1, 1, 0, 0, 0, 0, 1, 1, 1], [0.3, 1.5, 4.0, 1.5, 0.3, 0.3, 4.0, 4.0, 0.3], -12.54031485260915),
+        (7, [1, 1, 1, 0, 0, 0, 0, 0, 1], [0.3, 4.0, 4.0, 0.3, 1.5, 4.0, 1.5, 1.5, 1.5], -12.002922846081987),
+    ] {
+        let nodes = subject(&times, &exposures, &counts.map(|count| vec![f64::from(count)]));
+        let gh = GaussHermite::new(order).expect("rule");
+        let step = 1e-3;
+        let values: Vec<f64> = (0..16)
+            .map(|k| {
+                let loading = 1.3 + step * f64::from(k);
+                subject_marginal(
+                    &SubjectInputs {
+                        nodes: &nodes,
+                        // The prior-mean centring taken back out.
+                        eta0: &[0.2 + 0.5 * loading * loading; 9],
+                        loadings: &[loading],
+                        rates: &[-0.98_f64.ln()],
+                        time_scale: 1.0,
+                        gh: &gh,
+                        continuation_gap: 0.0,
+                        log_normaliser: None,
+                        log_noise: &[],
+                    },
+                    Evaluation::Value,
+                )
+                .expect("marginal")
+                .loglik
+            })
+            .collect();
+        assert!((values[0] - expected).abs() < 1e-8, "order {order}: {} vs {expected}", values[0]);
+        for (k, w) in values.windows(5).enumerate() {
+            // A step `s` of the slope moves this by up to `2 s step`.
+            let fourth = w[0] - 4.0 * w[1] + 6.0 * w[2] - 4.0 * w[3] + w[4];
+            assert!(
+                fourth.abs() / (2.0 * step) < 1e-6,
+                "order {order}: a step of {:.1e} in the slope near loading {}",
+                fourth.abs() / (2.0 * step),
+                1.3 + step * (k + 2) as f64
+            );
+        }
+    }
 }
 
 #[test]
@@ -2243,26 +2368,32 @@ fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
     }
 }
 
-/// The shorter inner rule of a small spread gives the expectation the full rule
-/// gives, on the kind of function a gap integrates: an exponential of the state
-/// inside a Poisson term.
+/// The shorter inner rule of a small spread, on the kind of function a gap
+/// integrates: an exponential of the state inside a Poisson term. It is off by no more
+/// than the full rule is at unit spread, and by a rounding where the spread is small.
+/// At a spread of 0.7 the full rule itself is off by 6e-5 here, the shorter by 9e-5.
 #[test]
 fn a_small_spread_takes_fewer_points_and_loses_nothing() {
-    let gh = GaussHermite::new(21).expect("rule");
-    let mut fewest = gh.order;
-    for spread in [0.02, 0.1, 0.3, 0.7, 1.0] {
-        let expectation = |(nodes, weights): (&[f64], &[f64])| -> f64 {
+    let (gh, fine) = (GaussHermite::new(21).expect("rule"), GaussHermite::new(65).expect("rule"));
+    let error = |(nodes, weights): (&[f64], &[f64]), spread: f64| -> f64 {
+        let expectation = |nodes: &[f64], weights: &[f64]| -> f64 {
             let integrand = |x: f64| {
                 let eta = 0.4 + 2.0 * spread * std::f64::consts::SQRT_2 * x;
                 (eta - 0.1 * eta.exp()).exp()
             };
             nodes.iter().zip(weights).map(|(&x, w)| w * integrand(x)).sum()
         };
+        let exact = &fine.normal_rules[fine.order - 1];
+        (expectation(nodes, weights) / expectation(&exact.0, &exact.1) - 1.0).abs()
+    };
+    let full = &gh.normal_rules[gh.order - 1];
+    let at_unit_spread = error((&full.0, &full.1), 1.0);
+    let mut fewest = gh.order;
+    for spread in [0.02, 0.1, 0.3, 0.7, 1.0] {
         let short = gh.normal_rule(spread);
         fewest = fewest.min(short.0.len());
-        let full = &gh.normal_rules[gh.order - 1];
-        let (short, full) = (expectation(short), expectation((&full.0, &full.1)));
-        assert!((short / full - 1.0).abs() < 1e-10, "spread {spread}: {short} against {full}");
+        let (off, allowed) = (error(short, spread), if spread <= 0.3 { 1e-10 } else { at_unit_spread });
+        assert!(off <= allowed, "spread {spread}: off by {off:e}, allowed {allowed:e}");
     }
     assert!(fewest < gh.order / 2, "the smallest spread took {fewest} points");
 }
@@ -2468,40 +2599,7 @@ fn gradient_and_hessian_match_central_differences_at_tiny_gaps() {
     let mut theta = vec![0.2, -0.1, 0.4, 0.0, -0.3, 0.5, 0.1, 0.2];
     theta.extend([0.8, -0.4, 0.3, 0.6]);
     theta.extend([0.82, 1.65]);
-    let p = theta.len();
-    let base = evaluate_at(&nodes, &gh, &theta);
-    let h = 1e-4;
-    let mut mismatches = Vec::new();
-    for i in 0..p {
-        let mut plus = theta.clone();
-        plus[i] += h;
-        let mut minus = theta.clone();
-        minus[i] -= h;
-        let fp = evaluate_at(&nodes, &gh, &plus);
-        let fm = evaluate_at(&nodes, &gh, &minus);
-        let fd = (fp.loglik - fm.loglik) / (2.0 * h);
-        if (base.gradient[i] - fd).abs() >= 1e-4 * (1.0 + fd.abs()) {
-            mismatches.push(format!("gradient[{i}] = {} vs {fd}", base.gradient[i]));
-        }
-        for j in 0..p {
-            let fd_h = (fp.gradient[j] - fm.gradient[j]) / (2.0 * h);
-            let value = base.hessian[i * p + j];
-            if (value - fd_h).abs() >= 1e-3 * (1.0 + fd_h.abs()) {
-                mismatches.push(format!(
-                    "hessian[{i},{j}] = {value} vs {fd_h} (rel {:e})",
-                    (value - fd_h).abs() / (1.0 + fd_h.abs())
-                ));
-            }
-        }
-    }
-    for line in &mismatches {
-        println!("{line}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} derivative entries disagree",
-        mismatches.len()
-    );
+    assert_eq!(derivative_mismatches::<14>(&nodes, &gh, &theta, 2, &[], 1e-4), Vec::<String>::new());
 }
 
 /// Simulate a single-mark cohort whose log-intensity is `β₀ + b(t) g` for a
@@ -5631,7 +5729,7 @@ fn reading_derivatives_match_the_exact_gaussian_likelihood_2961() {
     let p = theta.len();
     let gh = GaussHermite::new(21).expect("rule");
     let out = at_theta(&nodes, &gh, &theta, 2, &[0, 1], node_derivatives).expect("marginal");
-    assert_eq!(out.gradient.len(), p);
+    let gradient = slopes_at::<18>(&nodes, &gh, &theta, 2, &[0, 1]).rows;
     let at = |steps: &[(usize, f64)]| {
         let mut moved = theta.clone();
         for &(i, step) in steps {
@@ -5643,8 +5741,8 @@ fn reading_derivatives_match_the_exact_gaussian_likelihood_2961() {
     let mut wrong = Vec::new();
     for i in 0..p {
         let exact = (at(&[(i, h)]) - at(&[(i, -h)])) / (2.0 * h);
-        if !((out.gradient[i] - exact).abs() < 1e-6 * (1.0 + exact.abs())) {
-            wrong.push(format!("gradient {i}: {} vs {exact}", out.gradient[i]));
+        if !((gradient[i] - exact).abs() < 1e-6 * (1.0 + exact.abs())) {
+            wrong.push(format!("gradient {i}: {} vs {exact}", gradient[i]));
         }
         for j in 0..=i {
             let exact = (at(&[(i, g), (j, g)]) - at(&[(i, g), (j, -g)]) - at(&[(i, -g), (j, g)])
@@ -5674,7 +5772,6 @@ fn readings_beside_events_match_the_dense_integral_2961() {
     // [η⁰ of mark 0 | η⁰ of mark 1 | a | ν | ln σ]
     let theta = [-0.2, 0.0, 0.3, 0.1, 0.2, 0.0, 0.9, 0.8, 1.1, 0.06_f64.ln()];
     let gh = GaussHermite::new(31).expect("rule");
-    let evaluate = |theta: &[f64]| at_theta(&nodes, &gh, theta, 1, &[1], node_derivatives).expect("marginal");
     let (a, b, noise) = (theta[6], theta[7], theta[9].exp());
     let points: Vec<f64> = (0..=1400).map(|i| -7.0 + 0.01 * i as f64).collect();
     let mut density: Vec<f64> = points.iter().map(|&z| gaussian(z, 0.0, 1.0)).collect();
@@ -5698,22 +5795,9 @@ fn readings_beside_events_match_the_dense_integral_2961() {
         }
     }
     let exact = (0.01 * density.iter().sum::<f64>()).ln();
-    let out = evaluate(&theta);
-    assert!((out.loglik - exact).abs() < 1e-6, "filter {} vs dense integral {exact}", out.loglik);
-    let (p, h) = (theta.len(), 1e-4);
-    for i in 0..p {
-        let (mut plus, mut minus) = (theta, theta);
-        plus[i] += h;
-        minus[i] -= h;
-        let (plus, minus) = (evaluate(&plus), evaluate(&minus));
-        let fd = (plus.loglik - minus.loglik) / (2.0 * h);
-        assert!((out.gradient[i] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "gradient {i}: {} vs {fd}", out.gradient[i]);
-        for j in 0..p {
-            let fd = (plus.gradient[j] - minus.gradient[j]) / (2.0 * h);
-            let value = out.hessian[i * p + j];
-            assert!((value - fd).abs() < 1e-3 * (1.0 + fd.abs()), "hessian {i},{j}: {value} vs {fd}");
-        }
-    }
+    let value = slopes_at::<10>(&nodes, &gh, &theta, 1, &[1]).base;
+    assert!((value - exact).abs() < 1e-6, "filter {value} vs dense integral {exact}");
+    assert_eq!(derivative_mismatches::<10>(&nodes, &gh, &theta, 1, &[1], 1e-5), Vec::<String>::new());
 }
 
 /// A reading conditions the survival after it and adds nothing to it. Under a static

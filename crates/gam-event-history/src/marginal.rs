@@ -198,13 +198,12 @@ pub(crate) struct Coefficients<'a, S> {
     pub normaliser_slopes: Option<&'a [S]>,
 }
 
-/// Marginal log-likelihood and its derivatives in [`Coefficients`]; the
-/// derivatives are empty when they were not requested.
+/// Marginal log-likelihood and what [`Evaluation::Derivatives`] adds to it, empty
+/// when not requested. The gradient is not among it: a fit takes the exact derivative
+/// of the computed value, from an evaluation in jets.
 pub(crate) struct SubjectOutput<S> {
     pub loglik: S,
-    /// The Fisher-identity gradient `E[∂L_c/∂θ | y]`.
-    pub gradient: Vec<S>,
-    /// Row-major `P × P` log-likelihood Hessian. Under a reference
+    /// Row-major `P × P` log-likelihood Hessian in [`Coefficients`]. Under a reference
     /// population's normaliser it lacks `−Σ_{n,d} E[s_{nd} | y] ∂²log M_{nd}`,
     /// which [`Self::scores`] and the reference law give.
     pub hessian: Vec<S>,
@@ -217,7 +216,7 @@ pub(crate) struct SubjectOutput<S> {
 pub(crate) enum Evaluation<'a, S> {
     /// The marginal log-likelihood alone.
     Value,
-    /// The log-likelihood with its Fisher gradient and Louis Hessian. Both
+    /// The log-likelihood with its node scores and Louis Hessian. Both
     /// read the backward smoother, whose every marginal is certified against
     /// `tolerance`, the relative accuracy the fit's quadrature is certified
     /// to (`super::family::EventHistorySpec::quadrature_tolerance`): the
@@ -1058,7 +1057,7 @@ pub(crate) fn subject_marginal<S: Jet>(
     let compensated = vec![true; marks];
     let Evaluation::Derivatives { tolerance, coefficients } = evaluation else {
         let (loglik, _) = filter_to_end(inputs, None, &compensated)?;
-        return Ok(SubjectOutput { loglik, gradient: Vec::new(), hessian: Vec::new(), scores: Vec::new() });
+        return Ok(SubjectOutput { loglik, hessian: Vec::new(), scores: Vec::new() });
     };
     let Coefficients { designs, charts, normaliser_slopes } = coefficients;
     let loading_start: usize = designs.iter().map(|design| design.ncols()).sum();
@@ -1431,7 +1430,7 @@ pub(crate) fn subject_marginal<S: Jet>(
             hessian[q * total + r] = value;
         }
     }
-    Ok(SubjectOutput { loglik, gradient: mean, hessian, scores })
+    Ok(SubjectOutput { loglik, hessian, scores })
 }
 
 /// What the backward pass yields: the grid every node's smoothed marginal
