@@ -59,7 +59,8 @@ const CLASS_P_VALUE: Tests = &[
 /// Uncertainties that are no field of a result struct listed here.
 const ELSEWHERE: Tests = &[
     "gaussian_exact_full_conformal_covers_under_misspecification_and_is_efficient",
-    "skovgaard_rstar_corrected_pvalue_is_calibrated_under_the_null",
+    "draws_for_nearly_separated_logits_are_calibrated",
+    "draws_for_sparse_counts_in_few_groups_are_calibrated",
 ];
 
 /// A field's name and the tests that measure it. The pattern has no `..`.
