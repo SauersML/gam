@@ -1,6 +1,6 @@
 //! Horizontal concatenation of design blocks.
 
-use crate::faer_ndarray::{fast_ab, fast_atb, fast_av};
+use crate::faer_ndarray::{fast_ab, fast_atb};
 use super::dense_design::DenseDesignMatrix;
 use super::design::DesignMatrix;
 use super::gram::{certify_signed_weights, weighted_crossprod_dense};
@@ -10,7 +10,6 @@ use super::operator::{
 };
 use super::random_effect::RandomEffectOperator;
 use super::sparse_design::SparseDesignMatrix;
-use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayViewMut2, Axis, s};
 use std::ops::Range;
@@ -585,41 +584,6 @@ impl LinearOperator for BlockDesignOperator {
             out.slice_mut(s![start..end]).assign(&block_diag);
         }
         Ok(out)
-    }
-
-    fn apply_weighted_normal(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-        vector: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-        ridge: f64,
-    ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.n,
-            "BlockDesignOperator::apply_weighted_normal weight length mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.total_cols,
-            "BlockDesignOperator::apply_weighted_normal vector length mismatch"
-        );
-        // Fused: X'W(Xβ) + Sβ + ridge·β
-        let weights = weights.view();
-        let xv = self.apply(vector);
-        let mut weighted = xv;
-        for i in 0..weighted.len() {
-            weighted[i] *= weights[i];
-        }
-        let mut out = self.apply_transpose(&weighted);
-        if let Some(pen) = penalty {
-            out += &fast_av(pen, vector);
-        }
-        if ridge > 0.0 {
-            // BLAS axpy: out += ridge * vector, no temporary allocation.
-            out.scaled_add(ridge, vector);
-        }
-        out
     }
 }
 

@@ -245,6 +245,26 @@ fn av_into(
     );
 }
 
+/// `out = Σ add_block(first row, rows)` over blocks of [`ATV_BLOCK_ROWS`] rows.
+fn sum_row_blocks(
+    a: &[f64],
+    out: &mut [f64],
+    add_block: impl Fn(usize, &[f64], &mut [f64]) + Sync,
+) {
+    let p = out.len();
+    let block = |(k, rows): (usize, &[f64])| {
+        let mut sum = vec![0.0; p];
+        add_block(k * ATV_BLOCK_ROWS, rows, &mut sum);
+        sum
+    };
+    let blocks: Vec<Vec<f64>> = if kernel_should_parallelize(a.len() / p, p) {
+        a.par_chunks(ATV_BLOCK_ROWS * p).enumerate().map(block).collect()
+    } else {
+        a.chunks(ATV_BLOCK_ROWS * p).enumerate().map(block).collect()
+    };
+    pairwise_sum_into(&blocks, out);
+}
+
 /// Pairwise sum of equal-length vectors into `out`.
 fn pairwise_sum_into(parts: &[Vec<f64>], out: &mut [f64]) {
     match parts {
@@ -344,17 +364,9 @@ pub(crate) fn fast_atv_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
         return;
     }
     if let (Some(a), Some(v), Some(out)) = (a.as_slice(), v.as_slice(), out.as_slice_mut()) {
-        let block = |(rows, v): (&[f64], &[f64])| {
-            let mut sum = vec![0.0; p];
-            add_weighted_rows(rows, v, &mut sum);
-            sum
-        };
-        let blocks: Vec<Vec<f64>> = if kernel_should_parallelize(n, p) {
-            a.par_chunks(ATV_BLOCK_ROWS * p).zip(v.par_chunks(ATV_BLOCK_ROWS)).map(block).collect()
-        } else {
-            a.chunks(ATV_BLOCK_ROWS * p).zip(v.chunks(ATV_BLOCK_ROWS)).map(block).collect()
-        };
-        pairwise_sum_into(&blocks, out);
+        sum_row_blocks(a, out, |start, rows, sum| {
+            add_weighted_rows(rows, &v[start..start + rows.len() / p], sum);
+        });
         return;
     }
     if !should_use_faer_matmul(p, 1, n) {
@@ -369,6 +381,35 @@ pub(crate) fn fast_atv_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
         1.0,
         matmul_parallelism(p, 1, n),
     );
+}
+
+/// Compute `Aᵀ·diag(w)·A·v`, in one pass over a row-major `A`: the words of
+/// [`fast_av`] followed by [`fast_atv`], without a vector as long as the rows.
+pub(crate) fn fast_normal_av(
+    a: &Array2<f64>,
+    w: ArrayView1<'_, f64>,
+    v: &Array1<f64>,
+) -> Array1<f64> {
+    assert_eq!(w.len(), a.nrows(), "one weight per row");
+    assert_eq!(v.len(), a.ncols(), "vector length must match A cols");
+    let (Some(rows), Some(w), Some(v_slice)) = (a.as_slice(), w.as_slice(), v.as_slice()) else {
+        return fast_atv(a, &(fast_av(a, v) * w));
+    };
+    let mut out = Array1::zeros(v.len());
+    if a.is_empty() {
+        return out;
+    }
+    let out_slice = out.as_slice_mut().expect("a new vector is contiguous");
+    sum_row_blocks(rows, out_slice, |start, rows, sum| {
+        let mut products = [0.0; ATV_BLOCK_ROWS];
+        let products = &mut products[..rows.len() / v_slice.len()];
+        compensated_rows(rows, v_slice, products);
+        for (product, &weight) in products.iter_mut().zip(&w[start..]) {
+            *product *= weight;
+        }
+        add_weighted_rows(rows, products, sum);
+    });
+    out
 }
 
 // ── Matrix times matrix ─────────────────────────────────────────────────────
@@ -479,8 +520,7 @@ impl<'a> RowContraction<'a> {
                 None => self.lhs.t().dot(&self.rhs),
             })
         } else if let Some(block_rows) = block_rows {
-            // Weighted rows stay in the second-level cache between the scaling
-            // and the product.
+            // A run of rows stays in the second-level cache for its product.
             const RUN_BYTES: usize = 256 * 1024;
             let run_rows = (RUN_BYTES / (n * size_of::<f64>())).max(256);
             crate::pairwise_reduce::par_deterministic_block_fold_by_work(
@@ -520,8 +560,7 @@ impl<'a> RowContraction<'a> {
         }
     }
 
-    /// [`Self::write`] for the rows `rows`, with at most `run_rows` weighted rows
-    /// in memory at a time.
+    /// [`Self::write`] for the rows `rows`, `run_rows` at a time.
     fn write_rows(
         &self,
         out: &mut Array2<f64>,
@@ -545,24 +584,22 @@ impl<'a> RowContraction<'a> {
                 par,
             );
         };
-        let Some(weights) = self.weights else {
-            product(accum, 0, FaerArrayView::new(&rhs).as_ref());
-            return;
-        };
-        let weights = weights.slice(s![rows]);
-        let mut weighted = Array2::<f64>::zeros((run_rows.min(rhs.nrows()), rhs.ncols()));
-        for (run, (rhs, weights)) in rhs
-            .axis_chunks_iter(Axis(0), run_rows)
-            .zip(weights.axis_chunks_iter(Axis(0), run_rows))
-            .enumerate()
-        {
-            for ((mut target, source), &weight) in
-                weighted.rows_mut().into_iter().zip(rhs.rows()).zip(weights)
-            {
-                target.zip_mut_with(&source, |entry, &x| *entry = weight * x);
+        let weights = self.weights.map(|weights| weights.slice_move(s![rows]));
+        let scaled_rows = if weights.is_some() { run_rows.min(rhs.nrows()) } else { 0 };
+        let mut scaled = Array2::<f64>::zeros((scaled_rows, rhs.ncols()));
+        for (run, rhs) in rhs.axis_chunks_iter(Axis(0), run_rows).enumerate() {
+            let start = run * run_rows;
+            if let Some(weights) = weights {
+                for ((mut target, source), &weight) in
+                    scaled.rows_mut().into_iter().zip(rhs.rows()).zip(weights.slice(s![start..]))
+                {
+                    target.zip_mut_with(&source, |entry, &x| *entry = weight * x);
+                }
+                let filled = scaled.slice(s![..rhs.nrows(), ..]);
+                product(accum, start, FaerArrayView::new(&filled).as_ref());
+            } else {
+                product(accum, start, FaerArrayView::new(&rhs).as_ref());
             }
-            let filled = weighted.slice(s![..rhs.nrows(), ..]);
-            product(accum, run * run_rows, FaerArrayView::new(&filled).as_ref());
             accum = Accum::Add;
         }
     }

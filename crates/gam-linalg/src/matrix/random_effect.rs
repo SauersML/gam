@@ -1,7 +1,9 @@
 //! Random-intercept design held as group labels.
 
 use super::gram::certify_signed_weights;
-use super::operator::{DenseDesignOperator, LinearOperator, certified_quadratic_form_diag};
+use super::operator::{
+    DenseDesignOperator, LinearOperator, add_penalty, certified_quadratic_form_diag,
+};
 use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayViewMut2};
@@ -160,10 +162,7 @@ impl LinearOperator for RandomEffectOperator {
         Ok(diag)
     }
 
-
-    // Restored: the dead-code sweep (d484a091a) deleted this override; it is
-    // reached only through the trait, so the sweep fell back to the default.
-    /// Fused X'WXβ + Sβ + ridge·β.  O(n + q).
+    /// One pass over the groups: `(XᵀWX)·v` is each group's weight sum times `v`.
     fn apply_weighted_normal(
         &self,
         weights: FiniteSignedWeightsView<'_>,
@@ -171,39 +170,15 @@ impl LinearOperator for RandomEffectOperator {
         penalty: Option<&Array2<f64>>,
         ridge: f64,
     ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.n,
-            "RandomEffectOperator::apply_weighted_normal weight length mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.num_groups,
-            "RandomEffectOperator::apply_weighted_normal vector length mismatch"
-        );
-        // Step 1: accumulate per-group weighted β[g] contributions.
-        //   group_acc[g] = Σ_{i in group g} w[i]
-        //   result[g] = group_acc[g] * vector[g]
-        let weights = weights.view();
-        let mut group_wacc = Array1::<f64>::zeros(self.num_groups);
-        for i in 0..self.n {
-            if let Some(g) = self.group_ids[i] {
-                group_wacc[g] += weights[i];
-            }
-        }
+        assert_eq!(weights.len(), self.n, "weighted normal product weight length mismatch");
         let mut out = Array1::<f64>::zeros(self.num_groups);
-        for g in 0..self.num_groups {
-            out[g] = group_wacc[g] * vector[g];
-        }
-        if let Some(pen) = penalty {
-            out += &pen.dot(vector);
-        }
-        if ridge > 0.0 {
-            for g in 0..self.num_groups {
-                out[g] += ridge * vector[g];
+        for (group, &weight) in self.group_ids.iter().zip(weights.view()) {
+            if let Some(group) = *group {
+                out[group] += weight;
             }
         }
-        out
+        out *= vector;
+        add_penalty(out, vector, penalty, ridge)
     }
 }
 

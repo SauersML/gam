@@ -1,11 +1,11 @@
 //! A design with columns replaced by conditioned ones.
 
-use crate::faer_ndarray::fast_xt_diag_x;
+use crate::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
 use super::design::DesignMatrix;
 use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::operator::{DenseDesignOperator, LinearOperator, certified_quadratic_form_diag};
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
-use ndarray::{Array1, Array2, ArrayViewMut2};
+use ndarray::{Array1, Array2, ArrayViewMut2, Zip};
 use std::ops::Range;
 
 /// A design matrix wrapper that lazily applies per-column centering and scaling
@@ -33,7 +33,16 @@ impl ConditionedDesign {
     /// correcting the raw Gram afterwards would cancel that many digits. The
     /// Gram entries of these columns come from the centred values instead.
     fn conditioned_columns(&self) -> Array2<f64> {
-        self.apply_columns(&self.columns.iter().map(|column| column.0).collect::<Vec<_>>())
+        let Some(x) = self.inner.as_dense_ref() else {
+            return self.apply_columns(&self.columns.iter().map(|column| column.0).collect::<Vec<_>>());
+        };
+        let mut centred = Array2::zeros((x.nrows(), self.columns.len()));
+        Zip::from(centred.rows_mut()).and(x.rows()).par_for_each(|out, row| {
+            for (value, &(j, mean, scale)) in out.into_iter().zip(&self.columns) {
+                *value = (row[j] - mean) / scale;
+            }
+        });
+        centred
     }
 }
 
@@ -79,13 +88,22 @@ impl LinearOperator for ConditionedDesign {
         }
         let centred = self.conditioned_columns();
         let corner = fast_xt_diag_x(&centred, weights);
-        for (k, &(j, _, _)) in self.columns.iter().enumerate() {
-            let mut row = self.inner.apply_transpose(&(&centred.column(k) * weights));
-            for (l, &(i, _, _)) in self.columns.iter().enumerate() {
-                row[i] = corner[[k, l]];
+        let mut cross = match self.inner.as_dense_ref() {
+            Some(x) => fast_xt_diag_y(x, weights, &centred),
+            None => {
+                let mut cross = Array2::zeros((self.ncols(), self.columns.len()));
+                for (mut cross, centred) in cross.columns_mut().into_iter().zip(centred.columns()) {
+                    cross.assign(&self.inner.apply_transpose(&(&centred * weights)));
+                }
+                cross
             }
-            gram.row_mut(j).assign(&row);
-            gram.column_mut(j).assign(&row);
+        };
+        for (&(i, _, _), row) in self.columns.iter().zip(corner.rows()) {
+            cross.row_mut(i).assign(&row);
+        }
+        for (&(j, _, _), column) in self.columns.iter().zip(cross.columns()) {
+            gram.row_mut(j).assign(&column);
+            gram.column_mut(j).assign(&column);
         }
         Ok(gram)
     }

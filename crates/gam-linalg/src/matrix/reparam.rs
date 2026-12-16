@@ -1,9 +1,8 @@
 //! A design times an orthogonal reparameterization.
 
-use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
+use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 use super::design::DesignMatrix;
 use super::operator::{DenseDesignOperator, LinearOperator};
-use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayViewMut2, Axis};
 use std::ops::Range;
@@ -78,44 +77,6 @@ impl LinearOperator for ReparamOperator {
         let xtwx = self.x_original.diag_xtw_x(weights)?;
         let tmp = fast_atb(&self.qs, &xtwx);
         Ok(fast_ab(&tmp, &self.qs))
-    }
-
-    fn apply_weighted_normal(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-        vector: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-        ridge: f64,
-    ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.x_original.nrows(),
-            "ReparamOperator::apply_weighted_normal weight length mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.qs.ncols(),
-            "ReparamOperator::apply_weighted_normal vector length mismatch"
-        );
-        // Qs^T X^T W X Qs v + S v + ridge v, with signed W preserved.  Any
-        // ridge needed for a global solve is applied after the exact product.
-        let weights = weights.view();
-        let qv = self.qs.dot(vector);
-        let xqv = self.x_original.apply(&qv);
-        let mut wxqv = xqv;
-        for i in 0..wxqv.len() {
-            wxqv[i] *= weights[i];
-        }
-        let xtw = self.x_original.apply_transpose(&wxqv);
-        let mut out = fast_atv(&self.qs, &xtw);
-        if let Some(pen) = penalty {
-            out += &fast_av(pen, vector);
-        }
-        if ridge > 0.0 {
-            // BLAS axpy: out += ridge * vector, no temporary allocation.
-            out.scaled_add(ridge, vector);
-        }
-        out
     }
 }
 

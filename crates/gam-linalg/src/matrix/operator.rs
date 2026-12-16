@@ -33,12 +33,20 @@ pub(super) fn weighted_normal_product<O: LinearOperator + ?Sized>(
     ridge: f64,
 ) -> Array1<f64> {
     assert_eq!(weights.len(), op.nrows(), "weighted normal product weight length mismatch");
-    assert_eq!(vector.len(), op.ncols(), "weighted normal product vector length mismatch");
     let mut weighted = op.apply(vector);
     weighted *= &weights.view();
-    let mut out = op.apply_transpose(&weighted);
-    if let Some(pen) = penalty {
-        out += &fast_av(pen, vector);
+    add_penalty(op.apply_transpose(&weighted), vector, penalty, ridge)
+}
+
+/// `out + (penalty + ridge·I)·vector`.
+pub(super) fn add_penalty(
+    mut out: Array1<f64>,
+    vector: &Array1<f64>,
+    penalty: Option<&Array2<f64>>,
+    ridge: f64,
+) -> Array1<f64> {
+    if let Some(penalty) = penalty {
+        out += &fast_av(penalty, vector);
     }
     if ridge > 0.0 {
         out.scaled_add(ridge, vector);
