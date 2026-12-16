@@ -442,7 +442,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
     // solver's tolerance is expressed in — see `active_face`, which owns that
     // derivation for this function and for
     // [`stationarity_residual_reachability`].
-    let p = constraints.a.ncols();
     let Some(ActiveFace {
         a_scaled,
         slack,
