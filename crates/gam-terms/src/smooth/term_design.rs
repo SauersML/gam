@@ -890,68 +890,75 @@ pub fn build_term_collection_derivative_design(
     })
 }
 
-/// Analytic `∂/∂x_{deriv_col}` of a linear term's realized design column.
-///
-/// The realized column is `gate(x) · ∏_k x_{c_k}` where `gate` is a product of
-/// categorical-level indicators (constant w.r.t. a continuous covariate) and the
-/// `c_k` are the numeric feature columns. The product rule gives
-/// `∂/∂x_d = gate · Σ_{j: c_j = d} ∏_{k ≠ j} x_{c_k}`. Returns `None` when the
-/// term does not depend on `deriv_col` (its columns are zero).
+/// The columns a linear term multiplies together. A factor only chooses its rows.
+fn numeric_factors(linear: &LinearTermSpec) -> Vec<usize> {
+    if linear.categorical_levels.is_empty() {
+        linear.effective_feature_cols()
+    } else {
+        linear.feature_cols.clone()
+    }
+}
+
+/// The product of the columns `cols`; one where there are none.
+fn column_product(data: ArrayView2<'_, f64>, cols: &[usize]) -> Result<Array1<f64>, BasisError> {
+    let mut product = Array1::<f64>::ones(data.nrows());
+    for &col in cols {
+        if col >= data.ncols() {
+            gam_problem::bail_dim_basis!(
+                "feature column {col} out of bounds for {} columns",
+                data.ncols()
+            );
+        }
+        product *= &data.column(col);
+    }
+    Ok(product)
+}
+
+/// The derivative of [`column_product`] in the column `deriv_col`, by the product rule, or
+/// `None` where that column is not a factor.
+fn column_product_derivative(
+    data: ArrayView2<'_, f64>,
+    cols: &[usize],
+    deriv_col: usize,
+) -> Result<Option<Array1<f64>>, BasisError> {
+    if !cols.contains(&deriv_col) {
+        return Ok(None);
+    }
+    let mut derivative = Array1::<f64>::zeros(data.nrows());
+    for position in (0..cols.len()).filter(|&position| cols[position] == deriv_col) {
+        let mut others = cols.to_vec();
+        others.remove(position);
+        derivative += &column_product(data, &others)?;
+    }
+    Ok(Some(derivative))
+}
+
+/// Analytic `∂/∂x_{deriv_col}` of a linear term's realized design column, or `None` when the
+/// term does not depend on `deriv_col`. The level indicators of a factor are constant in it.
 fn linear_term_derivative_column(
     data: ArrayView2<'_, f64>,
     linear: &LinearTermSpec,
     deriv_col: usize,
 ) -> Result<Option<Array1<f64>>, BasisError> {
-    let numeric_cols: Vec<usize> = if linear.categorical_levels.is_empty() {
-        linear.effective_feature_cols()
-    } else {
-        linear.feature_cols.clone()
-    };
-    let occurrences = numeric_cols.iter().filter(|&&c| c == deriv_col).count();
-    if occurrences == 0 {
+    let Some(mut derivative) =
+        column_product_derivative(data, &numeric_factors(linear), deriv_col)?
+    else {
         return Ok(None);
-    }
-    let n = data.nrows();
-    let p = data.ncols();
-    for &c in &numeric_cols {
-        if c >= p {
-            return Err(BasisError::InvalidInput(format!(
-                "linear term '{}' feature column {c} out of bounds for {p} columns",
-                linear.name
-            )));
-        }
-    }
-
-    // gate(x): categorical-level indicators (constant w.r.t. a continuous axis).
-    let mut gate = Array1::<f64>::ones(n);
+    };
     for &(col, level_bits) in &linear.categorical_levels {
-        if col >= p {
+        if col >= data.ncols() {
             return Err(BasisError::InvalidInput(format!(
-                "linear term '{}' categorical column {col} out of bounds for {p} columns",
-                linear.name
+                "linear term '{}' categorical column {col} out of bounds for {} columns",
+                linear.name,
+                data.ncols()
             )));
         }
         let level_bits = gam_data::canonical_level_bits(f64::from_bits(level_bits));
-        for (row, g) in gate.iter_mut().enumerate() {
-            if gam_data::canonical_level_bits(data[[row, col]]) != level_bits {
-                *g = 0.0;
+        for (out, &value) in derivative.iter_mut().zip(data.column(col)) {
+            if gam_data::canonical_level_bits(value) != level_bits {
+                *out = 0.0;
             }
         }
-    }
-
-    // Product rule: sum over each occurrence of `deriv_col`, dropping that factor.
-    let mut derivative = Array1::<f64>::zeros(n);
-    for (j, &c_j) in numeric_cols.iter().enumerate() {
-        if c_j != deriv_col {
-            continue;
-        }
-        let mut term = gate.clone();
-        for (k, &c_k) in numeric_cols.iter().enumerate() {
-            if k != j {
-                term *= &data.column(c_k);
-            }
-        }
-        derivative += &term;
     }
     Ok(Some(derivative))
 }
@@ -1122,9 +1129,8 @@ fn smooth_term_first_derivative_block(
 /// `build_constraint_block` stacks it: the parametric block (when the chart
 /// says one led), then each owner smooth's realized block in the chart's order.
 ///
-/// The parametric block is `[1 | x_c …]` over
-/// [`parametric_constraint_feature_cols`], so its derivative is `1` in the
-/// column of `deriv_col` and `0` elsewhere; a factor-by level's block is
+/// The parametric block is `[1 | products]` over [`parametric_products`], which
+/// the product rule differentiates; a factor-by level's block is
 /// `[1_g | x·1_g …]` over [`factor_by_level_slope_axes`], whose indicator is
 /// constant in any continuous covariate and whose slope column for `deriv_col`
 /// differentiates to that same indicator. An owner's realized
@@ -1170,11 +1176,11 @@ fn constraint_block_first_derivative(
             }
             blocks.push(derivative);
         } else {
-            let parametric_cols = parametric_constraint_feature_cols(linear_terms, termspec);
-            let mut derivative = Array2::<f64>::zeros((n, 1 + parametric_cols.len()));
-            for (j, &col) in parametric_cols.iter().enumerate() {
-                if col == deriv_col {
-                    derivative.column_mut(j + 1).fill(1.0);
+            let products = parametric_products(linear_terms, termspec);
+            let mut derivative = Array2::<f64>::zeros((n, 1 + products.len()));
+            for (j, cols) in products.iter().enumerate() {
+                if let Some(column) = column_product_derivative(data, cols, deriv_col)? {
+                    derivative.column_mut(j + 1).assign(&column);
                 }
             }
             blocks.push(derivative);
@@ -2008,45 +2014,34 @@ fn design_cross_relative_residual(
     Ok(num / denom)
 }
 
-fn smooth_has_overlapping_linear_terms(
+/// The products of a smooth's own variables that the linear terms carry, each once: `x`
+/// and `x:z` beside `s(x, z)`. They follow the intercept in the smooth's constraint block
+/// `[1 | products]`, and the smooth gives them up. It keeps every other direction of its
+/// null space, which nothing else in the model has: beside `s(x)` the term `x:z` takes
+/// nothing, for it is no function of `x`.
+///
+/// A factor does not count. `x:g` has a slope for every level unless `x` is a term of its
+/// own, so its columns carry `x` together.
+///
+/// The value design stacks the block and the derivative design differentiates it in this
+/// order, so a row of the correction means the same column in both.
+fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
-) -> bool {
+) -> Vec<Vec<usize>> {
     let feature_cols = smooth_term_feature_cols(termspec);
-    linear_terms
-        .iter()
-        .any(|linear| feature_cols.contains(&linear.feature_col))
-}
-
-// `pub` so the #1601-orphaned design-assembly regression guards (re-homed into
-// gam-models) can assert the intrinsic-parametric column resolution against this
-// exact production helper.
-pub fn smooth_intrinsic_parametric_feature_cols(
-    linear_terms: &[LinearTermSpec],
-    term: &SmoothTermSpec,
-) -> Vec<usize> {
-    // Returns the data columns that should appear in the smooth's parametric
-    // constraint block `C = [1, …]`, alongside which the smooth is then
-    // ORTHOGONALIZED via `apply_smooth_transform_to_design`.  Every column
-    // returned here is therefore a direction that gets projected OUT of the
-    // smooth's basis.  The constant intercept is always included by
-    // `build_parametric_constraint_block_for_term`, so this function only
-    // controls the polynomial axes added on top of that intercept.
-    //
-    // Ownership rule: explicit linear terms claim their matching axes — and
-    // only those axes — for projection.  A standalone smooth (no overlapping
-    // linear term) keeps its full polynomial nullspace and is centered only
-    // against the implicit intercept; this matches the canonical thin-plate
-    // / Duchon model surface where the linear component is part of the
-    // smooth itself.
-    let feature_cols = smooth_term_feature_cols(term);
-    let mut owned = Vec::new();
+    let mut products = Vec::new();
     for linear in linear_terms {
-        if feature_cols.contains(&linear.feature_col) && !owned.contains(&linear.feature_col) {
-            owned.push(linear.feature_col);
+        let mut cols = numeric_factors(linear);
+        cols.sort_unstable();
+        if !cols.is_empty()
+            && cols.iter().all(|col| feature_cols.contains(col))
+            && !products.contains(&cols)
+        {
+            products.push(cols);
         }
     }
-    owned
+    products
 }
 
 fn apply_global_smooth_identifiability(
@@ -2058,8 +2053,8 @@ fn apply_global_smooth_identifiability(
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
     // Global smooth identifiability policy:
     //
-    // 1. Any smooth that overlaps explicit linear terms is residualized against
-    //    [intercept | overlapping linear columns]. Spatial smooths also keep
+    // 1. A smooth is residualized against [intercept | products of its variables]
+    //    where linear terms carry such products. Spatial smooths also keep
     //    their existing parametric orthogonality policy when requested.
     // 2. Higher-order / duplicate smooths are orthogonalized to the realized
     //    design columns of lower-order owned smooths over nested feature sets.
@@ -2197,9 +2192,7 @@ fn apply_global_smooth_identifiability(
             None => {
                 replay_z.is_none()
                     && !skip_global_transform
-                    && (smooth_has_overlapping_linear_terms(linear_terms, termspec)
-                        || !smooth_intrinsic_parametric_feature_cols(linear_terms, termspec)
-                            .is_empty()
+                    && (!parametric_products(linear_terms, termspec).is_empty()
                         || smooth_requires_parametric_orthogonality(termspec)
                         // A factor-by-level smooth must always be centered against its
                         // gated level indicator (see `factor_by_level_gate`) so its
@@ -2696,28 +2689,6 @@ fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     }
 }
 
-/// The data columns after the intercept in a (non-factor-by) smooth's
-/// parametric constraint block `C = [1 | x_c …]`, in block order. The one
-/// source for that order: the value build stacks `C` from it and the analytic
-/// derivative design differentiates `C` from it, so a correction row `R[j, ·]`
-/// means the same column in both.
-fn parametric_constraint_feature_cols(
-    linear_terms: &[LinearTermSpec],
-    termspec: &SmoothTermSpec,
-) -> Vec<usize> {
-    let feature_cols = smooth_term_feature_cols(termspec);
-    let mut parametric_cols = smooth_intrinsic_parametric_feature_cols(linear_terms, termspec);
-    for linear in linear_terms
-        .iter()
-        .filter(|linear| feature_cols.contains(&linear.feature_col))
-    {
-        if !parametric_cols.contains(&linear.feature_col) {
-            parametric_cols.push(linear.feature_col);
-        }
-    }
-    parametric_cols
-}
-
 /// The continuous axes whose per-level linear direction `x·1_g` a factor-by
 /// level smooth hands to the collection's `LevelSlopes` term.
 ///
@@ -2824,19 +2795,10 @@ fn build_parametric_constraint_block_for_term(
         return Ok(c);
     }
 
-    let parametric_cols = parametric_constraint_feature_cols(linear_terms, termspec);
-    for &feature_col in &parametric_cols {
-        if feature_col >= p_data {
-            gam_problem::bail_dim_basis!(
-                "smooth term feature column {feature_col} out of bounds for {p_data} columns"
-            );
-        }
-    }
-
-    let mut c = Array2::<f64>::zeros((n, 1 + parametric_cols.len()));
-    c.column_mut(0).fill(1.0);
-    for (j, &feature_col) in parametric_cols.iter().enumerate() {
-        c.column_mut(j + 1).assign(&data.column(feature_col));
+    let products = parametric_products(linear_terms, termspec);
+    let mut c = Array2::<f64>::ones((n, 1 + products.len()));
+    for (j, cols) in products.iter().enumerate() {
+        c.column_mut(j + 1).assign(&column_product(data, cols)?);
     }
     Ok(c)
 }
