@@ -32,7 +32,7 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    ModelKind, SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
+    SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
     SavedResidualCascade, SavedSplineScan, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
@@ -537,7 +537,6 @@ pub fn assemble_standard_payload(
     };
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: family.clone(),
             link: StandardLink::try_from(family.link_function()).ok(),
@@ -782,7 +781,6 @@ pub fn assemble_spline_scan_payload(
 ) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::gaussian_identity(),
             link: None,
@@ -816,7 +814,6 @@ pub fn assemble_residual_cascade_payload(
 ) -> Result<FittedModelPayload, String> {
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
             link: None,
@@ -879,7 +876,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::MarginalSlope,
         FittedFamily::MarginalSlope {
             likelihood: marginal_likelihood_spec,
             base_link: base_link.clone(),
@@ -945,7 +941,6 @@ pub fn assemble_transformation_normal_payload(
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::TransformationNormal,
         FittedFamily::TransformationNormal {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -1071,7 +1066,6 @@ pub fn assemble_location_scale_payload(
 
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood,
             base_link,
@@ -1184,7 +1178,6 @@ fn new_royston_parmar_survival_payload(
     }
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -1484,7 +1477,6 @@ pub fn assemble_latent_window_payload(
 ) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::Survival,
         inputs.family,
         inputs.model_class_label,
     );
@@ -3048,7 +3040,6 @@ mod apply_timewiggle_beta_tests {
     fn empty_payload() -> FittedModelPayload {
         FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Survival,
             FittedFamily::LatentBinary {
                 frailty: crate::survival::lognormal_kernel::FrailtySpec::None,
             },

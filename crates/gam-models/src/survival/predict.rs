@@ -678,13 +678,7 @@ fn saved_model_with_survival_coefficients(
     coefficients: &Array1<f64>,
 ) -> Result<SavedModel, SurvivalPredictError> {
     let mut draw_model = model.clone();
-    let payload = match &mut draw_model {
-        SavedModel::Standard { payload }
-        | SavedModel::LocationScale { payload }
-        | SavedModel::MarginalSlope { payload }
-        | SavedModel::Survival { payload }
-        | SavedModel::TransformationNormal { payload } => payload,
-    };
+    let payload = &mut *draw_model;
 
     let (beta_time, beta_time_blocks) = {
         let fit = payload.fit_result.as_mut().ok_or_else(|| {

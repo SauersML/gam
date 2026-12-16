@@ -41,7 +41,7 @@
 //!      mean Poisson deviance and compare to the null model and to each other.
 
 use gam::inference::model::{
-    FittedFamily, FittedModel, FittedModelPayload, ModelKind,
+    FittedFamily, FittedModel, FittedModelPayload,
 };
 use gam::smooth::{freeze_term_collection_from_design, weighted_blockwise_penalty_sum};
 use gam::test_support::reference::{Column, QualityPair, pearson, relative_l2, run_python};
@@ -257,7 +257,6 @@ fn gam_nuts_poisson_loglink_predicts_heldout_counts() {
         .expect("freeze resolved term-collection spec");
     let mut payload = FittedModelPayload::new(
         "count ~ s(age) + s(los)".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Poisson,

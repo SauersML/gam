@@ -185,11 +185,8 @@ impl PyFittedModel {
     /// survival"`, `"latent survival"`, `"gaussian location-scale"`,
     /// `"transformation-normal"`, or `"standard"`.
     ///
-    /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
-    /// which collapses distinct model classes onto a single tag, so gamfit's
-    /// introspection sets (`is_marginal_slope`, `is_survival`, …) read this
-    /// label, derived from the fitted family state — the same authority the
-    /// predict payloads and CLI use.
+    /// Derived from the fitted family state, as the predict payloads and the CLI
+    /// derive it.
     #[getter]
     fn predict_class_name(&self) -> String {
         prediction_model_class_label(&self.model)
@@ -1716,10 +1713,9 @@ fn build_model_predict_payload_json(
     observation_interval: Option<bool>,
 ) -> PyResult<String> {
     rows.require_headers(&headers).map_err(py_value_error)?;
-    let time_grid = if matches!(
-        model.model.model_kind,
-        gam::inference::model::ModelKind::Survival
-    ) {
+    let time_grid = if model.model.predict_model_class()
+        == gam::inference::model::PredictModelClass::Survival
+    {
         gam::families::survival::predict::default_survival_time_grid(
             model.model.payload().formula.as_str(),
             &rows.dataset,

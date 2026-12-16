@@ -270,7 +270,6 @@ pub struct FittedModelPayload {
     /// Row-aligned nuisance folds, absent for an externally fitted transform.
     pub score_crossfit_folds: Option<Vec<usize>>,
     pub formula: String,
-    pub model_kind: ModelKind,
     pub family_state: FittedFamily,
     pub family: String,
     /// Statistical criterion that produced the saved response surface.
@@ -627,13 +626,11 @@ pub fn append_deployment_extension_columns(
 impl FittedModelPayload {
     pub fn new(
         formula: String,
-        model_kind: ModelKind,
         family_state: FittedFamily,
         family: String,
     ) -> Self {
         Self {
             formula,
-            model_kind,
             family_state,
             family,
             estimator: FittedEstimator::Likelihood,
@@ -815,39 +812,16 @@ fn saved_model_error(error: SavedModelError) -> FittedModelError {
     }
 }
 
-/// A fitted model. Its variant is a function of the payload's `model_kind`
-/// and likelihood (`FittedModel::from_payload`), so the wire form is the
-/// payload alone: it serializes as its payload and deserializes by decoding
-/// the payload once and classifying it, with no tag to buffer or keep in step.
-#[derive(Clone)]
-pub enum FittedModel {
-    Standard { payload: FittedModelPayload },
-    LocationScale { payload: FittedModelPayload },
-    MarginalSlope { payload: FittedModelPayload },
-    Survival { payload: FittedModelPayload },
-    TransformationNormal { payload: FittedModelPayload },
-}
+/// A fitted model: its payload, with the state derived from it in step. The wire
+/// form is the payload alone; [`Self::predict_model_class`] classifies it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "FittedModelPayload")]
+pub struct FittedModel(FittedModelPayload);
 
-impl Serialize for FittedModel {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.payload().serialize(serializer)
+impl From<FittedModelPayload> for FittedModel {
+    fn from(payload: FittedModelPayload) -> Self {
+        Self::from_payload(payload)
     }
-}
-
-impl<'de> Deserialize<'de> for FittedModel {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        FittedModelPayload::deserialize(deserializer).map(FittedModel::from_payload)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelKind {
-    Standard,
-    LocationScale,
-    MarginalSlope,
-    Survival,
-    TransformationNormal,
 }
 
 /// Saved-family tag of a joint multi-level expectile location-scale fit.
@@ -1130,7 +1104,7 @@ pub fn location_scale_noise_beta(fit: &UnifiedFitResult) -> Option<Array1<f64>> 
         .map(|block| block.beta.clone())
 }
 
-/// Whether a `ModelKind::LocationScale` likelihood's response is one of the
+/// Whether a location-scale likelihood's response is one of the
 /// genuine-dispersion mean families (#913) — NegativeBinomial, Gamma, Beta or
 /// Tweedie. These carry a `noise_formula` overdispersion channel and must be
 /// predicted through the GLM mean inverse link (the
@@ -3155,70 +3129,12 @@ impl FittedModel {
         out
     }
 
-    pub fn from_payload(mut payload: FittedModelPayload) -> Self {
-        let likelihood = payload.family_state.likelihood();
-        let class = match payload.model_kind {
-            ModelKind::Survival => PredictModelClass::Survival,
-            ModelKind::MarginalSlope => PredictModelClass::BernoulliMarginalSlope,
-            ModelKind::TransformationNormal => PredictModelClass::TransformationNormal,
-            ModelKind::LocationScale => {
-                if likelihood == LikelihoodSpec::gaussian_identity() {
-                    PredictModelClass::GaussianLocationScale
-                } else if is_dispersion_location_scale_response(&likelihood.response) {
-                    PredictModelClass::DispersionLocationScale
-                } else {
-                    PredictModelClass::BinomialLocationScale
-                }
-            }
-            ModelKind::Standard => PredictModelClass::Standard,
-        };
-        match class {
-            PredictModelClass::Survival => {
-                payload.model_kind = ModelKind::Survival;
-                Self::Survival { payload }
-            }
-            PredictModelClass::BernoulliMarginalSlope => {
-                payload.model_kind = ModelKind::MarginalSlope;
-                Self::MarginalSlope { payload }
-            }
-            PredictModelClass::TransformationNormal => {
-                payload.model_kind = ModelKind::TransformationNormal;
-                Self::TransformationNormal { payload }
-            }
-            PredictModelClass::GaussianLocationScale
-            | PredictModelClass::BinomialLocationScale
-            | PredictModelClass::DispersionLocationScale => {
-                payload.model_kind = ModelKind::LocationScale;
-                Self::LocationScale { payload }
-            }
-            PredictModelClass::Standard => {
-                payload.model_kind = ModelKind::Standard;
-                Self::Standard { payload }
-            }
-        }
-        .with_synchronized_stateful_link_metadata()
+    pub fn from_payload(payload: FittedModelPayload) -> Self {
+        Self(payload).with_synchronized_stateful_link_metadata()
     }
 
-    #[inline]
     pub fn payload(&self) -> &FittedModelPayload {
-        match self {
-            Self::Standard { payload }
-            | Self::LocationScale { payload }
-            | Self::MarginalSlope { payload }
-            | Self::Survival { payload }
-            | Self::TransformationNormal { payload } => payload,
-        }
-    }
-
-    #[inline]
-    fn payload_mut(&mut self) -> &mut FittedModelPayload {
-        match self {
-            Self::Standard { payload }
-            | Self::LocationScale { payload }
-            | Self::MarginalSlope { payload }
-            | Self::Survival { payload }
-            | Self::TransformationNormal { payload } => payload,
-        }
+        &self.0
     }
 
     fn with_synchronized_stateful_link_metadata(mut self) -> Self {
@@ -3227,7 +3143,7 @@ impl FittedModel {
     }
 
     fn synchronize_stateful_link_metadata(&mut self) {
-        let payload = self.payload_mut();
+        let payload = &mut self.0;
         payload.used_device = payload
             .fit_result
             .as_ref()
@@ -4862,7 +4778,7 @@ impl FittedModel {
                         ),
                     });
                 }
-                let gaussian_identity_standard = self.model_kind == ModelKind::Standard
+                let gaussian_identity_standard = matches!(self.family_state, FittedFamily::Standard { .. })
                     && matches!(
                         &self.family_state,
                         FittedFamily::Standard { likelihood, .. }
@@ -4872,8 +4788,8 @@ impl FittedModel {
                     return Err(FittedModelError::SchemaMismatch {
                         reason: format!(
                             "saved expectile estimator requires an expectile-tagged standard \
-                             Gaussian-identity fit; got model_kind={:?}, family={:?}, likelihood={:?}",
-                            self.model_kind,
+                             Gaussian-identity fit; got a {:?} model, family={:?}, likelihood={:?}",
+                            self.predict_model_class(),
                             self.family,
                             self.family_state.likelihood(),
                         ),
@@ -4884,7 +4800,7 @@ impl FittedModel {
                 levels,
                 standardized_expectiles,
             } => {
-                let gaussian_identity_location_scale = self.model_kind == ModelKind::LocationScale
+                let gaussian_identity_location_scale = matches!(self.family_state, FittedFamily::LocationScale { .. })
                     && matches!(
                         &self.family_state,
                         FittedFamily::LocationScale { likelihood, .. }
@@ -4895,8 +4811,8 @@ impl FittedModel {
                         reason: format!(
                             "saved joint expectile estimator requires a \
                              `{JOINT_EXPECTILE_FAMILY_TAG}`-tagged Gaussian location-scale fit; \
-                             got model_kind={:?}, family={:?}, likelihood={:?}",
-                            self.model_kind,
+                             got a {:?} model, family={:?}, likelihood={:?}",
+                            self.predict_model_class(),
                             self.family,
                             self.family_state.likelihood(),
                         ),
@@ -4954,14 +4870,14 @@ impl FittedModel {
                         .to_string(),
                 });
             }
-            if self.model_kind != ModelKind::Standard
+            if !matches!(self.family_state, FittedFamily::Standard { .. })
                 || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
             {
                 return Err(FittedModelError::SchemaMismatch {
                     reason: format!(
                         "spline-scan representation requires a standard Gaussian-identity model; \
-                         got model_kind={:?}, likelihood={:?}",
-                        self.model_kind,
+                         got a {:?} model, likelihood={:?}",
+                        self.predict_model_class(),
                         self.family_state.likelihood()
                     ),
                 });
@@ -5002,14 +4918,14 @@ impl FittedModel {
                         .to_string(),
                 });
             }
-            if self.model_kind != ModelKind::Standard
+            if !matches!(self.family_state, FittedFamily::Standard { .. })
                 || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
             {
                 return Err(FittedModelError::SchemaMismatch {
                     reason: format!(
                         "residual-cascade representation requires a standard Gaussian-identity \
-                         model; got model_kind={:?}, likelihood={:?}",
-                        self.model_kind,
+                         model; got a {:?} model, likelihood={:?}",
+                        self.predict_model_class(),
                         self.family_state.likelihood()
                     ),
                 });
@@ -5734,13 +5650,13 @@ impl Deref for FittedModel {
     type Target = FittedModelPayload;
 
     fn deref(&self) -> &Self::Target {
-        self.payload()
+        &self.0
     }
 }
 
 impl DerefMut for FittedModel {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.payload_mut()
+        &mut self.0
     }
 }
 
@@ -5863,7 +5779,6 @@ mod tests {
     fn gaussian_response_scale_is_required_and_positive() {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::LocationScale,
             FittedFamily::LocationScale {
                 likelihood: LikelihoodSpec::gaussian_identity(),
                 base_link: None,
@@ -5893,7 +5808,6 @@ mod tests {
     fn transformation_normal_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "y ~ s(x)".to_string(),
-            ModelKind::TransformationNormal,
             FittedFamily::TransformationNormal {
                 likelihood: LikelihoodSpec::gaussian_identity(),
             },
@@ -6052,7 +5966,6 @@ mod tests {
     fn standard_gaussian_payload() -> FittedModelPayload {
         FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::gaussian_identity(),
                 link: Some(StandardLink::Identity),
@@ -6168,7 +6081,6 @@ mod tests {
     fn standard_binomial_model(fit: UnifiedFitResult) -> FittedModel {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::binomial_probit(),
                 link: Some(StandardLink::Probit),
@@ -6386,7 +6298,6 @@ mod tests {
     fn marginal_slope_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::MarginalSlope,
             FittedFamily::MarginalSlope {
                 likelihood: LikelihoodSpec::binomial_probit(),
                 base_link: InverseLink::Standard(StandardLink::Probit),
@@ -6443,7 +6354,6 @@ mod tests {
     fn survival_marginal_slope_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "Surv(entry, exit, event) ~ 1".to_string(),
-            ModelKind::Survival,
             FittedFamily::Survival {
                 likelihood: LikelihoodSpec::royston_parmar(),
                 survival_likelihood: Some("marginal-slope".to_string()),
@@ -6483,7 +6393,6 @@ mod tests {
         // class (issue #1064).
         let mut payload = FittedModelPayload::new(
             "y ~ x".to_string(),
-            ModelKind::LocationScale,
             FittedFamily::LocationScale {
                 likelihood: LikelihoodSpec::gamma_log(),
                 base_link: Some(InverseLink::Standard(StandardLink::Log)),
@@ -7228,7 +7137,7 @@ mod tests {
         assert!(!saved.contains_key("version"));
         assert!(!saved.contains_key("model_type"));
         let restored: FittedModel = serde_json::from_str(&text).expect("restore model");
-        assert_eq!(restored.model_kind, model.model_kind);
+        assert_eq!(restored.predict_model_class(), model.predict_model_class());
         assert_eq!(
             serde_json::to_string(&restored).expect("reserialize"),
             text,
@@ -7255,7 +7164,6 @@ mod tests {
         }]);
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::new(
                     ResponseFamily::Binomial,
@@ -7476,7 +7384,6 @@ mod tests {
             let fit = mean_block_fit_2953(width, saved_lambdas);
             let mut payload = FittedModelPayload::new(
                 "y ~ matern(x, z)".to_string(),
-                ModelKind::Standard,
                 FittedFamily::Standard {
                     likelihood: LikelihoodSpec::binomial_probit(),
                     link: Some(StandardLink::Probit),
@@ -7524,7 +7431,6 @@ mod tests {
     fn a_summary_refusal_keeps_its_engine_category_4471() {
         let payload = FittedModelPayload::new(
             "y ~ x".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::binomial_probit(),
                 link: Some(StandardLink::Probit),

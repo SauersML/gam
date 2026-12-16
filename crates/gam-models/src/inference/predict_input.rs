@@ -625,10 +625,9 @@ mod tests {
     /// A saved local-law marginal-slope model whose one conditioning column is
     /// the training table's `ctx`, the second of `[z, ctx]`.
     fn local_law_model() -> FittedModel {
-        use crate::inference::model::{FittedFamily, FittedModelPayload, ModelKind};
+        use crate::inference::model::{FittedFamily, FittedModelPayload};
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::MarginalSlope,
             FittedFamily::MarginalSlope {
                 likelihood: gam_problem::types::LikelihoodSpec::binomial_probit(),
                 base_link: gam_problem::types::InverseLink::Standard(

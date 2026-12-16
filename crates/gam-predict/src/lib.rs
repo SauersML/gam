@@ -4608,10 +4608,9 @@ mod tests {
     }
 
     fn saved_survival_location_scale_model(link: Option<InverseLink>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut payload = FittedModelPayload::new(
             "Surv(t0, t1, event) ~ 1".to_string(),
-            ModelKind::Survival,
             FittedFamily::Survival {
                 likelihood: gam_spec::LikelihoodSpec::royston_parmar(),
                 survival_likelihood: Some("location-scale".to_string()),
@@ -4630,9 +4629,9 @@ mod tests {
     }
 
     fn saved_standard_predictor_fixture(fit: Option<UnifiedFitResult>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut payload = FittedModelPayload::new(
-            "y ~ 1".to_string(), ModelKind::Standard,
+            "y ~ 1".to_string(),
             FittedFamily::Standard {
                 likelihood: gam_spec::LikelihoodSpec::gaussian_identity(),
                 link: Some(StandardLink::Identity),
@@ -4652,11 +4651,11 @@ mod tests {
     }
 
     pub(super) fn saved_gaussian_predictor_fixture(scale: Option<f64>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut fit = survival_fit_with_covariance(array![2.0], array![0.0], Array2::zeros((2, 2)));
         fit.blocks[0].role = BlockRole::Location;
         let mut payload = FittedModelPayload::new(
-            "y ~ 1".to_string(), ModelKind::LocationScale,
+            "y ~ 1".to_string(),
             FittedFamily::LocationScale {
                 likelihood: gam_spec::LikelihoodSpec::gaussian_identity(), base_link: None,
             },
