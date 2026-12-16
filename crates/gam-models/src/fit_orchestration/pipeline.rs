@@ -379,6 +379,9 @@ fn fit_standard(
         Some(fit) => fit,
         None => fit_standard_past_exact_gaussian_boundary(request, realized_design)?,
     };
+    notes
+        .advisories
+        .extend(falling_link::falling_link_notes(&fit, prior_weights.view()));
     fit.basis_adequacy = drivers::basis_adequacy_report(
         frame,
         &fit.design,

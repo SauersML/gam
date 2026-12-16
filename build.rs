@@ -177,7 +177,7 @@ fn main() {
     let gamfit_version =
         read_gamfit_project_version(&manifest_dir).expect("failed to read gamfit version");
     let mut gamfit_version_offenders: Vec<(PathBuf, usize, String)> = Vec::new();
-    scan_for_non_latest_gamfit_versions(
+    check_gamfit_version_manifests(
         &manifest_dir,
         &gamfit_version,
         &mut gamfit_version_offenders,
@@ -472,7 +472,7 @@ fn main() {
     if !gamfit_version_offenders.is_empty() {
         sections.push(Section {
             title: format!(
-                "non-latest gamfit version reference (expected {})",
+                "gamfit version in a manifest or lockfile (the release line is {})",
                 gamfit_version
             ),
             rows: gamfit_version_offenders
@@ -1104,7 +1104,12 @@ fn toml_table_lines<'a>(
     })
 }
 
-fn scan_for_non_latest_gamfit_versions(
+/// Every manifest that names gamfit's version agrees with the release line, or
+/// leaves the version to the build backend.
+///
+/// Only the manifests: a comment, a test or a recorded result may name the
+/// older version it was observed on.
+fn check_gamfit_version_manifests(
     root: &Path,
     latest: &str,
     offenders: &mut Vec<(PathBuf, usize, String)>,
@@ -1117,19 +1122,6 @@ fn scan_for_non_latest_gamfit_versions(
     );
     require_dynamic_project_version(root, offenders);
     require_uv_lock_gamfit_dynamic(root, offenders);
-
-    visit_files(root, root, &mut |rel, content| {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        // JSON files are immutable data/provenance records: a
-        // `gamfit_version` there names the runtime that produced the recorded
-        // result. Rewriting it during a release would falsify provenance.
-        // Executable version contracts belong in source or manifests, which
-        // remain covered by this scan and the two structural checks above.
-        if rel_str == "build.rs" || rel.extension().and_then(OsStr::to_str) == Some("json") {
-            return;
-        }
-        scan_gamfit_version_content(rel, content, latest, offenders);
-    });
 }
 
 fn require_toml_version(
@@ -1270,42 +1262,6 @@ fn read_quoted_value_after_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(&rest[..end])
-}
-
-fn gamfit_versions_in_line(line: &str) -> Vec<String> {
-    let mut versions = Vec::new();
-    let mut search_start = 0usize;
-    while let Some(offset) = line[search_start..].find("0.1.") {
-        let start = search_start + offset;
-        let mut end = start + "0.1.".len();
-        while end < line.len() && line.as_bytes()[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end > start + "0.1.".len() {
-            versions.push(line[start..end].to_string());
-        }
-        search_start = end;
-    }
-    versions
-}
-
-fn scan_gamfit_version_content(
-    rel: &Path,
-    content: &str,
-    latest: &str,
-    offenders: &mut Vec<(PathBuf, usize, String)>,
-) {
-    for (line_idx, line) in content.lines().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        if !lower.contains("gamfit") || !line.contains("0.1.") {
-            continue;
-        }
-        for version in gamfit_versions_in_line(line) {
-            if version != latest {
-                offenders.push((rel.to_path_buf(), line_idx + 1, line.to_string()));
-            }
-        }
-    }
 }
 
 /// One banned-pattern report section: a title plus the file/line rows that

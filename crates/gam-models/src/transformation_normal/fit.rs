@@ -561,13 +561,10 @@ pub(crate) fn fit_transformation_normal(
         &joint_setup,
         analytic_gradient,
         analytic_hessian,
-        // Transformation-normal has β-dependent H (through 1/h'²), so the
-        // EFS Wood-Fasiolo PSD invariant fails. Keep fixed-point disabled while
-        // exposing the exact outer Hessian to ARC: hiding it forces this
+        // The exact outer Hessian is exposed to ARC: hiding it forces this
         // three-coordinate problem onto BFGS, whose Strong-Wolfe probes each
         // repeat a full CTN inner solve and caused every large-scale lane to
         // exhaust the 2400-second command budget before marginal-slope began.
-        true,
         Some(walk_signals),
         outer_derivative_policy,
         // fit_fn
@@ -765,13 +762,6 @@ pub(crate) fn fit_transformation_normal(
                 hessian: outer_hessian,
                 mode: selection,
             })
-        },
-        |_, _: &[TermCollectionSpec], _: &[TermCollectionDesign]| {
-            Err::<ExactJointEfsEvaluation<crate::custom_family::CustomFamilyJointHyperModeSelection>, _>(
-                "transformation-normal EFS callback invoked even though fixed-point optimization is disabled for beta-dependent exact curvature"
-                    .to_string()
-                    .into(),
-            )
         },
         |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
     )?;

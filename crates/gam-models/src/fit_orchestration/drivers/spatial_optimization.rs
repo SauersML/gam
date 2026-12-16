@@ -2311,13 +2311,6 @@ pub struct ExactJointEvaluation<M> {
     pub mode: M,
 }
 
-/// One exact fixed-point evaluation and the owned coefficient mode that
-/// produced its value and update equations.
-pub struct ExactJointEfsEvaluation<M> {
-    pub evaluation: gam_problem::EfsEval,
-    pub mode: M,
-}
-
 /// Why an exact-joint evaluation produced no evaluation at this θ.
 ///
 /// A custom-family inner solve's refusal is carried whole. Its certificate
@@ -2656,13 +2649,6 @@ impl<'d> ExactJointDesignCache<'d> {
         {
             self.last_cost = Some(cost);
         }
-    }
-
-    /// Revoke objective values when the row measure changes while retaining
-    /// the realized design at the current theta.
-    fn invalidate_objective_memo(&mut self) {
-        self.last_cost = None;
-        self.last_eval = None;
     }
 
     fn specs(&self) -> Vec<&TermCollectionSpec> {
@@ -3223,7 +3209,6 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     Mode,
     FitFn,
     ExactFn,
-    ExactEfsFn,
     SeedFn,
 >(
     data: ArrayView2<'_, f64>,
@@ -3233,12 +3218,10 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     joint_setup: &ExactJointHyperSetup,
     analytic_joint_gradient_available: bool,
     analytic_joint_hessian_available: bool,
-    disable_fixed_point: bool,
     walk_signals: Option<crate::exact_mode_branch::OuterWalkSignals>,
     outer_derivative_policy: gam_problem::custom_family::OuterDerivativePolicy,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
-    mut exact_efs_fn: ExactEfsFn,
     mut seed_inner_beta_fn: SeedFn,
 ) -> Result<SpatialLengthScaleOptimizationResult<FitOut>, FitFailure>
 where
@@ -3255,11 +3238,6 @@ where
         gam_solve::estimate::reml::reml_outer_engine::EvalMode,
         Option<Mode>,
     ) -> Result<ExactJointEvaluation<Mode>, ExactJointRefusal>,
-    ExactEfsFn: FnMut(
-        &Array1<f64>,
-        &[TermCollectionSpec],
-        &[TermCollectionDesign],
-    ) -> Result<ExactJointEfsEvaluation<Mode>, ExactJointRefusal>,
     SeedFn: FnMut(&Array1<f64>) -> Result<gam_solve::rho_optimizer::SeedOutcome, EstimationError>,
 {
     let n_blocks = block_specs.len();
@@ -3452,14 +3430,13 @@ where
     let n_total = data.nrows();
 
     let exact_fn_cell = std::cell::RefCell::new(&mut exact_fn);
-    let exact_efs_fn_cell = std::cell::RefCell::new(&mut exact_efs_fn);
 
     // ── κ-optimization scaling instrumentation ──
     //
-    // Per-phase wall-clock counters for the three kinds of evaluator
-    // invocation the κ outer drives: cost-only line-search probes,
-    // value-and-gradient(/Hessian) evaluations at accepted iterates, and
-    // EFS fixed-point evaluations. Each invocation emits one
+    // Per-phase wall-clock counters for the two kinds of evaluator
+    // invocation the κ outer drives: cost-only line-search probes and
+    // value-and-gradient(/Hessian) evaluations at accepted iterates. Each
+    // invocation emits one
     // `[KAPPA-PHASE]` log line with a per-call elapsed time, plus the
     // running call counter and a summary `theta_norm` /
     // `log_kappa_norm` so the bench runner can attribute cost to
@@ -3473,8 +3450,6 @@ where
     let kphase_cost_total_s: Cell<f64> = Cell::new(0.0);
     let kphase_eval_calls: Cell<usize> = Cell::new(0);
     let kphase_eval_total_s: Cell<f64> = Cell::new(0.0);
-    let kphase_efs_calls: Cell<usize> = Cell::new(0);
-    let kphase_efs_total_s: Cell<f64> = Cell::new(0.0);
     let kphase_optim_start = std::time::Instant::now();
     let kphase_log_kappa_dim = log_kappa_dim;
     let kphase_log_norms = |theta: &Array1<f64>| -> (f64, f64) {
@@ -3517,7 +3492,9 @@ where
         } else {
             DeclaredHessianForm::Unavailable
         },
-        disable_fixed_point,
+        // Every family on this driver has a joint Hessian that moves with β, so
+        // the Wood-Fasiolo invariant a fixed point needs fails: no EFS lane.
+        true,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // n-scaled profiled-criterion calibration for every family (#1053 /
@@ -3748,46 +3725,12 @@ where
             walk_signals
                 .as_ref()
                 .map(|signals| signals.reset_counter::<&mut NBlockExactJointState<'_, Mode>>()),
-            Some(
-                |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                    ctx.ensure_theta(theta)?;
-                    let design_revision = Some(ctx.cache.design_revision());
-                    let specs = collect_specs(&ctx.cache);
-                    let designs = collect_designs(&ctx.cache);
-                    let t0 = std::time::Instant::now();
-                    let eval_result = (*exact_efs_fn_cell.borrow_mut())(
-                        theta,
-                        &specs,
-                        &designs,
-                    );
-                    let elapsed_s = t0.elapsed().as_secs_f64();
-                    kphase_efs_calls.set(kphase_efs_calls.get() + 1);
-                    kphase_efs_total_s.set(kphase_efs_total_s.get() + elapsed_s);
-                    let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
-                    log::debug!(
-                        "[KAPPA-PHASE] phase=efs call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                        kphase_efs_calls.get(),
-                        design_revision,
-                        theta_norm,
-                        log_kappa_norm,
-                        elapsed_s,
-                    );
-                    let ExactJointEfsEvaluation { evaluation, mode } =
-                        eval_result.map_err(|err| {
-                            err.into_trial_error("n-block exact-joint spatial EFS evaluation failed")
-                        })?;
-                    // An EFS solve can select a different coefficient mode at
-                    // the same theta.  Revoke any derivative memo assembled
-                    // from the previous mode before installing this carrier;
-                    // a later analytic certification must then re-evaluate and
-                    // replace both the derivative payload and the owned mode
-                    // atomically.
-                    ctx.cache.invalidate_objective_memo();
-                    ctx.cache.store_cost_only(theta, evaluation.cost);
-                    ctx.install_terminal_mode(theta, evaluation.cost, mode);
-                    Ok(evaluation)
-                },
-            ),
+            None::<
+                fn(
+                    &mut &mut NBlockExactJointState<'_, Mode>,
+                    &Array1<f64>,
+                ) -> Result<gam_problem::EfsEval, EstimationError>,
+            >,
         );
         let mut obj = obj
             .with_seed_inner_state(
@@ -3799,22 +3742,14 @@ where
             // objective OWN its terminal coefficient mode.
             //
             // `ClosureObjective::owns_terminal_coefficient_mode()` is exactly
-            // `terminal_eval_order.is_some()`. Without this call it answered
-            // false, so `finalize_outer_result` fell through to `eval_efs` and
-            // the terminal owner became the Fellner-Schall mode installed by the
-            // EFS closure -- which has just invalidated the derivative memo.
-            // Certification then missed the memo on BOTH its value lane and its
-            // derivative lane and ran two fresh inner solves, warm-started off
-            // whatever preceded them. Three coefficient modes at one theta, and
-            // the published projected-gradient norm belonged to none of the
-            // states any other consumer reads.
+            // `terminal_eval_order.is_some()`. The declaration routes finalization
+            // through `eval_outer`, where `install_terminal_mode` and `store_eval`
+            // sit together as one atomic pair, so certification reads the memo of
+            // the mode the fit publishes instead of solving again.
             //
-            // Mode discrimination was never the gap -- every memo read is already
-            // ANDed with `terminal_mode_matches`, which compares theta AND the
-            // mode objective bitwise, so a stale-mode memo cannot be served. What
-            // was missing is the declaration that routes finalization through
-            // `eval_outer`, where `install_terminal_mode` and `store_eval` sit
-            // together as the atomic pair the EFS closure's comment promises.
+            // Every memo read is ANDed with `terminal_mode_matches`, which compares
+            // theta AND the mode objective bitwise, so a stale-mode memo cannot be
+            // served.
             //
             // The order must match what certification requests or the memo is
             // missed anyway: `certify_outer_optimality_at_terminal_fidelity` asks
@@ -3845,14 +3780,12 @@ where
     // attribution).
     let kphase_total_s = kphase_optim_start.elapsed().as_secs_f64();
     log::debug!(
-        "[KAPPA-PHASE-SUMMARY] log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs={} efs_total_s={:.4} optim_total_s={:.4}",
+        "[KAPPA-PHASE-SUMMARY] log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs=0 efs_total_s=0.0000 optim_total_s={:.4}",
         kphase_log_kappa_dim,
         kphase_cost_calls.get(),
         kphase_cost_total_s.get(),
         kphase_eval_calls.get(),
         kphase_eval_total_s.get(),
-        kphase_efs_calls.get(),
-        kphase_efs_total_s.get(),
         kphase_total_s,
     );
     let timing = SpatialLengthScaleOptimizationTiming {
@@ -3861,8 +3794,8 @@ where
         cost_total_s: kphase_cost_total_s.get(),
         eval_calls: kphase_eval_calls.get(),
         eval_total_s: kphase_eval_total_s.get(),
-        efs_calls: kphase_efs_calls.get(),
-        efs_total_s: kphase_efs_total_s.get(),
+        efs_calls: 0,
+        efs_total_s: 0.0,
         design_revision_delta: 0,
         optim_total_s: kphase_total_s,
     };
