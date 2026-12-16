@@ -73,17 +73,17 @@ gam predict model.gam new.csv --out predictions.csv --uncertainty --level 0.95
 A survival model predicts curves. Ask for them at the times you need:
 
 ```python
-n = 400
-age = rng.uniform(40, 75, n)
-time, censored = rng.exponential(np.exp(3 - 0.04 * (age - 55))), rng.exponential(20, n)
-cohort = pd.DataFrame({"entry": 0.0, "exit": np.minimum(time, censored) + 0.1,
-                       "event": (time < censored).astype(float), "age": age})
+# Time in days; status is 2 for a death.
+lung = pd.read_csv("https://vincentarelbundock.github.io/Rdatasets/csv/survival/cancer.csv")
+lung = lung[["time", "status", "age", "sex"]]
+lung["dead"] = lung.status - 1
 
-prediction = gamfit.fit(cohort, "Surv(entry, exit, event) ~ s(age)").predict(cohort.head(5))
-print(prediction.survival_at([1, 5, 10]))           # one row per person, one column per time
-print(prediction.hazard_at([1, 5, 10]))
-print(prediction.cumulative_hazard_at([1, 5, 10]))
-prediction.write_survival_at_csv("survival.csv", times=[1, 5, 10])
+prediction = gamfit.fit(lung, "Surv(time, dead) ~ s(age) + sex").predict(lung.head(5))
+days = [180, 365, 730]
+print(prediction.survival_at(days))                 # one row per person, one column per time
+print(prediction.hazard_at(days))
+print(prediction.cumulative_hazard_at(days))
+prediction.write_survival_at_csv("survival.csv", times=days)
 ```
 
 For many people and times, `survival_at_chunks` returns the same matrix in pieces.

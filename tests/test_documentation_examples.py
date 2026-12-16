@@ -93,7 +93,8 @@ def test_python_documentation_page(path, tmp_path):
             start = source.count("\n", 0, match.start("body"))
             body = match["body"].splitlines()
             lines[start:start + len(body)] = body
-    script = tmp_path / f"{path.stem}.py"
+    # Not the page's own name: a script called sklearn.py hides scikit-learn.
+    script = tmp_path / f"page_{path.stem}.py"
     script.write_text("\n".join(lines) + "\n", encoding="utf-8")
     completed = subprocess.run(
         [sys.executable, script.name], cwd=tmp_path, env={**os.environ, "MPLBACKEND": "Agg"},

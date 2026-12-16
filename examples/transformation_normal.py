@@ -12,5 +12,8 @@ data = pd.DataFrame({"x": x, "y": 2 * x + rng.gamma(2, 0.3, n)})
 
 model = gamfit.fit(data, "y ~ x", transformation_normal=True)
 
-print(model.predict(pd.DataFrame({"x": [0.25, 0.75]}), interval=0.9, observation_interval=True).T)
+new = pd.DataFrame({"x": [0.25, 0.75]})
+print("mean", model.predict(new))
+print("5%, 50% and 95% quantiles")
+print(np.quantile(model.sample_replicates(new, 2000), [0.05, 0.5, 0.95], axis=0))
 print("scores should look standard normal:", np.std(model.transformation_score(data)))
