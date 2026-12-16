@@ -1,5 +1,24 @@
 ## Unreleased
 
+- **One solver finds the coefficients of every model with several predictors.** Survival,
+  marginal-slope, location-scale and multinomial models had two solvers, a joint one and one that
+  went block by block, with about ten rules for giving up. There is one now. It ends at a
+  certified optimum, or it says why it cannot reach one. Results that change:
+  - Where the coefficients have several optima, the fit takes the lowest one before it evaluates
+    the smoothing criterion there. A criterion that could not be evaluated used to hand the fit to
+    a higher optimum. A search along a length scale checks its final point from every start.
+  - A solve that leaves one basin for another is no longer taken for a stalled one. It was refused
+    a few steps before the optimum (gam#4592).
+  - Before the solver accepts an optimum, it looks once for a way down along negative curvature. A
+    saddle point could pass where earlier steps had been cut short.
+  - A smooth with several penalties may be smoothed further than before (gam#1561), and a search
+    that starts at the smoothest fit can end there.
+  - A fit at given smoothing strengths reports the complete criterion.
+  - A column that the solver cannot tell from the others is dropped by name, with the advice to
+    centre or rescale the covariate. It does not refuse the fit.
+
+  The Rust crate `gam-identifiability` is now a module of `gam-custom-family`.
+
 - **A multi-block fit says when its outer curvature was not checked.** Some families return no
   second-order terms for a pair of length scales or warps that move two designs at once: survival
   location-scale models and flexible links among them. The missing terms used to count as zero. The
