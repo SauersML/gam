@@ -2355,39 +2355,6 @@ fn beta_precision_anchor_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Re
 }
 
 #[test]
-fn a_start_outside_the_link_domain_gives_the_criterion_of_a_cold_start() {
-    // A search over a length scale starts each design from the coefficients of
-    // the one before it. In a nearly collinear basis these can put the linear
-    // predictor of the new design far outside the domain of the log link. The
-    // criterion is a function of the smoothing strength, not of that start.
-    let fixture = beta_precision_anchor_fixture();
-    let (w, x) = (fixture.1, fixture.2);
-    let y = Array1::from_shape_fn(w.len(), |i| ((i * 7) % 5) as f64);
-    let cfg = RemlConfig::external(
-        GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Poisson,
-            InverseLink::Standard(StandardLink::Log),
-        )),
-        1e-8,
-        false,
-    );
-    let rho = array![0.0];
-    let cold = beta_precision_anchor_state(&y, &w, &x, &cfg)
-        .compute_cost(&rho)
-        .expect("the cold start has a criterion");
-    let carried = beta_precision_anchor_state(&y, &w, &x, &cfg);
-    carried.setwarm_start_original_beta(Some(array![0.0, -4.0e4, 0.0].view()));
-    assert!(
-        carried.current_original_basis_beta().is_some(),
-        "the start under test has to be installed"
-    );
-    let warm = carried
-        .compute_cost(&rho)
-        .expect("a start outside the link's domain must not end the fit");
-    assert_eq!(warm.to_bits(), cold.to_bits(), "{warm} against {cold}");
-}
-
-#[test]
 fn cubature_pirls_uses_lambda_search_frozen_beta_precision_2632() {
     // Sigma-point fits are evaluations of the same profiled criterion as the
     // production lambda search. They must therefore inherit its frozen

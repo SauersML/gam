@@ -3113,14 +3113,7 @@ impl<'a> RemlState<'a> {
                                 | pirls::PirlsStatus::StalledAtValidMinimum
                         )
                     }
-                    // Coefficients carried over from another design can put the
-                    // linear predictor where the link or a row of the
-                    // likelihood has no value. That is a fault of the start.
-                    Err(error) => matches!(
-                        error,
-                        EstimationError::InverseLinkDomainViolation { .. }
-                            | EstimationError::PirlsRowGeometryUnrepresentable { .. }
-                    ),
+                    Err(_) => false,
                 };
             if warm_started_non_minimum {
                 let problem_cold = pirls::PirlsProblem {
