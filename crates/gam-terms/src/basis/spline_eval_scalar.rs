@@ -67,8 +67,6 @@ impl PeriodicBSplineBasisSpec {
     }
 }
 
-}
-
 /// Build a dense periodic cardinal B-spline design for one circular parameter.
 ///
 /// Row `i` contains `num_basis` periodic basis functions evaluated at `u[i]`.
