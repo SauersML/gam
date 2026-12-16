@@ -3522,8 +3522,7 @@ pub(crate) fn frozen_spatial_identifiability_transform(
 ///   smooth appears in multiple formula channels (e.g. marginal and slope).
 ///   Two channels with identical raw bases have cosine-similarity 1.0 between
 ///   the corresponding columns; that aliasing is detected and resolved by the
-///   joint cross-block identifiability audit (`audit_identifiability` /
-///   `audit_identifiability_channel_aware`), not here.
+///   joint cross-block identifiability audit (`audit_identifiability`), not here.
 pub(crate) fn spatial_parametric_constraint_block(data: ArrayView2<'_, f64>) -> Array2<f64> {
     let n = data.nrows();
     Array2::<f64>::ones((n, 1))

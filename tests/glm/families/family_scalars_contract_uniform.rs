@@ -207,7 +207,6 @@ fn bms_marginal_block_beta_zero_nonzero_offset_self_computes_ok() {
     let state = FamilyLinearizationState {
         beta: &beta_zero,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: s,
     };
     let jac = cb
@@ -260,7 +259,6 @@ fn bms_marginal_block_beta_nonzero_scalars_none_fd_match() {
     let state = FamilyLinearizationState {
         beta: &beta,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: s,
     };
     let jac = cb
@@ -310,7 +308,6 @@ fn bms_slope_block_beta_zero_nonzero_offset_self_computes_ok() {
     let state = FamilyLinearizationState {
         beta: &beta_zero,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: s,
     };
     let jac = cb
@@ -367,7 +364,6 @@ fn bms_slope_block_beta_nonzero_scalars_none_fd_match() {
     let state = FamilyLinearizationState {
         beta: &beta,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: s,
     };
     let jac = cb

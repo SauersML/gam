@@ -318,7 +318,6 @@ fn time_jacobian_at_zero_beta_matches_rigid() {
     let state = FamilyLinearizationState {
         beta: &zeros,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
     let jac = jac_cb
@@ -349,7 +348,6 @@ fn marginal_jacobian_at_zero_beta_matches_rigid() {
     let state = FamilyLinearizationState {
         beta: &zeros,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
     let jac = jac_cb
@@ -397,7 +395,6 @@ fn time_jacobian_matches_finite_difference_at_zero_beta() {
     let state = FamilyLinearizationState {
         beta: &zeros,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
     let analytic = jac_cb
@@ -440,7 +437,6 @@ fn marginal_jacobian_matches_finite_difference_at_zero_beta() {
     let state = FamilyLinearizationState {
         beta: &zeros,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
     let analytic = jac_cb
@@ -487,7 +483,6 @@ fn timewiggle_jacobians_refuse_at_nonzero_beta_without_family_scalars() {
     let state = FamilyLinearizationState {
         beta: beta.as_slice().unwrap(),
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
 

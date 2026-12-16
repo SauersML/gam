@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Models with several predictors are checked for redundant columns once, by one rule.** A fit
+  ran up to four checks, each with its own idea of rank, and one of them refused models whose
+  columns were only correlated. Now the rows and the penalties decide together. A column that
+  others reproduce yields to them, and the log names it. A fit is refused only where two blocks
+  with an equal claim share a direction, or where one block repeats itself. A column that the rows
+  tell apart in their last digits only, such as the cube of a calendar year beside the year and its
+  square, yields with a warning to centre or rescale the covariate. In the Rust crates,
+  `gam_identifiability::families`, `gam_identifiability::precondition`, `FamilyChannelHessian`,
+  `AliasedPair`, `JointRankCertificate` and `MapUniquenessError` are gone.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard

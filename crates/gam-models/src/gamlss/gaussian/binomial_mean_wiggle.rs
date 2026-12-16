@@ -1842,7 +1842,7 @@ mod exact_frozen_monotonicity_tests {
     }
 
     /// The two blocks' COEFFICIENT COORDINATES, as this family answers for them
-    /// (gam#2748), at the probe state `pre_fit_coefficient_coordinates` builds:
+    /// (gam#2748), at the state a fit asks them for:
     /// warm start or zeros, at RAW block width.
     ///
     /// The warp coordinate is structural and the mean coordinate is not, and

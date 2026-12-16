@@ -84,63 +84,16 @@ pub(crate) fn rigid_observed_eta(q: f64, g: f64, z: f64, probit_scale: f64) -> f
     q * rigid_observed_scale(g, probit_scale) + rigid_observed_slope(g, probit_scale) * z
 }
 
-/// Survival row Hessian row metric at a β-independent pilot η, used to
-/// build the W inner product for cross-block orthogonalisation of the
-/// score-warp and link-deviation flex bases. The previous implementation
-/// copied the Bernoulli probit IRLS row weight
-/// `w · φ(η)² / (Φ(η)·(1 − Φ(η)))` from BMS verbatim, but that is the row
-/// curvature for a Bernoulli probit likelihood, not for the survival
-/// marginal-slope likelihood. The survival row neg-log Hessian wrt η₁
-/// (the dominant linear-predictor channel — both event and censored rows
-/// contribute through it) at fixed β is
+/// Row curvature of the survival negative log-likelihood in `η₁` at a pilot `η`:
 ///
-///   u2_eta1[i] = (1 − d_i) · w_i · d²/dη²[−log Φ(−η_i)]
-///              + d_i · w_i
+/// ```text
+/// w · [(1 − d) · d²/dη²(−log Φ(−η)) + d]
+/// ```
 ///
-/// where the first term is the censored-row Mills-ratio second derivative
-/// computed via `signed_probit_neglog_derivatives_up_to_fourth(-η, w·(1−d))`
-/// (matching `row_primary_closed_form` at ~3483 column `u2_eta1`) and the
-/// second term is the event-row contribution from `−log φ(η) = η²/2 + …`,
-/// whose η-Hessian is `w·d`. This is exactly the curvature the joint
-/// penalised Hessian sees along the dominant linear-predictor direction at
-/// the pilot, so `Aᵀ W C̃ = 0` after the cross-block reparam is preserved in
-/// the inner product PIRLS uses (modulo β-dependent drift between pilot and
-/// running η — second-order in the off-anchor direction and bounded by the
-/// Mills-ratio curvature scaling shared between both branches).
-///
-/// The pilot η is β-independent so this remains a one-shot construction-time
-/// step. See the long comment block in bernoulli_marginal_slope.rs:19180 for
-/// the BMS analogue and the failure mode the metric prevents (REML can
-/// otherwise collapse the alias eigenvalue when `Aᵀ W_pirls C̃ ≠ 0`).
-///
-/// # Residual approximation
-///
-/// This is the η₁-channel row curvature. The full survival row Hessian is
-/// 4×4 in primary scalars `(q₀, q₁, qd₁, g)` and chains differently into
-/// each block (time/marginal share `dη₁/dq = c`; slope chains through
-/// `dη₁/dg = q₁·c₁ + s_f·z`; flex bases chain through `dη₁/dη = 1`). The
-/// cross-block orthogonalisation here is therefore exact in the η₁
-/// direction and approximate along the η₀ and ad₁ directions and between
-/// blocks whose chain factors differ. In practice η₁ dominates because
-/// both event and censored rows contribute through it while only entry
-/// contributes to η₀; the alias structure the audit reported on the
-/// large-scale fit is along the η₁ channel (time ↔ marginal ↔ slope
-/// ↔ score_warp ↔ link_dev all share constant + low-order columns that
-/// project onto η₁). A fully chain-corrected metric is exactly what
-/// `identifiability::families::compiler` (Phase 3, family-agnostic
-/// `RowJacobianOperator` / `RowHessian` driver)
-/// provides as the canonical home; this SMGS pre-PIRLS pilot reparam is
-/// the principled scope for *alias killing only*. Two blocks with the
-/// same chain factor (time ↔ marginal here, both `dη₁/dq = c`) produce
-/// identical η contributions iff their bare-design columns are linearly
-/// dependent — killed by bare-design orthogonality regardless of chain.
-/// Different-chain aliases (marginal ↔ slope) require alias structure
-/// that exactly matches the chain ratio `(q₁·c₁ + s_f·z)/c`, a
-/// degenerate case not observed. The large-scale alias chain the audit
-/// reported (`time ↔ marginal ↔ slope ↔ score_warp ↔ link_dev`) is
-/// driven by shared constant + low-order columns — chain-independent and
-/// killed by this scalar W. The reparam is one-shot and pre-PIRLS by
-/// necessity: PIRLS itself cannot proceed on the aliased design.
+/// The score-warp and link-deviation bases are made orthogonal to their anchor
+/// blocks in this metric before the fit. It is exact along `η₁`, the channel both
+/// event and censored rows feed. Blocks that chain through the other channels are
+/// orthogonal only approximately, which costs conditioning and not correctness.
 pub(crate) fn survival_pilot_irls_row_metric_at_eta(
     eta_pilot: &Array1<f64>,
     sample_weights: &Array1<f64>,

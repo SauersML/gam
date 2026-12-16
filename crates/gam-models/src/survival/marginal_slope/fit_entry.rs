@@ -1745,7 +1745,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         // (seeded at `influence_absorber_log_lambda(n)`). Its
         // gauge priority (130) sits strictly between marginal (150) and slope
         // (120): the residualization already removes the marginal-aligned
-        // component, and the 130 tier makes the canonical-gauge RRQR demote the
+        // component, and the 130 tier makes the identifiability audit demote the
         // *slope* direction (not the absorber) on any shared leakage axis — the
         // discrete realization of `ψ − Π_η[ψ]`. Dropped at predict.
         if let Some(z_tilde) = influence_active {

@@ -73,20 +73,20 @@ gam_linalg::impl_reason_error_boilerplate! {
 
 /// Installed cross-block flex block on the runtime.
 ///
-/// Direct on-runtime image of `identifiability::families::compiler::CompiledBlock`:
-/// `anchor_correction` = `compiled.anchor_correction` (the d × k matrix M),
+/// `anchor_correction` is the d × k matrix M of
+/// [`gam_identifiability::residual::ResidualBlock`], and
 /// `anchor_components` = the per-anchor predict-time tags (the parent
 /// predictor uses them to rebuild `n_row` at predict-time rows). The
 /// post-residualisation row evaluator is
 ///
 ///   design_row(x) = pure_span_row(x) − n_row · M
 ///
-/// The compiler bakes the orthonormalising rotation into M, so no
+/// M already contains the orthonormalising rotation, so no
 /// separate rotation matrix is stored on the install state.
 #[derive(Clone, Debug)]
 pub(crate) struct InstalledFlexBlock {
     /// Anchor correction matrix `M ∈ R^{d × k}` from
-    /// `CompiledBlock::anchor_correction`. The design evaluator subtracts
+    /// `ResidualBlock::anchor_correction`. The design evaluator subtracts
     /// `n_row · M` per row.
     pub anchor_correction: Array2<f64>,
     /// Per-anchor predict-time tags, in the order the anchors were stacked
@@ -944,35 +944,27 @@ impl DeviationRuntime {
         self.installed_flex_block.as_ref()
     }
 
-    /// Single-step install of a compiled flex block from
-    /// `identifiability::families::compiler::compile`.
+    /// Install the residual of this block against a non-empty anchor union.
     ///
-    /// Semantics:
-    /// - `compiled.t_lw` is the right-selector `V` applied to `span_c{0..3}`,
-    ///   `right_boundary_value_row`, and `monotonicity_constraint_rows`.
-    /// - `compiled.anchor_correction` (always `Some` for non-empty anchor
-    ///   unions) is the d×k correction `M`.
-    /// - `anchor_components` records the per-anchor predict-time tags so
-    ///   the saved-model rebuild can replay the anchor row map.
-    /// - `n_train_at_training` is cached for
-    ///   `design_at_training_with_residual`.
+    /// `residual.directions` is the right-selector `V` applied to
+    /// `span_c{0..3}`, `right_boundary_value_row`, and
+    /// `monotonicity_constraint_rows`. `anchor_components` lets the saved-model
+    /// rebuild replay the anchor row map, and `n_train_at_training` is cached for
+    /// `design_at_training_with_residual`.
     pub(crate) fn install_compiled_flex_block(
         &mut self,
-        compiled: &gam_identifiability::families::compiler::CompiledBlock,
+        residual: gam_identifiability::residual::ResidualBlock,
         anchor_components: Vec<AnchorComponentTag>,
         n_train_at_training: Array2<f64>,
     ) -> Result<(), String> {
-        let m = compiled.anchor_correction.as_ref().ok_or_else(|| {
-            "DeviationRuntime::install_compiled_flex_block: compiled block has no \
-             anchor_correction — install requires a non-empty anchor union"
-                .to_string()
-        })?;
-        let installed = InstalledFlexBlock {
-            anchor_correction: m.clone(),
-            anchor_components,
-        };
         self.anchor_rows_at_training = Some(n_train_at_training);
-        self.compose_anchor_orthogonalisation(&compiled.t_lw, Some(installed))
+        self.compose_anchor_orthogonalisation(
+            &residual.directions,
+            Some(InstalledFlexBlock {
+                anchor_correction: residual.anchor_correction,
+                anchor_components,
+            }),
+        )
     }
 
     /// Cached parametric-anchor matrix at training rows, installed by

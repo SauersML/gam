@@ -88,7 +88,6 @@ fn timewiggle_time_jacobian_nonzero_at_zero_beta_linearization() {
     let state = crate::custom_family::FamilyLinearizationState {
         beta: &empty,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: 1.0,
     };
     let jac = crate::custom_family::BlockEffectiveJacobian::effective_jacobian_at(&jac_cb, &state)
