@@ -526,7 +526,7 @@ impl SurvivalMarginalSlopeFamily {
     /// fraction with `min η′₁ > 0` is interior by the bisection's resolution
     /// only, and the likelihood's `−log η′₁` then hands the inner solve a seed
     /// whose gradient scales as `1/η′₁` and whose curvature scales as `1/η′₁²`.
-    /// Measured on docs/marginal-slope.md:205 (#2627): every seed started at
+    /// Measured on the survival fit of #2627: every seed started at
     /// `min η′₁ = 1.9e-14`, with gradient `6e13` and curvature `4e27`, and every
     /// one was refused at the reduced-face first-order KKT check before the
     /// solver started.

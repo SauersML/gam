@@ -62,9 +62,10 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"polya-gamma"` | Logistic regression | the exact posterior |
+| `"conjugate-gaussian"` | Gaussian models | the exact posterior |
+| `"polya-gamma"`, `"polya-gamma-jeffreys"` | Logistic regression, without and with the Jeffreys prior | the exact posterior |
 | `"nuts"` | Other GLMs and most survival models | the exact posterior |
-| `"laplace"` | Gaussian, location-scale, binary marginal-slope, transformation-normal and latent survival models | a normal approximation |
+| `"laplace"` | Location-scale, binary marginal-slope, transformation-normal and latent survival models | a normal approximation |
 | `"truncated-laplace"` | Shape-constrained smooths | a normal approximation, cut to the constraint |
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
@@ -74,5 +75,6 @@ see `posterior.covariance_source`.
 ## Has it converged?
 
 `posterior.converged` is true when R-hat is below 1.1 and the effective sample size
-is above 100. If not, raise `samples=`, or try another `seed`. For `"laplace"` the
-draws are independent, so these numbers carry no information.
+is above 100. If not, raise `samples=`, or try another `seed`. For `"laplace"` and
+`"conjugate-gaussian"` the draws are independent, so these numbers carry no
+information.

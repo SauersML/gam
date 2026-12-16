@@ -45,6 +45,10 @@ Set `survival_likelihood=`:
 
 On the command line the option is `--survival-likelihood`.
 
+The noise of a location-scale model is `gaussian`. Add
+`survmodel(distribution=logistic)` or `survmodel(distribution=gumbel)` to the
+formula to change it.
+
 ## Baseline shape
 
 `baseline_target=` starts from a parametric hazard: `"weibull"`, `"gompertz"`

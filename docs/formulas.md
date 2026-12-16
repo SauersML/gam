@@ -212,4 +212,4 @@ size of the learned correction to the link.
 
 `timewiggle(internal_knots=8)` lets the baseline hazard depart from a Weibull or
 Gompertz shape, and `survmodel(distribution=logistic)` sets the residual
-distribution. Both are described under [Survival models](survival.md).
+distribution of a location-scale model. See [Survival models](survival.md).
