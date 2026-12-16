@@ -190,7 +190,8 @@ def fit(
         ``"weibull"``, ``"gompertz"`` or ``"gompertz-makeham"``.
     baseline_scale, baseline_shape, baseline_rate, baseline_makeham:
         Its parameters, all positive: scale and shape for Weibull, rate for the two Gompertz
-        forms, and the added constant hazard for Gompertz-Makeham.
+        forms, and the added constant hazard for Gompertz-Makeham. Picked from the data when
+        left out.
     z_column:
         Column with the score of a marginal-slope model.
     residual_columns:
