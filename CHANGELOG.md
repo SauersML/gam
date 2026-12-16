@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Intervals of constrained fits with an estimated scale use Student's t**, as those of free fits
+  do. They used the normal quantile, so any bound, even one far out of reach, made the interval of
+  the mean narrower: by 12 % on ten residual degrees of freedom and by 1 % on 135.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
