@@ -81,45 +81,6 @@ impl GamlssLambdaLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct GamlssBetaLayout {
-    pub(crate) pt: usize,
-    pub(crate) pls: usize,
-    pub(crate) pw: usize,
-}
-
-impl GamlssBetaLayout {
-    pub(crate) fn withwiggle(pt: usize, pls: usize, pw: usize) -> Self {
-        Self { pt, pls, pw }
-    }
-
-    pub(crate) fn total(self) -> usize {
-        self.pt + self.pls + self.pw
-    }
-
-    pub(crate) fn split_three(
-        self,
-        flat: &Array1<f64>,
-        context: &str,
-    ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-        if flat.len() != self.total() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "{context} length mismatch: got {}, expected {}",
-                    flat.len(),
-                    self.total()
-                ),
-            }
-            .into());
-        }
-        Ok((
-            flat.slice(s![0..self.pt]).to_owned(),
-            flat.slice(s![self.pt..self.pt + self.pls]).to_owned(),
-            flat.slice(s![self.pt + self.pls..self.total()]).to_owned(),
-        ))
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct FamilyMetadata {
     pub name: &'static str,
@@ -1467,9 +1428,8 @@ mod binomial_mean_wiggle_saved_frame_tests {
 ///     [X B⊥]ᵀ diag(m₂) [X B⊥] + penalties,      m₂ = ∂²(−ℓ)/∂q²
 /// ```
 ///
-/// — see [`BinomialMeanWiggleFamily::bmw_static_hessian_operator`], whose
-/// frozen arm has `dq_dq0 = 1` and `basis_d1 = 0`, collapsing its four row
-/// coefficients to `m₂` in every block. Its cross block is `Xᵀ diag(m₂) B⊥`,
+/// — see [`MeanWiggleRow`], which the frozen arm gives slope one and no further
+/// Taylor coefficient, leaving `m₂` in every block. Its cross block is `Xᵀ diag(m₂) B⊥`,
 /// and `W = diag(m₂)` makes that **zero by construction**. The two blocks are
 /// then exactly decoupled in the curvature the solve reads, which is what
 /// de-aliasing was for.
@@ -2537,8 +2497,8 @@ pub(crate) fn fit_binomial_mean_wiggle(
         let b_full = family.wiggle_design(frozen.view())?;
         let mut curvature = Array1::<f64>::zeros(n);
         for row in 0..n {
-            let (_, m2, _) =
-                family.neglog_q_derivatives(family.y[row], family.weights[row], working_q[row])?;
+            let (y, weight) = (family.y[row], family.weights[row]);
+            let [_, m2, ..] = family.loss_derivatives(y, weight, working_q[row], false)?;
             curvature[row] = if m2.is_finite() && m2 > 0.0 { m2 } else { 0.0 };
         }
         let (alias, bda) = dealias_warp_against_mean_block(&x_dense, &b_full, &curvature)?;
