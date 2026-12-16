@@ -15,7 +15,7 @@ use crate::inference::model::{FittedModel, PredictModelClass};
 use crate::inference::predict_input::build_predict_input_for_model;
 use gam_data::EncodedDataset;
 use gam_solve::pirls::{ResidualKind, glm_residuals};
-use gam_spec::GlmLikelihoodSpec;
+use gam_problem::GlmLikelihoodSpec;
 use gam_terms::inference::formula_dsl::formula_response_column;
 use ndarray::Array1;
 

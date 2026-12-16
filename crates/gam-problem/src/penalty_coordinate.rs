@@ -1,7 +1,5 @@
-//! Neutral penalty-coordinate contract (moved from solver::reml::reml_outer_engine
-//! under #1521). The enum is pure data; its operators use only gam-problem's own
-//! dense linalg helpers, so hosting it here lets the criterion/solver layers share
-//! one definition without an upward edge into the engine.
+//! The penalty coordinate shared by the criterion and solver layers.
+
 use gam_linalg::dense;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1};
 

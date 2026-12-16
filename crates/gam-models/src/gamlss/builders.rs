@@ -2486,7 +2486,7 @@ pub(crate) fn fit_binomial_mean_wiggle(
     // fit is still binomial with this resolved inverse link. Persist that
     // authority at the producer so every caller retains the response scale
     // after the joint mean/warp refit (issue #2748).
-    let likelihood_family = gam_spec::inverse_link_to_binomial_spec(&spec.link_kind)
+    let likelihood_family = gam_problem::inverse_link_to_binomial_spec(&spec.link_kind)
         .map_err(|err| err.to_string())?;
 
     let family = BinomialMeanWiggleFamily {

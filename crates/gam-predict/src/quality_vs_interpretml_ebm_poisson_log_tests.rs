@@ -64,7 +64,7 @@ use gam_terms::smooth::build_term_collection_design;
 use gam_test_support::reference::{
     Column, PairedFoldComparison, QualityPair, assert_paired_match_or_beat, run_python,
 };
-use gam_spec::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use crate::test_support::init_parallelism;
 use gam_data::{encode_recordswith_inferred_schema, load_csvwith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
