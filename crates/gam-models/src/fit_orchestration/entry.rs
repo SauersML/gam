@@ -3043,7 +3043,7 @@ fn fit_from_formula_once_with_notes(
 fn fit_materialized_once_with_notes(
     mat: MaterializedModel<'_>,
 ) -> Result<FormulaFitResult, WorkflowError> {
-    let inference_notes = mat.inference_notes;
+    let mut inference_notes = mat.inference_notes;
     let unidentified_scalar_terms = mat.unidentified_scalar_terms;
     // The materialized numeric covariate frame, kept across the `fit_model`
     // move. `SmoothBasisSpec::structural_feature_cols` indexes THIS matrix, so
@@ -3155,6 +3155,11 @@ fn fit_materialized_once_with_notes(
         }
         request => fit_model(request)?,
     };
+    if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
+        inference_notes
+            .advisories
+            .extend(falling_link::falling_link_notes(fit, inputs.prior_weights.view()));
+    }
     Ok(attach_basis_adequacy(
         result,
         standard_covariate_frame,
