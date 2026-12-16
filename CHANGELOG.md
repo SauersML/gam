@@ -7,7 +7,8 @@
   few dozen passes at any size. On one machine, at n = 1,000 the cubic case went from 33 s to 2.2 ms
   and the quintic case from 144 s to 7.4 ms; a million rows take 1 to 8 s. The selected λ is the
   same or has a higher restricted likelihood. Quintic scans that used to stop with "non-finite
-  interval arithmetic" now fit.
+  interval arithmetic" now fit. A smooth with `k=`, `knots=` or `domain=` gets the basis it asks for;
+  the scan used to ignore them and place a knot at every row.
 
 - **`duchon(x1, x2, x3)` fits past about 190,000 rows.** A Gaussian Duchon smooth of that size went
   to a different estimator, the residual cascade, which refused in 3-D and was slower and less

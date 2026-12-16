@@ -3985,9 +3985,8 @@ fn publish_expectile_sandwich_covariance(
 ///   through the scan would silently drop that penalty and select λ from the
 ///   bending penalty alone, which is exactly the EDF inflation #1266 reports.
 ///   Those fits fall through to the dense two-rho path, which owns both penalties
-///   jointly. Natural cubic regression (`bs="cr"`) terms also fall
-///   through: their knot-value parameterization is a finite-rank regression
-///   spline, not the scan's full smoothing-spline state-space posterior;
+///   jointly;
+/// - nobody chose its knots (`k=`, `knots=`, `domain=`, cyclic, `bs="cr"`);
 /// - the offset is identically zero and every weight is finite and positive;
 /// - at least `order + 1` distinct finite abscissae (the scan's `order`
 ///   diffuse innovations plus one proper innovation to profile σ²).
@@ -4082,22 +4081,12 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
         )
         || !bspec.boundary_conditions.is_free()
         || !matches!(bspec.boundary, gam_terms::basis::OneDimensionalBoundary::Open)
-        || matches!(
+        // The scan has a knot at every distinct `x`. That is the limit of a basis
+        // whose size nobody chose, and another model than `k=`, `knots=`,
+        // `domain=`, a cyclic basis or `bs="cr"` ask for.
+        || !matches!(
             bspec.knotspec,
-            gam_terms::basis::BSplineKnotSpec::PeriodicUniform { .. }
-        )
-        // `bs="cr"` materialises a `NaturalCubicRegression` value-knot
-        // spec: a Lancaster–Salkauskas cubic-regression basis whose columns
-        // index `f(x*_i)` at `k` quantile knots — a genuinely DIFFERENT finite
-        // basis (and hence a different penalized posterior) from the free
-        // integrated-Wiener natural spline the exact scan solves on the raw data
-        // points. The scan builds its own knots from `x` and ignores this spec,
-        // so routing a cr fit through it would silently solve the wrong model and
-        // (per #1844) return a non-`Standard` `SplineScan` result the predict-time
-        // design replay cannot reconstruct. Keep cr/cs on the dense path.
-        || matches!(
-            bspec.knotspec,
-            gam_terms::basis::BSplineKnotSpec::NaturalCubicRegression { .. }
+            gam_terms::basis::BSplineKnotSpec::Automatic { adaptive: true, .. }
         )
     {
         return None;
@@ -5315,6 +5304,13 @@ mod spline_scan_identifiability_routing_tests {
     fn centred_smooths_keep_the_scan() {
         assert!(routes_to_scan(""));
         assert!(routes_to_scan(", identifiability=\"sum_tozero\""));
+    }
+
+    /// A knot at every row is another model than a basis the user sized.
+    #[test]
+    fn chosen_knots_fall_through_to_the_dense_path() {
+        assert!(!routes_to_scan(", k=8"));
+        assert!(!routes_to_scan(", knots=[0.3, 0.6]"));
     }
 
     /// `identifiability="linear"` removes the `x` direction, which the scan's
