@@ -5135,7 +5135,7 @@ mod assembly_inner_status_gate_tests {
         use crate::constrained_posterior::{
             ConePosteriorMomentDecline, ConstrainedPosteriorGeometry,
         };
-        use crate::estimate::summary::SmoothPValueUnavailable;
+        use crate::estimate::SmoothPValueUnavailable;
         use gam_terms::inference::smooth_score_test::{
             ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
         };

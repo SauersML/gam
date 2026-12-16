@@ -452,9 +452,11 @@ impl<'a> ScoreTestFit<'a> {
         if coeff_range.end > lift.nrows() {
             return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
         }
-        // The term's penalty is centred at zero, so its own coordinates must be too.
+        // The term's penalty is centred at zero, so its own coordinates must be too, and an
+        // estimated scale reads the residual of the whole fit from there.
         if self.origin.as_ref().is_some_and(|origin| {
-            origin.slice(s![coeff_range.clone(), ..]).iter().any(|&value| value != 0.0)
+            matches!(self.scale, ScoreTestScale::Estimated { .. })
+                || origin.slice(s![coeff_range.clone(), ..]).iter().any(|&value| value != 0.0)
         }) {
             return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
         }
