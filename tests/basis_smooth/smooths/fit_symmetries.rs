@@ -329,6 +329,23 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
     assert_same("y + 1e4", &base, &fit(1.0, 1e4), [1e-6, 1e-4]);
 }
 
+/// The conditions for a minimum under a constraint have the units of the response. They were
+/// once compared with a fixed number, and a large response was refused.
+#[test]
+fn a_shaped_fit_scales_with_its_response() {
+    let [x, y] = noisy_curve(300, 1, 0.4, |x| (1.0 + 10.0 * x).ln());
+    let fit = |unit: f64| {
+        let y = each(&y, |y| unit * y);
+        let Curve { values, fit } =
+            curve("s(x, shape=monotone_increasing)", &[x.clone()], &y, &[grid(60)]);
+        Curve { values: each(&values, |value| value / unit), fit }
+    };
+    let base = fit(1.0);
+    for unit in [1e6, 1e-6] {
+        assert_same(&format!("{unit} y"), &base, &fit(unit), [2e-3, 1e-2]);
+    }
+}
+
 /// The least sigma was once a fixed number in raw units (#884).
 #[test]
 fn a_location_scale_fit_scales_with_its_response() {

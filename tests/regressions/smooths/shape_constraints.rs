@@ -1,15 +1,16 @@
 //! `shape=` smooths of one covariate: the fit succeeds, has the shape, and still
-//! follows the data (#509, #1191, #1786, #2601, #2705).
+//! follows the data (#509, #1191, #1380, #1786, #2601, #2705).
 
-use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum};
+use crate::common::{
+    SHAPES, assert_shape, config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum,
+};
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult};
+use gam_math::special::logistic;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 use std::f64::consts::PI;
-
-const SHAPES: [&str; 4] = ["monotone_increasing", "monotone_decreasing", "convex", "concave"];
 
 /// Fit `y ~ s(x, <options>)`; also the linear predictor on `points` even points.
 fn fit(
@@ -34,21 +35,6 @@ fn range(curve: &[f64]) -> f64 {
         - curve.iter().copied().fold(f64::INFINITY, f64::min)
 }
 
-/// The shape holds up to rounding at the given scale of the curve.
-fn assert_shape(shape: &str, curve: &[f64], scale: f64) {
-    let (order, sign, slack) = match shape {
-        "monotone_increasing" => (1, 1.0, 1e-6),
-        "monotone_decreasing" => (1, -1.0, 1e-6),
-        "convex" => (2, 1.0, 1e-5),
-        "concave" => (2, -1.0, 1e-5),
-        _ => panic!("unknown shape {shape}"),
-    };
-    for w in curve.windows(order + 1) {
-        let difference = if order == 1 { w[1] - w[0] } else { w[2] - 2.0 * w[1] + w[0] };
-        assert!(sign * difference >= -slack * scale.max(1.0), "{shape}: difference {difference:e}");
-    }
-}
-
 /// The free fit goes up and down by its whole range. A monotone fit has to stay up
 /// at the edge where the free one is down; a constraint that is dropped does not.
 #[test]
@@ -71,23 +57,32 @@ fn monotone_shapes_bind_on_a_hump() {
     }
 }
 
-/// `x²` already has the shape, so the constrained fit is as close to it as the
-/// free one. The level belongs to the intercept and is left out.
+/// The truth already has the shape, so the constrained fit is as close to it as the free
+/// one. The search once took the fits to the parabolas to a straight line (#1380). The level
+/// belongs to the intercept and is left out.
 #[test]
 fn a_shape_the_data_have_costs_no_accuracy() {
-    for (seed, shape) in [(3, "monotone_increasing"), (7, "convex")] {
-        let data = noisy_curve(400, seed, 0.05, |x| x * x);
+    type Truth = fn(f64) -> f64;
+    let cases: [(u64, &str, &str, Truth); 4] = [
+        (3, "monotone_increasing", ", k=12", |x| x * x),
+        (7, "convex", ", k=12", |x| x * x),
+        (0, "convex", "", |x| (x - 0.5).powi(2)),
+        (0, "concave", "", |x| -(x - 0.5).powi(2)),
+    ];
+    for (seed, shape, basis, truth) in cases {
+        let data = noisy_curve(400, seed, 0.05, truth);
+        let wanted: Vec<f64> = grid(101).into_iter().map(truth).collect();
         let error = |curve: &[f64]| {
-            let gaps: Vec<f64> = grid(101).iter().zip(curve).map(|(x, y)| y - x * x).collect();
+            let gaps: Vec<f64> = wanted.iter().zip(curve).map(|(f, y)| y - f).collect();
             let level = gaps.iter().sum::<f64>() / 101.0;
             (gaps.iter().map(|gap| (gap - level).powi(2)).sum::<f64>() / 101.0).sqrt()
         };
         let gaussian = FitConfig::default();
-        let free = curve(&data, ", k=12", &gaussian, 101);
-        let fit = curve(&data, &format!(", k=12, shape={shape}"), &gaussian, 101);
+        let free = curve(&data, basis, &gaussian, 101);
+        let fit = curve(&data, &format!("{basis}, shape={shape}"), &gaussian, 101);
         assert_shape(shape, &fit, range(&free));
         let (free, fit) = (error(&free), error(&fit));
-        assert!(free < 0.05, "the free fit misses by {free}");
+        assert!(free < 0.05 * range(&wanted), "the free fit misses by {free}");
         assert!(fit <= 1.10 * free, "{shape}: misses by {fit}, the free fit by {free}");
     }
 }
@@ -116,7 +111,8 @@ fn convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k() {
 
 /// These fits once stopped at a leave-one-out score that was not finite (#1191), at the
 /// moments of the constrained posterior and in the correction for the smoothing
-/// parameters (#2601), and they published negative variances (#2705).
+/// parameters (#2601), and they published negative variances (#2705). A shaped term also held
+/// a constant of its own, so the intercept was not the mean of the response.
 #[test]
 fn every_shape_fits_rising_data_with_the_default_basis() {
     let gaussian = FitConfig::default();
@@ -132,6 +128,12 @@ fn every_shape_fits_rising_data_with_the_default_basis() {
             assert_shape(shape, &curve, size);
             let (flat, own) = (shape == "monotone_decreasing", range(&curve));
             assert!(flat || own > 0.5 * size, "{shape}: range {own}, free {size}");
+            let level = fit.fit.beta[fit.design.intercept_range.start];
+            let term = fit.design.design.dot(&fit.fit.beta) - level;
+            let term = term.mean().expect("rows");
+            assert!(term.abs() <= 1e-8 * size, "{shape}: the term has the mean {term:e}");
+            let gap = level - data[1].iter().sum::<f64>() / data[1].len() as f64;
+            assert!(gap.abs() <= 1e-6 * size, "{shape}: the intercept is off by {gap:e}");
             let fit = &fit.fit;
             corrected += usize::from(fit.covariance_corrected.is_some());
             let conditional = fit.covariance_conditional.as_ref().expect("a covariance");
@@ -173,6 +175,32 @@ fn low_counts_keep_the_shape_1786() {
         let options = format!("{basis}, shape=monotone_increasing");
         let fit = curve(data, &options, &config(family), 600);
         assert_shape("monotone_increasing", &fit, range(&fit));
+    }
+}
+
+/// The counts fall in one step. A free smooth rings around it, the shaped one does not, also
+/// when the predictor has another smooth.
+#[test]
+fn a_shaped_term_keeps_its_shape_beside_a_free_one() {
+    for seed in [31, 32] {
+        let mut rng = TestRng::new(seed);
+        let [mut t, mut z, mut y] = [(); 3].map(|()| Vec::new());
+        for _ in 0..800 {
+            let (at, level) = (rng.unit(), rng.unit());
+            let step = logistic((level - 0.5) / 0.05);
+            y.push(rng.poisson((1.0 + 0.8 * (4.0 * at).sin() - 1.5 * step).exp()) as f64);
+            t.push(at);
+            z.push(level);
+        }
+        let data = dataset(&[("t", &t), ("z", &z), ("y", &y)]);
+        let [free, shaped] = ["", ", shape=monotone_decreasing"].map(|options| {
+            let formula = format!("y ~ s(t) + s(z{options})");
+            eta_at(&fit_standard(&formula, &data, &config("poisson")), 3, &[(1, &grid(121))])
+        });
+        let rise = free.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        assert!(rise > 1e-3, "seed {seed}: the free smooth rises by {rise} at most");
+        assert_shape("monotone_decreasing", &shaped, range(&free));
+        assert!(range(&shaped) > 1.0, "seed {seed}: the shaped smooth has lost the step");
     }
 }
 

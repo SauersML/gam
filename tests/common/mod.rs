@@ -198,3 +198,22 @@ pub(crate) fn cli_predict(model: &Path, rows: &Path, options: &[&str], out: &Pat
     command.arg("predict").arg(model).arg(rows).args(options).arg("--out").arg(out);
     run_or_panic(command, &format!("gam predict {options:?}"));
 }
+
+pub(crate) const SHAPES: [&str; 4] =
+    ["monotone_increasing", "monotone_decreasing", "convex", "concave"];
+
+/// The shape holds up to rounding at the given scale of the curve.
+#[track_caller]
+pub(crate) fn assert_shape(shape: &str, curve: &[f64], scale: f64) {
+    let (order, sign, slack) = match shape {
+        "monotone_increasing" => (1, 1.0, 1e-6),
+        "monotone_decreasing" => (1, -1.0, 1e-6),
+        "convex" => (2, 1.0, 1e-5),
+        "concave" => (2, -1.0, 1e-5),
+        _ => panic!("unknown shape {shape}"),
+    };
+    for w in curve.windows(order + 1) {
+        let difference = if order == 1 { w[1] - w[0] } else { w[2] - 2.0 * w[1] + w[0] };
+        assert!(sign * difference >= -slack * scale.max(1.0), "{shape}: difference {difference:e}");
+    }
+}

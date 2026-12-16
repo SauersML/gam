@@ -1,6 +1,6 @@
 //! Coefficient draws from a saved model.
 
-use crate::common::{config, dataset, grid};
+use crate::common::{SHAPES, assert_shape, config, dataset, grid, noisy_curve};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::hmc::NutsConfig;
@@ -9,7 +9,8 @@ use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
-use ndarray::{Array1, Array2, ArrayView2, Axis, s};
+use ndarray::{Array2, ArrayView2, Axis, s};
+use std::f64::consts::TAU;
 
 fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
     gam::init_parallelism();
@@ -84,29 +85,25 @@ fn draws_respect_coefficient_bounds() {
     }
 }
 
-/// The signal is flat from 0.4 on, so many of the smooth's monotonicity constraints
-/// are active. A sampler that ignored them gave falling curves in 30% of the draws
-/// (#1509).
+/// The data go up and down, so every shape binds. A sampler that ignored the constraints
+/// gave falling curves in 30% of the draws of a rising smooth (#1509).
 #[test]
-fn draws_of_a_monotone_smooth_are_monotone() {
-    let x = grid(300);
-    let noise = |i: usize| 0.30 * ((i as f64 * 12.9898).sin() * 43758.547).fract();
-    let y: Vec<f64> =
-        x.iter().enumerate().map(|(i, x)| (2.5 * x).min(1.0) + noise(i)).collect();
+fn draws_of_a_shaped_smooth_have_the_shape() {
+    let [x, y] = noisy_curve(200, 1509, 0.2, |x| (TAU * x).sin() + 0.5 * x);
     let data = dataset(&[("x", &x), ("y", &y)]);
-    let formula = "y ~ s(x, shape='monotone_increasing')";
-    let model = saved(formula, &data, &config("gaussian"));
-    let terms = model.resolved_termspec.as_ref().expect("saved terms");
-    let design = build_term_collection_design(data.values.view(), terms).expect("the design");
-    let rule = design.linear_constraints.expect("the smooth's constraints");
-    let slack = |beta: &Array1<f64>| {
-        (rule.a.dot(beta) - &rule.b).fold(f64::INFINITY, |least: f64, s| least.min(*s))
-    };
-    let fitted = slack(&model.fit_result.as_ref().expect("a saved fit").beta);
-    assert!(rule.a.nrows() > 0 && fitted >= -1e-6, "the fit breaks a constraint by {fitted:.1e}");
-    let draws = draws(&model, &data, data.values.view());
-    let broken = draws.outer_iter().filter(|draw| slack(&draw.to_owned()) < -1e-6).count();
-    assert_eq!(broken, 0, "draws that are not monotone, of {}", draws.nrows());
+    let at = dataset(&[("x", &grid(60)), ("y", &[0.0; 60])]);
+    for shape in SHAPES {
+        let model = saved(&format!("y ~ s(x, shape={shape})"), &data, &config("gaussian"));
+        let terms = model.resolved_termspec.as_ref().expect("saved terms");
+        let design = build_term_collection_design(at.values.view(), terms).expect("the design");
+        let draws = draws(&model, &data, data.values.view());
+        let curves = draws.dot(&design.design.to_dense().t());
+        for curve in curves.outer_iter() {
+            assert_shape(shape, &curve.to_vec(), 1.0);
+        }
+        let spread = curves.std_axis(Axis(0), 1.0).fold(0.0_f64, |most, sd| most.max(*sd));
+        assert!(spread > 5e-3, "{shape}: the draws spread by {spread} at most");
+    }
 }
 
 /// `Surv(t, event)` saves no entry column, and the sampler once asked for one.
