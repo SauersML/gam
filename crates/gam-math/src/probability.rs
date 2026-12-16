@@ -2281,27 +2281,32 @@ pub fn standard_normal_quantile(p: f64) -> Result<f64, String> {
     if !(p.is_finite() && p > 0.0 && p < 1.0) {
         return Err(format!("normal quantile requires p in (0,1), got {p}"));
     }
-    Ok(standard_normal_quantile_from_tails(p, 1.0 - p))
+    // `p − ½` is exact from `p = ¼` up; through `1 − p`, which rounds, it is not.
+    Ok(quantile_from_centred_and_tail(p - 0.5, p.min(1.0 - p)))
 }
 
 /// `z` with `Φ(z) = lower` and `1 − Φ(z) = upper`, for a caller that holds both
 /// tails: neither is recovered from the other, so a point far in either tail
 /// keeps every digit its own tail probability carries. Both must be positive and
 /// sum to one up to rounding.
+#[inline]
+pub fn standard_normal_quantile_from_tails(lower: f64, upper: f64) -> f64 {
+    quantile_from_centred_and_tail(0.5 * (lower - upper), lower.min(upper))
+}
+
+/// The quantile from `centred = p − ½` and the smaller tail `min(p, 1 − p)`.
 ///
 /// Wichura's rational approximations PPND16 (Applied Statistics 37(3), 1988,
 /// algorithm AS241), each accurate to about `10⁻¹⁶` relative on its own, so no
-/// refinement follows: a centred ratio in `p − ½` for `|p − ½| ≤ 0.425`, and two
-/// ratios in `√(−ln tail)` beyond it.
+/// refinement follows: a centred ratio in `centred` for `|centred| ≤ 0.425`, and
+/// two ratios in `√(−ln tail)` beyond it.
 #[inline]
-pub fn standard_normal_quantile_from_tails(lower: f64, upper: f64) -> f64 {
+fn quantile_from_centred_and_tail(centred: f64, tail: f64) -> f64 {
     #[inline(always)]
     fn ratio(x: f64, numerator: &[f64; 8], denominator: &[f64; 8]) -> f64 {
         let horner = |c: &[f64; 8]| c.iter().fold(0.0, |value, &next| value * x + next);
         horner(numerator) / horner(denominator)
     }
-    // `p − ½`, formed from both tails: exact where it is small.
-    let centred = 0.5 * (lower - upper);
     if centred.abs() <= 0.425 {
         return centred
             * ratio(
@@ -2328,7 +2333,7 @@ pub fn standard_normal_quantile_from_tails(lower: f64, upper: f64) -> f64 {
                 ],
             );
     }
-    let depth = (-lower.min(upper).ln()).sqrt();
+    let depth = (-tail.ln()).sqrt();
     let magnitude = if depth <= 5.0 {
         ratio(
             depth - 1.6,
@@ -4486,19 +4491,26 @@ mod tests {
 
     /// `standard_normal_quantile` and its log-CDF sibling, against a 120-digit
     /// root of `Φ(x) = p` (respectively `ln Φ(x) = log_p`), on both sides of the
-    /// approximation's branches at `|p − ½| = 0.425` and out to `p = 1e-300`.
+    /// approximation's branches at `|p − ½| = 0.425` and `min(p, 1 − p) = e⁻²⁵`, and
+    /// out to the smallest positive `f64`.
     #[test]
     fn normal_quantiles_match_independent_high_precision_reference() {
-        const QUANTILE_REFERENCE: [[f64; 2]; 22] = [
+        const QUANTILE_REFERENCE: [[f64; 2]; 28] = [
+            [5e-324, -38.46740561714434],
+            [1e-316, -38.02785667356425],
             [1e-300, -37.0470962993612],
             [1e-100, -21.273453560965326],
             [1e-20, -9.262340089798407],
+            [1.3e-11, -6.667611456510741],
+            [1.4e-11, -6.656723091518184],
             [1e-08, -5.612001244174789],
             [0.001, -3.0902323061678136],
             [0.02424, -1.9731366119445441],
             [0.02425, -1.972961051311885],
             [0.02426, -1.9727855514678605],
             [0.05, -1.6448536269514726],
+            [0.0749, -1.4402382675279637],
+            [0.0751, -1.4388253927525401],
             [0.1, -1.2815515655446004],
             [0.25, -0.6744897501960817],
             [0.4, -0.2533471031357997],
