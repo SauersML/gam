@@ -27,7 +27,7 @@ import numpy as np
 
 from ._binding import rust_module
 from ._fit_request import jsonable
-from ._frame import Frame, detect_frame, from_numpy, to_numpy
+from ._frame import call, library, to_numpy
 
 __all__ = [
     "ARDPenalty",
@@ -75,25 +75,26 @@ class Penalty:
 
     def value(self, t: Any) -> Any:
         """The penalty at ``t``."""
-        return self.value_grad(t)[0]
+        return call(
+            lambda t: self._value_grad(t)[0], t, shape=(),
+            vjp=lambda cotangent, t: cotangent * self._grad(t),
+        )
 
     def value_grad(self, t: Any) -> tuple[Any, Any]:
         """The penalty at ``t`` and its gradient, shaped like ``t``."""
-        frame = detect_frame(t)
-        if frame is Frame.TORCH:
-            from ._penalty_bridge import torch_value_grad_from_rust
-
-            return torch_value_grad_from_rust(t, self._value_grad, self._hvp)
-        if frame is Frame.JAX:
-            from ._penalty_bridge import jax_value_grad_from_rust
-
-            shape = tuple(int(size) for size in t.shape)
-            return jax_value_grad_from_rust(type(self).__name__, shape, self._value_grad, ref=t)
-        return self._value_grad(to_numpy(t))
+        if library(t) == "numpy":
+            return self._value_grad(to_numpy(t))
+        return self.value(t), self._grad(t)
 
     def hvp(self, t: Any, v: Any) -> Any:
         """The Hessian at ``t`` times ``v``, shaped like ``t``."""
-        return from_numpy(self._hvp(to_numpy(t), to_numpy(v)), detect_frame(t, v), ref=t)
+        return call(self._hvp, t, v, shape=np.shape(t))
+
+    def _grad(self, t: Any) -> Any:
+        return call(
+            lambda t: self._value_grad(t)[1], t, shape=t.shape,
+            vjp=lambda cotangent, t: self.hvp(t, cotangent),
+        )
 
     def _value_grad(self, t: np.ndarray) -> tuple[float, np.ndarray]:
         value, grad, *_ = rust_module().analytic_penalty_value_grad(

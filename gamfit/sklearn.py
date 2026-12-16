@@ -227,7 +227,8 @@ class _BaseGAMEstimator(BaseEstimator):
         return dict(zip(fitted, columns.values()))
 
     def _predicted(self, X: Any) -> np.ndarray:
-        return np.asarray(self.model_.predict(self._serving_table(X)), dtype=float)
+        table = self._serving_table(X)
+        return np.asarray(self.model_.predict(table), dtype=float)
 
     def summary(self) -> Any:
         _require_fitted(self)
@@ -462,7 +463,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         observed = classes if weights is None else np.unique(np.asarray(y)[weights > 0.0])
         if observed.size < 2:
             raise ValueError(
-                "GAMClassifier requires at least two observed classes with positive "
+                "GAMClassifier requires at least two observed classes with nonzero "
                 f"sample_weight; got {observed.size} "
                 f"class{'' if observed.size == 1 else 'es'}: {observed!r}"
             )

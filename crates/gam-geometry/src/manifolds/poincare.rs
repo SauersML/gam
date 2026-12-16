@@ -8,12 +8,9 @@
 //! off to infinity, which is why we project strictly *inside* the ball and
 //! never let a coordinate touch the edge.
 //!
-//! This module provides the pure-Rust primitives backing the Python wrapper
-//! `gamfit.torch.PoincareAtoms`. Everything user-visible there — Möbius addition,
-//! geodesic distance, ball projection, log/exp at the origin, the tangent-
-//! space atom-mixing decoder, and the Lorentz-model equivalents — lives
-//! here so it is reachable from the gam library, the CLI, and any other
-//! Rust caller without going through Python.
+//! The module holds Möbius addition, geodesic distance, ball projection, log/exp
+//! at the origin, the tangent-space atom-mixing decoder, and the Lorentz-model
+//! equivalents.
 //!
 //! Conventions
 //! -----------

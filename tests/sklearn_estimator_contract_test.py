@@ -138,13 +138,13 @@ def test_a_class_of_zero_weight_keeps_its_column_at_probability_zero():
 
 def test_one_class_with_positive_weight_is_a_value_error_naming_the_classes():
     X, y = _classification_data()
-    with pytest.raises(ValueError, match="two observed classes with positive sample_weight"):
+    with pytest.raises(ValueError, match="two observed classes with nonzero sample_weight"):
         GAMClassifier(formula=CONTRACT_FORMULA).fit(X, y, sample_weight=y.astype(float))
 
 
 def test_regressor_predicts_a_model_whose_point_column_is_not_the_posterior_mean():
     X, y = _regression_data()
-    reg = GAMRegressor(formula="x0", config={"transformation_normal": True}).fit(X, y)
+    reg = GAMRegressor(formula="x0", family="transformation-normal").fit(X, y)
     prediction = reg.predict(X)
     assert prediction.shape == (y.size,)
     assert np.all(np.isfinite(prediction))

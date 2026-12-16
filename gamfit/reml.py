@@ -1,7 +1,7 @@
 """Low-level Gaussian / GLM REML solves with forward and backward passes.
 
-These are the differentiable building blocks the ``gamfit.torch`` and
-``gamfit.kernels_jax`` layers wrap. Formula fitting lives in :func:`gamfit.fit`.
+Each fit has a backward pass that maps gradients of its outputs to its inputs.
+Formula fitting lives in :func:`gamfit.fit`.
 """
 
 from __future__ import annotations

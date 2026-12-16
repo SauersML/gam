@@ -34,7 +34,6 @@ mod test_support {
     }
 }
 mod event_history_ffi;
-mod term_realization_ffi;
 mod ffi;
 
 mod inference;

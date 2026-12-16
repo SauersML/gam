@@ -49,26 +49,6 @@ def test_periodic_derivative_matches_central_differences() -> None:
     np.testing.assert_allclose(deriv.sum(axis=1), 0.0, atol=1e-10)
 
 
-def test_periodic_dense_derivative_equals_squeezed_core_jet() -> None:
-    """The dense matrix must be exactly the (N, K, 1) core jet, squeezed.
-
-    Different angle from finite differences: ties the public dense path to the
-    same closed-form jet the modelling code (`basis_with_jet`,
-    `PeriodicSplineCurve`) consumes, to machine precision rather than ~1e-7.
-    """
-    from gamfit._binding import rust_module
-
-    knots = np.linspace(0.0, 1.0, 9)
-    t = np.linspace(0.0, 1.0, 37)
-    dense = gamfit.basis.bspline_basis_derivative(t, knots, degree=3, order=1, periodic=True)
-    jet = np.asarray(
-        rust_module().periodic_bspline_input_location_first_derivative(
-            t.reshape(-1, 1), 0.0, 1.0, 3, 8
-        )
-    )[:, :, 0]
-    np.testing.assert_allclose(dense, jet, rtol=0.0, atol=0.0)
-
-
 @pytest.mark.parametrize("degree", [1, 2, 3, 4])
 def test_periodic_derivative_finite_difference_sweep(degree: int) -> None:
     """Correctness holds across spline degrees, not just the cubic repro."""

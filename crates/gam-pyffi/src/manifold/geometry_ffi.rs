@@ -587,7 +587,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(survival_curve_at, module)?)?;
     module.add_function(wrap_pyfunction!(survival_chunk_ranges, module)?)?;
     module.add_function(wrap_pyfunction!(write_survival_csv, module)?)?;
-    module.add_function(wrap_pyfunction!(numeric_matrix_validate, module)?)?;
     module.add_function(wrap_pyfunction!(numeric_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
@@ -625,9 +624,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(affine_design_array, module)?)?;
     module.add_function(wrap_pyfunction!(bspline_basis, module)?)?;
     module.add_function(wrap_pyfunction!(bspline_basis_derivative, module)?)?;
-    module.add_function(wrap_pyfunction!(periodic_basis_with_jet, module)?)?;
     module.add_function(wrap_pyfunction!(periodic_spline_curve_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(cyclic_bspline_roughness_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_basis_with_jets, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_basis, module)?)?;
     module.add_function(wrap_pyfunction!(matern_basis, module)?)?;
@@ -646,10 +643,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(resolve_basis_locations_1d, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_array, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_weighted_ridge_batch_backward,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
@@ -703,11 +696,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(manifold_metric_tensor, module)?)?;
     module.add_function(wrap_pyfunction!(manifold_dimension, module)?)?;
     module.add_function(wrap_pyfunction!(manifold_ambient_dimension, module)?)?;
-    module.add_function(wrap_pyfunction!(periodic_harmonic_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        periodic_harmonic_basis_derivative,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(sphere_frechet_mean, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_closure, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_clr, module)?)?;
@@ -741,7 +729,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     inference_instruments::register(module)?;
     crate::joint_event_ffi::register(module)?;
     crate::event_history_ffi::register(module)?;
-    crate::term_realization_ffi::register(module)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent_backward, module)?)?;
     module.add_function(wrap_pyfunction!(glm_reml_fit_latent, module)?)?;
     module.add_function(wrap_pyfunction!(glm_reml_fit_latent_backward, module)?)?;
@@ -802,10 +789,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // only contracts the returned tensors with upstream gradients.
     module.add_function(wrap_pyfunction!(matern_input_location_first_jet, module)?)?;
     module.add_function(wrap_pyfunction!(matern_input_location_hessian, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        periodic_bspline_input_location_first_derivative,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(diagnostics_aux_richness, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_jacobian_sparsity, module)?)?;
     module.add_function(wrap_pyfunction!(

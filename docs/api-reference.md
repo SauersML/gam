@@ -459,11 +459,6 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.basis.PeriodicHarmonic
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ## Penalties and latent-coordinate tools
 
 ::: gamfit.penalties
@@ -472,17 +467,13 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
       inherited_members: false
 
-## Descriptor protocol
+## Manifolds
 
-::: gamfit.basis.BasisDescriptor
+::: gamfit.manifolds
     options:
-      show_root_heading: true
+      show_root_heading: false
       heading_level: 3
-
-::: gamfit.manifolds.ManifoldDescriptor
-    options:
-      show_root_heading: true
-      heading_level: 3
+      inherited_members: false
 
 ## scikit-learn integration
 

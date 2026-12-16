@@ -687,60 +687,41 @@ fn schema_check_encoded(
     })
 }
 
-#[pyfunction]
-fn numeric_matrix_validate<'py>(
-    py: Python<'py>,
-    values: &Bound<'py, PyAny>,
-    label: &str,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let np = py.import("numpy")?;
-    let mut array = np.getattr("asarray")?.call1((values,))?;
-    let ndim = array.getattr("ndim")?.extract::<usize>()?;
-    if ndim == 1 {
-        array = array.call_method1("reshape", (-1, 1))?;
-    } else if ndim != 2 {
-        return Err(py_value_error(format!(
-            "{label} must be a 1D or 2D numeric array"
-        )));
-    }
-
-    let (rows, cols) = array.getattr("shape")?.extract::<(usize, usize)>()?;
-    if rows == 0 || cols == 0 {
-        return Err(py_value_error(format!("{label} cannot be empty")));
-    }
-
-    let dtype_value = array.getattr("dtype")?;
-    let float64_value = np.getattr("float64")?;
-    if !dtype_value.eq(float64_value)? {
-        return Err(PyTypeError::new_err(format!(
-            "{label} must be a float64 numpy array for zero-copy FFI"
-        )));
-    }
-
-    {
-        let typed_array = array.cast::<PyArray2<f64>>()?;
-        let readonly = typed_array.readonly();
-        if !readonly.as_array().iter().all(|value| value.is_finite()) {
-            return Err(py_value_error(format!(
-                "{label} must contain only finite values"
-            )));
-        }
-    }
-
-    array.cast_into::<PyArray2<f64>>().map_err(PyErr::from)
-}
-
+/// `values` as a finite, non-empty float matrix; a vector becomes one column.
 #[pyfunction]
 fn numeric_matrix_f64<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     label: &str,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let np = py.import("numpy")?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", "float")?;
-    let array = np.call_method("asarray", (values,), Some(&kwargs))?;
-    numeric_matrix_validate(py, &array, label)
+    let mut array = py
+        .import("numpy")?
+        .call_method("asarray", (values,), Some(&kwargs))?;
+    match array.getattr("ndim")?.extract::<usize>()? {
+        1 => array = array.call_method1("reshape", (-1, 1))?,
+        2 => {}
+        _ => {
+            return Err(py_value_error(format!(
+                "{label} must be a 1D or 2D numeric array"
+            )));
+        }
+    }
+    let array = array.cast_into::<PyArray2<f64>>()?;
+    {
+        let values = array.readonly();
+        let values = values.as_array();
+        if values.is_empty() {
+            return Err(py_value_error(format!("{label} cannot be empty")));
+        }
+        if !values.iter().all(|value| value.is_finite()) {
+            return Err(py_value_error(format!(
+                "{label} must contain only finite values"
+            )));
+        }
+    }
+    Ok(array)
 }
 
 #[pyfunction]
@@ -1490,181 +1471,6 @@ fn periodic_spline_curve_basis<'py>(
     ))
 }
 
-/// Exact periodic B-spline function roughness
-/// `S_ab = ∮ B_a^(order)(t) B_b^(order)(t) dt` over one period.
-#[pyfunction(signature = (num_basis, degree = 3, period = 1.0, order = 2))]
-fn cyclic_bspline_roughness_penalty(
-    py: Python<'_>,
-    num_basis: usize,
-    degree: usize,
-    period: f64,
-    order: usize,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let penalty = cyclic_bspline_derivative_penalty_matrix(degree, num_basis, period, order)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(penalty.into_pyarray(py).unbind())
-}
-
-fn build_wrapped_periodic_harmonic_basis_with_jet(
-    t: ArrayView1<'_, f64>,
-    n_harmonics: usize,
-    label: &str,
-) -> Result<(Array2<f64>, Array3<f64>, Array2<f64>), String> {
-    if t.iter().any(|value| !value.is_finite()) {
-        return Err(format!("{label} requires finite t values"));
-    }
-
-    let n_rows = t.len();
-    let n_cols = 1 + 2 * n_harmonics;
-    let mut phi = Array2::<f64>::zeros((n_rows, n_cols));
-    let mut jet = Array3::<f64>::zeros((n_rows, n_cols, 1));
-    let mut penalty = Array2::<f64>::zeros((n_cols, n_cols));
-
-    phi.column_mut(0).fill(1.0);
-    penalty[[0, 0]] = 1.0e-8;
-
-    for h in 1..=n_harmonics {
-        let h_f = h as f64;
-        let frequency = std::f64::consts::TAU * h_f;
-        let sin_col = 1 + 2 * (h - 1);
-        let cos_col = sin_col + 1;
-        let harmonic_penalty = h_f * h_f * h_f * h_f;
-
-        penalty[[sin_col, sin_col]] = harmonic_penalty;
-        penalty[[cos_col, cos_col]] = harmonic_penalty;
-
-        for row in 0..n_rows {
-            let angle = frequency * t[row].rem_euclid(1.0);
-            let sin_value = angle.sin();
-            let cos_value = angle.cos();
-
-            phi[[row, sin_col]] = sin_value;
-            phi[[row, cos_col]] = cos_value;
-            jet[[row, sin_col, 0]] = frequency * cos_value;
-            jet[[row, cos_col, 0]] = -frequency * sin_value;
-        }
-    }
-
-    Ok((phi, jet, penalty))
-}
-
-#[pyfunction]
-fn periodic_basis_with_jet<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray1<'py, f64>,
-    n_harmonics: usize,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
-    let (phi, jet, penalty) = build_wrapped_periodic_harmonic_basis_with_jet(
-        t.as_array(),
-        n_harmonics,
-        "periodic_basis_with_jet",
-    )
-    .map_err(py_value_error)?;
-
-    Ok((
-        phi.into_pyarray(py).unbind(),
-        jet.into_pyarray(py).unbind(),
-        penalty.into_pyarray(py).unbind(),
-    ))
-}
-
-fn duchon_basis_with_jet<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    m: usize,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
-    if m == 0 {
-        return Err(py_value_error("Duchon m must be at least 1".to_string()));
-    }
-    let pts = points.as_array();
-    let ctrs = centers.as_array();
-    if pts.ncols() != ctrs.ncols() {
-        return Err(py_value_error(format!(
-            "points has d={} but centers has d={}",
-            pts.ncols(),
-            ctrs.ncols()
-        )));
-    }
-    if pts.iter().any(|value| !value.is_finite()) || ctrs.iter().any(|value| !value.is_finite()) {
-        return Err(py_value_error(
-            "duchon_basis_with_jet requires finite points and centers".to_string(),
-        ));
-    }
-
-    let requested_nullspace = duchon_nullspace_order_from_m(m);
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        center_strategy: CenterStrategy::UserProvided(ctrs.to_owned()),
-        length_scale: None,
-        power: 0.0,
-        nullspace_order: requested_nullspace,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: Default::default(),
-        periodic: None,
-        boundary: OneDimensionalBoundary::Open,
-    };
-    // The pure scale-free Duchon design (`power = 0`, `length_scale = None`)
-    // and its analytic input-location first jet are built *together* by the
-    // single Rust-core helper `duchon_sae_atom_basis_with_jet`. Building both
-    // from one constraint null space `Z` and one kernel amplification `α`
-    // guarantees the returned jet is the exact `t`-derivative of the returned
-    // `Φ` column-for-column (`J_kernel = α·K'(t,C)·Z`, polynomial columns
-    // carrying their own monomial derivative and no amplification) — there is
-    // no second, independently-scaled forward pipeline that could drift out of
-    // lockstep on the amplification, the null-space basis, or the polynomial
-    // column ordering. This is the model the issue prescribes.
-    let (phi, jet) = py
-        .detach_on_pool(|| duchon_sae_atom_basis_with_jet(pts, ctrs, requested_nullspace))
-        .map_err(basis_error_to_pyerr)?;
-
-    // The penalty matrix `S = Zᵀ K_CC Z` is the conditionally-PD penalty of the
-    // *same* basis. It comes from the forward builder over the identical spec,
-    // which uses the same `Z` and `α` as the helper above, so `S` is the
-    // penalty of exactly the `Φ` returned here.
-    let built = py
-        .detach_on_pool(|| build_duchon_basis(pts, &spec))
-        .map_err(basis_error_to_pyerr)?;
-    let penalty = built
-        .active_penalties
-        .iter()
-        .find(|penalty| {
-            matches!(
-                penalty.info.source,
-                gam::terms::basis::PenaltySource::Primary
-            )
-        })
-        .ok_or_else(|| {
-            py_value_error("duchon_basis_with_jet: primary penalty was not built".to_string())
-        })?
-        .matrix
-        .clone();
-
-    if phi.ncols() != jet.shape()[1] {
-        return Err(py_value_error(format!(
-            "duchon_basis_with_jet shape mismatch: Phi has {} columns but Jet has {}",
-            phi.ncols(),
-            jet.shape()[1]
-        )));
-    }
-    if penalty.nrows() != phi.ncols() || penalty.ncols() != phi.ncols() {
-        return Err(py_value_error(format!(
-            "duchon_basis_with_jet penalty shape mismatch: expected {}x{}, got {}x{}",
-            phi.ncols(),
-            phi.ncols(),
-            penalty.nrows(),
-            penalty.ncols()
-        )));
-    }
-
-    Ok((
-        phi.into_pyarray(py).unbind(),
-        jet.into_pyarray(py).unbind(),
-        penalty.into_pyarray(py).unbind(),
-    ))
-}
-
 /// Forward Duchon design **and** its analytic input-location first and second
 /// jets, all built from the *same* resolved spec the `duchon_basis` forward
 /// uses. This is the autograd companion the Python `Duchon` descriptor needs:
@@ -1776,14 +1582,8 @@ fn duchon_basis_with_jets<'py>(
     ))
 }
 
-/// Evaluate the Matérn kernel basis design matrix at `points` against `centers`.
-///
-/// `points` is `(N, d)`, `centers` is `(K, d)`. `nu` accepted as `"1/2"`,
-/// `"3/2"`, `"5/2"`, `"7/2"`, or `"9/2"` (also accepts `"0.5"`/etc). Forward
-/// only; gradients with respect to `points` are exposed via
-/// `matern_input_location_first_jet` (the full `∂Φ/∂t` tensor under the same
-/// anisotropic metric) and `matern_input_location_hessian` (the matching
-/// second derivative).
+/// The Matérn kernel between `points`, `(N, d)`, and `centers`, `(K, d)`: one column per center.
+/// `nu` is `"1/2"`, `"3/2"`, `"5/2"`, `"7/2"` or `"9/2"`.
 #[pyfunction(signature = (points, centers, length_scale = 1.0, nu = "3/2", aniso_log_scales = None))]
 fn matern_basis<'py>(
     py: Python<'py>,
@@ -1791,54 +1591,15 @@ fn matern_basis<'py>(
     centers: PyReadonlyArray2<'py, f64>,
     length_scale: f64,
     nu: &str,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
+    aniso_log_scales: Option<Vec<f64>>,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    let pts = points.as_array();
-    let ctrs = centers.as_array();
-    if pts.ncols() != ctrs.ncols() {
-        return Err(py_value_error(format!(
-            "matern_basis: points has d={} but centers has d={}",
-            pts.ncols(),
-            ctrs.ncols()
-        )));
-    }
-    if !length_scale.is_finite() || length_scale <= 0.0 {
-        return Err(py_value_error(format!(
-            "matern_basis: length_scale must be finite and > 0, got {length_scale}"
-        )));
-    }
-    if pts.iter().any(|value| !value.is_finite()) || ctrs.iter().any(|value| !value.is_finite()) {
-        return Err(py_value_error(
-            "matern_basis: points and centers must be finite".to_string(),
-        ));
-    }
-    let nu_parsed = parse_matern_nu_py("matern_basis", nu)?;
-    let aniso_vec = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?
-        .map(|slice| slice.to_vec());
-    let spec = MaternBasisSpec {
-        center_strategy: CenterStrategy::UserProvided(ctrs.to_owned()),
-        length_scale: MaternLengthScale::fixed(length_scale),
-        nu: nu_parsed,
-        include_intercept: false,
-        double_penalty: false,
-        identifiability: MaternIdentifiability::None,
-        aniso_log_scales: aniso_vec,
-        periodic: None,
-    };
-    // Honor an explicit all-zero `aniso_log_scales` literally as the isotropic
-    // metric — this is a caller's explicit request, NOT the κ-optimizer's
-    // geometry-seeding sentinel (#1042).
-    let design = py.detach_on_pool(move || {
-        let built = build_matern_basis_literal_aniso(pts, &spec).map_err(basis_error_to_pyerr)?;
-        built
-            .design
-            .try_to_dense_by_chunks("matern_basis")
-            .map_err(py_value_error)
-    })?;
+    let (points, centers) = (points.as_array(), centers.as_array());
+    let nu = parse_matern_nu_py("matern_basis", nu)?;
+    let design = py
+        .detach_on_pool(move || {
+            matern_design_nd(points, centers, length_scale, nu, aniso_log_scales.as_deref())
+        })
+        .map_err(basis_error_to_pyerr)?;
     Ok(design.into_pyarray(py).unbind())
 }
 
@@ -2778,66 +2539,6 @@ fn gaussian_weighted_ridge_batch<'py>(
     Ok((
         coefficients.into_pyarray(py).unbind(),
         fitted.into_pyarray(py).unbind(),
-    ))
-}
-
-/// Batched closed-form analytic VJP (reverse-mode adjoint) of the Gaussian
-/// row-weighted ridge solve. Single Rust source of truth for the torch
-/// `_GaussianWeightedRidge*Fn` backward: given the upstream cotangents
-/// `grad_coef` (wrt `coef`, `(K,M,D)`) and `grad_fitted` (wrt `fitted`,
-/// `(K,Nmax,D)`), returns the gradients wrt `X (K,Nmax,M)`, `Y (K,Nmax,D)`,
-/// `penalty (M,M)` (summed across problems) and `weights (K,Nmax)`. Padded rows
-/// (index `>= row_counts[k]`) contribute exactly zero, matching the forward's
-/// active-prefix solve. The single-problem torch path routes through here with a
-/// leading batch axis of one. See
-/// `gam::linalg::gaussian_weighted_ridge_backward::gaussian_weighted_ridge_batch_backward`.
-#[pyfunction]
-#[pyo3(signature = (grad_coef, grad_fitted, x, y, penalty, weights, coef, ridge_lambda, row_counts = None))]
-fn gaussian_weighted_ridge_batch_backward<'py>(
-    py: Python<'py>,
-    grad_coef: PyReadonlyArray3<'py, f64>,
-    grad_fitted: PyReadonlyArray3<'py, f64>,
-    x: PyReadonlyArray3<'py, f64>,
-    y: PyReadonlyArray3<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    weights: PyReadonlyArray2<'py, f64>,
-    coef: PyReadonlyArray3<'py, f64>,
-    ridge_lambda: f64,
-    row_counts: Option<PyReadonlyArray1<'py, usize>>,
-) -> PyResult<(
-    Py<PyArray3<f64>>,
-    Py<PyArray3<f64>>,
-    Py<PyArray2<f64>>,
-    Py<PyArray2<f64>>,
-)> {
-    let grad_coef_owned = grad_coef.as_array().to_owned();
-    let grad_fitted_owned = grad_fitted.as_array().to_owned();
-    let x_owned = x.as_array().to_owned();
-    let y_owned = y.as_array().to_owned();
-    let penalty_owned = penalty.as_array().to_owned();
-    let weights_owned = weights.as_array().to_owned();
-    let coef_owned = coef.as_array().to_owned();
-    let row_counts_owned = row_counts.map(|counts| counts.as_array().to_owned());
-    let (grad_x, grad_y, grad_penalty, grad_weights) = py
-        .detach_on_pool(move || {
-            gam::linalg::gaussian_weighted_ridge_backward::gaussian_weighted_ridge_batch_backward(
-                grad_coef_owned.view(),
-                grad_fitted_owned.view(),
-                x_owned.view(),
-                y_owned.view(),
-                penalty_owned.view(),
-                weights_owned.view(),
-                coef_owned.view(),
-                ridge_lambda,
-                row_counts_owned.as_ref().map(|counts| counts.view()),
-            )
-        })
-        .map_err(py_value_error)?;
-    Ok((
-        grad_x.into_pyarray(py).unbind(),
-        grad_y.into_pyarray(py).unbind(),
-        grad_penalty.into_pyarray(py).unbind(),
-        grad_weights.into_pyarray(py).unbind(),
     ))
 }
 

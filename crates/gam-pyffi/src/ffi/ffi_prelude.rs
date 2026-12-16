@@ -77,19 +77,17 @@ pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_pen
 
 pub(crate) use gam::terms::basis::{
     BasisOptions, CenterStrategy, Dense, DuchonBasisSpec, DuchonNullspaceOrder,
-    DuchonOperatorPenaltySpec, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
+    DuchonOperatorPenaltySpec, MaternLengthScale, MaternNu,
     OneDimensionalBoundary, OperatorPenaltySpec, PeriodicBSplineBasisSpec, SpatialIdentifiability,
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
     bspline_derivative_penalty_matrix, build_duchon_basis,
     build_duchon_basis_mixed_periodicity_auto, build_duchon_basis_spec_chart,
-    build_matern_basis_literal_aniso, build_periodic_bspline_basis_1d,
+    build_periodic_bspline_basis_1d,
     build_spherical_spline_basis, create_basis,
     cyclic_bspline_derivative_penalty_matrix,
     duchon_nullspace_order_from_m,
-    duchon_sae_atom_basis_with_jet,
-    matern_input_location_hessian_nd, matern_input_location_jet_nd,
+    matern_design_nd, matern_input_location_hessian_nd, matern_input_location_jet_nd,
     periodic_bspline_derivative_nd,
-    periodic_bspline_first_derivative_nd,
     resolve_duchon_orders, select_spherical_farthest_point_centers,
     spherical_spline_design_hessian, spherical_spline_design_jet,
 };
@@ -144,7 +142,7 @@ pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PySt
 
 pub(crate) use serde::{Deserialize, Serialize};
 
-pub(crate) use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub(crate) use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use std::panic::{AssertUnwindSafe, catch_unwind};
 

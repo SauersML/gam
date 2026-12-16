@@ -48,9 +48,10 @@ __all__ = [
 def _periodic_tensor(
     periodic: tuple[bool, bool], n_knots: tuple[int, int], **common: Any
 ) -> Smooth:
-    spec = TensorBSpline(marginals=[BSpline(periodic=axis) for axis in periodic], **common)
-    spec._gamfit_tensor_k = n_knots
-    return spec
+    if min(n_knots) < 4:
+        raise ValueError(f"a cubic spline has at least 4 functions; n_knots is {n_knots}")
+    marginals = [BSpline(knots=k - 4, periodic=axis) for k, axis in zip(n_knots, periodic)]
+    return TensorBSpline(marginals=marginals, **common)
 
 
 def Circle(
@@ -386,12 +387,17 @@ def _candidate(item: str | Smooth | tuple[str, Smooth]) -> dict[str, Any]:
             "kernel": topology.kernel,
             "radians": topology.radians,
         }
-    elif isinstance(topology, TensorBSpline) and topology._gamfit_tensor_k is not None:
+    elif (
+        isinstance(topology, TensorBSpline)
+        and len(topology.marginals) == 2
+        and all(isinstance(m.knots, int) and m.degree == 3 for m in topology.marginals)
+        and any(marginal.periodic for marginal in topology.marginals)
+    ):
         periodic = [marginal.periodic for marginal in topology.marginals]
         kind = "torus" if all(periodic) else "cylinder"
         options |= {
             "kind": "tensor",
-            "k": [int(k) for k in topology._gamfit_tensor_k],
+            "k": [marginal.knots + 4 for marginal in topology.marginals],
             "periodic": periodic,
         }
     elif isinstance(topology, Duchon) and isinstance(topology.centers, int | None):

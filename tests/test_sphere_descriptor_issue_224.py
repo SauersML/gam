@@ -14,7 +14,6 @@ evaluation row count.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 import gamfit
 
@@ -27,25 +26,8 @@ def test_sphere_evaluate_more_centers_than_rows_numpy():
     lon = rng.uniform(-180.0, 180.0, size=6)
 
     spec = gamfit.smooth.Sphere(n_centers=12)
-    design = spec.evaluate(lat, lon, backend="numpy")
+    design = spec.evaluate(lat, lon)
     arr = np.asarray(design)
-    assert arr.shape[0] == 6
-    assert arr.shape[1] >= 12
-
-
-def test_sphere_evaluate_more_centers_than_rows_torch():
-    """Same contract under the torch backend."""
-    pytest.importorskip("torch")
-    rng = np.random.default_rng(1)
-    lat = rng.uniform(-60.0, 60.0, size=6)
-    lon = rng.uniform(-180.0, 180.0, size=6)
-
-    spec = gamfit.smooth.Sphere(n_centers=12)
-    design = spec.evaluate(lat, lon, backend="torch")
-    if hasattr(design, "detach"):
-        arr = design.detach().cpu().numpy()
-    else:
-        arr = np.asarray(design)
     assert arr.shape[0] == 6
     assert arr.shape[1] >= 12
 
@@ -85,7 +67,7 @@ def test_sphere_basis_size_then_evaluate_consistent():
     rng = np.random.default_rng(2)
     lat = rng.uniform(-60.0, 60.0, size=8)
     lon = rng.uniform(-180.0, 180.0, size=8)
-    design = np.asarray(spec.evaluate(lat, lon, backend="numpy"))
+    design = np.asarray(spec.evaluate(lat, lon))
     assert design.shape[1] == size == 20
 
 
@@ -104,5 +86,5 @@ def test_sphere_explicit_centers_round_trip_if_supported():
 
     lat = rng.uniform(-60.0, 60.0, size=3)  # far fewer rows than centers
     lon = rng.uniform(-180.0, 180.0, size=3)
-    design = np.asarray(spec.evaluate(lat, lon, backend="numpy"))
+    design = np.asarray(spec.evaluate(lat, lon))
     assert design.shape == (3, spec.basis_size)

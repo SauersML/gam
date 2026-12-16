@@ -68,7 +68,7 @@ def test_duchon_default_centers_are_not_coarser_than_the_default_spline() -> Non
 
 def test_duchon_basis_size_without_centers_is_data_dependent() -> None:
     with pytest.raises(ValueError, match="depends on the data"):
-        gamfit.smooth.Duchon().basis_size()
+        gamfit.smooth.Duchon().basis_size
 
 
 def test_python_owns_no_basis_defaults_or_multinomial_entry() -> None:

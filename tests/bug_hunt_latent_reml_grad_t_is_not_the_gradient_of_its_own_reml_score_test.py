@@ -50,7 +50,7 @@ by ``0.0229``.
 
 So ``d Phi/d t`` has a cross-row term through ``V(t)`` on top of the row-local
 radial term.  The analytic ``grad_t`` behaves like it carries only the row-local
-one -- the same defect gam#2097 fixed in ``gamfit._torch_basis.duchon_basis``,
+one -- the same defect gam#2097 fixed in the torch Duchon basis,
 where the forward used ``build_duchon_basis`` (which applies ``V``) and the
 backward contracted against jets from a builder that does not.  That fix landed
 in the torch wrapper; this low-level Rust latent backward still disagrees with

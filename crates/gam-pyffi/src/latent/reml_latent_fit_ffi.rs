@@ -3884,21 +3884,15 @@ fn matern_input_location_first_jet<'py>(
     centers: PyReadonlyArray2<'py, f64>,
     length_scale: f64,
     nu: &str,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
+    aniso_log_scales: Option<Vec<f64>>,
 ) -> PyResult<Py<PyArray3<f64>>> {
     let nu_parsed = parse_matern_nu_py("matern_input_location_first_jet", nu)?;
-    let aniso_vec = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?
-        .map(|slice| slice.to_vec());
     let out = matern_input_location_jet_nd(
         t.as_array(),
         centers.as_array(),
         length_scale,
         nu_parsed,
-        aniso_vec.as_deref(),
+        aniso_log_scales.as_deref(),
     )
     .map_err(basis_error_to_pyerr)?;
     Ok(out.into_pyarray(py).unbind())
@@ -3916,45 +3910,18 @@ fn matern_input_location_hessian<'py>(
     centers: PyReadonlyArray2<'py, f64>,
     length_scale: f64,
     nu: &str,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
+    aniso_log_scales: Option<Vec<f64>>,
 ) -> PyResult<Py<PyArray4<f64>>> {
     let nu_parsed = parse_matern_nu_py("matern_input_location_hessian", nu)?;
-    let aniso_vec = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?
-        .map(|slice| slice.to_vec());
     let out = matern_input_location_hessian_nd(
         t.as_array(),
         centers.as_array(),
         length_scale,
         nu_parsed,
-        aniso_vec.as_deref(),
+        aniso_log_scales.as_deref(),
     )
     .map_err(basis_error_to_pyerr)?;
     Ok(out.into_pyarray(py).unbind())
-}
-
-/// Closed-form `(N, num_basis, 1)` jet of the cyclic-B-spline basis w.r.t.
-/// the scalar latent coordinate. `t` is `(N, 1)`.
-#[pyfunction]
-fn periodic_bspline_input_location_first_derivative<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray2<'py, f64>,
-    data_range_left: f64,
-    data_range_right: f64,
-    degree: usize,
-    num_basis: usize,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let jet = periodic_bspline_first_derivative_nd(
-        t.as_array(),
-        (data_range_left, data_range_right),
-        degree,
-        num_basis,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
 }
 
 // ===========================================================================

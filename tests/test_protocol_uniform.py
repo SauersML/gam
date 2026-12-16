@@ -1,19 +1,8 @@
-"""Uniform callable-descriptor protocol tests.
-
-Covers three protocols:
-
-* :class:`ManifoldDescriptor` — ``exp``, ``log``, ``metric``, ``geodesic``,
-  ``dimension`` returning torch tensors with grad through inputs.
-* :class:`BasisDescriptor` — ``evaluate`` (and ``__call__``) returning a
-  design matrix.
-* :class:`gamfit.penalties.Penalty` — ``+`` gives a penalty whose ``hvp`` is the sum of the
-  parts.
-"""
+"""Manifold maps keep torch gradients, and penalties add up."""
 
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import numpy as np
 import pytest
@@ -92,15 +81,6 @@ def test_sphere_metric_is_symmetric_psd() -> None:
         assert (eigvals >= -1e-10).all()
 
 
-def test_periodic_harmonic_evaluate_width_and_callable_surface() -> None:
-    ph = gamfit.basis.PeriodicHarmonic(harmonics=3)
-    theta = torch.linspace(0.0, 2.0 * math.pi, 32, dtype=torch.float64)
-    phi = ph.evaluate(theta)
-    assert phi.shape == (32, 7)
-    # Callable surface
-    assert torch.allclose(ph(theta), phi, atol=1e-14)
-
-
 def test_penalty_composition_hvp_is_sum_of_parts() -> None:
     pa = gamfit.penalties.ARDPenalty(weight=0.1)
     pb = gamfit.penalties.OrderedBetaBernoulliPenalty(alpha=1.0, tau=1.0)
@@ -113,21 +93,3 @@ def test_penalty_composition_hvp_is_sum_of_parts() -> None:
     hv_b = pb.hvp(t, v)
     hv_c = composite.hvp(t, v)
     assert torch.allclose(hv_c, hv_a + hv_b, atol=1e-10)
-
-
-def test_basis_jacobian_evaluates_descriptor_once() -> None:
-    class CountingBasis(gamfit.basis.BasisDescriptor):
-        def __init__(self) -> None:
-            self.evaluate_calls = 0
-
-        def evaluate(self, t: Any) -> Any:
-            self.evaluate_calls += 1
-            return t**2
-
-    basis = CountingBasis()
-    t = torch.tensor([1.0, 2.0], dtype=torch.float64)
-
-    jacobian = basis.jacobian(t)
-
-    assert basis.evaluate_calls == 1
-    assert torch.allclose(jacobian, torch.diag(2.0 * t))

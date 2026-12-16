@@ -13,7 +13,6 @@ from ._calibrated_slope import CtnStage1 as CtnStage1
 from ._exceptions import map_exception
 from ._fit_request import fit_request, penalty_documents
 from ._model import Model
-from ._reml_common import check_forward_state, coerce_grad_payload
 from ._response_geometry import ResponseGeometryModel, fit_response_geometry
 from ._tables import normalize_table
 from ._validation import FormulaValidation
@@ -1615,6 +1614,23 @@ def gaussian_reml_fit(
     return _coerce_gaussian_reml_payload(out, np)
 
 
+def _require_forward_state(state: Any, *, name: str) -> None:
+    """The result of the matching fit, which carries what the gradient needs."""
+    if not isinstance(state, dict):
+        raise TypeError(f"{name}: forward_state must be a dict, got {type(state).__name__}")
+    for required in ("coefficients", "fitted"):
+        if required not in state:
+            raise KeyError(f"{name}: forward_state has no {required!r}; pass the result of the fit")
+
+
+def _gradient_arrays(payload: Any, *, design_grad_key: str = "grad_x") -> dict[str, Any]:
+    result = dict(payload)
+    for key in (design_grad_key, "grad_y", "grad_penalty", "grad_weights", "grad_by"):
+        if result.get(key) is not None:
+            result[key] = _numpy_module().asarray(result[key], dtype=float)
+    return result
+
+
 def gaussian_reml_fit_backward(
     x: Any,
     y: Any,
@@ -1633,7 +1649,7 @@ def gaussian_reml_fit_backward(
 ) -> dict[str, Any]:
     """Run the analytic VJP for ``gaussian_reml_fit`` outputs."""
     if forward_state is not None:
-        check_forward_state(forward_state, name="gaussian_reml_fit_backward")
+        _require_forward_state(forward_state, name="gaussian_reml_fit_backward")
     try:
         out = rust_module().gaussian_reml_fit_backward(
             _numeric_matrix(x, "x"),
@@ -1654,7 +1670,7 @@ def gaussian_reml_fit_backward(
         )
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out)
+    return _gradient_arrays(out)
 
 
 def gaussian_reml_fit_batched(
@@ -1706,7 +1722,7 @@ def gaussian_reml_fit_batched_backward(
 ) -> dict[str, Any]:
     """Run packed ragged analytic VJPs for ``gaussian_reml_fit_batched``."""
     if forward_state is not None:
-        check_forward_state(forward_state, name="gaussian_reml_fit_batched_backward")
+        _require_forward_state(forward_state, name="gaussian_reml_fit_batched_backward")
     offsets = _index_vector(row_offsets, "row_offsets")
     batch = int(offsets.size - 1)
     try:
@@ -1730,7 +1746,7 @@ def gaussian_reml_fit_batched_backward(
         )
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out)
+    return _gradient_arrays(out)
 
 
 def _position_locations_arg(knots_or_centers: Any) -> Any:
@@ -1852,7 +1868,7 @@ def gaussian_reml_fit_positions_backward(
         )
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out, design_grad_key="grad_t")
+    return _gradient_arrays(out, design_grad_key="grad_t")
 
 
 def gaussian_reml_fit_positions_batched(
@@ -1955,7 +1971,7 @@ def gaussian_reml_fit_positions_batched_backward(
         )
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out, design_grad_key="grad_t")
+    return _gradient_arrays(out, design_grad_key="grad_t")
 
 
 def gaussian_reml_fit_latent(
@@ -2862,7 +2878,7 @@ def gaussian_reml_fit_with_constraints_backward(
         raise
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out)
+    return _gradient_arrays(out)
 
 
 def _coerce_gaussian_reml_payload(payload: Any, np: Any) -> dict[str, Any]:
