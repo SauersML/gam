@@ -252,9 +252,9 @@ mod residual_cascade_geometry_tests {
         );
     }
 
-    /// The cascade never reads a kernel range, so a chosen one keeps the radial fit.
+    /// The cascade reads neither a kernel range nor centers, so choosing one keeps the radial fit.
     #[test]
-    fn radial_smooth_with_a_chosen_length_scale_is_not_a_cascade_candidate() {
+    fn radial_smooth_with_a_chosen_length_scale_or_centers_is_not_a_cascade_candidate() {
         let data = scattered_2d(600);
         for basis in ["duchon", "matern"] {
             let eligible = |option: &str| {
@@ -262,8 +262,9 @@ mod residual_cascade_geometry_tests {
                 let request = standard_request(&formula, &data, &gaussian(false));
                 residual_cascade_structural_signature(&request).is_some()
             };
-            assert!(eligible(""), "{basis} without a range is the eligible control");
+            assert!(eligible(""), "{basis} without either is the eligible control");
             assert!(!eligible(", length_scale=0.3"), "{basis} dropped its length_scale");
+            assert!(!eligible(", centers=50"), "{basis} dropped its centers");
         }
     }
 
