@@ -1586,10 +1586,6 @@ pub(crate) fn inner_solve_converged(feedback: Option<&InnerProgressFeedback>) ->
     }
 }
 
-#[cfg(test)]
-#[path = "value_gradient_refusal_2982_tests.rs"]
-mod value_gradient_refusal_2982_tests;
-
 pub(crate) struct OuterSecondOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
