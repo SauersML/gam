@@ -48,8 +48,9 @@ class DepInfoTests(unittest.TestCase):
 
     def test_paths_are_resolved_against_the_tree_and_outside_ones_dropped(self):
         with tempfile.TemporaryDirectory() as scratch:
-            tree = pathlib.Path(scratch) / "gamfit-1.0.0"
-            target = pathlib.Path(scratch) / "target" / "debug" / "deps"
+            scratch = pathlib.Path(scratch).resolve()
+            tree = scratch / "gamfit-1.0.0"
+            target = scratch / "target" / "debug" / "deps"
             target.mkdir(parents=True)
             (target / "x.d").write_text(
                 "out: crates/a/src/lib.rs crates/a/src/../../b/data.bin "
@@ -96,6 +97,23 @@ class UnreadFileTests(unittest.TestCase):
                 "crates/gam-x/tests/data/fixture.csv",
             ],
         )
+
+    def test_modules_of_another_target_ship_and_other_unread_files_do_not(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            src = pathlib.Path(scratch) / "crates/gam-x/src"
+            src.mkdir(parents=True)
+            (src / "mod.rs").write_text(
+                '#[cfg(target_os = "macos")]\npub(crate) mod metal;\n#[cfg(windows)]\nmod win;\n'
+                '#[cfg(all(test, target_os = "linux"))]\nmod probes;\npub mod blas;\n'
+            )
+            members = [
+                f"crates/gam-x/src/{name}"
+                for name in ("mod.rs", "metal/mod.rs", "metal/ops.rs", "win.rs", "probes.rs", "metallic.rs")
+            ]
+            self.assertEqual(
+                release_footprint.target_gated(pathlib.Path(scratch), {"crates/gam-x/src/mod.rs"}, members),
+                {"crates/gam-x/src/metal/mod.rs", "crates/gam-x/src/metal/ops.rs", "crates/gam-x/src/win.rs"},
+            )
 
     def test_the_sdist_is_listed_relative_to_its_one_top_level_directory(self):
         with tempfile.TemporaryDirectory() as scratch:
