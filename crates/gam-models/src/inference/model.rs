@@ -3454,7 +3454,7 @@ impl FittedModel {
     /// Only bases with a *bounded* out-of-hull contract are listed, so removing
     /// the clip cannot reintroduce the wild basis blow-up the clip guards against:
     ///   - B-spline 1D / tensor margins: first-order linear extension off the
-    ///     boundary slope (`apply_linear_extension_from_first_derivative`) — grows
+    ///     boundary slope (`BsplineRows`) — grows
     ///     at most linearly.
     ///   - Duchon / thin-plate: the natural-spline boundary conditions make the
     ///     fit linear outside the data span — also at most linear growth.
