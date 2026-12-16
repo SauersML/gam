@@ -434,10 +434,16 @@ where
     Ok(moments.map(|moment| moment.variance().sqrt()))
 }
 
-/// The family `req.model` was fitted as, on `req`'s frame.
+/// The family `req.model` was fitted as, on `req`'s frame. A fit that withheld its covariance has a
+/// point, the mean given its fitted first stage, and refuses an uncertainty with its own reason.
 fn survival_family<'a>(
     req: &SurvivalPredictRequest<'a>,
 ) -> Result<Box<dyn SurvivalFamily + 'a>, SurvivalPredictError> {
+    if req.with_uncertainty
+        && let Some(declined) = &saved_fit_result(req.model)?.artifacts.covariance_declined
+    {
+        return Err(SurvivalPredictError::PosteriorCovariance { reason: declined.explain() });
+    }
     Ok(match require_saved_survival_likelihood_mode(req.model)? {
         SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {
             Box::new(LogHazardModel::new(req)?)

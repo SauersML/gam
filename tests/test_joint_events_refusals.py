@@ -1,6 +1,6 @@
 """#2961: gamfit hands the joint event model its tables as given. Event rows may
 come in any order, and an invalid table is refused with the encoder's own
-message; gamfit keeps no table checks of its own (``docs/latent-signatures.md``).
+message; gamfit keeps no table checks of its own.
 """
 from __future__ import annotations
 

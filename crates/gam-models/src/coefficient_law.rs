@@ -21,7 +21,9 @@ use gam_math::probability::normal_logsf;
 use gam_solve::constrained_posterior::{
     ConstrainedPosteriorJointRule, ConstrainedPosteriorMomentStatus,
 };
-use gam_solve::model_types::{EstimationError, InferenceCovarianceMode, UnifiedFitResult};
+use gam_solve::model_types::{
+    CovarianceDeclined, EstimationError, InferenceCovarianceMode, UnifiedFitResult,
+};
 use gam_solve::pirls::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView2};
 use rayon::iter::{
@@ -157,16 +159,25 @@ pub struct CoefficientLaw {
 
 impl CoefficientLaw {
     /// The posterior `fit` reports under `mode`. A covariance definition the fit does not carry is
-    /// an error, never a substitution.
+    /// an error, never a substitution. The conditional law of a survival marginal-slope fit that
+    /// withheld its covariance is the one given its fitted first stage.
     pub fn of_fit(
         fit: &UnifiedFitResult,
         mode: InferenceCovarianceMode,
     ) -> Result<Self, EstimationError> {
         let invalid = |reason: String| EstimationError::InvalidInput(reason);
         fit.require_posterior_mean("posterior-mean prediction")?;
-        let covariance = match mode {
-            InferenceCovarianceMode::Conditional => fit.beta_covariance(),
-            InferenceCovarianceMode::SmoothingCorrected => fit.beta_covariance_corrected(),
+        let covariance = match (fit.artifacts.covariance_declined.as_ref(), mode) {
+            (None, InferenceCovarianceMode::Conditional) => fit.beta_covariance(),
+            (None, InferenceCovarianceMode::SmoothingCorrected) => fit.beta_covariance_corrected(),
+            (
+                Some(CovarianceDeclined::SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
+                    given_first_stage,
+                    ..
+                }),
+                InferenceCovarianceMode::Conditional,
+            ) => Some(given_first_stage),
+            (Some(declined), _) => return Err(invalid(declined.explain())),
         }
         .ok_or_else(|| {
             invalid(format!("fit result does not contain {} covariance", mode.as_str()))

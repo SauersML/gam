@@ -2,6 +2,7 @@
 //! publishes for each row's own follow-up.
 
 use crate::InferenceCovarianceMode;
+use crate::covariance::point_covariance_note;
 use crate::table::{PredictOptions, Prediction};
 use gam_data::EncodedDataset;
 use gam_models::inference::model::FittedModel;
@@ -240,7 +241,7 @@ impl<'a> SurvivalPass<'a> {
             // The point is the conditional posterior's whatever covariance the band is asked for.
             point_covariance: Some(InferenceCovarianceMode::Conditional),
             uncertainty_covariance,
-            point_note: None,
+            point_note: point_covariance_note(saved_fit_result(self.model)?),
             interval_method: None,
         })
     }

@@ -83,6 +83,11 @@ impl SurvivalLatentLaw {
         }))
     }
 
+    /// What the root slots have answered with so far.
+    pub(crate) fn counts(&self) -> crate::latent_anchor::AnchorSolveCounts {
+        self.roots.counts()
+    }
+
     /// A joint law of the score vector (gam#2929). `kind` is the primary
     /// score's measure, which is what named the law's configuration. It carries
     /// no root slots: the per-score vector program solves its own roots.

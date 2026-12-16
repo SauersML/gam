@@ -455,9 +455,6 @@ pub fn replay_saved_survival_marginal_slope_alo(
     }
 
     let slices = block_slices(&family, &block_states);
-    let primary = flex_primary_slices(&family);
-    let identity_blocks = flex_identity_block_pairs(&primary, &slices);
-    let flex_active = family.effective_flex_active(&block_states)?;
     let coordinate_values = Array1::from_iter(
         block_states
             .iter()
@@ -472,34 +469,13 @@ pub fn replay_saved_survival_marginal_slope_alo(
     }
     let block_dimensions = block_states.iter().map(|state| state.beta.len()).collect();
     let row = move |row: usize| -> Result<AloRowGeometry, String> {
-        let mut log_likelihood_score = Array1::<f64>::zeros(slices.total);
-        let mut observed_hessian = Array2::<f64>::zeros((slices.total, slices.total));
-        if family.weights[row] != 0.0 {
-            let mut q_geometry = SurvivalMarginalSlopeDynamicRow::empty_workspace();
-            family.row_dynamic_q_geometry_into(row, &block_states, &mut q_geometry)?;
-            let (_, primary_score, primary_hessian) = if flex_active {
-                family.compute_row_flex_primary_gradient_hessian_exact(
-                    row,
-                    &block_states,
-                    &q_geometry,
-                    &primary,
-                )?
-            } else {
-                family.compute_row_primary_gradient_hessian_uncached(row, &block_states)?
-            };
-            family.accumulate_dynamic_q_joint_row(
-                row,
-                &slices,
-                &q_geometry,
-                primary_score.view(),
-                primary_hessian.view(),
-                &identity_blocks,
-                &mut log_likelihood_score,
-                &mut observed_hessian,
-            )?;
-        }
+        let (nll_score, observed_hessian) = if family.weights[row] == 0.0 {
+            (Array1::zeros(slices.total), Array2::zeros((slices.total, slices.total)))
+        } else {
+            family.row_composition(&block_states)?.row_score_hessian(row)?
+        };
         Ok(AloRowGeometry {
-            nll_score: -log_likelihood_score,
+            nll_score,
             observed_hessian,
             coordinate_values: coordinate_values.clone(),
         })

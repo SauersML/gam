@@ -38,7 +38,7 @@ let config = FitConfig {
 };
 
 let FitResult::Standard(fitted) =
-    fit_from_formula("y ~ smooth(x, k=8)", &data, &config)?
+    fit_from_formula("y ~ s(x, k=8)", &data, &config)?
 else {
     unreachable!("a Gaussian formula produces a standard fit")
 };
