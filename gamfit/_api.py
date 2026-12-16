@@ -332,7 +332,7 @@ def _build_fit_payload(
     }
     if transformation_normal_stage1 is not None:
         if isinstance(transformation_normal_stage1, Model):
-            payload["frozen_ctn"] = json.loads(transformation_normal_stage1.dumps())
+            payload["frozen_ctn"] = transformation_normal_stage1.dumps().decode("utf-8")
         else:
             recipe = normalize_ctn_stage1(transformation_normal_stage1)
             payload["ctn_stage1"] = recipe.native_document()
