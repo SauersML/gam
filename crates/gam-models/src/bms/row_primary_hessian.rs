@@ -7,7 +7,7 @@ use super::exact_eval_cache::*;
 use super::family::*;
 use super::flex_row_program::{
     BmsFlexCalibrationOrder2Node, BmsFlexCalibrationOrder3Node, BmsFlexCalibrationOrder4Node,
-    BmsFlexProgramPoint, BmsFlexRowOrder2FinalizerNode, BmsFlexRowOrder3FinalizerNode,
+    BmsFlexRowOrder2FinalizerNode, BmsFlexRowOrder3FinalizerNode,
     BmsFlexRowOrder4FinalizerNode, BmsFlexRowProgram,
 };
 use super::gradient_paths::*;
@@ -15,130 +15,13 @@ use super::hessian_paths::*;
 use super::row_kernel::*;
 use super::*;
 use crate::latent_anchor::{
-    CalibrationUnit, anchor_residual_resolution, smaller_tail_log_target, solve_log_tail_root,
+    anchor_residual_resolution, smaller_tail_log_target, solve_log_tail_root,
 };
 use gam_math::probability::normal_logcdf_derivatives;
 
 #[inline]
 fn eval_coeff4_derivative_at(coefficients: &[f64; 4], z: f64) -> f64 {
     (3.0 * coefficients[3] * z + 2.0 * coefficients[2]) * z + coefficients[1]
-}
-
-/// Second-order scalar moment payload for a cubic coefficient jet.
-///
-/// For `p(z) = (1,z,z²,z³)`, the first-order pullback needs
-/// `q = Σ wφ(η)p`; the second-order pullback needs the Hankel form
-/// `H_ij = Σ wφ(η)η z^(i+j)`. Storing the seven distinct anti-diagonals
-/// instead of a dense 4×4 matrix is the compiled representation of that
-/// polynomial source expression: no derivative term is approximated or
-/// discarded.
-#[derive(Default)]
-struct EmpiricalCubicMomentJet2 {
-    first: [f64; 4],
-    hankel: [f64; 7],
-}
-
-impl EmpiricalCubicMomentJet2 {
-    #[inline(always)]
-    fn push(&mut self, z: f64, weighted_pdf: f64, eta: f64, need_hessian: bool) {
-        let z2 = z * z;
-        let z3 = z2 * z;
-        self.first[0] += weighted_pdf;
-        self.first[1] += weighted_pdf * z;
-        self.first[2] += weighted_pdf * z2;
-        self.first[3] += weighted_pdf * z3;
-        if need_hessian {
-            let weighted_pdf_eta = weighted_pdf * eta;
-            let z4 = z2 * z2;
-            let z5 = z2 * z3;
-            let z6 = z3 * z3;
-            self.hankel[0] += weighted_pdf_eta;
-            self.hankel[1] += weighted_pdf_eta * z;
-            self.hankel[2] += weighted_pdf_eta * z2;
-            self.hankel[3] += weighted_pdf_eta * z3;
-            self.hankel[4] += weighted_pdf_eta * z4;
-            self.hankel[5] += weighted_pdf_eta * z5;
-            self.hankel[6] += weighted_pdf_eta * z6;
-        }
-    }
-
-    #[inline(always)]
-    fn linear(&self, coeff: &[f64; 4]) -> f64 {
-        dot4(coeff, &self.first)
-    }
-
-    #[inline(always)]
-    fn action(&self, right: &[f64; 4]) -> [f64; 4] {
-        let h = &self.hankel;
-        [
-            h[0] * right[0] + h[1] * right[1] + h[2] * right[2] + h[3] * right[3],
-            h[1] * right[0] + h[2] * right[1] + h[3] * right[2] + h[4] * right[3],
-            h[2] * right[0] + h[3] * right[1] + h[4] * right[2] + h[5] * right[3],
-            h[3] * right[0] + h[4] * right[1] + h[5] * right[2] + h[6] * right[3],
-        ]
-    }
-}
-
-#[inline(always)]
-fn dot4(left: &[f64; 4], right: &[f64; 4]) -> f64 {
-    left[0] * right[0] + left[1] * right[1] + left[2] * right[2] + left[3] * right[3]
-}
-
-/// Sparse second-order coefficient-jet schedule compiled for one spline cell.
-/// The source predictor is linear in deviation coefficients and nonlinear only
-/// through the intercept/slope geometry, so a cell's exact Hessian support
-/// is the Cartesian square of its nonzero first-order directions. The only
-/// explicit second-coefficient family is the slope row (`b_first`).
-struct EmpiricalCubicPrimaryJet2Schedule<'a> {
-    active: &'a [usize],
-    first: &'a [[f64; 4]],
-    a_first: &'a [[f64; 4]],
-    b_first: &'a [[f64; 4]],
-}
-
-impl EmpiricalCubicPrimaryJet2Schedule<'_> {
-    #[inline]
-    fn contract_into(
-        &self,
-        moments: &EmpiricalCubicMomentJet2,
-        dc_da: &[f64; 4],
-        dc_daa: &[f64; 4],
-        f_aa: &mut f64,
-        f_u: &mut Array1<f64>,
-        f_au: &mut Array1<f64>,
-        f_uv: &mut Array2<f64>,
-        moment_actions: &mut [[f64; 4]],
-        need_hessian: bool,
-    ) {
-        BmsFlexRowProgram::for_each_calibration_order2(
-            self.active,
-            need_hessian,
-            |node| match node {
-                BmsFlexCalibrationOrder2Node::InterceptFirst => {}
-                BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                    *f_aa += moments.linear(dc_daa) - dot4(dc_da, &moments.action(dc_da));
-                }
-                BmsFlexCalibrationOrder2Node::PrimaryFirst { primary } => {
-                    f_u[primary] += moments.linear(&self.first[primary]);
-                }
-                BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                    moment_actions[primary] = moments.action(&self.first[primary]);
-                    f_au[primary] += moments.linear(&self.a_first[primary])
-                        - dot4(dc_da, &moment_actions[primary]);
-                }
-                BmsFlexCalibrationOrder2Node::PrimaryPairSecond { left, right } => {
-                    let mut value = -dot4(&self.first[left], &moment_actions[right]);
-                    if left == 1 {
-                        value += moments.linear(&self.b_first[right]);
-                    }
-                    f_uv[[left, right]] += value;
-                    if left != right {
-                        f_uv[[right, left]] += value;
-                    }
-                }
-            },
-        );
-    }
 }
 
 #[inline(always)]
@@ -152,82 +35,6 @@ fn cubic_coeff_jet_channel_is_nonzero(
         || (need_hessian
             && (a_first.iter().any(|&value| value != 0.0)
                 || b_first.iter().any(|&value| value != 0.0)))
-}
-
-#[cfg(test)]
-mod empirical_cubic_moment_tests {
-    use super::*;
-
-    #[test]
-    fn hankel_moment_jet_matches_dense_outer_products() {
-        let nodes = [-3.25, -1.1, -0.0, 0.2, 0.95, 2.7];
-        let weights = [0.03, 0.17, 0.2, 0.25, 0.23, 0.12];
-        let mut compiled = EmpiricalCubicMomentJet2::default();
-        let mut dense_first = [0.0_f64; 4];
-        let mut dense_second = [[0.0_f64; 4]; 4];
-        for (&z, &weight) in nodes.iter().zip(&weights) {
-            let eta = ((0.08 * z - 0.17) * z + 0.31) * z - 0.22;
-            let weighted_pdf = weight * normal_pdf(eta);
-            compiled.push(z, weighted_pdf, eta, true);
-            let p = [1.0, z, z * z, z * z * z];
-            for i in 0..4 {
-                dense_first[i] += weighted_pdf * p[i];
-                for j in 0..4 {
-                    dense_second[i][j] += weighted_pdf * eta * p[i] * p[j];
-                }
-            }
-        }
-
-        let coeffs = [
-            [0.7, -0.2, 0.04, 0.01],
-            [-0.3, 0.8, -0.15, 0.02],
-            [1.1, 0.0, 0.09, -0.03],
-        ];
-        let close = |left: f64, right: f64, label: &str| {
-            let tol = 5e-13 * left.abs().max(right.abs()).max(1.0);
-            assert!(
-                (left - right).abs() <= tol,
-                "{label}: compiled={left:+.16e}, dense={right:+.16e}, tol={tol:.3e}"
-            );
-        };
-        for (u, left) in coeffs.iter().enumerate() {
-            close(
-                compiled.linear(left),
-                dot4(left, &dense_first),
-                &format!("linear[{u}]"),
-            );
-            let action = compiled.action(left);
-            for i in 0..4 {
-                close(
-                    action[i],
-                    (0..4).map(|j| dense_second[i][j] * left[j]).sum(),
-                    &format!("action[{u},{i}]"),
-                );
-            }
-            for (v, right) in coeffs.iter().enumerate() {
-                let dense = (0..4)
-                    .map(|i| left[i] * (0..4).map(|j| dense_second[i][j] * right[j]).sum::<f64>())
-                    .sum();
-                close(
-                    dot4(left, &compiled.action(right)),
-                    dense,
-                    &format!("bilinear[{u},{v}]"),
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn second_only_primary_channel_stays_on_compiled_tape() {
-        let zero = [0.0; 4];
-        let b_first = [0.0, 1.0, 0.0, 0.0];
-        assert!(cubic_coeff_jet_channel_is_nonzero(
-            &zero, &zero, &b_first, true
-        ));
-        assert!(!cubic_coeff_jet_channel_is_nonzero(
-            &zero, &zero, &b_first, false
-        ));
-    }
 }
 
 impl BernoulliMarginalSlopeFamily {
@@ -2712,21 +2519,30 @@ impl BernoulliMarginalSlopeFamily {
                 || BernoulliMarginalSlopeFlexRowScratch::new(primary.total),
                 |scratch, (row, dst)| -> Result<(), String> {
                     let row_ctx = Self::row_ctx(&cache, row);
-                    let row_moments = cache
-                        .row_cell_moments
-                        .as_ref()
-                        .and_then(|bundle| bundle.row(row, 9));
-                    self.lower_bms_flex_row_order2_with_moments(
+                    let finite_law = self.with_empirical_flex_row(
                         row,
                         block_states,
-                        primary,
                         row_ctx,
-                        row_moments,
-                        cache.cell_family_forest.as_ref(),
-                        false,
-                        scratch,
+                        |lowered| lowered.score_sensitivity(),
                     )?;
-                    let row_primary = &scratch.score_zeta;
+                    if finite_law.is_none() {
+                        let row_moments = cache
+                            .row_cell_moments
+                            .as_ref()
+                            .and_then(|bundle| bundle.row(row, 9));
+                        self.lower_bms_flex_row_order2_with_moments(
+                            row,
+                            block_states,
+                            primary,
+                            row_ctx,
+                            row_moments,
+                            cache.cell_family_forest.as_ref(),
+                            false,
+                            scratch,
+                        )?;
+                    }
+                    let row_primary = finite_law
+                        .map_or_else(|| scratch.score_zeta.clone(), Array1::from_vec);
                     let q_sensitivity = row_primary[primary.q];
                     for (j, &xij) in marginal.row(row).iter().enumerate() {
                         dst[slices.marginal.start + j] = q_sensitivity * xij;
@@ -2792,207 +2608,6 @@ impl BernoulliMarginalSlopeFamily {
         )
     }
 
-    /// #932 BMS-flex cutover: per-denested-cell MOMENT FACTORIZATION of the
-    /// empirical-grid calibration derivatives — the production path.
-    ///
-    /// Within a denested cell every `coeff4` tuple is span-fixed, so each hand
-    /// per-node accumulation collapses to a single contraction against two
-    /// per-cell node-moments:
-    ///   `q = Σ_{node∈cell} wφ(η)·p`,  `M = Σ (wφ(η)·η)·p pᵀ`  (`p = (1,z,z²,z³)`).
-    /// `η` enters `M` as a numeric scalar weight, which is exactly what removes
-    /// the third-moment tensor. Then
-    ///   `f_u  = Σ_cell coeff_uᵀ q`,
-    ///   `f_aa = Σ_cell [dc_daaᵀ q − dc_daᵀ M dc_da]`,
-    ///   `f_au = Σ_cell [coeff_auᵀ q − dc_daᵀ M coeff_u]`,
-    ///   `f_uv = Σ_cell [second_coeffᵀ q − coeff_uᵀ M coeff_v]`.
-    /// Cells come from `denested_partition_cells` (the same partition the
-    /// StandardNormal branch uses); nodes bucket by `[cell.left, cell.right)`.
-    /// The compiled cell schedule retains only `k` coefficient-jet directions
-    /// with nonzero support, for `O(G + cells·k²)` work instead of the dense
-    /// hand loop's `O(G·r²)` work (`k <= r`, and cubic local support keeps `k`
-    /// small for ordinary spline bases).
-    /// Numerical parity with the independent runtime jet is pinned to ≤1e-9 by
-    /// the value/gradient/full-Hessian moment oracle.
-    pub(super) fn lower_empirical_bms_calibration_order2(
-        &self,
-        program: BmsFlexProgramPoint<'_>,
-        empirical_grid: &crate::bms::EmpiricalZGrid,
-        // The unit the program's constraint is written in; every node density
-        // below is `w φ(η)/N` in it (gam#3639).
-        unit: CalibrationUnit,
-        need_hessian: bool,
-        // Per-row coefficient scratch, owned by the caller and reused across rows
-        // (`lower_bms_flex_row_order2_from_parts` sizes these to `r` on its
-        // `BernoulliMarginalSlopeFlexRowScratch`). Threading them in keeps the
-        // empirical-grid Hessian path allocation-free per row. The active-index
-        // buffer is the output tape of the sparse coefficient-jet compiler.
-        coeff_u: &mut [[f64; 4]],
-        coeff_au: &mut [[f64; 4]],
-        coeff_bu: &mut [[f64; 4]],
-        active_primaries: &mut Vec<usize>,
-        moment_actions: &mut [[f64; 4]],
-        f_u: &mut Array1<f64>,
-        f_au: &mut Array1<f64>,
-        f_uv: &mut Array2<f64>,
-    ) -> Result<f64, String> {
-        let a = program.intercept_root();
-        let primary = program.primary();
-        let b = program.slope();
-        let beta_h = program.beta_h();
-        let beta_w = program.beta_w();
-        let scale = program.scale();
-        let h_range = primary.h.as_ref();
-        let w_range = primary.w.as_ref();
-        let score_runtime = self.score_warp.as_ref();
-        let link_runtime = self.link_dev.as_ref();
-        let mut f_aa = 0.0f64;
-        use super::exact_kernel as exact;
-
-        let cells = self.denested_partition_cells(a, b, beta_h, beta_w)?;
-        let mut node_cursor = 0usize;
-        for partition_cell in &cells {
-            let lo = partition_cell.cell.left;
-            let hi = partition_cell.cell.right;
-            let node_begin = node_cursor;
-            if node_begin < empirical_grid.nodes.len() && empirical_grid.nodes[node_begin] < lo {
-                return Err(format!(
-                    "empirical flex moment compiler found grid node {} below the next cell's left edge {lo}",
-                    empirical_grid.nodes[node_begin]
-                ));
-            }
-            let node_end =
-                node_begin + empirical_grid.nodes[node_begin..].partition_point(|&node| node < hi);
-            node_cursor = node_end;
-            if node_begin == node_end {
-                continue;
-            }
-            // `obs` and the basis `coeff4` tuples are span-fixed within the cell;
-            // evaluate them ONCE at an interior probe point (the same helper the
-            // StandardNormal branch uses). `η` itself still varies with the node
-            // and is recomputed per node in the moment accumulation below.
-            let z_probe = exact::interval_probe_point(lo, hi)?;
-            let obs = self.observed_denested_cell_partials_at_z(z_probe, a, b, beta_h, beta_w)?;
-
-            // Every live source channel is overwritten below: slope at
-            // index 1 and every coefficient in each configured deviation
-            // range. Avoid dense zeroing of the whole primary tape per cell.
-            coeff_u[1] = obs.dc_db;
-            if need_hessian {
-                coeff_au[1] = obs.dc_dab;
-                coeff_bu[1] = obs.dc_dbb;
-            }
-            if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    h_range,
-                    z_probe,
-                    "score-warp (factored)",
-                    |_, idx, basis_span| {
-                        coeff_u[idx] = scale_coeff4(
-                            exact::score_basis_cell_coefficients(basis_span, b),
-                            scale,
-                        );
-                        if need_hessian {
-                            coeff_au[idx] = [0.0; 4];
-                            coeff_bu[idx] = scale_coeff4(
-                                exact::score_basis_cell_coefficients(basis_span, 1.0),
-                                scale,
-                            );
-                        }
-                        Ok(())
-                    },
-                )?;
-            }
-            if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-                let u_probe = a + b * z_probe;
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    w_range,
-                    u_probe,
-                    "link-wiggle (factored)",
-                    |_, idx, basis_span| {
-                        coeff_u[idx] = scale_coeff4(
-                            exact::link_basis_cell_coefficients(basis_span, a, b),
-                            scale,
-                        );
-                        if need_hessian {
-                            let (dc_aw_raw, dc_bw_raw) =
-                                exact::link_basis_cell_coefficient_partials(basis_span, a, b);
-                            coeff_au[idx] = scale_coeff4(dc_aw_raw, scale);
-                            coeff_bu[idx] = scale_coeff4(dc_bw_raw, scale);
-                        }
-                        Ok(())
-                    },
-                )?;
-            }
-
-            // Compile the source coefficient jet to the exact directions this
-            // cell can touch. The constructor-level sorted-grid invariant then
-            // gives a contiguous node bucket, so every empirical node enters
-            // exactly one moment accumulator rather than being re-tested in
-            // every denested cell.
-            active_primaries.clear();
-            active_primaries.push(1);
-            if let Some(range) = h_range {
-                for idx in range.clone() {
-                    if cubic_coeff_jet_channel_is_nonzero(
-                        &coeff_u[idx],
-                        &coeff_au[idx],
-                        &coeff_bu[idx],
-                        need_hessian,
-                    ) {
-                        active_primaries.push(idx);
-                    }
-                }
-            }
-            if let Some(range) = w_range {
-                for idx in range.clone() {
-                    if cubic_coeff_jet_channel_is_nonzero(
-                        &coeff_u[idx],
-                        &coeff_au[idx],
-                        &coeff_bu[idx],
-                        need_hessian,
-                    ) {
-                        active_primaries.push(idx);
-                    }
-                }
-            }
-
-            let mut moments = EmpiricalCubicMomentJet2::default();
-            for node_idx in node_begin..node_end {
-                let node = empirical_grid.nodes[node_idx];
-                let weight = empirical_grid.weights[node_idx];
-                let eta = eval_coeff4_at(&obs.coeff, node);
-                moments.push(node, weight * unit.density(eta), eta, need_hessian);
-            }
-
-            EmpiricalCubicPrimaryJet2Schedule {
-                active: active_primaries,
-                first: coeff_u,
-                a_first: coeff_au,
-                b_first: coeff_bu,
-            }
-            .contract_into(
-                &moments,
-                &obs.dc_da,
-                &obs.dc_daa,
-                &mut f_aa,
-                f_u,
-                f_au,
-                f_uv,
-                moment_actions,
-                need_hessian,
-            );
-        }
-        if node_cursor != empirical_grid.nodes.len() {
-            return Err(format!(
-                "empirical flex moment compiler consumed {node_cursor} of {} sorted grid nodes",
-                empirical_grid.nodes.len()
-            ));
-        }
-        Ok(f_aa)
-    }
-
     pub(super) fn lower_bms_flex_row_order2_from_parts(
         &self,
         row: usize,
@@ -3011,11 +2626,32 @@ impl BernoulliMarginalSlopeFamily {
 
         let r = primary.total;
         scratch.reset(need_hessian);
-        let empirical_grid = self.training_row_grid(row)?;
-        if empirical_grid.is_some() {
-            if !(row_ctx.intercept.is_finite() && row_ctx.m_a.is_finite() && row_ctx.m_a > 0.0) {
-                return Err("non-finite empirical flexible row context in VGH evaluation".into());
-            }
+        if let Some(neglog) =
+            self.with_empirical_flex_row_at(row, q, b, beta_h, beta_w, row_ctx, |lowered| {
+                let order2 = lowered.order2(need_hessian);
+                scratch.grad.iter_mut().zip(&order2.gradient).for_each(|(out, &g)| *out = g);
+                scratch.a_u.iter_mut().zip(&order2.intercept_gradient).for_each(|(out, &g)| *out = g);
+                if need_hessian {
+                    for i in 0..r {
+                        for j in i..r {
+                            scratch.hess[[i, j]] = order2.hessian[i * r + j];
+                            scratch.hess[[j, i]] = order2.hessian[i * r + j];
+                        }
+                    }
+                }
+                lowered.neglog()
+            })?
+        {
+            self.cache_row_intercept_predictor(
+                row,
+                row_ctx.intercept,
+                q,
+                b,
+                beta_h,
+                beta_w,
+                &scratch.a_u,
+            );
+            return Ok(neglog);
         }
         // Reusable per-row coefficient buffers live on the scratch. Resize once
         // if the scratch was constructed for a different primary dimension; the
@@ -3038,25 +2674,6 @@ impl BernoulliMarginalSlopeFamily {
         let w_i = self.weights[row];
         let s_y = 2.0 * y_i - 1.0;
         let marginal = self.marginal_link_map(q)?;
-        // `f_a = m_a` is `P′` in the row's calibration unit (gam#3639): `P′/N`
-        // with `N = Φ(−|q|)` on a finite-law row, whose constraint and marginal
-        // stack are written in that unit, and `P′` on the standard-normal
-        // cells route, whose marginal stack is `μ = Φ(q)`'s own.
-        let (unit, marginal_stack) = if empirical_grid.is_some() {
-            let unit = CalibrationUnit::new(marginal.q);
-            (Some(unit), unit.marginal_stack())
-        } else {
-            (
-                None,
-                [
-                    marginal.mu,
-                    marginal.mu1,
-                    marginal.mu2,
-                    marginal.mu3,
-                    marginal.mu4,
-                ],
-            )
-        };
         let inv_ma = 1.0 / f_a;
         let h_range = primary.h.as_ref();
         let w_range = primary.w.as_ref();
@@ -3080,303 +2697,269 @@ impl BernoulliMarginalSlopeFamily {
         let zero_family: &[[f64; 4]] = scratch.zero_family.as_slice();
         let mut f_aa = 0.0f64;
 
-        if let (Some(grid), Some(unit)) = (empirical_grid.as_deref(), unit) {
-            // Pinned order-two lowering of the canonical empirical row
-            // algebra. The exact row context already owns the certified
-            // scalar root and Jacobian; materializing the full higher-order
-            // jet plan here would allocate one basis stack per grid node only
-            // to discard every field except that root. The sorted grid is
-            // compiled directly into per-cell cubic moments, preserving
-            // O(G + cells·k²) work and the allocation-free warmed VGH path.
-            let program = BmsFlexProgramPoint::new(
-                primary,
-                b,
-                beta_h,
-                beta_w,
-                a,
-                inv_ma,
-                scale,
-                marginal_stack,
-            )?;
-            f_aa = self.lower_empirical_bms_calibration_order2(
-                program,
-                grid,
-                unit,
-                need_hessian,
-                coeff_u.as_mut_slice(),
-                coeff_au.as_mut_slice(),
-                coeff_bu.as_mut_slice(),
-                active_cell_primaries,
-                g_u_fixed.as_mut_slice(),
-                f_u,
-                f_au,
-                f_uv,
-            )?;
+        // Reuse cached row moments whenever they cover the requested
+        // derivative order. Degree-9 moments are exact for gradient-only
+        // calls too, and avoiding a second degree-3 cell sweep preserves
+        // the same calculus with less work.
+        let owned_cells;
+        let cached_cells: Vec<(
+            exact::DenestedPartitionCell,
+            std::borrow::Cow<'_, exact::CellDerivativeMomentState>,
+        )> = if let Some(cached) = row_cell_moments {
+            assert!(
+                !cached.is_empty(),
+                "row cell moments bundle was selected but row {row} has no cells"
+            );
+            cached
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.partition_cell,
+                        std::borrow::Cow::Borrowed(&entry.state),
+                    )
+                })
+                .collect()
         } else {
-            // Reuse cached row moments whenever they cover the requested
-            // derivative order. Degree-9 moments are exact for gradient-only
-            // calls too, and avoiding a second degree-3 cell sweep preserves
-            // the same calculus with less work.
-            let owned_cells;
-            let cached_cells: Vec<(
-                exact::DenestedPartitionCell,
-                std::borrow::Cow<'_, exact::CellDerivativeMomentState>,
-            )> = if let Some(cached) = row_cell_moments {
-                assert!(
-                    !cached.is_empty(),
-                    "row cell moments bundle was selected but row {row} has no cells"
-                );
-                cached
-                    .iter()
-                    .map(|entry| {
-                        (
-                            entry.partition_cell,
-                            std::borrow::Cow::Borrowed(&entry.state),
-                        )
-                    })
-                    .collect()
-            } else {
-                owned_cells = self.denested_partition_cells(a, b, beta_h, beta_w)?;
-                owned_cells
-                    .into_iter()
-                    .map(|partition_cell| {
-                        let degree = if need_hessian { 9 } else { 3 };
-                        // #979 Stage C: certified Chebyshev family lookup
-                        // first — transcendental-free when this row's leaf
-                        // certified this cell combo; ladder fallback
-                        // otherwise. Families are built at degree 9, which
-                        // covers both the gradient (3) and Hessian (9)
-                        // consumers.
-                        if let Some(forest) = family_forest
-                            && partition_cell.cell.left.is_finite()
-                            && partition_cell.cell.right.is_finite()
+            owned_cells = self.denested_partition_cells(a, b, beta_h, beta_w)?;
+            owned_cells
+                .into_iter()
+                .map(|partition_cell| {
+                    let degree = if need_hessian { 9 } else { 3 };
+                    // #979 Stage C: certified Chebyshev family lookup
+                    // first — transcendental-free when this row's leaf
+                    // certified this cell combo; ladder fallback
+                    // otherwise. Families are built at degree 9, which
+                    // covers both the gradient (3) and Hessian (9)
+                    // consumers.
+                    if let Some(forest) = family_forest
+                        && partition_cell.cell.left.is_finite()
+                        && partition_cell.cell.right.is_finite()
+                    {
+                        let key = crate::cell_moment_family::ComboKey::new(
+                            partition_cell.score_span,
+                            partition_cell.link_span,
+                            partition_cell.left_edge,
+                            partition_cell.right_edge,
+                        );
+                        let mut family_moments = [0.0_f64; 10];
+                        if forest
+                            .moments_into(row, key, a, b, &mut family_moments)
+                            .is_some()
                         {
-                            let key = crate::cell_moment_family::ComboKey::new(
-                                partition_cell.score_span,
-                                partition_cell.link_span,
-                                partition_cell.left_edge,
-                                partition_cell.right_edge,
-                            );
-                            let mut family_moments = [0.0_f64; 10];
-                            if forest
-                                .moments_into(row, key, a, b, &mut family_moments)
-                                .is_some()
-                            {
-                                let state = exact::CellDerivativeMomentState {
-                                    branch: exact::branch_cell(partition_cell.cell)?,
-                                    moments: exact::CellMomentVec::from_slice(&family_moments),
-                                };
-                                return Ok((partition_cell, std::borrow::Cow::Owned(state)));
-                            }
+                            let state = exact::CellDerivativeMomentState {
+                                branch: exact::branch_cell(partition_cell.cell)?,
+                                moments: exact::CellMomentVec::from_slice(&family_moments),
+                            };
+                            return Ok((partition_cell, std::borrow::Cow::Owned(state)));
                         }
-                        self.evaluate_cell_derivative_moments_lru(partition_cell.cell, degree)
-                            .map(|state| (partition_cell, std::borrow::Cow::Owned(state)))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-            let crossing_cells: Vec<exact::DenestedPartitionCell> = if need_hessian {
-                cached_cells
-                    .iter()
-                    .map(|(partition_cell, _)| *partition_cell)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            for (partition_cell, state) in cached_cells {
-                // coeff_u is consumed by `cell_first_derivative_from_moments`
-                // for every cell; coeff_au and coeff_bu only feed the
-                // `if need_hessian` blocks below, so their per-cell zero-fills
-                // — and the `coeff_au[1] = [0.0; 4]; coeff_bu[1] = [0.0; 4];`
-                // pair that used to seed them explicitly — are dead work in
-                // gradient-only mode.
-                coeff_u.fill([0.0; 4]);
-                if need_hessian {
-                    coeff_au.fill([0.0; 4]);
-                    coeff_bu.fill([0.0; 4]);
-                }
-                let cell = partition_cell.cell;
-                let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
-                let u_mid = a + b * z_mid;
-                let state: &exact::CellDerivativeMomentState = &state;
-                let (dc_da_raw, dc_db_raw) = exact::denested_cell_coefficient_partials(
+                    }
+                    self.evaluate_cell_derivative_moments_lru(partition_cell.cell, degree)
+                        .map(|state| (partition_cell, std::borrow::Cow::Owned(state)))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        let crossing_cells: Vec<exact::DenestedPartitionCell> = if need_hessian {
+            cached_cells
+                .iter()
+                .map(|(partition_cell, _)| *partition_cell)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (partition_cell, state) in cached_cells {
+            // coeff_u is consumed by `cell_first_derivative_from_moments`
+            // for every cell; coeff_au and coeff_bu only feed the
+            // `if need_hessian` blocks below, so their per-cell zero-fills
+            // — and the `coeff_au[1] = [0.0; 4]; coeff_bu[1] = [0.0; 4];`
+            // pair that used to seed them explicitly — are dead work in
+            // gradient-only mode.
+            coeff_u.fill([0.0; 4]);
+            if need_hessian {
+                coeff_au.fill([0.0; 4]);
+                coeff_bu.fill([0.0; 4]);
+            }
+            let cell = partition_cell.cell;
+            let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
+            let u_mid = a + b * z_mid;
+            let state: &exact::CellDerivativeMomentState = &state;
+            let (dc_da_raw, dc_db_raw) = exact::denested_cell_coefficient_partials(
+                partition_cell.score_span,
+                partition_cell.link_span,
+                a,
+                b,
+            );
+            let dc_da = scale_coeff4(dc_da_raw, scale);
+            let dc_db = scale_coeff4(dc_db_raw, scale);
+
+            coeff_u[1] = dc_db;
+            let mut dc_daa = [0.0; 4];
+            if need_hessian {
+                let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) = exact::denested_cell_second_partials(
                     partition_cell.score_span,
                     partition_cell.link_span,
                     a,
                     b,
                 );
-                let dc_da = scale_coeff4(dc_da_raw, scale);
-                let dc_db = scale_coeff4(dc_db_raw, scale);
+                dc_daa = scale_coeff4(dc_daa_raw, scale);
+                let dc_dab = scale_coeff4(dc_dab_raw, scale);
+                let dc_dbb = scale_coeff4(dc_dbb_raw, scale);
+                coeff_au[1] = dc_dab;
+                coeff_bu[1] = dc_dbb;
+            }
 
-                coeff_u[1] = dc_db;
-                let mut dc_daa = [0.0; 4];
-                if need_hessian {
-                    let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) = exact::denested_cell_second_partials(
-                        partition_cell.score_span,
-                        partition_cell.link_span,
-                        a,
-                        b,
-                    );
-                    dc_daa = scale_coeff4(dc_daa_raw, scale);
-                    let dc_dab = scale_coeff4(dc_dab_raw, scale);
-                    let dc_dbb = scale_coeff4(dc_dbb_raw, scale);
-                    coeff_au[1] = dc_dab;
-                    coeff_bu[1] = dc_dbb;
-                }
-
-                if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-                    Self::for_each_deviation_basis_cubic_at(
-                        runtime,
-                        h_range,
-                        z_mid,
-                        "score-warp",
-                        |_, idx, basis_span| {
-                            coeff_u[idx] = scale_coeff4(
-                                exact::score_basis_cell_coefficients(basis_span, b),
-                                scale,
-                            );
-                            if need_hessian {
-                                coeff_bu[idx] = scale_coeff4(
-                                    exact::score_basis_cell_coefficients(basis_span, 1.0),
-                                    scale,
-                                );
-                            }
-                            Ok(())
-                        },
-                    )?;
-                }
-
-                if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-                    Self::for_each_deviation_basis_cubic_at(
-                        runtime,
-                        w_range,
-                        u_mid,
-                        "link-wiggle",
-                        |_, idx, basis_span| {
-                            coeff_u[idx] = scale_coeff4(
-                                exact::link_basis_cell_coefficients(basis_span, a, b),
-                                scale,
-                            );
-                            if need_hessian {
-                                let (dc_aw_raw, dc_bw_raw) =
-                                    exact::link_basis_cell_coefficient_partials(basis_span, a, b);
-                                coeff_au[idx] = scale_coeff4(dc_aw_raw, scale);
-                                coeff_bu[idx] = scale_coeff4(dc_bw_raw, scale);
-                            }
-                            Ok(())
-                        },
-                    )?;
-                }
-
-                active_cell_primaries.clear();
-                active_cell_primaries.push(1);
-                if let Some(range) = h_range {
-                    active_cell_primaries.extend(range.clone().filter(|&primary| {
-                        cubic_coeff_jet_channel_is_nonzero(
-                            &coeff_u[primary],
-                            &coeff_au[primary],
-                            &coeff_bu[primary],
-                            need_hessian,
-                        )
-                    }));
-                }
-                if let Some(range) = w_range {
-                    active_cell_primaries.extend(range.clone().filter(|&primary| {
-                        cubic_coeff_jet_channel_is_nonzero(
-                            &coeff_u[primary],
-                            &coeff_au[primary],
-                            &coeff_bu[primary],
-                            need_hessian,
-                        )
-                    }));
-                }
-
-                let coeff_jet = SparsePrimaryCoeffJetView::new(
-                    1,
+            if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
+                Self::for_each_deviation_basis_cubic_at(
+                    runtime,
                     h_range,
-                    w_range,
-                    coeff_u.as_slice(),
-                    coeff_au.as_slice(),
-                    coeff_bu.as_slice(),
-                    zero_family,
-                    zero_family,
-                    zero_family,
-                    zero_family,
-                    zero_family,
-                    zero_family,
-                    zero_family,
-                );
-                BmsFlexRowProgram::try_for_each_calibration_order2(
-                    active_cell_primaries,
-                    need_hessian,
-                    |node| -> Result<(), String> {
-                        match node {
-                            BmsFlexCalibrationOrder2Node::InterceptFirst => {}
-                            BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                                f_aa += exact::cell_second_derivative_from_moments(
-                                    cell,
-                                    &dc_da,
-                                    &dc_da,
-                                    &dc_daa,
-                                    &state.moments,
-                                )?;
-                            }
-                            BmsFlexCalibrationOrder2Node::PrimaryFirst { primary } => {
-                                f_u[primary] += exact::cell_first_derivative_from_moments(
-                                    &coeff_jet.first[primary],
-                                    &state.moments,
-                                )?;
-                            }
-                            BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                                f_au[primary] += exact::cell_second_derivative_from_moments(
-                                    cell,
-                                    &dc_da,
-                                    &coeff_jet.first[primary],
-                                    &coeff_jet.a_first[primary],
-                                    &state.moments,
-                                )?;
-                            }
-                            BmsFlexCalibrationOrder2Node::PrimaryPairSecond { left, right } => {
-                                let second_coeff = coeff_jet.pair_from_b_family(
-                                    coeff_jet.b_first,
-                                    left,
-                                    right,
-                                    COEFF_SUPPORT_BHW,
-                                );
-                                let value = exact::cell_second_derivative_from_moments(
-                                    cell,
-                                    &coeff_jet.first[left],
-                                    &coeff_jet.first[right],
-                                    &second_coeff,
-                                    &state.moments,
-                                )?;
-                                f_uv[[left, right]] += value;
-                                if left != right {
-                                    f_uv[[right, left]] += value;
-                                }
-                            }
+                    z_mid,
+                    "score-warp",
+                    |_, idx, basis_span| {
+                        coeff_u[idx] = scale_coeff4(
+                            exact::score_basis_cell_coefficients(basis_span, b),
+                            scale,
+                        );
+                        if need_hessian {
+                            coeff_bu[idx] = scale_coeff4(
+                                exact::score_basis_cell_coefficients(basis_span, 1.0),
+                                scale,
+                            );
                         }
                         Ok(())
                     },
                 )?;
             }
-            if need_hessian {
-                // Moving-boundary terms of the link-knot crossings (#2901).
-                let crossing =
-                    super::standard_normal_flex_fifth::standard_normal_flex_crossing_second_partials(
-                        &crossing_cells,
-                        a,
-                        b,
-                        scale,
-                    );
-                f_aa += crossing[0];
-                f_au[1] += crossing[1];
-                f_uv[[1, 1]] += crossing[2];
+
+            if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
+                Self::for_each_deviation_basis_cubic_at(
+                    runtime,
+                    w_range,
+                    u_mid,
+                    "link-wiggle",
+                    |_, idx, basis_span| {
+                        coeff_u[idx] = scale_coeff4(
+                            exact::link_basis_cell_coefficients(basis_span, a, b),
+                            scale,
+                        );
+                        if need_hessian {
+                            let (dc_aw_raw, dc_bw_raw) =
+                                exact::link_basis_cell_coefficient_partials(basis_span, a, b);
+                            coeff_au[idx] = scale_coeff4(dc_aw_raw, scale);
+                            coeff_bu[idx] = scale_coeff4(dc_bw_raw, scale);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
+
+            active_cell_primaries.clear();
+            active_cell_primaries.push(1);
+            if let Some(range) = h_range {
+                active_cell_primaries.extend(range.clone().filter(|&primary| {
+                    cubic_coeff_jet_channel_is_nonzero(
+                        &coeff_u[primary],
+                        &coeff_au[primary],
+                        &coeff_bu[primary],
+                        need_hessian,
+                    )
+                }));
+            }
+            if let Some(range) = w_range {
+                active_cell_primaries.extend(range.clone().filter(|&primary| {
+                    cubic_coeff_jet_channel_is_nonzero(
+                        &coeff_u[primary],
+                        &coeff_au[primary],
+                        &coeff_bu[primary],
+                        need_hessian,
+                    )
+                }));
+            }
+
+            let coeff_jet = SparsePrimaryCoeffJetView::new(
+                1,
+                h_range,
+                w_range,
+                coeff_u.as_slice(),
+                coeff_au.as_slice(),
+                coeff_bu.as_slice(),
+                zero_family,
+                zero_family,
+                zero_family,
+                zero_family,
+                zero_family,
+                zero_family,
+                zero_family,
+            );
+            BmsFlexRowProgram::try_for_each_calibration_order2(
+                active_cell_primaries,
+                need_hessian,
+                |node| -> Result<(), String> {
+                    match node {
+                        BmsFlexCalibrationOrder2Node::InterceptFirst => {}
+                        BmsFlexCalibrationOrder2Node::InterceptSecond => {
+                            f_aa += exact::cell_second_derivative_from_moments(
+                                cell,
+                                &dc_da,
+                                &dc_da,
+                                &dc_daa,
+                                &state.moments,
+                            )?;
+                        }
+                        BmsFlexCalibrationOrder2Node::PrimaryFirst { primary } => {
+                            f_u[primary] += exact::cell_first_derivative_from_moments(
+                                &coeff_jet.first[primary],
+                                &state.moments,
+                            )?;
+                        }
+                        BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
+                            f_au[primary] += exact::cell_second_derivative_from_moments(
+                                cell,
+                                &dc_da,
+                                &coeff_jet.first[primary],
+                                &coeff_jet.a_first[primary],
+                                &state.moments,
+                            )?;
+                        }
+                        BmsFlexCalibrationOrder2Node::PrimaryPairSecond { left, right } => {
+                            let second_coeff = coeff_jet.pair_from_b_family(
+                                coeff_jet.b_first,
+                                left,
+                                right,
+                                COEFF_SUPPORT_BHW,
+                            );
+                            let value = exact::cell_second_derivative_from_moments(
+                                cell,
+                                &coeff_jet.first[left],
+                                &coeff_jet.first[right],
+                                &second_coeff,
+                                &state.moments,
+                            )?;
+                            f_uv[[left, right]] += value;
+                            if left != right {
+                                f_uv[[right, left]] += value;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if need_hessian {
+            // Moving-boundary terms of the link-knot crossings (#2901).
+            let crossing =
+                super::standard_normal_flex_fifth::standard_normal_flex_crossing_second_partials(
+                    &crossing_cells,
+                    a,
+                    b,
+                    scale,
+                );
+            f_aa += crossing[0];
+            f_au[1] += crossing[1];
+            f_uv[[1, 1]] += crossing[2];
         }
 
-        f_u[0] = -marginal_stack[1];
+        f_u[0] = -marginal.mu1;
         if need_hessian {
-            f_uv[[0, 0]] = -marginal_stack[2];
+            f_uv[[0, 0]] = -marginal.mu2;
         }
 
         let z_obs = self.z[row];
@@ -3883,6 +3466,11 @@ impl BernoulliMarginalSlopeFamily {
                 "non-finite flexible row context in third-order directional contraction"
                     .to_string(),
             );
+        }
+        if let Some(mut thirds) =
+            self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| lowered.third(&[dir]))?
+        {
+            return Ok(thirds.remove(0));
         }
         let primary = &cache.primary;
         let point = self.primary_point_from_block_states(row, block_states, primary)?;
@@ -4480,6 +4068,11 @@ impl BernoulliMarginalSlopeFamily {
             );
         }
 
+        if let Some(trace) = self
+            .with_empirical_flex_row(row, block_states, row_ctx, |lowered| lowered.third_trace(gram))?
+        {
+            return Ok(trace);
+        }
         let point = self.primary_point_from_block_states(row, block_states, primary)?;
         let (q, b, beta_h_owned, beta_w_owned) = self.primary_point_components(&point, primary);
         let beta_h = beta_h_owned.as_ref();
@@ -5727,6 +5320,14 @@ impl BernoulliMarginalSlopeFamily {
                 "non-finite flexible row context in fourth-order directional contraction"
                     .to_string(),
             );
+        }
+        if let Some(mut fourths) = self.with_empirical_flex_row(
+            row,
+            block_states,
+            row_ctx,
+            |lowered| lowered.fourth(&[(dir_u, dir_v)]),
+        )? {
+            return Ok(fourths.remove(0));
         }
         use super::exact_kernel as exact;
 
@@ -7182,6 +6783,13 @@ impl BernoulliMarginalSlopeFamily {
                 direction_v.len()
             ));
         }
+        if flex_active
+            && let Some(fourths) = self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+                lowered.fourth(direction_pairs)
+            })?
+        {
+            return Ok(fourths);
+        }
         // The contraction is bilinear in its two directions. Past the row's
         // `r(r+1)/2` axis pairs `(e_a, e_b)`, `a ≤ b`, contract those once and
         // read every requested pair off them, `T4[u, v] = Σ_{a≤b} (u_a·v_b +
@@ -7305,7 +6913,8 @@ impl BernoulliMarginalSlopeFamily {
             dir_u,
             dir_v,
         )?;
-        if !self.effective_flex_active(block_states)? {
+        // The finite-law lowering is symmetric in its two directions already.
+        if !self.effective_flex_active(block_states)? || self.training_row_grid(row)?.is_some() {
             return Ok(ordered);
         }
 

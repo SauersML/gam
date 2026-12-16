@@ -4570,6 +4570,7 @@ mod first_stage_variance_stage_tests;
 mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
+mod empirical_flex_row;
 pub(crate) mod empirical_measure_sensitivity;
 #[cfg(test)]
 mod empirical_grid_sampling_3452_tests;
