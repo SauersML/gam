@@ -2844,7 +2844,7 @@ pub struct FitArtifacts {
     /// dense covariance was not admitted, persisted whole-fit through
     /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
     /// persists through a compact constructor; if it does, the parameter must be
-    /// threaded and `tests/bms_covariance_declined_2718.rs` extended to cover
+    /// threaded and `a_saved_fit_says_why_it_has_no_covariance` extended to cover
     /// that route.** The round-trip test there pins the wire, not the routing,
     /// so it will not catch a new producer on its own.
     #[serde(default)]
@@ -5816,7 +5816,7 @@ impl UnifiedFitResult {
 
     /// [`Self::reml_score`] made comparable across models by the Tierney-Kadane
     /// normalizer over this fit's penalty null space
-    /// ([`crate::topology_selector::comparable_reml_score`]).
+    /// ([`crate::estimate::comparable_reml_score`]).
     ///
     /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
     /// correction to a criterion and a fit without one has no comparable score,
@@ -5826,9 +5826,9 @@ impl UnifiedFitResult {
         let Some(raw) = self.reml_score() else {
             return Ok(None);
         };
-        crate::topology_selector::comparable_reml_score(
+        crate::estimate::comparable_reml_score(
             raw,
-            self.artifacts.null_space_dim.map(|dim| dim as f64),
+            self.artifacts.null_space_dim,
             self.artifacts.null_space_logdet,
         )
     }

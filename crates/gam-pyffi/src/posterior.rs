@@ -35,12 +35,12 @@ fn sample_table(
     let model = Arc::clone(&model.model);
     let dataset = rows.training_rows(py, &model)?;
     let model_class = prediction_model_class_label(&model);
+    let default = NutsConfig::default();
+    let config = NutsConfig {
+        n_samples: samples.unwrap_or(default.n_samples),
+        seed: seed.unwrap_or(default.seed),
+    };
     let (draws, config, names) = detach_py_result(py, "sample_table", move || {
-        let default = NutsConfig::default();
-        let config = NutsConfig {
-            n_samples: samples.unwrap_or(default.n_samples),
-            seed: seed.unwrap_or(default.seed),
-        };
         let draws = gam::inference::sample::sample_saved_model(
             &model,
             dataset.values.view(),

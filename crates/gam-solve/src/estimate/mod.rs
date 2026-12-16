@@ -99,7 +99,7 @@ pub(crate) use external_options::{
 pub use fit::{fit_gam_with_penalty_specs, fit_gamwith_heuristic_log_lambdas};
 pub use gam_problem::{ensure_finite_scalar, validate_all_finite};
 pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_response_conditioning};
-pub use null_space_normalizer::null_space_normalizer_metadata;
+pub use null_space_normalizer::{comparable_reml_score, null_space_normalizer_metadata};
 pub use optimizer::optimize_external_designwith_heuristic_log_lambdas;
 pub(crate) use optimizer::optimize_external_designwith_heuristic_log_lambdas_andwarm_start;
 pub use penalty::ParametricColumnConditioning;

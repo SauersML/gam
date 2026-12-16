@@ -193,7 +193,7 @@ pub fn drop_zero_weight_rows<'a>(
 }
 
 /// Parse a formula, resolve it against a dataset, and produce a ready-to-fit `FitRequest`.
-pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> bool {
+pub fn family_requests_transformation_normal(family: Option<&str>) -> bool {
     family
         .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
         .as_deref()
@@ -291,30 +291,19 @@ pub(super) fn materialize_resolved<'a>(
     check_smooths(&parsed, config)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
     let col_map = data.column_map();
-    let family_transformation_normal =
-        family_requests_transformation_normal(config.family.as_deref());
-    let transformation_normal_config;
-    let effective_config = if family_transformation_normal && !config.transformation_normal {
-        // The family name is another spelling of `transformation_normal=true`.
-        transformation_normal_config = FitConfig {
-            transformation_normal: true,
-            ..config.clone()
-        };
-        &transformation_normal_config
-    } else {
-        config
-    };
+    // A model class of its own, not a likelihood of the standard fit.
+    let transformation_normal = family_requests_transformation_normal(config.family.as_deref());
 
     let materialized = if let Some((left_col, right_col, event_col)) =
         parse_surv_interval_response(&parsed.response)?
     {
-        if effective_config.transformation_normal {
+        if transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
                 conflict: TransformationNormalConflict::SurvIntervalResponse,
             });
         }
-        refuse_family_of_the_other_response(effective_config, true)?;
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_family_of_the_other_response(config, true)?;
+        refuse_unread_firth(config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
         // `log[S(L) − S(R)]` interval contribution. Route the left boundary `L`
@@ -326,7 +315,7 @@ pub(super) fn materialize_resolved<'a>(
             &parsed,
             data,
             &col_map,
-            effective_config,
+            config,
             None,
             &left_col,
             &event_col,
@@ -334,14 +323,14 @@ pub(super) fn materialize_resolved<'a>(
             structural_only,
         )
     } else if let Some((entry_col, exit_col, event_col)) = parse_surv_response(&parsed.response)? {
-        if effective_config.transformation_normal {
+        if transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
                 conflict: TransformationNormalConflict::SurvResponse,
             });
         }
-        refuse_family_of_the_other_response(effective_config, true)?;
-        refuse_unread_firth(effective_config, "survival models")?;
-        if !effective_config.residual_columns.is_empty() {
+        refuse_family_of_the_other_response(config, true)?;
+        refuse_unread_firth(config, "survival models")?;
+        if !config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
                 reason: "residual_columns is a Bernoulli marginal-slope block (gam#2924); the \
                          survival marginal-slope family takes it once gam#2923 lands"
@@ -352,7 +341,7 @@ pub(super) fn materialize_resolved<'a>(
             &parsed,
             data,
             &col_map,
-            effective_config,
+            config,
             entry_col.as_deref(),
             &exit_col,
             &event_col,
@@ -362,38 +351,25 @@ pub(super) fn materialize_resolved<'a>(
     } else {
         // Only `materialize_survival` reads these terms and settings (#371, #1767).
         reject_survival_only_terms_for_nonsurvival(&parsed)?;
-        reject_survival_only_config_for_nonsurvival(effective_config)?;
-        refuse_family_of_the_other_response(effective_config, false)?;
-        if effective_config.transformation_normal {
-            reject_marginal_slope_controls_for_transformation_normal(effective_config)?;
-            if effective_config.noise_formula.is_some() {
+        reject_survival_only_config_for_nonsurvival(config)?;
+        refuse_family_of_the_other_response(config, false)?;
+        if transformation_normal {
+            reject_marginal_slope_controls_for_transformation_normal(config)?;
+            if config.noise_formula.is_some() {
                 return Err(WorkflowError::TransformationNormalConflict {
                     conflict: TransformationNormalConflict::NoiseFormula,
                 });
             }
-            refuse_unread_firth(effective_config, "the transformation-normal family")?;
-            // The transformation-normal fit has its own likelihood and reads no
-            // other family, so `transformation_normal=true` beside another family
-            // is a conflict, not a family to drop.
-            if let Some(family) = effective_config.family.as_deref()
-                && !family_requests_transformation_normal(Some(family))
-            {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "transformation_normal conflicts with family `{family}`; the \
-                         transformation-normal fit reads no other family"
-                    ),
-                });
-            }
-            materialize_transformation_normal(&parsed, data, &col_map, effective_config)
-        } else if requests_bernoulli_marginal_slope(effective_config) {
-            refuse_unread_firth(effective_config, "marginal-slope fits")?;
-            materialize_bernoulli_marginal_slope(&parsed, data, &col_map, effective_config)
-        } else if effective_config.noise_formula.is_some() {
-            refuse_unread_firth(effective_config, "noise_formula location-scale fits")?;
-            materialize_location_scale(&parsed, data, &col_map, effective_config)
+            refuse_unread_firth(config, "the transformation-normal family")?;
+            materialize_transformation_normal(&parsed, data, &col_map, config)
+        } else if requests_bernoulli_marginal_slope(config) {
+            refuse_unread_firth(config, "marginal-slope fits")?;
+            materialize_bernoulli_marginal_slope(&parsed, data, &col_map, config)
+        } else if config.noise_formula.is_some() {
+            refuse_unread_firth(config, "noise_formula location-scale fits")?;
+            materialize_location_scale(&parsed, data, &col_map, config)
         } else {
-            materialize_standard(&parsed, data, &col_map, effective_config)
+            materialize_standard(&parsed, data, &col_map, config)
         }
     }?;
     refuse_unread_term_constraints(&materialized.request)?;
@@ -501,15 +477,6 @@ mod unread_firth_and_family_refusal_tests {
             (
                 "y ~ x",
                 FitConfig {
-                    transformation_normal: true,
-                    firth: true,
-                    ..FitConfig::default()
-                },
-                "firth is not supported for the transformation-normal family",
-            ),
-            (
-                "y ~ x",
-                FitConfig {
                     family: Some("transformation-normal".to_string()),
                     firth: true,
                     ..FitConfig::default()
@@ -545,22 +512,6 @@ mod unread_firth_and_family_refusal_tests {
     }
 
     #[test]
-    fn transformation_normal_beside_another_family_is_refused() {
-        let message = refusal(
-            "y ~ x",
-            FitConfig {
-                transformation_normal: true,
-                family: Some("poisson".to_string()),
-                ..FitConfig::default()
-            },
-        );
-        assert!(
-            message.contains("transformation_normal conflicts with family `poisson`"),
-            "got: {message}"
-        );
-    }
-
-    #[test]
     fn a_family_of_the_other_response_is_refused() {
         let config = |family: &str| FitConfig {
             family: Some(family.to_string()),
@@ -585,12 +536,11 @@ mod unread_firth_and_family_refusal_tests {
             "y ~ x",
             &data,
             &FitConfig {
-                transformation_normal: true,
                 family: Some("transformation_normal".to_string()),
                 ..FitConfig::default()
             },
         )
-        .expect("transformation_normal=true with its own family name");
+        .expect("the transformation-normal family");
         assert!(matches!(tn.request, FitRequest::TransformationNormal(_)));
         let firth = materialize(
             "e ~ x",

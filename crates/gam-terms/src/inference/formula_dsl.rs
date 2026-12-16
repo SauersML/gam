@@ -1700,31 +1700,26 @@ fn blended_components(link: &str) -> Option<&str> {
         .find_map(|open| link.strip_prefix(open)?.strip_suffix(')'))
 }
 
-pub fn parse_link_choice(
-    raw: Option<&str>,
-    flexible_flag: bool,
-) -> Result<Option<LinkChoice>, FormulaDslError> {
+/// The link named by `raw`: a link, `flexible(link)`, or `blended(...)`/`mixture(...)` of several.
+pub fn parse_link_choice(raw: Option<&str>) -> Result<Option<LinkChoice>, FormulaDslError> {
     let Some(raw) = raw else {
-        return Ok(flexible_flag.then_some(LinkChoice {
-            mode: LinkMode::Flexible,
-            link: LinkFunction::Probit,
-            mixture_components: None,
-        }));
+        return Ok(None);
     };
     let text = raw.trim().to_ascii_lowercase();
     let wrapped = text
         .strip_prefix("flexible(")
         .and_then(|inner| inner.strip_suffix(')'));
-    let flexible = flexible_flag || wrapped.is_some();
-    let asked_by = if wrapped.is_some() { "flexible(...)" } else { "--flexible-link" };
+    let refuse_wiggle = |links: &str| {
+        Err(FormulaDslError(format!(
+            "flexible(...) does not support {links} links; wiggle is only supported for jointly \
+             fit standard links"
+        )))
+    };
     let name = wrapped.unwrap_or(&text);
     if let Some(components) = blended_components(name) {
         let components = parse_link_component_list(components)?;
-        if flexible {
-            return Err(FormulaDslError(format!(
-                "{asked_by} does not support blended(...)/mixture(...) links; wiggle is only \
-                 supported for jointly fit standard links"
-            )));
+        if wrapped.is_some() {
+            return refuse_wiggle("blended(...)/mixture(...)");
         }
         return Ok(Some(LinkChoice {
             mode: LinkMode::Strict,
@@ -1733,14 +1728,11 @@ pub fn parse_link_choice(
         }));
     }
     let link = parse_linkname(name)?;
-    if flexible && !linkname_supports_joint_wiggle(link) {
-        return Err(FormulaDslError(format!(
-            "{asked_by} does not support sas/beta-logistic links; wiggle is only supported for \
-             jointly fit standard links"
-        )));
+    if wrapped.is_some() && !linkname_supports_joint_wiggle(link) {
+        return refuse_wiggle("sas/beta-logistic");
     }
     Ok(Some(LinkChoice {
-        mode: if flexible { LinkMode::Flexible } else { LinkMode::Strict },
+        mode: if wrapped.is_some() { LinkMode::Flexible } else { LinkMode::Strict },
         link,
         mixture_components: None,
     }))

@@ -3088,19 +3088,12 @@ impl FittedModel {
     /// The family and the class of a survival model, `None` for any other.
     pub(crate) fn survival_names(&self) -> Option<(&'static str, &'static str)> {
         let payload = self.payload();
-        let mode = match &payload.family_state {
-            FittedFamily::LatentSurvival { .. } => SurvivalLikelihoodMode::Latent,
-            FittedFamily::LatentBinary { .. } => SurvivalLikelihoodMode::LatentBinary,
-            FittedFamily::Survival { survival_likelihood, .. } => survival_likelihood
-                .as_deref()
-                .or(payload.survival_likelihood.as_deref())
-                .and_then(|label| parse_survival_likelihood_mode(label).ok())
-                .unwrap_or(SurvivalLikelihoodMode::Transformation),
-            FittedFamily::Standard { .. }
-            | FittedFamily::LocationScale { .. }
-            | FittedFamily::MarginalSlope { .. }
-            | FittedFamily::TransformationNormal { .. } => return None,
-        };
+        let mode = match (payload.survival_likelihood(), &payload.family_state) {
+            (Some(label), _) => parse_survival_likelihood_mode(label).ok(),
+            (None, FittedFamily::Survival { .. }) => None,
+            (None, _) => return None,
+        }
+        .unwrap_or(SurvivalLikelihoodMode::Transformation);
         Some(survival_names(mode, payload.survival_cause_count.unwrap_or(1)))
     }
 

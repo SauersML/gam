@@ -894,7 +894,7 @@ fn iso_kappa_duchon_order0_power9_2d_gaussian_identity_fd() {
 /// farthest-point centers, and enough rows that every row-center sweep runs
 /// through the certified radial profile rather than pairwise exact kernel
 /// evaluation (`RADIAL_PROFILE_MIN_PAIRS`). The 1-D and 2-D order-0 gates pass;
-/// the shipped `gam fit --transformation-normal` and the standard Gaussian
+/// a transformation-normal `gam fit` and the standard Gaussian
 /// joint search both fail their strong-Wolfe searches at THIS shape, so this is
 /// the gate that has to fail before any repair is believed.
 #[test]

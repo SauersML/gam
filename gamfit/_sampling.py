@@ -64,8 +64,8 @@ class PosteriorSamples:
     # Metropolis acceptance rate of the draws; ``None`` for a sampler with no
     # accept/reject step.
     acceptance_rate: float | None
-    # Whether the draws are from the posterior itself (``"hmc"``) and not from a Gaussian
-    # approximation of it (every Laplace form).
+    # Whether the draws are from the posterior itself (HMC) and not from a Gaussian approximation of
+    # it (every Laplace form).
     exact: bool
     covariance_source: str
     model_class: str

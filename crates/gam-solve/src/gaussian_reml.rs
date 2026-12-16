@@ -3441,8 +3441,10 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
         }
     });
     let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
-    let (_, singular, vt) =
-        whitened_root.t().svd(false, true).map_err(EstimationError::EigendecompositionFailed)?;
+    let (_, singular, vt) = whitened_root
+        .t()
+        .svd(false, true)
+        .map_err(EstimationError::EigendecompositionFailed)?;
     let vt = vt.ok_or_else(|| {
         EstimationError::FitResultInvariantViolated(
             "the whitened penalty root's SVD returned no right factor although one was requested"
@@ -6545,8 +6547,10 @@ mod tests {
                 let rhs = fast_xt_diag_y(&design.view(), &weight.view(), &y.view());
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
-                let lower =
-                    hessian.cholesky(Side::Lower).expect("the block Hessian factors").lower_triangular();
+                let lower = hessian
+                    .cholesky(Side::Lower)
+                    .expect("the block Hessian factors")
+                    .lower_triangular();
                 let forward = solve_lower_triangular_matrix(&lower, &rhs).unwrap();
                 let beta = solve_upper_triangular_matrix(&lower.t().to_owned(), &forward).unwrap();
                 explained += (&rhs * &beta).sum();

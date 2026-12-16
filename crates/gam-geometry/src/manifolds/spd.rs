@@ -2,8 +2,8 @@ use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, cholesky_spd, flatten, from_flat,
-    inverse, spectral_map_spd, spectral_map_symmetric, spectral_pullback, spectral_reconstruct, sym,
-    symmetric_eigen, tangent_basis_metric_orthonormal,
+    inverse, spectral_map_spd, spectral_map_symmetric, spectral_pullback, spectral_reconstruct,
+    sym, symmetric_eigen, tangent_basis_metric_orthonormal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

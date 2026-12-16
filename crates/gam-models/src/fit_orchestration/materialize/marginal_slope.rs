@@ -66,37 +66,32 @@ fn validate_bernoulli_marginal_slope_z_column_variance(
 }
 
 /// Resolve a marginal-slope fit's link from the main formula's `link(...)` and the
-/// request's `link` and `flexible_link` arguments (gamfit's `link=` and
-/// `flexible_link=`). The calibrated de-nested kernel is probit-only, so another
+/// request's `link` argument. The calibrated de-nested kernel is probit-only, so another
 /// link named in either place, or link parameters that only another link reads,
 /// are refused rather than fitted as probit without a word. The returned choice is
-/// flexible when either place asks for `flexible(probit)` or `flexible_link` is
-/// set; the caller turns that into the default link deviation through
+/// flexible when either place asks for `flexible(probit)`; the caller turns that into
+/// the default link deviation through
 /// [`effectivelinkwiggle_formulaspec`], as every other family does.
 pub(super) fn resolve_marginal_slope_link(
     linkspec: Option<&gam_terms::inference::formula_dsl::LinkFormulaSpec>,
     link_argument: Option<&str>,
-    flexible_link: bool,
     context: &'static str,
 ) -> Result<(InverseLink, Option<LinkChoice>), WorkflowError> {
     use gam_terms::inference::formula_dsl::LinkMode;
     let refuse = |refusal| WorkflowError::MarginalSlopeLink { context, refusal };
-    let parse = |raw: Option<&str>, flexible: bool| {
-        parse_link_choice(raw, flexible).map_err(|error| WorkflowError::InvalidConfig {
+    let parse = |raw: Option<&str>| {
+        parse_link_choice(raw).map_err(|error| WorkflowError::InvalidConfig {
             reason: String::from(error),
         })
     };
     let is_probit = |choice: &LinkChoice| {
         choice.mixture_components.is_none() && choice.link == LinkFunction::Probit
     };
-    let formula_choice = match linkspec {
-        Some(linkspec) => parse(Some(&linkspec.link), false)?,
-        None => None,
-    };
+    let formula_choice = parse(linkspec.map(|linkspec| linkspec.link.as_str()))?;
     if formula_choice.as_ref().is_some_and(|choice| !is_probit(choice)) {
         return Err(refuse(MarginalSlopeLinkRefusal::NonProbit));
     }
-    let argument_choice = parse(link_argument, flexible_link)?;
+    let argument_choice = parse(link_argument)?;
     if let Some(link) = link_argument
         && argument_choice.as_ref().is_some_and(|choice| !is_probit(choice))
     {
@@ -193,7 +188,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     let (base_link, link_choice) = resolve_marginal_slope_link(
         parsed.linkspec.as_ref(),
         config.link.as_deref(),
-        config.flexible_link,
         "bernoulli marginal-slope",
     )?;
     validate_marginal_slope_z_column_exclusion(

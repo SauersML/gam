@@ -9,7 +9,6 @@ use gam_models::fit_orchestration::{FitConfig, WorkflowError, fit_required_colum
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::saved_model_summary;
-use gam_solve::TopologyCandidateFailureStage;
 use gam_terms::inference::formula_dsl::{column_reference, formula_text, parse_formula};
 use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
 
@@ -19,6 +18,24 @@ pub struct RankedTopology {
     /// The `reml_score` of the model's summary.
     pub score: f64,
     pub model: FittedModel,
+}
+
+/// Where a candidate dropped out of the ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopologyCandidateFailureStage {
+    Assembly,
+    Fit,
+    Evidence,
+}
+
+impl TopologyCandidateFailureStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assembly => "assembly",
+            Self::Fit => "fit",
+            Self::Evidence => "evidence",
+        }
+    }
 }
 
 /// A candidate that could not be ranked, and why.

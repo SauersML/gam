@@ -105,7 +105,7 @@ def test_ctm_generate_conditional_mean_increases_with_covariate() -> None:
         # is independent of the marginal rank — this mirrors the convergent
         # basis used by the sibling predict-side regression test.
         fit = subprocess.run(
-            [GAM_BIN, "fit", train, "y ~ s(x, k=6)", "--transformation-normal",
+            [GAM_BIN, "fit", train, "y ~ s(x, k=6)", "--family", "transformation-normal",
              "--out", model],
             capture_output=True, text=True,
         )

@@ -108,8 +108,6 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firth: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub flexible_link: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub frailty_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frailty_sd: Option<f64>,
@@ -152,16 +150,6 @@ pub struct FitRequestConfigDocument {
     pub survival_distribution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub survival_likelihood: Option<String>,
-    /// Explicit centering anchor for the survival baseline time basis, in the
-    /// data's own time units. Omit to let the fit pick it from the likelihood
-    /// mode and the truncation shape of the data — the robust interior median
-    /// exit for marginal-slope and for any genuinely left-truncated dataset
-    /// (#751/#1790), the earliest entry age otherwise.
-    ///
-    /// Until #2631 this document had no field for the anchor, so a complete
-    /// request could not carry it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub survival_time_anchor: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold_time_degree: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,8 +165,6 @@ pub struct FitRequestConfigDocument {
     /// model payload for the predict-time output-container fallback (#394).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub training_table_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transformation_normal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weights: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

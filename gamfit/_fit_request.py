@@ -28,10 +28,8 @@ class ScalarFitOptions(TypedDict, total=False):
     expectile_tau: float | Sequence[float] | None
     offset: str | None
     weights: str | None
-    transformation_normal: bool | None
     transformation_normal_stage1: Model | CtnStage1 | None
     survival_likelihood: str | None
-    survival_time_anchor: float | None
     baseline_target: str | None
     baseline_scale: float | None
     baseline_shape: float | None
@@ -48,7 +46,6 @@ class ScalarFitOptions(TypedDict, total=False):
     firth: bool | None
     noise_formula: str | None
     noise_offset: str | None
-    flexible_link: bool | None
     precision_hyperpriors: Any | None
     smooths: Mapping[Any, Any] | None
     config: Mapping[str, Any] | None
@@ -84,11 +81,6 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
     for name, value in options.items():
         if value is None or name == "config":
             continue
-        if name in ("weights", "offset", "noise_offset") and not isinstance(value, str):
-            raise TypeError(
-                f"{name} must be the name of a column in the data, not "
-                f"{type(value).__name__}; add the values to the data as a column"
-            )
         if name == "transformation_normal_stage1":
             if isinstance(value, Model):
                 document["frozen_ctn"] = value.dumps().decode("utf-8")
@@ -123,7 +115,8 @@ def _column(option: str, name: Any) -> str:
     if isinstance(name, str):
         return name
     raise TypeError(
-        f"{option} takes the name of a column of the table, not a {type(name).__name__}"
+        f"{option} must be the name of a column in the data, not a {type(name).__name__}; "
+        "add the values to the data as a column"
     )
 
 

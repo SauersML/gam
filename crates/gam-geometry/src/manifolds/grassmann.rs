@@ -1,9 +1,9 @@
 use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
-    GeometryError, GeometryResult, RiemannianManifold, check_len, dot, flatten, from_flat, identity,
-    inverse, projected_standard_basis_tangent, qr_thin, spectral_pullback, spectral_reconstruct,
-    sym, symmetric_eigen,
+    GeometryError, GeometryResult, RiemannianManifold, check_len, dot, flatten, from_flat,
+    identity, inverse, projected_standard_basis_tangent, qr_thin, spectral_pullback,
+    spectral_reconstruct, sym, symmetric_eigen,
 };
 use crate::manifolds::sphere::SphereManifold;
 

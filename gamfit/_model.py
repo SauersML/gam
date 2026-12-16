@@ -691,7 +691,7 @@ class Model:
         samples: int | None = None,
         seed: int | None = None,
     ) -> PosteriorSamples:
-        """Draw from the posterior of the model's coefficients, given the table it was fitted to."""
+        """Draw from the posterior of the coefficients, given the table the model was fitted to."""
         rows, _ = self._table(data)
         payload = rust_module().sample_table(
             self._prediction_model, rows, samples, seed

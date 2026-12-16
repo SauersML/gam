@@ -277,11 +277,7 @@ fn standard_conformal_penalty(
     });
     // The conformal refits minimize the plain penalized likelihood: an
     // inequality-constrained coefficient space is a different fitting map.
-    if expectile
-        || fit_config.weight_column.is_some()
-        || fit_config.flexible_link
-        || design.linear_constraints.is_some()
-    {
+    if expectile || fit_config.weight_column.is_some() || design.linear_constraints.is_some() {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;
@@ -416,9 +412,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::topology_selector::comparable_reml_score(
+    gam_solve::estimate::comparable_reml_score(
         raw_reml_score,
-        Some(null_space_dim as f64),
+        Some(null_space_dim),
         Some(null_space_logdet),
     )
 }
@@ -486,7 +482,12 @@ pub fn assemble_standard_payload(
         FittedEstimator::Expectile { tau } => format!("expectile({tau})"),
         _ => family.name().to_string(),
     };
-    let full_conformal = standard_conformal_penalty(fit_config, &family, &fit, &design);
+    // The conformal refits hold the link fixed, so a fit that estimated its link has no set.
+    let full_conformal = if wiggle_knots.is_none() {
+        standard_conformal_penalty(fit_config, &family, &fit, &design)
+    } else {
+        None
+    };
     let latent_cloglog_state = if family.is_latent_cloglog() {
         Some(saved_latent_cloglog_state_from_fit(&fit).ok_or_else(|| {
             "latent-cloglog-binomial fit did not produce a fitted latent-cloglog state".to_string()

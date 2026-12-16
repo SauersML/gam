@@ -36,8 +36,6 @@ def _payload(**options: typing.Any) -> dict[str, typing.Any]:
         ("expectile_tau", 0.9),
         ("expectile_tau", [0.1, 0.5, 0.9]),
         ("noise_offset", "logvar"),
-        ("flexible_link", True),
-        ("survival_time_anchor", 25.0),
     ],
 )
 def test_model_spec_kwarg_sets_its_request_key(kwarg: str, value: typing.Any) -> None:
@@ -52,7 +50,6 @@ def test_expectile_level_sequence_rides_the_request_as_a_list() -> None:
     ("config_key", "keyword"),
     [
         ("noise_formula", "noise_formula"),
-        ("flexible_link", "flexible_link"),
         ("family", "family"),
         ("offset", "offset"),
         ("weights", "weights"),
@@ -114,8 +111,6 @@ def test_unset_model_spec_kwargs_emit_no_config_keys() -> None:
     for key in (
         "noise_formula",
         "noise_offset",
-        "flexible_link",
-        "survival_time_anchor",
     ):
         assert key not in payload
 

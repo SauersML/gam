@@ -244,7 +244,8 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
         let stage_data = project(dataset, &recipe_columns(recipe)?)?;
         let stage_columns = stage_data.column_map();
         let mut z = Array1::zeros(dataset.values.nrows());
-        let stage = FitConfig { transformation_normal: true,
+        let stage = FitConfig {
+            family: Some("transformation-normal".to_string()),
             transformation_normal_config: Some(recipe.config.clone()),
             weight_column: recipe.weight_column.clone(), offset_column: recipe.offset_column.clone(),
             scale_dimensions: config.scale_dimensions,

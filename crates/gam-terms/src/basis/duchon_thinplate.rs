@@ -2172,7 +2172,7 @@ fn select_thin_plate_knot_rows(
     // largest satisfiable answer is every distinct point there is. Refusing here
     // made a duplicate-heavy covariate a hard failure at BASIS CONSTRUCTION,
     // before the rank-reduction machinery that exists precisely to handle it
-    // could see the design: `binary_outcome_shape_bms_matern_centers60_are_rank_reduced`
+    // could see the design: `hard_fits_have_a_covariance_2718`
     // asks for 60 centers from a fixture whose PC cloud is 4 points cycled over
     // 160 rows, and its contract is that redundant centers are "rank-reduced
     // before the joint audit" — its error arm explicitly excludes the joint

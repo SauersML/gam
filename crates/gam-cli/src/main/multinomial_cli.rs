@@ -107,9 +107,6 @@ pub(crate) fn run_fit_multinomial(
             "--slope-formula/--z-column is not supported for --family multinomial".to_string(),
         );
     }
-    if fit_config.transformation_normal {
-        return Err("--transformation-normal conflicts with --family multinomial".to_string());
-    }
     if fit_config.firth {
         return Err(
             "--firth is not accepted for --family multinomial: the Firth/Jeffreys separation \
