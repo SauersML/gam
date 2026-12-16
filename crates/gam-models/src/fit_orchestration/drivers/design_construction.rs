@@ -3182,7 +3182,7 @@ fn fit_bounded_term_collection_with_design(
         // whose smoothing parameter is resolved only to the outer tolerance, so
         // near a flat criterion `h` carries refit noise far above any fixed-point
         // tolerance and the iteration never settles (gam#3450). The root is
-        // instead bracketed by forward steps that at least double, then
+        // instead bracketed by forward steps that double, then
         // narrowed by Illinois regula falsi until the bracket, which contains a
         // sign change of `h`, is no wider than the tolerance on `ln phi`.
         struct ScaleProbe {
@@ -3214,11 +3214,30 @@ fn fit_bounded_term_collection_with_design(
             let (_, _, edf) = exact_bounded_edf(&fit_penalties, &lambdas_unit, &cov)?;
             let rss = -2.0 * unit_state.log_likelihood;
             let sigma = certified_profiled_gaussian_scale(rss, n_obs - edf, "bounded Gaussian")?;
+            // A residual no larger than the rounding of `y - offset - X beta` is
+            // not resolved from zero: the fit is exact.
+            let (beta, _) = family_adapter
+                .user_beta_and_jacobian(latent)
+                .map_err(EstimationError::InvalidInput)?;
+            let terms = fit_design.mapv(f64::abs).dot(&beta.mapv(f64::abs));
+            let rounding_rss: f64 = (0..y.len())
+                .map(|i| {
+                    let band = gam_linalg::roundoff::accumulation_band(
+                        p_fit + 2,
+                        y[i].abs() + offset[i].abs() + terms[i],
+                    );
+                    weights[i] * band * band
+                })
+                .sum();
             let u = phi.ln();
             Ok(ScaleProbe {
                 phi,
                 u,
-                h: (sigma * sigma).ln() - u,
+                h: if rss <= rounding_rss {
+                    f64::NEG_INFINITY
+                } else {
+                    (sigma * sigma).ln() - u
+                },
                 fit,
                 adapter,
             })
@@ -3250,22 +3269,14 @@ fn fit_bounded_term_collection_with_design(
         let solved = if settled(&near) {
             near
         } else {
-            // Bracket. The first step is the substitution `u <- ln g`; each later
-            // one follows the secant through the last two probes when it points
-            // forward and reaches farther, and is otherwise the last step
-            // doubled, so the probes reach the sign change `h` must make.
+            // Bracket. The first step is the substitution `u <- ln g`, and each
+            // later one doubles it. A secant step would be unbounded: `h` turns
+            // where rounding sets the residual, and two probes either side of the
+            // turn can agree in `h`.
             let mut step = near.h;
             let mut far = probe_at(near.u + step, &near)?;
             while !settled(&far) && far.h.signum() == near.h.signum() {
-                let secant = -far.h * (far.u - near.u) / (far.h - near.h);
-                step = if secant.is_finite()
-                    && secant.signum() == step.signum()
-                    && secant.abs() > 2.0 * step.abs()
-                {
-                    secant
-                } else {
-                    2.0 * step
-                };
+                step *= 2.0;
                 let next = probe_at(far.u + step, &far)?;
                 near = std::mem::replace(&mut far, next);
             }
