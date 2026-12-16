@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A group that training never saw is predicted with the variance between groups.** `group(g)`
+  gave a new level the effect 0 and counted that as certain. Its interval held only the error of
+  the intercept, so more groups made it narrower and worse, and under a curved link the prediction
+  was the value of an average group instead of the average over groups. The effect is now
+  `N(0, σ_b²)` with the fitted variance between groups, the law `extend_with_group` gives a level
+  that is added by hand. Standard models only; docs/formulas.md names the cases that still leave
+  the variance out. The variance that measure-jet terms add away from their data now reaches the
+  mean under a curved link too, not only the interval.
+
 - **The band of a constrained fit uses the covariance the fit reports.** An expectile fit reports a
   sandwich covariance, and a marginal-slope fit adds the uncertainty of its estimated score. With a
   monotone or bounded term the standard errors held these and the credible band did not: it was built

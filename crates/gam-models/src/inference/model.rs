@@ -4002,9 +4002,8 @@ impl FittedModel {
     /// column order — clipping to the training ranges would freeze the
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
-    /// the design builder). `gam predict` and the Python `predict` call this
-    /// when an interval is requested, and the band's variance of `η` is
-    /// `Var_Vp + Var_extrap`.
+    /// the design builder). Predictions read [`FittedModel::extrapolation_variance`], and their
+    /// variance of `η` is `Var_Vp + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,

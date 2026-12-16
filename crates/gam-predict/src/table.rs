@@ -404,17 +404,16 @@ impl RowPass<'_> {
     fn predict(&self, rows: Range<usize>) -> Result<Prediction, String> {
         let model = self.inputs.model;
         let input = self.inputs.of(rows.clone())?;
-        // The measure-jet terms' off-support ignorance is priced on the raw rows: the design input is
-        // clipped to the training ranges, which would freeze the distance at the hull.
-        let extrapolation_variance = match self.bands {
-            Some(_) => model
-                .measure_jet_extrapolation_variance(
+        // Over the raw rows: the design input is clipped to the training ranges.
+        let extrapolation_variance =
+            if self.bands.is_some() || model.prediction_uses_posterior_mean() {
+                model.extrapolation_variance(
                     self.inputs.table.values.slice(s![rows.clone(), ..]),
                     self.inputs.col_map,
-                )
-                .map_err(String::from)?,
-            None => None,
-        };
+                )?
+            } else {
+                None
+            };
         let terms = RowTerms {
             weights: self.weights.map(|weights| weights.slice(s![rows])),
             extrapolation_variance: extrapolation_variance.as_ref(),

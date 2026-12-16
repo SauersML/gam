@@ -285,7 +285,7 @@ pub struct BandRequest {
 pub struct RowTerms<'a> {
     /// Prior weights in the units of the fit's own.
     pub weights: Option<ArrayView1<'a, f64>>,
-    /// Variance of `η` from terms that extrapolate, added to that of the coefficients.
+    /// What each row adds to the variance of `η`: `FittedModel::extrapolation_variance`.
     pub extrapolation_variance: Option<&'a Array1<f64>>,
 }
 
@@ -414,6 +414,15 @@ impl Posterior<'_> {
         let mean_plugin = self.law.inverse_link_array(eta.view())?;
         let shifted = self.shift.map(|shift| &eta + &input.design.dot(shift));
         let center = shifted.as_ref().unwrap_or(&eta);
+        if let Some(extra) = terms.extrapolation_variance
+            && extra.len() != eta.len()
+        {
+            return Err(EstimationError::InvalidInput(format!(
+                "{} extrapolation variances for {} prediction rows",
+                extra.len(),
+                eta.len()
+            )));
+        }
         let covariances: Vec<_> = self
             .covariances
             .iter()
@@ -427,7 +436,10 @@ impl Posterior<'_> {
         .map(|([[variance]], (covariance, law))| EtaPosterior {
             input,
             eta: center,
-            standard_error: variance.mapv(f64::sqrt),
+            standard_error: match (terms.extrapolation_variance, law) {
+                (Some(extra), None) => (variance + extra).mapv_into(f64::sqrt),
+                _ => variance.mapv_into(f64::sqrt),
+            },
             covariance,
             truncated: law.as_ref().zip(self.fit.geometry.as_ref()).map(|(law, geometry)| {
                 TruncatedEta {
@@ -469,31 +481,20 @@ impl Posterior<'_> {
     fn bands(
         &self,
         bands: &Bands,
-        mut posterior: EtaPosterior<'_>,
+        posterior: EtaPosterior<'_>,
         terms: RowTerms<'_>,
     ) -> Result<(CredibleBand, Option<ObservationBand>), EstimationError> {
         let refuse = |reason: String| Err(EstimationError::InvalidInput(reason));
         let (input, eta) = (posterior.input, posterior.eta);
-        if let Some(extra) = terms.extrapolation_variance {
-            if posterior.truncated.is_some()
-                || self.predictor.coefficients() != input.design.ncols()
-            {
-                return refuse(
-                    "a band cannot add extrapolation variance to an inequality-truncated \
-                     posterior or to a model of several coefficient blocks"
-                        .to_string(),
-                );
-            }
-            if extra.len() != eta.len() {
-                return refuse(format!(
-                    "{} extrapolation variances for {} prediction rows",
-                    extra.len(),
-                    eta.len()
-                ));
-            }
-            posterior
-                .standard_error
-                .zip_mut_with(extra, |error, extra| *error = error.hypot(extra.sqrt()));
+        if terms.extrapolation_variance.is_some()
+            && (posterior.truncated.is_some()
+                || self.predictor.coefficients() != input.design.ncols())
+        {
+            return refuse(
+                "a band cannot add extrapolation variance to an inequality-truncated posterior or \
+                 to a model of several coefficient blocks"
+                    .to_string(),
+            );
         }
         let BandRequest {
             level,
@@ -708,6 +709,20 @@ mod tests {
             assert!((band.standard_error[row] - expected).abs() < 1e-15);
         }
         assert!(refusal(with(array![0.09], &fit)).contains("1 extrapolation variances for 2"));
+        // Under a curved link it moves the mean, asked for a band or not.
+        let extra = array![0.0, 0.09];
+        for bands in [None, Some(&BAND)] {
+            let terms = RowTerms {
+                extrapolation_variance: Some(&extra),
+                ..RowTerms::default()
+            };
+            let family = LikelihoodSpec::poisson_log();
+            let found = predict(array![[1.0], [1.0]], &family, &fit, bands, terms);
+            let mean = found.expect("a prediction").mean;
+            for (mean, variance) in mean.iter().zip([0.16, 0.25]) {
+                assert!((mean / (0.5 + 0.5 * variance).exp() - 1.0_f64).abs() < 1e-12, "{mean}");
+            }
+        }
         let truncated = half_normal_fit();
         assert!(refusal(with(array![0.0, 0.09], &truncated)).contains("inequality-truncated"));
     }
