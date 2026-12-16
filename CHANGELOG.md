@@ -16,12 +16,6 @@
     be fitted again.
   - `gam fit` no longer prints `rel_resid`, and the Rust fit has no `certificate` field.
 
-- **Every process has its own memory budget.** On a machine without a memory limit for the
-  process, all gam processes of a user shared one budget, and a fit waited until another gave
-  memory back. That is gone, so several large fits at the same time can together plan for more
-  memory than the machine has. Under a memory limit, the budget follows the smallest limit and
-  the smallest free space of the groups around the process.
-
 - **Rust code that nothing in this repository used is gone:** the arrow-Schur solver, the
   randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, and the
   dictionary, ANOVA-atom, gated and interchange decoder modules. The Apple-GPU matrix products and
