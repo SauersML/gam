@@ -1,4 +1,4 @@
-scenario	truth	rows	covariates	basis	k	link	mgcv_k	measured	gam_loss	mgcv_loss	gam_s	mgcv_s	note
+scenario	truth	rows	covariates	basis	k	kind	mgcv_k	measured	gam_loss	mgcv_loss	gam_s	mgcv_s	note
 us48_demand_5day	demand, 5 days	48	4	additive									no score was ever published
 us48_demand_31day	demand, 31 days	360	4	additive									no score was ever published
 geo_disease_tp	disease	3200	16	thin plate	24		none						hit the suite's time limit on 2026-12-14
@@ -50,7 +50,7 @@ geo_subpop16_matern_k6	by population	768	16	matern	6		18						no score was ever 
 geo_subpop16_matern_k12	by population	768	16	matern	12		18						no score was ever published
 geo_subpop16_matern_k24	by population	768	16	matern	24								no score was ever published
 geo_subpop16_randomprev_randomscale_duchonfull_k50	by population	768	16	duchon	50			2026-08-19	0.5176	0.5187	2.03	0.645	
-geo_subpop16_margslope_aniso_duchon16d_k50	by population	768	16	marginal slope	50		none						no score was ever published
+geo_subpop16_margslope_aniso_duchon16d_k50	by population	768	16	duchon	50	marginal slope, one range per axis	none						no score was ever published
 geo_latlon_superpopnoise_tp_k6	by latitude	768	6	thin plate	6		85	2026-12-14	0.2043	0.2056	0.114	0.438	
 geo_latlon_superpopnoise_tp_k12	by latitude	768	6	thin plate	12		85						no score was ever published
 geo_latlon_superpopnoise_tp_k24	by latitude	768	6	thin plate	24		85	2026-12-14	0.2047	0.2056	0.289	0.557	
@@ -84,3 +84,7 @@ geo_latlon_superpopnoise_duchon_k24	by latitude	768	6	duchon	24	flexible(probit)
 geo_latlon_superpopnoise_duchon_k6	by latitude	768	6	duchon	6	flexible(probit)	none						gam refused it in the old suite: a direction of the link curve was not identified
 geo_latlon_superpopnoise_tp_k6	by latitude	768	6	thin plate	6	flexible(probit)	none						gam refused it in the old suite: the link and the smooth did not settle
 geo_subpop16_tp_k12	by population	768	16	thin plate	12	flexible(probit)	none						gam refused it in the old suite: the link and the smooth did not settle
+geo_disease_eas3_matern_k12	one region	4800	3	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_latlon_equatornoise_matern_k12	by longitude	768	6	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_subpop16_matern_k12	by population	768	16	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_subpop16_matern_k24	by population	768	16	matern	24	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
