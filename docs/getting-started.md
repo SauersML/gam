@@ -26,15 +26,13 @@ uv add "gamfit[plot]"       # matplotlib-based plotting
 uv add "gamfit[sklearn]"    # scikit-learn integration
 uv add "gamfit[cuda]"       # NVIDIA CUDA 12 wheel libraries on Linux x86_64
 uv add "gamfit[all]"        # pandas + plot + sklearn extras
-uv add torch                # PyTorch bridge dependency
 ```
 
 `gamfit` runs without any extra. The extras only affect input/output
 conversions and auxiliary modules: without `pandas`/`pyarrow`,
 `predict()` returns the format you supplied; without `matplotlib`,
 `Model.plot()` and posterior trace plots raise; without `scikit-learn`,
-`gamfit.sklearn` fails to import; without the separate `torch` package,
-`gamfit.torch` fails to import. `gamfit[cuda]` installs CUDA 12 runtime
+`gamfit.sklearn` fails to import. `gamfit[cuda]` installs CUDA 12 runtime
 libraries for Linux x86_64 environments that do not use a system CUDA
 toolkit.
 

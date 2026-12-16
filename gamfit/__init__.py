@@ -19,10 +19,8 @@ attribute access:
 - ``gamfit.reml`` -- array-level REML / ridge primitives
 - ``gamfit.topology`` / ``gamfit.manifolds`` / ``gamfit.geometry`` -- latent
   topologies, topology selection, and manifold descriptors
-- ``gamfit.sae`` -- sparse-dictionary and SAE-manifold tools
-- ``gamfit.identifiability``, ``gamfit.inference``, ``gamfit.response_geometry``,
-  ``gamfit.diagnostics``, ``gamfit.kernels``, ``gamfit.cuda``,
-  ``gamfit.sklearn``, ``gamfit.torch``
+- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.diagnostics``,
+  ``gamfit.kernels``, ``gamfit.cuda``, ``gamfit.sklearn``
 
 Quick start::
 
@@ -93,7 +91,6 @@ _SUBMODULES = frozenset(
         "diagnostics",
         "errors",
         "geometry",
-        "identifiability",
         "inference",
         "kernels",
         "kernels_jax",
@@ -104,11 +101,9 @@ _SUBMODULES = frozenset(
         "reml",
         "response_geometry",
         "results",
-        "sae",
         "sklearn",
         "smooth",
         "topology",
-        "torch",
     }
 )
 
@@ -121,7 +116,6 @@ if _TYPE_CHECKING:
         diagnostics,
         errors,
         geometry,
-        identifiability,
         inference,
         kernels,
         kernels_jax,
@@ -132,11 +126,9 @@ if _TYPE_CHECKING:
         reml,
         response_geometry,
         results,
-        sae,
         sklearn,
         smooth,
         topology,
-        torch,
     )
 
 

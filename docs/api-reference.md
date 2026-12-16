@@ -28,13 +28,11 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
 | `gamfit.topology` | latent topologies and topology selection |
 | `gamfit.manifolds`, `gamfit.geometry` | manifold descriptors |
-| `gamfit.sae` | sparse-dictionary and manifold-SAE tools |
-| `gamfit.identifiability` | identifiable latent-factor fits and checks |
 | `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
 | `gamfit.response_geometry` | compositional / spherical response transforms |
 | `gamfit.cuda` | CUDA runtime diagnostics |
 | `gamfit.diagnostics`, `gamfit.kernels` | diagnostic tools, kernels |
-| `gamfit.sklearn`, `gamfit.torch` | scikit-learn and PyTorch integrations (optional extras) |
+| `gamfit.sklearn` | scikit-learn integration (optional extra) |
 
 ## Entry points
 
@@ -108,47 +106,12 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.identifiability.mechanism_sparsity_jacobian
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.linear_dictionary_fit
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.identifiability.conditional_prior_ivae
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.inference.glm_full_conformal
     options:
       show_root_heading: true
       heading_level: 3
 
 ::: gamfit.inference.lawley_bartlett_factor
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.layer_transport_fit
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.layer_transport_ladder
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.sae_checkpoint_dynamics
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.audit_sae
     options:
       show_root_heading: true
       heading_level: 3
@@ -259,11 +222,6 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
 
 ::: gamfit.inference.SharedPrecisionGroup
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.LinearDictionaryFit
     options:
       show_root_heading: true
       heading_level: 3
@@ -863,87 +821,6 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       show_root_heading: true
       heading_level: 3
 
-## Manifold SAE
-
-See the [Manifold SAE dictionary guide](manifold-sae.md) for the narrative.
-
-::: gamfit.sae.sae_manifold_fit
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.atom_trust_scores
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.sae_trust_diagnostics
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.ManifoldSAE
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
-      filters:
-        - "!^_"
-        - "^__init__$"
-        - "^__repr__$"
-
-::: gamfit.sae.GumbelTemperatureSchedule
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.gumbel_geometric_schedule
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.gumbel_linear_schedule
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.gumbel_reciprocal_iter_schedule
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Equivariant smooths
-
-::: gamfit.sae.GaugeCompanion
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.gauge_companion
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.rho_so2
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.rho_so2_jvp
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.rho_so3
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.rho_so3_jvp
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ## Manifolds
 
 ::: gamfit.geometry.CircleManifold
@@ -1038,82 +915,6 @@ See the [Manifold SAE dictionary guide](manifold-sae.md) for the narrative.
       show_root_heading: true
       heading_level: 3
 
-## Identifiability
-
-::: gamfit.identifiability.IdentifiabilityReport
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.identifiability.IdentifiabilityTheoremResult
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.identifiability.IdentifiableFactorFitResult
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.identifiability.check
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.identifiability.identifiable_factor_fit
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Structure discovery
-
-::: gamfit.sae.atom_birth_gate
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.e_bh_dictionary_certificate
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.expected_resolution_budget
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.log_e_from_p_value
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.plan_probe_for_contested_claim
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.select_probe_by_expected_evidence
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.sae.split_likelihood_log_e
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Partial supervision
-
-::: gamfit.identifiability.partial_supervision_solve
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.identifiability.thin_svd_scores
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ## Plotting
 
 `gamfit.plot` needs the optional matplotlib extra (`pip install 'gamfit[plot]'`);
@@ -1126,16 +927,6 @@ the extra when matplotlib is missing.
       heading_level: 3
 
 ::: gamfit.plot.trace
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.plot.sae_atom
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.plot.sae_fit
     options:
       show_root_heading: true
       heading_level: 3
@@ -1160,22 +951,6 @@ the extra when matplotlib is missing.
       heading_level: 3
 
 ::: gamfit.smooth.Smooth
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Torch-optional primitives
-
-These live in `gamfit.torch`, behind the optional `torch` dependency;
-accessing `gamfit.torch` without torch installed raises `AttributeError`.
-See [torch.md](torch.md).
-
-::: gamfit.torch.interchange.InterchangeSwapDecoder
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.torch.hyperbolic.PoincareAtoms
     options:
       show_root_heading: true
       heading_level: 3
