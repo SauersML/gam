@@ -21,17 +21,13 @@ use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::Ordering;
 
 mod identified_rank;
-mod inference;
+pub(super) mod inference;
 mod inference_factor;
 mod negbin_theta;
 mod response_units;
 mod search;
 mod smoothing_mixture;
 
-#[cfg(test)]
-pub(crate) use inference::{
-    certificate_contradicted_curvature_error, certificate_curvature_verdict_resolution,
-};
 pub(super) use inference_factor::InferenceHessianFactor;
 pub(crate) use response_units::ResponseUnits;
 pub(crate) use search::freeze_lambda_search_nuisance_at_canonical_anchor;
@@ -282,7 +278,7 @@ pub(crate) fn optimize_external_design_with_specs(
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
     let deviance = if gaussian {
-        identity_residual_sum_of_squares(y, w, &accepted.final_eta, p + 1)
+        identity_residual_sum_of_squares(y, w, accepted.final_eta.view(), p + 1)
     } else {
         accepted.deviance
     };
@@ -599,18 +595,18 @@ fn accept_fit(
 fn identity_residual_sum_of_squares(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
+    eta: ArrayView1<'_, f64>,
     terms: usize,
 ) -> f64 {
     let sum: f64 = y
         .iter()
-        .zip(eta)
+        .zip(&eta)
         .zip(w)
         .map(|((&yi, &fitted), &weight)| weight * (yi - fitted) * (yi - fitted))
         .sum();
     let scales = y
         .iter()
-        .zip(eta)
+        .zip(&eta)
         .map(|(&yi, &fitted)| yi.abs() + fitted.abs());
     if gam_problem::weighted_residual_is_at_roundoff_floor(sum, w.iter().copied(), scales, terms) {
         0.0

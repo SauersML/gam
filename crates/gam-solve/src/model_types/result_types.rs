@@ -5902,7 +5902,7 @@ impl UnifiedFitResult {
         let scale = self
             .coefficient_covariance_scale()
             .map_err(|error| error.to_string())?;
-        Ok(hessian_logdet - null_dim as f64 * (self.training_sample_size as f64 * scale).ln())
+        Ok(hessian_logdet - null_dim as f64 * (self.training_sample_size() as f64 * scale).ln())
     }
 
     /// `true` at the exact-fit Gaussian boundary: a profiled Gaussian scale

@@ -150,9 +150,6 @@ where
 
     let (mut cfg, _) = resolved_external_config(opts)?;
 
-    let y_o = y.to_owned();
-    let w_o = w.to_owned();
-    let offset_o = offset.to_owned();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &specs);
     let x_fit = conditioning.apply_to_design(&x);
     let fit_linear_constraints =
@@ -166,10 +163,10 @@ where
         &mut cfg, opts, y, w, &x_fit, &canonical,
     )?;
     let mut reml_state = RemlState::newwith_offset(
-        y_o.view(),
+        y,
         x_fit,
-        w_o.view(),
-        offset_o.view(),
+        w,
+        offset,
         canonical,
         p,
         &cfg,
