@@ -1,5 +1,3 @@
-mod autodiff_crosscheck_extended;
-mod autodiff_sas_hypergradient_localization;
 mod block_orthogonality_hvp_correctness;
 mod block_quadrature_degenerate_twin_784;
 mod contract_gradient_gates;
@@ -9,5 +7,6 @@ mod external_gradient_trend;
 mod gradient_decompose_test;
 mod gradient_isolation;
 mod ground_truth_gradient;
+mod inverse_link_jets;
 mod objective_gradient_consistency_universal;
 mod zero_gradient_proposes_zero_step;

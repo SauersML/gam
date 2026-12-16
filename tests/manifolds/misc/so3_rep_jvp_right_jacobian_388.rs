@@ -3,20 +3,8 @@
 //! forming the `[·]×` generator. The bug used the raw `R(ω)·[dω]×`, i.e. it
 //! assumed `J_r = I`, which is correct only when `dω ∥ ω` (or `ω = 0`).
 //!
-//! ## Why this file exists despite the older `jvp_correctness_so2_and_so3` test
-//!
-//! That test (in `equivariant_lie_atom.rs`) does NOT pin the production fix:
-//! it defines its own *local* `rho_so3_jvp` that recomputes the JVP as the raw
-//! `ρ(ω)·skew(dω)` — the pre-#388 buggy form — and compares only the Frobenius
-//! *norms* of the analytic and finite-difference tangents at a 5% tolerance,
-//! with a single one-sided difference along a perturbation parallel to e_x.
-//! A norm-only check along a near-parallel direction cannot distinguish the
-//! correct `R·[J_r·dω]×` from the buggy `R·[dω]×`, and the local reimplementation
-//! never touches `gam::geometry::lie_so::rho_so3_jvp` at all. So reverting the
-//! production fix would leave that test green.
-//!
-//! This file closes the gap: it drives the PRODUCTION `rho_so3_jvp` and checks
-//! it elementwise against a central finite difference of the production
+//! This file drives the production `rho_so3_jvp` and checks it elementwise
+//! against a central finite difference of the production
 //! Rodrigues exponential `rho_so3`, for a `dω` chosen PERPENDICULAR to `ω` (the
 //! exact regime where a missing `J_r` produces an O(‖ω‖) error). It also pins
 //! that the production JVP genuinely differs from the naive raw-`[dω]×` form for

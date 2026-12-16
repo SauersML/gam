@@ -80,8 +80,8 @@ jobs:
     timeout-minutes: 330
     env:
       # Pin lld to one worker and link test binaries serially: each `gam` test
-      # binary pulls the full dep closure (faer, burn, bevy_reflect, ndarray,
-      # nalgebra, arrow, parquet, ad_trait, num-dual, statrs, …) and two large
+      # binary pulls the full dep closure (faer, burn, ndarray,
+      # nalgebra, arrow, parquet, num-dual, statrs, …) and two large
       # links at once overflowed the 16-GB runner ("collect2: ld terminated with
       # signal 7 [Bus error]").
       RUSTFLAGS: "-C link-arg=-Wl,--threads=1"
