@@ -4884,13 +4884,18 @@ fn count_file_lines(path: &Path) -> std::io::Result<usize> {
 /// 5,830 — a real ~42% cut, comfortably under the floor rather than hovering at
 /// 9,999. Arming it therefore costs nothing today and is what stops the parent
 /// from being re-inflated back toward the limit one test module at a time.
+/// `crates/gam-solve/src/gaussian_reml.rs` went the same way: its unit tests moved
+/// to `gaussian_reml/tests.rs`.
 ///
 /// The `.gif` is a third result and points at a different gap: both size audits
 /// count newline BYTES and exempt only generated lockfiles, so a binary asset
 /// can be put on probation and then can never be redeemed, having no line seam
 /// to split along. Whether `scan_for_oversized_tracked_files` should skip
 /// binaries is a question about that function, not about this list.
-const OVERSIZED_PROBATION_PATHS: &[&str] = &["crates/gam-terms/src/term_builder.rs"];
+const OVERSIZED_PROBATION_PATHS: &[&str] = &[
+    "crates/gam-solve/src/gaussian_reml.rs",
+    "crates/gam-terms/src/term_builder.rs",
+];
 
 /// A file on probation (once >10k lines) must drop below this to be redeemed.
 /// The 7k floor forces a ~30% cut off the 10k limit — enough that a thin
