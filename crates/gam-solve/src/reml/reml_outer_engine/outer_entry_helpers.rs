@@ -135,7 +135,7 @@ impl RemlLamlResult {
 /// Laplace series is `log ∫ e^{−f} ds = −f̂ + ½log(2π/σ) + c + O(c²)` with leading correction
 /// `c = 5t₃²/(24σ³) − t₄/(8σ²)`.
 ///
-/// The one refusal is the rounding band: at or below the span spectrum's band `σ` is not resolved
+/// The one refusal is the rounding band: at or below the span's band `σ` is not resolved
 /// from zero, so the normalizer has no curvature to integrate and the trial point is refused
 /// before anything is priced. The cubic share `5t₃²/(24σ³)` is a RECORD, not a refusal. It
 /// measures how non-Gaussian the posterior is along `v` at one point, which does not tell a mode
@@ -159,7 +159,7 @@ impl RemlLamlResult {
 pub struct InnerModeFold {
     /// The softest eigenvalue `σ` on the span the mode response inverts, un-scaled.
     pub sigma: f64,
-    /// The span spectrum's rounding band, un-scaled.
+    /// What `σ` has to exceed to be resolved from zero, un-scaled ([`InvertedSpan`]).
     pub rounding_band: f64,
     /// The unit softest eigenvector `v` of that span, in the coefficient frame the operator acts
     /// on. It is the direction every other field is measured ALONG, and the direction a start past
@@ -1558,7 +1558,7 @@ impl HessianFactorization for TangentProjectedHessianOperator {
         let tangent = InvertedSpan::from_dense_spectral(&self.h_t_op)?;
         Some(InvertedSpan {
             basis: self.z.dot(&tangent.basis),
-            eigenvalues: tangent.eigenvalues,
+            ..tangent
         })
     }
 

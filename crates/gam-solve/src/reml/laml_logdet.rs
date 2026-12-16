@@ -462,6 +462,7 @@ fn root_scale_hessian_operator_inner(
     let root_band = (rows.len().max(p) as f64) * f64::EPSILON * sigma_max;
     let qr_growth = (data_root.factorizations * p) as f64 * f64::EPSILON;
     let mut logdet = 0.0_f64;
+    let (mut softest, mut softest_band) = (f64::INFINITY, 0.0_f64);
     for i in 0..p {
         let sigma = singular[i];
         let data_part = left.slice(ndarray::s![..data_root.rows.len(), i]);
@@ -477,6 +478,9 @@ fn root_scale_hessian_operator_inner(
                 "singular value {i} of the root is {sigma:.3e}, not resolved above its \
                  rounding band {band:.3e}"
             ));
+        }
+        if sigma < softest {
+            (softest, softest_band) = (sigma, band);
         }
         logdet += 2.0 * sigma.ln();
     }
@@ -532,7 +536,7 @@ fn root_scale_hessian_operator_inner(
         mode,
         None,
     )?
-    .with_root_penalty_leverage(leverage))
+    .with_root(leverage, softest_band * softest_band))
 }
 
 #[cfg(test)]
@@ -947,6 +951,47 @@ mod tests {
             .is_none(),
             "a root that does not reproduce H must leave the refusal standing"
         );
+    }
+
+    /// The root resolves a mode of 5e-5 beside `‖H‖₂ = 6.2e11`, where an eigendecomposition
+    /// resolves nothing below 8e-4. The verdict on the inner mode goes by the root's band, or it
+    /// would refuse as a fold every point that the root has just priced.
+    #[test]
+    fn a_mode_the_root_resolves_is_no_fold_of_the_inner_mode() {
+        use super::super::reml_outer_engine::{
+            HessianFactorization, InvertedSpan, grade_inner_mode_fold,
+        };
+        let p = 6usize;
+        let q = dense_orthogonal(p);
+        let d_pen = [1.0_f64, 0.7, 0.44];
+        let d_data = [105.0_f64, 15.5, 8.1, 3.3, 1.03, 5.0e-5];
+        let lambda = 6.193e11_f64;
+        let h = rotated_diagonal(&q, &d_data) + rotated_diagonal(&q, &d_pen).mapv(|v| v * lambda);
+        let design = gam_linalg::matrix::DesignMatrix::from(scaled_mode_rows(&q, &d_data));
+        let weights = Array1::<f64>::ones(p);
+        let penalty = CanonicalPenalty::from_dense_root(scaled_mode_rows(&q, &d_pen), p);
+        let inputs = HessianRootInputs {
+            design: &design,
+            weights: weights.view(),
+            penalties: std::slice::from_ref(&penalty),
+            lambdas: &[lambda],
+            data_root: None,
+        };
+        let operator = root_scale_hessian_operator_for_refused_assembly(
+            &inputs,
+            &h,
+            PseudoLogdetMode::PositiveDefinite,
+        )
+        .expect("the root reproduces H to roundoff and resolves every mode");
+        let span = operator.inverted_span().expect("every mode is active");
+
+        let by_root = grade_inner_mode_fold(&span, 1.0, None).expect("the span is not empty");
+        assert!((by_root.sigma / 5.0e-5 - 1.0).abs() < 1.0e-4, "{by_root}");
+        assert!(by_root.is_valid(), "{by_root}");
+
+        let assembled = InvertedSpan::new(span.basis, span.eigenvalues);
+        let by_spectrum = grade_inner_mode_fold(&assembled, 1.0, None).expect("nor is this one");
+        assert!(!by_spectrum.is_valid(), "the fixture's mode is not a hard one: {by_spectrum}");
     }
 
     /// The data root `R_G` is a function of the design and the weights only.
