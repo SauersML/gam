@@ -1435,7 +1435,7 @@ mod tests {
     #[test]
     pub(crate) fn sparse_native_reparam_preserves_declared_penalty() {
         use gam_terms::construction::{
-            CanonicalPenalty, EngineDims, stable_reparameterization_original_frame,
+            CanonicalPenalty, stable_reparameterization_original_frame,
         };
         use ndarray::array;
 
@@ -1446,7 +1446,7 @@ mod tests {
         let result = stable_reparameterization_original_frame(
             &canonical,
             &lambdas,
-            EngineDims::new(p, canonical.len()),
+            p,
             None,
         )
         .expect("declared penalty must reparameterize");

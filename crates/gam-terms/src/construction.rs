@@ -6,103 +6,10 @@ use faer::{Accum, Mat, MatRef, Par, Side};
 use gam_linalg::faer_ndarray::{FaerLinalgError, FaerQr, FaerSvd};
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_math::sparse_grid::CompensatedSum;
-use ndarray::{ArcArray2, Array1, Array2, ArrayView2, ArrayViewMut2, s};
+use ndarray::{ArcArray2, Array1, Array2, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
-
-#[derive(Clone)]
-pub enum PenaltyRepresentation {
-    Dense(Array2<f64>),
-    Banded {
-        bands: Vec<Array1<f64>>,
-        offsets: Vec<i32>,
-    },
-    Kronecker {
-        /// Full penalty-block Kronecker product `left ⊗ right`: each entry of
-        /// `left` scales an entire copy of `right` in the dense expansion.
-        ///
-        /// This is distinct from chunked kernel design assembly, where center
-        /// rows are kernel-evaluation arguments rather than matrix factors.
-        left: Array2<f64>,
-        right: Array2<f64>,
-    },
-}
-
-impl PenaltyRepresentation {}
-
-#[derive(Clone)]
-pub struct PenaltyMatrix {
-    pub col_range: Range<usize>,
-    pub representation: PenaltyRepresentation,
-}
-
-impl PenaltyMatrix {
-    fn accumulate_into(&self, mut dest: ArrayViewMut2<'_, f64>, weight: f64) {
-        if weight == 0.0 {
-            return;
-        }
-        match &self.representation {
-            PenaltyRepresentation::Dense(block) => {
-                dest.scaled_add(weight, block);
-            }
-            PenaltyRepresentation::Banded { bands, offsets } => {
-                let positive_offsets: HashSet<usize> = offsets
-                    .iter()
-                    .filter_map(|&off| (off >= 0).then_some(off as usize))
-                    .collect();
-                for (band, &offset) in bands.iter().zip(offsets.iter()) {
-                    let off = offset.unsigned_abs() as usize;
-                    if offset < 0 && positive_offsets.contains(&off) {
-                        continue;
-                    }
-                    for (idx, &value) in band.iter().enumerate() {
-                        let (i, j) = if offset >= 0 {
-                            (idx, idx + off)
-                        } else {
-                            (idx + off, idx)
-                        };
-                        let Some(entry_ij) = dest.get_mut((i, j)) else {
-                            continue;
-                        };
-                        *entry_ij += weight * value;
-                        if i != j
-                            && let Some(entry_ji) = dest.get_mut((j, i))
-                        {
-                            *entry_ji += weight * value;
-                        }
-                    }
-                }
-            }
-            PenaltyRepresentation::Kronecker { left, right } => {
-                let (lrows, l_cols) = left.dim();
-                let (rrows, r_cols) = right.dim();
-                for i in 0..lrows {
-                    for j in 0..l_cols {
-                        let scale = left[(i, j)] * weight;
-                        if scale == 0.0 {
-                            continue;
-                        }
-                        let mut block = dest.slice_mut(s![
-                            i * rrows..(i + 1) * rrows,
-                            j * r_cols..(j + 1) * r_cols
-                        ]);
-                        block.scaled_add(scale, right);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn to_dense(&self, total_dim: usize) -> Array2<f64> {
-        let mut dense = Array2::<f64>::zeros((total_dim, total_dim));
-        self.accumulate_into(
-            dense.slice_mut(s![self.col_range.clone(), self.col_range.clone()]),
-            1.0,
-        );
-        dense
-    }
-}
 
 pub(crate) fn array_to_faer<S: ndarray::Data<Elem = f64>>(
     array: &ndarray::ArrayBase<S, ndarray::Ix2>,
@@ -135,48 +42,20 @@ fn mat_max_abs_element(matrix: MatRef<'_, f64>) -> f64 {
     maxval
 }
 
-fn sanitize_symmetric_faer(matrix: &Mat<f64>) -> Mat<f64> {
-    let (rows, cols) = matrix.as_ref().shape();
-    assert_eq!(rows, cols, "Matrix must be square for sanitization");
-
-    let mut sanitized = matrix.clone();
-
-    for i in 0..rows {
-        let diag = sanitized[(i, i)];
-        if !diag.is_finite() {
-            sanitized[(i, i)] = 0.0;
-        }
-        for j in (i + 1)..cols {
-            let mut upper = sanitized[(i, j)];
-            let mut lower = sanitized[(j, i)];
-            if !upper.is_finite() {
-                upper = 0.0;
-            }
-            if !lower.is_finite() {
-                lower = 0.0;
-            }
-            let avg = 0.5 * (upper + lower);
-            sanitized[(i, j)] = avg;
-            sanitized[(j, i)] = avg;
-        }
-    }
-
-    // Finite entries are kept as computed, however small. Before an
-    // eigendecomposition, `classify_eigenvalues_strict` already snaps roundoff at
-    // the resolved-eigenvalue band `p·ε·λ_max + assembly`, and every entry-level
-    // roundoff is bounded by it because `|M_ij| ≤ ‖M‖₂`.
-    for i in 0..rows {
-        for j in 0..cols {
-            if !sanitized[(i, j)].is_finite() {
-                sanitized[(i, j)] = 0.0;
-            }
-        }
-    }
-
-    sanitized
+/// Eigenvalues and eigenvectors of a finite matrix, averaged with its transpose first so that
+/// both triangles count.
+fn symmetric_eigh(matrix: &Mat<f64>) -> Result<(Vec<f64>, Mat<f64>), EstimationError> {
+    let symmetric = Mat::from_fn(matrix.nrows(), matrix.ncols(), |i, j| {
+        0.5 * (matrix[(i, j)] + matrix[(j, i)])
+    });
+    let (values, vectors) =
+        gam_linalg::faer_ndarray::self_adjoint_evd(symmetric.as_ref(), Side::Lower).map_err(
+            |err| EstimationError::EigendecompositionFailed(FaerLinalgError::SelfAdjointEigen(err)),
+        )?;
+    Ok(((0..values.dim()).map(|idx| values[idx]).collect(), vectors))
 }
 
-/// `tr(U diag(1/(d+δ)) Uᵀ S)` for `S = RᵀR` restricted to its leading
+/// `tr(U diag(1/d) Uᵀ S)` for `S = RᵀR` restricted to its leading
 /// `block_dim` coordinates, contracted through the root: each diagonal term is
 /// `u_lᵀ S u_l = ‖R[:, ..block_dim] u_l‖²`, so `S` itself is never formed.
 fn trace_root_penalty_in_orthogonal_basis(
@@ -184,7 +63,6 @@ fn trace_root_penalty_in_orthogonal_basis(
     block_dim: usize,
     orthogonal: &Mat<f64>,
     rotated_eigenvalues: &[f64],
-    delta: f64,
 ) -> f64 {
     let root_block = root.as_ref().submatrix(0, 0, root.nrows(), block_dim);
     let cols = orthogonal.ncols();
@@ -205,7 +83,7 @@ fn trace_root_penalty_in_orthogonal_basis(
             let v = projected[(i, l)];
             diag_ll.add(v * v);
         }
-        trace.add(diag_ll.value() / (rotated_eigenvalues[l] + delta));
+        trace.add(diag_ll.value() / rotated_eigenvalues[l]);
     }
     trace.value()
 }
@@ -296,77 +174,23 @@ fn classify_eigenvalues_strict(
     Ok(())
 }
 
-fn robust_eighwith_policy<M, V, E, Validate, Sanitize, EigCall, MapErr>(
-    matrix: &M,
-    assembly_band: f64,
-    context: &str,
-    validate_input: Validate,
-    sanitize: Sanitize,
-    mut eig_call: EigCall,
-    map_error: MapErr,
-) -> Result<(Vec<f64>, V), EstimationError>
-where
-    Validate: Fn(&M, &str) -> Result<(), EstimationError>,
-    Sanitize: Fn(&M) -> M,
-    EigCall: FnMut(&M) -> Result<(Vec<f64>, V), E>,
-    MapErr: Fn(E, &str) -> EstimationError,
-{
-    validate_input(matrix, context)?;
-
-    // The sanitize step only enforces exact symmetry by averaging M and M^T; it
-    // neither zeroes small entries nor adds a diagonal ridge. Either would change
-    // the matrix being decomposed, which silently changes the optimisation
-    // objective downstream. If eigh genuinely fails on a finite symmetric input,
-    // surface the error instead of mutating the spectrum.
-    let candidate = sanitize(matrix);
-    match eig_call(&candidate) {
-        Ok((mut eigenvalues, eigenvectors)) => {
-            classify_eigenvalues_strict(&mut eigenvalues, assembly_band, context)?;
-            Ok((eigenvalues, eigenvectors))
-        }
-        Err(err) => Err(map_error(err, context)),
-    }
-}
-
-/// Symmetric eigendecomposition of a penalty operator with the strict PSD
-/// classification of [`classify_eigenvalues_strict`] at `assembly_band`, the
-/// caller's bound on the formation error of `matrix` (zero for exact input).
-pub(crate) fn robust_eigh_faer(
+/// Eigendecomposition of a matrix that must be positive semidefinite, read by
+/// [`classify_eigenvalues_strict`] at `assembly_band`, the caller's bound on the formation
+/// error of `matrix` (zero for exact input).
+fn penalty_eigh(
     matrix: &Mat<f64>,
-    side: Side,
     assembly_band: f64,
     context: &str,
 ) -> Result<(Vec<f64>, Mat<f64>), EstimationError> {
-    robust_eighwith_policy(
-        matrix,
-        assembly_band,
-        context,
-        |mat, ctx| {
-            let (rows, cols) = mat.as_ref().shape();
-            for i in 0..rows {
-                for j in 0..cols {
-                    let val = mat[(i, j)];
-                    if !val.is_finite() {
-                        let max_abs = mat_max_abs_element(mat.as_ref());
-                        crate::bail_invalid_estim!(
-                            "{} contains non-finite entries (max finite magnitude {:.3e})",
-                            ctx,
-                            max_abs
-                        );
-                    }
-                }
-            }
-            Ok(())
-        },
-        sanitize_symmetric_faer,
-        |candidate| {
-            let (values, eigenvectors) =
-                gam_linalg::faer_ndarray::self_adjoint_evd(candidate.as_ref(), side)?;
-            let eigenvalues = (0..values.dim()).map(|idx| values[idx]).collect();
-            Ok((eigenvalues, eigenvectors))
-        },
-        |err, _| EstimationError::EigendecompositionFailed(FaerLinalgError::SelfAdjointEigen(err)),
-    )
+    if !matrix.is_all_finite() {
+        crate::bail_invalid_estim!(
+            "{context} contains non-finite entries (max finite magnitude {:.3e})",
+            mat_max_abs_element(matrix.as_ref())
+        );
+    }
+    let (mut eigenvalues, eigenvectors) = symmetric_eigh(matrix)?;
+    classify_eigenvalues_strict(&mut eigenvalues, assembly_band, context)?;
+    Ok((eigenvalues, eigenvectors))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,6 +199,18 @@ struct SubspaceLeakageMetrics {
     max_rel_sq: f64,
     worst_penalty: usize,
     max_cross_gram_abs: f64,
+}
+
+impl SubspaceLeakageMetrics {
+    fn refusal(&self) -> EstimationError {
+        EstimationError::LayoutError(format!(
+            "Reparameterization subspace split is inconsistent: max null leakage {:.3e} (rel {:.3e}, worst penalty {}), max |Qp'Qn| {:.3e}",
+            self.max_abs_sq.sqrt(),
+            self.max_rel_sq.sqrt(),
+            self.worst_penalty,
+            self.max_cross_gram_abs,
+        ))
+    }
 }
 
 fn assess_subspace_leakage(
@@ -468,21 +304,6 @@ fn subspace_split_is_consistent(
     let root_leaks = leakage.max_rel_sq > null_leakage_tolerance;
     let split_nonorthogonal = leakage.max_cross_gram_abs > orth_tol;
     !(root_leaks || split_nonorthogonal)
-}
-
-fn compose_qs_from_split(q_pen: &Mat<f64>, q_null: &Mat<f64>, p: usize) -> Mat<f64> {
-    let rank = q_pen.ncols();
-    let null_count = q_null.ncols();
-    let mut qs = Mat::<f64>::zeros(p, p);
-    for i in 0..p {
-        for j in 0..rank {
-            qs[(i, j)] = q_pen[(i, j)];
-        }
-        for j in 0..null_count {
-            qs[(i, rank + j)] = q_null[(i, j)];
-        }
-    }
-    qs
 }
 
 /// Result of the stable reparameterization algorithm from Wood (2011) Appendix B
@@ -2155,9 +1976,8 @@ fn balanced_null_leakage_tolerance(block_dim: usize, null_count: usize, resolved
 
 /// Spectrum of a balanced block: a diagonal block's is its diagonal (read in
 /// `O(d)`, eigenvectors the coordinate vectors, returned as `None`); any other
-/// block is symmetrized by averaging with its transpose (the same cleanup
-/// [`robust_eigh_faer`] applies) and eigendecomposed. Both rank readers call
-/// this one routine, so they count the same computed eigenvalues.
+/// block is eigendecomposed. Both rank readers call this one routine, so they
+/// count the same computed eigenvalues.
 fn balanced_block_eigh(
     block: &BalancedPenaltyBlock,
 ) -> Result<(Vec<f64>, Option<Mat<f64>>), EstimationError> {
@@ -2170,12 +1990,8 @@ fn balanced_block_eigh(
     if block.diagonal {
         return Ok((block.balanced.matrix.diag().to_vec(), None));
     }
-    let symmetric = sanitize_symmetric_faer(&array_to_faer(&block.balanced.matrix));
-    let (values, vectors) =
-        gam_linalg::faer_ndarray::self_adjoint_evd(symmetric.as_ref(), Side::Lower).map_err(
-            |err| EstimationError::EigendecompositionFailed(FaerLinalgError::SelfAdjointEigen(err)),
-        )?;
-    Ok(((0..values.dim()).map(|idx| values[idx]).collect(), Some(vectors)))
+    let (eigenvalues, vectors) = symmetric_eigh(&array_to_faer(&block.balanced.matrix))?;
+    Ok((eigenvalues, Some(vectors)))
 }
 
 /// Structural rank of a set of penalty components: the number of resolved
@@ -2212,86 +2028,13 @@ where
     Ok(rank)
 }
 
-#[derive(Clone)]
-struct SubspaceSplit {
-    q_pen: Array2<f64>,
-    q_null: Array2<f64>,
-}
-
-impl SubspaceSplit {
-    fn identity(p: usize) -> Self {
-        Self {
-            q_pen: Array2::zeros((p, 0)),
-            q_null: Array2::eye(p),
-        }
-    }
-
-    fn from_ordered_qs(
-        qs: &Mat<f64>,
-        penalized_rank: usize,
-        p: usize,
-    ) -> Result<Self, EstimationError> {
-        if qs.nrows() != p || qs.ncols() != p {
-            return Err(EstimationError::LayoutError(format!(
-                "Invalid Q basis dimensions: expected {p}x{p}, got {}x{}",
-                qs.nrows(),
-                qs.ncols()
-            )));
-        }
-        if penalized_rank > p {
-            return Err(EstimationError::LayoutError(format!(
-                "Invalid penalized rank {penalized_rank} for p={p}"
-            )));
-        }
-
-        let null_count = p - penalized_rank;
-        let mut q_pen = Array2::<f64>::zeros((p, penalized_rank));
-        let mut q_null = Array2::<f64>::zeros((p, null_count));
-        for i in 0..p {
-            for j in 0..penalized_rank {
-                q_pen[(i, j)] = qs[(i, j)];
-            }
-            for j in 0..null_count {
-                q_null[(i, j)] = qs[(i, penalized_rank + j)];
-            }
-        }
-
-        Ok(Self { q_pen, q_null })
-    }
-
-    fn rank(&self) -> usize {
-        self.q_pen.ncols()
-    }
-
-    fn p(&self) -> usize {
-        self.q_pen.nrows()
-    }
-
-    fn compose_qs(&self) -> Array2<f64> {
-        let p = self.p();
-        let rank = self.rank();
-        let null_count = self.q_null.ncols();
-        let mut qs = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            for j in 0..rank {
-                qs[(i, j)] = self.q_pen[(i, j)];
-            }
-            for j in 0..null_count {
-                qs[(i, rank + j)] = self.q_null[(i, j)];
-            }
-        }
-        qs
-    }
-}
-
 /// Lambda-independent reparameterization invariants derived from penalty structure.
 #[derive(Clone)]
 pub struct ReparamInvariant {
-    split: SubspaceSplit,
-    /// The balanced eigenvector matrix Q (p x p). Block-local roots are
-    /// transformed on-the-fly as `R_block @ Q[start..end, :]` instead of
-    /// storing pre-multiplied full-width roots.
-    qs_base: Array2<f64>,
+    /// `[Q_pen | Q_null]`, the eigenvectors of the balanced penalty with its
+    /// `penalized_rank` penalized directions first.
+    qs: Array2<f64>,
+    penalized_rank: usize,
     has_nonzero: bool,
     /// The disjoint column blocks the penalties partition into, when they do.
     /// `None` when two distinct penalty column ranges overlap, in which case
@@ -2303,6 +2046,12 @@ pub struct ReparamInvariant {
     /// ([`balanced_null_leakage_tolerance`] of each block); zero when nothing
     /// is penalized.
     null_leakage_tolerance: f64,
+}
+
+impl ReparamInvariant {
+    fn q_null(&self) -> ArrayView2<'_, f64> {
+        self.qs.slice(s![.., self.penalized_rank..])
+    }
 }
 
 /// One disjoint penalty block of a [`ReparamInvariant`]: every penalty whose
@@ -2365,8 +2114,8 @@ pub fn precompute_reparam_invariant_from_canonical(
 
     if groups.is_empty() {
         return Ok(ReparamInvariant {
-            split: SubspaceSplit::identity(p_total),
-            qs_base: Array2::eye(p_total),
+            qs: Array2::eye(p_total),
+            penalized_rank: 0,
             has_nonzero: false,
             blocks: None,
             null_leakage_tolerance: 0.0,
@@ -2385,23 +2134,14 @@ pub fn precompute_reparam_invariant_from_canonical(
         )));
     }
 
-    struct BlockSplit {
-        col_range: Range<usize>,
-        /// Indices into `penalties`.
-        penalty_indices: Vec<usize>,
-        q_pen_local: Array2<f64>,  // block_dim × pen_rank
-        q_null_local: Array2<f64>, // block_dim × null_rank
-        diagonal_pen_cols: Option<Vec<usize>>,
-        null_leakage_tolerance: f64,
-    }
-
     let context = if overlapping {
         "balanced penalty matrix"
     } else {
         "balanced penalty block"
     };
+    // The split of one group, and the root energy it may leave on its null directions.
     let split_block = |(col_range, members): (Range<usize>, Vec<usize>)| -> Result<
-        BlockSplit,
+        (InvariantBlock, f64),
         EstimationError,
     > {
         let block = balanced_penalty_block(&components, col_range, members);
@@ -2449,127 +2189,58 @@ pub fn precompute_reparam_invariant_from_canonical(
             .is_none()
             .then(|| order[..penalized_rank].to_vec());
 
-        Ok(BlockSplit {
-            col_range: block.col_range,
-            penalty_indices: block.members.iter().map(|&member| active[member]).collect(),
-            q_pen_local,
-            q_null_local,
-            diagonal_pen_cols,
-            null_leakage_tolerance: balanced_null_leakage_tolerance(
-                block_dim,
-                null_count,
-                resolved_band,
-            ),
-        })
+        Ok((
+            InvariantBlock {
+                col_range: block.col_range,
+                penalty_indices: block.members.iter().map(|&member| active[member]).collect(),
+                q_pen_local,
+                q_null_local,
+                diagonal_pen_cols,
+            },
+            balanced_null_leakage_tolerance(block_dim, null_count, resolved_band),
+        ))
     };
 
     // Groups come out of `balanced_penalty_groups` in column order; collecting
     // the indexed parallel iterator keeps that order while each independent
     // block is eigendecomposed concurrently.
-    let block_splits: Vec<BlockSplit> = groups
+    let (blocks, tolerances): (Vec<InvariantBlock>, Vec<f64>) = groups
         .into_par_iter()
         .map(split_block)
-        .collect::<Result<_, _>>()?;
-    let null_leakage_tolerance = block_splits
-        .iter()
-        .map(|block| block.null_leakage_tolerance)
-        .fold(0.0_f64, f64::max);
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
 
-    if overlapping {
-        // One global block over all `p_total` columns.
-        let block = &block_splits[0];
-        let penalized_rank = block.q_pen_local.ncols();
-        let mut qs = Mat::<f64>::zeros(p_total, p_total);
-        for row in 0..p_total {
-            for col in 0..penalized_rank {
-                qs[(row, col)] = block.q_pen_local[[row, col]];
-            }
-            for col in 0..block.q_null_local.ncols() {
-                qs[(row, penalized_rank + col)] = block.q_null_local[[row, col]];
-            }
-        }
-        let split = SubspaceSplit::from_ordered_qs(&qs, penalized_rank, p_total)?;
-        return Ok(ReparamInvariant {
-            split,
-            qs_base: mat_to_array(&qs),
-            has_nonzero: true,
-            blocks: None,
-            null_leakage_tolerance,
-        });
-    }
-
-    // -----------------------------------------------------------------------
-    // Non-overlapping: block-diagonal eigendecomposition at O(Σ p_k³).
-    // -----------------------------------------------------------------------
-    // The balanced sum is block-diagonal ⟹ its eigenvectors are block-local.
-    // Q_pen and Q_null are assembled by embedding block-local eigenvectors;
-    // columns no block covers are unpenalized coordinate directions.
+    // The balanced sum is block-diagonal, so its eigenvectors are the blocks' own, embedded.
+    // A column that no block covers is an unpenalized coordinate direction.
+    let penalized_rank: usize = blocks.iter().map(|block| block.q_pen_local.ncols()).sum();
+    let mut qs = Array2::zeros((p_total, p_total));
     let mut covered = vec![false; p_total];
-    for block in &block_splits {
-        for j in block.col_range.clone() {
-            covered[j] = true;
+    let (mut pen_offset, mut null_offset) = (0, penalized_rank);
+    for block in &blocks {
+        covered[block.col_range.clone()].fill(true);
+        for (offset, local) in
+            [(&mut pen_offset, &block.q_pen_local), (&mut null_offset, &block.q_null_local)]
+        {
+            let end = *offset + local.ncols();
+            qs.slice_mut(s![block.col_range.clone(), *offset..end]).assign(local);
+            *offset = end;
         }
     }
-    let uncovered_cols: Vec<usize> = (0..p_total).filter(|&j| !covered[j]).collect();
-
-    let total_pen_rank: usize = block_splits
-        .iter()
-        .map(|block| block.q_pen_local.ncols())
-        .sum();
-    let block_null: usize = block_splits
-        .iter()
-        .map(|block| block.q_null_local.ncols())
-        .sum();
-    let mut q_pen = Array2::zeros((p_total, total_pen_rank));
-    let mut q_null = Array2::zeros((p_total, block_null + uncovered_cols.len()));
-    let mut pen_offset = 0usize;
-    let mut null_offset = 0usize;
-    for block in &block_splits {
-        let rows = block.col_range.clone();
-        let pen_rank = block.q_pen_local.ncols();
-        let null_rank = block.q_null_local.ncols();
-        q_pen
-            .slice_mut(s![rows.clone(), pen_offset..(pen_offset + pen_rank)])
-            .assign(&block.q_pen_local);
-        q_null
-            .slice_mut(s![rows, null_offset..(null_offset + null_rank)])
-            .assign(&block.q_null_local);
-        pen_offset += pen_rank;
-        null_offset += null_rank;
-    }
-    for &j in &uncovered_cols {
-        q_null[[j, null_offset]] = 1.0;
+    for j in (0..p_total).filter(|&j| !covered[j]) {
+        qs[[j, null_offset]] = 1.0;
         null_offset += 1;
     }
 
-    let split = SubspaceSplit { q_pen, q_null };
-    let blocks = block_splits
-        .into_iter()
-        .map(|block| InvariantBlock {
-            col_range: block.col_range,
-            penalty_indices: block.penalty_indices,
-            q_pen_local: block.q_pen_local,
-            q_null_local: block.q_null_local,
-            diagonal_pen_cols: block.diagonal_pen_cols,
-        })
-        .collect();
-
-    // Store the global Q_s = [Q_pen | Q_null] from the split.
-    // Block-local roots are transformed on-the-fly as R_block @ Q[start..end, :]
-    // inside the reparam engine, avoiding O(k * rank * p) storage.
-    let qs_global = split.compose_qs();
-
     Ok(ReparamInvariant {
-        split,
-        qs_base: qs_global,
+        qs,
+        penalized_rank,
         has_nonzero: true,
-        blocks: Some(blocks),
-        null_leakage_tolerance,
+        blocks: (!overlapping).then_some(blocks),
+        null_leakage_tolerance: tolerances.into_iter().fold(0.0, f64::max),
     })
 }
 
-/// Apply stable reparameterization using precomputed lambda-invariant structures.
-///
 /// Write the penalized-block spectrum and rotation from a right-singular
 /// factorization of the stacked scaled roots `E = [√λₖ Rₖ]ₖ`.
 ///
@@ -2654,26 +2325,6 @@ struct PenalizedBlockSpectrum {
     /// proportional to the λ-weighted spectrum itself, so scaling every λ by
     /// `c` scales the resolution by `c` and every floored eigenvalue with it.
     resolution: f64,
-}
-
-impl PenalizedBlockSpectrum {
-    /// The floor every λ-weighted penalized eigenvalue is held at: the route's
-    /// resolution, below which the computed value is roundoff of the largest one.
-    ///
-    /// A spectrum that vanishes altogether (every λ of the block zero) has no
-    /// resolution to floor at: `log|S|₊` is `−∞` there, so it is refused rather
-    /// than replaced by an arbitrary ridge.
-    fn eigenvalue_floor(&self, lambdas: &[f64]) -> Result<f64, EstimationError> {
-        if self.resolution.is_finite() && self.resolution > 0.0 {
-            return Ok(self.resolution);
-        }
-        Err(EstimationError::LayoutError(format!(
-            "the lambda-weighted penalty vanishes on its structurally penalized subspace or \
-             is non-finite (largest eigenvalue {:.3e}, lambdas {lambdas:?}): log|S|+ is not \
-             finite",
-            self.eigenvalues.first().copied().unwrap_or(0.0)
-        )))
-    }
 }
 
 /// Penalized-block spectrum `Σ_k λ_k S_k = U diag(d) Uᵀ` of the stacked
@@ -2836,12 +2487,7 @@ fn penalized_block_spectrum(
             2,
             weighted_row_norm_sum,
         );
-        let (range_eigenvalues, range_eigenvectors) = robust_eigh_faer(
-            &range_block,
-            Side::Lower,
-            assembly_band,
-            "range penalty block",
-        )?;
+        let (range_eigenvalues, range_eigenvectors) = penalty_eigh(&range_block, assembly_band, "range penalty block")?;
         gram_assembly_band = Some(assembly_band);
         let mut range_order: Vec<usize> = (0..penalized_rank).collect();
         range_order.sort_by(|&i, &j| {
@@ -2899,17 +2545,6 @@ pub fn stable_reparameterizationwith_invariant(
         )));
     }
 
-    // No separate length check needed — penalties are matched against lambdas above,
-    // and the invariant's qs_base is p x p (dimension-checked by the split).
-
-    // #1074: the gam#1379 finite-ceiling on λ_k = exp(ρ_k) (clamp to 1e300 to
-    // avoid `∞·0 = NaN` when the outer optimizer drives a redundant penalty
-    // direction's log-λ past ~709) was DELETED. It masked the real defect: the
-    // optimizer drives a redundant/unidentified penalty direction off to ∞
-    // instead of that direction being detected and dropped from the model.
-    // The root fix (detect+drop the redundant penalty direction at construction)
-    // is tracked separately; λ now passes through raw.
-
     if m == 0 {
         return Ok(ReparamResult {
             s_transformed: Array2::zeros((p, p)),
@@ -2924,8 +2559,8 @@ pub fn stable_reparameterizationwith_invariant(
     }
 
     if !invariant.has_nonzero {
-        let qs = invariant.split.compose_qs();
-        let u_truncated = qs.t().dot(&invariant.split.q_null);
+        let qs = invariant.qs.clone();
+        let u_truncated = qs.t().dot(&invariant.q_null());
         // All penalties are zero — canonical_transformed = originals (no rotation needed).
         let canonical_transformed: Vec<CanonicalPenalty> = penalties.to_vec();
         return Ok(ReparamResult {
@@ -2939,9 +2574,7 @@ pub fn stable_reparameterizationwith_invariant(
         });
     }
 
-    let q_pen = array_to_faer(&invariant.split.q_pen);
-    let q_null = array_to_faer(&invariant.split.q_null);
-    let qs_base = array_to_faer(&invariant.qs_base);
+    let qs = array_to_faer(&invariant.qs);
     // Each penalty root transform is independent: R_k_block @ Q[start..end, :].
     // Run those per-penalty products in parallel, then collect in slice order so
     // all downstream accumulation stays deterministic and bit-for-bit stable with
@@ -2952,7 +2585,7 @@ pub fn stable_reparameterizationwith_invariant(
         .map(|cp| {
             let r = &cp.col_range;
             let root_faer = array_to_faer(&cp.root);
-            let q_block = qs_base.submatrix(r.start, 0, cp.block_dim(), p);
+            let q_block = qs.submatrix(r.start, 0, cp.block_dim(), p);
             let mut product = Mat::<f64>::zeros(cp.rank(), p);
             matmul(
                 product.as_mut(),
@@ -2966,94 +2599,26 @@ pub fn stable_reparameterizationwith_invariant(
         })
         .collect();
 
-    let penalized_rank = invariant.split.rank();
-
-    let spectrum = if penalized_rank > 0 {
-        // Penalized-block spectrum `Σ_k λ_k S_k = U diag(d) Uᵀ` (restricted to the
-        // λ-invariant penalized subspace).  Compute it from the SVD of the STACKED
-        // SCALED ROOTS `E = [√λ_k R_k]_k` (root rows stacked), NOT from an
-        // eigendecomposition of the assembled Gram `range_block = EᵀE`.
-        //
-        // Why (#2123): `S_k = R_kᵀ R_k`, so `Σ_k λ_k S_k = EᵀE` with
-        // `E = vstack_k(√λ_k R_k)`.  Assembling the Gram and eigendecomposing it
-        // SQUARES the condition number (`κ(EᵀE) = κ(E)²`).  When the outer optimizer
-        // drives one margin toward its null space the λ dynamic range is enormous
-        // (here `te(x,z)` with the near-linear z axis reaches `λ_ratio ≳ 1e8`), so a
-        // recessive-penalty eigenvalue `d_min ≈ λ_min·σ²` is swamped by the
-        // eigensolver's `O(ε·d_max) = O(ε·λ_max)` absolute floor — its eigenVECTOR
-        // rotates into numerical noise, the genuinely-penalized direction is lost
-        // from `e_transformed`, and the inner P-IRLS solve then fits that direction
-        // to the data (a WIGGLY β̂ with `βᵀSβ̂ ≈ 0` despite `λ → ∞`).  That silent
-        // loss-of-penalty is a discontinuous function of ρ (it flips as the noise
-        // floor crosses `d_min`), so it injects spurious cliffs into the REML/LAML
-        // objective and a false low-cost basin in the high-λ corner — which the
-        // outer optimizer then lands in for some training-row orders but not others
-        // (the row-order-dependent EDF/SE of #2123).
-        //
-        // The SVD operates on `E` directly, so `σ_min(E) = √d_min` is resolved
-        // whenever `√λ_min·σ ≳ ε·√λ_max·σ` — a λ dynamic range up to ~1e32 instead
-        // of ~1e16 — keeping the reparameterized penalty faithful across the whole ρ
-        // box and the outer objective smooth and permutation-invariant.  `EᵀE`
-        // equals the previous `range_block` bit-for-bit, so well-conditioned fits
-        // are unchanged; only the ill-conditioned corner is corrected.
-        //
-        // As before, the right singular vectors `V` (= the penalized-block rotation)
-        // are used ONLY to build `E`/`S⁺`/traces below; they are NOT applied to
-        // `q_pen` or `rs_transformed`, so `Q_s` stays λ-independent and the
-        // quasi-Newton coordinate system does not drift at eigenvalue crossings.
-        penalized_block_spectrum(&rs_transformed, lambdas, penalized_rank)?
-    } else {
-        PenalizedBlockSpectrum {
-            eigenvalues: Vec::new(),
-            rotation: Mat::<f64>::zeros(0, 0),
-            resolution: 0.0,
-        }
-    };
-
-    // Subspace-invariant penalty spectral calculus:
-    // - Penalized and null spaces are fixed by the lambda-invariant basis `qs_base`.
-    // - Runtime lambda dependence only appears in the penalized block eigenvalues.
-    // This avoids basis mixing inside the degenerate zero-eigenspace.
-    let structural_rank = penalized_rank;
-    // The floor is the spectrum's own resolution, so it carries the units of
-    // `Σ λ_k S_k`. An absolute floor (it was `1e-12·max(balanced, 1)`) is not
-    // equivariant under the λ rescaling that a change of response units
-    // induces: for an inverse-Gaussian fit in small units the optimal λ·s sits
-    // near 1e-13, every penalized eigenvalue was raised to the same absolute
-    // ridge, and the fit was crushed to edf ≈ 1.4 where the mode has edf ≈ 13.
-    let eigenvalue_floor = if penalized_rank > 0 {
-        spectrum.eigenvalue_floor(lambdas)?
-    } else {
-        0.0
-    };
-    let PenalizedBlockSpectrum {
-        eigenvalues: range_eigs_sorted,
-        rotation: range_rotation,
-        ..
-    } = spectrum;
-    let qs = compose_qs_from_split(&q_pen, &q_null, p);
+    let penalized_rank = invariant.penalized_rank;
+    // Only the eigenvalues depend on λ. The rotation enters `E`, `S⁺` and the traces below but
+    // not `Q_s`, so the coordinate system does not drift where eigenvalues cross.
+    let spectrum = floored_block_spectrum(&rs_transformed, lambdas, penalized_rank)?;
 
     // Guard against any accidental penalized/null mixing. The transformed penalty
     // roots must have negligible support on null columns by construction.
-    let leakage = assess_subspace_leakage(&qs, &rs_transformed, structural_rank, p);
+    let leakage = assess_subspace_leakage(&qs, &rs_transformed, penalized_rank, p);
     if !subspace_split_is_consistent(&leakage, invariant.null_leakage_tolerance) {
-        return Err(EstimationError::LayoutError(format!(
-            "Reparameterization subspace split is inconsistent: max null leakage {:.3e} (rel {:.3e}, worst penalty {}), max |Qp'Qn| {:.3e}",
-            leakage.max_abs_sq.sqrt(),
-            leakage.max_rel_sq.sqrt(),
-            leakage.worst_penalty,
-            leakage.max_cross_gram_abs,
-        )));
+        return Err(leakage.refusal());
     }
 
     // Truncated basis in transformed coordinates:
     //   U_⊥^(t) = Qs^T U_⊥^(orig) = Qs^T Q_n.
-    let mut u_truncated_mat = Mat::<f64>::zeros(p, q_null.ncols());
+    let mut u_truncated_mat = Mat::<f64>::zeros(p, p - penalized_rank);
     matmul(
         u_truncated_mat.as_mut(),
         Accum::Replace,
         qs.transpose(),
-        q_null.as_ref(),
+        qs.submatrix(0, penalized_rank, p, p - penalized_rank),
         1.0,
         Par::Seq,
     );
@@ -3061,61 +2626,25 @@ pub fn stable_reparameterizationwith_invariant(
     // E is represented in TRANSFORMED coordinates (beta_t).  Because the
     // penalized subspace is NOT rotated by the lambda-dependent eigenvectors
     // (to keep Q_s stable across BFGS iterations), E is no longer diagonal.
-    // Instead E = diag(√d) · U' embedded in structural_rank × p, so that
+    // Instead E = diag(√d) · U' embedded in penalized_rank × p, so that
     // E'E = U diag(d) U' = Σ λ_k S_k in the invariant penalized basis.
-    let mut e_transformed_mat = Mat::<f64>::zeros(structural_rank, p);
-    for row_idx in 0..structural_rank {
-        let safe_eigenval = range_eigs_sorted[row_idx].max(eigenvalue_floor);
-        let sqrt_eigenval = safe_eigenval.sqrt();
-        // E[row, j] = sqrt(d_row) * U'[row, j] = sqrt(d_row) * U[j, row]
+    let mut e_transformed_mat = Mat::<f64>::zeros(penalized_rank, p);
+    for (row, &value) in spectrum.eigenvalues.iter().enumerate() {
         for j in 0..penalized_rank {
-            e_transformed_mat[(row_idx, j)] = sqrt_eigenval * range_rotation[(j, row_idx)];
+            e_transformed_mat[(row, j)] = value.sqrt() * spectrum.rotation[(j, row)];
         }
     }
-
-    // Pseudo-logdet on the structural penalized block.  The null block is split
-    // out above, so there is no nullspace normalization here.  Eigenvalues the
-    // spectrum route does not resolve from zero are floored to its resolution
-    // `eigenvalue_floor` to keep the log-det finite and consistent with the
-    // floored values used to construct `e_transformed_mat` above.  This avoids spurious P-IRLS failures when the
-    // lambda dynamic range is wide (e.g. during BFGS line search probing extreme
-    // rho candidates).  Materially negative or non-finite spectra are already
-    // rejected by the strict classifier upstream; this loop re-checks the
-    // *post-shrinkage* range eigenvalues against the same floor.
-    //
-    // The same floored spectrum is used in the trace formula tr(S⁺ S_k) below,
-    // matching the rank structure embedded in `e_transformed_mat` and avoiding
-    // a 1/0 in the trace contraction when an eigenvalue was floored to 0.
-    let mut floored_eigs: Vec<f64> = Vec::with_capacity(range_eigs_sorted.len());
-    let mut log_det_sum = CompensatedSum::default();
-    for (idx, &ev) in range_eigs_sorted.iter().enumerate() {
-        if !ev.is_finite() || ev < -eigenvalue_floor {
-            return Err(EstimationError::LayoutError(format!(
-                "Penalty pseudo-logdet has a non-finite or large-negative structural eigenvalue at index {idx}: {ev:.3e}"
-            )));
-        }
-        let safe_ev = ev.max(eigenvalue_floor);
-        floored_eigs.push(safe_ev);
-        if idx < penalized_rank {
-            log_det_sum.add(safe_ev.ln());
-        }
-    }
-    let log_det = log_det_sum.value();
-    let delta = 0.0;
 
     // The det1 contractions are independent once the eigensystem is fixed.  Use
     // indexed parallel collection so the output vector preserves lambda order.
     let det1vec: Vec<f64> = (0..lambdas.len())
         .into_par_iter()
         .map(|k| {
-            // Compute tr((S+δI)⁻¹ S_k) in the range eigenbasis without ever
-            // materializing (S+δI)⁻¹ or S_k.
             let trace = trace_root_penalty_in_orthogonal_basis(
                 &rs_transformed[k],
                 penalized_rank,
-                &range_rotation,
-                &floored_eigs,
-                delta,
+                &spectrum.rotation,
+                &spectrum.eigenvalues,
             );
             lambdas[k] * trace
         })
@@ -3141,94 +2670,41 @@ pub fn stable_reparameterizationwith_invariant(
         Par::Seq,
     );
 
-    {
-        // `s_truncated = EᵀE` is exactly zero on the declared null coordinates:
-        // every row of `E` is a penalty root already restricted to the penalized
-        // range. What binary64 leaves there is the Gram's own formation — entry
-        // `(i, j)` is an `e_rows`-term inner product of two columns of `E`, so it
-        // lies within `γ_{e_rows}·Σ_r |E_ri·E_rj|` of the exact zero (Higham,
-        // *ASNA* 2nd ed., §3.1), and Cauchy-Schwarz bounds that magnitude sum by
-        // `‖e_i‖·‖e_j‖ ≤ ‖E‖_F²`. The band therefore scales with the penalty's own
-        // magnitude, which a fixed number cannot: at `λ ~ 1e12` the roots carry
-        // `√λ` and a leakage of `1e-9` is rounding, while at unit scale the same
-        // number is a penalty acting on a coordinate declared null.
-        let e_rows = e_transformed_mat.nrows();
-        let mut e_frobenius_squared = 0.0_f64;
-        for r in 0..e_rows {
-            for c in 0..p {
-                let entry = e_transformed_mat[(r, c)];
-                e_frobenius_squared += entry * entry;
-            }
-        }
-        let leakage_band = gam_linalg::roundoff::accumulation_band(e_rows, e_frobenius_squared);
-        let mut max_null_diag = 0.0_f64;
-        let mut max_null_offdiag = 0.0_f64;
-        for i in structural_rank..p {
-            max_null_diag = max_null_diag.max(s_truncated[(i, i)].abs());
-            for j in 0..p {
-                if i != j {
-                    max_null_offdiag = max_null_offdiag.max(s_truncated[(i, j)].abs());
-                }
-            }
-        }
-        if max_null_diag > leakage_band || max_null_offdiag > leakage_band {
-            return Err(EstimationError::InvalidInput(format!(
-                "null-space leakage in transformed penalty: max_null_diag={max_null_diag:.3e}, \
-                 max_null_offdiag={max_null_offdiag:.3e}, Gram formation band {leakage_band:.3e}"
-            )));
-        }
-    }
-
-    let qs_array = mat_to_array(&qs);
     let canonical_transformed: Vec<CanonicalPenalty> = rs_transformed
         .par_iter()
         .map(|r| CanonicalPenalty::from_dense_root(mat_to_array(r), p))
         .collect();
     Ok(ReparamResult {
         s_transformed: mat_to_array(&s_truncated),
-        log_det,
+        log_det: spectrum.log_det,
         det1: Array1::from(det1vec),
-        qs: qs_array,
+        qs: invariant.qs.clone(),
         canonical_transformed,
         e_transformed: mat_to_array(&e_transformed_mat),
         u_truncated: mat_to_array(&u_truncated_mat),
     })
 }
 
-/// Minimal engine layout descriptor that avoids domain-specific layout coupling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EngineDims {
-    pub p: usize,
-    pub k: usize,
-}
-
-impl EngineDims {
-    pub fn new(p: usize, k: usize) -> Self {
-        Self { p, k }
-    }
-}
-
-/// Engine-facing stable reparameterization API using only `(p, k)`.
+/// Stable reparameterization of block-local canonical penalties on `p` coefficients.
 ///
 /// When `cached_invariant` is `Some`, reuses the precomputed eigendecomposition
 /// (the hot path inside the REML loop). When `None`, computes the invariant on
 /// the fly (the post-REML refit path).
-/// Stable reparameterization from block-local canonical penalties.
 pub fn stable_reparameterization_engine_canonical(
     penalties: &[CanonicalPenalty],
     lambdas: &[f64],
-    dims: EngineDims,
+    p: usize,
     cached_invariant: Option<&ReparamInvariant>,
 ) -> Result<ReparamResult, EstimationError> {
     let owned;
     let invariant = match cached_invariant {
         Some(inv) => inv,
         None => {
-            owned = precompute_reparam_invariant_from_canonical(penalties, dims.p)?;
+            owned = precompute_reparam_invariant_from_canonical(penalties, p)?;
             &owned
         }
     };
-    stable_reparameterizationwith_invariant(penalties, lambdas, dims.p, invariant)
+    stable_reparameterizationwith_invariant(penalties, lambdas, p, invariant)
 }
 
 /// Stable reparameterization expressed in the ORIGINAL coefficient frame
@@ -3254,18 +2730,17 @@ pub fn stable_reparameterization_engine_canonical(
 pub fn stable_reparameterization_original_frame(
     penalties: &[CanonicalPenalty],
     lambdas: &[f64],
-    dims: EngineDims,
+    p: usize,
     cached_invariant: Option<&ReparamInvariant>,
 ) -> Result<ReparamResult, EstimationError> {
     let owned;
     let invariant = match cached_invariant {
         Some(inv) => inv,
         None => {
-            owned = precompute_reparam_invariant_from_canonical(penalties, dims.p)?;
+            owned = precompute_reparam_invariant_from_canonical(penalties, p)?;
             &owned
         }
     };
-    let p = dims.p;
     let blocks = match invariant.blocks.as_ref() {
         Some(blocks) if invariant.has_nonzero && lambdas.len() == penalties.len() => blocks,
         _ => {
@@ -3287,7 +2762,7 @@ pub fn stable_reparameterization_original_frame(
     };
     let mut det1 = Array1::<f64>::zeros(penalties.len());
     let mut log_det = CompensatedSum::default();
-    let penalized_rank = invariant.split.rank();
+    let penalized_rank = invariant.penalized_rank;
     let mut s_original = Array2::<f64>::zeros((p, p));
     let mut e_original = Array2::<f64>::zeros((penalized_rank, p));
     let mut row_offset = 0usize;
@@ -3331,13 +2806,7 @@ pub fn stable_reparameterization_original_frame(
         }
     }
     if !subspace_split_is_consistent(&leakage, invariant.null_leakage_tolerance) {
-        return Err(EstimationError::LayoutError(format!(
-            "Reparameterization subspace split is inconsistent: max null leakage {:.3e} (rel {:.3e}, worst penalty {}), max |Qp'Qn| {:.3e}",
-            leakage.max_abs_sq.sqrt(),
-            leakage.max_rel_sq.sqrt(),
-            leakage.worst_penalty,
-            leakage.max_cross_gram_abs,
-        )));
+        return Err(leakage.refusal());
     }
 
     Ok(ReparamResult {
@@ -3347,7 +2816,7 @@ pub fn stable_reparameterization_original_frame(
         qs: Array2::eye(p),
         canonical_transformed: penalties.to_vec(),
         e_transformed: e_original,
-        u_truncated: invariant.split.q_null.clone(),
+        u_truncated: invariant.q_null().to_owned(),
     })
 }
 
@@ -3393,19 +2862,48 @@ struct BlockOriginalFrame {
     cross_gram_abs: f64,
 }
 
-/// Floor a λ-weighted penalized eigenvalue at its spectrum's resolution,
-/// refusing a non-finite or materially negative one.
-fn floor_penalized_eigenvalue(
-    value: f64,
-    index: usize,
-    eigenvalue_floor: f64,
-) -> Result<f64, EstimationError> {
-    if !value.is_finite() || value < -eigenvalue_floor {
+/// The spectrum of [`penalized_block_spectrum`] with every eigenvalue held at the route's
+/// resolution, and the log-determinant of the result. `E`, `log|S|₊` and `tr(S⁺S_k)` all read
+/// these values, so they describe one penalty.
+///
+/// The resolution carries the units of `Σ λ_k S_k`. A fixed ridge would not follow a change of
+/// response units: for a response in small units every eigenvalue can lie below it.
+struct FlooredSpectrum {
+    eigenvalues: Vec<f64>,
+    rotation: Mat<f64>,
+    log_det: f64,
+}
+
+fn floored_block_spectrum(
+    roots: &[Mat<f64>],
+    lambdas: &[f64],
+    penalized_rank: usize,
+) -> Result<FlooredSpectrum, EstimationError> {
+    if penalized_rank == 0 {
+        return Ok(FlooredSpectrum { eigenvalues: Vec::new(), rotation: Mat::new(), log_det: 0.0 });
+    }
+    let PenalizedBlockSpectrum { mut eigenvalues, rotation, resolution } =
+        penalized_block_spectrum(roots, lambdas, penalized_rank)?;
+    // Every λ of the block at zero leaves nothing to resolve: log|S|₊ is −∞ there.
+    if !(resolution.is_finite() && resolution > 0.0) {
         return Err(EstimationError::LayoutError(format!(
-            "Penalty pseudo-logdet has a non-finite or large-negative structural eigenvalue at index {index}: {value:.3e}"
+            "the lambda-weighted penalty vanishes on its structurally penalized subspace or \
+             is non-finite (largest eigenvalue {:.3e}, lambdas {lambdas:?}): log|S|+ is not \
+             finite",
+            eigenvalues.first().copied().unwrap_or(0.0)
         )));
     }
-    Ok(value.max(eigenvalue_floor))
+    let mut log_det = CompensatedSum::default();
+    for (index, value) in eigenvalues.iter_mut().enumerate() {
+        if !value.is_finite() || *value < -resolution {
+            return Err(EstimationError::LayoutError(format!(
+                "Penalty pseudo-logdet has a non-finite or large-negative structural eigenvalue at index {index}: {value:.3e}"
+            )));
+        }
+        *value = value.max(resolution);
+        log_det.add(value.ln());
+    }
+    Ok(FlooredSpectrum { eigenvalues, rotation, log_det: log_det.value() })
 }
 
 fn block_original_frame(
@@ -3521,26 +3019,17 @@ fn block_original_frame(
     let cross_gram_abs = mat_max_abs_element(cross_gram.as_ref());
 
     let member_lambdas: Vec<f64> = members.iter().map(|&k| lambdas[k]).collect();
-    let (eigenvalues, rotation, eigenvalue_floor) = if pen_rank > 0 {
-        let spectrum = penalized_block_spectrum(&rs_local, &member_lambdas, pen_rank)?;
-        let floor = spectrum.eigenvalue_floor(&member_lambdas)?;
-        (spectrum.eigenvalues, spectrum.rotation, floor)
-    } else {
-        (Vec::new(), Mat::<f64>::zeros(0, 0), 0.0)
-    };
-    let mut floored = Vec::with_capacity(pen_rank);
-    let mut log_det = CompensatedSum::default();
-    for (index, &value) in eigenvalues.iter().enumerate() {
-        let value = floor_penalized_eigenvalue(value, index, eigenvalue_floor)?;
-        log_det.add(value.ln());
-        floored.push(value);
-    }
+    let spectrum = floored_block_spectrum(&rs_local, &member_lambdas, pen_rank)?;
     let det1 = members
         .iter()
         .zip(rs_local.iter())
         .map(|(&k, root)| {
-            let trace =
-                trace_root_penalty_in_orthogonal_basis(root, pen_rank, &rotation, &floored, 0.0);
+            let trace = trace_root_penalty_in_orthogonal_basis(
+                root,
+                pen_rank,
+                &spectrum.rotation,
+                &spectrum.eigenvalues,
+            );
             (k, lambdas[k] * trace)
         })
         .collect();
@@ -3549,12 +3038,12 @@ fn block_original_frame(
     matmul(
         e_local.as_mut(),
         Accum::Replace,
-        rotation.transpose(),
+        spectrum.rotation.transpose(),
         q_pen.transpose(),
         1.0,
         Par::Seq,
     );
-    for (row, &value) in floored.iter().enumerate() {
+    for (row, &value) in spectrum.eigenvalues.iter().enumerate() {
         let scale = value.sqrt();
         for col in 0..block_dim {
             e_local[(row, col)] *= scale;
@@ -3562,7 +3051,7 @@ fn block_original_frame(
     }
     Ok(BlockOriginalFrame {
         root: BlockOriginalRoot::Dense(mat_to_array(&e_local)),
-        log_det: log_det.value(),
+        log_det: spectrum.log_det,
         det1,
         null_leakage,
         cross_gram_abs,
@@ -3801,11 +3290,11 @@ mod tests {
         let invariant = super::precompute_reparam_invariant_from_canonical(&penalties, p)
             .expect("reparam invariant");
         assert_eq!(
-            invariant.split.q_pen.ncols(),
+            invariant.penalized_rank,
             balanced,
             "the split's penalized subspace has the balanced structural rank"
         );
-        assert_eq!(invariant.split.q_null.ncols(), 0);
+        assert_eq!(invariant.q_null().ncols(), 0);
     }
 
     /// pyGAM audit speed F1: the PIRLS cache budgets its entries by
@@ -3848,7 +3337,7 @@ mod tests {
     }
 
     use super::{
-        CanonicalPenalty, EngineDims, SubspaceLeakageMetrics,
+        CanonicalPenalty, SubspaceLeakageMetrics,
         assess_subspace_leakage, classify_eigenvalues_strict,
         precompute_reparam_invariant_from_canonical, report_penalty_pair_redundancy,
         stable_reparameterization_original_frame, stable_reparameterizationwith_invariant,
@@ -3967,8 +3456,8 @@ mod tests {
         let penalties = vec![penalty];
         let invariant =
             precompute_reparam_invariant_from_canonical(&penalties, p).expect("invariant");
-        assert_eq!(invariant.split.q_pen.ncols(), structural);
-        assert_eq!(invariant.split.q_null.ncols(), 1);
+        assert_eq!(invariant.penalized_rank, structural);
+        assert_eq!(invariant.q_null().ncols(), 1);
         // `(1+γ)(√(2·band) + γ)²` with `band ≈ (p + γ-depth)·ε`: of order
         // 1e-14, where the old admission floor was `p·1e-8 = 8e-8`.
         assert!(
@@ -4054,8 +3543,8 @@ mod tests {
         assert_eq!(structural, 2 * sigma.len());
         let invariant =
             precompute_reparam_invariant_from_canonical(&penalties, p).expect("invariant");
-        assert_eq!(invariant.split.q_pen.ncols(), structural);
-        assert_eq!(invariant.split.q_null.ncols(), p - structural);
+        assert_eq!(invariant.penalized_rank, structural);
+        assert_eq!(invariant.q_null().ncols(), p - structural);
         let blocks = invariant.blocks.as_ref().expect("non-overlapping blocks");
         assert_eq!(blocks.len(), 2);
         assert!(blocks[0].diagonal_pen_cols.is_none());
@@ -4065,7 +3554,7 @@ mod tests {
         stable_reparameterization_original_frame(
             &penalties,
             &[1.0, 1.0],
-            EngineDims::new(p, penalties.len()),
+            p,
             Some(&invariant),
         )
         .expect("original-frame reparameterization");
@@ -4082,7 +3571,7 @@ mod tests {
         let rep = stable_reparameterizationwith_invariant(&canonical, &lambdas, p, &inv)
             .expect("stable reparam");
 
-        let expected = rep.qs.t().dot(&inv.split.q_null);
+        let expected = rep.qs.t().dot(&inv.q_null());
         let diff = &rep.u_truncated - &expected;
         let max_abs = inf_norm(diff.iter().copied());
         assert!(
@@ -4200,7 +3689,7 @@ mod tests {
                         stable_reparameterization_original_frame(
                             &penalties,
                             lambdas,
-                            EngineDims::new(p, penalties.len()),
+                            p,
                             Some(&invariant),
                         )
                     } else {
@@ -4490,7 +3979,7 @@ mod tests {
         let assembly_band =
             gam_linalg::roundoff::weighted_gram_assembly_band(rows, 2, weighted_row_norm_sum);
         let (eigenvalues, _) =
-            super::robust_eigh_faer(&gram, faer::Side::Lower, assembly_band, "range penalty block")
+            super::penalty_eigh(&gram, assembly_band, "range penalty block")
                 .expect("formation roundoff of a PSD Gram is admitted at its own band");
         assert_eq!(
             eigenvalues.iter().filter(|&&value| value == 0.0).count(),
@@ -4509,12 +3998,7 @@ mod tests {
                 indefinite[(a, b)] -= depth * unit * unit;
             }
         }
-        match super::robust_eigh_faer(
-            &indefinite,
-            faer::Side::Lower,
-            assembly_band,
-            "range penalty block",
-        ) {
+        match super::penalty_eigh(&indefinite, assembly_band, "range penalty block") {
             Err(EstimationError::PenaltySpectrumIndefinite { value, .. }) => {
                 assert!(value < -band, "refused eigenvalue {value:e} lies below -{band:e}");
             }

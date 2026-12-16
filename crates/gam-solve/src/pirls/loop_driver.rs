@@ -998,7 +998,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let link_function = config.link_function();
 
     use gam_terms::construction::{
-        EngineDims, stable_reparameterization_engine_canonical,
+        stable_reparameterization_engine_canonical,
         stable_reparameterization_original_frame,
     };
 
@@ -1082,7 +1082,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         Some(stable_reparameterization_engine_canonical(
             penalty.canonical_penalties,
             lambdas_slice,
-            EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
+            penalty.p,
             penalty.reparam_invariant,
         )?)
     } else {
@@ -1096,7 +1096,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         Some(stable_reparameterization_original_frame(
             penalty.canonical_penalties,
             lambdas_slice,
-            EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
+            penalty.p,
             penalty.reparam_invariant,
         )?)
     } else {
