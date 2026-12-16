@@ -1762,6 +1762,98 @@ pub fn select_thin_plate_knots(
     Ok(knots)
 }
 
+/// The squared distance of every row to the nearest selected row, for a farthest-point
+/// selection. One pass over the rows adds selected rows and finds the largest distance.
+struct NearestSelected {
+    /// The coordinates one after the other, each over all rows.
+    coordinates: Vec<f64>,
+    /// Minus infinity for a row that can no longer be selected.
+    distance2: Vec<f64>,
+    /// The largest distance in each block of rows.
+    block_largest: Vec<f64>,
+}
+
+impl NearestSelected {
+    /// Rows whose distances are worked on at a time, in the first-level cache.
+    const BLOCK: usize = 2048;
+    /// Blocks worth waking another worker for.
+    const BLOCKS_PER_TASK: usize = 8;
+
+    fn new(data: ArrayView2<f64>) -> Self {
+        Self {
+            coordinates: data.t().iter().copied().collect(),
+            distance2: vec![f64::INFINITY; data.nrows()],
+            block_largest: Vec::new(),
+        }
+    }
+
+    /// Take `rows` out of the selection for good.
+    fn retire(&mut self, rows: &[usize]) {
+        for &row in rows {
+            self.distance2[row] = f64::NEG_INFINITY;
+        }
+    }
+
+    /// Measure from the rows `centers` too, and find the largest distances.
+    fn add(&mut self, centers: &[usize]) {
+        let rows = self.distance2.len();
+        let coordinates = &self.coordinates;
+        self.distance2
+            .par_chunks_mut(Self::BLOCK)
+            .with_min_len(Self::BLOCKS_PER_TASK)
+            .enumerate()
+            .map(|(block, nearest)| {
+                let start = block * Self::BLOCK;
+                let mut distance2 = [0.0; Self::BLOCK];
+                let distance2 = &mut distance2[..nearest.len()];
+                for &center in centers {
+                    distance2.fill(0.0);
+                    for axis in coordinates.chunks_exact(rows) {
+                        let origin = axis[center];
+                        for (sum, &value) in distance2.iter_mut().zip(&axis[start..]) {
+                            let delta = value - origin;
+                            *sum += delta * delta;
+                        }
+                    }
+                    for (least, &distance) in nearest.iter_mut().zip(distance2.iter()) {
+                        *least = if distance < *least { distance } else { *least };
+                    }
+                }
+                largest_of(nearest)
+            })
+            .collect_into_vec(&mut self.block_largest);
+    }
+
+    /// The largest distance, minus infinity once every row is retired.
+    fn largest(&self) -> f64 {
+        largest_of(&self.block_largest)
+    }
+
+    /// The rows at a distance of `floor` or more, in ascending order.
+    fn rows_from(&self, floor: f64) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for (block, nearest) in self.distance2.chunks(Self::BLOCK).enumerate() {
+            if self.block_largest[block] >= floor {
+                let start = block * Self::BLOCK;
+                rows.extend((0..nearest.len()).filter(|&i| nearest[i] >= floor).map(|i| start + i));
+            }
+        }
+        rows
+    }
+}
+
+/// The largest of `values`, none of them NaN, in lanes the compiler can vectorize.
+fn largest_of(values: &[f64]) -> f64 {
+    let (blocks, rest) = values.as_chunks::<8>();
+    let mut lanes = [f64::NEG_INFINITY; 8];
+    for block in blocks {
+        for (lane, &value) in lanes.iter_mut().zip(block) {
+            *lane = if value > *lane { value } else { *lane };
+        }
+    }
+    lanes.iter().chain(rest).copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
 /// [`select_thin_plate_knots`] as the row indices it selects, paired with the
 /// number of `O(n·d + n log n)` support-distance profiles the shared tie-break
 /// actually built getting there.
@@ -1882,15 +1974,18 @@ fn select_thin_plate_knot_rows(
         }
         distance2
     };
+    let place_cmp = |i: usize, j: usize| {
+        (0..d)
+            .map(|c| data[[i, c]].total_cmp(&data[[j, c]]))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
     // Reduce an already-`O(1)`-tied candidate list to the rows attaining the
     // lexicographically least sorted support-distance profile. The `O(n log n)`
-    // key is built once per candidate and serves both the choice and the class
-    // filter; a lone candidate — the common case, and every case on data without
-    // an exact symmetry — builds none at all. See
-    // [`crate::basis::invariant_tie_break`] for why this is the same total
-    // preorder the two-profile comparator scan applied.
+    // key is built once per distinct place among several, and not at all on data
+    // without an exact symmetry (see [`crate::basis::invariant_tie_break`]).
     let resolve_profile_tie = |tied: &[usize], builds: &mut usize| -> Vec<usize> {
-        resolve_sorted_profile_tie(n, tied, &pair_dist2, &mut |built: usize| *builds += built)
+        resolve_sorted_profile_tie(n, tied, &place_cmp, &pair_dist2, &mut |built: usize| *builds += built)
     };
 
     let distinct_orbit = |candidates: &[usize], already_selected: &[usize]| -> Vec<usize> {
@@ -1984,34 +2079,14 @@ fn select_thin_plate_knot_rows(
         .collect();
 
     let mut selected = Vec::with_capacity(num_knots);
-    let mut chosen = vec![false; n];
-    let mut min_dist2 = vec![f64::INFINITY; n];
-
-    for &i in &seed_class {
-        chosen[i] = true;
-    }
     selected.extend(seed_orbit.iter().copied());
-
-    min_dist2.par_iter_mut().enumerate().for_each(|(i, slot)| {
-        *slot = seed_orbit
-            .iter()
-            .map(|&center| {
-                let mut d2 = 0.0;
-                for c in 0..d {
-                    let delta = data[[i, c]] - data[[center, c]];
-                    d2 += delta * delta;
-                }
-                d2
-            })
-            .fold(f64::INFINITY, f64::min);
-    });
-    for &i in &seed_class {
-        min_dist2[i] = 0.0;
-    }
+    let mut nearest = NearestSelected::new(data);
+    nearest.retire(&seed_class);
+    nearest.add(&seed_orbit);
 
     while selected.len() < num_knots {
         // Maximin: take the larger min-distance to the chosen set. Exact
-        // `min_dist2` ties — common on regular grids and, under a generic
+        // ties in it — common on regular grids and, under a generic
         // rotation, wherever round-off perturbs two near-equidistant candidates —
         // are resolved by a rotation-invariant key first (the larger distance to
         // the centroid, which spreads knots outward and is a pure function of the
@@ -2020,21 +2095,13 @@ fn select_thin_plate_knot_rows(
         // use `tie_tol` (not exact equality) so sub-ulp coordinate perturbation
         // can never decide the selection; this keeps the knot SET invariant under
         // both rigid rotation and row permutation of the data.
-        let max_val = min_dist2
-            .par_iter()
-            .enumerate()
-            .filter(|(i, _)| !chosen[*i])
-            .map(|(_, &cand)| cand)
-            .reduce(|| f64::NEG_INFINITY, f64::max);
+        let max_val = nearest.largest();
         if !max_val.is_finite() {
             break;
         }
         // Candidates within round-off tolerance of the maximin extremum, in
-        // canonical (ascending) row order (parallel collect is index-ordered).
-        let mut candidates: Vec<usize> = (0..n)
-            .into_par_iter()
-            .filter(|&i| !chosen[i] && min_dist2[i] >= max_val - tie_tol)
-            .collect();
+        // canonical (ascending) row order.
+        let mut candidates = nearest.rows_from(max_val - tie_tol);
         if candidates.is_empty() {
             break;
         }
@@ -2059,30 +2126,9 @@ fn select_thin_plate_knot_rows(
             .into_iter()
             .take(remaining)
             .collect();
-        for &i in &candidates {
-            chosen[i] = true;
-            min_dist2[i] = 0.0;
-        }
-        if orbit.is_empty() {
-            continue;
-        }
-        selected.extend(orbit.iter().copied());
-
-        min_dist2.par_iter_mut().enumerate().for_each(|(i, slot)| {
-            if chosen[i] {
-                return;
-            }
-            for &center in &orbit {
-                let mut d2 = 0.0;
-                for c in 0..d {
-                    let delta = data[[i, c]] - data[[center, c]];
-                    d2 += delta * delta;
-                }
-                if d2 < *slot {
-                    *slot = d2;
-                }
-            }
-        });
+        nearest.retire(&candidates);
+        nearest.add(&orbit);
+        selected.extend(orbit);
     }
 
     // A request for more knots than the data has geometrically distinct points
@@ -2812,11 +2858,7 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
 
     // 7) Apply the Frobenius normalization chain rule. The build path divides
     //    by c(ψ)=||S_raw(ψ)||_F before applying the identifiability transform.
-    //    Therefore:
-    //      S_norm'  = S_raw'/c - c' S_raw/c²
-    //      S_norm'' = S_raw''/c - 2c' S_raw'/c²
-    //                  + (2(c')²/c³ - c''/c²) S_raw,
-    //    exactly as implemented by `normalize_penaltywith_psi_derivatives`.
+    //    The rule is `normalize_penaltywith_psi_derivatives`'s.
     let (_, s_norm_psi, s_norm_pp, _c) =
         normalize_penaltywith_psi_derivatives(&s_raw, &s_raw_psi, &s_raw_pp);
 
@@ -3417,8 +3459,45 @@ pub(crate) fn clamped_knot_vector_from_internal_positions(
 
 #[cfg(test)]
 mod knot_selection_tie_break_cost_tests {
-    use super::{select_thin_plate_knot_rows, select_thin_plate_knots};
+    use super::{NearestSelected, select_thin_plate_knot_rows, select_thin_plate_knots};
     use ndarray::Array2;
+
+    /// The distances, the largest of them and the rows near it are those of a scan over all
+    /// rows, at row counts on both sides of a block's edge.
+    #[test]
+    fn nearest_selected_matches_a_scan_of_all_rows() {
+        for n in [5, NearestSelected::BLOCK, 2 * NearestSelected::BLOCK + 3] {
+            let data =
+                Array2::from_shape_fn((n, 2), |(i, c)| (0.7 * ((i + 1) * (c + 2)) as f64).sin());
+            let centers = [0, n / 2, n - 1];
+            let mut nearest = NearestSelected::new(data.view());
+            nearest.retire(&centers);
+            nearest.add(&centers[..1]);
+            nearest.add(&centers[1..]);
+
+            let distance2 = |i: usize, center: usize| {
+                let (x, y) = (
+                    data[[i, 0]] - data[[center, 0]],
+                    data[[i, 1]] - data[[center, 1]],
+                );
+                x * x + y * y
+            };
+            let expected: Vec<f64> = (0..n)
+                .map(|i| match centers.contains(&i) {
+                    true => f64::NEG_INFINITY,
+                    false => centers
+                        .iter()
+                        .map(|&center| distance2(i, center))
+                        .fold(f64::INFINITY, f64::min),
+                })
+                .collect();
+            let largest = expected.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            assert_eq!(nearest.distance2, expected, "{n} rows");
+            assert_eq!(nearest.largest(), largest, "{n} rows");
+            let near: Vec<usize> = (0..n).filter(|&i| expected[i] >= 0.5 * largest).collect();
+            assert_eq!(nearest.rows_from(0.5 * largest), near, "{n} rows");
+        }
+    }
 
     /// The knot rows the production selector picks, together with the number of
     /// `O(n·d + n log n)` support-distance profiles the shared invariant
@@ -3537,6 +3616,17 @@ mod knot_selection_tie_break_cost_tests {
             chosen.profile_builds > 0,
             "the four-corner orbit is only provable through the invariant profile key"
         );
+    }
+
+    /// More knots than distinct points: each point once, and then the selection ends.
+    #[test]
+    fn more_knots_than_distinct_points_select_each_point_once() {
+        let points = [[0.0, 0.0], [3.0, 0.5], [1.0, 2.0], [-2.0, 1.0]];
+        let data = Array2::from_shape_fn((40, 2), |(row, col)| points[row % 4][col]);
+        let chosen = select_with_profile_count(&data, 10);
+        let mut selected: Vec<usize> = chosen.rows.iter().map(|row| row % 4).collect();
+        selected.sort_unstable();
+        assert_eq!(selected, [0, 1, 2, 3]);
     }
 
     /// The public `Array2` surface must be exactly the rows the observer-carrying

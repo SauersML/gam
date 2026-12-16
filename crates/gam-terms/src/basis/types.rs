@@ -2075,38 +2075,6 @@ impl ConstructiveQuadratic {
         self.structural_null_frame.as_ref()
     }
 
-    /// The declared frame restricted to the coefficient block `[lo, hi)`,
-    /// or `None` when no frame is declared or the frame has support outside
-    /// the block (in which case the block does not own the null space and a
-    /// consumer must fall back to measuring).
-    pub(crate) fn structural_null_frame_block(&self, lo: usize, hi: usize) -> Option<Array2<f64>> {
-        let frame = self.structural_null_frame.as_ref()?;
-        if lo >= hi || hi > frame.nrows() {
-            return None;
-        }
-        let outside = frame
-            .rows()
-            .into_iter()
-            .enumerate()
-            .filter(|(row, _)| *row < lo || *row >= hi)
-            .flat_map(|(_, row)| row.to_vec())
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        // A declared frame's columns are unit vectors orthogonalized in binary64,
-        // so a coordinate outside the block is rounding only up to the residual
-        // that orthogonalization leaves on a unit vector. Above it, the frame
-        // genuinely has support the block does not own.
-        let support_band = gam_math::roundoff::gram_schmidt_residual_band(
-            gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-            frame.ncols(),
-            frame.nrows(),
-            1.0,
-        );
-        if outside > support_band {
-            return None;
-        }
-        Some(frame.slice(s![lo..hi, ..]).to_owned())
-    }
-
     /// Checked bridge for legacy dense factories that already produce a PSD
     /// function quadratic but do not yet expose their native energy factor.
     ///
@@ -2212,6 +2180,10 @@ impl ConstructiveQuadratic {
 
     /// Sum PSD quadratics by vertically concatenating their energy factors.
     pub fn sum(terms: &[Self], context: &str) -> Result<Self, BasisError> {
+        // A sum of one keeps its declared null frame.
+        if let [only] = terms {
+            return Ok(only.clone());
+        }
         let coefficient_dim = terms.first().map(|term| term.factor.ncols()).unwrap_or(0);
         if terms
             .iter()

@@ -785,6 +785,16 @@ fn sparse_product(x: &SparseColMat<usize, f64>, transform: &Array2<f64>) -> Arra
     product
 }
 
+/// `X·T` as a dense matrix that keeps `X` and `T` beside it, so that a solver
+/// that works through them never pays for the fill.
+fn sparse_product_design(
+    x: &gam_linalg::matrix::SparseDesignMatrix,
+    transform: &Array2<f64>,
+) -> gam_linalg::matrix::DenseDesignMatrix {
+    let product = sparse_product(x, transform);
+    gam_linalg::matrix::DenseDesignMatrix::from_sparse_product(product, x, transform)
+}
+
 /// The design `X·T`: a matrix while `n × p` numbers fit the memory ceiling, an
 /// operator over `X` above it.
 pub(crate) fn charted_design(
@@ -794,13 +804,12 @@ pub(crate) fn charted_design(
     if auto_streaming_chunk_size_for_dense(design.nrows(), transform.ncols()).is_some() {
         return lazy_charted_design(design, transform);
     }
-    let product = match &design {
-        DesignMatrix::Sparse(sparse) => sparse_product(sparse, transform),
-        DesignMatrix::Dense(dense) => fast_ab(&dense.to_dense(), transform),
-    };
-    Ok(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(product),
-    ))
+    Ok(DesignMatrix::Dense(match &design {
+        DesignMatrix::Sparse(sparse) => sparse_product_design(sparse, transform),
+        DesignMatrix::Dense(dense) => {
+            gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(&dense.to_dense(), transform))
+        }
+    }))
 }
 
 /// The design `X·T` as an operator over `X`.
@@ -873,12 +882,12 @@ impl BandedRowsDesign {
         if auto_streaming_chunk_size_for_dense(self.nrows(), self.ncols()).is_some() {
             return DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(self)));
         }
-        let sparse = self.rows.sparse(self.data.view());
+        let sparse = gam_linalg::matrix::SparseDesignMatrix::new(
+            self.rows.sparse(self.data.view()),
+        );
         match &self.transform {
-            None => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(sparse)),
-            Some(transform) => DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                sparse_product(&sparse, transform),
-            )),
+            None => DesignMatrix::Sparse(sparse),
+            Some(transform) => DesignMatrix::Dense(sparse_product_design(&sparse, transform)),
         }
     }
 

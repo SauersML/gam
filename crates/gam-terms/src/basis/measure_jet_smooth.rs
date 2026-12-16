@@ -124,7 +124,6 @@ use super::{
     BasisMetadata, CenterStrategy, ConstructiveQuadratic, PenaltyCandidate, PenaltySource,
     filter_penalty_candidates, normalize_penalty, normalize_penalty_cross_psi_derivative,
     normalize_penaltywith_psi_derivatives, select_centers_by_strategy, stable_euclidean_norm,
-    trace_of_product,
 };
 
 /// Truncation radius of the Gaussian profile in units of the scale ε: weights
@@ -3312,20 +3311,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     let mut crosses: Vec<Vec<Array2<f64>>> = (0..pairs.len()).map(|_| Vec::new()).collect();
     for candidate in &raw {
         let s_raw = &candidate.value;
-        // ONE Frobenius scale per candidate, fixed up front from `s_raw`
-        // alone: c anchors the value and every derivative of this candidate.
-        // `normalize_penaltywith_psi_derivatives` recomputes the identical c
-        // per coordinate (same trace_of_product + sqrt on the same `s_raw`),
-        // and its degenerate convention is mirrored here: ‖S‖_F = 0 (or
-        // non-finite) reports scale 1.0 — the value passes through unscaled,
-        // and the cross helper receives that same 1.0, never a collapsed
-        // near-zero scale.
-        let fro = trace_of_product(s_raw, s_raw).sqrt();
-        let c = if fro.is_finite() && fro > 0.0 {
-            fro
-        } else {
-            1.0
-        };
         for coord in 0..n_coords {
             let (_, s_first, s_second, _) = normalize_penaltywith_psi_derivatives(
                 s_raw,
@@ -3341,7 +3326,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
                 &candidate.first[a],
                 &candidate.first[b],
                 &candidate.cross[pair_idx],
-                c,
             );
             crosses[pair_idx].push(cross_raw_mat);
         }

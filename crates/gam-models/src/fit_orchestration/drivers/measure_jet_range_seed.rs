@@ -869,7 +869,7 @@ mod range_screen_tests {
                     (last - middle) - (middle - first),
                     bent(&jets[..=16], true) + bent(&jets[16..], false),
                     half * half * (1.0 + jets[16].2.abs()),
-                    1e-2,
+                    3e-3,
                 ),
             ] {
                 let gap = (integral - change).abs() / size;
