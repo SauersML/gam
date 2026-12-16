@@ -1661,6 +1661,10 @@ impl ExactNewtonJointHessianWorkspace for BinomialMeanWiggleHessianWorkspace {
         }
     }
 
+    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(gam_problem::HyperOperator::to_dense(self.hessian_operator.as_ref())))
+    }
+
     fn hessian_matvec_available(&self) -> bool {
         true
     }
