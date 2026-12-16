@@ -1522,9 +1522,8 @@ impl BernoulliMarginalSlopeFamily {
         if !row_ctx.intercept.is_finite() {
             return Err(format!("empirical flex row {row}: the intercept is not finite"));
         }
-        let coefficients = |beta: Option<&'_ Array1<f64>>| -> Vec<f64> {
-            beta.map_or_else(Vec::new, Array1::to_vec)
-        };
+        let coefficients =
+            |beta: Option<&Array1<f64>>| beta.map_or_else(Vec::new, |beta| beta.to_vec());
         let (beta_h, beta_w) = (coefficients(beta_h), coefficients(beta_w));
         let lowered = EmpiricalFlexRow::new(EmpiricalFlexRowInput {
             score_warp: self.score_warp.as_ref(),

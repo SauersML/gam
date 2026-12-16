@@ -2,7 +2,7 @@ use super::cell_moment_assembly::{
     BernoulliInterceptSolveStats, fill_link_basis_cell_coeff_gradient,
     fill_link_basis_cell_coeff_jet, fill_score_basis_cell_coeff_jet,
 };
-use super::calibration_cells::{CalibrationCell, sorted_active_primaries};
+use super::calibration_cells::sorted_active_primaries;
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::flex_row_program::{
@@ -2146,32 +2146,6 @@ impl BernoulliMarginalSlopeFamily {
         out
     }
 
-    pub(super) fn batched_directional_derivative_chunk_rows(
-        n: usize,
-        n_dirs: usize,
-    ) -> (usize, bool) {
-        // CPU-only path: chunk by a fixed float-count budget so each chunk is
-        // small enough to keep the per-row workspaces in L2/L3 across the
-        // directional sweep. The GPU dispatch path was removed when the
-        // dense-PIRLS routing helpers were retired (no live device backend
-        // in this build); revisit when a runtime device backend is
-        // reintroduced.
-        const CPU_TARGET_CHUNK_FLOATS: usize = 1 << 17;
-        // The `1024` floor is an AMORTIZATION TARGET — it stops the budget
-        // division from fanning the sweep out into chunks too small to pay for
-        // their own workspace setup. It is not a requirement, and it cannot be
-        // one: a fit with fewer rows than the floor has to chunk at its own
-        // size. `usize::clamp` PANICS when `min > max`, so the floor has to be
-        // capped by the row count before it is used as one. Without that cap
-        // every BMS fit below 1024 rows that reached this path aborted the
-        // process with `min > max. min = 1024, max = <n>` — a panic, not a
-        // typed refusal, on the two `dense_contiguous_rows` batched
-        // directional-derivative call sites in `axis_direction_search`.
-        let rows = n.max(1);
-        let cpu_rows = (CPU_TARGET_CHUNK_FLOATS / (3 * n_dirs).max(1)).clamp(rows.min(1024), rows);
-        (cpu_rows, false)
-    }
-
     pub(super) fn row_primary_psi_direction_from_map(
         &self,
         row: usize,
@@ -3492,9 +3466,7 @@ impl BernoulliMarginalSlopeFamily {
         let beta_w = beta_w_owned.as_ref();
         let a = row_ctx.intercept;
         let r = primary.total;
-        // Both latent laws sum the same cell contractions (gam#3290).
-        let route = self.row_calibration_route(row, q, a, b, beta_h, beta_w)?;
-        let marginal = route.marginal;
+        let marginal = self.marginal_link_map(q)?;
         let h_range = primary.h.as_ref();
         let w_range = primary.w.as_ref();
         let score_runtime = self.score_warp.as_ref();
@@ -3519,35 +3491,8 @@ impl BernoulliMarginalSlopeFamily {
         let mut f_aau = Array1::<f64>::zeros(r);
         let mut f_auv = Array2::<f64>::zeros((r, r));
 
-        let owned_cells;
-        let standard_normal_cells: &[CachedDenestedCellMoments] = if route
-            .empirical_cells
-            .is_some()
-        {
-            &[]
-        } else if let Some(cached) = self.row_cell_moments_for_third_degree15(cache, row)? {
-            cached
-        } else {
-            let partitions = self.denested_partition_cells(a, b, beta_h, beta_w)?;
-            owned_cells = partitions
-                .into_iter()
-                .map(|partition_cell| {
-                    exact_kernel::evaluate_cell_derivative_moments_uncached(partition_cell.cell, 15)
-                        .map(|state| CachedDenestedCellMoments {
-                            partition_cell,
-                            state,
-                        })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            &owned_cells
-        };
-        let cells: Vec<CalibrationCell<'_>> = match route.empirical_cells.as_deref() {
-            Some(empirical) => empirical.iter().map(CalibrationCell::Nodes).collect(),
-            None => standard_normal_cells
-                .iter()
-                .map(CalibrationCell::Moments)
-                .collect(),
-        };
+        let cells =
+            self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
         Self::accumulate_primary_third_cell_moments(
             &cells,
             a,
@@ -3575,26 +3520,23 @@ impl BernoulliMarginalSlopeFamily {
             &mut f_aau,
             &mut f_auv,
         )?;
-        // A point-mass law has no moving boundary (see the fourth contraction).
-        if route.empirical_cells.is_none() {
-            self.add_standard_normal_flex_third_calibration_crossings(
-                primary,
-                a,
-                b,
-                standard_normal_cells,
-                std::slice::from_ref(dir),
-                &mut f_aa,
-                &mut f_au,
-                &mut f_uv,
-                &mut f_a_dirs,
-                &mut f_aa_dirs,
-                &mut f_au_dirs,
-                &mut f_uv_dirs,
-                &mut f_aaa,
-                &mut f_aau,
-                &mut f_auv,
-            )?;
-        }
+        self.add_standard_normal_flex_third_calibration_crossings(
+            primary,
+            a,
+            b,
+            &cells,
+            std::slice::from_ref(dir),
+            &mut f_aa,
+            &mut f_au,
+            &mut f_uv,
+            &mut f_a_dirs,
+            &mut f_aa_dirs,
+            &mut f_au_dirs,
+            &mut f_uv_dirs,
+            &mut f_aaa,
+            &mut f_aau,
+            &mut f_auv,
+        )?;
         let f_a_dir = f_a_dirs[0];
         let f_aa_dir = f_aa_dirs[0];
         let f_au_dir = Array1::from_vec(f_au_dirs);
@@ -3943,106 +3885,6 @@ impl BernoulliMarginalSlopeFamily {
         );
     }
 
-    pub(super) fn add_cell_second_direction_adjoint(
-        cell: exact_kernel::DenestedCubicCell,
-        first_r: &[f64; 4],
-        moments: &[f64],
-        scalar_adjoint: f64,
-        first_s_adjoint: &mut [f64; 4],
-        second_adjoint: &mut [f64; 4],
-    ) -> Result<(), String> {
-        if moments.len() < 10 {
-            return Err(format!(
-                "insufficient reduced moments for second-derivative adjoint: need 10, have {}",
-                moments.len()
-            ));
-        }
-        let scale = scalar_adjoint / std::f64::consts::TAU;
-        let eta = [cell.c0, cell.c1, cell.c2, cell.c3];
-        for k in 0..4 {
-            second_adjoint[k] += scale * moments[k];
-        }
-        for s_idx in 0..4 {
-            let mut eta_r_moment = 0.0;
-            for (eta_idx, &eta_value) in eta.iter().enumerate() {
-                for (r_idx, &r_value) in first_r.iter().enumerate() {
-                    eta_r_moment += eta_value * r_value * moments[eta_idx + r_idx + s_idx];
-                }
-            }
-            first_s_adjoint[s_idx] -= scale * eta_r_moment;
-        }
-        Ok(())
-    }
-
-    pub(super) fn add_cell_third_direction_adjoint(
-        cell: exact_kernel::DenestedCubicCell,
-        first_r: &[f64; 4],
-        first_s: &[f64; 4],
-        second_rs: &[f64; 4],
-        moments: &[f64],
-        scalar_adjoint: f64,
-        first_t_adjoint: &mut [f64; 4],
-        second_rt_adjoint: &mut [f64; 4],
-        second_st_adjoint: &mut [f64; 4],
-        third_rst_adjoint: &mut [f64; 4],
-    ) -> Result<(), String> {
-        if moments.len() < 16 {
-            return Err(format!(
-                "insufficient reduced moments for third-derivative adjoint: need 16, have {}",
-                moments.len()
-            ));
-        }
-        let scale = scalar_adjoint / std::f64::consts::TAU;
-        let eta = [cell.c0, cell.c1, cell.c2, cell.c3];
-        let mut eta_sq_minus_one = [0.0; 7];
-        for (i, &eta_i) in eta.iter().enumerate() {
-            for (j, &eta_j) in eta.iter().enumerate() {
-                eta_sq_minus_one[i + j] += eta_i * eta_j;
-            }
-        }
-        eta_sq_minus_one[0] -= 1.0;
-
-        for k in 0..4 {
-            third_rst_adjoint[k] += scale * moments[k];
-        }
-        for coeff_idx in 0..4 {
-            let mut eta_s_moment = 0.0;
-            let mut eta_r_moment = 0.0;
-            for (eta_idx, &eta_value) in eta.iter().enumerate() {
-                for basis_idx in 0..4 {
-                    eta_s_moment +=
-                        eta_value * first_s[basis_idx] * moments[eta_idx + coeff_idx + basis_idx];
-                    eta_r_moment +=
-                        eta_value * first_r[basis_idx] * moments[eta_idx + coeff_idx + basis_idx];
-                }
-            }
-            second_rt_adjoint[coeff_idx] -= scale * eta_s_moment;
-            second_st_adjoint[coeff_idx] -= scale * eta_r_moment;
-        }
-        for t_idx in 0..4 {
-            let mut linear_second = 0.0;
-            for (eta_idx, &eta_value) in eta.iter().enumerate() {
-                for (second_idx, &second_value) in second_rs.iter().enumerate() {
-                    linear_second +=
-                        eta_value * second_value * moments[eta_idx + second_idx + t_idx];
-                }
-            }
-            let mut cubic_product = 0.0;
-            for (eta_idx, &eta_value) in eta_sq_minus_one.iter().enumerate() {
-                for (r_idx, &r_value) in first_r.iter().enumerate() {
-                    for (s_idx, &s_value) in first_s.iter().enumerate() {
-                        cubic_product += eta_value
-                            * r_value
-                            * s_value
-                            * moments[eta_idx + r_idx + s_idx + t_idx];
-                    }
-                }
-            }
-            first_t_adjoint[t_idx] += scale * (cubic_product - linear_second);
-        }
-        Ok(())
-    }
-
     pub(super) fn row_primary_third_trace_gradient_with_moments(
         &self,
         row: usize,
@@ -4093,10 +3935,7 @@ impl BernoulliMarginalSlopeFamily {
         use super::exact_kernel as exact;
 
         let a = row_ctx.intercept;
-        // Both latent laws sum the same cell contractions and their adjoints
-        // (gam#3290).
-        let route = self.row_calibration_route(row, q, a, b, beta_h, beta_w)?;
-        let marginal = route.marginal;
+        let marginal = self.marginal_link_map(q)?;
         let h_range = primary.h.as_ref();
         let w_range = primary.w.as_ref();
         let score_runtime = self.score_warp.as_ref();
@@ -4116,38 +3955,11 @@ impl BernoulliMarginalSlopeFamily {
         let mut f_aau = Array1::<f64>::zeros(r);
         let mut f_auv = Array2::<f64>::zeros((r, r));
 
-        let owned_cells;
-        let standard_normal_cells: &[CachedDenestedCellMoments] = if route
-            .empirical_cells
-            .is_some()
-        {
-            &[]
-        } else if let Some(cached) = self.row_cell_moments_for_third_degree15(cache, row)? {
-            cached
-        } else {
-            let partitions = self.denested_partition_cells(a, b, beta_h, beta_w)?;
-            owned_cells = partitions
-                .into_iter()
-                .map(|partition_cell| {
-                    exact_kernel::evaluate_cell_derivative_moments_uncached(partition_cell.cell, 15)
-                        .map(|state| CachedDenestedCellMoments {
-                            partition_cell,
-                            state,
-                        })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            &owned_cells
-        };
-        let cells: Vec<CalibrationCell<'_>> = match route.empirical_cells.as_deref() {
-            Some(empirical) => empirical.iter().map(CalibrationCell::Nodes).collect(),
-            None => standard_normal_cells
-                .iter()
-                .map(CalibrationCell::Moments)
-                .collect(),
-        };
+        let cells =
+            self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
 
-        for &entry in &cells {
-            let partition_cell = entry.partition_cell();
+        for entry in cells.iter() {
+            let partition_cell = entry.partition_cell;
             let cell = partition_cell.cell;
             let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
             let u_mid = a + b * z_mid;
@@ -4251,18 +4063,14 @@ impl BernoulliMarginalSlopeFamily {
             );
 
             f_a += entry.first(&dc_da)?;
-            f_aa += entry.second(
-                cell,
-                &dc_da,
+            f_aa += entry.second(                &dc_da,
                 &dc_da,
                 &dc_daa,
             )?;
             for u in 1..r {
                 f_u[u] +=
                     entry.first(&coeff_jet.first[u])?;
-                f_au[u] += entry.second(
-                    cell,
-                    &dc_da,
+                f_au[u] += entry.second(                    &dc_da,
                     &coeff_jet.first[u],
                     &coeff_jet.a_first[u],
                 )?;
@@ -4271,9 +4079,7 @@ impl BernoulliMarginalSlopeFamily {
                 for v in u..r {
                     let second_coeff =
                         coeff_jet.pair_from_b_family(coeff_jet.b_first, u, v, COEFF_SUPPORT_BHW);
-                    let val = entry.second(
-                        cell,
-                        &coeff_jet.first[u],
+                    let val = entry.second(                        &coeff_jet.first[u],
                         &coeff_jet.first[v],
                         &second_coeff,
                     )?;
@@ -4284,9 +4090,7 @@ impl BernoulliMarginalSlopeFamily {
                 }
             }
             // Intercept a-chain moments (#2347): ∂ₐ of the second-order moments.
-            f_aaa += entry.third(
-                cell,
-                &dc_da,
+            f_aaa += entry.third(                &dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_daa,
@@ -4295,9 +4099,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daaa,
             )?;
             for u in 1..r {
-                f_aau[u] += entry.third(
-                    cell,
-                    &dc_da,
+                f_aau[u] += entry.third(                    &dc_da,
                     &dc_da,
                     &coeff_jet.first[u],
                     &dc_daa,
@@ -4312,9 +4114,7 @@ impl BernoulliMarginalSlopeFamily {
                         coeff_jet.pair_from_b_family(coeff_jet.b_first, u, v, COEFF_SUPPORT_BHW);
                     let third_alr =
                         coeff_jet.pair_from_b_family(coeff_jet.ab_first, u, v, COEFF_SUPPORT_BW);
-                    let val = entry.third(
-                        cell,
-                        &dc_da,
+                    let val = entry.third(                        &dc_da,
                         &coeff_jet.first[u],
                         &coeff_jet.first[v],
                         &coeff_jet.a_first[u],
@@ -4330,27 +4130,16 @@ impl BernoulliMarginalSlopeFamily {
             }
         }
 
-        // A point-mass law has no moving boundary (see the fourth contraction).
-        let crossings = if route.empirical_cells.is_none() {
-            Some(self.standard_normal_flex_third_calibration_crossings(
-                primary,
-                a,
-                b,
-                standard_normal_cells,
-            )?)
-        } else {
-            None
-        };
-        if let Some(crossings) = crossings.as_ref() {
-            crossings.add_base(
-                &mut f_aa,
-                &mut f_au,
-                &mut f_uv,
-                &mut f_aaa,
-                &mut f_aau,
-                &mut f_auv,
-            );
-        }
+        let crossings =
+            self.standard_normal_flex_third_calibration_crossings(primary, a, b, &cells)?;
+        crossings.add_base(
+            &mut f_aa,
+            &mut f_au,
+            &mut f_uv,
+            &mut f_aaa,
+            &mut f_aau,
+            &mut f_auv,
+        );
 
         f_u[0] = -marginal.mu1;
         f_uv[[0, 0]] = -marginal.mu2;
@@ -4653,8 +4442,8 @@ impl BernoulliMarginalSlopeFamily {
             }
         }
 
-        for &entry in &cells {
-            let partition_cell = entry.partition_cell();
+        for entry in cells.iter() {
+            let partition_cell = entry.partition_cell;
             let cell = partition_cell.cell;
             let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
             let u_mid = a + b * z_mid;
@@ -4763,9 +4552,7 @@ impl BernoulliMarginalSlopeFamily {
             let mut coeff_au_dir_adj = vec![[0.0; 4]; r];
 
             if adj_f_a_dir != 0.0 {
-                entry.second_direction_adjoint(
-                    cell,
-                    &dc_da,
+                entry.second_direction_adjoint(                    &dc_da,
                     adj_f_a_dir,
                     &mut coeff_dir_adj,
                     &mut coeff_a_dir_adj,
@@ -4774,9 +4561,7 @@ impl BernoulliMarginalSlopeFamily {
             if adj_f_aa_dir != 0.0 {
                 let mut a_rt_adj = [0.0; 4];
                 let mut a_st_adj = [0.0; 4];
-                entry.third_direction_adjoint(
-                    cell,
-                    &dc_da,
+                entry.third_direction_adjoint(                    &dc_da,
                     &dc_da,
                     &dc_daa,
                     adj_f_aa_dir,
@@ -4793,9 +4578,7 @@ impl BernoulliMarginalSlopeFamily {
                 if adj == 0.0 {
                     continue;
                 }
-                entry.third_direction_adjoint(
-                    cell,
-                    &dc_da,
+                entry.third_direction_adjoint(                    &dc_da,
                     &coeff_jet.first[u],
                     &coeff_jet.a_first[u],
                     adj,
@@ -4816,9 +4599,7 @@ impl BernoulliMarginalSlopeFamily {
                     let mut u_dir_adj = [0.0; 4];
                     let mut v_dir_adj = [0.0; 4];
                     let mut third_coeff_adj = [0.0; 4];
-                    entry.third_direction_adjoint(
-                        cell,
-                        &coeff_jet.first[u],
+                    entry.third_direction_adjoint(                        &coeff_jet.first[u],
                         &coeff_jet.first[v],
                         &second_coeff,
                         adj,
@@ -4876,15 +4657,13 @@ impl BernoulliMarginalSlopeFamily {
             }
         }
 
-        if let Some(crossings) = crossings.as_ref() {
-            crossings.add_direction_adjoint(
-                adj_f_a_dir,
-                adj_f_aa_dir,
-                &adj_f_au_dir,
-                &adj_f_uv_dir,
-                &mut direction_adjoint,
-            );
-        }
+        crossings.add_direction_adjoint(
+            adj_f_a_dir,
+            adj_f_aa_dir,
+            &adj_f_au_dir,
+            &adj_f_uv_dir,
+            &mut direction_adjoint,
+        );
         Ok(Array1::from_vec(direction_adjoint))
     }
 
@@ -4898,7 +4677,7 @@ impl BernoulliMarginalSlopeFamily {
     /// interpret the same declarative Order2/Order3 node stream; only the
     /// diagnostic labels threaded into the deviation-basis compiler differ.
     pub(super) fn accumulate_primary_third_cell_moments(
-        cells: &[CalibrationCell<'_>],
+        cells: &[CachedDenestedCellMoments],
         a: f64,
         b: f64,
         scale: f64,
@@ -4926,8 +4705,8 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<(), String> {
         use super::exact_kernel as exact;
 
-        for &entry in cells {
-            let partition_cell = entry.partition_cell();
+        for entry in cells {
+            let partition_cell = entry.partition_cell;
             let cell = partition_cell.cell;
             let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
             let u_mid = a + b * z_mid;
@@ -5049,9 +4828,7 @@ impl BernoulliMarginalSlopeFamily {
                                 entry.first(&dc_da)?;
                         }
                         BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                            *f_aa += entry.second(
-                                cell,
-                                &dc_da,
+                            *f_aa += entry.second(                                &dc_da,
                                 &dc_da,
                                 &dc_daa,
                             )?;
@@ -5062,9 +4839,7 @@ impl BernoulliMarginalSlopeFamily {
                             )?;
                         }
                         BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                            f_au[primary] += entry.second(
-                                cell,
-                                &dc_da,
+                            f_au[primary] += entry.second(                                &dc_da,
                                 &coeff_jet.first[primary],
                                 &coeff_jet.a_first[primary],
                             )?;
@@ -5076,9 +4851,7 @@ impl BernoulliMarginalSlopeFamily {
                                 right,
                                 COEFF_SUPPORT_BHW,
                             );
-                            let value = entry.second(
-                                cell,
-                                &coeff_jet.first[left],
+                            let value = entry.second(                                &coeff_jet.first[left],
                                 &coeff_jet.first[right],
                                 &second_coeff,
                             )?;
@@ -5107,9 +4880,7 @@ impl BernoulliMarginalSlopeFamily {
             // enters `M` only through `a`, so its rows/entries stay zero — the
             // `1..r` loops below leave them untouched, matching the manual
             // `-mu*` q-corrections applied by the callers.
-            *f_aaa += entry.third(
-                cell,
-                &dc_da,
+            *f_aaa += entry.third(                &dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_daa,
@@ -5118,9 +4889,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daaa,
             )?;
             for &primary in &active {
-                f_aau[primary] += entry.third(
-                    cell,
-                    &dc_da,
+                f_aau[primary] += entry.third(                    &dc_da,
                     &dc_da,
                     &coeff_jet.first[primary],
                     &dc_daa,
@@ -5143,9 +4912,7 @@ impl BernoulliMarginalSlopeFamily {
                         right,
                         COEFF_SUPPORT_BW,
                     );
-                    let value = entry.third(
-                        cell,
-                        &dc_da,
+                    let value = entry.third(                        &dc_da,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
                         &coeff_jet.a_first[left],
@@ -5203,17 +4970,13 @@ impl BernoulliMarginalSlopeFamily {
                             }
                         }
                         BmsFlexCalibrationOrder3Node::InterceptDirectionalSecond { direction } => {
-                            f_a_dir[direction] += entry.second(
-                                cell,
-                                &dc_da,
+                            f_a_dir[direction] += entry.second(                                &dc_da,
                                 &coeff_dir,
                                 &coeff_a_dir,
                             )?;
                         }
                         BmsFlexCalibrationOrder3Node::InterceptDirectionalThird { direction } => {
-                            f_aa_dir[direction] += entry.third(
-                                cell,
-                                &dc_da,
+                            f_aa_dir[direction] += entry.third(                                &dc_da,
                                 &dc_da,
                                 &coeff_dir,
                                 &dc_daa,
@@ -5227,9 +4990,7 @@ impl BernoulliMarginalSlopeFamily {
                             primary,
                         } => {
                             f_au_dir[direction * r + primary] +=
-                                entry.third(
-                                    cell,
-                                    &dc_da,
+                                entry.third(                                    &dc_da,
                                     &coeff_jet.first[primary],
                                     &coeff_dir,
                                     &coeff_jet.a_first[primary],
@@ -5257,9 +5018,7 @@ impl BernoulliMarginalSlopeFamily {
                                 dir,
                                 COEFF_SUPPORT_BW,
                             );
-                            let value = entry.third(
-                                cell,
-                                &coeff_jet.first[left],
+                            let value = entry.third(                                &coeff_jet.first[left],
                                 &coeff_jet.first[right],
                                 &coeff_dir,
                                 &second_coeff,
@@ -5402,11 +5161,7 @@ impl BernoulliMarginalSlopeFamily {
         let beta_w = beta_w_owned.as_ref();
         let a = row_ctx.intercept;
         let r = primary.total;
-        // Both latent laws sum the same cell contractions (gam#3290); an
-        // empirical row reads its grid's node moments, in its calibration
-        // unit, where the standard-normal row reads the kernel's integrals.
-        let route = self.row_calibration_route(row, q, a, b, beta_h, beta_w)?;
-        let marginal = route.marginal;
+        let marginal = self.marginal_link_map(q)?;
         let h_range = primary.h.as_ref();
         let w_range = primary.w.as_ref();
         let score_runtime = self.score_warp.as_ref();
@@ -5447,41 +5202,10 @@ impl BernoulliMarginalSlopeFamily {
         let mut f_aauv = Array2::<f64>::zeros((r, r));
         let mut f_auv_dir = vec![0.0; directions.len() * r * r];
 
-        let owned_cells;
-        let standard_normal_cells: &[CachedDenestedCellMoments] = if route
-            .empirical_cells
-            .is_some()
-        {
-            &[]
-        } else if let Some(cached) = self
-            .existing_bundle_for_degree(cache, 21)?
-            .and_then(|bundle| bundle.row(row, 21))
-        {
-            cached
-        } else {
-            let partitions = self.denested_partition_cells(a, b, beta_h, beta_w)?;
-            owned_cells = partitions
-                .into_iter()
-                .map(|partition_cell| {
-                    exact::evaluate_cell_derivative_moments_uncached(partition_cell.cell, 21).map(
-                        |state| CachedDenestedCellMoments {
-                            partition_cell,
-                            state,
-                        },
-                    )
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            &owned_cells
-        };
-        let cells: Vec<CalibrationCell<'_>> = match route.empirical_cells.as_deref() {
-            Some(empirical) => empirical.iter().map(CalibrationCell::Nodes).collect(),
-            None => standard_normal_cells
-                .iter()
-                .map(CalibrationCell::Moments)
-                .collect(),
-        };
-        for &entry in &cells {
-            let partition_cell = entry.partition_cell();
+        let cells =
+            self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 21)?;
+        for entry in cells.iter() {
+            let partition_cell = entry.partition_cell;
             let cell = partition_cell.cell;
             let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
             let u_mid = a + b * z_mid;
@@ -5615,9 +5339,7 @@ impl BernoulliMarginalSlopeFamily {
                                 entry.first(&dc_da)?;
                         }
                         BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                            f_aa += entry.second(
-                                cell,
-                                &dc_da,
+                            f_aa += entry.second(                                &dc_da,
                                 &dc_da,
                                 &dc_daa,
                             )?;
@@ -5628,9 +5350,7 @@ impl BernoulliMarginalSlopeFamily {
                             )?;
                         }
                         BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                            f_au[primary] += entry.second(
-                                cell,
-                                &dc_da,
+                            f_au[primary] += entry.second(                                &dc_da,
                                 &coeff_jet.first[primary],
                                 &coeff_jet.a_first[primary],
                             )?;
@@ -5642,9 +5362,7 @@ impl BernoulliMarginalSlopeFamily {
                                 right,
                                 COEFF_SUPPORT_BHW,
                             );
-                            let value = entry.second(
-                                cell,
-                                &coeff_jet.first[left],
+                            let value = entry.second(                                &coeff_jet.first[left],
                                 &coeff_jet.first[right],
                                 &second_coeff,
                             )?;
@@ -5663,9 +5381,7 @@ impl BernoulliMarginalSlopeFamily {
             // promote the directional/mixed moments to TOTAL derivatives through
             // the moving intercept root. Same cell moments, with the intercept
             // coefficient jet (dc_da / dc_daa / dc_daaa) in the extra slots.
-            f_aaa += entry.third(
-                cell,
-                &dc_da,
+            f_aaa += entry.third(                &dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_daa,
@@ -5673,9 +5389,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daa,
                 &dc_daaa,
             )?;
-            f_aaaa += entry.fourth(
-                cell,
-                &dc_da,
+            f_aaaa += entry.fourth(                &dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_da,
@@ -5692,9 +5406,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daaaa,
             )?;
             for &primary in &active {
-                f_aau[primary] += entry.third(
-                    cell,
-                    &dc_da,
+                f_aau[primary] += entry.third(                    &dc_da,
                     &dc_da,
                     &coeff_jet.first[primary],
                     &dc_daa,
@@ -5702,9 +5414,7 @@ impl BernoulliMarginalSlopeFamily {
                     &coeff_jet.a_first[primary],
                     &coeff_jet.aa_first[primary],
                 )?;
-                f_aaau[primary] += entry.fourth(
-                    cell,
-                    &dc_da,
+                f_aaau[primary] += entry.fourth(                    &dc_da,
                     &dc_da,
                     &dc_da,
                     &coeff_jet.first[primary],
@@ -5741,9 +5451,7 @@ impl BernoulliMarginalSlopeFamily {
                         right,
                         COEFF_SUPPORT_W,
                     );
-                    let auv = entry.third(
-                        cell,
-                        &dc_da,
+                    let auv = entry.third(                        &dc_da,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
                         &coeff_jet.a_first[left],
@@ -5751,9 +5459,7 @@ impl BernoulliMarginalSlopeFamily {
                         &second_lr,
                         &third_alr,
                     )?;
-                    let aauv = entry.fourth(
-                        cell,
-                        &dc_da,
+                    let aauv = entry.fourth(                        &dc_da,
                         &dc_da,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
@@ -5824,17 +5530,13 @@ impl BernoulliMarginalSlopeFamily {
                             }
                         }
                         BmsFlexCalibrationOrder3Node::InterceptDirectionalSecond { direction } => {
-                            f_a_dir[direction] += entry.second(
-                                cell,
-                                &dc_da,
+                            f_a_dir[direction] += entry.second(                                &dc_da,
                                 &coeff_dirs[direction],
                                 &coeff_a_dirs[direction],
                             )?;
                         }
                         BmsFlexCalibrationOrder3Node::InterceptDirectionalThird { direction } => {
-                            f_aa_dir[direction] += entry.third(
-                                cell,
-                                &dc_da,
+                            f_aa_dir[direction] += entry.third(                                &dc_da,
                                 &dc_da,
                                 &coeff_dirs[direction],
                                 &dc_daa,
@@ -5848,9 +5550,7 @@ impl BernoulliMarginalSlopeFamily {
                             primary,
                         } => {
                             let base = direction * r;
-                            f_au_dir[base + primary] += entry.third(
-                                cell,
-                                &dc_da,
+                            f_au_dir[base + primary] += entry.third(                                &dc_da,
                                 &coeff_jet.first[primary],
                                 &coeff_dirs[direction],
                                 &coeff_jet.a_first[primary],
@@ -5878,9 +5578,7 @@ impl BernoulliMarginalSlopeFamily {
                                 COEFF_SUPPORT_BW,
                             );
                             let vector_base = direction * r;
-                            let value = entry.third(
-                                cell,
-                                &coeff_jet.first[left],
+                            let value = entry.third(                                &coeff_jet.first[left],
                                 &coeff_jet.first[right],
                                 &coeff_dirs[direction],
                                 &second_coeff,
@@ -5938,9 +5636,7 @@ impl BernoulliMarginalSlopeFamily {
                             dir,
                             COEFF_SUPPORT_W,
                         );
-                        let value = entry.fourth(
-                            cell,
-                            &dc_da,
+                        let value = entry.fourth(                            &dc_da,
                             &coeff_jet.first[left],
                             &coeff_jet.first[right],
                             &coeff_dirs[direction],
@@ -6015,9 +5711,7 @@ impl BernoulliMarginalSlopeFamily {
                         }
                         BmsFlexCalibrationOrder4Node::InterceptMixedThird { pair } => {
                             let (left_direction, right_direction) = direction_pairs[pair];
-                            f_a_mixed[pair] += entry.third(
-                                cell,
-                                &dc_da,
+                            f_a_mixed[pair] += entry.third(                                &dc_da,
                                 &coeff_dirs[left_direction],
                                 &coeff_dirs[right_direction],
                                 &coeff_a_dirs[left_direction],
@@ -6028,9 +5722,7 @@ impl BernoulliMarginalSlopeFamily {
                         }
                         BmsFlexCalibrationOrder4Node::InterceptMixedFourth { pair } => {
                             let (left_direction, right_direction) = direction_pairs[pair];
-                            f_aa_mixed[pair] += entry.fourth(
-                                cell,
-                                &dc_da,
+                            f_aa_mixed[pair] += entry.fourth(                                &dc_da,
                                 &dc_da,
                                 &coeff_dirs[left_direction],
                                 &coeff_dirs[right_direction],
@@ -6055,9 +5747,7 @@ impl BernoulliMarginalSlopeFamily {
                             let left_base = left_direction * r;
                             let right_base = right_direction * r;
                             f_au_mixed[pair * r + primary] +=
-                                entry.fourth(
-                                    cell,
-                                    &dc_da,
+                                entry.fourth(                                    &dc_da,
                                     &coeff_jet.first[primary],
                                     &coeff_dirs[left_direction],
                                     &coeff_dirs[right_direction],
@@ -6112,9 +5802,7 @@ impl BernoulliMarginalSlopeFamily {
                             );
                             let left_base = left_direction * r;
                             let right_base = right_direction * r;
-                            let value = entry.fourth(
-                                cell,
-                                &coeff_jet.first[left],
+                            let value = entry.fourth(                                &coeff_jet.first[left],
                                 &coeff_jet.first[right],
                                 &coeff_dirs[left_direction],
                                 &coeff_dirs[right_direction],
@@ -6148,63 +5836,59 @@ impl BernoulliMarginalSlopeFamily {
         // C² at an interior knot but only C⁰ at a support edge, where its tails
         // turn constant, so an edge crossing adds terms from order two up and an
         // interior knot from order four up.
-        // A point-mass law has no moving boundary: its nodes stay put, and
-        // each lies in the one cell whose spans it evaluates.
-        if route.empirical_cells.is_none() {
-            use super::standard_normal_flex_fifth::ExplicitSlot::{Coordinate, Intercept, U, V};
-            let partition: Vec<exact::DenestedPartitionCell> = standard_normal_cells
-                .iter()
-                .map(|entry| entry.partition_cell)
-                .collect();
-            let crossings = self
-                .standard_normal_flex_calibration_crossings(primary, a, b, &partition, directions)?;
-            let direction_slots = [U, V];
-            f_aa += crossings.partial(&[Intercept, Intercept]);
-            f_aaa += crossings.partial(&[Intercept, Intercept, Intercept]);
-            f_aaaa += crossings.partial(&[Intercept, Intercept, Intercept, Intercept]);
-            f_a_mixed[0] += crossings.partial(&[Intercept, U, V]);
-            f_aa_mixed[0] += crossings.partial(&[Intercept, Intercept, U, V]);
+        use super::standard_normal_flex_fifth::ExplicitSlot::{Coordinate, Intercept, U, V};
+        let partition: Vec<exact::DenestedPartitionCell> = cells
+            .iter()
+            .map(|entry| entry.partition_cell)
+            .collect();
+        let crossings = self
+            .standard_normal_flex_calibration_crossings(primary, a, b, &partition, directions)?;
+        let direction_slots = [U, V];
+        f_aa += crossings.partial(&[Intercept, Intercept]);
+        f_aaa += crossings.partial(&[Intercept, Intercept, Intercept]);
+        f_aaaa += crossings.partial(&[Intercept, Intercept, Intercept, Intercept]);
+        f_a_mixed[0] += crossings.partial(&[Intercept, U, V]);
+        f_aa_mixed[0] += crossings.partial(&[Intercept, Intercept, U, V]);
+        for (direction, &slot) in direction_slots.iter().enumerate() {
+            f_a_dir[direction] += crossings.partial(&[Intercept, slot]);
+            f_aa_dir[direction] += crossings.partial(&[Intercept, Intercept, slot]);
+        }
+        for left in 1..r {
+            let lc = Coordinate(left);
+            f_au[left] += crossings.partial(&[Intercept, lc]);
+            f_aau[left] += crossings.partial(&[Intercept, Intercept, lc]);
+            f_aaau[left] += crossings.partial(&[Intercept, Intercept, Intercept, lc]);
+            f_au_mixed[left] += crossings.partial(&[Intercept, lc, U, V]);
             for (direction, &slot) in direction_slots.iter().enumerate() {
-                f_a_dir[direction] += crossings.partial(&[Intercept, slot]);
-                f_aa_dir[direction] += crossings.partial(&[Intercept, Intercept, slot]);
+                f_au_dir[direction * r + left] += crossings.partial(&[Intercept, lc, slot]);
             }
-            for left in 1..r {
-                let lc = Coordinate(left);
-                f_au[left] += crossings.partial(&[Intercept, lc]);
-                f_aau[left] += crossings.partial(&[Intercept, Intercept, lc]);
-                f_aaau[left] += crossings.partial(&[Intercept, Intercept, Intercept, lc]);
-                f_au_mixed[left] += crossings.partial(&[Intercept, lc, U, V]);
-                for (direction, &slot) in direction_slots.iter().enumerate() {
-                    f_au_dir[direction * r + left] += crossings.partial(&[Intercept, lc, slot]);
-                }
-                for right in left..r {
-                    let rc = Coordinate(right);
-                    let uv = crossings.partial(&[lc, rc]);
-                    let auv = crossings.partial(&[Intercept, lc, rc]);
-                    let aauv = crossings.partial(&[Intercept, Intercept, lc, rc]);
-                    let uv_mixed = crossings.partial(&[lc, rc, U, V]);
-                    let uv_dirs = [
-                        crossings.partial(&[lc, rc, U]),
-                        crossings.partial(&[lc, rc, V]),
-                    ];
-                    let auv_dirs = [
-                        crossings.partial(&[Intercept, lc, rc, U]),
-                        crossings.partial(&[Intercept, lc, rc, V]),
-                    ];
-                    let orderings: &[(usize, usize)] = if left == right {
-                        &[(left, right)]
-                    } else {
-                        &[(left, right), (right, left)]
-                    };
-                    for &(k, l) in orderings {
-                        f_uv[[k, l]] += uv;
-                        f_auv[[k, l]] += auv;
-                        f_aauv[[k, l]] += aauv;
-                        f_uv_mixed[k * r + l] += uv_mixed;
-                        for direction in 0..direction_slots.len() {
-                            f_uv_dir[direction * r * r + k * r + l] += uv_dirs[direction];
-                            f_auv_dir[direction * r * r + k * r + l] += auv_dirs[direction];
-                        }
+            for right in left..r {
+                let rc = Coordinate(right);
+                let uv = crossings.partial(&[lc, rc]);
+                let auv = crossings.partial(&[Intercept, lc, rc]);
+                let aauv = crossings.partial(&[Intercept, Intercept, lc, rc]);
+                let uv_mixed = crossings.partial(&[lc, rc, U, V]);
+                let uv_dirs = [
+                    crossings.partial(&[lc, rc, U]),
+                    crossings.partial(&[lc, rc, V]),
+                ];
+                let auv_dirs = [
+                    crossings.partial(&[Intercept, lc, rc, U]),
+                    crossings.partial(&[Intercept, lc, rc, V]),
+                ];
+                let orderings: &[(usize, usize)] = if left == right {
+                    &[(left, right)]
+                } else {
+                    &[(left, right), (right, left)]
+                };
+                for &(k, l) in orderings {
+                    f_uv[[k, l]] += uv;
+                    f_auv[[k, l]] += auv;
+                    f_aauv[[k, l]] += aauv;
+                    f_uv_mixed[k * r + l] += uv_mixed;
+                    for direction in 0..direction_slots.len() {
+                        f_uv_dir[direction * r * r + k * r + l] += uv_dirs[direction];
+                        f_auv_dir[direction * r * r + k * r + l] += auv_dirs[direction];
                     }
                 }
             }

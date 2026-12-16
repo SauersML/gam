@@ -3251,301 +3251,44 @@ impl BernoulliMarginalSlopeFamily {
                 );
             }
         }
-        // Even with the warm-up above, fall back to a serial row loop when the
-        // par_iter cannot pay for its own dispatch overhead, or when we are
-        // not at top level (so an outer par_iter is holding pool
-        // slots and a nested `into_par_iter` here would risk pool starvation
-        // on the LRU mutex inside `evaluate_cell_derivative_moments_lru`,
-        // etc.). At large-scale n_rows the per-row body's design materialization
-        // and pullback work dominates dispatch, so the par_iter is preserved.
-        const ROW_PAR_MIN_ROWS: usize = 4_096;
-        let run_rows_serial = !gam_runtime::parallel::at_top_level()
-            || rayon::current_num_threads() <= 1
-            || n_rows < ROW_PAR_MIN_ROWS;
-        let mut accs = if !flex_active && dense_contiguous_rows {
-            // RIGID BLAS-3 chunked Gram path. The rigid directional Hessian
-            // drift for direction `idx` is exactly
-            //   `H_drift[idx] = Σ_row X_rᵀ · contract_third_full(T3_row, dq, dg) · X_r`,
-            // a 2×2-weighted pullback through the STATIC primary designs (no
-            // h/w blocks in the rigid accumulator: `dense_correction = None`).
-            // The per-row `add_pullback_rigid_2x2` form issues, for every one of
-            // the 326k+ rows × `n_dirs` directions, two `syr_row_into` rank-1
-            // SYRs plus a rank-1 `row_outer_into_view` straight into the dense
-            // p×p blocks — O(n·n_dirs·p²) of memory-bandwidth-bound BLAS-1 that
-            // never reaches a BLAS-3 kernel and dominates the large-scale fit.
-            //
-            // Mirror the FLEX `dense_contiguous_rows` path: accumulate the 2×2
-            // contraction weights `(w_mm, w_mg, w_gg)` per chunk row, then close
-            // each chunk with ONE pair of `Xᵀ diag(w) X` / `Xᵀ diag(w) G` BLAS-3
-            // Gram products (`add_weighted_design_grams_from_chunks` →
-            // `fast_xt_diag_x` / `fast_xt_diag_y`). Identical arithmetic
-            // (`w_mm = t[0][0]`, `w_mg = t[0][1]`, `w_gg = t[1][1]`, the same
-            // entries `add_pullback_rigid_2x2` writes), just batched and
-            // vectorized — bit-for-bit the same Hessian drift, computed in `k`
-            // GEMMs per chunk instead of `n·k` rank-1 updates. `dense_contiguous_rows`
-            // guarantees `weight ≡ 1.0` and `wr.index == row`, so the chunk
-            // borrows the contiguous design rows directly.
-            let marginal_dirs =
-                Self::stacked_direction_block(d_beta_flats, slices.marginal.clone());
-            let slope_dirs =
-                Self::stacked_direction_block(d_beta_flats, slices.slope.clone());
-            let (chunk_rows, _gpu_sized_chunks) =
-                Self::batched_directional_derivative_chunk_rows(n, d_beta_flats.len());
-            let chunks = (0..n)
-                .step_by(chunk_rows)
-                .map(|start| (start, (start + chunk_rows).min(n)))
-                .collect::<Vec<_>>();
-            log::debug!(
-                "[BMS batched dH chunks] mode=rigid-blas3 rows_per_chunk={} chunks={}",
-                chunk_rows,
-                chunks.len(),
-            );
-            let chunk_body =
-                |(start, end): (usize, usize)| -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
-                    let n_dirs = d_beta_flats.len();
-                    let len = end - start;
-                    let mut accs = make_accs();
-                    let mut w_mm = (0..n_dirs)
-                        .map(|_| Array1::<f64>::zeros(len))
-                        .collect::<Vec<_>>();
-                    let mut w_mg = (0..n_dirs)
-                        .map(|_| Array1::<f64>::zeros(len))
-                        .collect::<Vec<_>>();
-                    let mut w_gg = (0..n_dirs)
-                        .map(|_| Array1::<f64>::zeros(len))
-                        .collect::<Vec<_>>();
-                    // Zero-copy borrow of the contiguous chunk rows (mirrors the
-                    // FLEX chunked path); falls back to a chunk copy only for a
-                    // non-dense design representation.
-                    let x_chunk: ndarray::CowArray<'_, f64, ndarray::Ix2> =
-                        match self.marginal_design.as_dense_ref() {
-                            Some(x_full) => x_full.slice(s![start..end, ..]).into(),
-                            None => self
-                                .marginal_design
-                                .try_row_chunk(start..end)
-                                .map_err(|e| format!("bernoulli marginal_design try_row_chunk: {e}"))?
-                                .into(),
-                        };
-                    let g_chunk: ndarray::CowArray<'_, f64, ndarray::Ix2> =
-                        match self.slope_design.as_dense_ref() {
-                            Some(g_full) => g_full.slice(s![start..end, ..]).into(),
-                            None => self
-                                .slope_design
-                                .try_row_chunk(start..end)
-                                .map_err(|e| format!("bernoulli slope_design try_row_chunk: {e}"))?
-                                .into(),
-                        };
-                    // Per-direction projected primary perturbations `(dq, dg)` for
-                    // every chunk row: `dq = X_chunk · marginal_dir`,
-                    // `dg = G_chunk · slope_dir` (BLAS-3 GEMM, all directions
-                    // at once), matching the per-row `dot_row_view` the scalar
-                    // path used.
-                    let marginal_projected = gam_linalg::faer_ndarray::fast_ab(&x_chunk, &marginal_dirs);
-                    let slope_projected = gam_linalg::faer_ndarray::fast_ab(&g_chunk, &slope_dirs);
-                    for row in start..end {
-                        let local = row - start;
-                        let full = self.rigid_third_full_cached(block_states, cache, row)?;
-                        for idx in 0..n_dirs {
-                            let dq = marginal_projected[[local, idx]];
-                            let dg = slope_projected[[local, idx]];
-                            let t = contract_third_full(full, dq, dg);
-                            w_mm[idx][local] = t[0][0];
-                            w_mg[idx][local] = t[0][1];
-                            w_gg[idx][local] = t[1][1];
-                        }
-                        bump_progress(&progress);
-                    }
-                    for idx in 0..n_dirs {
-                        accs[idx].add_weighted_design_grams_from_chunks(
-                            &x_chunk,
-                            &g_chunk,
-                            &w_mm[idx],
-                            &w_mg[idx],
-                            &w_gg[idx],
-                        )?;
-                    }
-                    Ok(accs)
-                };
-            if run_rows_serial {
-                let mut accs = make_accs();
-                for chunk in chunks {
-                    let partial = chunk_body(chunk)?;
-                    for (l, r) in accs.iter_mut().zip(partial.iter()) {
-                        l.add(r);
-                    }
-                }
-                accs
-            } else {
-                gam_runtime::parallel::fan_out(|| {
-                    gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-                        chunks.len(),
-                        chunk_rows,
-                        // Pin faer's per-chunk GEMM parallelism to `Par::Seq` so the
-                        // chunk fan-out (this tree fold) owns the global Rayon
-                        // pool and the inner `fast_ab` / weighted-Gram GEMMs do not
-                        // re-fan it and oversubscribe — same discipline as the FLEX
-                        // chunked path.
-                        |chunk_range| -> Result<_, String> {
-                            let mut accs = make_accs();
-                            for chunk in &chunks[chunk_range] {
-                                let partial =
-                                    gam_problem::with_nested_parallel(|| chunk_body(*chunk))?;
-                                for (l, r) in accs.iter_mut().zip(partial.iter()) {
-                                    l.add(r);
-                                }
-                            }
-                            Ok(accs)
-                        },
-                        |mut left, right| -> Result<_, String> {
-                            for (l, r) in left.iter_mut().zip(right.iter()) {
-                                l.add(r);
-                            }
-                            Ok(left)
-                        },
-                    )
-                })?
-                .unwrap_or_else(make_accs)
-            }
-        } else if !flex_active {
-            // Non-contiguous rigid rows (e.g. an outer-score subsample mask): the
-            // chunked zero-copy Gram borrow above assumes contiguous unit-weight
-            // rows, so fall back to the per-row pullback for the sampled subset.
-            if run_rows_serial {
-                let mut accs = make_accs();
-                for wr in weighted_rows.iter() {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    // The per-row uncontracted third tensor is
-                    // direction-independent; build it once per row (via the
-                    // serially-prewarmed cache, populated above) and fold each
-                    // direction in with the cheap `contract_third_full` bilinear
-                    // instead of recomputing the heavy empirical/closed-form jet
-                    // once per (row, direction) pair.
-                    let full = self.rigid_third_full_cached(block_states, cache, row)?;
-                    for (idx, d_beta_flat) in d_beta_flats.iter().enumerate() {
-                        let dq = self
+        let mut accs = if dense_contiguous_rows {
+            // Each chunk projects its rows' directions with one product per
+            // design and closes the marginal and slope blocks with one weighted
+            // Gram per direction, `Xᵀ diag(w) X`. The rows are contiguous with
+            // unit weight, so the chunk borrows the design rows.
+            let chunk_rows = gam_linalg::pairwise_reduce::BASE_CHUNK;
+            let marginal_dirs = Self::stacked_direction_block(d_beta_flats, slices.marginal.clone());
+            let slope_dirs = Self::stacked_direction_block(d_beta_flats, slices.slope.clone());
+            let visit_chunk = |chunk: usize,
+                               accs: &mut [BernoulliBlockHessianAccumulator]|
+             -> Result<(), String> {
+                let start = chunk * chunk_rows;
+                let end = (start + chunk_rows).min(n);
+                let weights = || vec![Array1::<f64>::zeros(end - start); n_dirs];
+                let (mut w_mm, mut w_mg, mut w_gg) = (weights(), weights(), weights());
+                let x_chunk: ndarray::CowArray<'_, f64, ndarray::Ix2> =
+                    match self.marginal_design.as_dense_ref() {
+                        Some(x_full) => x_full.slice(s![start..end, ..]).into(),
+                        None => self
                             .marginal_design
-                            .dot_row_view(row, d_beta_flat.slice(s![slices.marginal.clone()]));
-                        let dg = self
+                            .try_row_chunk(start..end)
+                            .map_err(|e| format!("bernoulli marginal_design try_row_chunk: {e}"))?
+                            .into(),
+                    };
+                let g_chunk: ndarray::CowArray<'_, f64, ndarray::Ix2> =
+                    match self.slope_design.as_dense_ref() {
+                        Some(g_full) => g_full.slice(s![start..end, ..]).into(),
+                        None => self
                             .slope_design
-                            .dot_row_view(row, d_beta_flat.slice(s![slices.slope.clone()]));
-                        let t = contract_third_full(full, dq, dg);
-                        accs[idx].add_pullback_rigid_2x2(self, row, &t, w);
-                    }
-                    bump_progress(&progress);
-                }
-                accs
-            } else {
-                gam_runtime::parallel::fan_out(|| {
-                    gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                        weighted_rows.len(),
-                        |index_range| -> Result<_, String> {
-                            let mut accs = make_accs();
-                            for wr in &weighted_rows[index_range] {
-                                let row = wr.index;
-                                let w = wr.weight;
-                                // Direction-independent per-row third tensor: read the
-                                // serially-prewarmed cache (built once before this
-                                // par_iter, so no nested lazy build / nested par_iter
-                                // races inside a Rayon worker) and contract each
-                                // direction cheaply, instead of rebuilding the heavy jet
-                                // `n_dirs` times per row.
-                                let full =
-                                    self.rigid_third_full_cached(block_states, cache, row)?;
-                                for (idx, d_beta_flat) in d_beta_flats.iter().enumerate() {
-                                    let dq = self.marginal_design.dot_row_view(
-                                        row,
-                                        d_beta_flat.slice(s![slices.marginal.clone()]),
-                                    );
-                                    let dg = self.slope_design.dot_row_view(
-                                        row,
-                                        d_beta_flat.slice(s![slices.slope.clone()]),
-                                    );
-                                    let t = contract_third_full(full, dq, dg);
-                                    accs[idx].add_pullback_rigid_2x2(self, row, &t, w);
-                                }
-                                bump_progress(&progress);
-                            }
-                            Ok(accs)
-                        },
-                        |mut left, right| -> Result<_, String> {
-                            for (l, r) in left.iter_mut().zip(right.iter()) {
-                                l.add(r);
-                            }
-                            Ok(left)
-                        },
-                    )
-                })?
-                .unwrap_or_else(make_accs)
-            }
-        } else if dense_contiguous_rows {
-            let marginal_dirs =
-                Self::stacked_direction_block(d_beta_flats, slices.marginal.clone());
-            let slope_dirs =
-                Self::stacked_direction_block(d_beta_flats, slices.slope.clone());
-            let (chunk_rows, gpu_sized_chunks) =
-                Self::batched_directional_derivative_chunk_rows(n, d_beta_flats.len());
-            let chunks = (0..n)
-                .step_by(chunk_rows)
-                .map(|start| (start, (start + chunk_rows).min(n)))
-                .collect::<Vec<_>>();
-            log::debug!(
-                "[BMS batched dH chunks] rows_per_chunk={} chunks={} gpu_sized={}",
-                chunk_rows,
-                chunks.len(),
-                gpu_sized_chunks,
-            );
-            let chunk_body =
-                |(start, end): (usize, usize)| -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
-                    let n_dirs = d_beta_flats.len();
-                    let len = end - start;
-                    let mut accs = make_accs();
-                    let mut w_mm = (0..n_dirs)
-                        .map(|_| Array1::<f64>::zeros(len))
-                        .collect::<Vec<_>>();
-                    let mut w_mg = (0..n_dirs)
-                        .map(|_| Array1::<f64>::zeros(len))
-                        .collect::<Vec<_>>();
-                    let mut w_gg = (0..n_dirs)
-                        .map(|_| Array1::<f64>::zeros(len))
-                        .collect::<Vec<_>>();
-                    // Zero-copy fast path: borrow the chunk rows from the stored
-                    // dense matrix as `ArrayView2` (wrapped in `CowArray`) when
-                    // materialised, instead of `.to_owned()`-copying a fresh
-                    // `Array2` per chunk per cycle. `fast_ab` and
-                    // `add_weighted_design_grams_from_chunks` are generic over
-                    // `Data<Elem = f64>`, so the view drives the identical BLAS-3
-                    // kernels with identical arithmetic — exact, no copy.
-                    let x_chunk: ndarray::CowArray<'_, f64, ndarray::Ix2> =
-                        match self.marginal_design.as_dense_ref() {
-                            Some(x_full) => x_full.slice(s![start..end, ..]).into(),
-                            None => self
-                                .marginal_design
-                                .try_row_chunk(start..end)
-                                .map_err(|e| {
-                                    format!("bernoulli marginal_design try_row_chunk: {e}")
-                                })?
-                                .into(),
-                        };
-                    let g_chunk: ndarray::CowArray<'_, f64, ndarray::Ix2> =
-                        match self.slope_design.as_dense_ref() {
-                            Some(g_full) => g_full.slice(s![start..end, ..]).into(),
-                            None => self
-                                .slope_design
-                                .try_row_chunk(start..end)
-                                .map_err(|e| {
-                                    format!("bernoulli slope_design try_row_chunk: {e}")
-                                })?
-                                .into(),
-                        };
-                    let marginal_projected =
-                        gam_linalg::faer_ndarray::fast_ab(&x_chunk, &marginal_dirs);
-                    let slope_projected =
-                        gam_linalg::faer_ndarray::fast_ab(&g_chunk, &slope_dirs);
-
-                    for row in start..end {
-                        let local = row - start;
-                        let row_ctx = Self::row_ctx(cache, row);
+                            .try_row_chunk(start..end)
+                            .map_err(|e| format!("bernoulli slope_design try_row_chunk: {e}"))?
+                            .into(),
+                    };
+                let marginal_projected = gam_linalg::faer_ndarray::fast_ab(&x_chunk, &marginal_dirs);
+                let slope_projected = gam_linalg::faer_ndarray::fast_ab(&g_chunk, &slope_dirs);
+                for row in start..end {
+                    let local = row - start;
+                    if flex_active {
                         let row_dirs = Self::row_primary_directions_from_projected(
                             local,
                             slices,
@@ -3558,7 +3301,7 @@ impl BernoulliMarginalSlopeFamily {
                             row,
                             block_states,
                             cache,
-                            row_ctx,
+                            Self::row_ctx(cache, row),
                             &row_dirs,
                         )?;
                         for (idx, third) in thirds.iter().enumerate() {
@@ -3567,116 +3310,71 @@ impl BernoulliMarginalSlopeFamily {
                             w_gg[idx][local] = third[[1, 1]];
                             accs[idx].add_hw_pullback_only(self, row, slices, primary, third);
                         }
-                        bump_progress(&progress);
+                    } else {
+                        let full = self.rigid_third_full_cached(block_states, cache, row)?;
+                        for idx in 0..n_dirs {
+                            let third = contract_third_full(
+                                full,
+                                marginal_projected[[local, idx]],
+                                slope_projected[[local, idx]],
+                            );
+                            w_mm[idx][local] = third[0][0];
+                            w_mg[idx][local] = third[0][1];
+                            w_gg[idx][local] = third[1][1];
+                        }
                     }
-
-                    for idx in 0..n_dirs {
-                        accs[idx].add_weighted_design_grams_from_chunks(
-                            &x_chunk,
-                            &g_chunk,
-                            &w_mm[idx],
-                            &w_mg[idx],
-                            &w_gg[idx],
-                        )?;
-                    }
-                    Ok(accs)
-                };
-            if run_rows_serial || gpu_sized_chunks {
-                let mut accs = make_accs();
-                for chunk in chunks {
-                    let partial = chunk_body(chunk)?;
-                    for (l, r) in accs.iter_mut().zip(partial.iter()) {
-                        l.add(r);
-                    }
+                    bump_progress(&progress);
                 }
-                accs
-            } else {
-                gam_runtime::parallel::fan_out(|| {
-                    gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-                        chunks.len(),
-                        chunk_rows,
-                        // Each chunk runs on a Rayon worker and issues `fast_ab` /
-                        // weighted-Gram GEMMs; pin their faer parallelism to
-                        // `Par::Seq` so they do not re-fan the global Rayon pool
-                        // against this already-parallel chunk fan-out. The serial
-                        // path above intentionally keeps top-level pool parallelism.
-                        |chunk_range| -> Result<_, String> {
-                            let mut accs = make_accs();
-                            for chunk in &chunks[chunk_range] {
-                                let partial =
-                                    gam_problem::with_nested_parallel(|| chunk_body(*chunk))?;
-                                for (l, r) in accs.iter_mut().zip(partial.iter()) {
-                                    l.add(r);
-                                }
-                            }
-                            Ok(accs)
-                        },
-                        |mut left, right| -> Result<_, String> {
-                            for (l, r) in left.iter_mut().zip(right.iter()) {
-                                l.add(r);
-                            }
-                            Ok(left)
-                        },
-                    )
-                })?
-                .unwrap_or_else(make_accs)
-            }
+                for (idx, acc) in accs.iter_mut().enumerate() {
+                    acc.add_weighted_design_grams_from_chunks(
+                        &x_chunk, &g_chunk, &w_mm[idx], &w_mg[idx], &w_gg[idx],
+                    )?;
+                }
+                Ok(())
+            };
+            Self::fold_hessian_accumulators(n.div_ceil(chunk_rows), chunk_rows, make_accs, visit_chunk)?
         } else {
-            let row_body = |wr: WeightedOuterRow,
-                            accs: &mut Vec<BernoulliBlockHessianAccumulator>|
+            let visit_row = |index: usize,
+                             accs: &mut [BernoulliBlockHessianAccumulator]|
              -> Result<(), String> {
-                let row = wr.index;
-                let w = wr.weight;
-                let row_ctx = Self::row_ctx(cache, row);
-                let row_dirs = d_beta_flats
-                    .iter()
-                    .map(|d_beta_flat| {
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_flat)
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                let mut thirds = self.row_primary_third_contracted_many_with_moments(
-                    row,
-                    block_states,
-                    cache,
-                    row_ctx,
-                    &row_dirs,
-                )?;
-                for (idx, third) in thirds.iter_mut().enumerate() {
-                    if w != 1.0 {
-                        third.mapv_inplace(|v| v * w);
+                let WeightedOuterRow { index: row, weight, .. } = weighted_rows[index];
+                if flex_active {
+                    let row_dirs = d_beta_flats
+                        .iter()
+                        .map(|direction| {
+                            self.row_primary_direction_from_flat(row, slices, primary, direction)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let thirds = self.row_primary_third_contracted_many_with_moments(
+                        row,
+                        block_states,
+                        cache,
+                        Self::row_ctx(cache, row),
+                        &row_dirs,
+                    )?;
+                    for (acc, mut third) in accs.iter_mut().zip(thirds) {
+                        if weight != 1.0 {
+                            third.mapv_inplace(|value| value * weight);
+                        }
+                        acc.add_pullback(self, row, slices, primary, &third);
                     }
-                    accs[idx].add_pullback(self, row, slices, primary, third);
+                } else {
+                    let full = self.rigid_third_full_cached(block_states, cache, row)?;
+                    for (acc, direction) in accs.iter_mut().zip(d_beta_flats) {
+                        let dq = self
+                            .marginal_design
+                            .dot_row_view(row, direction.slice(s![slices.marginal.clone()]));
+                        let dg = self
+                            .slope_design
+                            .dot_row_view(row, direction.slice(s![slices.slope.clone()]));
+                        let third = contract_third_full(full, dq, dg);
+                        acc.add_pullback_rigid_2x2(self, row, &third, weight);
+                    }
                 }
                 bump_progress(&progress);
                 Ok(())
             };
-            if run_rows_serial {
-                let mut accs = make_accs();
-                for wr in weighted_rows.iter() {
-                    row_body(*wr, &mut accs)?;
-                }
-                accs
-            } else {
-                gam_runtime::parallel::fan_out(|| {
-                    gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                        weighted_rows.len(),
-                        |index_range| -> Result<_, String> {
-                            let mut accs = make_accs();
-                            for wr in &weighted_rows[index_range] {
-                                row_body(*wr, &mut accs)?;
-                            }
-                            Ok(accs)
-                        },
-                        |mut left, right| -> Result<_, String> {
-                            for (l, r) in left.iter_mut().zip(right.iter()) {
-                                l.add(r);
-                            }
-                            Ok(left)
-                        },
-                    )
-                })?
-                .unwrap_or_else(make_accs)
-            }
+            Self::fold_hessian_accumulators(n_rows, n_dirs, make_accs, visit_row)?
         };
 
         let elapsed = started.elapsed().as_secs_f64();
@@ -4020,174 +3718,58 @@ impl BernoulliMarginalSlopeFamily {
         if flex_active && n > 0 {
             self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         }
-        const ROW_PAR_MIN_ROWS: usize = 4_096;
-        let run_rows_serial = !gam_runtime::parallel::at_top_level()
-            || rayon::current_num_threads() <= 1
-            || n_rows < ROW_PAR_MIN_ROWS;
-
-        let accs = if !flex_active {
-            if run_rows_serial {
-                let mut accs = make_accs();
-                for wr in weighted_rows.iter() {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let projections = unique_dirs
-                        .iter()
-                        .map(|direction| {
-                            let q = self
-                                .marginal_design
-                                .dot_row_view(row, direction.slice(s![slices.marginal.clone()]));
-                            let g = self
-                                .slope_design
-                                .dot_row_view(row, direction.slice(s![slices.slope.clone()]));
-                            (q, g)
-                        })
-                        .collect::<Vec<_>>();
-                    let t = self.rigid_fourth_full_cached(block_states, cache, row)?;
-                    for (idx, (u_idx, v_idx)) in pair_indices.iter().copied().enumerate() {
-                        let (uq, ug) = projections[u_idx];
-                        let (vq, vg) = projections[v_idx];
-                        let f = contract_fourth_full(t, uq, ug, vq, vg);
-                        let mut f_arr = Array2::from_shape_fn((2, 2), |(a, b)| f[a][b]);
-                        if w != 1.0 {
-                            f_arr.mapv_inplace(|value| value * w);
-                        }
-                        accs[idx].add_pullback(self, row, slices, primary, &f_arr);
-                    }
-                    bump_progress(&progress);
-                }
-                accs
-            } else {
-                gam_runtime::parallel::fan_out(|| {
-                    gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                        weighted_rows.len(),
-                        |index_range| -> Result<_, String> {
-                            let mut accs = make_accs();
-                            for wr in &weighted_rows[index_range] {
-                                let row = wr.index;
-                                let w = wr.weight;
-                                let projections = unique_dirs
-                                    .iter()
-                                    .map(|direction| {
-                                        let q = self.marginal_design.dot_row_view(
-                                            row,
-                                            direction.slice(s![slices.marginal.clone()]),
-                                        );
-                                        let g = self.slope_design.dot_row_view(
-                                            row,
-                                            direction.slice(s![slices.slope.clone()]),
-                                        );
-                                        (q, g)
-                                    })
-                                    .collect::<Vec<_>>();
-                                let t = self.rigid_fourth_full_cached(block_states, cache, row)?;
-                                for (idx, (u_idx, v_idx)) in
-                                    pair_indices.iter().copied().enumerate()
-                                {
-                                    let (uq, ug) = projections[u_idx];
-                                    let (vq, vg) = projections[v_idx];
-                                    let f = contract_fourth_full(t, uq, ug, vq, vg);
-                                    let mut f_arr = Array2::from_shape_fn((2, 2), |(a, b)| f[a][b]);
-                                    if w != 1.0 {
-                                        f_arr.mapv_inplace(|value| value * w);
-                                    }
-                                    accs[idx].add_pullback(self, row, slices, primary, &f_arr);
-                                }
-                                bump_progress(&progress);
-                            }
-                            Ok(accs)
-                        },
-                        |mut left, right| -> Result<_, String> {
-                            for (l, r) in left.iter_mut().zip(right.iter()) {
-                                l.add(r);
-                            }
-                            Ok(left)
-                        },
-                    )
-                })?
-                .unwrap_or_else(make_accs)
-            }
-        } else if run_rows_serial {
-            let mut accs = make_accs();
-            for wr in weighted_rows.iter() {
-                let row = wr.index;
-                let w = wr.weight;
+        let visit_row = |index: usize,
+                         accs: &mut [BernoulliBlockHessianAccumulator]|
+         -> Result<(), String> {
+            let WeightedOuterRow { index: row, weight, .. } = weighted_rows[index];
+            if flex_active {
                 let row_dirs = unique_dirs
                     .iter()
                     .map(|direction| {
                         self.row_primary_direction_from_flat(row, slices, primary, direction)
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                let row_ctx = Self::row_ctx(cache, row);
                 let row_pairs = pair_indices
                     .iter()
-                    .map(|&(u_idx, v_idx)| (&row_dirs[u_idx], &row_dirs[v_idx]))
+                    .map(|&(u, v)| (&row_dirs[u], &row_dirs[v]))
                     .collect::<Vec<_>>();
                 let fourths = self.row_primary_fourth_contracted_many(
                     row,
                     block_states,
                     cache,
-                    row_ctx,
+                    Self::row_ctx(cache, row),
                     &row_pairs,
                 )?;
-                for (idx, mut fourth) in fourths.into_iter().enumerate() {
-                    if w != 1.0 {
-                        fourth.mapv_inplace(|value| value * w);
+                for (acc, mut fourth) in accs.iter_mut().zip(fourths) {
+                    if weight != 1.0 {
+                        fourth.mapv_inplace(|value| value * weight);
                     }
-                    accs[idx].add_pullback(self, row, slices, primary, &fourth);
+                    acc.add_pullback(self, row, slices, primary, &fourth);
                 }
-                bump_progress(&progress);
+            } else {
+                let projections = unique_dirs
+                    .iter()
+                    .map(|direction| {
+                        let q = self
+                            .marginal_design
+                            .dot_row_view(row, direction.slice(s![slices.marginal.clone()]));
+                        let g = self
+                            .slope_design
+                            .dot_row_view(row, direction.slice(s![slices.slope.clone()]));
+                        (q, g)
+                    })
+                    .collect::<Vec<_>>();
+                let full = self.rigid_fourth_full_cached(block_states, cache, row)?;
+                for (acc, &(u, v)) in accs.iter_mut().zip(&pair_indices) {
+                    let ((uq, ug), (vq, vg)) = (projections[u], projections[v]);
+                    let fourth = contract_fourth_full(full, uq, ug, vq, vg);
+                    acc.add_pullback_rigid_2x2(self, row, &fourth, weight);
+                }
             }
-            accs
-        } else {
-            gam_runtime::parallel::fan_out(|| {
-                gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                    weighted_rows.len(),
-                    |index_range| -> Result<_, String> {
-                        let mut accs = make_accs();
-                        for wr in &weighted_rows[index_range] {
-                            let row = wr.index;
-                            let w = wr.weight;
-                            let row_dirs = unique_dirs
-                                .iter()
-                                .map(|direction| {
-                                    self.row_primary_direction_from_flat(
-                                        row, slices, primary, direction,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, String>>()?;
-                            let row_ctx = Self::row_ctx(cache, row);
-                            let row_pairs = pair_indices
-                                .iter()
-                                .map(|&(u_idx, v_idx)| (&row_dirs[u_idx], &row_dirs[v_idx]))
-                                .collect::<Vec<_>>();
-                            let fourths = self.row_primary_fourth_contracted_many(
-                                row,
-                                block_states,
-                                cache,
-                                row_ctx,
-                                &row_pairs,
-                            )?;
-                            for (idx, mut fourth) in fourths.into_iter().enumerate() {
-                                if w != 1.0 {
-                                    fourth.mapv_inplace(|value| value * w);
-                                }
-                                accs[idx].add_pullback(self, row, slices, primary, &fourth);
-                            }
-                            bump_progress(&progress);
-                        }
-                        Ok(accs)
-                    },
-                    |mut left, right| -> Result<_, String> {
-                        for (l, r) in left.iter_mut().zip(right.iter()) {
-                            l.add(r);
-                        }
-                        Ok(left)
-                    },
-                )
-            })?
-            .unwrap_or_else(make_accs)
+            bump_progress(&progress);
+            Ok(())
         };
+        let accs = Self::fold_hessian_accumulators(n_rows, n_pairs, make_accs, visit_row)?;
         log::debug!(
             "[BMS batched d2H done] n={} rows={} p={} pairs={} unique_dirs={} elapsed={:.3}s",
             n,
@@ -4202,6 +3784,38 @@ impl BernoulliMarginalSlopeFamily {
             .into_iter()
             .map(|acc| Some(Arc::new(acc.into_operator(slices)) as Arc<dyn HyperOperator>))
             .collect())
+    }
+
+    /// Fold `count` items into one Hessian accumulator per direction, across the
+    /// whole pool wherever the caller stands: an item declares its `work` in
+    /// rows, so a leaf holds the work of one base block however few rows the fit
+    /// has. Each leaf keeps its own matrix products on its worker.
+    fn fold_hessian_accumulators(
+        count: usize,
+        work: usize,
+        zero: impl Fn() -> Vec<BernoulliBlockHessianAccumulator> + Sync,
+        visit: impl Fn(usize, &mut [BernoulliBlockHessianAccumulator]) -> Result<(), String> + Sync,
+    ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
+        Ok(gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            count,
+            work,
+            |items| {
+                gam_problem::with_nested_parallel(|| {
+                    let mut accs = zero();
+                    for item in items {
+                        visit(item, &mut accs)?;
+                    }
+                    Ok::<_, String>(accs)
+                })
+            },
+            |mut left, right| {
+                for (left, right) in left.iter_mut().zip(&right) {
+                    left.add(right);
+                }
+                Ok(left)
+            },
+        )?
+        .unwrap_or_else(zero))
     }
 
     pub(crate) fn find_or_push_unique_direction(

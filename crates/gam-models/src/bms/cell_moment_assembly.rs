@@ -1355,7 +1355,7 @@ impl BernoulliMarginalSlopeFamily {
     ///
     /// The FLEX third/fourth row contraction kernels
     /// (`row_primary_{third,fourth}_contracted*`) read the per-cell
-    /// moments through `row_cell_moments_for_third_degree15`, which only
+    /// moments through `standard_normal_row_cells`, which only
     /// consults an *already-built* bundle. Without a serial prewarm, the first
     /// row to need degree-15 moments finds no bundle and falls back to
     /// `evaluate_cell_derivative_moments_uncached` — recomputing the
@@ -1416,21 +1416,6 @@ impl BernoulliMarginalSlopeFamily {
             Some(Ok(None)) | None => Ok(None),
             Some(Err(err)) => Err(err.clone()),
         }
-    }
-
-    pub(crate) fn row_cell_moments_for_third_degree15<'a>(
-        &self,
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<Option<&'a [CachedDenestedCellMoments]>, String> {
-        if let Some(bundle) = self.existing_bundle_for_degree(cache, 21)?
-            && let Some(cells) = bundle.row(row, 15)
-        {
-            return Ok(Some(cells));
-        }
-        Ok(self
-            .existing_bundle_for_degree(cache, 15)?
-            .and_then(|bundle| bundle.row(row, 15)))
     }
 
     /// Per-row uncontracted third-derivative tensor in the rigid path.

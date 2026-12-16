@@ -1,7 +1,6 @@
-//! gam#3290: an empirical-law FLEX row's third and fourth contractions sum
-//! the row's calibration cells, the lowering the standard-normal law uses,
-//! instead of carrying the row program's dense `r`-wide jets. The dense jets
-//! stay here as the oracle: at two link widths, on a row with both deviation
+//! gam#3290: an empirical-law FLEX row's derivatives are summed over its nodes
+//! in span-local powers (`empirical_flex_row`) instead of carrying the row
+//! program's dense `r`-wide jets. The dense jets stay here as the oracle: at two link widths, on a row with both deviation
 //! blocks active, the production contractions match the dense row program
 //! contracted along the same directions from the same intercept root.
 //!
@@ -19,8 +18,8 @@ use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
 use std::sync::{Arc, Mutex};
 
-/// Rounded operations in one node term of the widest contraction, the fourth
-/// (`EmpiricalCalibrationCell::fourth`): fifteen cubic coefficient
+/// Rounded operations in one node term of the widest contraction, the fourth,
+/// written out over the primaries: fifteen cubic coefficient
 /// polynomials and the cell's cubic `η` evaluated by Horner's rule (six each),
 /// the two Hermite weights `η² − 1` and `3η − η³` (five), the fourteen products
 /// and sums of the Faà di Bruno combination (seven `3+1`/`2+2` products and
