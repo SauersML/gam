@@ -630,10 +630,8 @@ pub(super) fn default_beta_guess_external(
     // without one, column 0 is a covariate and gets the coefficient that comes closest to that
     // constant. For a column of ones the factor is exactly one.
     if beta[intercept_col] != 0.0 {
-        let mut unit = Array1::<f64>::zeros(x.ncols());
-        unit[intercept_col] = 1.0;
         let (mut sum, mut squares) = (0.0, 0.0);
-        for (&value, &weight) in x.matrixvectormultiply(&unit).iter().zip(priorweights.iter()) {
+        for (&value, &weight) in x.extract_column(intercept_col).iter().zip(priorweights.iter()) {
             sum += weight * value;
             squares += weight * value * value;
         }

@@ -515,6 +515,9 @@ pub fn smooth_score_test(
                 .ok_or(SmoothScoreTestRefusal::InconsistentFit)?,
             None => 0.0,
         };
+    // `ν` belongs to the unpenalized residual and the added terms to REML's `φ̂`. Outside a balanced
+    // design they agree only roughly, and a sum that is not positive says nothing: `ν` stays.
+    let inverse_df = if inverse_df > 0.0 { inverse_df } else { scale_inverse_df };
     let law = if inverse_df > 0.0 {
         Dispersion::Estimated { df: 1.0 / inverse_df }
     } else {
