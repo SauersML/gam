@@ -23,7 +23,7 @@ use gam_models::response_geometry::{
     SharedTangentPenalty, SharedTangentRemlRequest, fit_shared_tangent_reml,
 };
 use gam_solve::estimate::EstimationError;
-use gam_terms::smooth::TermCollectionDesign;
+use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2, Array3, Axis};
 use serde::{Deserialize, Serialize};
 
@@ -263,6 +263,7 @@ pub fn fit_shared_tangent_formula(
             "response geometry shared REML does not support offsets".to_string(),
         ));
     }
+    TermCollectionSpec::refuse_constrained_terms("a response-geometry fit", [&standard.spec])?;
     let design = gam_terms::smooth::build_term_collection_design(standard.data.view(), &standard.spec)
         .map_err(|err| format!("failed to build formula design matrix: {err}"))?;
     fit_shared_tangent_design(design, tangent.clone(), (*standard.weights).clone(), fisher_rao_w)
@@ -809,6 +810,30 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// The joint tangent REML solves without inequalities.
+    #[test]
+    fn a_constrained_term_is_refused_by_both_joint_fits() {
+        let dataset = sphere_dataset(40);
+        let tangent = Array2::from_shape_fn((40, 2), |(row, column)| {
+            dataset.values[[row, column + 1]]
+        });
+        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
+            let formula = format!("y0 ~ {term}");
+            let on_the_manifold =
+                fit_response_geometry(&dataset, &formula, &sphere_request(), None).err();
+            let in_the_tangent_space =
+                fit_shared_tangent_formula(&dataset, &formula, &tangent, &FitConfig::default(), None)
+                    .err();
+            for refusal in [on_the_manifold, in_the_tangent_space] {
+                let refusal = refusal.map(|error| error.to_string()).unwrap_or_default();
+                assert!(
+                    refusal.contains("a response-geometry fit does not support constrained terms"),
+                    "{term}: {refusal:?}"
+                );
+            }
+        }
     }
 
     #[test]
