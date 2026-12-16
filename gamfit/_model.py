@@ -32,7 +32,7 @@ from ._survival import (
 )
 from ._tables import (
     identifiers,
-    normalize_table,
+    model_table,
     restore_output_table,
 )
 
@@ -102,12 +102,7 @@ class Model:
 
     def _table(self, data: Any) -> tuple[Any, str]:
         """``data`` with only the columns of the table the model was fitted from."""
-        fitted = self._prediction_model.training_headers
-        return normalize_table(
-            data,
-            columns=None if fitted is None else set(fitted),
-            positional_headers=self._prediction_model.positional_headers,
-        )
+        return model_table(self._prediction_model, data)
 
     def predict(
         self,

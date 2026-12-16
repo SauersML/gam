@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ._binding import rust_module
-from ._tables import normalize_table
+from ._tables import model_table
 from .errors import FormulaError
 
 if TYPE_CHECKING:
@@ -90,11 +90,7 @@ class MultinomialModel:
         return self._model.saved()
 
     def _table(self, data: Any) -> Any:
-        return normalize_table(
-            data,
-            columns=self._model.training_headers,
-            positional_headers=self._model.positional_headers,
-        )[0]
+        return model_table(self._model, data)[0]
 
     def predict(
         self, data: Any, *, interval: float | None = None

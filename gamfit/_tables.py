@@ -57,7 +57,7 @@ def normalize_table(
     if not views:
         raise DataError("the table has no columns")
     if columns is not None:
-        wanted = columns(list(views)) if callable(columns) else columns
+        wanted = set(columns(list(views)) if callable(columns) else columns)
         names = [name for name in views if name in wanted] or list(views)[:1]
         views = {name: views[name] for name in names}
         if kind in _ARROW_TABLE_KINDS:
@@ -74,6 +74,14 @@ def normalize_table(
         [(name, _column_payload(name, view)) for name, view in views.items()]
     )
     return native, kind
+
+
+def model_table(model: Any, data: Any) -> tuple[_EncodedTable, str]:
+    """:func:`normalize_table` for a fitted model of the engine: of a named table only the columns
+    of the training table, and an array in the order that the predictors had there."""
+    return normalize_table(
+        data, columns=model.training_headers, positional_headers=model.positional_headers
+    )
 
 
 # Table kinds whose frames export the Arrow C stream themselves (Polars natively,

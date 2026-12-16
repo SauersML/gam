@@ -98,6 +98,12 @@ def test_names_like_those_of_an_array_do_not_change_the_order(without_names) -> 
         atol=1e-12,
     )
 
+    draws = both.sample(train, samples=50, seed=1)
+    np.testing.assert_array_equal(
+        draws.predict(without_names(named.to_numpy()))["posterior_mean"],
+        draws.predict(named)["posterior_mean"],
+    )
+
     # The response is no predictor: with it the array is one column too wide.
     one = gamfit.fit(train[["x1", "y"]], "y ~ x1", family="gaussian")
     with pytest.raises(SchemaMismatchError, match=r'\["x1"\]'):
