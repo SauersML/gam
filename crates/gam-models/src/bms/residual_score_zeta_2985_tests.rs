@@ -15,7 +15,7 @@ use crate::row_kernel::{RowKernel, RowSet, build_row_kernel_cache, row_kernel_gr
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::{InverseLink, StandardLink};
 use ndarray::{Array1, Array2};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A deterministic draw in `(0, 1)`.
 fn unit(i: usize, salt: u64) -> f64 {
@@ -144,9 +144,7 @@ impl Fixture {
             cell_moment_lru: new_cell_moment_lru_cache(&policy),
             cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             outer_start_levels: None,
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
         };
         (family, build)
     }
@@ -268,4 +266,29 @@ fn the_probe_rows_are_a_real_kernel_width_2985() {
     let (family, _) = fixture.family_at(&fixture.zeta);
     let kernel = ResidualDriveKernel::new(family, fixture.states()).expect("residual kernel");
     assert_eq!(kernel.n_coefficients(), 3 + 2 + 2);
+}
+
+/// The pooled channels are sums over all rows, and the same fit must give the
+/// same bits however many threads add them.
+#[test]
+fn the_sensitivity_keeps_its_bits_on_any_number_of_threads() {
+    for law in [Law::StandardNormal, Law::GlobalEmpirical] {
+        let fixture = Fixture::new(240, law);
+        let (family, build) = fixture.family_at(&fixture.zeta);
+        let kernel = ResidualDriveKernel::new(family, fixture.states()).expect("residual kernel");
+        let sensitivity = |threads: usize| -> Vec<u64> {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool")
+                .install(|| kernel.score_zeta_sensitivity(build.as_ref()))
+                .expect("the pooled block has a score/ζ sensitivity")
+                .iter()
+                .map(|value| value.to_bits())
+                .collect()
+        };
+        let (one, eight) = (sensitivity(1), sensitivity(8));
+        let moved = one.iter().zip(&eight).filter(|(a, b)| a != b).count();
+        assert_eq!(moved, 0, "{moved} of {} entries depend on the threads", one.len());
+    }
 }

@@ -1218,7 +1218,7 @@ mod tests {
         );
     }
 
-    fn logit_reset_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Array2<f64>) {
+    pub(crate) fn logit_reset_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Array2<f64>) {
         let y = array![0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
         let x = array![
@@ -2298,6 +2298,57 @@ mod tests {
             (costs[last] - costs[last - 1]).abs() <= band * (grid[last] - grid[last - 1]),
             "upper-edge criterion must plateau\n{table}"
         );
+    }
+
+    /// The gradient of a Firth criterion along a moving design is the slope of its cost.
+    ///
+    /// The solver's working response carries the Jeffreys score `∂Φ/∂η`. Read as the likelihood
+    /// score, it priced `∂Φ/∂η·X_τβ̂` twice, once there and once in `Φ`'s own partials.
+    #[test]
+    fn a_moving_design_counts_the_jeffreys_score_once() {
+        let y = array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
+        let w = array![1.0, 2.0, 1.0, 0.5, 1.0, 1.5, 1.0, 1.0];
+        let x = array![
+            [1.0, -1.0, 0.3],
+            [1.0, -0.7, -0.2],
+            [1.0, -0.3, 0.4],
+            [1.0, 0.0, -0.5],
+            [1.0, 0.2, 0.6],
+            [1.0, 0.6, -0.4],
+            [1.0, 0.9, 0.2],
+            [1.0, 1.3, -0.1],
+        ];
+        let x_tau = array![
+            [0.0, 0.5, -0.2],
+            [0.0, -0.3, 0.1],
+            [0.0, 0.2, 0.4],
+            [0.0, -0.6, -0.3],
+            [0.0, 0.4, 0.1],
+            [0.0, -0.1, 0.6],
+            [0.0, 0.3, -0.5],
+            [0.0, 0.7, 0.2],
+        ];
+        let s = array![[0.0, 0.0, 0.0], [0.0, 1.2, 0.1], [0.0, 0.1, 0.7]];
+        let s_tau = array![[0.0, 0.0, 0.0], [0.0, 0.3, -0.1], [0.0, -0.1, 0.2]];
+        let rho = array![0.15];
+        for link in [StandardLink::Logit, StandardLink::Probit] {
+            let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+                ResponseFamily::Binomial,
+                InverseLink::Standard(link),
+            ));
+            let cfg = RemlConfig::external(likelihood, 1e-12, true).with_max_iterations(500);
+            let state = build_logit_state(&y, &w, &x, &s, &cfg);
+            let hyper =
+                DirectionalHyperParam::single_penalty(0, x_tau.clone(), s_tau.clone(), None, None)
+                    .expect("design-moving direction");
+            let gradient = single_directional_tau_gradient(&state, &rho, hyper)
+                .expect("the gradient along the design");
+            let slope = fd_directional_tau_cost_gradient(&y, &w, &x, &s, &cfg, &rho, &x_tau, &s_tau);
+            assert!(
+                (gradient - slope).abs() <= 1e-6 * (1.0 + slope.abs()),
+                "{link:?}: gradient {gradient:.10e}, slope of the cost {slope:.10e}"
+            );
+        }
     }
 
     #[test]
@@ -5351,94 +5402,6 @@ pub(crate) struct EvalShared {
     /// plain ndarray matvecs (no rayon inside the `OnceLock` closure — the
     /// `get_or_init`+`into_par_iter` deadlock trap does not apply).
     pub(crate) penalty_scores_at_mode: std::sync::OnceLock<Arc<Vec<Array1<f64>>>>,
-    /// Per-evaluation-point cache of the #784 block-local Laplace-to-sampling
-    /// correction. The correction is a deterministic function of ONLY this
-    /// bundle's converged inner state (`pirls_result`, `h_total`), the
-    /// `RemlState`'s fixed `canonical_penalties`, and the bundle's ρ, so its
-    /// value and gradient are identical for the value-only, value+gradient,
-    /// and value+gradient+Hessian assemble calls that share this bundle at a
-    /// single ρ, and are computed once per inner solution (exact hoist — #784,
-    /// #1082). Its ρ-Hessian is a second pass over the quadrature nodes, paid
-    /// only by an evaluation that asks for the Hessian; an entry computed
-    /// without it serves every call that does not.
-    pub(crate) block_local_correction: BlockLocalCorrectionCell,
-}
-
-/// The [`EvalShared::block_local_correction`] slot. Unlike the bundle's
-/// `OnceLock` caches it can be upgraded once, from an entry computed without
-/// the ρ-Hessian to one with it; a clone copies the entry, as a cloned
-/// `OnceLock` does.
-#[derive(Default)]
-pub(crate) struct BlockLocalCorrectionCell(std::sync::Mutex<Option<BlockLocalCorrectionCache>>);
-
-impl BlockLocalCorrectionCell {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<BlockLocalCorrectionCache>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The cached entry for `n_ext`, when it serves an evaluation that does or
-    /// does not (`want_hessian`) ask for the ρ-Hessian.
-    pub(crate) fn get(
-        &self,
-        n_ext: usize,
-        want_hessian: bool,
-    ) -> Option<BlockLocalCorrectionCache> {
-        self.slot()
-            .as_ref()
-            .filter(|entry| entry.n_ext == n_ext && (entry.carries_hessian || !want_hessian))
-            .cloned()
-    }
-
-    /// Store `entry` unless the slot already holds one that serves at least
-    /// as much. Racing writers built from identical inputs, so either is
-    /// correct.
-    pub(crate) fn store(&self, entry: BlockLocalCorrectionCache) {
-        let mut slot = self.slot();
-        let keep = slot.as_ref().is_some_and(|held| {
-            held.n_ext == entry.n_ext && (held.carries_hessian || !entry.carries_hessian)
-        });
-        if !keep {
-            *slot = Some(entry);
-        }
-    }
-}
-
-impl Clone for BlockLocalCorrectionCell {
-    fn clone(&self) -> Self {
-        Self(std::sync::Mutex::new(self.slot().clone()))
-    }
-}
-
-/// One bundle's #784 block-local correction, as
-/// [`EvalShared::block_local_correction`] holds it.
-#[derive(Clone)]
-pub(crate) struct BlockLocalCorrectionCache {
-    /// The external-coordinate count the terms were laid out for. With ψ
-    /// coordinates present the seam declines (the cheap zero), and `n_ext` is
-    /// fixed for a fit, so one entry suffices.
-    pub(crate) n_ext: usize,
-    pub(crate) terms: Arc<outer_eval::TkCorrectionTerms>,
-    /// Whether `terms` was computed for an evaluation that asked for the
-    /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
-    /// `None` because the correction declined or has none on this fit.
-    pub(crate) carries_hessian: bool,
-    /// The #2623 ρ-block audit record for the SAME computation, so a later
-    /// assemble call at this ρ that reads the cache can re-publish it. Without
-    /// that, the audit window — which is cleared at the start of every
-    /// assemble call — would report the second and third calls at an engaged ρ
-    /// as DECLINED, and an FD row asserting engagement would fail on a fit
-    /// where the splice ran. `None` when the splice declined or when the audit
-    /// was disarmed (the production case, which allocates nothing).
-    pub(crate) audit: Option<crate::estimate::outer_eval_capture::QuadratureMarginalAudit>,
-    /// The certified paired-rule error of the quadrature `terms` was integrated
-    /// with, in `V`'s own units, so a later assemble at this ρ that reads the
-    /// cache publishes the same `band_f` term the computing one did (#3004).
-    /// `0.0` when the splice declined. Unlike `audit` this is carried whether or
-    /// not the ρ-block audit is armed: the certificate's band must exist wherever
-    /// the correction does.
-    pub(crate) quadrature_error: f64,
 }
 
 /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, for an inner
@@ -5908,7 +5871,7 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 /// * the `ReparamResult` payload, the dominant term beyond n: besides
 ///   `s_transformed`, `qs` and `e_transformed` it carries one rotated penalty
 ///   per smoothing coordinate, each with a dense p×p Gram, so it grows as K·p²;
-/// * the p-length penalized gradient, the Firth hat diagonal and any
+/// * the p-length penalized gradient, the Jeffreys row score and any
 ///   transformed inequality constraints.
 /// A small constant overhead absorbs scalar fields, enum discriminants, and
 /// the HashMap entry. Every array the entry owns is counted: an entry that
@@ -5928,7 +5891,7 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
-        crate::pirls::FirthDiagnostics::Active { hat_diag, .. } => hat_diag.len(),
+        crate::pirls::FirthDiagnostics::Active { eta_score, .. } => eta_score.len(),
     };
     let constraints = result
         .linear_constraints_transformed
@@ -6495,6 +6458,7 @@ pub(crate) struct RemlState<'a> {
     /// without one DECLINES: its own error would then be charged into `band_f`
     /// against a target nothing derived.
     pub(crate) block_correction_value_band: std::sync::Mutex<Option<f64>>,
+    pub(crate) block_corrections: outer_eval::BlockCorrectionStore,
     /// Adaptive IFT step-cap controller, the hypergradient budget controller,
     /// and the two mode-response caches.
     ///

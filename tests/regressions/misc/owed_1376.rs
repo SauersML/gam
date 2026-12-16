@@ -232,20 +232,9 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
             InverseLink::Standard(StandardLink::Identity),
         ),
         options: FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             max_iter: 30,
-            tol: 1e-6,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
+            ..FitOptions::default()
         },
         kappa_options: SpatialLengthScaleOptimizationOptions {
             enabled: true,
@@ -362,20 +351,9 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
             InverseLink::Standard(StandardLink::Identity),
         ),
         options: FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             max_iter: 30,
-            tol: 1e-6,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
+            ..FitOptions::default()
         },
         kappa_options: SpatialLengthScaleOptimizationOptions {
             enabled: true,

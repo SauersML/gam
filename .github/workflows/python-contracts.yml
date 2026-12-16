@@ -12,6 +12,7 @@ on:
       - "tests/**"
       - "gamfit/**"
       - "bench/pygam_compare/**"
+      - "bench/speed/**"
       - "bench/pvalue_calibration/**"
       - "src/inference/model.rs"
       - "src/inference/predict/mod.rs"

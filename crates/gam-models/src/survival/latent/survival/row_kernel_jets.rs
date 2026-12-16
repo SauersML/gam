@@ -271,7 +271,7 @@ impl LatentExactExpansion {
         if value == 0.0 {
             return Ok(0.0);
         }
-        Ok(f64::next_up(value))
+        Ok(Self::next_up(value))
     }
 
     fn scalar(value: f64) -> Self {
@@ -465,6 +465,24 @@ impl LatentExactExpansion {
         Ok(out)
     }
 
+    #[inline]
+    fn next_up(value: f64) -> f64 {
+        if value.is_nan() || value == f64::INFINITY {
+            value
+        } else if value == 0.0 {
+            f64::from_bits(1)
+        } else if value > 0.0 {
+            f64::from_bits(value.to_bits() + 1)
+        } else {
+            f64::from_bits(value.to_bits() - 1)
+        }
+    }
+
+    #[inline]
+    fn next_down(value: f64) -> f64 {
+        -Self::next_up(-value)
+    }
+
     /// Sign of the exact expansion after adding one binary64 scalar.
     ///
     /// Every finite binary64 is an integer multiple of 2^-1074. Accumulating
@@ -506,8 +524,8 @@ impl LatentExactExpansion {
     /// neighbours is nearer — the radius of its rounding cell.
     #[inline]
     fn rounding_cell_radius(value: f64) -> f64 {
-        let up = f64::next_up(value) - value;
-        let down = value - f64::next_down(value);
+        let up = Self::next_up(value) - value;
+        let down = value - Self::next_down(value);
         0.5 * up.min(down)
     }
 
@@ -587,9 +605,9 @@ impl LatentExactExpansion {
                 return Self::certify_exact_sum_against_mass(candidate, mass);
             }
             let adjacent = if residual_sign > 0.0 {
-                f64::next_up(candidate)
+                Self::next_up(candidate)
             } else {
-                f64::next_down(candidate)
+                Self::next_down(candidate)
             };
             if !adjacent.is_finite() {
                 return Err("the exact cumulant is outside the finite binary64 range");
@@ -646,8 +664,8 @@ impl LatentExactExpansion {
                     // exactly on a midpoint. The certification refused precisely
                     // the inputs it can round exactly.
                     //
-                    // `candidate` and `adjacent` are bit-adjacent -- `f64::next_up` /
-                    // `f64::next_down` are `to_bits() +/- 1` -- so exactly one of the
+                    // `candidate` and `adjacent` are bit-adjacent -- `next_up` /
+                    // `next_down` are `to_bits() +/- 1` -- so exactly one of the
                     // two has an even significand, and the low bit of the pattern
                     // is that significand's LSB. Selecting the even one IS the
                     // tie-to-even neighbour; no tolerance and no choice enter.
@@ -933,49 +951,32 @@ fn latent_kernel_evaluate_terms(
         });
     }
     let log_qdot = if needs_qdot { state.qdot.ln() } else { 0.0 };
-    let mut rungs = LatentSignedTerms::new();
+    if let Some(sum) = latent_kernel_evaluate_terms_in_a_basis(bundle, state, terms, log_qdot) {
+        return Ok(sum);
+    }
+    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
+    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
     for term in terms {
         if term.coeff == 0.0 {
             continue;
         }
-        let log_abs = term.coeff.abs().ln()
-            + term.q_exp as f64 * state.q
-            + term.tau_exp as f64 * state.log_sigma_factor
-            + term.qdot_power as f64 * log_qdot
-            + bundle.get(term.k);
-        // `ln K_k` carries the prefix `kμ + k²σ²/2` and is rounded at its size.
-        let k = term.k as f64;
-        let prefix = k * (state.mu + 0.5 * k * state.sigma * state.sigma);
-        rungs.push(log_abs, term.coeff.signum(), log_abs + prefix.abs().ln_1p());
+        log_mags.push(
+            term.coeff.abs().ln()
+                + term.q_exp as f64 * state.q
+                + term.tau_exp as f64 * state.log_sigma_factor
+                + term.qdot_power as f64 * log_qdot
+                + bundle.get(term.k),
+        );
+        signs.push(term.coeff.signum());
     }
-    let sum = latent_kernel_terms_in_a_basis(bundle, state, terms, log_qdot)
-        .filter(|derivatives| derivatives.log_size < rungs.log_size)
-        .unwrap_or(rungs);
-    Ok(signed_log_sum_exp(&sum.log_abs, &sum.signs))
+    if log_mags.is_empty() {
+        return Ok((f64::NEG_INFINITY, 0.0));
+    }
+    Ok(signed_log_sum_exp(&log_mags, &signs))
 }
 
-/// The summands of one term list in one basis.
-struct LatentSignedTerms {
-    log_abs: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
-    signs: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
-    /// `ln` of the largest rounding error among the summands, in units of the machine epsilon.
-    log_size: f64,
-}
-
-impl LatentSignedTerms {
-    fn new() -> Self {
-        Self { log_abs: SmallVec::new(), signs: SmallVec::new(), log_size: f64::NEG_INFINITY }
-    }
-
-    fn push(&mut self, log_abs: f64, sign: f64, log_size: f64) {
-        self.log_abs.push(log_abs);
-        self.signs.push(sign);
-        self.log_size = self.log_size.max(log_size);
-    }
-}
-
-/// The same term list in the `∂_a^j K_0` basis, or `None` when that basis is
-/// unavailable for this bundle or this term list (#2610).
+/// The same term list evaluated in the `∂_a^j K_0` basis, or `None` when that
+/// basis is unavailable for this bundle or this term list (#2610).
 ///
 /// The rung basis and this one are related by an exact integer change of basis,
 /// so this is not an approximation — it is the same sum with the cancellation
@@ -983,25 +984,20 @@ impl LatentSignedTerms {
 /// repair. `∂_{log σ} K_0` reaches the rung basis as `σ²(−mK_1 + m²K_2)`, whose
 /// two summands agree to `~1/(120σ²)` of their own size; in this basis the
 /// identical quantity is `σ² ∂_a² K_0`, one entry, because the `∂_a` coefficient
-/// cancels ANALYTICALLY when like powers are collected.
-///
-/// At a small `σ` it is the other way round: `σ^j ∂_a^j K_0` is a sum of `O(1)`
-/// terms that comes out at `O(σ^j)`. So the caller compares what each basis sums.
-/// The size of an entry against its own value does not decide it: an entry that
-/// passes through zero has lost its digits, and still adds next to nothing to
-/// the sum.
+/// cancels ANALYTICALLY when like powers are collected. Past `log σ ≈ 5.4` that
+/// is the difference between a curvature and its roundoff.
 ///
 /// Requires `q_exp == k` on every term. That is not a restriction in practice:
 /// the differentiation rules shift `q_exp` and `k` in lockstep, and every base
 /// term the row expression builds starts on the diagonal, so the whole
 /// derivative tree stays there. A term off the diagonal routes to the rung
 /// basis rather than being handled approximately.
-fn latent_kernel_terms_in_a_basis(
+fn latent_kernel_evaluate_terms_in_a_basis(
     bundle: &LogLognormalKernelBundle,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     log_qdot: f64,
-) -> Option<LatentSignedTerms> {
+) -> Option<(f64, f64)> {
     let tower = bundle.log_scaled_a_derivatives.as_ref()?;
     let mut max_rung = 0usize;
     let mut max_tau_exp = 0usize;
@@ -1043,30 +1039,33 @@ fn latent_kernel_terms_in_a_basis(
             }
         }
     }
-    let mut sum = LatentSignedTerms::new();
+    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
+    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
     for qdot_power in 0..=max_qdot_power {
         for tau_exp in 0..=max_tau_exp {
             for power in 0..=max_rung {
                 let coefficient =
                     coefficients[(qdot_power * tau_stride + tau_exp) * rung_stride + power];
-                if coefficient == 0.0 {
+                let entry = tower[power];
+                if coefficient == 0.0 || entry.sign == 0.0 {
                     continue;
                 }
-                let entry = tower[power];
                 // `tower` holds `σ^j ∂_a^j K_0`, so the stored `σ^j` is divided
                 // back out alongside the term's own `σ^{tau_exp}`.
-                let log_factor = coefficient.abs().ln()
-                    + (tau_exp as f64 - power as f64) * state.log_sigma_factor
-                    + qdot_power as f64 * log_qdot;
-                sum.push(
-                    log_factor + entry.log_abs,
-                    coefficient.signum() * entry.sign,
-                    log_factor + entry.log_size,
+                log_mags.push(
+                    coefficient.abs().ln()
+                        + (tau_exp as f64 - power as f64) * state.log_sigma_factor
+                        + qdot_power as f64 * log_qdot
+                        + entry.log_abs,
                 );
+                signs.push(coefficient.signum() * entry.sign);
             }
         }
     }
-    Some(sum)
+    if log_mags.is_empty() {
+        return Some((f64::NEG_INFINITY, 0.0));
+    }
+    Some(signed_log_sum_exp(&log_mags, &signs))
 }
 
 #[inline]
@@ -1313,7 +1312,7 @@ mod tests_multidir_kernel {
                 + MULTIDIR_COMBINE_OPERATIONS;
         const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
         let operation_roundoff = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
-        let gamma = f64::next_up(
+        let gamma = LatentExactExpansion::next_up(
             operation_roundoff / (1.0 - operation_roundoff),
         );
         let exact = latent_certified_cumulants(
@@ -1323,13 +1322,13 @@ mod tests_multidir_kernel {
         )?;
         for mask in 1..term_lists.len() {
             let relative_roundoff =
-                f64::next_up(gamma * exact[mask].absolute_term_mass);
+                LatentExactExpansion::next_up(gamma * exact[mask].absolute_term_mass);
             let gradual_underflow =
                 MULTIDIR_MAX_OPERATIONS as f64 * f64::from_bits(1);
             let arithmetic_bound =
-                f64::next_up(relative_roundoff + gradual_underflow);
+                LatentExactExpansion::next_up(relative_roundoff + gradual_underflow);
             let error =
-                f64::next_up((out.coeffs[mask] - exact[mask].value).abs());
+                LatentExactExpansion::next_up((out.coeffs[mask] - exact[mask].value).abs());
             assert!(
                 error <= arithmetic_bound,
                 "{context}: MultiDir mask {mask:#06b} escaped its derived forward-error \
@@ -1519,7 +1518,7 @@ fn latent_certified_cumulants<const M: usize>(
                     .and_then(|term| cumulant.add(term))
                     .map_err(|reason| unresolved_with_span(mask, reason))?;
                 cumulant = subtract;
-                let term_mass = f64::next_up(
+                let term_mass = LatentExactExpansion::next_up(
                     certificates[block].absolute_term_mass
                         * rounded_moments[complement].abs(),
                 );
@@ -1530,7 +1529,7 @@ fn latent_certified_cumulants<const M: usize>(
                     ));
                 }
                 absolute_term_mass =
-                    f64::next_up(absolute_term_mass + term_mass);
+                    LatentExactExpansion::next_up(absolute_term_mass + term_mass);
                 if !absolute_term_mass.is_finite() {
                     return Err(unresolved(
                         mask,
@@ -1572,9 +1571,10 @@ fn latent_certified_cumulants<const M: usize>(
 /// term list is constructed.
 ///
 /// Extracted so the value-only lift and the order-two lift cannot drift: the
-/// bundle's `max_k` decides which rungs exist and how long the `∂_a` tower is, so
-/// two lifts that computed it differently would evaluate the same base term list
-/// on different data (#2714).
+/// bundle's `max_k` decides which rungs exist AND (through
+/// `log_scaled_a_derivative_tower`) how long the `∂_a` tower is, so two lifts
+/// that computed it differently would evaluate the same base term list on
+/// different data (#2714).
 fn latent_kernel_sum_max_k<const K: usize>(
     base_terms: &[LatentKernelPrimaryTerm],
     primary_directions: &[LatentKernelPrimaryDirection; K],

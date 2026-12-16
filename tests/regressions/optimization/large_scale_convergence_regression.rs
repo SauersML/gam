@@ -157,21 +157,9 @@ fn large_scale_convergence_regression() {
             InverseLink::Standard(StandardLink::Logit),
         ),
         &FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: true,
-            skip_rho_posterior_inference: false,
-            max_iter: 100,
-            tol: 1e-6,
             // D_2 has a 2-d null space (constant + linear).
             nullspace_dims: vec![2],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
+            ..FitOptions::default()
         },
     )
     .expect("large-scale dense Bernoulli-logit fit must succeed");

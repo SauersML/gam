@@ -37,7 +37,7 @@ use gam_problem::{InverseLink, StandardLink};
 use ndarray::Array1;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // ------------------------------------------------------------------
 // Thread-scoped counting allocator.
@@ -197,9 +197,7 @@ fn mfixture(is_score_warp: bool) -> MFixture {
         cell_moment_lru: new_cell_moment_lru_cache(&policy),
         cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
-        auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         outer_start_levels: None,
-        auto_subsample_last_rho: Arc::new(Mutex::new(None)),
     };
     let primary = PrimarySlices {
         q: 0,

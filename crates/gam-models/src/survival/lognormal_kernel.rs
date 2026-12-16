@@ -14,7 +14,7 @@
 use crate::model_types::EstimationError;
 use crate::probability::{log1mexp_positive, signed_log_sum_exp};
 use crate::quadrature::{
-    IntegratedExpectationMode, LogSurvivalSignedValue, QuadratureContext, log_survival_jet,
+    IntegratedExpectationMode, QuadratureContext, log_survival_jet,
     lognormal_laplace_unit_log_term_shared,
 };
 use serde::{Deserialize, Serialize};
@@ -442,10 +442,20 @@ fn validate_kernel_inputs(m: f64, mu: f64, sigma: f64) -> Result<(), EstimationE
 #[derive(Clone, Debug)]
 pub struct LogLognormalKernelBundle {
     pub log_values: Vec<f64>,
+    /// The Laplace half of each `log_values` entry, kept apart from the
+    /// analytic prefix (#2610).
+    ///
+    /// `log K_k = prefix_k + laplace_k` with `prefix_k = k·μ + σ²k²/2` known in
+    /// closed form. Storing the two halves summed is enough to READ a kernel
+    /// value but not enough to difference one accurately, because the prefix
+    /// grows quadratically in `k` and swamps the Laplace part it is added to.
+    /// Retaining `laplace_k` costs one `f64` per rung and is what lets
+    /// [`Self::second_cumulant_ratio`] recover the exact part of a second
+    /// difference instead of subtracting it away.
+    pub log_laplace: Vec<f64>,
     /// `σ^j · ∂_a^j K_0` in signed-log coordinates for `j = 0..=max_k`, where
     /// `a = μ + ln m` is the SINGLE location the `k = 0` kernel depends on
-    /// (#2610), each with the size of what was summed for it. `None` at `m = 0`
-    /// and where `K_0` has no finite logarithm.
+    /// (#2610), or `None` when the analytic branch does not apply.
     ///
     /// `K_0(m,μ,σ) = S(μ + ln m, σ)` because `m` and `μ` enter only through the
     /// product `m·e^U`. That makes `∂_a` the one derivative the rung ladder is
@@ -465,14 +475,87 @@ pub struct LogLognormalKernelBundle {
     ///
     /// Entry `j = 0` is `log_values[0]` verbatim, so a term list that only
     /// reaches `k = 0` evaluates bit-identically on either basis.
-    pub log_scaled_a_derivatives: Option<Vec<LogSurvivalSignedValue>>,
+    pub log_scaled_a_derivatives: Option<Vec<KernelSignedLog>>,
     pub mode: IntegratedExpectationMode,
+}
+
+/// One signed magnitude in logarithmic coordinates.
+///
+/// `sign` is exactly `-1.0`, `0.0`, or `1.0`; `log_abs` is `-∞` when and only
+/// when `sign` is zero.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelSignedLog {
+    pub log_abs: f64,
+    pub sign: f64,
 }
 
 impl LogLognormalKernelBundle {
     #[inline]
     pub fn get(&self, k: usize) -> f64 {
         self.log_values[k]
+    }
+
+    /// `K_{k+2}/K_k − (K_{k+1}/K_k)²`, formed without the cancelling
+    /// subtraction (#2610).
+    ///
+    /// The naive route evaluates both ratios and subtracts. In the large-σ
+    /// regime they agree to `~1/(120σ²)` of their own size, so the difference
+    /// keeps only the bits they do NOT share and the result is noise past
+    /// `log σ ≈ 5.4` — no working precision repairs that, because the cancelled
+    /// quantity keeps shrinking while the roundoff floor does not (#2566).
+    ///
+    /// Factoring the common ratio out first turns the subtraction into one
+    /// `expm1`:
+    ///
+    /// ```text
+    /// R₂ − R₁² = R₂ · (1 − e^Δ) = −R₂ · expm1(Δ),   Δ = 2L_{k+1} − L_{k+2} − L_k
+    /// ```
+    ///
+    /// `expm1` is exact to full relative precision as `Δ → 0`, which is
+    /// precisely where the difference form fails. That alone would only move
+    /// the problem into `Δ`, a second difference of large log-values — except
+    /// that the prefix's second difference is available in closed form:
+    ///
+    /// ```text
+    /// prefix_{k+2} − 2·prefix_{k+1} + prefix_k = σ²   exactly, for every k and μ
+    /// ```
+    ///
+    /// So `Δ = −(σ² + D²laplace)`: the dominant term is exact, and only the
+    /// slowly-varying Laplace half is differenced numerically. For `m = 0` the
+    /// Laplace half is identically zero and `Δ = −σ²` is exact outright.
+    ///
+    /// Returns `None` when the rung is missing or any input is non-finite —
+    /// a caller that cannot form this must fall back rather than receive a
+    /// silently degraded number.
+    pub fn second_cumulant_ratio(&self, k: usize, sigma: f64) -> Option<f64> {
+        if k + 2 >= self.log_values.len() || k + 2 >= self.log_laplace.len() {
+            return None;
+        }
+        let log_k0 = self.log_values[k];
+        let log_k2 = self.log_values[k + 2];
+        if !log_k0.is_finite() || !log_k2.is_finite() {
+            return None;
+        }
+        let (lap0, lap1, lap2) = (
+            self.log_laplace[k],
+            self.log_laplace[k + 1],
+            self.log_laplace[k + 2],
+        );
+        if !(lap0.is_finite() && lap1.is_finite() && lap2.is_finite()) {
+            return None;
+        }
+        let sigma2 = sigma * sigma;
+        if !sigma2.is_finite() {
+            return None;
+        }
+        // Differencing as (lap2 - lap1) - (lap1 - lap0) rather than
+        // lap2 - 2*lap1 + lap0: the two first differences are each small, so
+        // neither intermediate is a large quantity waiting to cancel.
+        let second_difference_laplace = (lap2 - lap1) - (lap1 - lap0);
+        let delta = -(sigma2 + second_difference_laplace);
+        let ratio2 = (log_k2 - log_k0).exp();
+        let value = -ratio2 * delta.exp_m1();
+        if value.is_finite() { Some(value) } else { None }
     }
 }
 
@@ -506,8 +589,12 @@ pub fn log_kernel_bundle(
             log_values.push(prefix);
             prefix += mu + (k as f64 + 0.5) * sigma2;
         }
+        // No Laplace factor on this branch: the kernel IS its prefix, so the
+        // second difference of the Laplace half is exactly zero (#2610).
+        let log_laplace = vec![0.0; max_k + 1];
         return Ok(LogLognormalKernelBundle {
             log_values,
+            log_laplace,
             // `a = μ + ln m` does not exist at `m = 0`, and it is not needed:
             // this branch IS closed form, so no rung difference can cancel.
             log_scaled_a_derivatives: None,
@@ -525,6 +612,7 @@ pub fn log_kernel_bundle(
     let mut shifted_mu = mu + log_m;
     let mut prefix = 0.0;
     let mut mode = IntegratedExpectationMode::ExactClosedForm;
+    let mut log_laplace_values = Vec::with_capacity(max_k + 1);
     for k in 0..=max_k {
         let (log_laplace, val_mode) =
             lognormal_laplace_unit_log_term_shared(quadctx, shifted_mu, sigma);
@@ -533,25 +621,85 @@ pub fn log_kernel_bundle(
         } else {
             f64::NEG_INFINITY
         });
+        // Kept unclamped on purpose: the summed entry above collapses a
+        // non-finite Laplace term to −∞, which is the right reading for a
+        // kernel VALUE but would erase the information a second difference
+        // needs. `second_cumulant_ratio` refuses on non-finite instead (#2610).
+        log_laplace_values.push(log_laplace);
         mode = worst_mode(mode, val_mode);
         prefix += mu + (k as f64 + 0.5) * sigma2;
         shifted_mu += sigma2;
     }
-    // The value and the tower come off the same log-space survival panel (#2714). Entry 0 is
-    // the kernel itself, taken verbatim from the value path, so a `k = 0` term list evaluates
-    // identically on either basis.
-    let log_k0 = log_values[0];
-    let log_scaled_a_derivatives = log_k0.is_finite().then(|| {
-        let jet = log_survival_jet(quadctx, mu + log_m, sigma, max_k);
-        let mut tower = jet.scaled_mu_derivatives[..=jet.order].to_vec();
-        tower[0] = LogSurvivalSignedValue { log_abs: log_k0, sign: 1.0, log_size: log_k0 };
-        tower
-    });
+    // `log K_0` read out before the vector moves into the bundle; the loop above
+    // always pushes at least the `k = 0` rung.
+    let log_values_first = log_values[0];
     Ok(LogLognormalKernelBundle {
         log_values,
-        log_scaled_a_derivatives,
+        log_laplace: log_laplace_values,
+        log_scaled_a_derivatives: log_scaled_a_derivative_tower(
+            quadctx,
+            mu + log_m,
+            sigma,
+            max_k,
+            log_values_first,
+        ),
         mode,
     })
+}
+
+/// The `σ^j ∂_a^j K_0` tower for one bundle, truncated at the highest rung the
+/// quadrature certifies, or `None` when it certifies none.
+///
+/// The tower and the value `ln S(a,σ)` come off the same log-space survival
+/// panel by construction (#2714), so there is no longer any question of a
+/// derivative and a value living on two approximation surfaces — that used to
+/// be gated by "is the value routed through the Gumbel-mixing quadrature",
+/// i.e. by `σ ≥ 8`. What is left to decide is only whether the direct tower is
+/// better conditioned than the rung basis here, and the quadrature answers that
+/// itself: [`LogSurvivalJet::certified_prefix_order`] admits each entry exactly
+/// when its measured signed-sum cancellation says it is accurate.
+///
+/// **The length is the certified PREFIX, not `max_k`.** Refusing the whole
+/// tower because its last rung cancelled made the basis a function of how many
+/// rungs the CALLER asked for, and the callers differ: a value request, a
+/// gradient, a Hessian and a contracted third derive `max_k` as
+/// `base + 2·max_primary_increment + max_suffix_increment`, so they can reach
+/// `4`, `5`, `6` and `7` on one row. Two of them evaluating the same term list
+/// at the same point would then disagree about which basis to use, and their
+/// answers would differ — which is the same fault as the one #2714 is filed on,
+/// one level down.
+///
+/// This is not a partial mix: a term list that needs a rung past the truncation
+/// falls back to the rung basis WHOLE (see
+/// `latent_kernel_evaluate_terms_in_a_basis`, which refuses the list, not the
+/// term). `None` also covers a non-finite `log_k0`.
+fn log_scaled_a_derivative_tower(
+    quadctx: &QuadratureContext,
+    a: f64,
+    sigma: f64,
+    max_k: usize,
+    log_k0: f64,
+) -> Option<Vec<KernelSignedLog>> {
+    if !log_k0.is_finite() {
+        return None;
+    }
+    let jet = log_survival_jet(quadctx, a, sigma, max_k);
+    let certified_order = jet.certified_prefix_order(max_k)?;
+    let certified = jet.certified_scaled_mu_derivatives(certified_order)?;
+    let mut tower = Vec::with_capacity(certified_order + 1);
+    // Entry 0 is the kernel itself, taken verbatim from the value path so a
+    // `k = 0` term list evaluates identically on either basis.
+    tower.push(KernelSignedLog {
+        log_abs: log_k0,
+        sign: 1.0,
+    });
+    for entry in &certified[1..] {
+        tower.push(KernelSignedLog {
+            log_abs: entry.log_abs,
+            sign: entry.sign,
+        });
+    }
+    Some(tower)
 }
 
 /// Computes the value-space derivative ratios `∂ⁿ_μ K_{k,m} / K_{k,m}`
@@ -1667,6 +1815,115 @@ mod tests {
             FrailtyScale::Fixed { sigma: 1.0 }
                 .learned_log_sigma_coordinate()
                 .is_none()
+        );
+    }
+
+    /// #2610: the reformulation is an IDENTITY, so where the differenced form is
+    /// trustworthy the two must agree to near machine epsilon.
+    ///
+    /// #2566 measured the differenced channel's step-to-step relative jump
+    /// growing `0.05, 0.07, 0.19, 0.47, 0.84, 2.89, 9.78` and changing SIGN
+    /// between adjacent samples past `log σ ≈ 5.45`. Sign flips between
+    /// neighbouring points of a smooth function are the signature of
+    /// cancellation, not of a branch. This walks the same ladder and compares
+    /// the two formations on identical bundles, so the only difference is the
+    /// arithmetic.
+    ///
+    /// SCOPE: on this fixture (`m = 1`, `mu = 0`, rung `k = 0`) the differenced
+    /// form does NOT degrade -- worst step jump `0.095`, no sign flips -- because
+    /// `rk2/rk1^2` grows like `e^(sigma^2)` here, so the two moments diverge
+    /// instead of colliding. The regime #2566 reported therefore lives in the
+    /// jet combination or the two-term mixture, not in the raw ratios, and
+    /// locating it in terms of `(m, mu, k)` is still open. What this test
+    /// establishes is that the reformulation is the SAME NUMBER as the thing it
+    /// replaces; that it also repairs the bad regime is not yet demonstrated.
+    #[test]
+    fn zz_measure_2610_reformulation_reproduces_the_differenced_value_it_replaces() {
+        let quadctx = QuadratureContext::new();
+        let (mass, mu) = (1.0_f64, 0.0_f64);
+
+        let mut rows: Vec<(f64, f64, f64)> = Vec::new();
+        let mut log_sigma = 4.0_f64;
+        while log_sigma <= 7.0001 {
+            let sigma = log_sigma.exp();
+            let bundle = log_kernel_bundle(&quadctx, mass, mu, sigma, 4)
+                .expect("bundle over the measured range");
+            // Differenced form: exactly what a consumer writes today.
+            let ratio1 = (bundle.get(1) - bundle.get(0)).exp();
+            let ratio2 = (bundle.get(2) - bundle.get(0)).exp();
+            let differenced = ratio2 - ratio1 * ratio1;
+            let stable = bundle
+                .second_cumulant_ratio(0, sigma)
+                .expect("cancellation-free form is defined on this range");
+            println!(
+                "[2610] log_sigma={log_sigma:.2} differenced={differenced:.12e} stable={stable:.12e}"
+            );
+            rows.push((log_sigma, differenced, stable));
+            log_sigma += 0.1;
+        }
+
+        // Step-to-step relative jump, the quantity #2566 reported.
+        let jump = |a: f64, b: f64| -> f64 {
+            let scale = a.abs().max(b.abs());
+            if scale > 0.0 { (b - a).abs() / scale } else { 0.0 }
+        };
+        let mut worst_differenced = 0.0_f64;
+        let mut sign_flips_differenced = 0usize;
+        for pair in rows.windows(2) {
+            let (d0, d1) = (pair[0].1, pair[1].1);
+            let differenced_jump = jump(d0, d1);
+            if differenced_jump > worst_differenced {
+                worst_differenced = differenced_jump;
+            }
+            if d0 * d1 < 0.0 {
+                sign_flips_differenced += 1;
+            }
+        }
+
+        let mut worst_disagreement = 0.0_f64;
+        for row in &rows {
+            let scale = row.1.abs().max(row.2.abs());
+            if scale > 0.0 {
+                let relative = (row.1 - row.2).abs() / scale;
+                if relative > worst_disagreement {
+                    worst_disagreement = relative;
+                }
+            }
+        }
+        println!(
+            "[2610] worst differenced step jump={worst_differenced:.6} \
+             sign flips={sign_flips_differenced} worst disagreement={worst_disagreement:.3e}"
+        );
+
+        // Measured, not assumed: this ladder is WELL CONDITIONED. The differenced
+        // form is smooth here and never changes sign, which is exactly what makes
+        // the equivalence check below a statement about the algebra rather than
+        // about which of two noisy channels is noisier.
+        //
+        // It also bounds what this test may be read as saying. It does NOT reach
+        // the regime #2566 reported. An earlier revision asserted only that the
+        // reformulated channel behaved, and passed -- on a ladder where the
+        // channel it replaces was already fine. That green meant nothing, and
+        // this assertion exists so the same mistake cannot be made silently.
+        assert!(
+            worst_differenced < 1.0 && sign_flips_differenced == 0,
+            "#2610: this ladder is supposed to be well conditioned, so that agreement \
+             between the two formations means something (worst jump {worst_differenced}, \
+             {sign_flips_differenced} sign flips)"
+        );
+        assert!(
+            rows.iter().all(|row| row.2.is_finite()),
+            "#2610: the cancellation-free second cumulant must be finite across the ladder"
+        );
+        // `-R2 * expm1(D)` is an IDENTITY for `R2 - R1^2`, so where the
+        // subtraction is trustworthy the two must agree to near machine epsilon.
+        // The tightness is the point: a sign slip, or a wrong closed form for the
+        // prefix's second difference, would miss this by orders rather than
+        // slightly.
+        assert!(
+            worst_disagreement < 1.0e-12,
+            "#2610: the reformulation must reproduce the differenced value wherever that \
+             value is trustworthy; worst relative disagreement {worst_disagreement:e}"
         );
     }
 

@@ -53,8 +53,8 @@ use gam_linalg::packed_symmetric_spectrum::{
     packed_symmetric_spectrum_with_probe, packed_upper_len, packed_upper_row_offset,
 };
 use gam_linalg::sparse_exact::{
-    SparseExactFactor, factorize_sparse_spd_strict, logdet_from_factor, solve_sparse_spd,
-    sparse_spd_factor_nnz,
+    SparseExactFactor, SparseFactorPlan, factorize_sparse_spd_strict, logdet_from_factor,
+    solve_sparse_spd,
 };
 use gam_math::score_opt::{
     AffineRemlProfile, ClosedInterval, ScoreOptimumLocation, ScoreSearchError,
@@ -1171,7 +1171,7 @@ impl ResidualCascadeDesign {
             )
         };
         if self.m > CERTIFIED_SPECTRUM_MAX
-            && sparse_spd_factor_nnz(&precision).map_err(failed)? > FACTOR_MAX_NNZ
+            && SparseFactorPlan::new(&precision).map_err(failed)?.factor_nnz() > FACTOR_MAX_NNZ
         {
             return Ok(None);
         }
@@ -2212,7 +2212,9 @@ mod tests {
         for levels in [6, 7] {
             let design = Sample::lattice(6).design(2.0, levels);
             let precision = design.precision(1.0).expect("within the entry limit");
-            let entries = sparse_spd_factor_nnz(&precision).expect("symbolic analysis");
+            let entries = SparseFactorPlan::new(&precision)
+                .expect("symbolic analysis")
+                .factor_nnz();
             assert!(
                 4 * entries < design.m * (design.m + 1) / 2,
                 "{entries} entries in the factor of {} columns",

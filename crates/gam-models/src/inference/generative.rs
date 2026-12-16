@@ -1415,9 +1415,9 @@ mod tests {
         assert!(refused.to_string().contains("row 1"), "{refused}");
     }
 
-    /// Royston-Parmar is not exposed through the generic generative path.
+    /// RoystonParmar is not exposed through the generic generative path.
     #[test]
-    fn royston_parmar_has_no_observation_noise_model() {
+    fn royston_parmar_has_no_noise_model() {
         let spec = LikelihoodSpec::royston_parmar();
         assert!(NoiseModel::from_likelihood(&spec, 3, None).is_err());
     }

@@ -2868,12 +2868,9 @@ pub fn survival_prediction_scores(
     scores
 }
 
-/// Right-continuous Kaplan–Meier survival estimator `Ŝ(t) = ∏_{t_j ≤ t}(1 − d_j/n_j)`.
-///
-/// Built from observed `(time, event)` pairs. To estimate the **censoring**
-/// survival `G(t) = P(C > t)` required by the IPCW Brier score, fit with the
-/// event indicator flipped (`1 − event`) so that censorings are the "events"
-/// of the reversed process — see [`KaplanMeier::fit_censoring`].
+/// Right-continuous Kaplan–Meier survival estimator `Ŝ(t) = ∏_{t_j ≤ t}(1 − d_j/n_j)`,
+/// of the event process ([`KaplanMeier::fit`]) or of the censoring process
+/// ([`KaplanMeier::fit_censoring`]).
 #[derive(Clone, Debug, Default)]
 pub struct KaplanMeier {
     /// `(event_time, survival_after_that_time)`, strictly increasing in time.
@@ -2883,6 +2880,32 @@ pub struct KaplanMeier {
 impl KaplanMeier {
     /// Fit the survival of the process whose event indicator is `event > 0.5`.
     pub fn fit(time: &[f64], event: &[f64]) -> Self {
+        Self::product_limit(time, event, |deaths, _, at_risk| (deaths, at_risk))
+    }
+
+    /// Fit the censoring survival `G(t) = P(C > t)`: a censored observation
+    /// (`event ≤ 0.5`) is an event of the censoring process.
+    ///
+    /// A censoring tied with a death is the later of the two, the order
+    /// [`Self::fit`] reads by keeping a subject censored at `t` at risk there. So
+    /// the deaths at `t` have left the censoring process's risk set. Then
+    /// `Ŝ(t)·Ĝ(t)` is the observed fraction still followed after `t`, and the IPCW
+    /// weights of a sample scored on its own `Ĝ` sum to its size at every horizon
+    /// some subject is followed past.
+    pub fn fit_censoring(time: &[f64], event: &[f64]) -> Self {
+        Self::product_limit(time, event, |deaths, censored, at_risk| {
+            (censored, at_risk - deaths)
+        })
+    }
+
+    /// The product-limit estimate over the distinct observed times. At each one
+    /// `leaving(deaths, censored, at_risk)` gives the number that leave the
+    /// estimated process and the number exposed to leaving it.
+    fn product_limit(
+        time: &[f64],
+        event: &[f64],
+        leaving: impl Fn(usize, usize, usize) -> (usize, usize),
+    ) -> Self {
         let mut rows: Vec<(f64, bool)> = time
             .iter()
             .zip(event.iter())
@@ -2892,7 +2915,7 @@ impl KaplanMeier {
             .collect();
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut steps = Vec::new();
-        let mut at_risk = rows.len() as f64;
+        let mut at_risk = rows.len();
         let mut survival = 1.0_f64;
         let mut i = 0usize;
         while i < rows.len() {
@@ -2903,11 +2926,12 @@ impl KaplanMeier {
                 deaths += usize::from(rows[j].1);
                 j += 1;
             }
-            if deaths > 0 && at_risk > 0.0 {
-                survival *= ((at_risk - deaths as f64) / at_risk).max(0.0);
+            let (left, exposed) = leaving(deaths, j - i - deaths, at_risk);
+            if left > 0 {
+                survival *= (exposed - left) as f64 / exposed as f64;
                 steps.push((t, survival));
             }
-            at_risk -= (j - i) as f64;
+            at_risk -= j - i;
             i = j;
         }
         Self { steps }
@@ -2919,17 +2943,6 @@ impl KaplanMeier {
     pub fn before(&self, t: f64) -> f64 {
         let idx = self.steps.partition_point(|&(time, _)| time < t);
         if idx == 0 { 1.0 } else { self.steps[idx - 1].1 }
-    }
-
-    /// Fit the censoring survival `G(t) = P(C > t)` by reversing the event role:
-    /// a censored observation (`event ≤ 0.5`) is an "event" of the censoring
-    /// process and a death (`event > 0.5`) is a censoring of it.
-    pub fn fit_censoring(time: &[f64], event: &[f64]) -> Self {
-        let flipped: Vec<f64> = event
-            .iter()
-            .map(|&e| if e > 0.5 { 0.0 } else { 1.0 })
-            .collect();
-        Self::fit(time, &flipped)
     }
 
     /// [`Self::at`] evaluated across a whole grid.

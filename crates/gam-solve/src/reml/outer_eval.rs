@@ -21,7 +21,6 @@
 pub(crate) use super::*;
 
 pub(crate) use super::sparse_penalty_block_count_from_canonical;
-pub(crate) use crate::pirls::PirlsWorkspace;
 pub(crate) use gam_linalg::utils::symmetric_spectrum_condition_number;
 pub(crate) use gam_problem::{
     GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily, RhoPrior,
@@ -41,6 +40,8 @@ pub(crate) use std::sync::Arc;
 mod block_correction_hessian;
 #[path = "block_quadrature_correction.rs"]
 mod block_quadrature_correction;
+#[path = "canonical_rows.rs"]
+mod canonical_rows;
 #[path = "gradient_hessian.rs"]
 mod gradient_hessian;
 #[path = "objective.rs"]
@@ -50,6 +51,7 @@ mod rail_face_limit;
 #[path = "state_caches.rs"]
 mod state_caches;
 
+pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue};
 pub(crate) use gradient_hessian::*;
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;

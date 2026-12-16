@@ -230,7 +230,8 @@ y ~ group(subject) + s(subject, time, bs="re")  # random intercept + slope
 `group(g)` and `s(g, bs="re")` add a random intercept per level of the
 grouping column. The column may be string- or integer-valued. Random slopes are
 supported with `s(x, group, bs="re")`, usually paired with `group(group)` for
-random intercepts.
+random intercepts. Where both columns are numbers, `group(group)` also says which
+one is the group; without it the term is refused.
 
 ### How categorical terms are estimated {#factor-terms}
 

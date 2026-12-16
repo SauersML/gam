@@ -1207,12 +1207,31 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         "the constant log-sigma is aliased with the threshold's scale and must be fixed"
     );
     assert_eq!(prepared.log_sigma_full_ncols, 1);
+    assert_eq!(prepared.threshold_fixed_cols, 0, "no time column supplies the level");
     let log_sigma = prepared
         .blockspecs
         .iter()
         .find(|block| block.name == "log_sigma")
         .expect("prepared model should contain log_sigma block");
     assert_eq!(log_sigma.design.ncols(), 0);
+
+    // A learned baseline that can shift the time transform by a constant owns the level, by
+    // one coordinate or, like the two rates of a Gompertz–Makeham baseline, by several.
+    for (exit, fixed) in [
+        (array![[2.0], [2.0], [2.0], [2.0]], 1),
+        (array![[0.2, 0.8], [0.4, 0.6], [0.7, 0.3], [0.9, 0.1]], 1),
+        (array![[0.2], [0.4], [0.7], [0.9]], 0),
+    ] {
+        let mut baseline_spec = spec.clone();
+        baseline_spec.baseline_theta_tangents = Some(Arc::new(SurvivalBaselineThetaTangents {
+            entry: exit.clone(),
+            deriv: Array2::zeros(exit.dim()),
+            exit,
+        }));
+        let prepared = prepare_survival_location_scale_model(&baseline_spec)
+            .expect("location-scale model with a learned baseline prepares");
+        assert_eq!(prepared.threshold_fixed_cols, fixed);
+    }
 
     // A nonzero threshold offset cannot be rescaled by any c ≠ 1, so σ is
     // identified and the constant log-σ stays free.

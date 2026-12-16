@@ -3865,7 +3865,6 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "cudarc",
- "dyn-stack",
  "faer",
  "gam-gpu",
  "gam-linalg",

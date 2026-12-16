@@ -4,6 +4,8 @@
 // resolve through the parent namespace.
 use super::*;
 
+use gam_row_macros::row_program;
+
 #[derive(Clone)]
 pub struct BinomialMeanWiggleFamily {
     pub y: Array1<f64>,
@@ -80,9 +82,108 @@ pub(crate) struct BmwOperatorGeometry {
     pub(crate) basis_d3: SharedDesign,
 }
 
-pub(crate) struct BinomialMeanWiggleJointPsiDirection {
-    pub(crate) x_eta_psi: Option<Array2<f64>>,
-    pub(crate) z_eta_psi: Array1<f64>,
+// The row loss `ℓ(q)` with `q = η + w(η)`, in the Taylor coordinates of the wiggle
+// at the row's `η`: channel `wiggle_d` moves the `d`th derivative of `w` there.
+// `slope` and `warp_d` are the derivatives of `q` in `η`, `m_k` those of `ℓ` in `q`.
+row_program! {
+    pub(crate) fn mean_wiggle_loss(
+        eta, wiggle_0, wiggle_1, wiggle_2, wiggle_3;
+        slope, warp_2, warp_3, warp_4, m1, m2, m3, m4
+    )
+    emit [order2, third, fourth];
+    leaves { taylor => supplied }
+    witnesses [];
+    {
+        let warped = compose(taylor, eta, 0.0, slope, warp_2, warp_3, warp_4);
+        let w0 = compose(taylor, wiggle_0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w1 = compose(taylor, wiggle_1, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w2 = compose(taylor, wiggle_2, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w3 = compose(taylor, wiggle_3, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let linear = compose(taylor, eta, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let quadratic = compose(taylor, eta, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let cubic = compose(taylor, eta, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let bent = add(mul(w2, quadratic), mul(w3, cubic));
+        let q = add(warped, add(w0, add(mul(w1, linear), bent)));
+        return compose(taylor, q, 0.0, m1, m2, m3, m4);
+    }
+}
+
+/// One row of [`mean_wiggle_loss`] at the current coefficients, where the wiggle
+/// channels are zero.
+#[derive(Clone, Copy)]
+pub(crate) struct MeanWiggleRow {
+    /// Derivatives one to four of `q` in `η`.
+    warp: [f64; 4],
+    /// Derivatives one to four of the loss in `q`.
+    loss: [f64; 4],
+}
+
+impl ChannelRow<5> for MeanWiggleRow {
+    fn gradient_hessian(&self) -> ([f64; 5], [[f64; 5]; 5]) {
+        let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
+        let (_, gradient, hessian, _) =
+            mean_wiggle_loss_order2(0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4, m1, m2, m3, m4);
+        (gradient, hessian)
+    }
+
+    fn third(&self, z: &[f64; 5]) -> [[f64; 5]; 5] {
+        let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
+        mean_wiggle_loss_third_contracted(
+            0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4, m1, m2, m3, m4, z,
+        )
+    }
+
+    fn fourth(&self, z: &[f64; 5], w: &[f64; 5]) -> [[f64; 5]; 5] {
+        let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
+        mean_wiggle_loss_fourth_contracted(
+            0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4, m1, m2, m3, m4, z, w,
+        )
+    }
+}
+
+impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
+    type Row = MeanWiggleRow;
+    const PREDICTORS: usize = 1;
+
+    fn likelihood_rows(
+        &self,
+        block_states: &[ParameterBlockState],
+        directions: usize,
+    ) -> Result<LikelihoodRows<MeanWiggleRow>, String> {
+        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
+        let eta = &block_states[Self::BLOCK_ETA].eta;
+        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
+        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
+        let n = self.y.len();
+        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
+            return Err(GamlssError::DimensionMismatch {
+                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
+            }
+            .into());
+        }
+        let (basis, warp) = match self.frozen_warp_design.as_ref() {
+            // The pinned warp design does not move with the live `η`, so
+            // `q = η + B⊥·β_w` has slope one and no basis derivative (#1596).
+            Some(frozen) => (vec![frozen.as_ref().clone()], vec![[1.0, 0.0, 0.0, 0.0]; n]),
+            None => self.wiggle_taylor(eta.view(), betaw.view(), directions + 2)?,
+        };
+        let rows = (0..n).into_par_iter().map(|i| {
+            let (y, weight, q) = (self.y[i], self.weights[i], eta[i] + etaw[i]);
+            let (m1, m2, m3) = self.neglog_q_derivatives(y, weight, q)?;
+            let m4 = match directions {
+                2 => self.neglog_q_fourth_derivative(y, weight, q)?,
+                _ => 0.0,
+            };
+            Ok(MeanWiggleRow {
+                warp: warp[i],
+                loss: [m1, m2, m3, m4],
+            })
+        });
+        Ok(LikelihoodRows {
+            rows: rows.collect::<Result<_, String>>()?,
+            basis,
+        })
+    }
 }
 
 impl BinomialMeanWiggleFamily {
@@ -225,93 +326,6 @@ impl BinomialMeanWiggleFamily {
                     .clone(),
             ),
         })
-    }
-
-    pub(crate) fn exact_newton_joint_psi_direction(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        x_eta: &Array2<f64>,
-    ) -> Result<Option<BinomialMeanWiggleJointPsiDirection>, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        if derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialMeanWiggleFamily joint psi direction expects 2 derivative block lists, got {}",
-                derivative_blocks.len()
-            ) }.into());
-        }
-        let n = self.y.len();
-        let p_eta = x_eta.ncols();
-        let beta_eta = &block_states[Self::BLOCK_ETA].beta;
-        let mut global = 0usize;
-        for (block_idx, block_derivs) in derivative_blocks.iter().enumerate() {
-            for deriv in block_derivs {
-                if global == psi_index {
-                    if block_idx != Self::BLOCK_ETA {
-                        return Ok(None);
-                    }
-                    let x_eta_psi_map = resolve_custom_family_x_psi_map(
-                        deriv,
-                        n,
-                        p_eta,
-                        0..n,
-                        "BinomialMeanWiggleFamily eta",
-                        &self.policy,
-                    ).map_err(|error| error.to_string())?;
-                    let x_eta_psi = x_eta_psi_map.row_chunk(0..n).map_err(|error| error.to_string())?;
-                    let z_eta_psi = x_eta_psi.dot(beta_eta);
-                    return Ok(Some(BinomialMeanWiggleJointPsiDirection {
-                        x_eta_psi: Some(x_eta_psi),
-                        z_eta_psi,
-                    }));
-                }
-                global += 1;
-            }
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn exact_newton_joint_psi_action(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        p_eta: usize,
-    ) -> Result<Option<(CustomFamilyPsiDesignAction, Array1<f64>)>, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        if derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialMeanWiggleFamily joint psi action expects 2 derivative block lists, got {}",
-                derivative_blocks.len()
-            ) }.into());
-        }
-        let n = self.y.len();
-        let beta_eta = &block_states[Self::BLOCK_ETA].beta;
-        let mut global = 0usize;
-        for (block_idx, block_derivs) in derivative_blocks.iter().enumerate() {
-            for deriv in block_derivs {
-                if global == psi_index {
-                    if block_idx != Self::BLOCK_ETA {
-                        return Ok(None);
-                    }
-                    let action = match CustomFamilyPsiDesignAction::from_first_derivative(
-                        deriv,
-                        n,
-                        p_eta,
-                        0..n,
-                        "BinomialMeanWiggleFamily eta",
-                    ) {
-                        Ok(action) => action,
-                        Err(_) => return Ok(None),
-                    };
-                    let z_eta_psi = action.forward_mul(beta_eta.view());
-                    return Ok(Some((action, z_eta_psi)));
-                }
-                global += 1;
-            }
-        }
-        Ok(None)
     }
 
     pub(crate) fn bmw_static_hessian_operator(
@@ -780,7 +794,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                 jet.d3,
                 &self.link_kind,
             );
-            let (fisher, _, _) = binomial_expected_q_information_derivatives(
+            let [fisher, ..] = binomial_expected_q_information(
                 wi,
                 q,
                 &self.link_kind,
@@ -788,6 +802,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                 jet.d1,
                 jet.d2,
                 jet.d3,
+                false,
             )?;
             for (quantity, value, nonnegative) in [
                 ("binomial mean-wiggle row log likelihood", row_ll, false),
@@ -1349,235 +1364,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         )))
     }
 
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("BinomialMeanWiggleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        if derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialMeanWiggleFamily joint psi terms expect 2 derivative block lists, got {}",
-                derivative_blocks.len()
-            ) }.into());
-        }
-        let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let geom = self.wiggle_geometry(eta.view(), betaw.view())?;
-        let p_eta = x_eta.ncols();
-        let pw = geom.basis.ncols();
-        let implicit_dir =
-            self.exact_newton_joint_psi_action(block_states, derivative_blocks, psi_index, p_eta)?;
-        let dense_dir = if implicit_dir.is_none() {
-            self.exact_newton_joint_psi_direction(
-                block_states,
-                derivative_blocks,
-                psi_index,
-                &x_eta,
-            )?
-        } else {
-            None
-        };
-        let z_eta_psi = if let Some((_, ref z_eta_psi)) = implicit_dir {
-            z_eta_psi
-        } else if let Some(ref dir_a) = dense_dir {
-            &dir_a.z_eta_psi
-        } else {
-            return Ok(None);
-        };
-
-        let mut objective_psi = 0.0;
-        let mut score_eta_xa = Array1::<f64>::zeros(n);
-        let mut score_eta_x = Array1::<f64>::zeros(n);
-        let mut score_w_b = Array1::<f64>::zeros(n);
-        let mut score_w_d1 = Array1::<f64>::zeros(n);
-
-        let mut coeff_eta_eta_xx = Array1::<f64>::zeros(n);
-        let mut coeff_eta_eta_xa_x = Array1::<f64>::zeros(n);
-        let mut coeff_eta_w_xa_b = Array1::<f64>::zeros(n);
-        let mut coeff_eta_w_x_b = Array1::<f64>::zeros(n);
-        let mut coeff_eta_w_x_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_eta_w_xa_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_eta_w_x_d2 = Array1::<f64>::zeros(n);
-        let mut coeff_ww_bb = Array1::<f64>::zeros(n);
-        let mut coeff_ww_db = Array1::<f64>::zeros(n);
-
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, m3) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let z_a = z_eta_psi[row];
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            let c = geom.d3q_dq03[row];
-            let q_a = a * z_a;
-
-            objective_psi += m1 * q_a;
-
-            score_eta_xa[row] = m1 * a;
-            score_eta_x[row] = m2 * q_a * a + m1 * b * z_a;
-            score_w_b[row] = m2 * q_a;
-            score_w_d1[row] = m1 * z_a;
-
-            coeff_eta_eta_xx[row] =
-                m3 * q_a * a * a + m2 * (2.0 * a * b * z_a + q_a * b) + m1 * c * z_a;
-            coeff_eta_eta_xa_x[row] = m2 * a * a + m1 * b;
-            coeff_eta_w_xa_b[row] = m2 * a;
-            coeff_eta_w_x_b[row] = m3 * q_a * a + m2 * b * z_a;
-            coeff_eta_w_x_d1[row] = m2 * (a * z_a + q_a);
-            coeff_eta_w_xa_d1[row] = m1;
-            coeff_eta_w_x_d2[row] = m1 * z_a;
-            coeff_ww_bb[row] = m3 * q_a;
-            coeff_ww_db[row] = m2 * z_a;
-        }
-
-        let score_w = gam_linalg::faer_ndarray::fast_atv(&geom.basis, &score_w_b)
-            + gam_linalg::faer_ndarray::fast_atv(&geom.basis_d1, &score_w_d1);
-
-        if let Some((action, _)) = implicit_dir {
-            let score_eta = action.transpose_mul(score_eta_xa.view())
-                + gam_linalg::faer_ndarray::fast_atv(x_eta.as_ref(), &score_eta_x);
-            let score_psi = binomial_pack_mean_wiggle_joint_score(&score_eta, &score_w);
-            let x_eta_arc = shared_dense_arc(x_eta.as_ref());
-            let basis_arc = Arc::new(geom.basis.clone());
-            let basis_d1_arc = Arc::new(geom.basis_d1.clone());
-            let basis_d2_arc = Arc::new(geom.basis_d2.clone());
-            let zeros = Array1::<f64>::zeros(n);
-            let operator = CustomFamilyJointPsiOperator::new(
-                p_eta + pw,
-                vec![
-                    CustomFamilyJointDesignChannel::new(
-                        0..p_eta,
-                        Arc::clone(&x_eta_arc),
-                        Some(action),
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        p_eta..p_eta + pw,
-                        Arc::clone(&basis_arc),
-                        None,
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        p_eta..p_eta + pw,
-                        Arc::clone(&basis_d1_arc),
-                        None,
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        p_eta..p_eta + pw,
-                        Arc::clone(&basis_d2_arc),
-                        None,
-                    ),
-                ],
-                vec![
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        0,
-                        coeff_eta_eta_xa_x.clone(),
-                        coeff_eta_eta_xx.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        1,
-                        coeff_eta_w_xa_b.clone(),
-                        coeff_eta_w_x_b.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        0,
-                        coeff_eta_w_xa_b.clone(),
-                        coeff_eta_w_x_b.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        2,
-                        coeff_eta_w_xa_d1.clone(),
-                        coeff_eta_w_x_d1.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        2,
-                        0,
-                        coeff_eta_w_xa_d1.clone(),
-                        coeff_eta_w_x_d1.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        3,
-                        zeros.clone(),
-                        coeff_eta_w_x_d2.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        3,
-                        0,
-                        zeros.clone(),
-                        coeff_eta_w_x_d2.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        1,
-                        zeros.clone(),
-                        coeff_ww_bb.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        2,
-                        1,
-                        zeros.clone(),
-                        coeff_ww_db.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(1, 2, zeros, coeff_ww_db.clone()),
-                ],
-            );
-            return Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
-                objective_psi,
-                score_psi,
-                hessian_psi: Array2::zeros((0, 0)),
-                hessian_psi_operator: Some(std::sync::Arc::new(operator)),
-            }));
-        }
-
-        let dir_a =
-            dense_dir.expect("dense psi direction should exist when implicit direction is absent");
-        let x_eta_psi = dir_a
-            .x_eta_psi
-            .as_ref()
-            .expect("dense eta psi design should exist when implicit direction is absent");
-        let score_psi = binomial_pack_mean_wiggle_joint_score(
-            &(gam_linalg::faer_ndarray::fast_atv(x_eta_psi, &score_eta_xa)
-                + gam_linalg::faer_ndarray::fast_atv(x_eta.as_ref(), &score_eta_x)),
-            &score_w,
-        );
-        let a_eta_eta = xt_diag_y_dense(x_eta_psi, &coeff_eta_eta_xa_x, &x_eta)?;
-        let h_eta_eta = &a_eta_eta + &a_eta_eta.t() + &xt_diag_x_dense(&x_eta, &coeff_eta_eta_xx)?;
-        let h_eta_w = xt_diag_y_dense(x_eta_psi, &coeff_eta_w_xa_b, &geom.basis)?
-            + &xt_diag_y_dense(&x_eta, &coeff_eta_w_x_b, &geom.basis)?
-            + &xt_diag_y_dense(&x_eta, &coeff_eta_w_x_d1, &geom.basis_d1)?
-            + &xt_diag_y_dense(x_eta_psi, &coeff_eta_w_xa_d1, &geom.basis_d1)?
-            + &xt_diag_y_dense(&x_eta, &coeff_eta_w_x_d2, &geom.basis_d2)?;
-        let a_ww = xt_diag_y_dense(&geom.basis_d1, &coeff_ww_db, &geom.basis)?;
-        let h_ww = xt_diag_x_dense(&geom.basis, &coeff_ww_bb)? + &a_ww + a_ww.t();
-
-        Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi: binomial_pack_mean_wiggle_joint_symmetrichessian(
-                &h_eta_eta, &h_eta_w, &h_ww,
-            ),
-            hessian_psi_operator: None,
-        }))
-    }
+    design_motion_hooks!();
 }
 
 pub(crate) struct BinomialMeanWiggleHessianWorkspace {

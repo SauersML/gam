@@ -1,4 +1,5 @@
 pub mod bivariate_normal;
+pub mod branch_free;
 pub mod categorical;
 pub mod sparse_grid;
 // The generic variance-function × inverse-link exponential-dispersion row

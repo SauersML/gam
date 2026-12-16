@@ -413,7 +413,7 @@ fn poisson_tensor_axis_split_block_hessian_matches_differences_at_its_optimum() 
     let data = tensor_poisson_dataset(0, 2000);
     let (criterion, optimum) = fitted_formula_criterion(
         "poisson te",
-        "y ~ te(x0, x1)",
+        "y ~ te(x0, x1, k=7)",
         "poisson",
         &data,
     );

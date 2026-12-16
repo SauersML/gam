@@ -12,20 +12,10 @@ use ndarray::{Array1, Array2};
 
 fn opts() -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         compute_inference: false,
-        skip_rho_posterior_inference: false,
-        max_iter: 100,
         tol: 1e-9,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
         rho_prior: RhoPrior::Flat,
+        ..FitOptions::default()
     }
 }
 

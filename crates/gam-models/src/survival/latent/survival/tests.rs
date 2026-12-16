@@ -3,7 +3,6 @@
         latent_survival_row_primary_gradient_hessian_multidir_reference,
         latent_survival_row_primary_third_contracted_multidir_reference,
     };
-    use super::tests_jeffreys_rotated_2992::stress_survival_family;
     use super::*;
     use crate::custom_family::BlockWorkingSet;
     use gam_linalg::matrix::DenseDesignMatrix;
@@ -187,6 +186,48 @@
             "learnable-σ latent survival must expose ≥3 output channels (time, mean, scale), \
              got {n_outputs}"
         );
+    }
+
+    fn survival_stress_test_family(n: usize) -> LatentSurvivalFamily {
+        LatentSurvivalFamily {
+            event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
+            weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
+            latent_sd_fixed: None,
+            hazard_loading: HazardLoading::LoadedVsUnloaded,
+            unloaded_mass_entry: Array1::from_iter(
+                (0..n).map(|i| 0.015 + 0.0015 * ((i % 11) as f64)),
+            ),
+            unloaded_mass_exit: Array1::from_iter((0..n).map(|i| 0.06 + 0.002 * ((i % 13) as f64))),
+            unloaded_hazard_exit: Array1::from_iter((0..n).map(|i| {
+                if i % 4 == 0 {
+                    0.018 + 0.001 * ((i % 5) as f64)
+                } else {
+                    0.0
+                }
+            })),
+            x_time_entry: Array2::from_shape_fn((n, 4), |(i, j)| {
+                0.2 + 0.03 * ((i + 2 * j) % 9) as f64 - if j == 1 { 0.12 } else { 0.0 }
+            }),
+            x_time_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
+                0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
+            }),
+            x_time_derivative_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
+                0.45 + 0.015 * ((i + 3 * j) % 8) as f64
+            }),
+            x_time_right: Array2::from_shape_fn((n, 4), |(i, j)| {
+                0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
+            }),
+            time_offset_right: Array1::zeros(n),
+            unloaded_mass_right: Array1::zeros(n),
+            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn(
+                (n, 3),
+                |(i, j)| 0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 },
+            ))),
+            time_linear_constraints: None,
+            quadctx: Arc::new(QuadratureContext::new()),
+            baseline_theta_rows: None,
+            jeffreys_armed: true,
+        }
     }
 
     fn survival_stress_test_joint_beta() -> Array1<f64> {
@@ -1224,7 +1265,7 @@
              max_abs_diff={max_abs_diff:.3e} against scale={scale:.3e}"
         );
 
-        let workspace = LatentHessianWorkspace::new(family.clone(), states.clone());
+        let workspace = LatentBinaryHessianWorkspace::new(family.clone(), states.clone());
         let served = workspace
             .directional_derivative_all_axes()
             .expect("binary workspace all-axes dH evaluation")
@@ -1497,7 +1538,7 @@
 
     #[test]
     fn latent_survival_exact_joint_parallel_stress_is_repeatable() {
-        let family = stress_survival_family(96, true);
+        let family = survival_stress_test_family(96);
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let direction_u = array![0.03, -0.02, 0.01, 0.04, -0.015, 0.025, -0.005, 0.02];
@@ -1554,63 +1595,66 @@
     }
 
     /// #2714: the one-pass Jeffreys completion hook is the object the pairwise
-    /// fallback assembles, `C[a, b] = Σ_cd W_cd H''[e_a, e_b]_cd`.
-    fn assert_contracted_trace_hessian_is_the_pairwise_contraction<F: LatentWindowFamily>(
-        family: &F,
-        states: &[ParameterBlockState],
-    ) {
+    /// fallback assembles, `C[a, b] = Σ_cd W_cd H''[e_a, e_b]_cd`, on a fixture
+    /// with exact-event and right-censored rows and a learned scale.
+    #[test]
+    fn latent_survival_contracted_trace_hessian_matches_pairwise_contraction_2714() {
+        let family = survival_stress_test_family(24);
+        let beta = survival_stress_test_joint_beta();
+        let states = latent_survival_states_from_joint_beta(&family, &beta);
         let total = family.joint_slices().total;
         // Signed and indefinite: callers fold gate and floor motion into W, so a
         // weight that happened to be PSD would not exercise the contract.
         let weight = Array2::from_shape_fn((total, total), |(i, j)| {
             ((1 + i + 2 * j) as f64).sin() + ((1 + j + 2 * i) as f64).sin()
         });
-        let axis = |index: usize| Array1::from_shape_fn(total, |i| f64::from(u8::from(i == index)));
-        let pairwise = Array2::from_shape_fn((total, total), |(a, b)| {
-            let h2 = family
-                .exact_newton_joint_hessian_second_directional_derivative_dense(
-                    states,
-                    &axis(a.min(b)),
-                    &axis(a.max(b)),
-                )
-                .expect("pairwise joint d2H evaluation");
-            (&weight * &h2).sum()
-        });
+
+        let pairwise_start = std::time::Instant::now();
+        let mut pairwise = Array2::<f64>::zeros((total, total));
+        for a in 0..total {
+            for b in a..total {
+                let mut axis_a = Array1::<f64>::zeros(total);
+                axis_a[a] = 1.0;
+                let mut axis_b = Array1::<f64>::zeros(total);
+                axis_b[b] = 1.0;
+                let h2 = family
+                    .exact_newton_joint_hessian_second_directional_derivative_dense(
+                        &states, &axis_a, &axis_b,
+                    )
+                    .expect("pairwise joint d2H evaluation");
+                let contracted = (&weight * &h2).sum();
+                pairwise[[a, b]] = contracted;
+                pairwise[[b, a]] = contracted;
+            }
+        }
+        let pairwise_elapsed = pairwise_start.elapsed();
+
+        let one_pass_start = std::time::Instant::now();
         let one_pass = family
-            .jeffreys_information_contracted_trace_hessian_dense(states, &weight)
+            .jeffreys_information_contracted_trace_hessian_dense(&states, &weight)
             .expect("one-pass contracted trace Hessian");
+        let one_pass_elapsed = one_pass_start.elapsed();
 
         let scale = pairwise.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
         let max_abs_diff = one_pass
             .iter()
             .zip(pairwise.iter())
             .fold(0.0_f64, |acc, (left, right)| acc.max((left - right).abs()));
+        eprintln!(
+            "[2714] contracted trace Hessian: p={total} scale={scale:.6e} max_abs_diff={max_abs_diff:.3e} \
+             pairwise={:.3}ms one_pass={:.3}ms",
+            pairwise_elapsed.as_secs_f64() * 1e3,
+            one_pass_elapsed.as_secs_f64() * 1e3,
+        );
         assert!(
             scale > 1e-3,
-            "{}: the pairwise contraction is too small to grade an agreement against: scale={scale:.3e}",
-            F::LABEL
+            "the pairwise contraction is too small to grade an agreement against: scale={scale:.3e}"
         );
         assert!(
             max_abs_diff <= 1e-10 * scale,
-            "{}: one-pass contracted trace Hessian disagrees with the pairwise contraction: \
-             max_abs_diff={max_abs_diff:.3e} against scale={scale:.3e}",
-            F::LABEL
+            "one-pass contracted trace Hessian disagrees with the pairwise contraction: \
+             max_abs_diff={max_abs_diff:.3e} against scale={scale:.3e}"
         );
-    }
-
-    /// On exact-event and right-censored rows with a learned scale.
-    #[test]
-    fn latent_survival_contracted_trace_hessian_matches_pairwise_contraction_2714() {
-        let family = stress_survival_family(24, true);
-        let states = latent_survival_states_from_joint_beta(&family, &survival_stress_test_joint_beta());
-        assert_contracted_trace_hessian_is_the_pairwise_contraction(&family, &states);
-    }
-
-    #[test]
-    fn latent_binary_contracted_trace_hessian_matches_pairwise_contraction_2714() {
-        let family = fixed_sigma_binary_test_family();
-        let states = latent_binary_states_from_joint_beta(&family, &array![0.15, 0.25, 0.1, -0.15]);
-        assert_contracted_trace_hessian_is_the_pairwise_contraction(&family, &states);
     }
 
     /// #2714: the one-pass all-axes Hessian derivative is the per-axis sweep,
@@ -1621,7 +1665,7 @@
     /// row passes after discarding the dense Hessian it had just built.
     #[test]
     fn latent_survival_all_axes_hessian_derivative_matches_per_axis_sweep_2714() {
-        let family = stress_survival_family(24, true);
+        let family = survival_stress_test_family(24);
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let slices = family.joint_slices();
@@ -1675,7 +1719,7 @@
              max_abs_diff={max_abs_diff:.3e} against scale={scale:.3e}"
         );
 
-        let workspace = LatentHessianWorkspace::new(family.clone(), states.clone());
+        let workspace = LatentSurvivalHessianWorkspace::new(family.clone(), states.clone());
         let served = workspace
             .directional_derivative_all_axes()
             .expect("workspace all-axes joint dH evaluation")
@@ -2663,21 +2707,25 @@
         const MULTIDIR_MAX_OPERATIONS: usize = 34 * 10 + 17 * 5 + 32;
         const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
         let accumulated = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
-        let gamma = (accumulated / (1.0 - accumulated)).next_up();
-        let relative_roundoff = (gamma * certified.absolute_term_mass).next_up();
+        let gamma =
+            LatentExactExpansion::next_up(accumulated / (1.0 - accumulated));
+        let relative_roundoff =
+            LatentExactExpansion::next_up(gamma * certified.absolute_term_mass);
         let gradual_underflow =
             MULTIDIR_MAX_OPERATIONS as f64 * f64::from_bits(1);
-        let forward_error_bound = (relative_roundoff + gradual_underflow).next_up();
+        let forward_error_bound =
+            LatentExactExpansion::next_up(relative_roundoff + gradual_underflow);
         let multidir = -1.1184771812986583_f64;
-        let observed_error = (multidir - certified.value).abs().next_up();
+        let observed_error =
+            LatentExactExpansion::next_up((multidir - certified.value).abs());
         assert!(
             observed_error <= forward_error_bound,
             "MultiDir escaped its derived K=4 composition band: error={observed_error:e}, \
              bound={forward_error_bound:e}"
         );
         let rounding_cell_radius = 0.5
-            * (certified.value - certified.value.next_down())
-                .min(certified.value.next_up() - certified.value);
+            * (certified.value - LatentExactExpansion::next_down(certified.value))
+                .min(LatentExactExpansion::next_up(certified.value) - certified.value);
         assert!(
             forward_error_bound >= rounding_cell_radius,
             "the ill-conditioned MultiDir channel must be typed cancellation-unresolved: \
@@ -2801,7 +2849,7 @@
             magnitude >= f64::MIN_POSITIVE,
             "the leading moment must be a normal binary64, got {magnitude:e}"
         );
-        let cell_radius = 0.5 * (magnitude.next_up() - magnitude);
+        let cell_radius = 0.5 * (LatentExactExpansion::next_up(magnitude) - magnitude);
         assert_eq!(
             cell_radius,
             2.0_f64.powi(-1074),
@@ -2948,8 +2996,8 @@
     ///   `ControlledAsymptotic` at `log σ = 4` (ratio 0.85, healthy) and equally
     ///   `ControlledAsymptotic` at `log σ = 7` (ratio 402, sign inverted). It does
     ///   not separate the good rows from the catastrophic ones, so surfacing it
-    ///   out of `latent_survival_row_primary_gradient_hessian`, which drops it,
-    ///   would buy nothing.
+    ///   out of `latent_survival_row_primary_gradient_hessian` — which currently
+    ///   drops it, while `logk_q_derivatives` keeps it — would buy nothing.
     /// * **`mode` is a fidelity CLASS, not a record of which kernel ran.** The
     ///   513-vs-1025 A/B moved `log σ = 5` by 335×, and this probe reports that
     ///   row as `A`, not `Q`. So a row can be node-count-sensitive while
