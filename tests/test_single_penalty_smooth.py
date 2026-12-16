@@ -1,9 +1,11 @@
 """Smooths without the second penalty: a constant added to the response only shifts a
-quintic curve, and a cubic one has a significance test."""
+quintic curve; a cubic one has a significance test, is least certain inside a gap in
+the data, and keeps its intervals and summary when it is saved."""
 
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 from typing import Any
 
 pytest: Any = importlib.import_module("pytest")
@@ -40,3 +42,23 @@ def test_a_single_penalty_smooth_has_a_significance_test() -> None:
     model = gamfit.fit(data, "y ~ s(x, double_penalty=False)", family="gaussian")
     (term,) = model.smooth_significance(data)
     assert term["p_value_corrected"] < 1.0e-6
+
+
+def test_the_standard_error_is_largest_inside_a_gap_and_survives_saving(tmp_path: Path) -> None:
+    rng = np.random.default_rng(4)
+    x = np.concatenate([rng.uniform(0.0, 1.0 / 3.0, 100), rng.uniform(2.0 / 3.0, 1.0, 100)])
+    data = {"x": x, "y": np.sin(2.0 * np.pi * x) + 0.2 * rng.standard_normal(200)}
+    model = gamfit.fit(data, "y ~ s(x, double_penalty=False)", family="gaussian")
+    grid = {"x": [1.0 / 3.0, 0.5, 2.0 / 3.0]}
+    options: dict[str, Any] = {"interval": 0.95, "observation_interval": True, "return_type": "dict"}
+    band = model.predict(grid, **options)
+    left, middle, right = np.asarray(band["posterior_mean_standard_error"], dtype=float)
+    assert middle > max(left, right)
+
+    model.save(str(tmp_path / "gap.gam"))
+    loaded = gamfit.load(str(tmp_path / "gap.gam"))
+    again = loaded.predict(grid, **options)
+    assert again.keys() == band.keys()
+    for name in band:
+        np.testing.assert_array_equal(again[name], band[name])
+    assert loaded.summary().to_dict() == model.summary().to_dict()
