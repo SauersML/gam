@@ -3437,27 +3437,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // certificate reasons on. Its saturated curvature would make the full Hessian
     // indefinite, so every curvature test below is taken off it (#2299).
     let certificate_railed = certificate_railed_coordinates(&result.rho, config);
-    // The projection accepts a rail on its gradient alone. At λ → 0 that is not
-    // enough: a criterion the data do not bound is flat there too (#4581).
-    let barriers = unpenalized_limit_barriers(&result.rho, config, &terminal_evidence);
-    if !barriers.is_empty() {
-        let named = barriers
-            .iter()
-            .map(|(k, gradient)| format!("#{k} ({gradient:+.3e})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(outer_nonconvergence_error(
-            context,
-            &format!(
-                "smoothing coordinate(s) rest at λ → 0 although the unpenalized limit pulls them \
-                 back (limit gradient in brackets): {named}; the penalty, not the data, still \
-                 supplies the curvature there, so the point is not the unpenalized fit"
-            ),
-            result,
-            Some(projected_grad_norm),
-            first_order,
-        ));
-    }
     let decrement_on = |hessian: &Array2<f64>, gradient: &Array1<f64>, norm: f64, face: &[usize]| {
         let decision = match outer_decrement_verdict(
             config,

@@ -1699,11 +1699,6 @@ pub(crate) fn reml_laml_evaluate(
             part.total = grad[part.index];
         }
         crate::estimate::outer_eval_capture::record_certificate_parts(&rho_audit_parts);
-        if incl_logdet_s {
-            crate::estimate::outer_eval_capture::record_certificate_penalty_logdet_slopes(
-                &solution.penalty_logdet.first,
-            );
-        }
         crate::estimate::outer_eval_capture::record_rho_gradient_parts(rho_audit_parts);
     }
 
