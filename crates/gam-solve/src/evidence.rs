@@ -11,23 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::rho_optimizer::criterion_statistical_resolution;
 use gam_linalg::faer_ndarray::FaerEigh;
 
-/// Normalization applied before ranking topology candidates.
-///
-/// A negative log evidence is fixed only up to an additive constant carried by
-/// the DATA — the unit the response is measured in contributes exactly such a
-/// constant — so the divisor applied before ranking must be COMMON to the
-/// candidates, or that shared constant lands on them unequally and can reverse
-/// the race. The observation count of one race is common to it; a candidate's
-/// own effective dimension is not, which is why there is no per-effective-
-/// dimension scale (#4556): with costs 1 and 3 at effective dimensions 1 and 2
-/// it ranked the first candidate first (1.0 vs 1.5) and, after adding the same
-/// constant 4 to both, the second (5.0 vs 3.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopologyScoreScale {
-    /// Compare negative log evidence per observation row.
-    PerObservation,
-}
-
 /// Convergence controls for stacking retained topology predictive densities.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct StackingConfig {
