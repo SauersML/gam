@@ -21,7 +21,7 @@ fn make_full_psd(rng: &mut TestRng, k: usize) -> MarginalSlopeCovariance {
     let mut l = Array2::<f64>::zeros((k, k));
     for i in 0..k {
         for j in 0..k {
-            l[[i, j]] = rng.uniform(-0.9, 0.9);
+            l[[i, j]] = -0.9 + 1.8 * rng.unit();
         }
     }
     let mut sigma = Array2::<f64>::zeros((k, k));
@@ -48,7 +48,7 @@ fn make_full_psd(rng: &mut TestRng, k: usize) -> MarginalSlopeCovariance {
 fn make_diagonal(rng: &mut TestRng, k: usize) -> MarginalSlopeCovariance {
     let mut diag = Array1::<f64>::zeros(k);
     for i in 0..k {
-        diag[i] = rng.uniform(0.05, 2.0);
+        diag[i] = 0.05 + 1.95 * rng.unit();
     }
     MarginalSlopeCovariance::diagonal(diag).unwrap()
 }
@@ -58,18 +58,18 @@ fn make_low_rank(rng: &mut TestRng, k: usize, rank: usize) -> MarginalSlopeCovar
     let mut factor = Array2::<f64>::zeros((k, r));
     for i in 0..k {
         for j in 0..r {
-            factor[[i, j]] = rng.uniform(-0.7, 0.7);
+            factor[[i, j]] = -0.7 + 1.4 * rng.unit();
         }
     }
     MarginalSlopeCovariance::low_rank(factor).unwrap()
 }
 
 fn random_slopes(rng: &mut TestRng, k: usize) -> Vec<f64> {
-    (0..k).map(|_| rng.uniform(-0.6, 0.6)).collect()
+    (0..k).map(|_| -0.6 + 1.2 * rng.unit()).collect()
 }
 
 fn random_z(rng: &mut TestRng, k: usize) -> Vec<f64> {
-    (0..k).map(|_| rng.uniform(-1.5, 1.5)).collect()
+    (0..k).map(|_| -1.5 + 3.0 * rng.unit()).collect()
 }
 
 // -------- 1. Closed-form match across dims/shapes/events ----------------
@@ -323,12 +323,12 @@ fn neglog_invariant_under_joint_negation_of_z_and_slopes() {
             let z = random_z(&mut rng, k);
             let neg_slopes: Vec<f64> = slopes.iter().map(|&v| -v).collect();
             let neg_z: Vec<f64> = z.iter().map(|&v| -v).collect();
-            let probit_scale = rng.uniform(0.5, 1.4);
-            let weight = rng.uniform(0.3, 2.0);
+            let probit_scale = 0.5 + 0.9 * rng.unit();
+            let weight = 0.3 + 1.7 * rng.unit();
             let event = if fixture % 2 == 0 { 1.0 } else { 0.0 };
-            let q0 = rng.uniform(-1.2, 1.2);
-            let q1 = rng.uniform(-1.2, 1.2);
-            let qd1 = rng.uniform(0.2, 2.5);
+            let q0 = -1.2 + 2.4 * rng.unit();
+            let q1 = -1.2 + 2.4 * rng.unit();
+            let qd1 = 0.2 + 2.3 * rng.unit();
 
             let a = survival_marginal_slope_vector_neglog(
                 0,
