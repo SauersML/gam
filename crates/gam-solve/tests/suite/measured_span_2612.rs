@@ -1,4 +1,5 @@
-//! Historical measured-span contracts through the current metric-explicit API.
+//! The measured span: the directions that the data and the penalty together hold with less
+//! than one observation.
 
 use gam_solve::estimate::reml::jeffreys_subspace::{
     jeffreys_subspace_from_penalty, under_identified_subspace_in_metric,
@@ -72,4 +73,6 @@ fn the_metric_aware_span_survives_a_non_orthogonal_change_of_gauge_2612() {
             "metric omission must change this fixture"
         );
     }
+    let singular = Array2::from_diag(&array![1.0, 1.0, 0.0]);
+    assert!(under_identified_subspace_in_metric(curvature.view(), singular.view()).is_err());
 }

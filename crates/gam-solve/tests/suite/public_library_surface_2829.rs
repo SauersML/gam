@@ -3,7 +3,6 @@
 
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam_solve::estimate::{FitOptions, fit_gam_with_penalty_specs};
-use gam_solve::estimate::reml::jeffreys_subspace::under_identified_subspace_in_metric;
 use ndarray::{Array1, array};
 
 #[test]
@@ -59,31 +58,4 @@ fn external_generic_fit_accepts_owned_and_borrowed_designs_2829() {
         }
     }
     assert_eq!(borrowed.beta_flat(), owned.beta_flat());
-}
-
-#[test]
-fn external_measured_span_uses_the_declared_metric_2829() {
-    let curvature = array![[0.5, 0.0], [0.0, 4.0]];
-    let identity_metric = array![[1.0, 0.0], [0.0, 1.0]];
-    let selected = under_identified_subspace_in_metric(curvature.view(), identity_metric.view())
-        .expect("the supported public metric API selects the weak direction");
-    assert_eq!(selected.dim(), (2, 1));
-    assert!((selected[[0, 0]].abs() - 1.0).abs() < 1e-12);
-    assert!(selected[[1, 0]].abs() < 1e-12);
-
-    // Curvature and metric transform together under a nonorthogonal change of
-    // coordinates. A caller must not silently get an identity-metric alias.
-    let transformed_curvature = array![[2.0, 0.0], [0.0, 0.25]];
-    let transformed_metric = array![[4.0, 0.0], [0.0, 0.0625]];
-    let transformed = under_identified_subspace_in_metric(
-        transformed_curvature.view(),
-        transformed_metric.view(),
-    )
-    .expect("congruent model coordinates preserve the measured span");
-    assert_eq!(transformed.dim(), (2, 1));
-    assert!((transformed[[0, 0]].abs() - 1.0).abs() < 1e-12);
-    assert!(transformed[[1, 0]].abs() < 1e-12);
-
-    let singular_metric = array![[1.0, 0.0], [0.0, 0.0]];
-    assert!(under_identified_subspace_in_metric(curvature.view(), singular_metric.view()).is_err());
 }

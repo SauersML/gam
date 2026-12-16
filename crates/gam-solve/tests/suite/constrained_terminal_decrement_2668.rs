@@ -41,7 +41,6 @@ impl WorkingModel for RoundedQuadratic {
 
 #[test]
 fn terminal_face_decrement_certifies_a_representable_quadratic_minimum() {
-    gam_runtime::test_support::install_diagnostic_logger();
     for (name, lower_bounds, linear_constraints, expected_x) in [
         ("lower bounds", Some(array![0.0, f64::NEG_INFINITY]), None, 0.0),
         (
