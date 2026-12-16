@@ -186,9 +186,9 @@ impl DuchonPairKernel {
         };
         let mut k = 1.0;
         loop {
-            let term = weight * bracket;
-            total += term;
-            if term.abs() <= f64::EPSILON * total.abs() {
+            total += weight * bracket;
+            // The bracket changes sign, so a small term alone does not end the series.
+            if weight.abs() * bracket.abs().max(1.0) <= f64::EPSILON * total.abs() {
                 return total;
             }
             weight *= quarter / (k * (k + nu));

@@ -2182,9 +2182,9 @@ pub(crate) fn duchon_operator_penalty_candidates(
     // has a length scale and `DuchonPairKernel` admits the order. The gradient or
     // Hessian at the collocation points, `D_qᵀD_q`, covers the rest, and every
     // smooth without a length scale: its kernel `r^β`, `β = 4(p + s) − 2q − d`,
-    // is positive on `Z` only if `β ≤ 2p − 1`, while the margin above gives
-    // `β > d` and convergence at long distances `d > 4p − 2q`, so `2p < 2q − 1`,
-    // which `2p > q` excludes for `q ≤ 2`.
+    // is positive on `Z` only if `β < 2p`, while the margin above gives `β > d`
+    // and convergence at long distances `d > 4p − 2q`, so `p < q`, which `2p > q`
+    // excludes for `q ≤ 2`.
     let hybrid = match length_scale {
         Some(length_scale) => Some((
             duchon_hybrid_s_order(power)?,
