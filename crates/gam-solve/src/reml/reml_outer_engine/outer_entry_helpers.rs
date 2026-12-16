@@ -319,7 +319,6 @@ pub struct RemlCriterionComponents {
 // ═══════════════════════════════════════════════════════════════════════════
 
 // Canonical definitions live in estimate.rs; re-use them here.
-use crate::estimate::smooth_floor_dp;
 
 /// Residual degrees of freedom `ν = n − M_p` of the profiled-Gaussian scale.
 ///
@@ -380,6 +379,29 @@ pub(crate) struct ProfiledGaussianScale {
     pub(crate) residual_dof: f64,
     /// `φ̂ = D_p/ν`.
     pub(crate) scale: f64,
+}
+
+/// The criterion reads the scale through `D_p/(2φ̂) + ½ν log φ̂`.
+impl ProfiledGaussianScale {
+    /// Its rate along a coordinate whose fixed-β cost rate is `cost_rate = ½Ḋ_raw`.
+    pub(crate) fn data_fit_rate(&self, cost_rate: f64) -> f64 {
+        self.deviance_gradient * cost_rate / self.scale
+    }
+
+    /// Its second derivative along two such coordinates, with `second_cost_rate = ½D̈_raw` along
+    /// the moving mode. It is also `½ν·∂(φ̂̇_i/φ̂)/∂θ_j`, which the constrained Laplace term reads
+    /// (gam#3234).
+    pub(crate) fn data_fit_second_rate(
+        &self,
+        rate_i: f64,
+        rate_j: f64,
+        second_cost_rate: f64,
+    ) -> f64 {
+        let (phi, nu, slope) = (self.scale, self.residual_dof, self.deviance_gradient);
+        slope * second_cost_rate / phi
+            + 2.0 * (self.deviance_curvature * nu * phi - slope * slope) * rate_i * rate_j
+                / (nu * phi * phi)
+    }
 }
 
 /// The profiled Gaussian scale at an inner mode, from the four quantities it is a function of.
@@ -648,7 +670,7 @@ pub(crate) fn hyper_coord_total_drift_result(
 //
 // where:
 //   • q_eff is the penalty-quadratic contribution to the *gradient*,
-//     scaled exactly the way `outer_gradient_entry` scales it. For Fixed
+//     scaled exactly the way the gradient scales it. For Fixed
 //     dispersion, q_eff = β̂ᵀ B β̂ = 2 a_i. For ProfiledGaussian, it picks
 //     up the smooth-floor factor `dp_cgrad / φ̂` so EFS and the gradient
 //     share the same stationarity equation.
@@ -680,13 +702,10 @@ pub(crate) fn hyper_coord_total_drift_result(
 // that gradient builds `rho_corrections`, threads them through
 // `penalty_total_drift_result`, and traces the corrected `Ḣ_k`.
 
-/// `q_eff = 2 · penalty_term` matching `outer_gradient_entry`.
+/// `q_eff`, twice the gradient's share from the penalized fit ([`OuterFirstOrder::data_fit_rate`]).
 #[inline]
-pub(crate) fn efs_q_eff(a_i: f64, dispersion: &DispersionHandling, dp_cgrad: f64, phi: f64) -> f64 {
-    match dispersion {
-        DispersionHandling::ProfiledGaussian => 2.0 * dp_cgrad * a_i / phi,
-        DispersionHandling::Fixed { .. } => 2.0 * a_i,
-    }
+pub(crate) fn efs_q_eff(cost_rate: f64, profiled: Option<&ProfiledGaussianScale>) -> f64 {
+    2.0 * profiled.map_or(cost_rate, |profile| profile.data_fit_rate(cost_rate))
 }
 
 pub(crate) fn gamma_precision_rate_for_rho(
@@ -773,23 +792,6 @@ pub(crate) fn efs_log_step_from_grad(q_eff: f64, g_full: f64) -> Option<f64> {
     }
 }
 
-/// EFS profiling factors (`profiled_scale`, `dp_cgrad`) matched to the
-/// gradient assembly. For Fixed dispersion both are unused; we return
-/// `(phi, 0.0)` so that `efs_q_eff` simply uses `2·a_i`.
-#[inline]
-pub(crate) fn efs_profiling(solution: &InnerSolution<'_>) -> Result<(f64, f64), String> {
-    match &solution.dispersion {
-        DispersionHandling::ProfiledGaussian => {
-            let dp_raw = -2.0 * solution.log_likelihood + solution.penalty_quadratic;
-            let (dp_c, dp_cgrad, _) = smooth_floor_dp(dp_raw, solution.dp_floor_scale);
-            let denom =
-                profiled_gaussian_residual_dof(solution.n_observations, solution.nullspace_dim)?;
-            Ok((dp_c / denom, dp_cgrad))
-        }
-        DispersionHandling::Fixed { phi, .. } => Ok((*phi, 0.0)),
-    }
-}
-
 pub(crate) fn trace_hinv_cached_drift_cross(
     hop: &dyn HessianFactorization,
     left_dense: Option<&Array2<f64>>,
@@ -812,84 +814,6 @@ pub(crate) fn trace_hinv_cached_drift_cross(
             right_dense.expect("right dense drift should be cached"),
         ),
     }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  Shared outer-derivative formulas
-// ═══════════════════════════════════════════════════════════════════════════
-//
-// These helpers implement the analytic identities ONCE so that all
-// coordinate types (ρ, τ, ψ) and all pair types (ρ-ρ, ρ-ext, ext-ext)
-// go through the same formula. Any chain-rule or transformed-parameter
-// fix automatically applies to every code path.
-
-/// Compute one entry of the outer gradient.
-///
-/// The universal three-term formula is:
-///
-/// ```text
-///   ∂V/∂θ_i = a_i_scaled + ½ tr(G_ε Ḣ_i) − ½ ∂_i log|S|₊
-/// ```
-///
-/// where:
-/// - `a_i` is the fixed-β cost derivative (0.5 × β̂ᵀAₖβ̂ for ρ, coord.a for ext)
-/// - `trace_logdet_i` is tr(G_ε(H) Ḣ_i) (logdet gradient operator applied to
-///   the total Hessian drift including IFT correction)
-/// - `ld_s_i` is ∂_i log|S|₊ (penalty pseudo-logdet derivative)
-///
-/// The dispersion handling scales the penalty term:
-/// - Profiled Gaussian: dp_cgrad × a_i / φ̂
-/// - Fixed dispersion: a_i
-#[inline]
-pub(crate) fn outer_gradient_entry(
-    a_i: f64,
-    trace_logdet_i: f64,
-    ld_s_i: f64,
-    dispersion: &DispersionHandling,
-    dp_cgrad: f64,
-    profiled_scale: f64,
-    incl_logdet_h: bool,
-    incl_logdet_s: bool,
-) -> f64 {
-    let penalty_term = match dispersion {
-        DispersionHandling::ProfiledGaussian => dp_cgrad * a_i / profiled_scale,
-        DispersionHandling::Fixed { .. } => a_i,
-    };
-    let trace_term = if incl_logdet_h {
-        0.5 * trace_logdet_i
-    } else {
-        0.0
-    };
-    let det_term = if incl_logdet_s { 0.5 * ld_s_i } else { 0.0 };
-    penalty_term + trace_term - det_term
-}
-
-/// The profiled Gaussian criterion's data-fit channel at second order,
-/// `∂²[D_p/(2φ̂)]` through the floored penalized deviance `D_p = f(D_raw)`:
-/// with `q_raw = pair_a − g_iᵀv_j = ½D̈_raw` and `Ḋ_raw,c = 2a_c`,
-/// `f′q_raw/φ̂ + 2(f″νφ̂ − f′²)a_ia_j/(νφ̂²)`.
-///
-/// It is also `½ν·ℓ_ij` for the scale rate `ℓ_c = φ̂̇_c/φ̂` and `ℓ_ij = ∂ℓ_i/∂θ_j`, which is how
-/// the constrained Laplace term's profiled Hessian reads `φ̂̈` (gam#3234): one formula, so the
-/// criterion and the term cannot disagree about how the scale moves.
-pub(crate) fn profiled_data_fit_second_derivative(
-    a_i: f64,
-    a_j: f64,
-    g_i_dot_v_j: f64,
-    pair_a: f64,
-    profiled_phi: f64,
-    profiled_nu: f64,
-    profiled_dp_cgrad: f64,
-    profiled_dp_cgrad2: f64,
-) -> f64 {
-    let q_raw = pair_a - g_i_dot_v_j;
-    profiled_dp_cgrad * q_raw / profiled_phi
-        + 2.0
-            * (profiled_dp_cgrad2 * profiled_nu * profiled_phi
-                - profiled_dp_cgrad * profiled_dp_cgrad)
-            * a_i
-            * a_j
-            / (profiled_nu * profiled_phi * profiled_phi)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

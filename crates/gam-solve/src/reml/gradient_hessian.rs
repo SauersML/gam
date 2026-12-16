@@ -1592,7 +1592,7 @@ impl<'a> RemlState<'a> {
     /// A criterion carrying the constrained Laplace term at PROFILED dispersion publishes one too
     /// (gam#3234): `d²L` there carries the profiled scale's second-order channel,
     /// `ℓ_{i,j} = φ̂̈_ij/φ̂ − ℓ_iℓ_j` read off `d²D_p`, which the evaluator assembles beside the
-    /// fixed-scale pair motions (`ProfiledConeHessianScale`).
+    /// fixed-scale pair motions (`ConeDerivatives::hessian`).
     pub(crate) fn declares_analytic_outer_hessian(&self) -> bool {
         self.analytic_outer_hessian_enabled()
     }

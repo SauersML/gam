@@ -10,8 +10,8 @@ use super::*;
 /// ```
 ///
 /// `q_eff_i = 2 · penalty_term_i` is the penalty-quadratic contribution
-/// that `outer_gradient_entry` already pairs with the rest of the
-/// gradient — i.e. `2·a_i` for `Fixed` dispersion, `2·dp_cgrad·a_i / φ̂`
+/// that [`OuterFirstOrder::data_fit_rate`] pairs with the rest of the
+/// gradient — i.e. `2·a_i` for `Fixed` dispersion, `2·f′·a_i / φ̂`
 /// for `ProfiledGaussian`. Since `g_full = (q_eff + t − d)/2 + g_extra`
 /// covers both the base REML/LAML stationarity (`g_extra = 0`,
 /// recovering the canonical `log((d − t)/q_eff)`) and any out-of-band
@@ -85,7 +85,7 @@ pub fn compute_efs_update(
     );
     let mut steps = vec![0.0; total];
 
-    let (profiled_scale, dp_cgrad) = efs_profiling(solution)?;
+    let profiled = solution.profiled_scale()?;
     let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())
         .map_err(|error| format!("EFS rho: {error}"))?;
     let rho_rates = PenaltyEnergies::new(&lambdas, &solution.penalty_coords, &solution.beta)
@@ -95,7 +95,7 @@ pub fn compute_efs_update(
     // ── ρ coordinates: universal-form EFS with the gamma-precision-rate q_eff.
     for idx in 0..k {
         let q_eff = efs_q_eff_with_gamma_rate(
-            efs_q_eff(rho_rates[idx], &solution.dispersion, dp_cgrad, profiled_scale),
+            efs_q_eff(rho_rates[idx], profiled.as_ref()),
             lambdas[idx],
             &solution.rho_prior,
             idx,
@@ -110,7 +110,7 @@ pub fn compute_efs_update(
     // convergence guarantee there.
     for (ext_idx, coord) in solution.ext_coords.iter().enumerate() {
         if coord.is_penalty_like {
-            let q_eff = efs_q_eff(coord.a, &solution.dispersion, dp_cgrad, profiled_scale);
+            let q_eff = efs_q_eff(coord.a, profiled.as_ref());
             if let Some(step) = efs_log_step_from_grad(q_eff, gradient[k + ext_idx]) {
                 steps[k + ext_idx] = step;
             }

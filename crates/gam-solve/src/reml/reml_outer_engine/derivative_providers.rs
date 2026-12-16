@@ -339,7 +339,7 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
 
     /// #901 layer-2 fix: the first-order correction stays in OPERATOR form.
     ///
-    /// `coord_corrections` (the ρ AND ψ logdet-gradient drifts) are built
+    /// [`OuterFirstOrder::corrections`] (the ρ AND ψ logdet-gradient drifts) are built
     /// through this method; returning `DriftDerivResult::Operator` routes
     /// every downstream spectral-kernel trace through
     /// `reduce_operator`/`trace_operator`, whose `C·u_a` probes evaluate the

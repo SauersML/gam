@@ -13,7 +13,6 @@
 //! the penalty subspace when the solution carries one.
 
 use super::*;
-use crate::estimate::smooth_floor_dp;
 use std::collections::{BTreeMap, BTreeSet};
 
 struct OuterCoordinate<'a> {
@@ -69,84 +68,44 @@ impl OuterPair {
     }
 }
 
-/// Assemble the outer Hessian from the mode responses `vᵢ` and the drift corrections
-/// `DᵦH[β̇ᵢ]` the gradient formed, both over `(ρ, ψ)`. `remainder` is a term of the criterion beside
-/// `log|H|`: its second derivatives without the share of `β̈`, and its slope in `β`.
+/// Assemble the outer Hessian. `remainder` is a term of the criterion beside `log|H|`: its second
+/// derivatives without the share of `β̈`, and its slope in `β`.
 pub(crate) fn compute_outer_hessian(
-    solution: &InnerSolution<'_>,
-    lambdas: &[f64],
-    mode_responses: &[&Array1<f64>],
-    corrections: &[Option<DriftDerivResult>],
+    first: &OuterFirstOrder<'_>,
     remainder: Option<(&Array2<f64>, &Array1<f64>)>,
 ) -> Result<Array2<f64>, String> {
+    let solution = first.solution;
     let hop = &*solution.hessian_op;
     let subspace = solution.penalty_subspace_trace.as_deref();
-    let k = lambdas.len();
-    let ext_dim = solution.ext_coords.len();
-    let total = k + ext_dim;
-    if mode_responses.len() != total || corrections.len() != total {
-        return Err(format!(
-            "outer Hessian over {total} coordinates got {} mode responses and {} drift corrections",
-            mode_responses.len(),
-            corrections.len()
-        ));
-    }
-    let (incl_logdet_h, incl_logdet_s) = match &solution.dispersion {
-        DispersionHandling::ProfiledGaussian => (true, true),
-        DispersionHandling::Fixed {
-            include_logdet_h,
-            include_logdet_s,
-            ..
-        } => (*include_logdet_h, *include_logdet_s),
-    };
+    let k = first.lambdas.len();
+    let total = first.scores.len();
+    let (incl_logdet_h, incl_logdet_s) = solution.priced_determinants();
     let penalty_logdet = solution.penalty_logdet.second.as_ref().ok_or_else(|| {
         "Outer Hessian requested but penalty second derivatives not provided".to_string()
     })?;
-    let profiled = match &solution.dispersion {
-        DispersionHandling::ProfiledGaussian => {
-            let deviance = -2.0 * solution.log_likelihood + solution.penalty_quadratic;
-            let (floored, slope, curvature) = smooth_floor_dp(deviance, solution.dp_floor_scale);
-            let dof =
-                profiled_gaussian_residual_dof(solution.n_observations, solution.nullspace_dim)?;
-            Some((floored / dof, dof, slope, curvature))
-        }
-        DispersionHandling::Fixed { .. } => None,
+    let coordinate = |idx: usize| OuterCoordinate {
+        a: first.cost_rates[idx],
+        v: &first.mode_responses[idx],
+        correction: first.corrections[idx].as_ref(),
+        frozen_drift: match idx.checked_sub(k) {
+            None => penalty_coord_to_operator(
+                solution.penalty_coords[idx].clone(),
+                first.curvature_lambdas[idx],
+            ),
+            Some(ext) => {
+                let drift = &solution.ext_coords[ext].drift;
+                hyper_coord_total_drift_result(drift, None, hop.dim()).into_operator()
+            }
+        },
+        penalty: (idx < k).then(|| {
+            penalty_root_drift(&solution.penalty_coords[idx], first.curvature_lambdas[idx])
+        }),
+        ext: idx.checked_sub(k),
+        b_depends_on_beta: idx
+            .checked_sub(k)
+            .is_some_and(|ext| solution.ext_coords[ext].b_depends_on_beta),
     };
-
-    let curvature_lambdas: Vec<f64> = lambdas
-        .iter()
-        .map(|&lambda| rho_curvature_lambda(solution, lambda))
-        .collect();
-    let PenaltyEnergies {
-        rho_rates,
-        scores: penalty_scores,
-    } = PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
-
-    let mut coords = Vec::with_capacity(total);
-    for (idx, penalty) in solution.penalty_coords.iter().enumerate() {
-        let scale = curvature_lambdas[idx];
-        coords.push(OuterCoordinate {
-            a: rho_rates[idx],
-            v: mode_responses[idx],
-            frozen_drift: penalty_coord_to_operator(penalty.clone(), scale),
-            correction: corrections[idx].as_ref(),
-            penalty: Some(penalty_root_drift(penalty, scale)),
-            ext: None,
-            b_depends_on_beta: false,
-        });
-    }
-    for (ext, coord) in solution.ext_coords.iter().enumerate() {
-        coords.push(OuterCoordinate {
-            a: coord.a,
-            v: mode_responses[k + ext],
-            frozen_drift: hyper_coord_total_drift_result(&coord.drift, None, hop.dim())
-                .into_operator(),
-            correction: corrections[k + ext].as_ref(),
-            penalty: None,
-            ext: Some(ext),
-            b_depends_on_beta: coord.b_depends_on_beta,
-        });
-    }
+    let coords: Vec<OuterCoordinate<'_>> = (0..total).map(coordinate).collect();
 
     let indices: Vec<(usize, usize)> = (0..total * (total + 1) / 2)
         .map(|index| upper_triangle_pair_from_index(index, total))
@@ -167,15 +126,15 @@ pub(crate) fn compute_outer_hessian(
         None => drift.trace_logdet(hop),
     };
     let rho_pair = |i: usize, j: usize| OuterPair {
-        a: if i == j { rho_rates[i] } else { 0.0 },
-        g: (i == j).then(|| &penalty_scores[i] * solution.rho_curvature_scale),
+        a: if i == j { first.cost_rates[i] } else { 0.0 },
+        g: (i == j).then(|| first.operator_score(i)),
         ld_s: penalty_logdet[[i, j]],
         drift_trace: 0.0,
     };
     let pairs = outer_pairs(solution, &coords, &indices, rho_pair, &trace)?;
 
     let logdet_h = if incl_logdet_h {
-        let cross = logdet_cross_traces(solution, &coords, &indices, spectral)?;
+        let cross = logdet_cross_traces(first, &coords, &indices, spectral)?;
         let slope = remainder.map(|(_, slope)| slope);
         let second =
             second_response_traces(solution, &coords, &indices, &pairs, factor, slope, &trace)?;
@@ -205,21 +164,10 @@ pub(crate) fn compute_outer_hessian(
 
     let mut hessian = Array2::<f64>::zeros((total, total));
     for ((&(i, j), pair), logdet_h) in indices.iter().zip(&pairs).zip(logdet_h) {
-        let score = if i < k { &penalty_scores[i] } else { &solution.ext_coords[i - k].g };
-        let response = score.dot(coords[j].v);
-        let data_fit = match profiled {
-            Some((phi, dof, slope, curvature)) => profiled_data_fit_second_derivative(
-                coords[i].a,
-                coords[j].a,
-                response,
-                pair.a,
-                phi,
-                dof,
-                slope,
-                curvature,
-            ),
-            None => pair.a - response,
-        };
+        let second_rate = pair.a - first.scores[i].dot(coords[j].v);
+        let data_fit = first.profiled.map_or(second_rate, |profile| {
+            profile.data_fit_second_rate(coords[i].a, coords[j].a, second_rate)
+        });
         let logdet_s = if incl_logdet_s { pair.ld_s } else { 0.0 };
         let entry = data_fit
             + 0.5 * (logdet_h - logdet_s)
@@ -283,7 +231,7 @@ fn outer_pairs(
         .collect()
 }
 
-fn missing_pairs(solution: &InnerSolution<'_>) -> String {
+pub(super) fn missing_pairs(solution: &InnerSolution<'_>) -> String {
     format!(
         "an outer Hessian over {} non-ρ coordinate(s) needs their second-order pair callbacks",
         solution.ext_coords.len()
@@ -349,15 +297,13 @@ fn psi_pairs(
 /// either, so [`DenseSpectralOperator::fused_logdet_hessian_diagonal_block`] forms that sum
 /// directly (#2348).
 fn logdet_cross_traces(
-    solution: &InnerSolution<'_>,
+    first: &OuterFirstOrder<'_>,
     coords: &[OuterCoordinate<'_>],
     indices: &[(usize, usize)],
     spectral: Option<&DenseSpectralOperator>,
 ) -> Result<Vec<f64>, String> {
+    let solution = first.solution;
     let hop = &*solution.hessian_op;
-    let psi_drift = |ext: usize, correction: Option<&DriftDerivResult>| {
-        hyper_coord_total_drift_result(&solution.ext_coords[ext].drift, correction, hop.dim())
-    };
     if let Some(ds) = spectral {
         let rotate = |drift: &DriftDerivResult| {
             EigenbasisDrift::Rotated(match drift {
@@ -378,9 +324,9 @@ fn logdet_cross_traces(
                     parts.push(rotate(correction));
                 }
             }
-            if let Some(ext) = coord.ext {
+            if coord.ext.is_some() {
                 owners.push(index);
-                parts.push(rotate(&psi_drift(ext, coord.correction)));
+                parts.push(rotate(first.drift(index)));
             }
         }
         let penalties: Vec<bool> =
@@ -409,14 +355,9 @@ fn logdet_cross_traces(
         .iter()
         .zip(&roots)
         .enumerate()
-        .map(|(index, (coord, root))| match (coord.ext, coord.penalty) {
-            (None, Some(penalty)) if root.is_none() => penalty_total_drift_result(
-                &solution.penalty_coords[index],
-                penalty.scale,
-                coord.correction,
-            ),
-            (Some(ext), _) => psi_drift(ext, coord.correction),
-            _ => DriftDerivResult::Operator(Arc::clone(&coord.frozen_drift)),
+        .map(|(index, (coord, root))| match root {
+            Some(_) => DriftDerivResult::Operator(Arc::clone(&coord.frozen_drift)),
+            None => first.drift(index).clone(),
         })
         .collect();
     if let Some(kernel) = solution.penalty_subspace_trace.as_deref() {

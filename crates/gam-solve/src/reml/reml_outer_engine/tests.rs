@@ -2377,13 +2377,8 @@ fn outer_hessian_by_definition(solution: &InnerSolution<'_>, lambdas: &[f64]) ->
             };
             let data_fit = match solution.dispersion {
                 DispersionHandling::ProfiledGaussian => {
-                    let deviance = -2.0 * solution.log_likelihood + solution.penalty_quadratic;
-                    let (floored, slope, curvature) =
-                        crate::estimate::smooth_floor_dp(deviance, solution.dp_floor_scale);
-                    let dof = solution.n_observations as f64 - solution.nullspace_dim;
-                    profiled_data_fit_second_derivative(
-                        a[i], a[j], g[i].dot(&v[j]), pair.a, floored / dof, dof, slope, curvature,
-                    )
+                    let profile = solution.profiled_scale().unwrap().unwrap();
+                    profile.data_fit_second_rate(a[i], a[j], pair.a - g[i].dot(&v[j]))
                 }
                 DispersionHandling::Fixed { .. } => pair.a - g[i].dot(&v[j]),
             };
