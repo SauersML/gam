@@ -1087,6 +1087,15 @@ pub(crate) fn reml_laml_evaluate(
         None
     };
 
+    // `tr(G_ε·C[v_k])` of the family's curvature correction, from the batch above where it was formed.
+    let rho_correction_trace = |idx: usize| {
+        rho_operator_correction_traces
+            .as_ref()
+            .and_then(|traces| traces[idx])
+            .or_else(|| rho_corrections[idx].as_ref().map(|c| c.trace_logdet(hop)))
+            .unwrap_or(0.0)
+    };
+
     // Cancellation-free fused logdet gradient for singleton penalty blocks (a2).
     //
     // On the exact-dense-spectral path the ρ_k-gradient of `½·log|H|` subtracts
@@ -1173,13 +1182,7 @@ pub(crate) fn reml_laml_evaluate(
                         // The family curvature correction C[v_k] has no paired det
                         // term; add its logdet trace back so the fused value equals
                         // `tr(G_ε·(λ_k S_k + C)) − det1[k]`.
-                        // Reuses the batched `tr(G_ε·C_k)` when it was formed
-                        // above rather than tracing each correction a second time.
-                        let correction_trace = rho_operator_correction_traces
-                            .as_ref()
-                            .and_then(|traces| traces[idx])
-                            .or_else(|| rho_corrections[idx].as_ref().map(|c| c.trace_logdet(hop)))
-                            .unwrap_or(0.0);
+                        let correction_trace = rho_correction_trace(idx);
                         // Integer det derivative ⇒ PROPORTIONAL SINGLETON block
                         // (`log|λ_k S_k|₊ = rank·ρ_k + const`), det term is exactly
                         // `−rank`: fuse against the block-coordinate identity
@@ -1365,6 +1368,13 @@ pub(crate) fn reml_laml_evaluate(
                     0.0
                 } else if let Some(ref projected_traces) = projected_trace_values {
                     projected_traces[idx]
+                } else if let Some(terms) = hop
+                    .as_exact_dense_spectral()
+                    .and_then(|ds| ds.root_penalty_mode_terms(idx, curvature_lambdas[idx]))
+                {
+                    // The eigenvectors' own error, times √λ over the mode's size, would enter
+                    // the trace below (#2959 D2).
+                    terms.sum() + rho_correction_trace(idx)
                 } else if let Some(ref exact_traces) = exact_dense_trace_values {
                     exact_traces[idx]
                 } else if let Some(kernel) = solution.penalty_subspace_trace.as_ref() {
