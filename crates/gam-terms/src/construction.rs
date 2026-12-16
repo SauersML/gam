@@ -2243,7 +2243,9 @@ where
 
 /// The eigenpairs of one penalty component that its structural rank counts, in the component's
 /// own units. They come off the balanced matrix and the band [`balanced_penalty_structural_rank`]
-/// reads, so a root built from them has exactly that rank.
+/// reads, so a root built from them has exactly the rank of this one component. The rank of
+/// several components on the same columns is counted on their sum, whose band can be narrower
+/// than theirs together: a direction each holds only just below its own band can count there.
 pub fn resolved_penalty_eigenpairs(
     local: ArrayView2<'_, f64>,
 ) -> Result<(Vec<f64>, Array2<f64>), EstimationError> {
