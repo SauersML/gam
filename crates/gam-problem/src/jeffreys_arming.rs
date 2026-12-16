@@ -34,12 +34,9 @@ pub enum JeffreysArmingEvidence {
         /// state (#979).
         direction: Vec<f64>,
     },
-    /// The inner joint Newton was descending a direction no block's penalty
-    /// opposes, so no `rho` bounds it.
-    UnpenalizedDescendingRay { rate_per_cycle: f64 },
-    /// The inner joint Newton stopped on a residual-stall or divergence guard
-    /// while its accepted step still descended the penalized objective and no
-    /// block's penalty rose along it (gam#4592), so no `rho` bounds it.
+    /// The inner joint Newton stopped while its accepted step still descended
+    /// the penalized objective and no block's penalty rose along it (gam#4592),
+    /// so no `rho` bounds it.
     UnpenalizedStalledRay {
         /// `∇(−ℓ)·δ` over the whole accepted step.
         likelihood_slope: f64,
@@ -146,7 +143,7 @@ impl JeffreysArmingEvidence {
                 "the likelihood kept improving along a direction block {block}'s penalty \
                  does not close"
             ),
-            Self::UnpenalizedDescendingRay { .. } | Self::UnpenalizedStalledRay { .. } => {
+            Self::UnpenalizedStalledRay { .. } => {
                 "the likelihood kept improving along a direction no penalty opposes".to_string()
             }
             Self::NullPenalizedHessian { nullity } => format!(
@@ -281,8 +278,7 @@ impl CustomFamilyError {
             };
         };
         let evidence = match termination_reason {
-            JointNewtonTerminalReason::SlowGeometricRate { ray: Some(ray), .. }
-            | JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. } => {
+            JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. } => {
                 Some(JeffreysArmingEvidence::DescendingRay {
                     block: ray.block,
                     log_strength_ratio: ray.log_strength_ratio,
@@ -291,13 +287,6 @@ impl CustomFamilyError {
                     direction: ray.direction.to_vec(),
                 })
             }
-            JointNewtonTerminalReason::SlowGeometricRate {
-                ray: None,
-                rate_per_cycle,
-                ..
-            } => Some(JeffreysArmingEvidence::UnpenalizedDescendingRay {
-                rate_per_cycle: *rate_per_cycle,
-            }),
             JointNewtonTerminalReason::StalledOnUnpenalizedRay {
                 likelihood_slope,
                 penalty_slope,
@@ -323,6 +312,7 @@ impl CustomFamilyError {
             // not say the objective has no finite stationary point.
             JointNewtonTerminalReason::CycleBudget
             | JointNewtonTerminalReason::FullyRejectedAtTrustRegionFloor { .. }
+            | JointNewtonTerminalReason::SlowGeometricRate { .. }
             | JointNewtonTerminalReason::ResidualNotContracting { .. }
             | JointNewtonTerminalReason::NonFiniteCurvature { .. } => None,
         };
@@ -357,8 +347,7 @@ impl CustomFamilyError {
             terminal:
                 Some(InnerConvergenceTerminalState::JointNewton {
                     termination_reason:
-                        JointNewtonTerminalReason::SlowGeometricRate { ray: Some(ray), .. }
-                        | JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. },
+                        JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. },
                     ..
                 }),
             ..
@@ -527,21 +516,19 @@ mod tests {
         };
         assert_eq!(stalled.jeffreys_arming_evidence(), Some(ray_evidence.clone()));
 
-        let unpenalized = joint_newton_refusal(
+        // A slow rate says the solve did not finish. The prior changes the estimator, so
+        // it needs a ray that was read.
+        let slow = joint_newton_refusal(
             JointNewtonTerminalReason::SlowGeometricRate {
                 rate_per_cycle: 0.9,
                 window_cycles: 4,
                 projected_cycles_to_tolerance: 120,
                 residual: 1.0e-1,
                 residual_tol: 1.0e-6,
-                ray: None,
             },
             false,
         );
-        assert_eq!(
-            unpenalized.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::UnpenalizedDescendingRay { rate_per_cycle: 0.9 })
-        );
+        assert_eq!(slow.jeffreys_arming_evidence(), None);
 
         // gam#4592: a stall whose accepted step still descends with no block's
         // penalty rising along it names the unpenalized ray, and arms on it; the

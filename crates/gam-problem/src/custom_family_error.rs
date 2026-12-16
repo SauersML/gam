@@ -14,20 +14,15 @@ pub enum JointNewtonTerminalReason {
         rejection_counts: [usize; 4],
     },
     /// The residual was still contracting (`rate_per_cycle < 1` over the
-    /// window), but at a geometric rate too slow to reach tolerance within the
-    /// projection cap. A window whose residual did not contract is not this
-    /// reason: it is [`Self::StalledOnDescendingRay`] when the accepted step
-    /// descends a ray and [`Self::ResidualNotContracting`] otherwise (#2902).
+    /// window), but too slowly to reach tolerance with the cycles left, and the
+    /// accepted step descended no ray. A slow rate alone does not say that the
+    /// objective has no minimizer.
     SlowGeometricRate {
         rate_per_cycle: f64,
         window_cycles: usize,
         projected_cycles_to_tolerance: usize,
         residual: f64,
         residual_tol: f64,
-        /// The block whose penalty is too weak to close the ray, and the
-        /// strength at which it would: `None` when no block's penalty opposes
-        /// the accepted step (an unpenalized ray, which no ρ can close).
-        ray: Option<RayRestoration>,
     },
     /// Over the projection window the residual did not contract
     /// (`rate_per_cycle >= 1`, or no positive starting residual), and the
@@ -39,27 +34,18 @@ pub enum JointNewtonTerminalReason {
         residual: f64,
         residual_tol: f64,
     },
-    /// The solve left on a residual-stall or divergence guard while its last
-    /// accepted step was still descending a direction no block's penalty
-    /// closes (gam#2695).
-    ///
-    /// Read exactly like [`Self::SlowGeometricRate`]'s `ray`: the seed is
-    /// under-penalized, not failed, and the outer restores it rather than
-    /// discarding it. It is a SEPARATE reason because these exits certify
-    /// nothing about a rate — the residual was flat or growing, not
-    /// contracting slowly — and reporting them as a slow rate would claim a
-    /// contraction that was not measured. On the #2695 1569 pair seeds 0-3
-    /// leave here (`early-exit non-converged (divergence/stall guard)`) with
-    /// every step accepted at a good model ratio, the objective still falling
-    /// and `‖β‖∞` still growing, which is the ray this names.
+    /// The solve could not reach a mode with the cycles left, and its last
+    /// accepted step still descended a direction that a named block's penalty
+    /// opposes but does not close (gam#2695). The seed is under-penalized, not
+    /// failed, and the outer search raises that block's strengths.
     StalledOnDescendingRay {
         residual: f64,
         residual_tol: f64,
         cycles: usize,
         ray: RayRestoration,
     },
-    /// The solve left on a residual-stall or divergence guard while its last
-    /// accepted step `δ` was still descending the penalized objective,
+    /// The solve could not reach a mode with the cycles left, and its last
+    /// accepted step `δ` still descended the penalized objective,
     /// `∇(−ℓ)·δ + (S_λβ)·δ < 0`, and no block's penalty rose along it: every
     /// penalized block's `(λ_b S_b β)·δ ≤ 0`. Raising any strength then adds
     /// nothing that resists the step, so no ρ closes this ray; the objective
@@ -194,25 +180,12 @@ impl std::fmt::Display for JointNewtonTerminalReason {
                 projected_cycles_to_tolerance,
                 residual,
                 residual_tol,
-                ray,
-            } => {
-                write!(
-                    f,
-                    "residual {residual:.6e} still contracting at {rate_per_cycle:.4}x per \
-                     cycle over the last {window_cycles} cycles, projected more than \
-                     {projected_cycles_to_tolerance} further cycles to reach \
-                     {residual_tol:.6e}: the solve was descending along a direction with \
-                     no finite minimizer in reach, not stuck"
-                )?;
-                match ray {
-                    Some(ray) => write!(f, "; {ray}"),
-                    None => write!(
-                        f,
-                        "; no block's penalty opposes the accepted step, so no penalty \
-                         strength closes this ray"
-                    ),
-                }
-            }
+            } => write!(
+                f,
+                "residual {residual:.6e} still contracting at {rate_per_cycle:.4}x per \
+                 cycle over the last {window_cycles} cycles, which takes about \
+                 {projected_cycles_to_tolerance} further cycles to reach {residual_tol:.6e}"
+            ),
             Self::ResidualNotContracting {
                 rate_per_cycle,
                 window_cycles,
@@ -232,7 +205,7 @@ impl std::fmt::Display for JointNewtonTerminalReason {
                 ray,
             } => write!(
                 f,
-                "residual {residual:.6e} stalled or grew against {residual_tol:.6e} over \
+                "residual {residual:.6e} was not reaching {residual_tol:.6e} after \
                  {cycles} cycles while the accepted steps kept descending a direction with no \
                  finite minimizer in reach, so the seed is under-penalized rather than \
                  failed; {ray}"
@@ -246,7 +219,7 @@ impl std::fmt::Display for JointNewtonTerminalReason {
                 step_inf,
             } => write!(
                 f,
-                "residual {residual:.6e} stalled or grew against {residual_tol:.6e} over \
+                "residual {residual:.6e} was not reaching {residual_tol:.6e} after \
                  {cycles} cycles while the accepted step kept descending a direction no \
                  block's penalty rises along (likelihood slope {likelihood_slope:.3e}, penalty \
                  slope {penalty_slope:.3e}, step {step_inf:.3e}): no penalty strength closes \
@@ -789,12 +762,10 @@ impl CustomFamilyError {
     /// The ray the inner joint Newton was still descending when it stopped, or
     /// `None` for every other refusal.
     ///
-    /// A ray is a property of the accepted step, so every terminal reason that
-    /// can carry one is read here (gam#2695): the slow-rate exit, and the
-    /// residual-stall and divergence exits that used to drop it. The outer seed
-    /// loop restores a [`DescendingRayExit::Closable`] ray by raising the named
-    /// strengths. Either kind says the objective the solve minimized has no
-    /// finite minimizer in reach along that direction at this `rho` (#979).
+    /// The outer seed loop restores a [`DescendingRayExit::Closable`] ray by
+    /// raising the named strengths. Either kind says the objective the solve
+    /// minimized has no finite minimizer in reach along that direction at this
+    /// `rho` (#979).
     ///
     /// The match is exhaustive, so a new terminal reason must be classified when
     /// it is added.
@@ -812,15 +783,14 @@ impl CustomFamilyError {
             return None;
         };
         match termination_reason {
-            JointNewtonTerminalReason::SlowGeometricRate { ray: Some(ray), .. }
-            | JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. } => {
+            JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. } => {
                 Some(DescendingRayExit::Closable(ray))
             }
-            JointNewtonTerminalReason::SlowGeometricRate { ray: None, .. }
-            | JointNewtonTerminalReason::StalledOnUnpenalizedRay { .. } => {
+            JointNewtonTerminalReason::StalledOnUnpenalizedRay { .. } => {
                 Some(DescendingRayExit::Unpenalized)
             }
             JointNewtonTerminalReason::CycleBudget
+            | JointNewtonTerminalReason::SlowGeometricRate { .. }
             | JointNewtonTerminalReason::FullyRejectedAtTrustRegionFloor { .. }
             | JointNewtonTerminalReason::ResidualNotContracting { .. }
             | JointNewtonTerminalReason::NullPenalizedHessian { .. }
@@ -1407,28 +1377,17 @@ mod tests {
             Some(DescendingRayExit::Closable(&ray))
         );
 
-        let slow = |carried| {
-            refusal(JointNewtonTerminalReason::SlowGeometricRate {
-                rate_per_cycle: 0.9,
-                window_cycles: 4,
-                projected_cycles_to_tolerance: 120,
-                residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-                ray: carried,
-            })
-        };
-        assert_eq!(
-            slow(Some(ray.clone())).descending_ray_exit(),
-            Some(DescendingRayExit::Closable(&ray))
-        );
-        assert_eq!(
-            slow(None).descending_ray_exit(),
-            Some(DescendingRayExit::Unpenalized)
-        );
-
-        // Negative controls: a residual that did not contract along no ray, a
+        // Negative controls: a slow rate, a residual that did not contract, a
         // blockwise terminal state, and a refusal that is not an inner exit carry
         // no ray.
+        let slow = refusal(JointNewtonTerminalReason::SlowGeometricRate {
+            rate_per_cycle: 0.9,
+            window_cycles: 4,
+            projected_cycles_to_tolerance: 120,
+            residual: 1.0e-1,
+            residual_tol: 1.0e-6,
+        });
+        assert_eq!(slow.descending_ray_exit(), None);
         let not_contracting = refusal(JointNewtonTerminalReason::ResidualNotContracting {
             rate_per_cycle: 1.2,
             window_cycles: 4,

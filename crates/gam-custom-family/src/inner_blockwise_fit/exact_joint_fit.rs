@@ -573,7 +573,8 @@ fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
 }
 
 /// Name a solve that cannot reach a mode with the cycles it has left, from the ray
-/// its last step descends and the null modes of its curvature.
+/// its last step descends and the null modes of its curvature. The rate names it only
+/// where neither is found: far from a mode it says nothing about a ray.
 fn stalled_reason(
     ray: DescendingRayReading,
     rate_per_cycle: f64,
@@ -584,19 +585,6 @@ fn stalled_reason(
     residual_tol: f64,
 ) -> gam_problem::JointNewtonTerminalReason {
     use gam_problem::JointNewtonTerminalReason as Reason;
-    if rate_per_cycle < 1.0 {
-        return Reason::SlowGeometricRate {
-            rate_per_cycle,
-            window_cycles: RATE_WINDOW,
-            projected_cycles_to_tolerance: (distance.ln() / -rate_per_cycle.ln()).ceil() as usize,
-            residual,
-            residual_tol,
-            ray: match ray {
-                DescendingRayReading::Closable(ray) => Some(ray),
-                DescendingRayReading::Unpenalized { .. } | DescendingRayReading::NoRay => None,
-            },
-        };
-    }
     match ray {
         DescendingRayReading::Closable(ray) => Reason::StalledOnDescendingRay {
             residual,
@@ -620,6 +608,13 @@ fn stalled_reason(
             residual,
             residual_tol,
             nullity,
+        },
+        DescendingRayReading::NoRay if rate_per_cycle < 1.0 => Reason::SlowGeometricRate {
+            rate_per_cycle,
+            window_cycles: RATE_WINDOW,
+            projected_cycles_to_tolerance: (distance.ln() / -rate_per_cycle.ln()).ceil() as usize,
+            residual,
+            residual_tol,
         },
         DescendingRayReading::NoRay => Reason::ResidualNotContracting {
             rate_per_cycle,
