@@ -116,8 +116,13 @@ compete; use the cumulative incidence.
 ## Uncertainty
 
 With `predict(..., interval=0.95)`, `prediction.survival_interval_at(times)` returns
-the lower and upper limits of the survival curve. Competing risks have `cif_se`,
-`cif_lower` and `cif_upper`; they have no correction for smoothing uncertainty yet.
+the lower and upper limits of the survival curve. The limits are computed for each
+row and each time, which can be slow; `time_grid=[1, 5, 10]` in `predict` asks for
+those times only.
+
+Competing risks have the standard error `cif_se`. They need
+`covariance_mode="conditional"`, because they have no correction for smoothing
+uncertainty yet.
 
 ## Frailty
 

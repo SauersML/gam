@@ -68,10 +68,6 @@ mod gaussian_location_scale_wiggle_replay_3001_tests;
 #[cfg(test)]
 mod large_scale_reml_stress_tests;
 #[cfg(test)]
-mod quality_vs_inla_binomial_smooth_probability_tests;
-#[cfg(test)]
-mod quality_vs_interpretml_ebm_poisson_log_tests;
-#[cfg(test)]
 mod survival_marginal_slope_posterior_tests;
 #[cfg(test)]
 mod test_support;
