@@ -1743,6 +1743,7 @@ where
     let mut final_link_coords: Array1<f64>;
     let mut final_mixture_state;
     let mut final_sas_state;
+    let mut fitted_link_kind: InverseLink;
     let mut final_mixture_param_covariance;
     let mut final_sas_param_covariance;
     let mut outer_result;
@@ -2765,6 +2766,17 @@ where
         } else {
             reml_state.gaussian_fixed_cache_if_eligible()
         };
+        fitted_link_kind = if let Some(state) = final_mixture_state.clone() {
+            InverseLink::Mixture(state)
+        } else if let Some(state) = final_sas_state {
+            if matches!(cfg.link_function(), LinkFunction::BetaLogistic) {
+                InverseLink::BetaLogistic(state)
+            } else {
+                InverseLink::Sas(state)
+            }
+        } else {
+            cfg.link_kind.clone()
+        };
         let pirls_res_pair = pirls::fit_model_for_fixed_rho_configured(
             LogSmoothingParamsView::new(final_rho.view())?,
             pirls::PirlsProblem {
@@ -2785,17 +2797,7 @@ where
                 linear_constraints_original: fit_linear_constraints.as_ref(),
             },
             &pirls::PirlsConfig {
-                link_kind: if let Some(state) = final_mixture_state.clone() {
-                    InverseLink::Mixture(state)
-                } else if let Some(state) = final_sas_state {
-                    if matches!(cfg.link_function(), LinkFunction::BetaLogistic) {
-                        InverseLink::BetaLogistic(state)
-                    } else {
-                        InverseLink::Sas(state)
-                    }
-                } else {
-                    cfg.link_kind.clone()
-                },
+                link_kind: fitted_link_kind.clone(),
                 ..cfg.as_pirls_config()
             },
             None,
@@ -4603,6 +4605,9 @@ where
     // carries only the power), so their kernels read the fitted scale from
     // `likelihood_scale` directly and there is nothing on the family to sync.
     let mut reported_family = opts.family.clone();
+    // The shape of a blended, SAS or beta-logistic link is fitted too, and the
+    // likelihood belongs to the fitted one.
+    reported_family.link = fitted_link_kind;
     match likelihood_scale_field {
         LikelihoodScaleMetadata::EstimatedNegBinTheta {
             theta: fitted_theta,
