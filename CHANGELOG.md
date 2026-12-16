@@ -93,7 +93,6 @@
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 
-<<<<<<< HEAD
 - **A constrained fit is no longer refused because its likelihood curves the wrong way across a
   binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
   that only its multiplier holds: the curvature along the constraint's normal is negative. Below
@@ -139,8 +138,7 @@
   - *The corrected AIC* is there for a fit that pins a coefficient, such as a survival
     location-scale fit with a fixed log-scale constant. It was reported as unavailable.
   - *Stacking weights* no longer end in `NumericalFailure` next to their optimum.
-||||||| 48064fe375
-=======
+
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
@@ -154,7 +152,6 @@
   now: of 15 fits with learned length scales, a 16-dimensional Matern smooth with 24 centres on 768
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
->>>>>>> origin/main
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
