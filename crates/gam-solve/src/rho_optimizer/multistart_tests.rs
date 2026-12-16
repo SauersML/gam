@@ -15,6 +15,12 @@ impl SeedState for () {
     }
 }
 
+impl SeedState for usize {
+    fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
+        nothing_left_out(rho)
+    }
+}
+
 impl SeedState for Vec<f64> {
     fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
         nothing_left_out(rho)
