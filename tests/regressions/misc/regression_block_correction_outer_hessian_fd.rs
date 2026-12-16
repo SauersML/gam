@@ -384,8 +384,9 @@ fn rare_event_binomial_block_hessian_matches_differences_at_its_optimum() {
     criterion.assert_hessian_matches_gradient_differences("rare-event binomial", &optimum);
 }
 
-/// The Poisson fixture of `regression_poisson_te_block_axis_split`, whose optimum
-/// admits a block of several axes.
+/// The Poisson speed cell's generator (see
+/// `regression_poisson_te_block_axis_split`), whose optimum admits a block of
+/// three axes.
 fn tensor_poisson_dataset(seed: u64, n: usize) -> gam::data::EncodedDataset {
     let mut rng = StdRng::seed_from_u64(seed);
     let unit = Uniform::new(0.0_f64, 1.0).expect("uniform [0,1]");
@@ -393,7 +394,7 @@ fn tensor_poisson_dataset(seed: u64, n: usize) -> gam::data::EncodedDataset {
     for _ in 0..n {
         let x0 = unit.sample(&mut rng);
         let x1 = unit.sample(&mut rng);
-        let eta = -1.0 + 0.7 * (2.0 * PI * x0).sin() * (2.0 * PI * x1).cos();
+        let eta = 0.5 + 0.7 * (2.0 * PI * x0).sin() * (2.0 * PI * x1).cos();
         let count: f64 = Poisson::new(eta.exp())
             .expect("a finite positive Poisson rate")
             .sample(&mut rng);
