@@ -1750,10 +1750,6 @@ pub struct ActivePenaltyInfo {
     pub effective_rank: usize,
     #[serde(default = "default_normalization_scale")]
     pub normalization_scale: f64,
-    /// Kronecker factors preserved from tensor penalty construction.
-    /// When present, spectral decomposition can use per-factor eigendecomposition.
-    #[serde(skip)]
-    pub kronecker_factors: Option<Vec<Array2<f64>>>,
     /// Structural null frame carried from the candidate's
     /// [`ConstructiveQuadratic`] (see
     /// `ConstructiveQuadratic::with_structural_null_frame`): the declared
@@ -1762,8 +1758,8 @@ pub struct ActivePenaltyInfo {
     /// (`rebuild_metric_consistent_ridge` at the term-collection chokepoint)
     /// re-attach it so the double-penalty topology stays a carried theorem
     /// through every chart instead of a per-chart rank measurement (#2445).
-    /// Runtime-only, like `kronecker_factors`: a frozen replay rebuilds it
-    /// from the basis factory, which is the single source.
+    /// Runtime-only: a frozen replay rebuilds it from the basis factory, which is
+    /// the single source.
     #[serde(skip)]
     pub structural_null_frame: Option<Array2<f64>>,
     /// The candidate's energy factor `A` with `AᵀA = matrix`, when its factory
@@ -1778,12 +1774,11 @@ pub struct ActivePenaltyInfo {
     /// collocation Gram "loses genuine modes to its band" (gam#3236) and why a
     /// rank frozen at one κ cannot be realized at another (gam#2959, gam#1561).
     ///
-    /// `None` for a factory whose matrix is authoritative and not accumulated (a
-    /// closed-form analytic penalty, a ridge, a Kronecker product): reading its
-    /// Gram IS reading the object, and no factor is missing.
+    /// `None` for the ridge of a linear or random effect, whose matrix is
+    /// authoritative and not accumulated: reading its Gram IS reading the object.
     ///
-    /// Runtime-only, like `kronecker_factors` and `structural_null_frame`: a
-    /// frozen replay rebuilds it from the basis factory, the single source.
+    /// Runtime-only, like `structural_null_frame`: a frozen replay rebuilds it from
+    /// the basis factory, the single source.
     /// It travels with `matrix` through every congruence -- a chart `T`
     /// sends `matrix ← TᵀST` and `A ← AT`, since `(AT)ᵀ(AT) = TᵀAᵀAT` -- so
     /// `AᵀA` equals `matrix` wherever the record goes, to the rounding of the
@@ -1814,8 +1809,38 @@ pub struct DroppedPenaltyInfo {
 pub struct ActivePenalty {
     pub matrix: Array2<f64>,
     pub nullity: usize,
-    pub null_eigenvectors: Option<Array2<f64>>,
     pub info: ActivePenaltyInfo,
+}
+
+impl ActivePenalty {
+    /// The penalty as the quadratic its builder made: its matrix, its energy factor and the
+    /// null space the builder declared.
+    pub(crate) fn quadratic(&self, context: &str) -> Result<ConstructiveQuadratic, BasisError> {
+        let mut quadratic = match &self.info.energy_factor {
+            Some(factor) => ConstructiveQuadratic {
+                factor: factor.clone(),
+                matrix: self.matrix.clone(),
+                structural_null_frame: None,
+            },
+            None => ConstructiveQuadratic::try_from_dense_psd(self.matrix.clone(), context)?,
+        };
+        quadratic.structural_null_frame = self.info.structural_null_frame.clone();
+        Ok(quadratic)
+    }
+
+    /// The penalty over its Frobenius norm, which moves into `normalization_scale`. Its rank,
+    /// its null space and its place in the numbering stay.
+    pub(crate) fn normalized(mut self) -> Self {
+        let norm = stable_euclidean_norm(self.matrix.iter().copied());
+        if norm > 0.0 {
+            self.matrix /= norm;
+            if let Some(factor) = &mut self.info.energy_factor {
+                *factor /= norm.sqrt();
+            }
+            self.info.normalization_scale *= norm;
+        }
+        self
+    }
 }
 
 impl std::fmt::Debug for ActivePenalty {
@@ -1826,13 +1851,6 @@ impl std::fmt::Debug for ActivePenalty {
                 &format_args!("{}×{}", self.matrix.nrows(), self.matrix.ncols()),
             )
             .field("nullity", &self.nullity)
-            .field(
-                "null_eigenvectors",
-                &self
-                    .null_eigenvectors
-                    .as_ref()
-                    .map(|basis| format!("{}×{}", basis.nrows(), basis.ncols())),
-            )
             .field("info", &self.info)
             .finish()
     }
@@ -2031,8 +2049,7 @@ impl ConstructiveQuadratic {
         if dense.nrows() == 0 {
             return Self::from_energy_factor(Array2::zeros((0, 0)), context);
         }
-        let sym = symmetrize_penalty(&dense);
-        let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
+        let (_, evals, evecs) = spectral_summary(&dense)?;
         let tolerance = spectral_tolerance(&evals);
         if let Some(&negative) = evals.iter().find(|&&value| value < -tolerance) {
             return Err(BasisError::IndefinitePenalty {
@@ -2102,13 +2119,46 @@ impl ConstructiveQuadratic {
             );
         }
         let root = scale.sqrt();
-        let mut out = Self::from_energy_factor(self.factor.mapv(|value| value * root), context)?;
-        // A positive rescale does not move the null space; scaling to exactly
-        // zero collapses the seminorm and voids the declaration.
-        if scale > 0.0 {
-            out.structural_null_frame = self.structural_null_frame.clone();
+        let matrix = self.matrix.mapv(|value| value * scale);
+        if matrix.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_basis!("{context}: constructive penalty Gram is not representable");
         }
-        Ok(out)
+        Ok(Self {
+            factor: self.factor.mapv(|value| value * root),
+            matrix,
+            // A positive rescale does not move the null space; scaling to exactly
+            // zero collapses the seminorm and voids the declaration.
+            structural_null_frame: (scale > 0.0).then(|| self.structural_null_frame.clone()).flatten(),
+        })
+    }
+
+    /// The quadratic over its Frobenius norm, and that norm. An exactly zero one has no scale:
+    /// it is returned as it is, with scale one.
+    pub(crate) fn normalized(self) -> (Self, f64) {
+        let norm = stable_euclidean_norm(self.matrix.iter().copied());
+        if norm == 0.0 {
+            return (self, 1.0);
+        }
+        let normalized = Self {
+            factor: self.factor / norm.sqrt(),
+            matrix: self.matrix / norm,
+            structural_null_frame: self.structural_null_frame,
+        };
+        (normalized, norm)
+    }
+
+    /// `S₁ ⊗ S₂` on the products of two charts' coefficients, with the factor `A₁ ⊗ A₂`.
+    ///
+    /// The matrix is the product of the two matrices and not the Gram of the new factor, so a
+    /// zero in either stays an exact zero: `I ⊗ S` is block diagonal, and its spectrum is that
+    /// of `S`.
+    pub(crate) fn kronecker(&self, right: &Self) -> Self {
+        use gam_problem::penalty_matrix::kronecker_product;
+        Self {
+            factor: kronecker_product(&self.factor, &right.factor),
+            matrix: kronecker_product(&self.matrix, &right.matrix),
+            structural_null_frame: None,
+        }
     }
 
     /// Sum PSD quadratics by vertically concatenating their energy factors.
@@ -2210,10 +2260,6 @@ pub struct PenaltyCandidate {
     pub matrix: ConstructiveQuadratic,
     pub source: PenaltySource,
     pub normalization_scale: f64,
-    /// Optional Kronecker factors whose product equals `matrix`.
-    /// When present, spectral decomposition can be done per-factor
-    /// (O(Σ q_j³) instead of O((Π q_j)³)).
-    pub kronecker_factors: Option<Vec<Array2<f64>>>,
 }
 
 impl std::fmt::Debug for PenaltyCandidate {
@@ -2225,10 +2271,6 @@ impl std::fmt::Debug for PenaltyCandidate {
             )
             .field("source", &self.source)
             .field("normalization_scale", &self.normalization_scale)
-            .field(
-                "kronecker_factors",
-                &self.kronecker_factors.as_ref().map(|v| v.len()),
-            )
             .finish()
     }
 }

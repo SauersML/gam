@@ -276,7 +276,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                     .scaled(1.0 / s_bend_scale, "normalized cyclic B-spline roughness")?,
                 source: PenaltySource::Primary,
                 normalization_scale: s_bend_scale,
-                kronecker_factors: None,
             }];
             if spec.double_penalty {
                 // Same function-space ridge the open path builds (SPEC rule 5): the
@@ -299,7 +298,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                         )?,
                         source: PenaltySource::DoublePenaltyNullspace,
                         normalization_scale: ridge_scale,
-                        kronecker_factors: None,
                     });
                 }
             }
@@ -661,7 +659,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                                 matrix,
                                 source: candidate.source,
                                 normalization_scale: candidate.normalization_scale,
-                                kronecker_factors: None,
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
@@ -822,7 +819,6 @@ pub(crate) fn build_cubic_regression_basis_1d(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: bend_scale,
-            kronecker_factors: None,
         }];
         // The cr basis is piecewise cubic between its knots, so its exact L² Gram
         // supplies the function metric for the null-component shrinkage (SPEC 5).
@@ -841,7 +837,6 @@ pub(crate) fn build_cubic_regression_basis_1d(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: ridge_scale,
-                kronecker_factors: None,
             });
         }
         penalties_raw
@@ -1673,19 +1668,18 @@ pub(crate) fn project_penalty_to_psd_cone(
     matrix: &Array2<f64>,
     context: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    let sym = symmetrize_penalty(matrix);
-    let n = sym.nrows();
-    if n != sym.ncols() {
+    let n = matrix.nrows();
+    if n != matrix.ncols() {
         crate::bail_dim_basis!(
             "{context}: penalty must be square for the PSD projection, got {}x{}",
             n,
-            sym.ncols()
+            matrix.ncols()
         );
     }
+    let (sym, evals, evecs) = spectral_summary(matrix)?;
     if n == 0 {
         return Ok(sym);
     }
-    let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
     let min_ev = evals.iter().copied().fold(f64::INFINITY, f64::min);
     if min_ev >= 0.0 {
         return Ok(sym);
@@ -1939,36 +1933,71 @@ impl SpectralClassification {
     pub(crate) fn iszero(&self) -> bool {
         self.range_idx.is_empty() && self.negative_idx.is_empty()
     }
-
-    /// Eigenvector columns spanning `null(S)`, or `None` when full-rank.
-    pub(crate) fn null_basis(&self, evecs: &Array2<f64>) -> Option<Array2<f64>> {
-        if self.null_idx.is_empty() {
-            return None;
-        }
-        Some(evecs.select(Axis(1), &self.null_idx))
-    }
 }
 
+/// The sets of coefficients that a symmetric matrix couples: it is block diagonal on them.
+fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
+    fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    let n = sym.nrows();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for row in 0..n {
+        for column in 0..row {
+            if sym[[row, column]] != 0.0 {
+                let (left, right) = (root(&mut parent, row), root(&mut parent, column));
+                parent[left.max(right)] = left.min(right);
+            }
+        }
+    }
+    let mut sets = vec![Vec::new(); n];
+    for index in 0..n {
+        sets[root(&mut parent, index)].push(index);
+    }
+    sets.retain(|set| !set.is_empty());
+    sets
+}
+
+/// A penalty made symmetric, its eigenvalues in ascending order and its eigenvectors.
+///
+/// Coefficients that the penalty does not couple are decomposed apart. The curves of the
+/// levels of `bs="fs"` and the ridge of a random effect are such penalties: with `G` levels of
+/// `q` coefficients that is `G·q³` work and not `(G·q)³`.
 pub(crate) fn spectral_summary(
     penalty: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>), BasisError> {
     let sym = symmetrize_penalty(penalty);
-    if crate::construction::is_diagonal(sym.view()) {
-        // A diagonal matrix is its own eigendecomposition: the spectrum is the
-        // diagonal and the eigenvectors are the coordinate axes, returned in the
-        // ascending order `eigh` uses. A random-effect block is `levels × levels`
-        // and diagonal, so this keeps its analysis out of the O(levels³) solver.
-        let n = sym.nrows();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| sym[[a, a]].total_cmp(&sym[[b, b]]));
-        let evals = order.iter().map(|&j| sym[[j, j]]).collect::<Array1<f64>>();
-        let mut evecs = Array2::<f64>::zeros((n, n));
-        for (col, &j) in order.iter().enumerate() {
-            evecs[[j, col]] = 1.0;
-        }
+    let n = sym.nrows();
+    let sets = coupled_coefficients(&sym);
+    if sets.len() == 1 && n > 1 {
+        let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
         return Ok((sym, evals, evecs));
     }
-    let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
+    let mut modes = Vec::with_capacity(n);
+    let mut bases = Vec::with_capacity(sets.len());
+    for (set, members) in sets.iter().enumerate() {
+        let (evals, evecs) = match members.as_slice() {
+            &[only] => (Array1::from_elem(1, sym[[only, only]]), Array2::eye(1)),
+            members => {
+                let block = sym.select(Axis(0), members).select(Axis(1), members);
+                FaerEigh::eigh(&block, Side::Lower).map_err(BasisError::LinalgError)?
+            }
+        };
+        modes.extend(evals.iter().enumerate().map(|(mode, &value)| (value, set, mode)));
+        bases.push(evecs);
+    }
+    modes.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let evals = modes.iter().map(|&(value, ..)| value).collect::<Array1<f64>>();
+    let mut evecs = Array2::<f64>::zeros((n, n));
+    for (column, &(_, set, mode)) in modes.iter().enumerate() {
+        for (row, &member) in sets[set].iter().enumerate() {
+            evecs[[member, column]] = bases[set][[row, mode]];
+        }
+    }
     Ok((sym, evals, evecs))
 }
 
@@ -2067,32 +2096,12 @@ pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBl
     })
 }
 
-/// Extract the orthonormal basis of `null(S)` from a `CanonicalPenaltyBlock`.
-///
-/// Returns `Some(U_null)` with `U_null.ncols() == block.nullity` when the
-/// block has a non-trivial null space; `None` when the block is full-rank
-/// (`block.nullity == 0`). The columns of `U_null` are the eigenvectors of
-/// `block.sym_penalty` at eigenvalues `|ev| ≤ block.rank_tol` (genuine null
-/// directions only — never the negative-curvature class) — exactly the
-/// directions along which `Sβ = 0` and on which `H_pen = H_loglik + S` carries no
-/// curvature from the penalty.
-pub(crate) fn nullspace_basis_from_block(block: &CanonicalPenaltyBlock) -> Option<Array2<f64>> {
-    if block.nullity == 0 {
-        return None;
-    }
-    // Derive the null basis from the canonical classifier so the columns it
-    // selects are exactly the directions counted in `block.nullity`
-    // (`|ev| <= tol`), never the negative-curvature directions (#1425).
-    SpectralClassification::new(&block.eigenvalues, block.rank_tol, block.noise_tol)
-        .null_basis(&block.eigenvectors)
-}
-
 /// Canonicalize candidate matrices and partition them into active penalty
 /// identities and separately typed dropped diagnostics.
 ///
 /// A retained candidate is emitted as one [`ActivePenalty`], so its matrix,
-/// nullity, null basis, operator, semantic source, and normalization can never
-/// acquire different positional offsets. Rank-zero candidates exist only in
+/// nullity, semantic source, and normalization can never acquire different
+/// positional offsets. Rank-zero candidates exist only in
 /// `FilteredPenalties::dropped` and therefore cannot be indexed as matrices.
 pub fn filter_penalty_candidates(
     candidates: Vec<PenaltyCandidate>,
@@ -2105,7 +2114,6 @@ pub fn filter_penalty_candidates(
             matrix,
             source,
             normalization_scale,
-            kronecker_factors,
         } = candidate;
         let structural_null_frame = matrix.structural_null_frame().cloned();
         let energy_factor = matrix.factor().clone();
@@ -2135,8 +2143,6 @@ pub fn filter_penalty_candidates(
         } else {
             None
         };
-        let kronecker_factors =
-            validated_kronecker_factors(kronecker_factors, &analysis.sym_penalty);
         if let Some(reason) = dropped_reason {
             log::trace!(
                 "Dropped inactive penalty block source={:?} original_index={} reason={:?}",
@@ -2184,34 +2190,23 @@ pub fn filter_penalty_candidates(
             let removed = declared_null_dim.saturating_sub(analysis.nullity);
             let rank = analysis.rank - removed;
             let nullity = analysis.nullity + removed;
-            // The declared frame IS the null basis when the declaration is what
-            // was honoured: it is orthonormal by `with_structural_null_frame`'s
-            // own check and spans exactly the `nullity` directions now counted.
-            let null_basis = if removed == 0 {
-                nullspace_basis_from_block(&analysis)
-            } else {
-                structural_null_frame.clone()
-            };
             log::trace!(
                 "Retained penalty block source={:?} original_index={} rank={} \
-                 nullity={} declared={} has_null_basis={}",
+                 nullity={} declared={}",
                 source,
                 original_index,
                 rank,
                 nullity,
                 declared_null_dim,
-                null_basis.is_some(),
             );
             active.push(ActivePenalty {
                 matrix: analysis.sym_penalty,
                 nullity,
-                null_eigenvectors: null_basis,
                 info: ActivePenaltyInfo {
                     source,
                     original_index,
                     effective_rank: rank,
                     normalization_scale,
-                    kronecker_factors,
                     structural_null_frame,
                     // The candidate's own factor, carried rather than
                     // re-derived. `ConstructiveQuadratic` documents it as the
@@ -2258,25 +2253,22 @@ mod atomic_penalty_record_tests {
         );
     }
 
-    #[test]
-    fn diagonal_spectral_summary_matches_dense_eigh() {
-        // Unsorted, with a repeated eigenvalue and a two-dimensional null space.
-        let diag = array![3.0, 0.0, 1.5, 3.0, 0.0, 0.25];
-        let penalty = Array2::from_diag(&diag);
-        let (sym, evals, evecs) = spectral_summary(&penalty).expect("diagonal spectrum");
+    fn assert_summary_matches_dense_eigh(penalty: &Array2<f64>, distinct: &[f64]) {
+        let (sym, evals, evecs) = spectral_summary(penalty).expect("spectrum");
         let (dense_evals, dense_evecs) =
             FaerEigh::eigh(&sym, Side::Lower).expect("dense eigendecomposition");
         for (closed, dense) in evals.iter().zip(dense_evals.iter()) {
-            assert!((closed - dense).abs() <= 32.0 * f64::EPSILON * 3.0, "{evals} vs {dense_evals}");
+            assert!((closed - dense).abs() <= 32.0 * f64::EPSILON * 6.0, "{evals} vs {dense_evals}");
         }
-        assert_matrix_roundoff_equal(&evecs.t().dot(&evecs), &Array2::eye(diag.len()));
+        assert_matrix_roundoff_equal(&evecs.t().dot(&evecs), &Array2::eye(penalty.nrows()));
         // Eigenvectors inside a repeated eigenvalue are only defined up to a
         // rotation, so compare the spectral projector of each distinct value.
-        for value in [0.0, 0.25, 1.5, 3.0] {
+        for value in distinct {
             let projector = |values: &Array1<f64>, vectors: &Array2<f64>| {
                 let cols: Vec<usize> = (0..values.len())
                     .filter(|&j| (values[j] - value).abs() <= 1e-12)
                     .collect();
+                assert!(!cols.is_empty(), "no eigenvalue {value} in {values}");
                 let basis = vectors.select(Axis(1), &cols);
                 basis.dot(&basis.t())
             };
@@ -2285,8 +2277,35 @@ mod atomic_penalty_record_tests {
                 &projector(&dense_evals, &dense_evecs),
             );
         }
+    }
+
+    #[test]
+    fn spectral_summary_of_a_diagonal_matches_dense_eigh() {
+        // Unsorted, with a repeated eigenvalue and a two-dimensional null space.
+        let penalty = Array2::from_diag(&array![3.0, 0.0, 1.5, 3.0, 0.0, 0.25]);
+        assert_summary_matches_dense_eigh(&penalty, &[0.0, 0.25, 1.5, 3.0]);
         let block = analyze_penalty_block(&penalty).expect("diagonal block");
         assert_eq!((block.rank, block.nullity, block.negative_dim), (4, 2, 0));
+    }
+
+    /// The second differences of three neighbours have the eigenvalues 0, 0 and 6. Two such
+    /// sets, one of them at half the size, and a single coefficient lie among each other.
+    #[test]
+    fn spectral_summary_of_uncoupled_sets_matches_dense_eigh() {
+        let second = array![1.0, -2.0, 1.0];
+        let mut penalty = Array2::<f64>::zeros((7, 7));
+        for (members, scale) in [([0, 3, 5], 1.0), ([6, 1, 4], 0.5)] {
+            for (i, &row) in members.iter().enumerate() {
+                for (j, &column) in members.iter().enumerate() {
+                    penalty[[row, column]] = scale * second[i] * second[j];
+                }
+            }
+        }
+        penalty[[2, 2]] = 1.0;
+        assert_eq!(coupled_coefficients(&penalty), [vec![0, 3, 5], vec![1, 4, 6], vec![2]]);
+        assert_summary_matches_dense_eigh(&penalty, &[0.0, 1.0, 3.0, 6.0]);
+        let block = analyze_penalty_block(&penalty).expect("block");
+        assert_eq!((block.rank, block.nullity, block.negative_dim), (3, 4, 0));
     }
 
     /// The cyclic harmonic roughness declares `{1, sin, cos}` null. On three
@@ -2311,7 +2330,6 @@ mod atomic_penalty_record_tests {
             .expect("declared frame"),
             source: PenaltySource::Primary,
             normalization_scale: 1.0,
-            kronecker_factors: None,
         };
 
         let three = filter_penalty_candidates(vec![candidate(3)]).expect("three translates");
@@ -2340,7 +2358,6 @@ mod atomic_penalty_record_tests {
                 matrix: ConstructiveQuadratic::zero(3),
                 source: PenaltySource::Other("dropped-before-active".to_string()),
                 normalization_scale: 11.0,
-                kronecker_factors: None,
             },
             PenaltyCandidate {
                 matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2350,7 +2367,6 @@ mod atomic_penalty_record_tests {
                 .expect("constructive primary"),
                 source: PenaltySource::Primary,
                 normalization_scale: 13.0,
-                kronecker_factors: None,
             },
             PenaltyCandidate {
                 matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2360,7 +2376,6 @@ mod atomic_penalty_record_tests {
                 .expect("constructive secondary"),
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: 17.0,
-                kronecker_factors: None,
             },
         ])
         .expect("canonical penalty filtering");
@@ -2383,14 +2398,6 @@ mod atomic_penalty_record_tests {
         assert_eq!(primary.info.normalization_scale, 13.0);
         assert_matrix_roundoff_equal(&primary.matrix, &primary_matrix);
         assert_eq!(primary.nullity, 2);
-        assert_eq!(
-            primary
-                .null_eigenvectors
-                .as_ref()
-                .expect("rank-one primary has a null basis")
-                .ncols(),
-            primary.nullity
-        );
 
         let secondary = &filtered.active[1];
         assert_eq!(secondary.info.original_index, 2);
@@ -2399,14 +2406,6 @@ mod atomic_penalty_record_tests {
         assert_eq!(secondary.info.normalization_scale, 17.0);
         assert_matrix_roundoff_equal(&secondary.matrix, &secondary_matrix);
         assert_eq!(secondary.nullity, 1);
-        assert_eq!(
-            secondary
-                .null_eigenvectors
-                .as_ref()
-                .expect("rank-two secondary has a null basis")
-                .ncols(),
-            secondary.nullity
-        );
     }
 }
 
@@ -2419,7 +2418,7 @@ mod atomic_penalty_record_tests {
 /// block the REML smoothing parameter `λ` actually multiplies is the *shipped*,
 /// constrained penalty, and the REML objective is evaluated entirely in
 /// constrained coordinates — so the shipped penalty must carry unit Frobenius
-/// norm *there*, matching `normalize_penalty_in_constrained_space` used by
+/// norm *there*, matching `ConstructiveQuadratic::normalized` used by
 /// cr / duchon / tensor (the #1364/#1365/#1366/#1401 normalization class).
 /// Normalizing only the raw penalty (before the constraint) leaves `λ` on a
 /// slightly basis-dependent scale; this folds the residual constraint-transform
@@ -2507,13 +2506,11 @@ fn restrict_penalty_candidates(
                 matrix,
                 source,
                 normalization_scale,
-                kronecker_factors: _,
             } = candidate;
             Ok(PenaltyCandidate {
                 matrix: matrix.restricted(&gauge, context)?,
                 source,
                 normalization_scale,
-                kronecker_factors: None,
             })
         })
         .collect()
@@ -2602,34 +2599,6 @@ fn rebuild_double_penalty_nullspace_in_constrained_chart(
     Ok(candidates)
 }
 
-pub(crate) fn validated_kronecker_factors(
-    factors: Option<Vec<Array2<f64>>>,
-    matrix: &Array2<f64>,
-) -> Option<Vec<Array2<f64>>> {
-    let factors = factors?;
-    let Some((first, rest)) = factors.split_first() else {
-        return None;
-    };
-    let mut kron = first.clone();
-    for factor in rest {
-        kron = gam_problem::penalty_matrix::kronecker_product(&kron, factor);
-    }
-    if kron.dim() != matrix.dim() {
-        return None;
-    }
-
-    let scale = kron
-        .iter()
-        .chain(matrix.iter())
-        .fold(0.0_f64, |acc, &value| acc.max(value.abs()))
-        .max(1.0);
-    let max_abs_diff = kron
-        .iter()
-        .zip(matrix.iter())
-        .fold(0.0_f64, |acc, (&lhs, &rhs)| acc.max((lhs - rhs).abs()));
-    (max_abs_diff <= scale * 1e-10).then_some(factors)
-}
-
 /// Assemble the raw (pre-identifiability) penalty candidates for a 1-D B-spline.
 ///
 /// The wiggliness penalty `S_bend` is always present. When `double_penalty` is
@@ -2693,7 +2662,6 @@ fn bspline_penalty_candidates(
             matrix: s_bend_raw.scaled(1.0 / bend_scale, "normalized B-spline roughness")?,
             source: PenaltySource::Primary,
             normalization_scale: bend_scale,
-            kronecker_factors: None,
         }]);
     };
 
@@ -2704,7 +2672,6 @@ fn bspline_penalty_candidates(
             matrix: s_bend_raw.scaled(1.0 / bend_scale, "normalized B-spline roughness")?,
             source: PenaltySource::Primary,
             normalization_scale: bend_scale,
-            kronecker_factors: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2713,7 +2680,6 @@ fn bspline_penalty_candidates(
             )?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: ridge_scale,
-            kronecker_factors: None,
         },
     ])
 }

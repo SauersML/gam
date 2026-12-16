@@ -824,7 +824,6 @@ pub fn build_constant_curvature_basis(
         matrix: penalty,
         source: PenaltySource::Primary,
         normalization_scale: 1.0,
-        kronecker_factors: None,
     }];
     if spec.double_penalty {
         // #1531: the primary here is the RKHS kernel Gram zᵀKz, strictly PD /
@@ -848,7 +847,6 @@ pub fn build_constant_curvature_basis(
             )?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: 1.0,
-            kronecker_factors: None,
         });
     }
     let filtered = filter_penalty_candidates(candidates)?;

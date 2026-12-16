@@ -208,7 +208,6 @@ fn build_planned_term_collection(
             original_index,
             effective_rank,
             normalization_scale: 1.0,
-            kronecker_factors: None,
             structural_null_frame: None,
             energy_factor: None,
         }
@@ -1179,15 +1178,23 @@ fn penalty_balanced_collection_chart(
     active_penalties: &[ActivePenalty],
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
+    use gam_linalg::faer_ndarray::{
+        FaerArrayView, FaerEigh, FaerLinalgError, fast_ab, fast_atb, self_adjoint_eigenvalues,
+    };
     let p = design_local.ncols();
     if frame.ncols() == 0 || active_penalties.is_empty() {
         return Ok(frame);
     }
     let top_eigenvalue = |matrix: &Array2<f64>| -> Result<f64, BasisError> {
-        let (eigenvalues, _) =
-            FaerEigh::eigh(matrix, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-        Ok(eigenvalues.iter().copied().fold(0.0_f64, f64::max))
+        if matrix.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_basis!(
+                "collection chart for term '{termname}': a penalty or the design is not finite on the kept span"
+            );
+        }
+        let view = FaerArrayView::new(matrix);
+        let eigenvalues = self_adjoint_eigenvalues(view.as_ref(), faer::Side::Lower)
+            .map_err(|error| BasisError::LinalgError(FaerLinalgError::SelfAdjointEigen(error)))?;
+        Ok(eigenvalues.column_vector().iter().copied().fold(0.0_f64, f64::max))
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
     let mut penalty_sum = Array2::<f64>::zeros((frame.ncols(), frame.ncols()));
@@ -1201,20 +1208,14 @@ fn penalty_balanced_collection_chart(
         }
         let restricted = symmetrized(fast_atb(&frame, &fast_ab(&penalty.matrix, &frame)));
         let norm = top_eigenvalue(&restricted)?;
-        if !norm.is_finite() {
-            crate::bail_invalid_basis!(
-                "collection chart for term '{termname}': a penalty restricted to the kept span is not finite"
-            );
-        }
         // A penalty that vanishes on the kept span restricts to the rounding of the congruence
         // `FᵀSF` alone: with `F` orthonormal each entry is two length-`p` accumulations over
-        // `S`, so its spectrum is resolved only to `γ_{2p}·‖S‖₂`. Its top eigenvalue is then
+        // `S`, so its spectrum is resolved only to `γ_{2p}·‖S‖_F`. Its top eigenvalue is then
         // that rounding, and dividing by it lifts the rounding's negative eigenvalues to O(1),
         // which is how `y ~ s(x) + te(x, z)` built a balanced metric with eigenvalue −3.48. Such a
         // penalty charges nothing on the span and contributes nothing to `M`.
-        let full_norm = top_eigenvalue(&symmetrized(penalty.matrix.clone()))?;
-        let congruence_band =
-            gam_linalg::roundoff::accumulation_growth(2 * p) * full_norm.abs();
+        let full_norm = penalty.matrix.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let congruence_band = gam_linalg::roundoff::accumulation_growth(2 * p) * full_norm;
         if norm > congruence_band {
             penalty_sum.scaled_add(1.0 / norm, &restricted);
         }
@@ -1316,7 +1317,7 @@ fn place_in_collection(
     let (active_penalties, dropped_penalties) = match demand {
         SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
             termspec,
-            &local.active_penalties,
+            local.active_penalties,
             local.dropped_penalties,
             transform,
             &metadata,
@@ -1454,7 +1455,7 @@ fn bspline_null_ridge_request(
 /// eigen-directions below their spectral tolerance, and a collection chart far
 /// from orthogonal amplifies what they dropped. On the gam#2895 fixture a
 /// `Residualize` chart with max|T0| = 5.4e6 and ‖T0ᵀT0 − I‖_F = 8.4e13 turned a
-/// rel 9.0e-10 difference in the tension block into rel 0.56 (MSI job 438255).
+/// rel 9.0e-10 difference in the tension block into rel 0.56.
 /// The triplet applies the chart to the collocation operators before forming
 /// each Gram, and it is the builder the n-free κ re-key and the ψ-derivative
 /// already read, so the criterion and its gradient see the same blocks.
@@ -1465,38 +1466,39 @@ fn bspline_null_ridge_request(
 /// blocks left the primary penalty's structural null space carrying 4.2e-10
 /// beside a top eigenvalue of 0.86 on gam#2959's single-block cache fixture,
 /// where the same block built in the composed chart has exact nulls (6e-19); the
-/// re-derived set agrees with that build to 4.2e-16 in every block (lane probe
-/// jobs 1245315, 1250166).
+/// re-derived set agrees with that build to 4.2e-16 in every block.
 fn penalties_in_collection_chart(
     termspec: &SmoothTermSpec,
-    active_penalties: &[ActivePenalty],
+    active_penalties: Vec<ActivePenalty>,
     local_dropped: Vec<DroppedPenaltyInfo>,
     transform: Option<&Array2<f64>>,
     placed_metadata: &BasisMetadata,
 ) -> Result<(Vec<ActivePenalty>, Vec<DroppedPenaltyInfo>), BasisError> {
+    let Some(transform) = transform else {
+        return Ok((active_penalties, local_dropped));
+    };
     // Both sets below are what the term's own build filtered, so its dropped blocks are
     // theirs and are not counted twice.
-    if transform.is_some() && matches!(placed_metadata, BasisMetadata::Matern { .. }) {
+    if matches!(placed_metadata, BasisMetadata::Matern { .. }) {
         let filtered = matern_operator_penalty_triplet_from_metadata(placed_metadata)?;
         return Ok((filtered.active, filtered.dropped));
     }
-    if transform.is_some()
-        && let (
-            BasisMetadata::Duchon {
-                centers,
-                length_scale,
-                periodic: None,
-                power,
-                nullspace_order,
-                identifiability_transform,
-                input_scale,
-                aniso_log_scales,
-                operator_collocation_points,
-                radial_reparam,
-                spectral_basis: None,
-            },
-            SmoothBasisSpec::Duchon { spec, .. },
-        ) = (placed_metadata, &termspec.basis)
+    if let (
+        BasisMetadata::Duchon {
+            centers,
+            length_scale,
+            periodic: None,
+            power,
+            nullspace_order,
+            identifiability_transform,
+            input_scale,
+            aniso_log_scales,
+            operator_collocation_points,
+            radial_reparam,
+            spectral_basis: None,
+        },
+        SmoothBasisSpec::Duchon { spec, .. },
+    ) = (placed_metadata, &termspec.basis)
     {
         let filtered = crate::basis::duchon_penalty_set_at_length_scale(
             centers.view(),
@@ -1514,21 +1516,19 @@ fn penalties_in_collection_chart(
         )?;
         return Ok((filtered.active, filtered.dropped));
     }
-    let coefficient_gauge = transform
-        .map(|transform| gam_problem::Gauge::from_block_transforms(&[transform.clone()]));
-    let candidates =
-        penalty_candidates_under_collection_gauge(active_penalties, coefficient_gauge.as_ref())?;
+    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
+    let candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
     // A gauge rebuilt a B-spline ridge in the collection chart; charge it as the
     // frozen replay of this chart does, so fit and rebuild agree.
     let candidates = match bspline_null_ridge_request(termspec) {
-        Some(spec) if transform.is_some() => {
+        Some(spec) => {
             crate::basis::charge_placed_bspline_null_ridge_along_mean_slope(
                 candidates,
                 spec,
                 placed_metadata,
             )?
         }
-        _ => candidates,
+        None => candidates,
     };
     // `filter_penalty_candidates` numbers its input from zero, but that input is
     // the term-local build's ACTIVE penalties, one candidate each and in order,
@@ -1934,7 +1934,7 @@ fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
     Ok(sumsq.sqrt())
 }
 
-/// A term's penalties restricted through its collection's gauge, or as they are without one.
+/// A term's penalties restricted through its collection's gauge.
 ///
 /// The collection build and the outer search's rebuild of a single term both come here, so a
 /// rebuilt term is in its collection's gauge.
@@ -1947,35 +1947,27 @@ fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
 /// two centers, is null everywhere, and its restricted ridge is right as it stands.
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
-    coefficient_gauge: Option<&gam_problem::Gauge>,
+    gauge: &gam_problem::Gauge,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
     let mut candidates = active_penalties
         .par_iter()
         .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
-            let mut quadratic =
-                ConstructiveQuadratic::try_from_dense_psd(penalty.matrix.clone(), "smooth penalty")?;
-            // The dense matrix does not say which null directions are structural and which
-            // are the conditioning of a Duchon penalty (#2445).
-            if let Some(frame) = &penalty.info.structural_null_frame {
-                quadratic = quadratic.with_structural_null_frame(frame.clone(), "smooth penalty")?;
-            }
-            if let Some(gauge) = coefficient_gauge {
-                quadratic = quadratic.restricted(gauge, "restricted smooth penalty")?;
-            }
-            let (_, scale) = normalize_penalty_in_constrained_space(quadratic.dense())?;
+            let (matrix, scale) = penalty
+                .quadratic("smooth penalty")?
+                .restricted(gauge, "restricted smooth penalty")?
+                .normalized();
             Ok(PenaltyCandidate {
-                matrix: quadratic.scaled(1.0 / scale, "normalized smooth penalty")?,
+                matrix,
                 source: penalty.info.source.clone(),
                 normalization_scale: penalty.info.normalization_scale * scale,
-                kronecker_factors: None,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let is_ridge = |candidate: &PenaltyCandidate| {
         matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
     };
-    if coefficient_gauge.is_none() || !candidates.iter().any(is_ridge) {
+    if !candidates.iter().any(is_ridge) {
         return Ok(candidates);
     }
     let physical = |candidate: &PenaltyCandidate| {
@@ -1995,10 +1987,7 @@ fn penalty_candidates_under_collection_gauge(
             crate::basis::rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?;
         // Curvature of full rank leaves nothing to shrink, and the filter drops a zero.
         (candidate.matrix, candidate.normalization_scale) = match ridge {
-            Some(ridge) => {
-                let (_, scale) = normalize_penalty_in_constrained_space(ridge.dense())?;
-                (ridge.scaled(1.0 / scale, "normalized null-space ridge")?, scale)
-            }
+            Some(ridge) => ridge.normalized(),
             None => (ConstructiveQuadratic::zero(curvature.nrows()), 1.0),
         };
     }
@@ -2371,12 +2360,11 @@ mod gauged_ridge_tests {
                 .expect("a diagonal penalty"),
             source,
             normalization_scale: 1.0,
-            kronecker_factors: None,
         })
         .collect();
         let active = filter_penalty_candidates(candidates).expect("three penalties").active;
         let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-        let gauged = penalty_candidates_under_collection_gauge(&active, Some(&gauge))
+        let gauged = penalty_candidates_under_collection_gauge(&active, &gauge)
             .expect("the gauge restricts them");
         let ridge = gauged[2].matrix.dense() * gauged[2].normalization_scale;
         let expected = Array2::from_diag(&array![0.0, 2.0, 0.0]);

@@ -19,13 +19,11 @@ mod joint_unpenalized_dim_tests {
         ActivePenalty {
             matrix,
             nullity,
-            null_eigenvectors: None,
             info: ActivePenaltyInfo {
                 source,
                 original_index,
                 effective_rank,
                 normalization_scale: 1.0,
-                kronecker_factors: None,
                 structural_null_frame: None,
                 // This fixture builds a penalty from a matrix, so it has no
                 // factor to carry and the readers take their Gram path.
@@ -344,6 +342,21 @@ mod tensor_function_space_runtime_tests {
         }
     }
 
+    /// `M` of the penalty `S ⊗ M` (`M ⊗ S` for the second margin), where `S` is the unit-norm
+    /// roughness of margin `dim` and both margins have the same number of functions.
+    fn other_margin_factor(penalty: &Array2<f64>, dim: usize) -> Array2<f64> {
+        let p = penalty.nrows().isqrt();
+        assert_eq!(p * p, penalty.nrows());
+        let at = |own: usize, other: usize| if dim == 0 { own * p + other } else { other * p + own };
+        let mut own = Array2::from_shape_fn((p, p), |(i, j)| {
+            (0..p).map(|k| penalty[[at(i, k), at(j, k)]]).sum::<f64>()
+        });
+        own /= own.iter().map(|value| value * value).sum::<f64>().sqrt();
+        Array2::from_shape_fn((p, p), |(k, l)| {
+            own.indexed_iter().map(|((i, j), s)| s * penalty[[at(i, k), at(j, l)]]).sum()
+        })
+    }
+
     #[test]
     fn function_space_tensor_ridge_uses_exact_canonical_runtime() {
         let data = array![
@@ -392,18 +405,12 @@ mod tensor_function_space_runtime_tests {
                 if *part_dim != dim {
                     continue;
                 }
-                let factors = penalty
-                    .info
-                    .kronecker_factors
-                    .as_ref()
-                    .expect("a tensor margin part keeps its Kronecker factors");
-                assert_eq!(factors.len(), 2);
                 let through_range = match range_margins.as_slice() {
                     [] => false,
                     [other] if *other == 1 - dim => true,
                     other => panic!("margin {dim} part through unexpected margins {other:?}"),
                 };
-                let previous = parts.insert(through_range, factors[1 - dim].clone());
+                let previous = parts.insert(through_range, other_margin_factor(&penalty.matrix, dim));
                 assert!(previous.is_none(), "margin {dim} repeats a part");
             }
             let null_mass = parts.get(&false).expect("null-function part");
@@ -414,7 +421,8 @@ mod tensor_function_space_runtime_tests {
             // from eigendecompositions of `G`, whose backward error is
             // `p·ε·‖G‖₂` (the spectrum band) and whose forward error in `G⁻¹`
             // carries `κ(G)`; a quadratic form against `1` multiplies by
-            // `‖1‖² = p`, and summing the `p²` entries adds `γ_{2p²}`.
+            // `‖1‖² = p`, and summing the `p²` entries adds `γ_{2p²}`, as does
+            // reading `G` back from the product.
             let (gram_evals, _) = {
                 use gam_linalg::faer_ndarray::FaerEigh;
                 gram.eigh(faer::Side::Lower).expect("other-margin Gram spectrum")
@@ -425,7 +433,7 @@ mod tensor_function_space_runtime_tests {
             let spectrum_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(
                 gram_evals.as_slice().expect("contiguous spectrum"),
             );
-            let tol = gam_linalg::roundoff::accumulation_growth(2 * gram.len())
+            let tol = gam_linalg::roundoff::accumulation_growth(4 * gram.len())
                 + (largest / smallest) * gram.nrows() as f64 * spectrum_band;
             assert!(
                 (gram.sum() - 1.0).abs() <= tol,
@@ -1079,6 +1087,7 @@ mod factor_smooth_null_component_tests {
             &spec,
             "null_components",
             &mut BasisWorkspace::new(),
+            true,
         )
         .expect("build factor smooth")
     }

@@ -363,7 +363,7 @@ fn block_orthogonality_rejects_groups_missing_an_axis() {
         BlockOrthogonalityPenalty::new(target, vec![vec![0_usize, 1], vec![2]], 1.0, 4, false)
             .expect_err("groups missing axis 3 must error");
     assert!(
-        err.contains("must partition latent axes") && err.contains("missing axis 3"),
+        err.contains("must partition the latent axes") && err.contains("missing axis 3"),
         "unexpected error message: {err}"
     );
 }

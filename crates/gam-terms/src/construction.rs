@@ -526,164 +526,6 @@ impl ReparamResult {
 }
 
 // ---------------------------------------------------------------------------
-// Kronecker factor decomposition primitives
-// ---------------------------------------------------------------------------
-
-/// Per-factor decomposition result for Kronecker penalties.
-struct KroneckerFactorDecomp {
-    root: Array2<f64>,              // rank_j × q_j
-    positive_eigenvalues: Vec<f64>, // length = rank_j
-    rank: usize,
-    dim: usize,
-}
-
-/// Eigendecompose each Kronecker factor separately at O(Σ q_j³).
-/// Returns per-factor decompositions, or `None` if any factor is zero.
-fn decompose_kronecker_factors(
-    factors: &[Array2<f64>],
-    context: &str,
-) -> Result<Option<Vec<KroneckerFactorDecomp>>, EstimationError> {
-    let mut decomps = Vec::with_capacity(factors.len());
-    for (j, factor) in factors.iter().enumerate() {
-        let q_j = factor.nrows();
-        if q_j != factor.ncols() {
-            crate::bail_invalid_estim!(
-                "{context}: Kronecker factor {j} must be square, got {}x{}",
-                factor.nrows(),
-                factor.ncols()
-            );
-        }
-        let is_identity = {
-            let mut is_id = true;
-            'outer: for r in 0..q_j {
-                for c in 0..q_j {
-                    let expected = if r == c { 1.0 } else { 0.0 };
-                    if factor[[r, c]] != expected {
-                        is_id = false;
-                        break 'outer;
-                    }
-                }
-            }
-            is_id
-        };
-        if is_identity {
-            decomps.push(KroneckerFactorDecomp {
-                root: Array2::eye(q_j),
-                positive_eigenvalues: vec![1.0; q_j],
-                rank: q_j,
-                dim: q_j,
-            });
-            continue;
-        }
-        let analysis = analyze_penalty_block(factor).map_err(|err| {
-            EstimationError::InvalidInput(format!(
-                "{context}: Kronecker factor {j} eigendecomp failed: {err}"
-            ))
-        })?;
-        if analysis.rank == 0 {
-            return Ok(None);
-        }
-        // Build the factor root from ONLY the range (positive-curvature)
-        // directions via the canonical classifier — never the null or
-        // negative-curvature directions (#1425).
-        let factor_classes = crate::basis::SpectralClassification::new(
-            &analysis.eigenvalues,
-            analysis.rank_tol,
-            analysis.noise_tol,
-        );
-        let mut root_j = Array2::zeros((analysis.rank, q_j));
-        let mut pos_eigs = Vec::with_capacity(analysis.rank);
-        for (row_idx, &i) in factor_classes.range_idx.iter().enumerate() {
-            let eigenval = analysis.eigenvalues[i];
-            let sqrt_ev = eigenval.sqrt();
-            let evec = analysis.eigenvectors.column(i);
-            for (col, &v) in evec.iter().enumerate() {
-                root_j[[row_idx, col]] = sqrt_ev * v;
-            }
-            pos_eigs.push(eigenval);
-        }
-        decomps.push(KroneckerFactorDecomp {
-            root: root_j,
-            positive_eigenvalues: pos_eigs,
-            rank: analysis.rank,
-            dim: q_j,
-        });
-    }
-    Ok(Some(decomps))
-}
-
-/// Build the block-local Kronecker root from pre-computed factor decompositions.
-fn assemble_kronecker_root_local(decomps: &[KroneckerFactorDecomp]) -> Array2<f64> {
-    let mut kron_root = decomps[0].root.clone();
-    for fr in &decomps[1..] {
-        let (r1, c1) = kron_root.dim();
-        let (r2, c2) = (fr.rank, fr.dim);
-        let mut new_root = Array2::zeros((r1 * r2, c1 * c2));
-        for i1 in 0..r1 {
-            for i2 in 0..r2 {
-                for j1 in 0..c1 {
-                    for j2 in 0..c2 {
-                        new_root[[i1 * r2 + i2, j1 * c2 + j2]] =
-                            kron_root[[i1, j1]] * fr.root[[i2, j2]];
-                    }
-                }
-            }
-        }
-        kron_root = new_root;
-    }
-    kron_root
-}
-
-/// `RᵀR` of the Kronecker root [`assemble_kronecker_root_local`] builds, as
-/// `⊗_j R_jᵀR_j` (`(A⊗B)ᵀ(A⊗B) = AᵀA ⊗ BᵀB`), at `O(Σ_j q_j³ + block_dim²)`
-/// instead of the `O(block_dim³)` of forming it from the assembled root.
-fn assemble_kronecker_gram_local(decomps: &[KroneckerFactorDecomp]) -> Array2<f64> {
-    let factor_gram = |decomp: &KroneckerFactorDecomp| decomp.root.t().dot(&decomp.root);
-    let mut gram = factor_gram(&decomps[0]);
-    for decomp in &decomps[1..] {
-        let right = factor_gram(decomp);
-        let (n1, n2) = (gram.nrows(), right.nrows());
-        let mut product = Array2::zeros((n1 * n2, n1 * n2));
-        for i1 in 0..n1 {
-            for j1 in 0..n1 {
-                let left = gram[[i1, j1]];
-                if left == 0.0 {
-                    continue;
-                }
-                for i2 in 0..n2 {
-                    for j2 in 0..n2 {
-                        product[[i1 * n2 + i2, j1 * n2 + j2]] = left * right[[i2, j2]];
-                    }
-                }
-            }
-        }
-        gram = product;
-    }
-    gram
-}
-
-/// Compute eigenvalues of the Kronecker product from per-factor eigenvalues.
-fn kronecker_eigenvalues(decomps: &[KroneckerFactorDecomp], block_dim: usize) -> (Vec<f64>, usize) {
-    let mut kron_eigs = decomps[0].positive_eigenvalues.clone();
-    for fd in &decomps[1..] {
-        let mut new_eigs = Vec::with_capacity(kron_eigs.len() * fd.positive_eigenvalues.len());
-        for &a in &kron_eigs {
-            for &b in &fd.positive_eigenvalues {
-                new_eigs.push(a * b);
-            }
-        }
-        kron_eigs = new_eigs;
-    }
-    // Every factor eigenvalue was classified positive against its own factor's
-    // spectrum, and a product of positives is positive, resolved to the sum of its
-    // factors' relative resolutions. Each product is one row of the assembled
-    // Kronecker root, so every one is kept: a cut against the joint maximum would
-    // drop eigenvalues whose root rows the penalty still carries.
-    let nullity = block_dim - kron_eigs.len();
-    (kron_eigs, nullity)
-}
-
-// ---------------------------------------------------------------------------
 // CanonicalPenalty — block-local processed penalty for the solver
 // ---------------------------------------------------------------------------
 
@@ -1266,35 +1108,7 @@ pub fn canonicalize_penalty_spec_declared(
         }));
     }
 
-    // ── Kronecker fast path: single per-factor eigendecomposition ──
-    if let Some(PenaltyStructureHint::Kronecker(factors)) = hint {
-        let decomps =
-            match decompose_kronecker_factors(factors, &format!("{context} penalty {idx}"))? {
-                None => return Ok(None),
-                Some(d) => d,
-            };
-        let (positive_eigenvalues, nullity) = kronecker_eigenvalues(&decomps, block_dim);
-        if positive_eigenvalues.is_empty() {
-            return Ok(None);
-        }
-        let root = assemble_kronecker_root_local(&decomps);
-        // Store the PSD reconstruction RᵀR, as the generic path does, rather
-        // than the raw symmetrised input: each factor root keeps only its
-        // factor's resolved range, so the raw product can carry directions
-        // (the dropped factor eigenvalues) the root has no energy on, and the
-        // balanced operator the split is read from would then count them.
-        let local = assemble_kronecker_gram_local(&decomps);
-        return Ok(Some(CanonicalPenalty {
-            root: root.into_shared(),
-            col_range,
-            total_dim: p,
-            nullity,
-            local: local.into_shared(),
-            positive_eigenvalues,
-        }));
-    }
-
-    // ── Generic block-local path: eigendecompose at O(block_dim³) ──
+    // ── Generic block-local path ──
     let local_owned = local_matrix.to_owned();
     let analysis = analyze_penalty_block(&local_owned).map_err(|err| {
         EstimationError::InvalidInput(format!(
@@ -1454,7 +1268,7 @@ pub fn canonicalize_penalty_specs(
 /// predicate, [`gam_linalg::roundoff::resolved_eigenvalue_count`], which counts
 /// those above the eigensolver's backward-error band `p·ε·‖S‖₂`. A
 /// canonicalization spec carries no assembly bound, so no assembly term applies.
-/// A hinted block (ridge, Kronecker) keeps the rank of its closed-form root. A
+/// A hinted block (a ridge) keeps the rank of its closed-form root. A
 /// joint ρ+ψ fit computes these once at the build ψ, and every later realization
 /// is canonicalized at them through [`canonicalize_penalty_specs_at_frozen_ranks`],
 /// which reads the same predicate.
@@ -1578,10 +1392,7 @@ fn penalty_spec_has_structure_hint(spec: &crate::PenaltySpec) -> bool {
     matches!(
         spec,
         crate::PenaltySpec::Block {
-            structure_hint: Some(
-                crate::smooth::PenaltyStructureHint::Ridge(_)
-                    | crate::smooth::PenaltyStructureHint::Kronecker(_)
-            ),
+            structure_hint: Some(crate::smooth::PenaltyStructureHint::Ridge(_)),
             ..
         }
     )

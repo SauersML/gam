@@ -2975,12 +2975,12 @@ fn sz_factor_smooth_carries_null_space_ridge_like_fs() {
 
     let sz_spec = factor_smooth_spec_for("y ~ s(x, g, bs=sz, k=8)", &ds);
     let sz_built =
-        crate::smooth::build_factor_smooth(ds.values.view(), &sz_spec, "sz_term", &mut workspace)
+        crate::smooth::build_factor_smooth(ds.values.view(), &sz_spec, "sz_term", &mut workspace, true)
             .expect("build sz factor smooth");
 
     let fs_spec = factor_smooth_spec_for("y ~ s(x, g, bs=fs, k=8)", &ds);
     let fs_built =
-        crate::smooth::build_factor_smooth(ds.values.view(), &fs_spec, "fs_term", &mut workspace)
+        crate::smooth::build_factor_smooth(ds.values.view(), &fs_spec, "fs_term", &mut workspace, true)
             .expect("build fs factor smooth");
 
     // Penalty structure (#1074 + #1605). `fs` is the exchangeable
@@ -3058,16 +3058,6 @@ fn sz_factor_smooth_carries_null_space_ridge_like_fs() {
         sz_built.dim,
         fs_built.dim,
     );
-
-    for penalty in &sz_built.active_penalties {
-        assert_eq!(
-            penalty
-                .null_eigenvectors
-                .as_ref()
-                .map_or(0, |basis| basis.ncols()),
-            penalty.nullity
-        );
-    }
 }
 
 #[test]
@@ -3080,6 +3070,7 @@ fn sz_penalty_metadata_is_emitted_in_matrix_order_2289() {
         &spec,
         "sz_metadata_order",
         &mut workspace,
+        true,
     )
     .expect("build multi-penalty sz smooth");
     let n_levels = spec.group_frozen_levels.as_ref().map(Vec::len).unwrap_or(4);
@@ -3127,6 +3118,7 @@ fn sz_double_penalty_flag_is_the_single_null_space_switch_3969() {
             &spec,
             "sz_null_switch",
             &mut workspace,
+            true,
         )
         .expect("build sz factor smooth");
         (n_levels, built)
@@ -3369,12 +3361,6 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
             assert_eq!(analysis.rank + penalty.nullity, built.dim, "penalty {idx}");
             assert_eq!(analysis.nullity, penalty.nullity, "penalty {idx}");
             assert_eq!(penalty.info.effective_rank, analysis.rank);
-            let basis = penalty
-                .null_eigenvectors
-                .as_ref()
-                .expect("nontrivial factor-level null basis");
-            assert_eq!(basis.nrows(), built.dim);
-            assert_eq!(basis.ncols(), penalty.nullity);
         }
     }
 }
@@ -4718,25 +4704,24 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
                         );
                         let analysis = crate::basis::analyze_penalty_block(&penalty.matrix)
                             .expect("penalty spectrum");
-                        if let Some(null) = penalty.null_eigenvectors.as_ref() {
-                            // Davis–Kahan: a computed null eigenvector tilts by
-                            // at most `p·ε·λmax / gap`, and every range
-                            // eigenvalue clears the rank cutoff, so the gap
-                            // is at least `rank_tol`.
-                            let lambda_max = analysis
-                                .eigenvalues
-                                .iter()
-                                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-                            let tilt_bound = (frame.nrows() as f64) * f64::EPSILON * lambda_max
-                                / analysis.rank_tol;
-                            let outside = null - &frame.dot(&frame.t().dot(null));
-                            let leak = outside.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-                            assert!(
-                                leak <= tilt_bound,
-                                "{formula}: a measured null direction leaves the declared frame \
-                                 by {leak:.3e} (bound {tilt_bound:.3e})"
-                            );
-                        }
+                        let measured: Vec<usize> = (0..frame.nrows())
+                            .filter(|&mode| analysis.eigenvalues[mode].abs() <= analysis.rank_tol)
+                            .collect();
+                        let null = analysis.eigenvectors.select(ndarray::Axis(1), &measured);
+                        // Davis–Kahan: a computed null eigenvector tilts by at most
+                        // `p·ε·λmax / gap`, and every range eigenvalue clears the rank
+                        // cutoff, so the gap is at least `rank_tol`.
+                        let lambda_max =
+                            analysis.eigenvalues.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                        let tilt_bound = (frame.nrows() as f64) * f64::EPSILON * lambda_max
+                            / analysis.rank_tol;
+                        let outside = &null - &frame.dot(&frame.t().dot(&null));
+                        let leak = outside.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                        assert!(
+                            leak <= tilt_bound,
+                            "{formula}: a measured null direction leaves the declared frame \
+                             by {leak:.3e} (bound {tilt_bound:.3e})"
+                        );
                         // The declaration decides the rank where it removes more than
                         // the spectrum resolves (4dc7cd0f23): the builder counts the
                         // resolved rank less the declared directions the spectrum still
@@ -6417,7 +6402,7 @@ fn a_periodic_duchon_smooth_wraps_at_its_period_or_the_observed_range() {
 fn a_radial_smooth_that_cannot_wrap_says_what_can() {
     for (term, instead) in [
         ("matern(x, periodic=true)", "cyclic(x, period=<length>)"),
-        ("tps(x, period=8)", "cyclic(x, period=<length>)"),
+        ("s(x, bs=tps, period=8)", "cyclic(x, period=<length>)"),
         ("matern(x, z, period=[8, none])", "te(x, z, period=[...])"),
         ("s(x, z, bs=tps, period=[8, none])", "te(x, z, period=[...])"),
         ("duchon(x, z, period=[8, none], power=0)", "te(x, z, period=[...])"),

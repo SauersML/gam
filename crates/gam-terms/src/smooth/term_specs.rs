@@ -1474,11 +1474,10 @@ where
 #[derive(Debug, Clone)]
 pub enum PenaltyStructureHint {
     Ridge(f64),
-    Kronecker(Vec<Array2<f64>>),
     /// The energy factor `A` of an ACCUMULATED penalty, with `AᵀA = local`.
     ///
-    /// Unlike the other two this is not a closed-form root the consumer can
-    /// use instead of decomposing: it is the object the penalty's RANK is a
+    /// Unlike the ridge this is not a closed-form root the consumer can use
+    /// instead of decomposing: it is the object the penalty's RANK is a
     /// property of. A direction whose factor singular value is `σ` appears in
     /// `S = AᵀA` as `σ²`, so the Gram resolves it only above `√(p·ε)` relative
     /// where the factor resolves it above `max(m,n)·ε` -- half the digits. A
@@ -1555,20 +1554,6 @@ impl BlockwisePenalty {
             col_range,
             local,
             structure_hint: Some(PenaltyStructureHint::Ridge(scale)),
-        }
-    }
-
-    pub fn kronecker(
-        col_range: Range<usize>,
-        local: Array2<f64>,
-        factors: Vec<Array2<f64>>,
-    ) -> Self {
-        assert_eq!(col_range.len(), local.nrows());
-        assert_eq!(col_range.len(), local.ncols());
-        Self {
-            col_range,
-            local,
-            structure_hint: Some(PenaltyStructureHint::Kronecker(factors)),
         }
     }
 
@@ -4674,35 +4659,11 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
         let charted = charted_operator(operator);
         let raw = charted.t().dot(&charted);
         let sym = (&raw + &raw.t()) * 0.5;
-        // The Gram is read for its normalization scale only. The penalty itself
-        // is built from `charted / √c`, its exact energy factor, by the shared
-        // `collocation_operator_penalty_candidate` (#3236) — the same
-        // construction `operator_penalty_candidates_from_collocation` uses, so
-        // the two builders of this object agree.
-        //
-        // `try_from_dense_psd` on the Gram keeps only the eigen-directions above
-        // `dim·1e-10·max|ev|` and rebuilds the matrix from them, which makes the
-        // BLOCK'S RANK A FUNCTION OF κ: every direction below that cut becomes an
-        // exact zero, so the rank the freeze pins at the build ψ is the count
-        // above a cut the trial ψ's own spectrum crosses. #3236 measured the
-        // crossing (a mass block at rank 118 at ψ = 1.4398 and 117 at ψ − 1e-3),
-        // `canonicalize_penalty_specs_at_frozen_ranks` refuses that trial, and
-        // the outer search cost-stalls against a correct descent gradient. #3236
-        // moved the MASS, TENSION and STIFFNESS candidates onto their energy
-        // factors. THE PARAGRAPH ABOVE IS HISTORY, NOT CURRENT BEHAVIOUR: the
-        // `dim·1e-10·max|ev|` cut it describes was removed by `0f72c1e70e`
-        // (#2901), and `try_from_dense_psd` now cuts at the spectrum's rounding
-        // band `dim·ε·‖H‖₂`. A rank read at that band can still move with κ,
-        // since the band is relative to `‖H‖₂`, but five orders of magnitude
-        // less readily, and #3236's 118↔117 measurement was taken under the old
-        // constant. For a `matern()` term this
-        // builder is the one in effect: `build_single_local_smooth_term_for` replaces a
-        // `SmoothBasisSpec::Matern` term's active penalties with this triplet,
-        // so the other builder's output never reaches the fit. The refusals name
-        // the cut's fingerprint — a kept eigenvalue of ±1e-17 beside a rounding
-        // band of 8.5e-15 is the cliff of a truncated reconstruction, not a
-        // decaying Gram tail.
-        let (_, normalization_scale) = normalize_penalty_in_constrained_space(&sym)?;
+        // The Gram is read for its scale only. The penalty is built from its exact energy
+        // factor `charted / √c`, as `operator_penalty_candidates_from_collocation` builds it:
+        // a rank read off the Gram moves with κ, and the outer search needs one rank at every
+        // κ it visits (#3236).
+        let (_, normalization_scale) = crate::basis::normalize_penalty(&sym);
         candidates.push(collocation_operator_penalty_candidate(
             &charted,
             normalization_scale,
@@ -4718,42 +4679,16 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
         // goes through the dense bridge, whose cutoff is the SPECTRUM'S
         // ROUNDING BAND `dim·ε·‖H‖₂` (`spectral_tolerance`), not a fixed
         // relative cut (#1561, #2901).
-        let sym = (gram + &gram.t()) * 0.5;
-        let (matrix, normalization_scale) = normalize_penalty_in_constrained_space(&sym)?;
+        let context = "Matérn third-order operator penalty";
+        let projected = crate::basis::project_penalty_to_psd_cone(gram, context)?;
+        let (matrix, normalization_scale) = crate::basis::normalize_penalty(&projected);
         candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                matrix,
-                "Matérn third-order operator penalty",
-            )?,
+            matrix: ConstructiveQuadratic::try_from_dense_psd(matrix, context)?,
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale,
-            kronecker_factors: None,
         });
     }
     filter_penalty_candidates(candidates)
-}
-
-pub(crate) fn normalize_penalty_in_constrained_space(
-    matrix: &Array2<f64>,
-) -> Result<(Array2<f64>, f64), BasisError> {
-    // Constrained-space normalization:
-    //   c = ||S_con||_F,  S_tilde = S_con / c.
-    // This is the only normalization coherent with a REML objective that is
-    // evaluated entirely in constrained coordinates.
-    let matrix = (matrix + &matrix.t().to_owned()) * 0.5;
-    // Clamp noise-floor negative eigenvalues so β'Sβ is non-negative as a
-    // contract, not just in exact arithmetic. Material negative curvature is
-    // refused there, not clamped into a different penalty (#3673).
-    let matrix = crate::basis::project_penalty_to_psd_cone(
-        &matrix,
-        "constrained-space penalty normalization",
-    )?;
-    let c = matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if c.is_finite() && c > 0.0 {
-        Ok((matrix.mapv(|v| v / c), c))
-    } else {
-        Ok((matrix, 1.0))
-    }
 }
 
 pub(crate) fn tensor_product_design_from_sparse_marginals(
@@ -4881,22 +4816,28 @@ pub(crate) fn dense_local_margin_to_sparse(
     })
 }
 
+/// `S₁ ⊗ S₂ ⊗ …`, the product over the margins of a tensor smooth.
+fn tensor_quadratic(parts: &[&ConstructiveQuadratic]) -> ConstructiveQuadratic {
+    let (first, rest) = parts.split_first().expect("a tensor smooth has margins");
+    rest.iter().fold((*first).clone(), |product, part| product.kronecker(part))
+}
+
 /// One margin's factors in the te and t2 tensor penalties. Every factor is a
 /// functional of the margin's functions, never of its coefficients (SPEC rule 5).
 struct TensorMarginSeparableFactors {
     /// The margin's normalized roughness penalty `S̃_j`: a block that takes this
     /// margin from its range integrates the margin's derivative energy.
-    range: Array2<f64>,
+    range: ConstructiveQuadratic,
     /// `‖S_j‖_F`, the scale `S̃_j` was divided by.
     range_scale: f64,
     /// Numerical rank of `S̃_j`.
     penalty_rank: usize,
     /// The mass of the function's component in `null(S_j)` under the margin's
     /// function Gram `G_j`, divided by the domain measure `1ᵀ G_j 1`.
-    null: Array2<f64>,
+    null: ConstructiveQuadratic,
     /// The mass of the function's `G_j`-orthogonal complement to the null
     /// functions, on the same measure, so `null + null_complement = G_j / 1ᵀ G_j 1`.
-    null_complement: Array2<f64>,
+    null_complement: ConstructiveQuadratic,
     /// `1ᵀ G_j 1`.
     null_scale: f64,
 }
@@ -4919,7 +4860,7 @@ struct TensorMarginSeparableFactors {
 /// Formed from its factor it is positive semidefinite by construction instead
 /// of as a difference of two Grams.
 fn tensor_margin_separable_factors(
-    normalized_marginal_penalties: &[(Array2<f64>, f64)],
+    normalized_marginal_penalties: &[(ConstructiveQuadratic, f64)],
     marginal_function_grams: &[Array2<f64>],
 ) -> Result<Vec<TensorMarginSeparableFactors>, BasisError> {
     use gam_linalg::faer_ndarray::FaerEigh;
@@ -4949,7 +4890,7 @@ fn tensor_margin_separable_factors(
                 .filter(|&(_, &ev)| ev <= analysis.rank_tol)
                 .map(|(idx, _)| idx)
                 .collect();
-            let mut null = Array2::<f64>::zeros(penalty.dim());
+            let mut null = ConstructiveQuadratic::zero(penalty.nrows());
             if !null_idx.is_empty() {
                 let null_basis = analysis.eigenvectors.select(Axis(1), &null_idx);
                 let gram_null = gram.dot(&null_basis); // G U₀
@@ -4970,10 +4911,13 @@ fn tensor_margin_separable_factors(
                 // G U₀ (U₀ᵀ G U₀)⁻¹ U₀ᵀ G = (G U₀ W Ν^{-1/2})(G U₀ W Ν^{-1/2})ᵀ.
                 let mut whitened = gram_null.dot(&null_evecs);
                 for (k, &value) in null_evals.iter().enumerate() {
-                    let scale = value.sqrt().recip();
+                    let scale = (value * measure).sqrt().recip();
                     whitened.column_mut(k).mapv_inplace(|entry| entry * scale);
                 }
-                null = whitened.dot(&whitened.t()).mapv(|value| value / measure);
+                null = ConstructiveQuadratic::from_energy_factor(
+                    whitened.reversed_axes(),
+                    "mass of a tensor margin's null functions",
+                )?;
             }
             let range_idx: Vec<usize> = analysis
                 .eigenvalues
@@ -4982,7 +4926,7 @@ fn tensor_margin_separable_factors(
                 .filter(|&(_, &ev)| ev > analysis.rank_tol)
                 .map(|(idx, _)| idx)
                 .collect();
-            let mut null_complement = Array2::<f64>::zeros(penalty.dim());
+            let mut null_complement = ConstructiveQuadratic::zero(penalty.nrows());
             if !range_idx.is_empty() {
                 let range_basis = analysis.eigenvectors.select(Axis(1), &range_idx); // U₁
                 let (gram_evals, gram_evecs) =
@@ -5016,10 +4960,13 @@ fn tensor_margin_separable_factors(
                 // U₁ (U₁ᵀ G⁻¹ U₁)⁻¹ U₁ᵀ = (U₁ W Ν^{-1/2})(U₁ W Ν^{-1/2})ᵀ.
                 let mut factor = range_basis.dot(&range_evecs);
                 for (k, &value) in range_evals.iter().enumerate() {
-                    let scale = value.sqrt().recip();
+                    let scale = (value * measure).sqrt().recip();
                     factor.column_mut(k).mapv_inplace(|entry| entry * scale);
                 }
-                null_complement = factor.dot(&factor.t()).mapv(|value| value / measure);
+                null_complement = ConstructiveQuadratic::from_energy_factor(
+                    factor.reversed_axes(),
+                    "mass of a tensor margin's other functions",
+                )?;
             }
             Ok(TensorMarginSeparableFactors {
                 range: penalty.clone(),
@@ -5044,31 +4991,6 @@ fn numerical_rank(matrix: &Array2<f64>) -> Result<usize, BasisError> {
     Ok(singular.iter().filter(|&&sigma| sigma > tol).count())
 }
 
-/// Functional-ANOVA blocks of a tensor's joint polynomial null space, with one
-/// null-function ridge per block that the coefficient chart retains.
-///
-/// The joint null of `Σ_j S_j ⊗ I` is `⊗_j null(S_j)`. Within each margin's
-/// null, the constant `K_j` and its complement `L_j` under the margin's function
-/// Gram (the non-constant trends) are orthogonal function subspaces, so the
-/// joint null is the direct sum of the blocks `⊗_j (K_j or L_j)`: the grand
-/// constant, one trend block per margin, and every trend interaction. Integrated
-/// squared function values do not mix across these blocks.
-///
-/// A single ridge over the whole joint null gives every block one smoothing
-/// parameter, and REML sizes that parameter by the blocks' average energy, so a
-/// well-supported trend in one margin is shrunk together with absent trends in
-/// the others (#1561: the Poisson `te` fixture kept about a fifth of its x
-/// trend). One parameter per block shrinks the null of `te(x, z)` the way
-/// `s(x) + s(z) + ti(x, z)` shrinks theirs. On every null function the block
-/// ridges sum to that single ridge, so equal parameters reproduce it, and sending
-/// every parameter to infinity still recovers the zero function.
-///
-/// An identifiability chart removes lower-order blocks: the tensor sum-to-zero
-/// removes the constant, and marginal centering (`ti`) removes every block with
-/// a constant factor. Blocks are kept in order of interaction order, highest
-/// first, while their coordinates stay independent on the chart's null space.
-/// That reproduces both cases and needs no record of which chart produced a
-/// frozen transform.
 /// Orthonormal basis of `{γ : Zγ ∈ span(F)}` for an injective chart `Z` and an
 /// orthonormal frame `F`.
 ///
@@ -5122,8 +5044,33 @@ fn chart_preimage_of_span(
     Ok(basis.slice(s![.., ..preimage.ncols()]).to_owned())
 }
 
+/// Functional-ANOVA blocks of a tensor's joint polynomial null space, with one
+/// null-function ridge per block that the coefficient chart retains.
+///
+/// The joint null of `Σ_j S_j ⊗ I` is `⊗_j null(S_j)`. Within each margin's
+/// null, the constant `K_j` and its complement `L_j` under the margin's function
+/// Gram (the non-constant trends) are orthogonal function subspaces, so the
+/// joint null is the direct sum of the blocks `⊗_j (K_j or L_j)`: the grand
+/// constant, one trend block per margin, and every trend interaction. Integrated
+/// squared function values do not mix across these blocks.
+///
+/// A single ridge over the whole joint null gives every block one smoothing
+/// parameter, and REML sizes that parameter by the blocks' average energy, so a
+/// well-supported trend in one margin is shrunk together with absent trends in
+/// the others (#1561: the Poisson `te` fixture kept about a fifth of its x
+/// trend). One parameter per block shrinks the null of `te(x, z)` the way
+/// `s(x) + s(z) + ti(x, z)` shrinks theirs. On every null function the block
+/// ridges sum to that single ridge, so equal parameters reproduce it, and sending
+/// every parameter to infinity still recovers the zero function.
+///
+/// An identifiability chart removes lower-order blocks: the tensor sum-to-zero
+/// removes the constant, and marginal centering (`ti`) removes every block with
+/// a constant factor. Blocks are kept in order of interaction order, highest
+/// first, while their coordinates stay independent on the chart's null space.
+/// That reproduces both cases and needs no record of which chart produced a
+/// frozen transform.
 fn tensor_null_function_block_ridges(
-    normalized_marginal_penalties: &[(Array2<f64>, f64)],
+    normalized_marginal_penalties: &[(ConstructiveQuadratic, f64)],
     marginal_function_grams: &[Array2<f64>],
     chart: Option<&Array2<f64>>,
 ) -> Result<Vec<ConstructiveQuadratic>, BasisError> {
@@ -5515,18 +5462,16 @@ pub(crate) fn build_tensor_bspline_basis(
         // functional-ANOVA null ridges, so a harmonic margin would leave every
         // fundamental ⊗ null interaction charged only the spline's alias energy,
         // with no ridge to shrink it.
-        let marginal_penalty = match marginal_periodic {
-            Some((_, period, num_basis)) => {
-                crate::basis::normalize_penalty(
-                    &crate::basis::cyclic_bspline_derivative_penalty_matrix(
-                        effective_degree,
-                        num_basis,
-                        period,
-                        marginal_unconstrained.penalty_order,
-                    )?,
-                )
-                .0
-            }
+        let roughness = match marginal_periodic {
+            Some((_, period, num_basis)) => ConstructiveQuadratic::from_energy_factor(
+                crate::basis::cyclic_bspline_derivative_penalty_factor(
+                    effective_degree,
+                    num_basis,
+                    period,
+                    marginal_unconstrained.penalty_order,
+                )?,
+                "roughness of a periodic tensor margin",
+            )?,
             None => built
                 .active_penalties
                 .first()
@@ -5535,15 +5480,20 @@ pub(crate) fn build_tensor_bspline_basis(
                         "internal TensorBSpline error at dim {dim}: missing marginal penalty"
                     ))
                 })?
-                .matrix
-                .clone(),
+                .quadratic("roughness of a tensor margin")?,
         };
         // An open margin's penalty presence is checked by the `None` arm above.
         // A periodic margin reads nothing of the 1-D build's penalties: on three
         // translates the harmonic roughness it ships is structurally zero and is
         // dropped, while the derivative roughness assembled here still charges
         // the fundamental.
-        marginal_penalties.push(marginal_penalty);
+        //
+        // Tensor-product smoothing parameters are one-per-margin, so the penalty of a
+        // margin is normalized in that margin's own coordinates before it is embedded
+        // in the full tensor product. Normalizing only the product would fold
+        // dimension-dependent factors into the margin's λ and would make anisotropic
+        // smoothing depend on the other margins' basis sizes.
+        normalized_marginal_penalties.push(roughness.normalized());
         // A `PeriodicUniform` marginal knotspec implies the margin is
         // wrap-around: the 1D builder already realized it as a periodic
         // basis, so the tensor product inherits that periodicity. Record
@@ -5564,30 +5514,7 @@ pub(crate) fn build_tensor_bspline_basis(
     let mut dense_design = (!matches!(spec.identifiability, TensorBSplineIdentifiability::None))
         .then(|| tensor_product_design_from_marginals(&marginal_designs))
         .transpose()?;
-    let mut candidates = Vec::<PenaltyCandidate>::with_capacity(
-        match spec.penalty_decomposition {
-            TensorBSplinePenaltyDecomposition::MarginalKroneckerSum => {
-                marginal_penalties.len() << marginal_penalties.len().saturating_sub(1)
-            }
-            TensorBSplinePenaltyDecomposition::Separable => marginal_penalties.len() * 2,
-        } + if spec.double_penalty {
-            1usize << marginal_penalties.len()
-        } else {
-            0
-        },
-    );
-
-    // Tensor-product smoothing parameters are one-per-margin.  Therefore the
-    // physical penalty attached to a margin must be normalized in that margin's
-    // own working coordinates before it is embedded in the full tensor product.
-    // Normalizing only the already-Kroneckered matrix would fold arbitrary
-    // dimension-dependent identity factors into the margin's lambda and would
-    // make anisotropic REML/LAML smoothing depend on the other margins' basis
-    // sizes rather than on the marginal roughness operator itself.
-    let normalized_marginal_penalties: Vec<(Array2<f64>, f64)> = marginal_penalties
-        .iter()
-        .map(normalize_penalty_in_constrained_space)
-        .collect::<Result<_, _>>()?;
+    let mut candidates = Vec::<PenaltyCandidate>::new();
     if marginal_function_grams.len() != marginalnum_basis.len() {
         crate::bail_dim_basis!(
             "TensorBSpline requires one function Gram per margin; got {} for {} margins",
@@ -5652,35 +5579,28 @@ pub(crate) fn build_tensor_bspline_basis(
                 })?;
                 for dim in 0..margins.len() {
                     for subset in 0..n_subsets {
-                        let mut matrix = Array2::<f64>::eye(1);
-                        let mut factors = Vec::<Array2<f64>>::with_capacity(margins.len());
+                        let mut parts = Vec::with_capacity(margins.len());
                         let mut range_margins = Vec::<usize>::new();
                         let mut normalization_scale = margins[dim].range_scale;
                         for (j, margin) in margins.iter().enumerate() {
-                            let factor = if j == dim {
-                                margin.range.clone()
+                            parts.push(if j == dim {
+                                &margin.range
                             } else {
                                 normalization_scale *= margin.null_scale;
                                 // Bit `j` for margins before `dim`, `j - 1` after it.
                                 let bit = if j < dim { j } else { j - 1 };
                                 if (subset >> bit) & 1 == 1 {
                                     range_margins.push(j);
-                                    margin.null_complement.clone()
+                                    &margin.null_complement
                                 } else {
-                                    margin.null.clone()
+                                    &margin.null
                                 }
-                            };
-                            matrix = kronecker_product(&matrix, &factor);
-                            factors.push(factor);
+                            });
                         }
                         candidates.push(PenaltyCandidate {
-                            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                                matrix,
-                                "tensor marginal penalty",
-                            )?,
+                            matrix: tensor_quadratic(&parts),
                             source: PenaltySource::TensorMarginal { dim, range_margins },
                             normalization_scale,
-                            kronecker_factors: Some(factors),
                         });
                     }
                 }
@@ -5713,31 +5633,24 @@ pub(crate) fn build_tensor_bspline_basis(
                     ))
                 })?;
                 for mask in 1..n_masks {
-                    let mut matrix = Array2::<f64>::eye(1);
-                    let mut factors = Vec::<Array2<f64>>::with_capacity(margins.len());
+                    let mut parts = Vec::with_capacity(margins.len());
                     let mut penalized_margins = Vec::<usize>::new();
                     let mut normalization_scale = 1.0_f64;
                     for (dim, margin) in margins.iter().enumerate() {
                         let use_range = ((mask >> dim) & 1) == 1;
-                        let factor = if use_range {
+                        parts.push(if use_range {
                             penalized_margins.push(dim);
                             normalization_scale *= margin.range_scale;
-                            margin.range.clone()
+                            &margin.range
                         } else {
                             normalization_scale *= margin.null_scale;
-                            margin.null.clone()
-                        };
-                        matrix = kronecker_product(&matrix, &factor);
-                        factors.push(factor);
+                            &margin.null
+                        });
                     }
                     candidates.push(PenaltyCandidate {
-                        matrix: ConstructiveQuadratic::try_from_dense_psd(
-                            matrix,
-                            "tensor separable penalty",
-                        )?,
+                        matrix: tensor_quadratic(&parts),
                         source: PenaltySource::TensorSeparable { penalized_margins },
                         normalization_scale,
-                        kronecker_factors: Some(factors),
                     });
                 }
             }
@@ -5826,21 +5739,11 @@ pub(crate) fn build_tensor_bspline_basis(
                 // relative amount of smoothing seen by the LAML/REML optimizer.
                 // Keep the physical scale in metadata and give the optimizer
                 // unit-scale constrained penalties for every tensor margin.
-                let (_, c_new) = normalize_penalty_in_constrained_space(restricted.dense())?;
-                let matrix = restricted.scaled(
-                    1.0 / c_new,
-                    "normalized tensor penalty after identifiability",
-                )?;
+                let (matrix, scale) = restricted.normalized();
                 Ok(PenaltyCandidate {
                     matrix,
                     source: candidate.source,
-                    normalization_scale: candidate.normalization_scale * c_new,
-                    // Z^T S Z is no longer a Kronecker product of the original
-                    // marginal factors, so the Kronecker fast path in construction.rs
-                    // must not be taken. Clearing kronecker_factors forces the generic
-                    // block-local eigendecomposition path, which operates on the
-                    // transformed matrix and is correct.
-                    kronecker_factors: None,
+                    normalization_scale: candidate.normalization_scale * scale,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -5855,12 +5758,11 @@ pub(crate) fn build_tensor_bspline_basis(
             &marginal_function_grams,
             z_opt.as_ref(),
         )? {
-            let (_, scale) = normalize_penalty_in_constrained_space(ridge.dense())?;
+            let (matrix, normalization_scale) = ridge.normalized();
             candidates.push(PenaltyCandidate {
-                matrix: ridge.scaled(1.0 / scale, "normalized tensor null-function block ridge")?,
+                matrix,
                 source: PenaltySource::TensorGlobalRidge,
-                normalization_scale: scale,
-                kronecker_factors: None,
+                normalization_scale,
             });
         }
     }
@@ -6576,7 +6478,6 @@ pub fn build_pca_smooth_basis(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: 1.0,
-            kronecker_factors: None,
         }])?;
         return Ok(BasisBuildResult {
             design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))),
@@ -6621,7 +6522,6 @@ pub fn build_pca_smooth_basis(
         matrix: ConstructiveQuadratic::try_from_dense_psd(penalty, "PCA function-mass penalty")?,
         source: PenaltySource::OperatorMass,
         normalization_scale: 1.0,
-        kronecker_factors: None,
     }])?;
     Ok(BasisBuildResult {
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
@@ -6850,27 +6750,22 @@ fn factor_smooth_marginal_function_metrics<'a>(
     Ok((gram, slope_energy))
 }
 
-/// Per-level penalties `GΦ_gΦ_gᵀG` of the marginal null components (see
+/// The penalties `GΦ_gΦ_gᵀG` of the marginal null components (see
 /// [`crate::basis::null_function_mass_components`]).
 fn factor_smooth_null_component_penalties(
     marginal_penalty: &Array2<f64>,
     metadata: &BasisMetadata,
     fallback_degree: usize,
     term_name: &str,
-) -> Result<Vec<Array2<f64>>, BasisError> {
+) -> Result<Vec<ConstructiveQuadratic>, BasisError> {
     let width = marginal_penalty.nrows();
     let (gram, slope_energy) =
         factor_smooth_marginal_function_metrics(metadata, fallback_degree, width, term_name)?;
-    let components = crate::basis::null_function_mass_components(
-        marginal_penalty,
-        &gram,
-        slope_energy,
-        "factor-smooth null components",
-    )?;
-    Ok(components
-        .iter()
-        .map(|factor| factor.t().dot(factor))
-        .collect())
+    let context = "factor-smooth null components";
+    crate::basis::null_function_mass_components(marginal_penalty, &gram, slope_energy, context)?
+        .into_iter()
+        .map(|factor| ConstructiveQuadratic::from_energy_factor(factor, context))
+        .collect()
 }
 
 /// Build a factor smooth: `bs="fs"`, `"sz"`, `"re"`, or the level slopes of a
@@ -6909,12 +6804,14 @@ fn factor_smooth_null_component_penalties(
 /// `Σ_g (b_g − b̄)²`; the common slope `b̄` is the linear `x` term, so no second
 /// strength can trade against this one (docs/convergence_theory, Thm 4.1).
 ///
-/// The levels are read from the data at the fit and frozen in the metadata.
+/// The levels are read from the data at the fit and frozen in the metadata. A
+/// prediction leaves out the penalties, which its design does not need.
 pub(crate) fn build_factor_smooth(
     data: ArrayView2<'_, f64>,
     spec: &FactorSmoothSpec,
     term_name: &str,
     workspace: &mut crate::basis::BasisWorkspace,
+    realize_penalties: bool,
 ) -> Result<LocalSmoothTermBuild, BasisError> {
     use FactorSmoothFlavour::{Fs, LevelSlopes, Re, Sz};
     let &[feature_col] = spec.continuous_cols.as_slice() else {
@@ -7010,14 +6907,14 @@ pub(crate) fn build_factor_smooth(
             slope
         }
     };
-    // `summed` is `CᵀC`, written out exactly.
+    // `CᵀC` is the Gram of `summed`, which is `C` or, where `C` is orthonormal, `I`.
     let (coding, summed) = match spec.flavour {
         Fs | Re => (Array2::eye(n_levels), Array2::eye(n_levels)),
         Sz => {
             let mut coding = Array2::<f64>::zeros((n_levels, n_levels - 1));
             coding.diag_mut().fill(1.0);
             coding.row_mut(n_levels - 1).fill(-1.0);
-            (coding, Array2::<f64>::eye(n_levels - 1) + 1.0)
+            (coding.clone(), coding)
         }
         LevelSlopes => (
             orthonormal_helmert_contrasts(n_levels),
@@ -7049,41 +6946,35 @@ pub(crate) fn build_factor_smooth(
         }
     }
 
+    let quadratic = |factor: Array2<f64>| {
+        ConstructiveQuadratic::from_energy_factor(factor, "factor-smooth penalty")
+    };
     let mut candidates = Vec::<PenaltyCandidate>::new();
-    let mut penalize = |over_levels: &Array2<f64>,
-                        marginal_penalty: &Array2<f64>,
+    let mut penalize = |over_levels: &ConstructiveQuadratic,
+                        marginal_penalty: &ConstructiveQuadratic,
                         source: PenaltySource,
-                        scale: f64|
-     -> Result<(), BasisError> {
-        let (matrix, replication_scale) = normalize_penalty_in_constrained_space(
-            &kronecker_product(over_levels, marginal_penalty),
-        )?;
+                        scale: f64| {
+        let (matrix, replication_scale) = over_levels.kronecker(marginal_penalty).normalized();
         candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(matrix, "factor-smooth penalty")?,
+            matrix,
             source,
             normalization_scale: scale * replication_scale,
-            kronecker_factors: None,
         });
-        Ok(())
     };
     let mut dropped_penalties = Vec::new();
-    if matches!(spec.flavour, Fs | Sz) {
+    let summed = quadratic(summed)?;
+    if realize_penalties && matches!(spec.flavour, Fs | Sz) {
+        let over_levels = if matches!(spec.flavour, Sz) {
+            let levels = coding.outer_iter().map(|level| level.insert_axis(Axis(0)).to_owned());
+            levels.map(quadratic).collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![summed.clone()]
+        };
         for penalty in &marginal.active_penalties {
-            let mut curvature = |over_levels: &Array2<f64>| {
-                penalize(
-                    over_levels,
-                    &penalty.matrix,
-                    penalty.info.source.clone(),
-                    penalty.info.normalization_scale,
-                )
-            };
-            if matches!(spec.flavour, Sz) {
-                for level in coding.outer_iter() {
-                    let level = level.insert_axis(Axis(1));
-                    curvature(&level.dot(&level.t()))?;
-                }
-            } else {
-                curvature(&summed)?;
+            let curvature = penalty.quadratic("factor-smooth curvature")?;
+            for over_levels in &over_levels {
+                let info = &penalty.info;
+                penalize(over_levels, &curvature, info.source.clone(), info.normalization_scale);
             }
         }
         if spec.marginal.double_penalty
@@ -7100,15 +6991,15 @@ pub(crate) fn build_factor_smooth(
                 spec.marginal.degree,
                 term_name,
             )? {
-                penalize(&summed, &component, source.clone(), 1.0)?;
+                penalize(&summed, &component, source.clone(), 1.0);
             }
         }
         dropped_penalties = marginal.dropped_penalties;
-    } else {
+    } else if realize_penalties {
         for column in 0..p {
-            let mut ridge = Array2::<f64>::zeros((p, p));
-            ridge[[column, column]] = 1.0;
-            penalize(&summed, &ridge, PenaltySource::Primary, 1.0)?;
+            let mut ridge = Array2::<f64>::zeros((1, p));
+            ridge[[0, column]] = 1.0;
+            penalize(&summed, &quadratic(ridge)?, PenaltySource::Primary, 1.0);
         }
     }
     let filtered = crate::basis::filter_penalty_candidates(candidates)?;
@@ -7199,8 +7090,7 @@ pub fn build_single_local_smooth_term(
 /// [`build_single_local_smooth_term`] for a caller that states which parts it
 /// consumes. Under [`SmoothPenaltyDemand::DesignOnly`] a term whose coefficient
 /// chart is already frozen returns no penalties; a numeric or level `by=`
-/// passes the demand to its inner term. Factor smooths always build
-/// everything.
+/// passes the demand to its inner term.
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
@@ -7558,7 +7448,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             );
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            return build_factor_smooth(data, spec, &term.name, workspace);
+            return build_factor_smooth(data, spec, &term.name, workspace, realize_penalties);
         }
     };
 
@@ -7600,8 +7490,6 @@ pub(crate) fn build_single_local_smooth_term_for(
     let affine_offset = built.affine_offset;
     let mut metadata = built.metadata.clone();
     let design_t = built.design;
-    let penalties_t = built.active_penalties;
-    let mut dropped_penalties_t = built.dropped_penalties;
     if matches!(
         spatial_identifiability_policy(term),
         Some(SpatialIdentifiability::OrthogonalToParametric)
@@ -7609,71 +7497,17 @@ pub(crate) fn build_single_local_smooth_term_for(
         metadata = freeze_raw_spatial_metadata(metadata, design_t.ncols());
     }
 
-    // The re-filter below numbers its input from zero, and its input is this
-    // build's active penalties, so it hands back their numbering (#2953).
-    let build_numbering: Vec<usize> = penalties_t
-        .iter()
-        .map(|penalty| penalty.info.original_index)
-        .collect();
-    let penalty_candidates = penalties_t
-        .into_iter()
-        .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
-            let ActivePenalty {
-                matrix,
-                info,
-                ..
-            } = penalty;
-            let (matrix, c_new) = normalize_penalty_in_constrained_space(&matrix)?;
-            let normalization_scale = info.normalization_scale * c_new;
-            let kronecker_scale = 1.0 / c_new;
-            let kronecker_factors = info.kronecker_factors.map(|mut factors| {
-                if let Some(first) = factors.first_mut() {
-                    first.mapv_inplace(|v| v * kronecker_scale);
-                }
-                factors
-            });
-            // Re-attach the structural null frame the basis factory declared
-            // (#2445, extended in #2761). This is the SECOND chokepoint where
-            // `try_from_dense_psd` sees only a dense matrix — the first, in
-            // `term_design`, already re-attaches — and a declaration dropped
-            // here never reaches the double-penalty rebuild, which then decides
-            // the ridge's existence by a rank test on the shipped matrix. For a
-            // basis whose Primary loses numerical rank as an outer coordinate
-            // moves (measure-jet's representer range: rank 47 of 48 at the auto
-            // seed, 14 of 48 at 8x it), that turns the penalty TOPOLOGY into a
-            // function of ψ and aborts the incremental realizer mid-search.
-            // A positive Frobenius rescale does not move a null space, so the
-            // frame transports verbatim through this chart.
-            let structural_null_frame = info.structural_null_frame;
-            let matrix = ConstructiveQuadratic::try_from_dense_psd(
-                matrix,
-                "shape-constrained transformed penalty",
-            )?;
-            let matrix = match structural_null_frame {
-                Some(frame) => matrix.with_structural_null_frame(
-                    frame,
-                    "renormalized smooth penalty structural frame",
-                )?,
-                None => matrix,
-            };
-            Ok(PenaltyCandidate {
-                matrix,
-                source: info.source,
-                normalization_scale,
-                kronecker_factors,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let filtered = crate::basis::filter_penalty_candidates(penalty_candidates)?
-        .with_build_numbering(&build_numbering)?;
-    dropped_penalties_t.extend(filtered.dropped);
+    // PCA, constant curvature and spherical harmonics leave the scale of their penalties to
+    // this place.
+    let active_penalties =
+        built.active_penalties.into_iter().map(ActivePenalty::normalized).collect();
     let linear_constraints = shape_constraint_rows(term, &metadata, p_local)?;
     Ok(LocalSmoothTermBuild {
         dim: p_local,
         design: design_t,
         affine_offset,
-        active_penalties: filtered.active,
-        dropped_penalties: dropped_penalties_t,
+        active_penalties,
+        dropped_penalties: built.dropped_penalties,
         metadata,
         linear_constraints,
     })

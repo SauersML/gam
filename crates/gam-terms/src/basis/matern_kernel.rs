@@ -345,7 +345,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
-            kronecker_factors: None,
         }];
         if let Some(penalty_ridge) = penalty_ridge {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -356,7 +355,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
-                kronecker_factors: None,
             });
         }
         (
@@ -408,7 +406,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             )?,
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
-            kronecker_factors: None,
         }];
         if spec.double_penalty {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&tps.penalty_ridge);
@@ -419,7 +416,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 )?,
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
-                kronecker_factors: None,
             });
         }
         let radial_reparam_meta = Some(tps.radial_reparam.clone());
@@ -444,7 +440,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                     matrix,
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
-                    kronecker_factors: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -476,14 +471,12 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                                 candidate.matrix = ridge
                                     .scaled(1.0 / scale, "normalized thin-plate null ridge")?;
                                 candidate.normalization_scale = scale;
-                                candidate.kronecker_factors = None;
                             }
                             // Constrained bending penalty is full rank: no null
                             // space to shrink. Zero the block; the filter drops it.
                             None => {
                                 candidate.matrix = ConstructiveQuadratic::zero(p);
                                 candidate.normalization_scale = 1.0;
-                                candidate.kronecker_factors = None;
                             }
                         }
                     }
@@ -563,7 +556,6 @@ pub fn thin_plate_penalties_at_length_scale(
         )?,
         source: PenaltySource::Primary,
         normalization_scale: c_bending,
-        kronecker_factors: None,
     }];
     if let Some(penalty_ridge) = penalty_ridge {
         let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -574,7 +566,6 @@ pub fn thin_plate_penalties_at_length_scale(
             )?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_ridge,
-            kronecker_factors: None,
         });
     }
     if let Some(gauge) =
@@ -590,7 +581,6 @@ pub fn thin_plate_penalties_at_length_scale(
                     matrix,
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
-                    kronecker_factors: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -622,12 +612,10 @@ pub fn thin_plate_penalties_at_length_scale(
                                     "normalized re-keyed thin-plate null ridge",
                                 )?;
                                 candidate.normalization_scale = scale;
-                                candidate.kronecker_factors = None;
                             }
                             None => {
                                 candidate.matrix = ConstructiveQuadratic::zero(p);
                                 candidate.normalization_scale = 1.0;
-                                candidate.kronecker_factors = None;
                             }
                         }
                     }
@@ -2095,7 +2083,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
-            kronecker_factors: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2104,7 +2091,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
-            kronecker_factors: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2113,7 +2099,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
-            kronecker_factors: None,
         },
     ];
     if let Some((_, _, info)) = op3.as_ref() {
@@ -2129,7 +2114,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             )?,
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale: c3,
-            kronecker_factors: None,
         });
     }
     let filtered = filter_penalty_candidates(candidates)?;
@@ -3008,7 +2992,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
-            kronecker_factors: None,
         });
     }
     if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
@@ -3044,7 +3027,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             )?,
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
-            kronecker_factors: None,
         });
     }
     if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
@@ -3080,7 +3062,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             )?,
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
-            kronecker_factors: None,
         });
     }
     Ok(out)
@@ -3215,7 +3196,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             )?,
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
-            kronecker_factors: None,
         });
     }
     if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
@@ -3241,7 +3221,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             )?,
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
-            kronecker_factors: None,
         });
     }
     if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
@@ -3267,7 +3246,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             )?,
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
-            kronecker_factors: None,
         });
     }
     Ok(out)
@@ -3294,7 +3272,6 @@ pub(crate) fn collocation_operator_penalty_candidate(
         matrix: ConstructiveQuadratic::from_energy_factor(d.mapv(|v| v / root_scale), context)?,
         source,
         normalization_scale,
-        kronecker_factors: None,
     })
 }
 
@@ -3348,7 +3325,6 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
             )?,
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale: c3,
-            kronecker_factors: None,
         });
     }
     Ok(out)
@@ -3896,22 +3872,11 @@ pub(crate) fn normalize_constructive_penalty_candidate(
     matrix: ConstructiveQuadratic,
     source: PenaltySource,
 ) -> Result<PenaltyCandidate, BasisError> {
-    // Same convention as `normalize_penalty`: only an exactly zero quadratic is
-    // left unnormalized with scale 1.
-    let norm = stable_euclidean_norm(matrix.dense().iter().copied());
-    let (matrix, normalization_scale) = if norm == 0.0 {
-        (matrix, 1.0)
-    } else {
-        (
-            matrix.scaled(1.0 / norm, "normalized constructive function penalty")?,
-            norm,
-        )
-    };
+    let (matrix, normalization_scale) = matrix.normalized();
     Ok(PenaltyCandidate {
         matrix,
         source,
         normalization_scale,
-        kronecker_factors: None,
     })
 }
 

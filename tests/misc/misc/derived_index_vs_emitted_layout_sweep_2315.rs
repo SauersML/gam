@@ -56,7 +56,6 @@ fn candidate(diag: &[f64], scale: f64, tag: &str) -> (PenaltyCandidate, bool, us
         matrix: quad,
         source: PenaltySource::Other(tag.to_string()),
         normalization_scale: scale,
-        kronecker_factors: None,
     };
     (cand, is_zero, rank, dense)
 }
