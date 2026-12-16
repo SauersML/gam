@@ -86,17 +86,14 @@ fn pooled_scale_law(
         .as_deref()
         .map(|column| resolve_weight_column(table, col_map, Some(column)))
         .transpose()?;
-    let scan = model.saved_spline_scan().map_err(String::from)?;
-    let cascade = model.saved_residual_cascade().map_err(String::from)?;
-    let smoother_variance =
-        scan.map(|(_, fit)| fit.sigma2).or(cascade.map(|(_, fit)| fit.sigma2));
     let likelihood = model.likelihood();
-    let (mean, scale, trial_weights) = match smoother_variance {
-        Some(variance) => {
+    let cascade = model.saved_residual_cascade().map_err(String::from)?;
+    let (mean, scale, trial_weights) = match cascade {
+        Some((_, cascade)) => {
             let prediction = predict_table(model, table, &PredictOptions::default())?;
             let mean = prediction.column("mean_plugin");
-            let mean = mean.ok_or("an exact smoother publishes no plug-in mean")?.to_vec();
-            (Array1::from_vec(mean), Some(variance.sqrt()), false)
+            let mean = mean.ok_or("a residual cascade publishes no plug-in mean")?.to_vec();
+            (Array1::from_vec(mean), Some(cascade.sigma2.sqrt()), false)
         }
         None => {
             let fit = saved_fit_result(model)?;
@@ -314,8 +311,12 @@ mod tests {
     use super::*;
     use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
     use gam_models::inference::model::{FittedFamily, FittedModelPayload};
-    use gam_models::inference::model_payload_builders::assemble_spline_scan_payload;
+    use gam_models::inference::model_payload_builders::assemble_residual_cascade_payload;
+    use gam_solve::residual_cascade::fit_residual_cascade;
     use ndarray::array;
+    use rand::{SeedableRng, rngs::StdRng};
+    use rand_distr::{Distribution, StandardNormal};
+    use std::f64::consts::TAU;
 
     fn table(names: &[&str], values: Array2<f64>) -> EncodedDataset {
         let column = |name: &&str| SchemaColumn {
@@ -367,69 +368,56 @@ mod tests {
         assert!(error.contains("expectile(0.9)") && error.contains("no observation-replicate"));
     }
 
-    fn weighted_scan_model() -> (FittedModel, gam_solve::spline_scan::SplineScanFit) {
-        let x: Vec<f64> = (0..80).map(|i| -2.0 + 4.0 * i as f64 / 79.0).collect();
-        let weights: Vec<f64> = x
-            .iter()
-            .map(|&value| if value < 0.0 { 1.0 } else { 9.0 })
-            .collect();
-        let y: Vec<f64> = x
-            .iter()
-            .enumerate()
-            .map(|(i, &value)| {
-                0.4 + (1.3 * value).sin() + (i as f64 * 0.71).sin() / weights[i].sqrt()
-            })
-            .collect();
-        // Diagnostic only: these two weighted-scan tests can ONLY go red via a
-        // panic (one round-trips a payload against itself, the other compares
-        // against exactly the quantities production computes), so the refusal
-        // text is the entire signal and `expect` was discarding it.
-        let fit = gam_solve::spline_scan::fit_spline_scan(&x, &y, &weights, 2)
-            .unwrap_or_else(|error| panic!("weighted scan fit refused: {error:?}"));
-        let mut payload = assemble_spline_scan_payload(
-            "y ~ s(x)".to_string(),
-            "x".to_string(),
-            &fit,
-            DataSchema {
-                columns: vec![
-                    SchemaColumn {
-                        name: "y".to_string(),
-                        kind: ColumnKindTag::Continuous,
-                        levels: vec![],
-                    },
-                    SchemaColumn {
-                        name: "x".to_string(),
-                        kind: ColumnKindTag::Continuous,
-                        levels: vec![],
-                    },
-                    SchemaColumn {
-                        name: "w".to_string(),
-                        kind: ColumnKindTag::Continuous,
-                        levels: vec![],
-                    },
-                ],
-            },
-            vec!["y".to_string(), "x".to_string(), "w".to_string()],
-            vec![(0.0, 0.0), (-2.0, 2.0), (1.0, 9.0)],
-        );
-        payload.weight_column = Some("w".to_string());
-        (FittedModel::from_payload(payload), fit)
-    }
-
+    /// A weighted residual cascade draws around the surface it publishes, each row with its own
+    /// weight's share of the noise.
     #[test]
-    fn weighted_scan_spec_is_saved_bridge_mean_and_exact_sigma_over_sqrt_weight() {
-        let (model, fit) = weighted_scan_model();
-        let rows = table(&["y", "x", "w"], array![[0.0, 0.15, 1.0], [0.0, 0.15, 9.0]]);
-        let spec = generative_spec_for_saved_model(&model, &rows).expect("scan spec");
-        let expected_mean = fit.predict(0.15).expect("bridge prediction").0;
-        assert_eq!(spec.mean[0].to_bits(), expected_mean.to_bits());
-        assert_eq!(spec.mean[1].to_bits(), expected_mean.to_bits());
+    fn a_weighted_cascade_draws_with_each_rows_own_scale() {
+        let mut rng = StdRng::seed_from_u64(0x1032);
+        // The additive recurrence that spreads points evenly over the unit square.
+        let values = Array2::from_shape_vec(
+            (800, 4),
+            (0..800)
+                .flat_map(|row| {
+                    let [x, z] = [0.754_877_666_2, 0.569_840_291_0]
+                        .map(|step: f64| (0.5 + step * f64::from(row)).fract());
+                    let w = if row % 2 == 0 { 1.0 } else { 9.0 };
+                    let noise: f64 = StandardNormal.sample(&mut rng);
+                    let y = (TAU * x).sin() * (TAU * z).sin() + 0.1 * noise / f64::sqrt(w);
+                    [x, z, w, y]
+                })
+                .collect(),
+        )
+        .expect("four columns");
+        let [x, z, w, y] = [0, 1, 2, 3].map(|column| values.column(column).to_vec());
+        let fit = fit_residual_cascade(&[&x, &z], &y, &w, &[1.0, 1.0], 2.0).expect("fit");
+        let data = table(&["x", "z", "w", "y"], values);
+        let mut payload = assemble_residual_cascade_payload(
+            "y ~ duchon(x, z)".to_string(),
+            vec!["x".to_string(), "z".to_string()],
+            &fit,
+            data.schema.clone(),
+            data.headers.clone(),
+            data.feature_ranges(),
+        )
+        .expect("payload");
+        payload.weight_column = Some("w".to_string());
+        let model = FittedModel::from_payload(payload);
+
+        let rows = table(&["x", "z", "w"], array![[0.3, 0.6, 1.0], [0.3, 0.6, 9.0]]);
+        let spec = generative_spec_for_saved_model(&model, &rows).expect("the cascade's law");
+        let mean = fit.predict(&[0.3, 0.6]).expect("the fitted surface").0;
         let NoiseModel::Gaussian { sigma } = spec.noise else {
-            panic!("weighted Gaussian scan must expose Gaussian observation noise");
+            panic!("a Gaussian cascade has Gaussian noise");
         };
-        assert_eq!(sigma[0].to_bits(), fit.sigma2.sqrt().to_bits());
-        assert_eq!(sigma[1].to_bits(), (fit.sigma2.sqrt() / 3.0).to_bits());
-        let unweighted = table(&["y", "x"], array![[0.0, 0.15]]);
+        for (found, wanted) in [
+            (spec.mean[0], mean),
+            (spec.mean[1], mean),
+            (sigma[0], fit.sigma2.sqrt()),
+            (sigma[1], fit.sigma2.sqrt() / 3.0),
+        ] {
+            assert!((found - wanted).abs() <= 1e-10 * wanted.abs(), "{found} against {wanted}");
+        }
+        let unweighted = table(&["x", "z"], array![[0.3, 0.6]]);
         assert!(generative_spec_for_saved_model(&model, &unweighted).is_err());
     }
 }

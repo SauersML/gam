@@ -85,9 +85,9 @@ pub fn saved_alo_input(
     model: &FittedModel,
     table: &EncodedDataset,
 ) -> Result<SavedModelAloInput, String> {
-    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+    if model.residual_cascade.is_some() {
         return Err(
-            "the saved state of an exact smoother has no coefficient-space penalized Hessian to \
+            "the saved state of a residual cascade has no coefficient-space penalized Hessian to \
              replay"
                 .to_string(),
         );

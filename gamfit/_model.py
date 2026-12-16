@@ -1103,7 +1103,7 @@ class Model:
         linear predictor. Available conditional, smoothing-corrected, and
         frequentist covariances are returned separately in the same frame, and
         ``matrix @ covariance @ matrix.T`` includes all cross-block terms.
-        Scan-routed and coupled multi-surface models have no finite
+        Coupled multi-surface models have no finite
         single-frame affine representation and are rejected explicitly.
         """
         rows, _ = self._table(data)

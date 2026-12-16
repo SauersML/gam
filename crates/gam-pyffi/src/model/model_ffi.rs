@@ -4,7 +4,6 @@ use survival_prediction::survival_surfaces_into_py;
 
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_summary,
-    scan_introspection, scan_smooth_label,
 };
 use gam::families::inference::summary_text::render_summary_text;
 

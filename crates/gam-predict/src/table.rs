@@ -26,6 +26,7 @@ use gam_models::survival::predict::{
 };
 use gam_problem::LinkFunction;
 use gam_solve::model_types::UnifiedFitResult;
+use gam_solve::residual_cascade::ResidualCascadeFit;
 use ndarray::{Array1, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::collections::HashMap;
@@ -155,12 +156,6 @@ pub fn predict_table(
         .filter(|_| options.observation_interval)
         .map(|column| resolve_weight_column(table, &col_map, Some(column)))
         .transpose()?;
-    let feature = |name: &str| {
-        col_map
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("prediction data is missing the model's feature column '{name}'"))
-    };
     let rows = table.values.nrows();
     if model.predict_model_class() == PredictModelClass::Survival {
         let pass = SurvivalPass::new(model, table, &col_map, options)?;
@@ -170,38 +165,24 @@ pub fn predict_table(
         let chunk = chunk_rows(width).max(width);
         return in_row_chunks(rows, chunk, |rows| pass.predict(rows));
     }
-    if (model.spline_scan.is_some() || model.residual_cascade.is_some())
-        && options.offset_column.or(options.noise_offset_column).is_some()
-    {
-        return Err("an exact smoother is fitted without an offset and predicts without one".to_string());
-    }
-    if let Some((name, fit)) = model.saved_spline_scan().map_err(String::from)? {
-        let column = table.values.column(feature(name)?);
-        return exact_smoother_prediction(
-            rows,
-            |row| fit.predict(column[row]).map_err(|error| error.to_string()),
-            fit.residual_degrees_of_freedom(),
-            fit.sigma2,
-            weights.as_ref(),
-            options,
-        );
-    }
     if let Some((names, fit)) = model.saved_residual_cascade().map_err(String::from)? {
+        if options.offset_column.or(options.noise_offset_column).is_some() {
+            return Err(
+                "a residual cascade is fitted without an offset and predicts without one".to_string(),
+            );
+        }
         let columns = names
             .iter()
-            .map(|name| feature(name))
+            .map(|name| {
+                col_map.get(name).copied().ok_or_else(|| {
+                    format!("prediction data is missing the model's feature column '{name}'")
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        return exact_smoother_prediction(
-            rows,
-            |row| {
-                let point: Vec<f64> = columns.iter().map(|&j| table.values[[row, j]]).collect();
-                fit.predict(&point).map_err(|error| error.to_string())
-            },
-            fit.residual_degrees_of_freedom(),
-            fit.sigma2,
-            weights.as_ref(),
-            options,
-        );
+        let point = |row: usize| -> Vec<f64> {
+            columns.iter().map(|&j| table.values[[row, j]]).collect()
+        };
+        return residual_cascade_prediction(fit, rows, point, weights.as_ref(), options);
     }
 
     let fit = saved_fit_result(model)?;
@@ -491,14 +472,13 @@ impl RowPass<'_> {
     }
 }
 
-/// Predicts from a smoother that carries its exact Gaussian posterior under an identity link:
-/// `moments(row)` is the posterior mean and variance of the smooth at the row. `σ̂²` is profiled, so
-/// both bands are Student-t on the restricted degrees of freedom, and a fresh response adds `σ̂²/wᵢ`.
-fn exact_smoother_prediction(
+/// Predicts from a residual cascade, which carries its exact Gaussian posterior under an identity
+/// link, at the coordinates `point(row)`. `σ̂²` is profiled, so both bands are Student-t on the
+/// restricted degrees of freedom, and a fresh response adds `σ̂²/wᵢ`.
+fn residual_cascade_prediction(
+    fit: &ResidualCascadeFit,
     rows: usize,
-    moments: impl Fn(usize) -> Result<(f64, f64), String> + Sync,
-    degrees_of_freedom: f64,
-    sigma2: f64,
+    point: impl Fn(usize) -> Vec<f64> + Sync,
     weights: Option<&Array1<f64>>,
     options: &PredictOptions<'_>,
 ) -> Result<Prediction, String> {
@@ -506,7 +486,7 @@ fn exact_smoother_prediction(
         && options.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected)
     {
         return Err(
-            "an exact smoother's posterior variance is conditional on its profiled smoothing \
+            "a residual cascade's posterior variance is conditional on its profiled smoothing \
              parameter, and no smoothing-corrected one exists for it (gam#2296): ask for the \
              conditional covariance"
                 .to_string(),
@@ -515,8 +495,9 @@ fn exact_smoother_prediction(
     let (mean, variance): (Vec<f64>, Vec<f64>) = (0..rows)
         .into_par_iter()
         .map(|row| {
-            let (mean, variance) =
-                moments(row).map_err(|error| format!("prediction failed at row {row}: {error}"))?;
+            let (mean, variance) = fit
+                .predict(&point(row))
+                .map_err(|error| format!("prediction failed at row {row}: {error}"))?;
             Ok((mean, variance.max(0.0)))
         })
         .collect::<Result<Vec<_>, String>>()?
@@ -524,6 +505,7 @@ fn exact_smoother_prediction(
         .unzip();
     let mut columns = Vec::new();
     if let Some(level) = options.level {
+        let degrees_of_freedom = fit.residual_degrees_of_freedom();
         let multiplier = IntervalReference::StudentT { degrees_of_freedom }
             .central_multiplier(level)
             .map_err(|error| error.to_string())?;
@@ -541,7 +523,7 @@ fn exact_smoother_prediction(
             ("posterior_mean_upper", end(1.0, &none)),
         ]);
         if options.observation_interval {
-            let noise = |row: usize| sigma2 / weights.map_or(1.0, |weights| weights[row]);
+            let noise = |row: usize| fit.sigma2 / weights.map_or(1.0, |weights| weights[row]);
             columns.extend([
                 ("observation_lower", end(-1.0, &noise)),
                 ("observation_upper", end(1.0, &noise)),

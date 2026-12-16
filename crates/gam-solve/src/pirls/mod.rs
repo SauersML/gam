@@ -96,7 +96,7 @@ use edf::{
 };
 
 pub(crate) use penalty::PirlsPenalty;
-use penalty::{WorkingCoordinateDesign, WorkingReparamTransform};
+use penalty::WorkingReparamTransform;
 
 use pls_solver::solve_penalized_least_squares_implicit;
 

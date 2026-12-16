@@ -39,7 +39,8 @@ fn augmented_root_represents_working_system(
 
 pub(crate) struct GamWorkingModel<'a> {
     pub(crate) x_original: DesignMatrix,
-    pub(crate) coordinate_design: WorkingCoordinateDesign,
+    /// `Qs` when the iteration runs in the penalty's coordinates, nothing when in the design's.
+    pub(crate) transform: Option<WorkingReparamTransform>,
     pub(crate) offset: Array1<f64>,
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) priorweights: ArrayView1<'a, f64>,
@@ -155,7 +156,6 @@ pub(crate) struct GamWorkingModel<'a> {
 
 pub(crate) struct GamModelFinalState {
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) coordinate_frame: PirlsCoordinateFrame,
     pub(crate) finalmu: Array1<f64>,
     pub(crate) finalweights: Array1<f64>,
     pub(crate) scoreweights: Array1<f64>,
@@ -262,42 +262,29 @@ impl<'a> GamWorkingModel<'a> {
 
     pub(crate) fn new(
         x_original: DesignMatrix,
-        coordinate_frame: PirlsCoordinateFrame,
         offset: ArrayView1<f64>,
         y: ArrayView1<'a, f64>,
         priorweights: ArrayView1<'a, f64>,
         penalty: PirlsPenalty,
-        workspace: PirlsWorkspace,
         likelihood: GlmLikelihoodSpec,
         link_kind: InverseLink,
         firth_bias_reduction: bool,
         transform: Option<WorkingReparamTransform>,
         glm_first_step_gram: Option<Array2<f64>>,
     ) -> Self {
-        let coordinate_design = match coordinate_frame {
-            PirlsCoordinateFrame::OriginalSparseNative => {
-                WorkingCoordinateDesign::OriginalSparseNative
-            }
-            PirlsCoordinateFrame::TransformedQs => WorkingCoordinateDesign::TransformedImplicit {
-                transform: transform.expect("the TransformedQs frame comes with its transform"),
-            },
-        };
-        let PirlsPenalty::Dense { s_transformed, .. } = &penalty;
-        let sparse_penalty = matches!(
-            coordinate_design,
-            WorkingCoordinateDesign::OriginalSparseNative
-        )
-        .then(|| dense_to_sparse_symmetric_upper(s_transformed));
+        let sparse_penalty = transform
+            .is_none()
+            .then(|| dense_to_sparse_symmetric_upper(&penalty.gram));
         let n = x_original.nrows();
         let stiff_penalty = penalty.requires_root_solve();
         GamWorkingModel {
             x_original,
-            coordinate_design,
+            transform,
             offset: offset.to_owned(),
             y,
             priorweights,
             penalty,
-            workspace,
+            workspace: PirlsWorkspace::default(),
             likelihood,
             link_kind,
             firth_bias_reduction,
@@ -353,11 +340,9 @@ impl<'a> GamWorkingModel<'a> {
             )
         };
         // The factor lives in the basis of the inner objective.
-        let factor = Arc::new(match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                build(&fast_ab(x_original, &transform.materialize_dense()))?
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => build(x_original)?,
+        let factor = Arc::new(match &self.transform {
+            Some(transform) => build(&fast_ab(x_original, &transform.0))?,
+            None => build(x_original)?,
         });
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
@@ -388,13 +373,12 @@ impl<'a> GamWorkingModel<'a> {
             out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
             return Ok(());
         }
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit {
-                transform: WorkingReparamTransform::Dense(qs),
-            } => self.x_original.row_chunk_matmul_into(rows, qs.view(), out),
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.row_chunk_into(rows, out)
+        match &self.transform {
+            Some(transform) => {
+                self.x_original
+                    .row_chunk_matmul_into(rows, transform.0.view(), out)
             }
+            None => self.x_original.row_chunk_into(rows, out),
         }
         .map_err(|error| {
             EstimationError::InvalidInput(format!(
@@ -494,7 +478,7 @@ impl<'a> GamWorkingModel<'a> {
             for i in start.max(n)..end.min(penalty_end) {
                 let mut row = block.row_mut(i - start);
                 row.slice_mut(ndarray::s![..p])
-                    .assign(&self.penalty.root().row(i - n));
+                    .assign(&self.penalty.root.row(i - n));
                 row[p] = penalty_residual[i - n];
             }
             for i in start.max(penalty_end)..end {
@@ -530,7 +514,6 @@ impl<'a> GamWorkingModel<'a> {
     /// See response.md Section 3 for the mathematical justification.
     pub(crate) fn into_final_state(self) -> GamModelFinalState {
         let GamWorkingModel {
-            coordinate_design,
             lastmu,
             lastweights,
             lastz,
@@ -545,17 +528,8 @@ impl<'a> GamWorkingModel<'a> {
             last_rows,
             ..
         } = self;
-        let coordinate_frame = match coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                PirlsCoordinateFrame::OriginalSparseNative
-            }
-            WorkingCoordinateDesign::TransformedImplicit { .. } => {
-                PirlsCoordinateFrame::TransformedQs
-            }
-        };
         GamModelFinalState {
             likelihood: self.likelihood.clone(),
-            coordinate_frame,
             finalmu: lastmu,
             finalweights: lasthessian_weights,
             scoreweights: lastweights,
@@ -572,8 +546,8 @@ impl<'a> GamWorkingModel<'a> {
     /// Compute X_transformed * β into a pre-allocated buffer, avoiding
     /// per-iteration allocation in the dense case.
     pub(crate) fn transformed_matvec_into(&self, beta: &Coefficients, out: &mut Array1<f64>) {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
+        match &self.transform {
+            Some(transform) => {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
                 let beta_orig = transform.apply(beta.as_ref());
@@ -583,28 +557,22 @@ impl<'a> GamWorkingModel<'a> {
                     out.assign(&self.x_original.apply(&beta_orig));
                 }
             }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                out.assign(&self.x_original.matrixvectormultiply(beta));
-            }
+            None => out.assign(&self.x_original.matrixvectormultiply(beta)),
         }
     }
 
     pub(crate) fn transformed_transpose_matvec(&self, vec: &Array1<f64>) -> Array1<f64> {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.transpose_vector_multiply(vec)
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                let xtv = self.x_original.transpose_vector_multiply(vec);
-                transform.apply_transpose(&xtv)
-            }
+        let xtv = self.x_original.transpose_vector_multiply(vec);
+        match &self.transform {
+            Some(transform) => transform.apply_transpose(&xtv),
+            None => xtv,
         }
     }
 
-    /// Compute X^T W X via the shared dense assembly path.
+    /// Compute X^T W X via the shared dense assembly path, which keeps the sign of
+    /// observed-information weights.
     /// Falls back to the scalar loop for sparse matrices.
     pub(crate) fn compute_xtwx_blas(
-        workspace: &mut PirlsWorkspace,
         design: &DesignMatrix,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
@@ -612,71 +580,9 @@ impl<'a> GamWorkingModel<'a> {
             // Only the materialized arm can use the shared dense assembly path.
             // Lazy operator-backed dense designs (TPS/Matern at large scale)
             // cannot be densified; fall through to the operator XᵀWX path.
-            DesignMatrix::Dense(x) if x.is_materialized_dense() => {
-                let p = x.ncols();
-                let x_dense = x.to_dense_arc();
-                if gam_gpu::cuda_selected()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-                {
-                    // #1412: keep the n×p design `X` device-resident across the
-                    // inner P-IRLS iterates. The Gram is rebuilt once per
-                    // Newton/LM iterate with the SAME `X` (only `w` moves), so
-                    // re-uploading the full `X` on every iterate starves the
-                    // device on H2D staging. Cache the resident `X` keyed on its
-                    // host data pointer + shape: the first iterate uploads `X`,
-                    // every later iterate crosses only `w` (n doubles) H2D and
-                    // the p×p Gram D2H. The resident `gram` is bit-identical to
-                    // the per-call `weighted_crossprod_gpu` on the same device
-                    // (same column-major `X`, same `cublasDdgmm` row-scale, same
-                    // `gemm` reduction order). If residency declines (CUDA
-                    // unavailable / below the GPU Gram threshold / upload
-                    // failure) keep the per-call path.
-                    //
-                    // The key is a VALUE identity of `X` (gam#2515): the host
-                    // pointer alone would let a same-shaped design that reuses
-                    // a freed allocation read the previous design's resident
-                    // Gram. The fingerprint pass is `O(n·p)` against the
-                    // `O(n·p²)` product it gates.
-                    let key = (
-                        gam_linalg::matrix::array2_bits_fingerprint(&x_dense) as usize,
-                        x_dense.nrows(),
-                        p,
-                    );
-                    let cache_hit = matches!(
-                        &workspace.resident_design_gram,
-                        Some((k0, k1, k2, _)) if (*k0, *k1, *k2) == key
-                    );
-                    if !cache_hit {
-                        workspace.resident_design_gram =
-                            gam_gpu::linalg_dispatch::ResidentDesignGram::try_new(x_dense.view())
-                                .map(|g| (key.0, key.1, key.2, g));
-                    }
-                    if let Some((_, _, _, gram)) = workspace.resident_design_gram.as_ref() {
-                        if let Some(h) = gram.gram(weights.view()) {
-                            return Ok(h);
-                        }
-                    }
-                    return crate::gpu::pirls_gpu::weighted_crossprod_gpu(
-                        x_dense.view(),
-                        weights.view(),
-                    )
-                    .map_err(EstimationError::InvalidInput);
-                }
-                gam_gpu::log_backend_inventory_once();
-                // DenseXtWX has no compiled vendor backend on this path; the
-                // workload-size predicate is computed only for diagnostic
-                // logging via the `decide` reason channel.
-                let gpu_decision = gam_gpu::decide(
-                    gam_gpu::GpuKernel::DenseXtWX,
-                    gam_gpu::GpuEligibility::BackendNotCompiled,
-                )
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                gpu_decision
-                    .require_supported()
-                    .map_err(EstimationError::InvalidInput)?;
-                gpu_decision.log();
-                Ok(crate::estimate::reml::assembly::xt_diag_x_dense(&x_dense, weights))
-            }
+            DesignMatrix::Dense(x) if x.is_materialized_dense() => Ok(
+                crate::estimate::reml::assembly::xt_diag_x_dense(&x.to_dense_arc(), weights),
+            ),
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the
             // signed-Gram API so the CSC / sparse-accumulator paths preserve
@@ -714,7 +620,7 @@ impl<'a> GamWorkingModel<'a> {
             gram,
             column_norms,
             score,
-            self.penalty.root(),
+            &self.penalty.root,
             &self.penalty.root_residual(beta.as_ref()),
         )
     }
@@ -740,15 +646,15 @@ impl<'a> GamWorkingModel<'a> {
             });
         let xtwx = match frozen {
             Some(xtwx) => xtwx,
-            None => Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?,
+            None => Self::compute_xtwx_blas(&self.x_original, weights)?,
         };
         let norms = self.keeps_state_root().then(|| gram_column_norms(&xtwx));
-        let (mut h, norms) = match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => (
+        let (mut h, norms) = match &self.transform {
+            Some(transform) => (
                 transform.conjugate_matrix(&xtwx),
                 norms.map(|norms| transform.column_norms(&norms)),
             ),
-            WorkingCoordinateDesign::OriginalSparseNative => (xtwx, norms),
+            None => (xtwx, norms),
         };
         let data_gram = norms.map(|norms| (h.clone(), norms));
         self.penalty.add_to_hessian(&mut h);

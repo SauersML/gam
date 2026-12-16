@@ -3710,7 +3710,7 @@ fn cli_error_carries_the_typed_advice_of_a_conditioning_refusal_and_none_for_bar
         },
     );
     let advice = err.advice().expect("a rank-deficiency refusal carries advice");
-    assert!(advice.contains("conditioning"), "{advice}");
+    assert!(advice.contains("constant"), "{advice}");
     assert!(advice.contains("[2]"), "{advice}");
     // A message with no typed identity is printed as it is, with no guessed
     // remediation — even when it happens to contain "dimension".
@@ -5463,45 +5463,38 @@ fn a_predicted_row_does_not_depend_on_its_chunk() {
     }
 }
 
-/// Both a dense fit and an exact scan calibrate a split-conformal band around the point they publish,
-/// scaled by each row's own weight.
+/// A split-conformal band lies around the published point, scaled by each row's own weight.
 #[test]
 fn a_split_conformal_band_prices_each_rows_weight() {
     let dir = tempdir().expect("tempdir");
-    for (formula, scan) in [
-        ("y ~ x + s(z)", false),
-        ("y ~ s(x, degree=3, penalty_order=2, double_penalty=false)", true),
-    ] {
-        let (model, table) = weighted_fit(dir.path(), formula, 400);
-        assert_eq!(model.spline_scan.is_some(), scan, "{formula}");
-        let options = gam_predict::PredictOptions {
-            level: Some(0.9),
-            ..Default::default()
-        };
-        let band = gam_predict::conformal_routes::split_conformal_prediction(
-            &model, &table, &table, &options,
-        )
-        .expect("split-conformal band");
-        let point = gam_predict::predict_table(&model, &table, &options).expect("point");
-        let column = |name: &str| band.column(name).expect("a published column").to_vec();
-        assert_eq!(point.column("posterior_mean"), band.column("posterior_mean"));
-        let (mean, lower, upper) = (
-            column("posterior_mean"),
-            column("posterior_mean_lower"),
-            column("posterior_mean_upper"),
-        );
-        // Neighbours differ in weight by 100 and hardly in the standard error of the mean.
-        for row in (0..400).step_by(2) {
-            let [light, heavy] = [row, row + 1].map(|row| upper[row] - lower[row]);
-            assert!(light > 3.0 * heavy, "{formula} row {row}: {light} against {heavy}");
-            assert!((upper[row] + lower[row] - 2.0 * mean[row]).abs() < 1e-9);
-        }
-        let y = table.values.column(table.column_map()["y"]);
-        let covered = (0..400)
-            .filter(|&row| lower[row] <= y[row] && y[row] <= upper[row])
-            .count();
-        assert!(covered >= 360, "{formula}: {covered} of the 400 calibration rows are covered");
+    let (model, table) = weighted_fit(dir.path(), "y ~ x + s(z)", 400);
+    let options = gam_predict::PredictOptions {
+        level: Some(0.9),
+        ..Default::default()
+    };
+    let band = gam_predict::conformal_routes::split_conformal_prediction(
+        &model, &table, &table, &options,
+    )
+    .expect("split-conformal band");
+    let point = gam_predict::predict_table(&model, &table, &options).expect("point");
+    let column = |name: &str| band.column(name).expect("a published column").to_vec();
+    assert_eq!(point.column("posterior_mean"), band.column("posterior_mean"));
+    let (mean, lower, upper) = (
+        column("posterior_mean"),
+        column("posterior_mean_lower"),
+        column("posterior_mean_upper"),
+    );
+    // Neighbours differ in weight by 100 and hardly in the standard error of the mean.
+    for row in (0..400).step_by(2) {
+        let [light, heavy] = [row, row + 1].map(|row| upper[row] - lower[row]);
+        assert!(light > 3.0 * heavy, "row {row}: {light} against {heavy}");
+        assert!((upper[row] + lower[row] - 2.0 * mean[row]).abs() < 1e-9);
     }
+    let y = table.values.column(table.column_map()["y"]);
+    let covered = (0..400)
+        .filter(|&row| lower[row] <= y[row] && y[row] <= upper[row])
+        .count();
+    assert!(covered >= 360, "{covered} of the 400 calibration rows are covered");
 }
 
 #[test]

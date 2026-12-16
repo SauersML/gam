@@ -195,7 +195,7 @@ class Summary:
         smooth's covariates which its realized basis cannot represent. See
         :meth:`gamfit.Model.basis_check` for the construction and its limits.
         Empty when the fit recorded none.
-    convergence : dict or None
+    convergence : dict
         How the optimization that produced this fit terminated, read from the
         certificate the fit carries rather than recomputed.
 
@@ -222,8 +222,7 @@ class Summary:
         ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd`` and
         ``lambdas_railed``. The projected norm and the bound are in the same
         gauge, so a caller can impose a tolerance of their own without reading a
-        log. ``None`` for routes that certify no optimizer (the O(n) spline
-        scan).
+        log.
     notes : list of str
         The notes the fit recorded, as in :attr:`gamfit.Model.notes`:
         advisories (the model differs from the literal request, also raised as

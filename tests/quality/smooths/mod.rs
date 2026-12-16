@@ -1,4 +1,3 @@
-mod quality_spline_scan_vs_mgcv;
 mod quality_vs_flexsurv_rp_spline;
 mod quality_vs_inla_smooth_posterior_sd_credible_interval;
 mod quality_vs_lifelines_smooth_tensor_baseline;

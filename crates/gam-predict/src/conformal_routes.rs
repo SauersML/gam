@@ -164,18 +164,6 @@ pub fn full_conformal_prediction(
     options: &PredictOptions<'_>,
 ) -> Result<Prediction, FullConformalError> {
     let level = conformal_level(options).map_err(FullConformalError::Unsupported)?;
-    if model
-        .saved_spline_scan()
-        .map_err(|err| err.to_string())?
-        .is_some()
-    {
-        return Err(FullConformalError::Unsupported(
-            "exact full-conformal intervals require a penalised-spline (B-spline) model; \
-             this model was fit by the exact O(n) state-space scan. Refit with \
-             double_penalty=true to obtain the standard model that carries the frozen penalty."
-                .to_string(),
-        ));
-    }
     if let Some(weight_column) = model.weight_column.as_ref() {
         return Err(FullConformalError::PriorWeights {
             weight_column: weight_column.clone(),
@@ -409,14 +397,9 @@ fn fresh_response_law(
         .as_deref()
         .map(|column| resolve_weight_column(table, &table.column_map(), Some(column)))
         .transpose()?;
-    let scan = model.saved_spline_scan().map_err(String::from)?;
-    let cascade = model.saved_residual_cascade().map_err(String::from)?;
-    let smoother_variance = scan
-        .map(|(_, fit)| fit.sigma2)
-        .or_else(|| cascade.map(|(_, fit)| fit.sigma2));
-    let scale = match smoother_variance {
-        Some(sigma2) => Array1::from_shape_fn(mean.len(), |row| {
-            let noise = sigma2 / weights.as_ref().map_or(1.0, |weights| weights[row]);
+    let scale = match model.saved_residual_cascade().map_err(String::from)? {
+        Some((_, cascade)) => Array1::from_shape_fn(mean.len(), |row| {
+            let noise = cascade.sigma2 / weights.as_ref().map_or(1.0, |weights| weights[row]);
             (standard_error[row].powi(2) + noise).sqrt()
         }),
         None => {

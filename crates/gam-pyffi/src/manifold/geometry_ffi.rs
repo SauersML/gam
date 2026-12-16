@@ -291,7 +291,7 @@ fn predict_encoded_table_impl(
 /// and that column.
 ///
 /// Raises `FormulaError` for ineligible models (prior weights — pointing to split
-/// conformal with `calibration=` — unsupported family, scan-routed, …) and
+/// conformal with `calibration=` — unsupported family, …) and
 /// `DataError` for a numerical failure.
 #[pyfunction(signature = (model, rows, training_rows, conformal_level=0.9))]
 fn predict_table_full_conformal(
