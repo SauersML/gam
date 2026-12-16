@@ -2656,6 +2656,8 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// stack function, or declared `supplied` when a kernel builder has already
 /// evaluated the stack at the composition point (the compose's five scalar
 /// entries are the stack; nothing is called and the point is not inspected).
+/// An entry supplied as the literal `0.0` or `1.0` costs nothing: the terms it
+/// cancels are not emitted.
 /// Both direct backends consume the same symbolic SSA lowering,
 /// compute each nonzero gradient and packed Hessian component once, and scatter
 /// Hessian symmetry only at the output seam.
@@ -2671,6 +2673,12 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// `s·f'` once and reads `f''` as it is, as a hand kernel that knows the sign
 /// writes it. The generic and directional surfaces need no such knowledge
 /// (`s·s` is exactly one in floating point), so every surface still agrees.
+///
+/// `information(leaf, q, ...)` returns the expected information `f(q)·q_a·q_b`
+/// whose weight's stack `(f, f′, …)` is the leaf's. It is not the Hessian of a
+/// scalar, so it has no value, no gradient and no generic surface: `order2`
+/// carries the matrix, and the contracted surfaces its directional derivatives.
+/// It needs more than two primaries; `row_atom!` writes the smaller rows.
 #[proc_macro]
 pub fn row_program(input: TokenStream) -> TokenStream {
     match row_program::expand(parse_macro_input!(input as row_program::Input)) {

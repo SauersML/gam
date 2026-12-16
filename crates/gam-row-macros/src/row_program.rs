@@ -53,6 +53,22 @@ impl Leaf {
         }
     }
 
+    /// The first six entries of the stack named `stack`, as the chain rule
+    /// reads them. An entry supplied as the literal zero or one is that literal,
+    /// so the terms it cancels are never emitted: LLVM may not drop `0.0 * x`.
+    fn stack_entries(&self, stack: &str, arguments: &[String]) -> Vec<String> {
+        (0..6)
+            .map(|entry| match (&self.kind, arguments.get(entry)) {
+                (LeafKind::Supplied, Some(argument))
+                    if symbolic_is_zero(argument) || symbolic_is_one(argument) =>
+                {
+                    argument.clone()
+                }
+                _ => format!("{stack}[{entry}]"),
+            })
+            .collect()
+    }
+
     fn rust_application_source_at_order(
         &self,
         point: &str,
@@ -402,6 +418,9 @@ enum ProgramExpr {
         leaf: usize,
         value: Ident,
         arguments: Vec<Expr>,
+        /// `information(leaf, x, ...)` rather than `compose(leaf, x, ...)`: the
+        /// leaf's stack `(f, f′, …)` weights the outer product `f(x)·x_a·x_b`.
+        information: bool,
     },
 }
 
@@ -540,7 +559,7 @@ fn parse_program_expr(
                         Ok(ProgramExpr::Mul(Box::new(left), Box::new(right)))
                     }
                 }
-                "compose" if arguments.len() >= 2 => {
+                "compose" | "information" if arguments.len() >= 2 => {
                     let Expr::Path(leaf_path) = arguments[0] else {
                         return Err(syn::Error::new_spanned(
                             arguments[0],
@@ -579,6 +598,7 @@ fn parse_program_expr(
                         leaf,
                         value,
                         arguments: scalar_arguments,
+                        information: operation == "information",
                     })
                 }
                 _ => Err(syn::Error::new_spanned(
@@ -626,6 +646,7 @@ fn rust_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStream2 {
             leaf,
             value,
             arguments,
+            ..
         } => {
             let value_ident = value;
             let stack = leaves[*leaf].rust_application(quote!(value.value()), arguments);
@@ -675,6 +696,7 @@ fn rust_runtime_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenSt
             leaf,
             value,
             arguments,
+            ..
         } => {
             let value_ident = value;
             let stack = leaves[*leaf].rust_application(quote!(value.value()), arguments);
@@ -717,6 +739,7 @@ fn rust_scalar_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStr
             leaf,
             value,
             arguments,
+            ..
         } => {
             let stack = leaves[*leaf].rust_application(quote!(#value), arguments);
             quote!(#stack[0])
@@ -748,22 +771,36 @@ fn primary_parameters(primaries: &[Ident], body: &TokenStream2) -> Vec<Ident> {
 }
 
 /// A supplied stack composes its five or six entries; a builder leaf takes
-/// whatever scalar arguments its function declares.
-fn validate_supplied_stacks(expression: &ProgramExpr, leaves: &[Leaf]) -> Result<()> {
+/// whatever scalar arguments its function declares. An information is no
+/// scalar's Hessian, so only the lowerings that keep its factors apart have it.
+fn validate_compositions(
+    expression: &ProgramExpr,
+    leaves: &[Leaf],
+    has_information_surfaces: bool,
+) -> Result<()> {
     match expression {
         ProgramExpr::Path(..) | ProgramExpr::Zero => Ok(()),
         ProgramExpr::Neg(value)
         | ProgramExpr::Scale(value, ..)
-        | ProgramExpr::AddConstant(value, ..) => validate_supplied_stacks(value, leaves),
+        | ProgramExpr::AddConstant(value, ..) => {
+            validate_compositions(value, leaves, has_information_surfaces)
+        }
         ProgramExpr::Add(left, right) | ProgramExpr::Mul(left, right) => {
-            validate_supplied_stacks(left, leaves)?;
-            validate_supplied_stacks(right, leaves)
+            validate_compositions(left, leaves, has_information_surfaces)?;
+            validate_compositions(right, leaves, has_information_surfaces)
         }
         ProgramExpr::Compose {
             leaf,
             value,
             arguments,
+            information,
         } => {
+            if *information && !has_information_surfaces {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "`information` needs more than two primaries and emits only `order2`, `third`, `fourth`, `fifth_contracted`, and `cuda`",
+                ));
+            }
             if matches!(leaves[*leaf].kind, LeafKind::Supplied) && !matches!(arguments.len(), 5 | 6)
             {
                 return Err(syn::Error::new_spanned(
@@ -1012,6 +1049,7 @@ struct SymbolicJet {
 
 #[derive(Clone)]
 struct SymbolicSupport {
+    value: bool,
     gradient: Vec<bool>,
     hessian: Vec<bool>,
 }
@@ -1019,12 +1057,14 @@ struct SymbolicSupport {
 impl SymbolicSupport {
     fn empty(dimension: usize) -> Self {
         Self {
+            value: false,
             gradient: vec![false; dimension],
             hessian: vec![false; dimension * dimension],
         }
     }
 
     fn include(&mut self, jet: &SymbolicJet) {
+        self.value |= !symbolic_is_zero(&jet.value);
         for (present, component) in self.gradient.iter_mut().zip(&jet.gradient) {
             *present |= component.is_some();
         }
@@ -1064,7 +1104,9 @@ impl SymbolicJet {
 
     fn reference(name: &str, support: &SymbolicSupport, dimension: usize) -> Self {
         let mut out = Self::zero(dimension);
-        out.value = format!("{name}_v");
+        if support.value {
+            out.value = format!("{name}_v");
+        }
         for axis in 0..dimension {
             if support.gradient[axis] {
                 out.gradient[axis] = Some(format!("{name}_g{axis}"));
@@ -1140,7 +1182,7 @@ fn symbolic_add_component(left: &Option<String>, right: &Option<String>) -> Opti
 
 fn symbolic_multiply_component(left: &Option<String>, right: &Option<String>) -> Option<String> {
     match (left, right) {
-        (Some(left), Some(right)) => Some(symbolic_multiply(left, right)),
+        (Some(left), Some(right)) => symbolic_scale_component(&Some(left.clone()), right),
         _ => None,
     }
 }
@@ -1149,6 +1191,7 @@ fn symbolic_scale_component(component: &Option<String>, scalar: &str) -> Option<
     component
         .as_ref()
         .map(|component| symbolic_multiply(component, scalar))
+        .filter(|product| !symbolic_is_zero(product))
 }
 
 fn symbolic_add_jets(left: SymbolicJet, right: SymbolicJet) -> SymbolicJet {
@@ -1234,28 +1277,41 @@ fn symbolic_scale_jet(value: SymbolicJet, scalar: &str) -> SymbolicJet {
     }
 }
 
-fn symbolic_compose_jet(input: SymbolicJet, stack: &str, offset: usize) -> SymbolicJet {
-    let first = format!("{stack}[{}]", offset + 1);
-    let second = format!("{stack}[{}]", offset + 2);
+fn symbolic_compose_jet(input: SymbolicJet, stack: &[String], offset: usize) -> SymbolicJet {
+    let (value, first, second) = (&stack[offset], &stack[offset + 1], &stack[offset + 2]);
     let dimension = input.gradient.len();
     let mut gradient = vec![None; dimension];
     let mut hessian = vec![None; dimension * dimension];
     for axis in 0..dimension {
-        gradient[axis] = symbolic_scale_component(&input.gradient[axis], &first);
+        gradient[axis] = symbolic_scale_component(&input.gradient[axis], first);
         for other in axis..dimension {
             let index = axis * dimension + other;
-            let inherited = symbolic_scale_component(&input.hessian[index], &first);
-            let curvature =
-                symbolic_multiply_component(&input.gradient[axis], &input.gradient[other])
-                    .map(|component| symbolic_multiply(&second, &component));
+            let inherited = symbolic_scale_component(&input.hessian[index], first);
+            let curvature = symbolic_multiply_component(
+                &Some(second.clone()),
+                &symbolic_multiply_component(&input.gradient[axis], &input.gradient[other]),
+            );
             hessian[index] = symbolic_add_component(&inherited, &curvature);
         }
     }
     SymbolicJet {
-        value: format!("{stack}[{offset}]"),
+        value: value.clone(),
         gradient,
         hessian,
     }
+}
+
+/// `left_a · right_b` as the Hessian channel, the only one an information has.
+fn symbolic_outer_product(left: SymbolicJet, right: SymbolicJet) -> SymbolicJet {
+    let dimension = left.gradient.len();
+    let mut product = SymbolicJet::zero(dimension);
+    for axis in 0..dimension {
+        for other in axis..dimension {
+            product.hessian[axis * dimension + other] =
+                symbolic_multiply_component(&left.gradient[axis], &right.gradient[other]);
+        }
+    }
+    product
 }
 
 /// A local that is exactly a scalar multiple (or the negation) of another
@@ -1355,6 +1411,7 @@ fn symbolic_expression(
             leaf,
             value,
             arguments,
+            information,
         } => {
             let input = bindings.get(&value.to_string()).cloned().ok_or_else(|| {
                 syn::Error::new_spanned(value, "symbolic compose input is not defined")
@@ -1383,8 +1440,10 @@ fn symbolic_expression(
 
             // A scaled composition point: the scalar goes into the outer
             // stack once, and the chain rule reads the unscaled binding.
+            let entries = leaves[*leaf].stack_entries(&stack, &leaf_arguments);
             let (input, first, second) = match aliases
                 .get(&value.to_string())
+                .filter(|_| !*information)
                 .and_then(|alias| bindings.get(&alias.inner).map(|inner| (alias, inner)))
             {
                 Some((alias, inner)) => {
@@ -1399,22 +1458,19 @@ fn symbolic_expression(
                             };
                             let scalar = symbolic_scalar(scalar, constants, target)?;
                             (
-                                symbolic_multiply(&format!("{stack}[1]"), &scalar),
+                                symbolic_multiply(&entries[1], &scalar),
                                 // A sign squares to one: `f''` is read as is.
                                 if is_sign {
-                                    format!("{stack}[2]")
+                                    entries[2].clone()
                                 } else {
                                     symbolic_multiply(
-                                        &symbolic_multiply(&format!("{stack}[2]"), &scalar),
+                                        &symbolic_multiply(&entries[2], &scalar),
                                         &scalar,
                                     )
                                 },
                             )
                         }
-                        None => (
-                            symbolic_negate(&format!("{stack}[1]")),
-                            format!("{stack}[2]"),
-                        ),
+                        None => (symbolic_negate(&entries[1]), entries[2].clone()),
                     };
                     match target {
                         SymbolicTarget::Rust => {
@@ -1428,7 +1484,9 @@ fn symbolic_expression(
                     }
                     (inner.clone(), first, second)
                 }
-                None => (input, format!("{stack}[1]"), format!("{stack}[2]")),
+                // The information's weight is its stack's value entry.
+                None if *information => (input, "0.0".to_string(), entries[0].clone()),
+                None => (input, entries[1].clone(), entries[2].clone()),
             };
             // The curvature term of the chain rule, `f''·g_a·g_b`, is emitted as
             // `(f''·g_a)·g_b` with `f''·g_a` hoisted ONCE per present axis, so a
@@ -1439,8 +1497,7 @@ fn symbolic_expression(
             // `second * g_a * g_b` per entry carries them all.
             let mut curvature_coefficient: Vec<Option<String>> = vec![None; dimension];
             for axis in 0..dimension {
-                if let Some(component) = &input.gradient[axis] {
-                    let product = symbolic_multiply(&second, component);
+                if let Some(product) = symbolic_scale_component(&input.gradient[axis], &second) {
                     let name = format!("{stack}_c{axis}");
                     match target {
                         SymbolicTarget::Rust => {
@@ -1468,7 +1525,11 @@ fn symbolic_expression(
                 }
             }
             Ok(SymbolicJet {
-                value: format!("{stack}[0]"),
+                value: if *information {
+                    "0.0".to_string()
+                } else {
+                    entries[0].clone()
+                },
                 gradient,
                 hessian,
             })
@@ -1586,6 +1647,19 @@ impl DirectionalJet {
         }
     }
 
+    fn map(self, channel: impl Fn(SymbolicJet) -> SymbolicJet) -> Self {
+        Self {
+            base: channel(self.base),
+            u: channel(self.u),
+            v: channel(self.v),
+            uv: channel(self.uv),
+            w: channel(self.w),
+            uw: channel(self.uw),
+            vw: channel(self.vw),
+            uvw: channel(self.uvw),
+        }
+    }
+
     fn support(&self) -> DirectionalSupport {
         let mut support = DirectionalSupport::empty(self.base.gradient.len());
         support.include(self);
@@ -1606,44 +1680,20 @@ fn directional_add(left: DirectionalJet, right: DirectionalJet) -> DirectionalJe
     }
 }
 
-fn directional_negate(value: DirectionalJet) -> DirectionalJet {
-    DirectionalJet {
-        base: symbolic_negate_jet(value.base),
-        u: symbolic_negate_jet(value.u),
-        v: symbolic_negate_jet(value.v),
-        uv: symbolic_negate_jet(value.uv),
-        w: symbolic_negate_jet(value.w),
-        uw: symbolic_negate_jet(value.uw),
-        vw: symbolic_negate_jet(value.vw),
-        uvw: symbolic_negate_jet(value.uvw),
-    }
-}
-
-fn directional_scale(value: DirectionalJet, scalar: &str) -> DirectionalJet {
-    DirectionalJet {
-        base: symbolic_scale_jet(value.base, scalar),
-        u: symbolic_scale_jet(value.u, scalar),
-        v: symbolic_scale_jet(value.v, scalar),
-        uv: symbolic_scale_jet(value.uv, scalar),
-        w: symbolic_scale_jet(value.w, scalar),
-        uw: symbolic_scale_jet(value.uw, scalar),
-        vw: symbolic_scale_jet(value.vw, scalar),
-        uvw: symbolic_scale_jet(value.uvw, scalar),
-    }
-}
-
 /// `left · right` channel by channel: the channel of a seed set `T` is the
-/// sum over every split `S ⊆ T` of `left_S · right_{T∖S}`.
+/// sum over every split `S ⊆ T` of `left_S · right_{T∖S}`, with `multiply` the
+/// product of two channels.
 fn directional_multiply(
     left: DirectionalJet,
     right: DirectionalJet,
     order: DirectionalOrder,
+    multiply: fn(SymbolicJet, SymbolicJet) -> SymbolicJet,
 ) -> DirectionalJet {
     let dimension = left.base.gradient.len();
-    let base = symbolic_multiply_jets(left.base.clone(), right.base.clone());
+    let base = multiply(left.base.clone(), right.base.clone());
     let u = symbolic_add_jets(
-        symbolic_multiply_jets(left.u.clone(), right.base.clone()),
-        symbolic_multiply_jets(left.base.clone(), right.u.clone()),
+        multiply(left.u.clone(), right.base.clone()),
+        multiply(left.base.clone(), right.u.clone()),
     );
     if !order.carries_v() {
         return DirectionalJet {
@@ -1653,17 +1703,17 @@ fn directional_multiply(
         };
     }
     let v = symbolic_add_jets(
-        symbolic_multiply_jets(left.v.clone(), right.base.clone()),
-        symbolic_multiply_jets(left.base.clone(), right.v.clone()),
+        multiply(left.v.clone(), right.base.clone()),
+        multiply(left.base.clone(), right.v.clone()),
     );
     let uv = symbolic_add_jets(
         symbolic_add_jets(
-            symbolic_multiply_jets(left.uv.clone(), right.base.clone()),
-            symbolic_multiply_jets(left.u.clone(), right.v.clone()),
+            multiply(left.uv.clone(), right.base.clone()),
+            multiply(left.u.clone(), right.v.clone()),
         ),
         symbolic_add_jets(
-            symbolic_multiply_jets(left.v.clone(), right.u.clone()),
-            symbolic_multiply_jets(left.base.clone(), right.uv.clone()),
+            multiply(left.v.clone(), right.u.clone()),
+            multiply(left.base.clone(), right.uv.clone()),
         ),
     );
     if !order.carries_w() {
@@ -1676,50 +1726,144 @@ fn directional_multiply(
         };
     }
     let w = symbolic_add_jets(
-        symbolic_multiply_jets(left.w.clone(), right.base.clone()),
-        symbolic_multiply_jets(left.base.clone(), right.w.clone()),
+        multiply(left.w.clone(), right.base.clone()),
+        multiply(left.base.clone(), right.w.clone()),
     );
     let uw = symbolic_add_jets(
         symbolic_add_jets(
-            symbolic_multiply_jets(left.uw.clone(), right.base.clone()),
-            symbolic_multiply_jets(left.u.clone(), right.w.clone()),
+            multiply(left.uw.clone(), right.base.clone()),
+            multiply(left.u.clone(), right.w.clone()),
         ),
         symbolic_add_jets(
-            symbolic_multiply_jets(left.w.clone(), right.u.clone()),
-            symbolic_multiply_jets(left.base.clone(), right.uw.clone()),
+            multiply(left.w.clone(), right.u.clone()),
+            multiply(left.base.clone(), right.uw.clone()),
         ),
     );
     let vw = symbolic_add_jets(
         symbolic_add_jets(
-            symbolic_multiply_jets(left.vw.clone(), right.base.clone()),
-            symbolic_multiply_jets(left.v.clone(), right.w.clone()),
+            multiply(left.vw.clone(), right.base.clone()),
+            multiply(left.v.clone(), right.w.clone()),
         ),
         symbolic_add_jets(
-            symbolic_multiply_jets(left.w.clone(), right.v.clone()),
-            symbolic_multiply_jets(left.base.clone(), right.vw.clone()),
+            multiply(left.w.clone(), right.v.clone()),
+            multiply(left.base.clone(), right.vw.clone()),
         ),
     );
     let uvw = symbolic_add_jets(
         symbolic_add_jets(
             symbolic_add_jets(
-                symbolic_multiply_jets(left.uvw, right.base.clone()),
-                symbolic_multiply_jets(left.uv, right.w),
+                multiply(left.uvw, right.base.clone()),
+                multiply(left.uv, right.w),
             ),
             symbolic_add_jets(
-                symbolic_multiply_jets(left.uw, right.v),
-                symbolic_multiply_jets(left.vw, right.u),
+                multiply(left.uw, right.v),
+                multiply(left.vw, right.u),
             ),
         ),
         symbolic_add_jets(
             symbolic_add_jets(
-                symbolic_multiply_jets(left.u, right.vw),
-                symbolic_multiply_jets(left.v, right.uw),
+                multiply(left.u, right.vw),
+                multiply(left.v, right.uw),
             ),
             symbolic_add_jets(
-                symbolic_multiply_jets(left.w, right.uv),
-                symbolic_multiply_jets(left.base, right.uvw),
+                multiply(left.w, right.uv),
+                multiply(left.base, right.uvw),
             ),
         ),
+    );
+    DirectionalJet {
+        base,
+        u,
+        v,
+        uv,
+        w,
+        uw,
+        vw,
+        uvw,
+    }
+}
+
+/// `f ∘ input`, with `stack` the derivatives `(f, f′, …)` at the input's value.
+fn directional_compose(
+    input: DirectionalJet,
+    stack: &[String],
+    order: DirectionalOrder,
+) -> DirectionalJet {
+    let dimension = input.base.gradient.len();
+    let base = symbolic_compose_jet(input.base.clone(), stack, 0);
+    let first = symbolic_compose_jet(input.base.clone(), stack, 1);
+    let u = symbolic_multiply_jets(first.clone(), input.u.clone());
+    if !order.carries_v() {
+        return DirectionalJet {
+            base,
+            u,
+            ..DirectionalJet::zero(dimension)
+        };
+    }
+    let v = symbolic_multiply_jets(first.clone(), input.v.clone());
+    let second = symbolic_compose_jet(input.base.clone(), stack, 2);
+    let uv = symbolic_add_jets(
+        symbolic_multiply_jets(
+            symbolic_multiply_jets(second.clone(), input.u.clone()),
+            input.v.clone(),
+        ),
+        symbolic_multiply_jets(first.clone(), input.uv.clone()),
+    );
+    if !order.carries_w() {
+        return DirectionalJet {
+            base,
+            u,
+            v,
+            uv,
+            ..DirectionalJet::zero(dimension)
+        };
+    }
+    // Faà di Bruno over the set partitions of each seed set: a block
+    // of `k` seeds reads that block's channel of the input, and a
+    // partition into `j` blocks reads the stack's `j`th derivative jet.
+    let third = symbolic_compose_jet(input.base, stack, 3);
+    let w = symbolic_multiply_jets(first.clone(), input.w.clone());
+    let uw = symbolic_add_jets(
+        symbolic_multiply_jets(
+            symbolic_multiply_jets(second.clone(), input.u.clone()),
+            input.w.clone(),
+        ),
+        symbolic_multiply_jets(first.clone(), input.uw.clone()),
+    );
+    let vw = symbolic_add_jets(
+        symbolic_multiply_jets(
+            symbolic_multiply_jets(second.clone(), input.v.clone()),
+            input.w.clone(),
+        ),
+        symbolic_multiply_jets(first.clone(), input.vw.clone()),
+    );
+    let uvw = symbolic_add_jets(
+        symbolic_add_jets(
+            symbolic_multiply_jets(
+                symbolic_multiply_jets(
+                    symbolic_multiply_jets(third, input.u.clone()),
+                    input.v.clone(),
+                ),
+                input.w.clone(),
+            ),
+            symbolic_add_jets(
+                symbolic_add_jets(
+                    symbolic_multiply_jets(
+                        symbolic_multiply_jets(second.clone(), input.u.clone()),
+                        input.vw,
+                    ),
+                    symbolic_multiply_jets(
+                        symbolic_multiply_jets(second.clone(), input.v.clone()),
+                        input.uw,
+                    ),
+                ),
+                symbolic_multiply_jets(
+                    symbolic_multiply_jets(second, input.w),
+                    input.uv,
+                ),
+            ),
+        ),
+        symbolic_multiply_jets(first, input.uvw),
     );
     DirectionalJet {
         base,
@@ -2326,6 +2470,7 @@ fn dense_taylor_expression(
             leaf,
             value,
             arguments,
+            ..
         } => {
             let input = bindings.get(&value.to_string()).cloned().ok_or_else(|| {
                 syn::Error::new_spanned(value, "dense compose input is not defined")
@@ -2391,7 +2536,7 @@ fn directional_expression(
         }),
         ProgramExpr::Zero => Ok(DirectionalJet::zero(dimension)),
         ProgramExpr::Neg(value) => {
-            let value = directional_negate(child(value)?);
+            let value = child(value)?.map(symbolic_negate_jet);
             Ok(materialize_directional(
                 value,
                 owner,
@@ -2403,7 +2548,7 @@ fn directional_expression(
         ProgramExpr::Scale(value, scalar) => {
             let value = child(value)?;
             let scalar = symbolic_scalar(scalar, constants, SymbolicTarget::Rust)?;
-            let value = directional_scale(value, &scalar);
+            let value = value.map(|channel| symbolic_scale_jet(channel, &scalar));
             Ok(materialize_directional(
                 value,
                 owner,
@@ -2441,7 +2586,7 @@ fn directional_expression(
         ProgramExpr::Mul(left, right) => {
             let left = child(left)?;
             let right = child(right)?;
-            let value = directional_multiply(left, right, order);
+            let value = directional_multiply(left, right, order, symbolic_multiply_jets);
             Ok(materialize_directional(
                 value,
                 owner,
@@ -2454,13 +2599,14 @@ fn directional_expression(
             leaf,
             value,
             arguments,
+            information,
         } => {
             let input = bindings.get(&value.to_string()).cloned().ok_or_else(|| {
                 syn::Error::new_spanned(value, "directional compose input is not defined")
             })?;
             let suffix = *stack_index;
             *stack_index += 1;
-            let stack = format!("{owner}_directional_stack{suffix}");
+            let stack = format!("__row_program_{owner}_stack{suffix}");
             let mut leaf_arguments = Vec::new();
             for argument in arguments {
                 leaf_arguments.push(symbolic_scalar(argument, constants, SymbolicTarget::Rust)?);
@@ -2480,105 +2626,34 @@ fn directional_expression(
             };
             preludes.push(format!("let {stack} = {application};"));
 
-            let base = symbolic_compose_jet(input.base.clone(), &stack, 0);
-            let first = symbolic_compose_jet(input.base.clone(), &stack, 1);
-            let u = symbolic_multiply_jets(first.clone(), input.u.clone());
-            if !order.carries_v() {
-                let value = DirectionalJet {
-                    base,
-                    u,
-                    ..DirectionalJet::zero(dimension)
-                };
-                return Ok(materialize_directional(
-                    value,
-                    owner,
+            let entries = leaves[*leaf].stack_entries(&stack, &leaf_arguments);
+            let value = if *information {
+                // `f(x)·x_a·x_b` keeps its two gradients apart, so moving the row
+                // moves the weight and each gradient but never adds the `f·x_ab`
+                // a composition's next channel would (#2353). The weight joins
+                // the first gradient once, for every column that reads it.
+                let mut materialize =
+                    |jet| materialize_directional(jet, owner, order, stack_index, preludes);
+                let point = input
+                    .clone()
+                    .map(|channel| SymbolicJet::constant(channel.value, dimension));
+                let gradient = input.map(|channel| SymbolicJet {
+                    gradient: channel.gradient,
+                    ..SymbolicJet::zero(dimension)
+                });
+                let weight = materialize(directional_compose(point, &entries, order));
+                let weighted = materialize(directional_multiply(
+                    weight,
+                    gradient.clone(),
                     order,
-                    stack_index,
-                    preludes,
+                    symbolic_multiply_jets,
                 ));
-            }
-            let v = symbolic_multiply_jets(first.clone(), input.v.clone());
-            let second = symbolic_compose_jet(input.base.clone(), &stack, 2);
-            let uv = symbolic_add_jets(
-                symbolic_multiply_jets(
-                    symbolic_multiply_jets(second.clone(), input.u.clone()),
-                    input.v.clone(),
-                ),
-                symbolic_multiply_jets(first.clone(), input.uv.clone()),
-            );
-            if !order.carries_w() {
-                return Ok(materialize_directional(
-                    DirectionalJet {
-                        base,
-                        u,
-                        v,
-                        uv,
-                        ..DirectionalJet::zero(dimension)
-                    },
-                    owner,
-                    order,
-                    stack_index,
-                    preludes,
-                ));
-            }
-            // Faà di Bruno over the set partitions of each seed set: a block
-            // of `k` seeds reads that block's channel of the input, and a
-            // partition into `j` blocks reads the stack's `j`th derivative jet.
-            let third = symbolic_compose_jet(input.base, &stack, 3);
-            let w = symbolic_multiply_jets(first.clone(), input.w.clone());
-            let uw = symbolic_add_jets(
-                symbolic_multiply_jets(
-                    symbolic_multiply_jets(second.clone(), input.u.clone()),
-                    input.w.clone(),
-                ),
-                symbolic_multiply_jets(first.clone(), input.uw.clone()),
-            );
-            let vw = symbolic_add_jets(
-                symbolic_multiply_jets(
-                    symbolic_multiply_jets(second.clone(), input.v.clone()),
-                    input.w.clone(),
-                ),
-                symbolic_multiply_jets(first.clone(), input.vw.clone()),
-            );
-            let uvw = symbolic_add_jets(
-                symbolic_add_jets(
-                    symbolic_multiply_jets(
-                        symbolic_multiply_jets(
-                            symbolic_multiply_jets(third, input.u.clone()),
-                            input.v.clone(),
-                        ),
-                        input.w.clone(),
-                    ),
-                    symbolic_add_jets(
-                        symbolic_add_jets(
-                            symbolic_multiply_jets(
-                                symbolic_multiply_jets(second.clone(), input.u.clone()),
-                                input.vw,
-                            ),
-                            symbolic_multiply_jets(
-                                symbolic_multiply_jets(second.clone(), input.v.clone()),
-                                input.uw,
-                            ),
-                        ),
-                        symbolic_multiply_jets(
-                            symbolic_multiply_jets(second, input.w),
-                            input.uv,
-                        ),
-                    ),
-                ),
-                symbolic_multiply_jets(first, input.uvw),
-            );
+                directional_multiply(weighted, gradient, order, symbolic_outer_product)
+            } else {
+                directional_compose(input, &entries, order)
+            };
             Ok(materialize_directional(
-                DirectionalJet {
-                    base,
-                    u,
-                    v,
-                    uv,
-                    w,
-                    uw,
-                    vw,
-                    uvw,
-                },
+                value,
                 owner,
                 order,
                 stack_index,
@@ -2777,6 +2852,7 @@ fn dense_taylor_schedule(
             leaf,
             value,
             arguments,
+            ..
         } if specialize_root_compose && order == 3 => {
             let input = bindings.get(&value.to_string()).cloned().ok_or_else(|| {
                 syn::Error::new_spanned(value, "dense root compose input is not defined")
@@ -4851,17 +4927,21 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         }
     }
     let result = parse_program_expr(&body.result, &bindings, &constant_names, &leaf_indices)?;
+    let has_information_surfaces = primaries.len() > 2
+        && !(emissions.generic || emissions.runtime || emissions.fifth || emissions.full);
     for statement in &statements {
         match statement {
-            Statement::Local { value, .. } => validate_supplied_stacks(value, &leaves)?,
+            Statement::Local { value, .. } => {
+                validate_compositions(value, &leaves, has_information_surfaces)?;
+            }
             Statement::If { assignments, .. } => {
-                for assignment in assignments {
-                    validate_supplied_stacks(&assignment.1, &leaves)?;
+                for (_, value) in assignments {
+                    validate_compositions(value, &leaves, has_information_surfaces)?;
                 }
             }
         }
     }
-    validate_supplied_stacks(&result, &leaves)?;
+    validate_compositions(&result, &leaves, has_information_surfaces)?;
     for witness in &witnesses {
         if !bindings.contains(&witness.to_string()) {
             return Err(syn::Error::new_spanned(
@@ -5928,6 +6008,40 @@ mod tests {
         .expect("parse row program");
         let error = expand(short).expect_err("a two-entry supplied stack is refused");
         assert!(error.to_string().contains("five or six entries"), "{error}");
+    }
+
+    /// An information keeps `f(q)·q_a·q_b` apart from a composition's `f·q_ab`,
+    /// and a literal zero in a supplied stack leaves nothing behind (#932).
+    #[test]
+    fn information_is_a_weighted_outer_product() {
+        let program = |emissions: TokenStream2| {
+            quote! {
+                fn weighed(x, y, z; a, f, f1, f2)
+                emit [#emissions];
+                leaves { stack => supplied }
+                witnesses [];
+                {
+                    let linear = compose(stack, z, 0.0, 1.0, 0.0, 0.0, 0.0);
+                    let q = add(scale(mul(x, y), a), linear);
+                    return information(stack, q, f, f1, f2, 0.0, 0.0);
+                }
+            }
+        };
+        let matrix = emitted_function(program(quote!(order2)), "weighed_order2").replace(' ', "");
+        assert!(matrix.contains("let__row_program_value:f64=0.0;"), "{matrix}");
+        assert!(!matrix.contains("q_h0_1"), "{matrix}");
+        assert!(!matrix.contains("linear_stack"), "{matrix}");
+        assert!(
+            matrix.contains("let__row_program_h2_2:f64=(result_stack1_c2*q_g2);"),
+            "{matrix}"
+        );
+        let moved = emitted_function(program(quote!(third)), "weighed_third_contracted");
+        assert!(!moved.contains("* 0.0") && !moved.contains("0.0 *"), "{moved}");
+
+        let scalar_surface = syn::parse2::<Input>(program(quote!(generic, order2)))
+            .expect("parse row program");
+        let error = expand(scalar_surface).expect_err("an information has no scalar surface");
+        assert!(error.to_string().contains("`information` needs"), "{error}");
     }
 
     /// Every definition sinks to its first use, so a statement's derivative
