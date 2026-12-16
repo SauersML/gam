@@ -9,11 +9,6 @@
   same or has a higher restricted likelihood. Quintic scans that used to stop with "non-finite
   interval arithmetic" now fit.
 
-- **A fit on a GPU gives the CPU's answer** or is run by the CPU. The device loop used the starting
-  Gamma shape as final, Fisher instead of observed curvature for Gamma with a log link, and observed
-  weights where the CPU reports score weights, and it failed on an indefinite Hessian that the CPU
-  damps. It now only proposes a mode, which the CPU's convergence test has to certify.
-
 - **`duchon(x1, x2, x3)` fits past about 190,000 rows.** A Gaussian Duchon smooth of that size went
   to a different estimator, the residual cascade, which refused in 3-D and was slower and less
   accurate in 2-D. It now keeps its own basis at every size. At n = 525,000 the 3-D fit takes 12

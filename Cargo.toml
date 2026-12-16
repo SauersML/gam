@@ -164,6 +164,11 @@ path = "bench/cargo_benches/bms_hv_row_skip.rs"
 harness = false
 
 [[bench]]
+name = "pirls_gpu_bench"
+path = "bench/cargo_benches/pirls_gpu_bench.rs"
+harness = false
+
+[[bench]]
 name = "joint_absolute_risk"
 path = "bench/cargo_benches/joint_absolute_risk.rs"
 harness = false

@@ -55,6 +55,7 @@ use super::{
 };
 use crate::active_set;
 use crate::estimate::EstimationError;
+use crate::gpu::pirls_host_dispatch::{try_gaussian_pls_gpu, try_pirls_loop_gpu};
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator, SymmetricMatrix};
 use gam_math::probability::standard_normal_quantile;
@@ -809,7 +810,6 @@ pub(super) fn assemble_pirls_result(
     x_transformed: DesignMatrix,
     coordinate_frame: PirlsCoordinateFrame,
     linear_constraints_transformed: Option<LinearInequalityConstraints>,
-    used_device: bool,
 ) -> Result<PirlsResult, EstimationError> {
     // #1868: the full-assembly path is legitimately O(n) (this is the one-off
     // final fit, not a per-callback n-free skip); wrap its freshly-realised row
@@ -858,7 +858,7 @@ pub(super) fn assemble_pirls_result(
         reparam_result,
         x_transformed,
         coordinate_frame,
-        used_device,
+        used_device: false,
         cache_compacted: false,
         min_penalized_deviance: working_summary.min_penalized_deviance,
     })
@@ -1181,6 +1181,33 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         }
     };
 
+    // Stage 3.3-GI: GPU exact PLS dispatch — see pirls_host_dispatch::try_gaussian_pls_gpu.
+    if let Some(result) = try_gaussian_pls_gpu(
+        link_function,
+        config,
+        penalty.coefficient_lower_bounds,
+        penalty.linear_constraints_original,
+        gaussian_fixed_cache,
+        &penalty_active,
+        &qs_arc,
+        &x_original,
+        use_sparse_native,
+        penalty.p,
+        || materialize_final_reparam_result(),
+        y,
+        priorweights,
+        offset,
+        coordinate_frame,
+        &linear_constraints,
+        // gh#2544: this dispatch pre-empts the Gaussian-Identity zero-iteration
+        // branch below on the same admission predicate, so the #1868 frozen-row
+        // bundle has to reach it too — otherwise the optimisation is live on the
+        // branch that never runs and dead on the one that does.
+        cost_only_gaussian_rows,
+    ) {
+        return result;
+    }
+
     if matches!(link_function, LinkFunction::Identity)
         && likelihood.spec.is_gaussian_identity()
         && linear_constraints.is_none()
@@ -1202,7 +1229,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         // aborting the whole fit. Gating on `linear_constraints.is_none()`
         // routes every constrained Identity fit to the iterative loop below,
         // which builds a feasible initial point and solves the exact QP via
-        // the active-set solver.
+        // the active-set solver — mirroring the gate already enforced on the
+        // GPU Gaussian-PLS path in `try_gaussian_pls_gpu`.
         //
         // Apply the Gaussian-Identity fixed-data cache only when every
         // precondition for the short-circuit's exact reuse holds: the family
@@ -1769,25 +1797,33 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         );
     };
 
-    #[cfg(target_os = "linux")]
-    let device_summary = crate::gpu::pirls_dispatch::solve_on_device(
-        &mut working_model,
-        &options,
-        qs_arc.as_deref(),
+    // Stage 3.3 GPU PIRLS-loop dispatch — see pirls_host_dispatch::try_pirls_loop_gpu.
+    if let Some(result) = try_pirls_loop_gpu(
+        config,
+        &penalty_active,
+        use_sparse_native,
+        &linear_constraints,
+        &x_original,
+        &qs_arc,
+        penalty.p,
+        &x_original_for_result,
+        || materialize_final_reparam_result(),
+        y,
+        priorweights,
+        offset,
         &initial_beta,
+        link_function,
+        coordinate_frame,
+    ) {
+        return result;
+    }
+
+    let mut working_summary = runworking_model_pirls(
+        &mut working_model,
+        Coefficients::new(initial_beta),
+        &options,
+        Some(&mut iteration_logger),
     )?;
-    #[cfg(not(target_os = "linux"))]
-    let device_summary: Option<WorkingModelPirlsResult> = None;
-    let used_device = device_summary.is_some();
-    let mut working_summary = match device_summary {
-        Some(summary) => summary,
-        None => runworking_model_pirls(
-            &mut working_model,
-            Coefficients::new(initial_beta),
-            &options,
-            Some(&mut iteration_logger),
-        )?,
-    };
 
     // ── Gamma dispersion: re-estimate the shape at the *converged* η (#678) ──
     //
@@ -2483,7 +2519,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         x_transformed_final,
         coordinate_frame,
         linear_constraints,
-        used_device,
     )?;
 
     Ok((pirls_result, working_summary))

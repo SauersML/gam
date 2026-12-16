@@ -154,88 +154,11 @@ pub(super) fn exact_newton_decrement_sq(
 /// The objective PIRLS minimizes at `state`: `½(k·D + βᵀSβ) − Φ`, the Jeffreys
 /// term `Φ` entering only under Firth bias reduction (it is added to the
 /// log-likelihood, so the deviance drops by `2Φ`).
-pub(crate) fn penalized_objective_value(state: &WorkingState, dev_scale: f64, firth: bool) -> f64 {
+fn penalized_objective_value(state: &WorkingState, dev_scale: f64, firth: bool) -> f64 {
     let value = 0.5 * (dev_scale * state.deviance + state.penalty_term);
     match state.jeffreys_logdet() {
         Some(jeffreys_logdet) if firth => value - jeffreys_logdet,
         _ => value,
-    }
-}
-
-/// The label of an observed-information Hessian exported at a stationary `state`: exact when it is positive
-/// definite within its own rounding, and otherwise invalid, with the witness.
-pub(crate) fn certify_observed_curvature(
-    state: &WorkingState,
-    gradient_norm: f64,
-) -> ExportedLaplaceCurvature {
-    match state.hessian.as_sparse() {
-        // Sparse-native Hessian: the sparse Cholesky IS the
-        // inertia certificate (it succeeds iff H is numerically
-        // PD). On refusal the Gershgorin disc bound is the
-        // rigorous witness of how far below zero the spectrum
-        // can reach. Nothing upstream certified this matrix:
-        // the loop accepts indefinite observed curvature.
-        Some(h_sparse) => {
-            if factorize_sparse_spd(h_sparse).is_ok() {
-                ExportedLaplaceCurvature::ObservedExact
-            } else {
-                let min_eigenvalue =
-                    super::newton_solve::gershgorin_min_eigenvalue_lower_bound(
-                        h_sparse,
-                    );
-                log::debug!(
-                    "[PIRLS] post-convergence sparse observed Hessian refused \
-                     sparse Cholesky: gershgorin λ_min ≥ {min_eigenvalue:.3e}, \
-                     ‖g‖={gradient_norm:.3e}"
-                );
-                ExportedLaplaceCurvature::InvalidObservedCurvature {
-                    min_eigenvalue,
-                    pd_tolerance: 0.0,
-                    gradient_norm,
-                }
-            }
-        }
-        None => match state
-            .hessian
-            .as_dense()
-            .and_then(gam_linalg::utils::symmetric_extremes)
-        {
-            Some((min_eig, max_eig)) => {
-                // A computed eigenvalue is only known to the
-                // rounding of the Hessian it came from: `n`
-                // per-row terms and `p²` penalty products, the
-                // objective band's own accounting
-                // (`convergence::objective_rounding_band`), at the
-                // matrix's spectral scale. Below that the
-                // curvature is resolvably indefinite (#2469).
-                let pd_tolerance = gam_linalg::roundoff::accumulation_growth(
-                    state.eta.len()
-                        + state.gradient.len()
-                            * state.gradient.len(),
-                ) * min_eig.abs().max(max_eig.abs());
-                if min_eig > -pd_tolerance {
-                    ExportedLaplaceCurvature::ObservedExact
-                } else {
-                    log::debug!(
-                        "[PIRLS] post-convergence observed Hessian indefinite: \
-                         λ_min={min_eig:.3e}, pd_tol={pd_tolerance:.3e}, \
-                         ‖g‖={gradient_norm:.3e}"
-                    );
-                    ExportedLaplaceCurvature::InvalidObservedCurvature {
-                        min_eigenvalue: min_eig,
-                        pd_tolerance,
-                        gradient_norm,
-                    }
-                }
-            }
-            // The symmetric eigensolver did not return: the
-            // inertia is unknown, which is not a certificate.
-            None => ExportedLaplaceCurvature::InvalidObservedCurvature {
-                min_eigenvalue: f64::NAN,
-                pd_tolerance: f64::NAN,
-                gradient_norm,
-            },
-        },
     }
 }
 
@@ -2701,15 +2624,85 @@ where
         if model.supports_observed_information_curvature() {
             match model.update_with_curvature(&beta, HessianCurvatureKind::Observed) {
                 Ok(observed_state) => {
-                    let label = certify_observed_curvature(
-                        &observed_state,
+                    let g_norm = || {
                         constrained_stationarity_norm(
                             &observed_state.gradient,
                             beta.as_ref(),
                             options.coefficient_lower_bounds.as_ref(),
                             options.linear_constraints.as_ref(),
-                        ),
-                    );
+                        )
+                    };
+                    let label = match observed_state.hessian.as_sparse() {
+                        // Sparse-native Hessian: the sparse Cholesky IS the
+                        // inertia certificate (it succeeds iff H is numerically
+                        // PD). On refusal the Gershgorin disc bound is the
+                        // rigorous witness of how far below zero the spectrum
+                        // can reach. Nothing upstream certified this matrix:
+                        // the loop accepts indefinite observed curvature.
+                        Some(h_sparse) => {
+                            if factorize_sparse_spd(h_sparse).is_ok() {
+                                ExportedLaplaceCurvature::ObservedExact
+                            } else {
+                                let min_eigenvalue =
+                                    super::newton_solve::gershgorin_min_eigenvalue_lower_bound(
+                                        h_sparse,
+                                    );
+                                let gradient_norm = g_norm();
+                                log::debug!(
+                                    "[PIRLS] post-convergence sparse observed Hessian refused \
+                                     sparse Cholesky: gershgorin λ_min ≥ {min_eigenvalue:.3e}, \
+                                     ‖g‖={gradient_norm:.3e}"
+                                );
+                                ExportedLaplaceCurvature::InvalidObservedCurvature {
+                                    min_eigenvalue,
+                                    pd_tolerance: 0.0,
+                                    gradient_norm,
+                                }
+                            }
+                        }
+                        None => match observed_state
+                            .hessian
+                            .as_dense()
+                            .and_then(gam_linalg::utils::symmetric_extremes)
+                        {
+                            Some((min_eig, max_eig)) => {
+                                // A computed eigenvalue is only known to the
+                                // rounding of the Hessian it came from: `n`
+                                // per-row terms and `p²` penalty products, the
+                                // objective band's own accounting
+                                // (`convergence::objective_rounding_band`), at the
+                                // matrix's spectral scale. Below that the
+                                // curvature is resolvably indefinite (#2469).
+                                let pd_tolerance = gam_linalg::roundoff::accumulation_growth(
+                                    observed_state.eta.len()
+                                        + observed_state.gradient.len()
+                                            * observed_state.gradient.len(),
+                                ) * min_eig.abs().max(max_eig.abs());
+                                if min_eig > -pd_tolerance {
+                                    ExportedLaplaceCurvature::ObservedExact
+                                } else {
+                                    let gradient_norm = g_norm();
+                                    log::debug!(
+                                        "[PIRLS] post-convergence observed Hessian indefinite: \
+                                         λ_min={min_eig:.3e}, pd_tol={pd_tolerance:.3e}, \
+                                         ‖g‖={gradient_norm:.3e}"
+                                    );
+                                    ExportedLaplaceCurvature::InvalidObservedCurvature {
+                                        min_eigenvalue: min_eig,
+                                        pd_tolerance,
+                                        gradient_norm,
+                                    }
+                                }
+                            }
+                            // The symmetric eigensolver did not return: the
+                            // inertia is unknown, which is not a certificate.
+                            None => ExportedLaplaceCurvature::InvalidObservedCurvature {
+                                min_eigenvalue: f64::NAN,
+                                pd_tolerance: f64::NAN,
+                                gradient_norm: g_norm(),
+                            },
+                        },
+                    };
                     // The exported `state` carries the matrix the label
                     // describes, including an indefinite one: the caller is
                     // told loudly via InvalidObservedCurvature that downstream

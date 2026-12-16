@@ -60,7 +60,7 @@ impl FirthDiagnostics {
 /// indefinite observed Hessian away from the mode is answered by the Newton
 /// direction's Gill–Murray modification and the LM damping, not by switching
 /// to a different likelihood surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HessianCurvatureKind {
     /// Expected (Fisher) information: W_Fisher = h'^2 / (phi * V(mu)).
     /// The iteration matrix of a model without observed-information support.

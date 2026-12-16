@@ -108,10 +108,6 @@ pub use sparse_system::{SparsePenalizedSystem, assemble_and_factor_sparse_penali
 pub use reweight::{
     ExactNewtonDecrementEvidence, exact_newton_decrement_evidence, runworking_model_pirls,
 };
-#[cfg(target_os = "linux")]
-pub(crate) use convergence::objective_rounding_band;
-#[cfg(target_os = "linux")]
-pub(crate) use reweight::{certify_observed_curvature, penalized_objective_value};
 
 pub use state::{array1_l2_norm, penalized_gradient_natural_scale, relative_gradient_residual};
 
