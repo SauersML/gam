@@ -325,7 +325,11 @@ mod tests {
                     let [penalty] = kernel.penalties::<1>(centers.view(), &z, 0, None);
                     let (eigenvalues, _) = FaerEigh::eigh(&penalty, Side::Lower).expect("eigh");
                     let eigenvalues = eigenvalues.to_vec();
-                    let band = gam_linalg::roundoff::resolved_eigenvalue_band(&eigenvalues, 0.0);
+                    // Entries are right to 1e-13 of the largest, at the diagonal of the cube.
+                    let [largest] = kernel.jet::<1>((d as f64).sqrt());
+                    let assembly = centers.nrows() as f64 * 1.0e-13 * largest.abs();
+                    let band =
+                        gam_linalg::roundoff::resolved_eigenvalue_band(&eigenvalues, assembly);
                     let lowest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
                     assert!(
                         lowest >= -band,
