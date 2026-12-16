@@ -225,6 +225,36 @@
   and its squared error is 2.4 times the scan's. A model saved from a scan must be refitted.
   `gam_solve::spline_scan`,
   `FitResult::SplineScan` and `fit_spline_scan_from_formula` are gone from the Rust crates.
+
+- **A Matérn smooth keeps its penalties at a very short length scale** (gam#979). Where the nearest
+  centers are more than about 190 decay lengths apart, the penalty on the slope lost its
+  normalization and was practically absent, and twice as far out it came back at once: the criterion
+  of a search went up by 0.083 in one step of 0.0004 in the log length scale. The third-derivative
+  penalty (ν of 5/2 and more) was dropped or refused there, and the derivatives of both were wrong
+  or zero. The operators of these two are now formed without the decay to the nearest center,
+  which all their entries share and which the normalization takes out anyway, so they hold at every
+  length scale. Ordinary fits do not change.
+
+- **A search for a Matérn length scale no longer stops at "Indefinite penalty matrix".** The
+  third-derivative penalty (ν of 5/2 and more) was a sum of closed-form products, transformed
+  afterwards. At a long length scale almost all of it cancels, and at a very short one its products
+  are too small for double precision. What was left was judged indefinite by its rounding, or could
+  pass with that rounding in it. It is now built from the operator itself, like the penalties on the
+  value, the slope and the curvature.
+
+- **A low-rank Duchon smooth treats its variables alike when its centres form a grid.** On a grid
+  the kernel has repeated eigenvalues, and the search for the leading ones started from one vector,
+  which can miss one function of a repeated pair. With `rank=10` on a 6 x 6 grid, exchanging the two
+  variables changed the functions the smooth can represent. All leading functions are kept now.
+  Fits on scattered centres move by at most 3.1e-10.
+
+- **`matern(x1, x2)` fits many rows in half the time.** A Gaussian fit of the default size on 16
+  threads went from 90 to 46 seconds at 100,000 rows (one run each), and from 13.4 and 13.5 to
+  7.3 and 7.8 seconds at 20,000. The search for the length scale no longer rebuilds the design to
+  differentiate it, and the design's rows are factored in parallel. Matérn and thin-plate kernels
+  are now evaluated exactly in place of a fitted radial profile. The predictions moved by at most
+  2.5e-8.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.

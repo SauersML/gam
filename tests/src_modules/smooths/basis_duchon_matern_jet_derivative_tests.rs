@@ -205,7 +205,8 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
             (operators.3, expected[1]),
             (operators.6, expected[2]),
             (matrices.d0[[1, 0]], expected[0]),
-            (matrices.d1[[1, 0]], expected[1]),
+            // `d1` leaves out the decay to the nearest center.
+            (matrices.d1[[1, 0]] * (-matrices.decay).exp(), expected[1]),
             (matrices.d2[[1, 0]], expected[2]),
         ] {
             assert!((got - expected).abs() < 1e-14, "{nu:?}: {got} is not {expected}");
