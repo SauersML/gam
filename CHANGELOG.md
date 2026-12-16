@@ -330,11 +330,6 @@
   whose name sorts first. In one Poisson data set renaming the levels moved a prediction by 0.8
   standard deviations of the response.
 
-- **A default tensor smooth grows only along the covariates that need it.** `te(x, z)` used to
-  double the knots of all covariates at once, which multiplies its coefficients by four each time.
-  Each covariate is now refined alone first, and all of them together only when none helps alone
-  and the residuals still show structure.
-
 - **A default smooth keeps growing when its first basis is far too small** (gam#3993). The best
   smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a
   larger basis was then skipped. One row with a covariate value far from all others could leave
