@@ -115,9 +115,7 @@ pub(crate) use cyclic::{cyclic_uniform_knot_vector, wrap_to_period};
 // Concern modules: flatten each onto `basis::` so external paths are unchanged.
 pub use bspline_build::*;
 pub use bspline_eval::*;
-pub(crate) use bspline_rows::{
-    BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK, for_each_tensor_entry,
-};
+pub(crate) use bspline_rows::{BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK};
 pub use center_selection::*;
 pub use closed_form_operator::ClosedFormPenaltyOperator;
 pub use cubic_regression::CubicRegressionBasis;

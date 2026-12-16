@@ -394,40 +394,6 @@ impl BandedRows for PeriodicBsplineRows {
     }
 }
 
-/// Visit the entries of one row of a tensor product of banded bases.
-///
-/// Axis `a` has `ncols[a]` functions, of which the `supports[a]` from column
-/// `firsts[a]` on are nonzero in this row. `visit` receives each row-major
-/// tensor column of the block with the per-axis offsets it combines.
-pub(crate) fn for_each_tensor_entry(
-    ncols: &[usize],
-    firsts: &[usize],
-    supports: &[usize],
-    mut visit: impl FnMut(usize, &[usize]),
-) {
-    let mut offsets = vec![0usize; ncols.len()];
-    loop {
-        let column = ncols
-            .iter()
-            .zip(firsts)
-            .zip(&offsets)
-            .fold(0, |column, ((&width, &first), &offset)| column * width + first + offset);
-        visit(column, &offsets);
-        let mut axis = ncols.len();
-        loop {
-            if axis == 0 {
-                return;
-            }
-            axis -= 1;
-            offsets[axis] += 1;
-            if offsets[axis] < supports[axis] {
-                break;
-            }
-            offsets[axis] = 0;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
