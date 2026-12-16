@@ -206,25 +206,13 @@ impl<'a> RemlState<'a> {
             );
             return;
         }
-        let polished_solution_beta = solution_beta - polish_step;
-        let pirls_result = bundle.pirls_result.as_ref();
-        let beta_original = match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                if self.criterion_leaves_the_original_basis(pirls_result) {
-                    return;
-                }
-                polished_solution_beta
-            }
-            pirls::PirlsCoordinateFrame::TransformedQs => {
-                if self.criterion_leaves_the_original_basis(pirls_result)
-                    || polished_solution_beta.len() != self.p
-                {
-                    return;
-                }
-                polished_solution_beta
-            }
-        };
-        if beta_original.len() != self.p || beta_original.iter().any(|v| !v.is_finite()) {
+        let beta_original = solution_beta - polish_step;
+        if beta_original.len() != self.p
+            || beta_original.iter().any(|v| !v.is_finite())
+            || self
+                .criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+                .unwrap_or(true)
+        {
             return;
         }
         // The unified evaluator already paid for w = H^{-1}r to form the IFT
@@ -2659,7 +2647,7 @@ impl<'a> RemlState<'a> {
             );
         }
 
-        let free_basis_opt = self.criterion_free_basis(pirls_result);
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let use_original_basis = matches!(
             pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
@@ -2957,7 +2945,9 @@ impl<'a> RemlState<'a> {
         match bundle.pirls_result.coordinate_frame {
             pirls::PirlsCoordinateFrame::OriginalSparseNative => Some(cols.clone()),
             pirls::PirlsCoordinateFrame::TransformedQs
-                if !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref()) =>
+                if !self
+                    .criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+                    .unwrap_or(true) =>
             {
                 // `build_auto_assembly` routes this case through
                 // `build_dense_original_assembly`, so evaluator columns are
@@ -3031,8 +3021,9 @@ impl<'a> RemlState<'a> {
             self.clear_joint_ift_mode_response_cache();
             return;
         }
-        let active_constraints =
-            self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref());
+        let active_constraints = self
+            .criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            .unwrap_or(true);
         if active_constraints {
             self.clear_joint_ift_mode_response_cache();
             log::debug!(
@@ -4793,8 +4784,12 @@ impl<'a> RemlState<'a> {
     /// bounds and mode live in (gam#2765). Every consumer that asks "are these coefficient-space
     /// columns already in the original basis?" reads this one predicate, so a fit cannot be
     /// assembled in one frame and warm-started from another.
-    pub(crate) fn criterion_leaves_the_original_basis(&self, pr: &PirlsResult) -> bool {
-        self.prices_constrained_laplace(pr) || self.active_constraint_free_basis(pr).is_some()
+    pub(crate) fn criterion_leaves_the_original_basis(
+        &self,
+        pr: &PirlsResult,
+    ) -> Result<bool, EstimationError> {
+        Ok(self.prices_constrained_laplace(pr)
+            || self.active_constraint_free_basis(pr)?.is_some())
     }
 
     /// The free basis this fit's CRITERION is reduced onto, or `None` where it is not reduced.
@@ -4804,19 +4799,25 @@ impl<'a> RemlState<'a> {
     /// from — the Hessian, the penalty roots, the design the Firth operator is built on, the
     /// Tierney-Kadane correction's own evaluation basis — must read the same answer, or two of
     /// them describe different spaces.
-    pub(crate) fn criterion_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
+    pub(crate) fn criterion_free_basis(
+        &self,
+        pr: &PirlsResult,
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
         if self.prices_constrained_laplace(pr) {
-            None
+            Ok(None)
         } else {
             self.active_constraint_free_basis(pr)
         }
     }
 
-    pub(crate) fn active_constraint_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
-        crate::active_set::free_basis_of_active_rows(
-            pr.beta_transformed.as_ref(),
-            pr.linear_constraints_transformed.as_ref()?,
-        )
+    pub(crate) fn active_constraint_free_basis(
+        &self,
+        pr: &PirlsResult,
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
+        let Some(rows) = pr.linear_constraints_transformed.as_ref() else {
+            return Ok(None);
+        };
+        crate::active_set::free_basis_of_active_rows(pr.beta_transformed.as_ref(), rows)
     }
 
     /// Construct a `BarrierConfig` from linear inequality constraints `A β ≥ b`

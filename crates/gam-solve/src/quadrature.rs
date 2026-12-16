@@ -1606,7 +1606,7 @@ fn hermite_he(n: usize, x: f64) -> f64 {
 
 
 /// Canonical log-space survival evaluator: returns `ln S(μ,σ)` with its routing
-/// mode. This is the log-domain twin of [`cloglog_survival_term_controlled`].
+/// mode. This is the log-domain twin of [`survival_posterior_mean`].
 ///
 /// Every kernel quantity that multiplies `S` by an `exp(kμ + ½k²σ²)` prefix —
 /// the integrated cloglog derivative, the latent-cloglog jet, the lognormal
@@ -1759,85 +1759,8 @@ const NORMAL_ADAPTIVE_TOL: f64 = 1e-12;
 /// Adaptive-Simpson bisection depth limit.
 const NORMAL_ADAPTIVE_MAX_DEPTH: i32 = 40;
 
-fn cloglog_survival_term_controlled(
-    ctx: &QuadratureContext,
-    mu: f64,
-    sigma: f64,
-) -> (f64, IntegratedExpectationMode) {
-    // The lognormal-Laplace object
-    //
-    //   S(mu, sigma) = E[exp(-exp(eta))],  eta ~ N(mu, sigma^2),
-    //
-    // is the survival transform itself and the complement-core of the cloglog
-    // inverse link (cloglog mean = 1 - S, survival mean = S). If X = exp(eta),
-    // then X ~ LogNormal(mu, sigma^2) and S = E[exp(-X)] = L(1; mu, sigma), with
-    // L(z; mu, sigma) = E[exp(-z exp(eta))] in general.
-    //
-    // Its value is the exponential of the one log-space survival surface of the
-    // #2714 panel at every sigma > 0; the only other branch is the exact sigma = 0
-    // point mass. S is consumed here as a probability, so exponentiating ln S
-    // loses nothing; a consumer that needs its magnitude below the f64 floor reads
-    // `cloglog_log_survival_term_controlled` instead.
-    if !(mu.is_finite() && sigma.is_finite()) || sigma <= CLOGLOG_SIGMA_DEGENERATE {
-        return (
-            gumbel_survival(mu).clamp(0.0, 1.0),
-            IntegratedExpectationMode::ExactClosedForm,
-        );
-    }
-    let jet = log_survival_jet(ctx, mu, sigma, 0);
-    (safe_exp(jet.log_survival).clamp(0.0, 1.0), jet.mode)
-}
-
-#[inline]
-fn lognormal_laplace_term_controlled(
-    ctx: &QuadratureContext,
-    z: f64,
-    mu: f64,
-    sigma: f64,
-) -> (f64, IntegratedExpectationMode) {
-    // Shared shift reduction for the full lognormal-Laplace family:
-    //
-    //   L(z; mu, sigma) = E[exp(-z exp(eta))]
-    //                   = E[exp(-exp(eta + ln z))]
-    //                   = L(1; mu + ln z, sigma),
-    //
-    // because eta + ln z is still Gaussian with the same variance and shifted
-    // mean. This is the cleanest way to see that cloglog and Royston-Parmar
-    // survival are really querying one object:
-    //
-    //   survival first moment:
-    //     E[exp(-exp(eta))] = L(1; mu, sigma)
-    //
-    //   survival second moment:
-    //     E[exp(-2 exp(eta))] = L(2; mu, sigma) = L(1; mu + ln 2, sigma)
-    //
-    //   cloglog mean:
-    //     E[1 - exp(-exp(eta))] = 1 - L(1; mu, sigma)
-    //
-    //   cloglog derivative:
-    //     d/dmu E[1 - exp(-exp(eta))]
-    //       = exp(mu + sigma^2/2) L(1; mu + sigma^2, sigma).
-    //
-    // So this helper is the canonical scalar boundary, and every higher-level
-    // quantity is just algebra on top of it.
-    if !(z.is_finite() && z > 0.0) {
-        return (f64::NAN, IntegratedExpectationMode::QuadratureFallback);
-    }
-    lognormal_laplace_unit_term_shared(ctx, mu + z.ln(), sigma)
-}
-
-#[inline]
-pub(crate) fn lognormal_laplace_unit_term_shared(
-    ctx: &QuadratureContext,
-    shifted_mu: f64,
-    sigma: f64,
-) -> (f64, IntegratedExpectationMode) {
-    cloglog_survival_term_controlled(ctx, shifted_mu, sigma)
-}
-
-/// Log-space twin of `lognormal_laplace_unit_term_shared`: returns
-/// `ln L(1; shifted_mu, σ) = ln S(shifted_mu, σ)`. Used by the lognormal kernel
-/// bundle so kernel log-magnitudes survive value-space underflow (#798).
+/// `ln E[exp(−X)] = ln S(shifted_mu, σ)` for `X ~ LogNormal(shifted_mu, σ²)`, read by the
+/// lognormal kernel bundle so its magnitudes survive value-space underflow (#798).
 #[inline]
 pub fn lognormal_laplace_unit_log_term_shared(
     ctx: &QuadratureContext,
@@ -1845,48 +1768,6 @@ pub fn lognormal_laplace_unit_log_term_shared(
     sigma: f64,
 ) -> (f64, IntegratedExpectationMode) {
     cloglog_log_survival_term_controlled(ctx, shifted_mu, sigma)
-}
-
-#[inline]
-fn cloglog_survivalsecond_moment_controlled(
-    ctx: &QuadratureContext,
-    mu: f64,
-    sigma: f64,
-) -> (f64, IntegratedExpectationMode) {
-    // If
-    //
-    //   S(mu, sigma) = E[exp(-exp(eta))],   eta ~ N(mu, sigma^2),
-    //
-    // then the survival second moment is
-    //
-    //   E[S(eta)^2]
-    //     = E[exp(-2 exp(eta))]
-    //     = L(2; mu, sigma)
-    //     = L(1; mu + ln 2, sigma)
-    //     = S(mu + ln 2, sigma).
-    //
-    // So the exact same routed scalar evaluator can be reused by shifting mu
-    // by ln 2 rather than introducing a second quadrature-specific code path.
-    lognormal_laplace_term_controlled(ctx, 2.0, mu, sigma)
-}
-
-#[inline]
-fn cloglog_mean_from_survival(survival: f64) -> f64 {
-    let survival = survival.clamp(0.0, 1.0);
-    if survival > 0.5 {
-        // When S is close to 1, form 1 - S as -expm1(log S) so the rare-event
-        // cloglog probability keeps its low-order bits instead of collapsing to
-        // zero through cancellation. Algebraically:
-        //
-        //   1 - S = -expm1(log S),
-        //
-        // since exp(log S) = S. This is the stable way to recover the cloglog
-        // mean in the regime mu << 0 where S is extremely close to 1 and the
-        // desired probability is tiny.
-        -survival.ln().exp_m1()
-    } else {
-        1.0 - survival
-    }
 }
 
 /// The integrated cloglog location derivative by the exact Gaussian tilting
@@ -3562,12 +3443,12 @@ fn strongly_log_concave_half_line_log_integral(
 }
 
 /// Log-domain local jet of an increasing inverse link `p` about the centre
-/// `mu`, at the offset `u = x − mu ≠ 0`: `(ln|p(x) − p(mu)|, ln p′(x),
-/// p″(x)/p′(x))`.
+/// `mu`, at the offset `u = x − mu ≠ 0`, with `d = |p(x) − p(mu)|` and
+/// `q = p′(x)/d`: `(ln d, ln q, (ln d)″/q)`.
 type LinkGapJet = (f64, f64, f64);
 
 /// `Var[p(η)]` for `η ~ N(mu, sigma²)` and an increasing inverse link `p`
-/// whose values `p` and `1 − p` are both log-concave (logit and probit).
+/// whose values `p` and `1 − p` are both log-concave (logit, probit, cloglog).
 ///
 /// The raw-moment form `E[p²] − E[p]²` cancels catastrophically once the
 /// posterior SD of `p` falls below `√ε` of its mean — exactly the saturated
@@ -3583,13 +3464,15 @@ type LinkGapJet = (f64, f64, f64);
 /// log-concavity of `1 − p`), so every lobe is strongly log-concave and is
 /// integrated in the log domain by
 /// [`strongly_log_concave_half_line_log_integral`]. With `q = p′(x)/|d(x)|`
-/// and `ℓ = p″(x)/p′(x)`, the lobe's derivatives in `t` are
-/// `−t + k·sigma·q` and `−1 + k·sigma·q·(s·sigma·ℓ − sigma·q)`; concavity of
-/// `ln|d|` is exactly `s·ℓ·q − q² ≤ 0`. `gap_jet(u)` returns the [`LinkGapJet`] at
-/// `x = mu + u`, evaluated without forming either probability so the gap keeps
-/// full relative precision in the tails.
+/// and `ℓ = p″(x)/p′(x)`, the lobe's derivatives in `t` are `−t + k·sigma·q` and
+/// `−1 + k·sigma²·q·(s·ℓ − q)`; concavity of `ln|d|` is exactly `s·ℓ ≤ q`.
+/// `gap_jet(u)` returns the [`LinkGapJet`] at `x = mu + u`, evaluated without
+/// forming either probability so the gap keeps full relative precision in the
+/// tails. The peak of the lower lobe is sought from `lower_start` on, where the
+/// jet must be representable and which the peak must not precede.
 fn log_concave_link_posterior_variance(
     sigma: f64,
+    lower_start: f64,
     gap_jet: impl Fn(f64) -> LinkGapJet,
 ) -> f64 {
     if !(sigma.is_finite()) || sigma <= 0.0 {
@@ -3598,15 +3481,18 @@ fn log_concave_link_posterior_variance(
     let lobe = |side: f64, k: f64| {
         // As `sigma → 0` the gap is `p′(mu)·sigma·t` and the lobe is
         // `t^k·e^{−t²/2}`, whose peak `√k` starts the peak iteration.
-        strongly_log_concave_half_line_log_integral(k.sqrt(), |t: f64| {
-            let (log_gap, log_density, density_log_slope) = gap_jet(side * sigma * t);
+        let start = if side < 0.0 { k.sqrt().max(lower_start) } else { k.sqrt() };
+        strongly_log_concave_half_line_log_integral(start, |t: f64| {
+            let (log_gap, log_rate, bend) = gap_jet(side * sigma * t);
             // `sigma·q ~ 1/t` near the centre, so it is formed in the log
             // domain rather than as a product with the unbounded `q`.
-            let sq = (sigma.ln() + log_density - log_gap).exp();
+            let sq = (sigma.ln() + log_rate).exp();
+            // Where `q` underflows the gap is flat, however steep `p′` is.
+            let curvature = if sq > 0.0 { k * sq * sigma * bend } else { 0.0 };
             (
                 -0.5 * t * t + k * log_gap,
                 -t + k * sq,
-                -1.0 + k * sq * (side * sigma * density_log_slope - sq),
+                -1.0 + curvature,
             )
         })
     };
@@ -3633,7 +3519,8 @@ fn logit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
     } else {
         f64::NEG_INFINITY
     };
-    (log_gap, -softplus(-x) - softplus(x), -(0.5 * x).tanh())
+    let log_rate = -softplus(-x) - softplus(x) - log_gap;
+    (log_gap, log_rate, -u.signum() * (0.5 * x).tanh() - log_rate.exp())
 }
 
 /// [`LinkGapJet`] of `Φ` about `mu`, taking the difference on whichever tail
@@ -3655,8 +3542,27 @@ fn probit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
     } else {
         (-(normal_cdf(lo) + normal_cdf(-hi))).ln_1p()
     };
-    let log_density = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln();
-    (log_gap, log_density, -x)
+    let log_rate = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln() - log_gap;
+    (log_gap, log_rate, -u.signum() * x - log_rate.exp())
+}
+
+/// [`LinkGapJet`] of `p = 1 − e^{−e^x}` about `mu`. With `Δ = |e^x − e^{mu}|` the
+/// gap is `e^{−e^{min(x, mu)}}·(1 − e^{−Δ})`, so `q = e^{x − Δ}/(1 − e^{−Δ})` above
+/// `mu` and `e^x/(1 − e^{−Δ})` below it, where `s·ℓ − q` is `−1 − e^x/(e^Δ − 1)`.
+#[inline]
+fn cloglog_gap_jet(mu: f64, u: f64) -> LinkGapJet {
+    let x = mu + u;
+    let log_delta = mu.max(x) + (-(-u.abs()).exp_m1()).ln();
+    let delta = log_delta.exp();
+    // `1 − e^{−Δ} = Δ` to rounding, also where `Δ` underflows.
+    let log_fraction = if delta < f64::EPSILON { log_delta } else { (-(-delta).exp_m1()).ln() };
+    let log_gap = log_fraction - mu.min(x).exp();
+    if u > 0.0 {
+        let log_rate = x - delta - log_fraction;
+        (log_gap, log_rate, 1.0 - x.exp() - log_rate.exp())
+    } else {
+        (log_gap, x - log_fraction, -1.0 - (x - log_fraction - delta).exp())
+    }
 }
 
 /// Posterior mean and variance of `σ(η)`, `η ~ N(eta, se_eta²)`.
@@ -3666,7 +3572,7 @@ fn probit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
 /// `log_concave_link_posterior_variance`.
 pub fn logit_posterior_meanvariance(eta: f64, se_eta: f64) -> Result<(f64, f64), EstimationError> {
     let (mean, _) = logit_posterior_meanwith_deriv(eta, se_eta)?;
-    let var = log_concave_link_posterior_variance(se_eta, |u| logit_gap_jet(eta, u));
+    let var = log_concave_link_posterior_variance(se_eta, 0.0, |u| logit_gap_jet(eta, u));
     // `E[σ(η)]` averages values in `[0, 1]`; projecting the ~1e-12-accurate
     // integral onto that support can only move it toward the true value.
     Ok((mean.clamp(0.0, 1.0), var))
@@ -3677,74 +3583,47 @@ pub fn logit_posterior_meanvariance(eta: f64, se_eta: f64) -> Result<(f64, f64),
 /// `log_concave_link_posterior_variance`.
 pub fn probit_posterior_meanvariance(eta: f64, se_eta: f64) -> (f64, f64) {
     let mean = probit_posterior_mean(eta, se_eta);
-    let var = log_concave_link_posterior_variance(se_eta, |u| probit_gap_jet(eta, u));
+    let var = log_concave_link_posterior_variance(se_eta, 0.0, |u| probit_gap_jet(eta, u));
     (mean, var)
 }
 
-#[inline]
+/// Posterior variance of `e^{−e^η}`, and so of its complement, `η ~ N(eta, se_eta²)`.
+fn cloglog_posterior_variance(eta: f64, se_eta: f64) -> f64 {
+    if !eta.is_finite() {
+        return 0.0;
+    }
+    // The lower lobe peaks where `e^x = t/(k·se_eta)`, below this start, at which `e^x`
+    // and its product with `se_eta` are still representable.
+    let start = (eta - 0.5 * f64::MAX.ln()) / se_eta;
+    log_concave_link_posterior_variance(se_eta, start, |u| cloglog_gap_jet(eta, u))
+}
+
+/// Posterior mean and variance of `1 − e^{−e^η}`, `η ~ N(eta, se_eta²)`.
 pub fn cloglog_posterior_meanvariance(
     ctx: &QuadratureContext,
     eta: f64,
     se_eta: f64,
 ) -> (f64, f64) {
-    // With p(eta) = 1 - S(eta), where S(eta) = exp(-exp(eta)),
-    //
-    //   E[p]   = 1 - E[S]
-    //   E[p^2] = E[(1 - S)^2] = 1 - 2 E[S] + E[S^2]
-    //
-    // and because
-    //
-    //   S(eta)^2 = exp(-2 exp(eta)) = L(2; mu, sigma) = L(1; mu + ln 2, sigma),
-    //
-    // the second moment is obtained by the same shared survival-term
-    // evaluator with the exact mu -> mu + ln 2 shift. The variance then
-    // collapses to
-    //
-    //   Var[p] = E[p^2] - E[p]^2 = E[S^2] - E[S]^2.
-    //
-    // So cloglog and survival actually share the same posterior variance under
-    // Gaussian uncertainty; they only differ in whether the reported mean is
-    // E[S] or 1 - E[S].
-    // Degenerate sigma: use cloglog_mean_exact directly.
-    if !(eta.is_finite() && se_eta.is_finite()) || se_eta <= CLOGLOG_SIGMA_DEGENERATE {
-        return (cloglog_mean_exact(eta), 0.0);
-    }
-    let (survival, _) = cloglog_survival_term_controlled(ctx, eta, se_eta);
-    let (survival_sq, _) = cloglog_survivalsecond_moment_controlled(ctx, eta, se_eta);
-    let mean = cloglog_mean_from_survival(survival);
-    let variance = (survival_sq - survival * survival).max(0.0);
-    (mean, variance)
+    let mean = cloglog_posterior_meanwith_deriv_controlled(ctx, eta, se_eta).mean;
+    (mean, cloglog_posterior_variance(eta, se_eta))
 }
 
-/// Posterior mean under the Royston-Parmar survival transform:
-/// S(x) = exp(-exp(x)).
-///
-/// This is the cloglog complement:
-///   1 - S(x) = 1 - exp(-exp(x)).
-/// Therefore for Gaussian eta,
-///   E[S(eta)] = E[exp(-exp(eta))]
-/// is the same lognormal-Laplace-transform object that appears in the cloglog
-/// path, and
-///   E[cloglog^{-1}(eta)] = 1 - E[S(eta)].
-///
-/// Any future exact special-function implementation for integrated cloglog can
-/// therefore be shared directly with survival models that use this transform.
-#[inline]
+/// Posterior mean of the Royston-Parmar survival `e^{−e^η}`, `η ~ N(eta, se_eta²)`:
+/// the Laplace transform at one of a lognormal variable, from its log-space panel.
 pub fn survival_posterior_mean(ctx: &QuadratureContext, eta: f64, se_eta: f64) -> f64 {
-    cloglog_survival_term_controlled(ctx, eta, se_eta)
-        .0
-        .clamp(0.0, 1.0)
+    if !(eta.is_finite() && se_eta.is_finite()) || se_eta <= CLOGLOG_SIGMA_DEGENERATE {
+        return gumbel_survival(eta).clamp(0.0, 1.0);
+    }
+    safe_exp(log_survival_jet(ctx, eta, se_eta, 0).log_survival).clamp(0.0, 1.0)
 }
 
-#[inline]
+/// Posterior mean and variance of the Royston-Parmar survival `e^{−e^η}`.
 pub fn survival_posterior_meanvariance(
     ctx: &QuadratureContext,
     eta: f64,
     se_eta: f64,
 ) -> (f64, f64) {
-    let (m1, _) = cloglog_survival_term_controlled(ctx, eta, se_eta);
-    let (m2, _) = cloglog_survivalsecond_moment_controlled(ctx, eta, se_eta);
-    (m1.clamp(0.0, 1.0), (m2 - m1 * m1).max(0.0))
+    (survival_posterior_mean(ctx, eta, se_eta), cloglog_posterior_variance(eta, se_eta))
 }
 
 // CLogLog Gaussian convolution via differentiated Gauss-Hermite quadrature
@@ -4105,43 +3984,32 @@ mod tests {
         assert!(pm > map);
     }
 
+    /// `1 − e^{−e^η}` and `e^{−e^η}` have one variance. Its raw moments cancel where the
+    /// probability is near zero and where `σ` is small, and `e^μ` overflows past 709.
     #[test]
-    fn test_cloglog_and_survival_posteriorvariances_match() {
+    fn cloglog_and_survival_posterior_variance_match_reference_in_every_regime() {
         let ctx = QuadratureContext::new();
-        let cases = [(-3.0, 0.0), (-0.2, 0.1), (0.4, 0.8), (2.0, 1.5)];
-        for (eta, se) in cases {
-            let (_, clogvar) = cloglog_posterior_meanvariance(&ctx, eta, se);
-            let (_, survvar) = survival_posterior_meanvariance(&ctx, eta, se);
-            assert_relative_eq!(clogvar, survvar, epsilon = 1e-12, max_relative = 1e-12);
+        let event = |x: f64| -(-x.exp()).exp_m1();
+        for &(mu, sigma) in
+            &[(-0.2, 0.8), (-8.0, 6.0), (-2.0, 25.0), (2.0, 1.5), (700.0, 200.0), (1000.0, 250.0)]
+        {
+            let (_, var) = cloglog_posterior_meanvariance(&ctx, mu, sigma);
+            assert_relative_eq!(
+                var,
+                raw_moment_reference_variance(mu, sigma, event),
+                max_relative = 1e-8
+            );
+            assert_eq!(survival_posterior_meanvariance(&ctx, mu, sigma).1, var);
         }
-    }
-
-    #[test]
-    fn test_survivalvariance_uses_exactsecond_moment_shift() {
-        let ctx = QuadratureContext::new();
-        let eta = -0.2;
-        let se = 0.8;
-        let (survival, _) = cloglog_survival_term_controlled(&ctx, eta, se);
-        let (survival_sq, _) = cloglog_survivalsecond_moment_controlled(&ctx, eta, se);
-        let (_, variance) = survival_posterior_meanvariance(&ctx, eta, se);
-        assert_relative_eq!(
-            variance,
-            (survival_sq - survival * survival).max(0.0),
-            epsilon = 1e-12,
-            max_relative = 1e-12
-        );
-    }
-
-    #[test]
-    fn test_lognormal_laplace_shift_matches_explicitmu_plus_logz() {
-        let ctx = QuadratureContext::new();
-        let mu = -0.2;
-        let sigma = 0.8;
-        let z = 2.0;
-        let shifted = lognormal_laplace_term_controlled(&ctx, z, mu, sigma);
-        let explicit = cloglog_survival_term_controlled(&ctx, mu + z.ln(), sigma);
-        assert_eq!(shifted.1, explicit.1);
-        assert_relative_eq!(shifted.0, explicit.0, epsilon = 1e-12, max_relative = 1e-12);
+        // `1 − e^{−e^η} = e^η(1 + O(e^η))`, a lognormal variable at `μ = −30`.
+        let (mu, s2) = (-30.0_f64, 0.25_f64);
+        let (_, var) = survival_posterior_meanvariance(&ctx, mu, s2.sqrt());
+        let lognormal = (2.0 * mu).exp() * ((2.0 * s2).exp() - s2.exp());
+        assert_relative_eq!(var, lognormal, max_relative = 1e-9);
+        let (mu, sigma) = (0.3_f64, 1e-5_f64);
+        let (_, var) = survival_posterior_meanvariance(&ctx, mu, sigma);
+        assert_relative_eq!(var, ((mu - mu.exp()).exp() * sigma).powi(2), max_relative = 1e-8);
+        assert_eq!(survival_posterior_meanvariance(&ctx, mu, 0.0).1, 0.0);
     }
 
     #[test]

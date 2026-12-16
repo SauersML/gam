@@ -1394,7 +1394,7 @@ impl<'a> RemlState<'a> {
         // itself is built below, once the derivative context names the dispersion its posterior
         // is priced at.
         let prices_cone = self.prices_constrained_laplace(pirls_result);
-        let free_basis_opt = self.criterion_free_basis(pirls_result);
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let (h_for_operator, e_for_logdet) = if let Some(z) = free_basis_opt.as_ref() {
             (
                 Cow::Owned(Self::projectwith_basis(bundle.h_total.as_ref(), z)),
@@ -2207,7 +2207,7 @@ impl<'a> RemlState<'a> {
         let unconstrained_qs_frame = matches!(
             bundle.pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref());
+        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?;
         if unconstrained_qs_frame {
             self.build_dense_original_assembly(
                 rho,
@@ -2692,7 +2692,7 @@ impl<'a> RemlState<'a> {
             } else if matches!(
                 bundle.pirls_result.coordinate_frame,
                 pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
             {
                 (
                     self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?,
@@ -2805,7 +2805,7 @@ impl<'a> RemlState<'a> {
             } else if matches!(
                 bundle.pirls_result.coordinate_frame,
                 pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
             {
                 self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?
             } else {
@@ -3203,7 +3203,7 @@ impl<'a> RemlState<'a> {
         let needs_rotation = matches!(
             pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(pirls_result);
+        ) && !self.criterion_leaves_the_original_basis(pirls_result)?;
         if !needs_rotation {
             return Ok(());
         }

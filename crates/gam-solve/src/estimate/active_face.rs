@@ -14,7 +14,7 @@ use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::roundoff::{accumulation_growth, resolved_singular_count};
 use ndarray::ArrayView2;
 
-pub(super) struct ActiveFace {
+pub(crate) struct ActiveFace {
     /// `Z`: orthonormal columns in the transformed basis.
     free: Array2<f64>,
     /// `ZᵀHZ`.
@@ -25,13 +25,16 @@ pub(super) struct ActiveFace {
 
 impl ActiveFace {
     /// `None` where no row binds at the mode.
-    pub(super) fn at_mode(
+    pub(crate) fn at_mode(
         mode: &pirls::PirlsResult,
         observations: usize,
     ) -> Result<Option<Self>, EstimationError> {
-        let Some(free) = mode.linear_constraints_transformed.as_ref().and_then(|rows| {
-            crate::active_set::free_basis_of_active_rows(mode.beta_transformed.as_ref(), rows)
-        }) else {
+        let Some(rows) = mode.linear_constraints_transformed.as_ref() else {
+            return Ok(None);
+        };
+        let Some(free) =
+            crate::active_set::free_basis_of_active_rows(mode.beta_transformed.as_ref(), rows)?
+        else {
             return Ok(None);
         };
         let mut hessian = free
@@ -53,7 +56,7 @@ impl ActiveFace {
     }
 
     /// `Z(ZᵀHZ)⁻¹Zᵀ·B`.
-    pub(super) fn solve(
+    pub(crate) fn solve(
         &self,
         rhs: &Array2<f64>,
         label: &str,
@@ -69,7 +72,7 @@ impl ActiveFace {
     /// rounding of that product.
     fn restrict(
         &self,
-        root: &Array2<f64>,
+        root: ArrayView2<'_, f64>,
         range: std::ops::Range<usize>,
     ) -> Result<(Array2<f64>, usize), EstimationError> {
         let free = self.free.slice(s![range, ..]);
@@ -78,7 +81,7 @@ impl ActiveFace {
             return Ok((restricted, 0));
         }
         let norm = |matrix: ArrayView2<'_, f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let formation = accumulation_growth(root.ncols()) * norm(root.view()) * norm(free);
+        let formation = accumulation_growth(root.ncols()) * norm(root) * norm(free);
         let (_, singular, _) = restricted
             .svd(false, false)
             .map_err(EstimationError::LinearSystemSolveFailed)?;
@@ -89,7 +92,7 @@ impl ActiveFace {
 
     /// The EDF bundle of the fit on the face, for the penalties `H` carries and
     /// their stacked root `joint_root`.
-    pub(super) fn edf_bundle(
+    pub(crate) fn edf_bundle(
         &self,
         penalties: &[CanonicalPenalty],
         joint_root: &Array2<f64>,
@@ -99,7 +102,7 @@ impl ActiveFace {
         let mut roots = Vec::with_capacity(penalties.len());
         let mut ranks = Vec::with_capacity(penalties.len());
         for penalty in penalties {
-            let (root, rank) = self.restrict(&penalty.root, penalty.col_range.clone())?;
+            let (root, rank) = self.restrict(penalty.root.view(), penalty.col_range.clone())?;
             roots.push(root);
             ranks.push(rank);
         }
@@ -130,7 +133,7 @@ impl ActiveFace {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let directions = self.free.ncols();
-        let (_, joint_rank) = self.restrict(joint_root, 0..self.free.nrows())?;
+        let (_, joint_rank) = self.restrict(joint_root.view(), 0..self.free.nrows())?;
         let (coefficients, nullity) =
             factor.edf_dimensions(directions, directions.saturating_sub(joint_rank) as f64);
         penalized_edf_bundle_within_bands(&traces, &bands, &bounds, &ranks, coefficients, nullity)

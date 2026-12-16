@@ -3606,7 +3606,7 @@ where
             } else if !final_link_coords.is_empty() {
                 Some(crate::model_types::RankConstancyNotEvaluated::LinkCoordinates)
             } else if reml_state
-                .active_constraint_free_basis(priced_pirls)
+                .active_constraint_free_basis(priced_pirls)?
                 .is_some()
             {
                 Some(crate::model_types::RankConstancyNotEvaluated::ActiveConstraintFace)
@@ -3650,6 +3650,15 @@ where
                         &spectrum,
                         &lambdas,
                         reml_state.x(),
+                        |eta| {
+                            pirls::fisher_working_weights(
+                                reml_state.y,
+                                eta,
+                                reml_state.weights,
+                                &priced_pirls.likelihood,
+                                &reml_state.runtime_inverse_link(),
+                            )
+                        },
                         super::identified_hessian::OuterCertificatePoint {
                             hessian_rho,
                             gradient,

@@ -339,17 +339,29 @@ pub(crate) fn null_space_of_rows(rows: &Array2<f64>) -> Option<(usize, Array2<f6
 }
 
 /// Orthonormal basis of the directions the rows active at `beta` leave free, or `None`
-/// where no row binds.
+/// where no row binds. A face that cannot be resolved is an error: read as `None` it
+/// would score a constrained fit as a free one.
 pub(crate) fn free_basis_of_active_rows(
     beta: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
-) -> Option<Array2<f64>> {
-    let face = active_face(beta, constraints)?;
+) -> Result<Option<Array2<f64>>, EstimationError> {
+    let face = active_face(beta, constraints).ok_or_else(|| {
+        EstimationError::LayoutError(format!(
+            "{} constrained coefficients at a {}-coefficient mode",
+            constraints.a.ncols(),
+            beta.len()
+        ))
+    })?;
     if face.active_idx.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (rank, free) = null_space_of_rows(&face.a_active)?;
-    (rank > 0).then_some(free)
+    let (rank, free) = null_space_of_rows(&face.a_active).ok_or_else(|| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "the null space of {} active constraint rows could not be computed",
+            face.active_idx.len()
+        ))
+    })?;
+    Ok((rank > 0).then_some(free))
 }
 
 /// Whether a row whose unit-normalized slack is `scaled_slack` is active: the

@@ -1175,6 +1175,15 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
         )
         .expect("the fitted Hessian decomposes");
         let design = gam_linalg::matrix::DesignMatrix::from(x);
+        let fisher_weights_at = |eta: &Array1<f64>| {
+            crate::pirls::fisher_working_weights(
+                y.view(),
+                eta,
+                weights.view(),
+                &pirls.likelihood,
+                &InverseLink::Standard(StandardLink::Logit),
+            )
+        };
         let coordinates = fit.lambdas.len();
         let outer_hessian = Array2::<f64>::eye(coordinates);
         let rho = fit.lambdas.mapv(f64::ln);
@@ -1185,6 +1194,7 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
             &spectrum,
             &fit.lambdas,
             &design,
+            fisher_weights_at,
             super::identified_hessian::OuterCertificatePoint {
                 hessian_rho: &outer_hessian,
                 gradient: &Array1::<f64>::zeros(coordinates),
@@ -1236,6 +1246,7 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
             &spectrum,
             &fit.lambdas,
             &design,
+            fisher_weights_at,
             super::identified_hessian::OuterCertificatePoint {
                 hessian_rho: &reaching_hessian,
                 gradient: &reaching_gradient,
@@ -1262,6 +1273,7 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
             &spectrum,
             &fit.lambdas,
             &design,
+            fisher_weights_at,
             super::identified_hessian::OuterCertificatePoint {
                 hessian_rho: &reaching_hessian,
                 gradient: &reaching_gradient,
