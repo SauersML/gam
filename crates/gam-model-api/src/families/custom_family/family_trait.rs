@@ -2374,45 +2374,6 @@ pub trait CustomFamily {
         })
     }
 
-    /// Whether the coupled-joint inner Newton should engage its self-vanishing
-    /// Levenberg–Marquardt damping `μ` on a FULL-RANK-but-ILL-CONDITIONED
-    /// penalized Hessian (cond > `COND_NEWTON_SAFETY`), not only on a
-    /// rank-deficient one (`nullity > 0`). Default `false` (binary / AFT /
-    /// others byte-identical). Survival marginal-slope overrides to `true`
-    /// (#808: full-rank but cond ≈ 5.8e6; the self-vanishing μ shapes only the
-    /// trajectory, so the converged β is unbiased and the slope target is
-    /// preserved). Survival-local by trait override so the shared spectral-range
-    /// solver stays byte-identical for every other family — in particular AFT
-    /// (`survival_location_scale`), whose intercept-only-scale fits can be
-    /// high-cond and which a shared (unconditional) gate would regress (#735/#736).
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        false
-    }
-
-    /// Whether this family's penalized inner objective `−ℓ(β) + ½βᵀS(λ)β` is
-    /// SELF-CONCORDANT in the coefficients, so the coupled-joint inner Newton
-    /// may globalize with a self-concordant DAMPED step (`α = 1/(1+λ_N)`,
-    /// `λ_N` the Newton decrement) instead of the trust-region ratio search.
-    ///
-    /// Default `false`: every family keeps the existing trust-region
-    /// globalization byte-for-byte. The conditional transformation model
-    /// (`transformation_normal`, direct-α chart) overrides to `true`: its
-    /// log-density carries the change-of-variables Jacobian `+log h'(y)` with
-    /// `h'` AFFINE in β (the direct-α payoff), so `−log h'` is a canonical
-    /// self-concordant barrier; the Gaussian log-kernel `−½h²` and the quadratic
-    /// penalty are trivially self-concordant. The self-concordant damped step has
-    /// the textbook bounded-decrease-then-quadratic guarantee, which the
-    /// trust-region metric lacks on the barrier's `1/h'²` curvature — where it
-    /// otherwise collapses to a ~1e-6 linear-rate crawl toward the tiny-positive
-    /// `h'` interior optimum (gam#979). The endpoint normalizer `−log Z` is
-    /// convex but not reliably self-concordant, so it is left to the retained
-    /// trust-ratio acceptance gate; the damping keys only on the barrier's
-    /// Newton decrement. This flag changes STEP POLICY only — the KKT/curvature
-    /// certificates still gate acceptance unchanged.
-    fn inner_objective_is_self_concordant(&self) -> bool {
-        false
-    }
-
     /// Internal helper: do the outer-REML `_with_specs` defaults trust the
     /// inner-fit's block-diagonal-from-blocks output for this family?
     ///

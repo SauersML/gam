@@ -1321,14 +1321,6 @@ impl CustomFamily for EventHistoryFamily {
         false
     }
 
-    /// The marginal likelihood is not log-concave in the loadings: at zero
-    /// loading the profile can be locally convex (a saddle of the negative
-    /// log-likelihood), so the joint Newton needs the self-vanishing
-    /// Levenberg–Marquardt damping the sibling latent families use.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         Some((0..specs.len()).collect())
     }

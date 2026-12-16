@@ -258,28 +258,6 @@ impl CustomFamily for DirichletCommonFamily {
         true
     }
 
-    /// Engage the self-vanishing Levenberg–Marquardt damping on a FULL-RANK but
-    /// ILL-CONDITIONED penalized joint Hessian, not only on a rank-deficient one.
-    ///
-    /// The coupled common-log-α Dirichlet is exactly the regime this gate exists
-    /// for: the Fisher joint information `E[−∂²ℓ/∂η_a∂η_b]` couples every block
-    /// through `α₀ = Σ_k α_k`, and on a small, concentrated composition (the 23-row
-    /// Skye AFM series, ~15 train rows, K = 3) the penalized joint Hessian is
-    /// full-rank (Fisher is PSD) but ill-conditioned: some range-space curvature
-    /// directions sit
-    /// just above the rank cutoff. Undamped, the range-restricted joint-Newton step
-    /// takes an enormous `component/λ` proposal on those near-singular modes, the
-    /// trust region clips it every cycle, and the stationarity residual along that
-    /// mode never settles — the inner solve oscillates and exhausts its cycle
-    /// budget without reaching KKT (the real-data non-convergence in #729 arm 10b).
-    /// Because `μ ∝ ‖∇L − Sβ‖∞ → 0` at the fixed point, the damping only shapes the
-    /// trajectory (oscillation → bounded descent); the converged β / KKT
-    /// certificate is unchanged, so the truth-recovery and match-or-beat assertions
-    /// are evaluated against the same optimum, never weakened.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -355,8 +333,7 @@ impl CustomFamily for DirichletCommonFamily {
                     // with the LAML objective. On the 15-row Skye series ARC
                     // rejected 33 of 33 steps and exhausted its 60-iteration
                     // budget at |g|=6.5e-2 (#1561). Indefiniteness away from the mode is
-                    // handled by the inner solve's trust region and
-                    // `levenberg_on_ill_conditioning` damping. The per-block working
+                    // handled by the inner solve's trust region. The per-block working
                     // weights `evaluate` emits remain Fisher weights; they only
                     // shape IRLS working responses, whose score is exact.
                     weights[i] = if a == b {

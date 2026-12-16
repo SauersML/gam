@@ -236,24 +236,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             .map(|reason| CoefficientModeRefusal::NotIdentified { reason }))
     }
 
-    /// #808: engage the inner self-vanishing Levenberg–Marquardt μ on a
-    /// full-rank-but-ill-conditioned penalized Hessian. Clustered-PC marginal +
-    /// slope share a matern PC basis → `H_pen` is full rank (`nullity == 0`)
-    /// yet cond ≈ 5.8e6; the nullity-only μ gate would leave the trust-region
-    /// Newton oscillating on the near-singular mode. μ is self-vanishing
-    /// (∝ ‖∇L − Sβ‖∞ → 0 at the fixed point), so the converged β is the exact
-    /// unconditioned solution — slope conditioned, NOT reduced. Survival-local.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-
-    // `inner_objective_is_self_concordant` keeps its `false` default (#3003).
-    // The event-row barrier `−log q̇` is self-concordant, but the damped-Newton
-    // guarantee (Nesterov Thm 4.1.12) needs the WHOLE objective convex, and
-    // this one is not: `η = q·√(1+b²) + b·z` couples the time and slope
-    // coefficients nonlinearly, and the refused certificates measure
-    // `λ_min(H_lik)` down to −1.6e8.
-
     fn persistent_warm_start_fingerprint(
         &self,
         specs: &[ParameterBlockSpec],

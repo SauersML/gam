@@ -1369,9 +1369,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
     // cold-started at β = 0: the time surface pinned to the guard-linear
     // baseline `q'(t) ≡ derivative_guard` and the covariate location surface
     // flat. The joint objective is not concave in β (the effective row weight
-    // `c(g) = √(1 + s(g)²)` couples slope with location multiplicatively;
-    // `custom_family_impl.rs` opts into `levenberg_on_ill_conditioning` and
-    // `exact_newton_joint_hessian_beta_dependent` for exactly that reason), so
+    // `c(g) = √(1 + s(g)²)` couples slope with location multiplicatively), so
     // an out-of-basin start is not recoverable by the inner solver: every ρ
     // seed's validation fit refuses with a stationarity residual that never
     // improves, and the outer ρ-search reports `solver_started = 0` without

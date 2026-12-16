@@ -2864,9 +2864,6 @@ impl gam_model_api::families::custom_family::CustomFamily for Traced {
     fn requires_joint_outer_hyper_path(&self) -> bool {
         true
     }
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
     fn output_channel_assignment(
         &self,
         specs: &[gam_problem::ParameterBlockSpec],
