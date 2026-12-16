@@ -1,7 +1,7 @@
 """Callable-basis contract for :class:`gamfit.smooth.Duchon`.
 
 Covers: shape, autograd-consistency, and bit-equality with the standalone
-``gamfit.torch.duchon_basis``.
+``gamfit._torch_basis.duchon_basis``.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ def test_jacobian_matches_autograd_1d() -> None:
 
 
 def test_bit_equality_with_standalone() -> None:
-    import gamfit.torch as gtorch
+    import gamfit._torch_basis as gtorch
 
     centers = np.linspace(0.0, 1.0, 6).reshape(-1, 1)
     spec = gamfit.smooth.Duchon(centers=centers, m=2)

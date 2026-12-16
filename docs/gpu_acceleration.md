@@ -25,29 +25,6 @@ df = {"x": x, "y": np.sin(x) + rng.normal(0, 0.3, 300)}
 gamfit.fit(df, "y ~ s(x)", config={"gpu": "auto"})   # CPU when no CUDA device is present
 ```
 
-Manifold-SAE fits own the policy per fit, including every nested arrow-Schur
-solve and evidence evaluation:
-
-```python
-import numpy as np
-import gamfit
-
-rng = np.random.default_rng(0)
-angle = rng.uniform(0.0, 2.0 * np.pi, 200)
-X = np.column_stack([np.cos(angle), np.sin(angle)]) + 0.05 * rng.standard_normal((200, 2))
-gamfit.sae.sae_manifold_fit(X, K=2, d_atom=1, gpu="off")
-```
-
-The fence's fit uses the default penalty-gated assignment, which takes the dense
-certification lane: it admits at most as many atoms as data columns (`K <= P`).
-
-`gpu="off"` takes the exact CPU route before any CUDA runtime probe. This is
-the correct choice on a CPU allocation whose image happens to expose a broken
-or mismatched `libcuda`. It does not reclassify that driver fault as hardware
-absence. Because the policy is stored on the SAE term and passed through solve
-options, concurrent SAE fits may choose different policies without mutating
-process-global state.
-
 Install `gamfit[cuda]` on Linux x86_64 when you want PyPI's NVIDIA CUDA
 12 runtime libraries in the environment. CPU-only installs can still
 import gamfit; CUDA probing happens lazily at runtime.
