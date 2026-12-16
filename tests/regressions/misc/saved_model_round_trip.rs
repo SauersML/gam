@@ -5,7 +5,7 @@
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::families::multinomial::{
-    MultinomialFitRequest, MultinomialModelEnvelope, fit_penalized_multinomial_formula,
+    MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula,
 };
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
@@ -286,17 +286,15 @@ fn multinomial() {
     let data = table();
     let config = FitConfig { weight_column: Some("w".to_string()), ..FitConfig::default() };
     let request = MultinomialFitRequest::new(&data, "kind ~ s(x, k=5) + z", &config);
-    let model = fit_penalized_multinomial_formula(&request)
-        .and_then(MultinomialModelEnvelope::new)
-        .expect("fit");
-    let saved = model.to_json_bytes().expect("save");
-    let loaded = MultinomialModelEnvelope::from_json_bytes(&saved).expect("load");
+    let model = fit_penalized_multinomial_formula(&request).expect("fit");
+    let saved = model.to_saved_bytes().expect("save");
+    let loaded = MultinomialSavedModel::from_saved_bytes(&saved).expect("load");
     assert!(
-        loaded.to_json_bytes().expect("save the loaded model") == saved,
+        loaded.to_saved_bytes().expect("save the loaded model") == saved,
         "saving the loaded model must write the same document"
     );
     let probabilities =
-        |model: &MultinomialModelEnvelope| predict_multinomial_formula(&model.saved, &data);
+        |model: &MultinomialSavedModel| predict_multinomial_formula(model, &data);
     assert_eq!(
         probabilities(&loaded).expect("prediction"),
         probabilities(&model).expect("prediction")

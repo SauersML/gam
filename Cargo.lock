@@ -975,7 +975,6 @@ dependencies = [
  "rand 0.10.2",
  "rand_distr 0.6.0",
  "rayon",
- "serde",
  "serde_json",
  "statrs",
  "tempfile",
