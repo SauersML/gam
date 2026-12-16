@@ -322,6 +322,16 @@ def _build_fit_payload(
     config: dict[str, Any] | None = None,
     residual_columns: Sequence[str] | None = None,
 ) -> dict[str, Any]:
+    for option, column in (
+        ("weights", weights),
+        ("offset", offset),
+        ("noise_offset", noise_offset),
+    ):
+        if column is not None and not isinstance(column, str):
+            raise TypeError(
+                f"{option} must be the name of a column in the data, not "
+                f"{type(column).__name__}; add the values to the data as a column"
+            )
     normalized_latents = _normalize_latents(latents)
     payload: dict[str, Any] = {
         "family": family,
@@ -1522,13 +1532,11 @@ def validate_formula(
 
 
 def explain_error(exc: BaseException) -> str:
-    """Return a short, actionable hint describing how to recover from ``exc``.
+    """Return one line that says what kind of failure ``exc`` is and what to do.
 
-    Inspects the exception type and returns a one-line suggestion tailored to
-    the gamfit error hierarchy (:class:`FormulaError`,
-    :class:`SchemaMismatchError`, :class:`PredictionError`, :class:`GamfitError`,
-    :class:`RustExtensionUnavailableError`). Unrecognized exceptions fall back
-    to a generic message.
+    The message of a gamfit error already names the column, option or row at
+    fault. This adds the next step for its class, for programs that show errors
+    to their own users.
 
     Parameters
     ----------
@@ -1538,7 +1546,7 @@ def explain_error(exc: BaseException) -> str:
     Returns
     -------
     str
-        Human-readable remediation hint.
+        The hint.
 
     Examples
     --------
@@ -1546,55 +1554,46 @@ def explain_error(exc: BaseException) -> str:
     ...     gamfit.fit(df, "y ~ s(nope)")
     ... except gamfit.errors.GamfitError as exc:
     ...     print(gamfit.explain_error(exc))
-    Check the formula syntax and confirm every referenced column exists.
+    The data have no column 'nope'. Available columns: x, y.
     """
     if isinstance(exc, RustExtensionUnavailableError):
-        return "Build the extension with maturin before calling Rust-backed APIs."
+        return (
+            "The compiled part of gamfit did not load. Run `pip install --force-reinstall "
+            "gamfit`, or `maturin develop --release` in a source checkout."
+        )
     from ._exceptions import (
         ColumnNotFoundError,
+        ConvergenceError,
+        DataError,
         FormulaError,
-        GamfitError,
-        PredictionError,
+        InternalError,
+        NotFittedError,
         SchemaMismatchError,
     )
 
-    # Column-not-found is a *typed* error: the Rust FFI boundary raises
-    # `ColumnNotFoundError` (a `FormulaError` subclass) with structured
-    # attributes attached by `workflow_error_to_pyerr` — `column`, `role`,
-    # `available`, `similar`, `tsv_hint`. Read them directly instead of
-    # parsing the formatted message text (the prior `_column_not_found_hint`
-    # regex was the wrong shape; see issue #305 / #343).
     if isinstance(exc, ColumnNotFoundError):
+        # The Rust boundary attaches these; they are absent on a bare instance.
         column = getattr(exc, "column", None)
         available = getattr(exc, "available", None)
-        if column is not None and available is not None:
-            return (
-                f"Column {column!r} is referenced by the formula but is not "
-                f"in the input table. Available columns: "
-                f"[{', '.join(available)}]. Fix the formula or add the "
-                f"column to the data."
-            )
         if column is not None:
-            return (
-                f"Column {column!r} referenced by the formula is not "
-                f"present in the input table. Fix the formula or add the "
-                f"column to the data."
-            )
-        # The exception class itself encodes the failure mode even when
-        # the per-instance enrichment is unavailable (e.g. a future PyO3
-        # tightening prevented attribute attachment — see the unraisable
-        # warning emitted from the boundary). Fall back to the typed
-        # FormulaError hint rather than the unhelpful generic message.
-
+            hint = f"The data have no column {column!r}."
+            return f"{hint} Available columns: {', '.join(available)}." if available else hint
     if isinstance(exc, FormulaError):
-        return "Check the formula syntax and confirm every referenced column exists."
+        return "The formula, an option or a column name is wrong. Fix the part that the message names."
     if isinstance(exc, SchemaMismatchError):
-        return "Compare the serving data with the training schema using model.check(...)."
-    if isinstance(exc, PredictionError):
-        return "Prediction failed. Validate the new data and confirm the fitted model is supported by the Python binding."
-    if isinstance(exc, GamfitError):
-        return "The Rust engine returned an error. Inspect the exception message for the underlying failure detail."
-    return "Unexpected error. Inspect the full traceback and the original exception message."
+        return "The new data do not match the training data. model.check(data) lists every problem."
+    if isinstance(exc, DataError):
+        return "The data cannot support this request. Fix the rows that the message names, or simplify the model."
+    if isinstance(exc, ConvergenceError):
+        return (
+            "The fit did not converge, so there is no model. Remove terms until it fits, use the "
+            "default link, and look for a separated outcome or two columns that carry the same information."
+        )
+    if isinstance(exc, NotFittedError):
+        return "Call fit() before using this estimator."
+    if isinstance(exc, InternalError):
+        return "This is a bug in gamfit. Please report the message at https://github.com/SauersML/gam/issues."
+    return "This error did not come from gamfit. See its message and traceback."
 
 
 def bspline_basis(

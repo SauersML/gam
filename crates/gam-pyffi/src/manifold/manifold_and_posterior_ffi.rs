@@ -936,7 +936,7 @@ fn basis_adequacy_dataset_json_impl(
         FitRequest::Standard(request) => request,
         _ => {
             return Err(
-                "basis_adequacy: only standard (non marginal-slope / non survival) models carry                  a per-smooth residual lack-of-fit report; this model uses a specialized fit                  request"
+                "basis_adequacy: only standard (non marginal-slope / non survival) models carry a per-smooth residual lack-of-fit report; this model uses a specialized fit request"
                     .to_string(),
             );
         }

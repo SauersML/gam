@@ -1150,7 +1150,7 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
             Some(source) => return materialize_joint_hessian_source(&source, total, context),
             None => {
                 workspace_refusal = Some(format!(
-                    "the certified terminal workspace exposed its exact returned-beta Hessian by                      no route (LogdetFactorization preference = {:?}; dense, diagonal and                      operator all absent)",
+                    "the certified terminal workspace exposed its exact returned-beta Hessian by no route (LogdetFactorization preference = {:?}; dense, diagonal and operator all absent)",
                     workspace.hessian_source_preference_for_intent(
                         MaterializationIntent::LogdetFactorization,
                     )

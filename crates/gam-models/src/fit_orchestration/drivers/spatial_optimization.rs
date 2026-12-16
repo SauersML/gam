@@ -7672,7 +7672,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
             // into one killed fits the route had just decided were fine
             // (#2748).
             log::debug!(
-                "[spatial-kappa] joint kappa optimization DECLINED its own candidate                  (incumbent={baseline_score:.12e}, candidate={optimized_score:.12e},                  regression={:.3e}); shipping the incumbent scalar-route fit at the                  incumbent κ, which is what the decline means. Not an unavailability.",
+                "[spatial-kappa] joint kappa optimization DECLINED its own candidate (incumbent={baseline_score:.12e}, candidate={optimized_score:.12e}, regression={:.3e}); shipping the incumbent scalar-route fit at the incumbent κ, which is what the decline means. Not an unavailability.",
                 optimized_score - baseline_score,
             );
             let fitted = refit_term_collection_at_fitted_strengths(
@@ -7694,7 +7694,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
         }
         JointSpatialKappaOutcome::Unavailable => {
             return Err(EstimationError::RemlOptimizationFailed(
-                "spatial kappa optimization is unavailable for one or more eligible spatial                  terms"
+                "spatial kappa optimization is unavailable for one or more eligible spatial terms"
                     .to_string(),
             ));
         }

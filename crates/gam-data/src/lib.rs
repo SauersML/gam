@@ -82,9 +82,7 @@ pub fn encode_optional_categorical_column(
         };
         let label = label.trim();
         if label.is_empty() {
-            return Err(DataError::EmptyInput {
-                reason: format!("empty field at row {}, column '{name}'", row + 1),
-            });
+            return Err(empty_field(row + 1, name));
         }
         levels.push(label.to_string());
     }
@@ -550,7 +548,7 @@ impl DataError {
         similar.sort_unstable();
         let mut available: Vec<String> = col_map.keys().cloned().collect();
         available.sort_unstable();
-        let tsv_hint = available.len() == 1 && available[0].contains('\t');
+        let tsv_hint = available.len() == 1 && available[0].contains(['\t', ';']);
         Self::ColumnNotFound {
             name: name.to_string(),
             role: role.map(str::to_string),
@@ -605,37 +603,57 @@ impl fmt::Display for DataError {
                 available,
                 similar,
                 tsv_hint,
-            } => {
-                let label = match role {
-                    Some(r) => format!("{r} column '{name}'"),
-                    None => format!("column '{name}'"),
-                };
-                let tsv_suffix = if *tsv_hint {
-                    " — your file appears to be tab-separated; gam expects comma-separated CSV. \
-         Replace tabs with commas, or pre-convert with `tr '\\t' ',' < file.tsv > file.csv`."
-                } else {
-                    ""
-                };
-                if similar.is_empty() {
-                    write!(
-                        f,
-                        "{label} not found in data. Available columns: [{}]{tsv_suffix}",
-                        available.join(", ")
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{label} not found in data. Did you mean one of [{}]? Full list: [{}]{tsv_suffix}",
-                        similar.join(", "),
-                        available.join(", ")
-                    )
-                }
-            }
+            } => f.write_str(&column_not_found_message(
+                name,
+                role.as_deref(),
+                available,
+                similar,
+                *tsv_hint,
+            )),
         }
     }
 }
 
 impl std::error::Error for DataError {}
+
+/// The message for a column that a formula or an option names and the table lacks.
+#[must_use]
+pub fn column_not_found_message(
+    name: &str,
+    role: Option<&str>,
+    available: &[String],
+    similar: &[String],
+    other_separator: bool,
+) -> String {
+    let role = role.map_or_else(String::new, |role| format!("{role} "));
+    let columns = available.join(", ");
+    let missing = format!("{role}column '{name}' not found in data");
+    if other_separator {
+        format!(
+            "{missing}. The file has one column, '{columns}': it seems to separate its fields \
+             with tabs or semicolons. Save it with commas"
+        )
+    } else if similar.is_empty() {
+        format!("{missing}. Available columns: [{columns}]")
+    } else {
+        format!(
+            "{missing}. Did you mean one of [{}]? Full list: [{columns}]",
+            similar.join(", ")
+        )
+    }
+}
+
+fn empty_field(row: usize, column: &str) -> DataError {
+    DataError::EmptyInput {
+        reason: format!("row {row} has no value in column '{column}'; fill it in or drop the row"),
+    }
+}
+
+fn not_a_number(row: usize, column: &str, raw: &str) -> DataError {
+    DataError::SchemaMismatch {
+        reason: format!("column '{column}' holds numbers in the training data, but row {row} has '{raw}'"),
+    }
+}
 
 impl From<DataError> for String {
     fn from(err: DataError) -> String {
@@ -1478,13 +1496,7 @@ fn load_delimited_inferred(
                 }
                 ColumnKindTag::Categorical => {
                     if raw.is_empty() {
-                        return Err(DataError::EmptyInput {
-                            reason: format!(
-                                "empty field at row {}, column '{}'",
-                                encoded_rows + 1,
-                                &headers[j]
-                            ),
-                        });
+                        return Err(empty_field(encoded_rows + 1, &headers[j]));
                     }
                     categorical_encoders[j]
                         .as_mut()
@@ -1559,9 +1571,7 @@ impl Default for DelimitedInferenceState {
 impl DelimitedInferenceState {
     fn observe(&mut self, raw: &str, row: usize, header: &str) -> Result<(), DataError> {
         if raw.is_empty() {
-            return Err(DataError::EmptyInput {
-                reason: format!("empty field at row {row}, column '{header}'"),
-            });
+            return Err(empty_field(row, header));
         }
         // #2495: a missing marker is neither a number nor a level — it must not
         // drag the column out of `all_numeric` and into a factor over its own
@@ -1659,9 +1669,7 @@ pub fn infer_numeric_column_kind(values: impl IntoIterator<Item = f64>) -> Colum
 
 fn parse_inferred_numeric_cell(raw: &str, row: usize, header: &str) -> Result<f64, DataError> {
     if raw.is_empty() {
-        return Err(DataError::EmptyInput {
-            reason: format!("empty field at row {row}, column '{header}'"),
-        });
+        return Err(empty_field(row, header));
     }
     // A missing cell in a numeric column IS the missing value, not a parse
     // failure. NaN is the representation callers already assume when they filter
@@ -2044,13 +2052,7 @@ fn load_delimited_with_schema(
                     }
                     ColumnKindTag::Categorical => {
                         if raw.is_empty() {
-                            return Err(DataError::EmptyInput {
-                                reason: format!(
-                                    "empty field at row {}, column '{}'",
-                                    encoded_rows + 1,
-                                    &headers[j]
-                                ),
-                            });
+                            return Err(empty_field(encoded_rows + 1, &headers[j]));
                         }
                         let encoder = inferred_encoders[j]
                             .as_mut()
@@ -2115,23 +2117,13 @@ fn parse_cell_with_schema(
         return Err(DataError::non_finite_cell(col_name, row));
     }
     let val = match meta.kind {
-        ColumnKindTag::Continuous => raw.parse::<f64>().map_err(|err| {
-            DataError::SchemaMismatch {
-                reason: format!(
-                    "column '{}' is continuous in schema but row {} has non-numeric value '{}': {}",
-                    col_name, row, raw, err
-                ),
-            }
-        })?,
+        ColumnKindTag::Continuous => raw
+            .parse::<f64>()
+            .map_err(|_| not_a_number(row, col_name, raw))?,
         ColumnKindTag::Binary => {
             let v = raw
                 .parse::<f64>()
-                .map_err(|err| DataError::SchemaMismatch {
-                    reason: format!(
-                        "column '{}' is binary in schema but row {} has non-numeric value '{}': {}",
-                        col_name, row, raw, err
-                    ),
-                })?;
+                .map_err(|_| not_a_number(row, col_name, raw))?;
             if !is_binary_value(v) {
                 return Err(DataError::SchemaMismatch {
                     reason: format!(
@@ -2414,11 +2406,7 @@ fn decode_arrow_batch_column_into(
                 // Labels are trimmed and a whitespace-only label is refused,
                 // exactly as `encode_optional_categorical_column` does.
                 Some(label) => match label.trim() {
-                    "" => {
-                        return Err(DataError::EmptyInput {
-                            reason: format!("empty field at row {logical_row}, column '{header}'"),
-                        });
-                    }
+                    "" => return Err(empty_field(logical_row, header)),
                     label => encoder.encode(label) as f64,
                 },
             };
@@ -3188,38 +3176,19 @@ fn encode_one_column(
             })?
             .trim();
         if raw.is_empty() {
-            return Err(DataError::EmptyInput {
-                reason: format!("empty field at row {}, column '{}'", i + 1, name),
-            }
-            .into());
+            return Err(empty_field(i + 1, name).into());
         }
         let val = match col_schema.kind {
             // The missing marker is the missing value, not a parse failure (#2495).
             ColumnKindTag::Continuous if is_missing_marker(raw) => f64::NAN,
-            ColumnKindTag::Continuous => raw.parse::<f64>().map_err(|err| {
-                String::from(DataError::SchemaMismatch {
-                    reason: format!(
-                        "column '{}' is continuous in schema but row {} has non-numeric value '{}': {}",
-                        name,
-                        i + 1,
-                        raw,
-                        err
-                    ),
-                })
-            })?,
+            ColumnKindTag::Continuous => raw
+                .parse::<f64>()
+                .map_err(|_| String::from(not_a_number(i + 1, name, raw)))?,
             ColumnKindTag::Binary if is_missing_marker(raw) => f64::NAN,
             ColumnKindTag::Binary => {
-                let v = raw.parse::<f64>().map_err(|err| {
-                    String::from(DataError::SchemaMismatch {
-                        reason: format!(
-                            "column '{}' is binary in schema but row {} has non-numeric value '{}': {}",
-                            name,
-                            i + 1,
-                            raw,
-                            err
-                        ),
-                    })
-                })?;
+                let v = raw
+                    .parse::<f64>()
+                    .map_err(|_| String::from(not_a_number(i + 1, name, raw)))?;
                 if !is_binary_value(v) {
                     return Err(DataError::SchemaMismatch {
                         reason: format!(
@@ -3285,9 +3254,7 @@ fn infer_schema_column(
             })?
             .trim();
         if raw.is_empty() {
-            return Err(DataError::EmptyInput {
-                reason: format!("empty field at row {}, column '{}'", i + 1, name),
-            });
+            return Err(empty_field(i + 1, name));
         }
         if is_missing_marker(raw) {
             missing_markers.push(raw.to_string());

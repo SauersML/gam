@@ -1293,13 +1293,14 @@ mod fit_failure_dispatch_tests {
                 "no candidate seeds passed outer startup validation (custom family):".to_string(),
             );
             let engine_text = seeds.to_string();
+            let advice = seeds.advice().expect("a fit without an optimum carries advice");
             let err = raise(FitFailure::from(seeds).context("CTN fold 1 failed"));
             let value = err.value(py);
             assert_eq!(
                 value.to_string(),
                 format!(
                     "CTN fold 1 failed: {engine_text}\nvariant: \
-                     EstimationError::StartupSeedsRefused\ncategory: startup_seeds"
+                     EstimationError::StartupSeedsRefused\ncategory: startup_seeds\nhelp: {advice}"
                 )
             );
             let variant: String = value.getattr("variant").unwrap().extract().unwrap();

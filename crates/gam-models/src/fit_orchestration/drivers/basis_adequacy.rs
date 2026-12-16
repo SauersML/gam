@@ -924,13 +924,11 @@ pub(crate) fn basis_adequacy_notes(rows: &[BasisAdequacyRow]) -> Vec<String> {
                 _ => String::new(),
             };
             format!(
-                "basis adequacy: smooth '{}' has {} coefficient columns ({} of them the \
-                 unpenalized null space{occupancy}), and the fit's residuals still carry \
-                 structure in its covariates that this basis cannot represent (lack-of-fit \
-                 p = {p_value:.3e} against {rank} higher-resolution directions). Refit with a \
-                 larger basis for this term and compare; the reported convergence certificate \
-                 covers the optimizer only, not the adequacy of the basis it converged on. \
-                 See gam#2774.",
+                "basis adequacy: smooth '{}' is too coarse. The residuals still have a pattern \
+                 in its variables that it cannot follow (lack-of-fit p = {p_value:.3e} against \
+                 {rank} finer directions). Refit with a larger basis (a larger k) for this term and \
+                 compare. The convergence certificate covers the optimizer only, not the basis. The \
+                 term has {} coefficient columns, {} of them unpenalized{occupancy}.",
                 row.name, row.basis_dim, row.nullspace_dim,
             )
         })

@@ -2040,32 +2040,21 @@ fn residual_cascade_report_input(
     // different criteria and the report says which one this fit was selected on.
     notes.push(
         match fit.certificate.logdet_method {
-            LogdetMethod::DenseExact => {
-                "The log-determinant came from exact dense linear algebra — a dense \
-                 Cholesky at the fitted lambda, or the lambda-independent Schur \
-                 eigendecomposition the certified selection is built from: exact, \
-                 with no stochastic estimate anywhere in the criterion."
-            }
-            LogdetMethod::SparseExact => {
-                "The log-determinant came from an exact sparse direct Cholesky of the \
-                 normal equations at the fitted lambda: exact, with no stochastic \
-                 estimate anywhere in the criterion."
+            LogdetMethod::DenseExact | LogdetMethod::SparseExact => {
+                "The smoothing criterion was computed exactly."
             }
             LogdetMethod::Slq => {
-                "The log-determinant came from a diagonal control variate plus \
-                 stochastic Lanczos quadrature on fixed deterministic probes; the \
-                 coefficient solve's backward error above is the accompanying \
-                 solve certificate."
+                "The smoothing criterion uses a randomized estimate of a log-determinant, with \
+                 fixed random numbers."
             }
         }
         .to_string(),
     );
     if let Some(refinement) = fit.refinement.as_ref() {
         notes.push(format!(
-            "Refinement stopped where one more level stopped earning its own Occam \
-             factor: the complete candidate level buys {:.2e} of penalized objective \
-             against a break-even of {:.2e}, for {:+.2e} of restricted log-likelihood.",
-            refinement.gain, refinement.tolerance, refinement.evidence,
+            "Refinement stopped because one more level would improve the penalized objective by \
+             only {:.2e}, and it has to earn {:.2e}.",
+            refinement.gain, refinement.tolerance,
         ));
     }
     ReportInput {
