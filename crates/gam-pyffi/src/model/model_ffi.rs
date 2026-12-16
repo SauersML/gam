@@ -627,25 +627,15 @@ fn affine_design_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let (affine, matrix, gradient) = detach_py_result(py, "affine_design_table", move || {
+    let (affine, matrix) = detach_py_result(py, "affine_design_table", move || {
         let affine = gam_predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
         let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
-        let gradient = match &affine.eta_gradient {
-            gam_predict::AffineEtaGradient::Design => None,
-            gam_predict::AffineEtaGradient::Distinct(gradient) => {
-                Some(gradient.try_to_dense_by_chunks("affine design gradient")?)
-            }
-        };
-        Ok((affine, matrix, gradient))
+        Ok((affine, matrix))
     })?;
     let out = PyDict::new(py);
     let matrix = matrix.into_pyarray(py);
-    match gradient {
-        Some(gradient) => out.set_item("eta_gradient", gradient.into_pyarray(py))?,
-        // A predictor linear in its coefficients has the design as its gradient: one array
-        // under both names.
-        None => out.set_item("eta_gradient", &matrix)?,
-    }
+    // The predictor is linear in its coefficients, so the design is its gradient.
+    out.set_item("eta_gradient", &matrix)?;
     out.set_item("matrix", matrix)?;
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
