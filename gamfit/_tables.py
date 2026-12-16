@@ -458,19 +458,6 @@ def with_columns(data: Any, extra: Mapping[str, Any]) -> Any:
     return {**columns, **extra}
 
 
-def drop_columns(data: Any, names: Sequence[str]) -> Any:
-    """Return ``data`` without the named columns, keeping its table library."""
-    kind = detect_table_kind(data)
-    if kind == "pandas":
-        return data.drop(columns=[label for label in data.columns if str(label) in names])
-    if kind == "polars":
-        return data.drop([label for label in data.columns if label in names])
-    if kind == "pyarrow":
-        return data.drop_columns([label for label in data.column_names if label in names])
-    columns, _kind = _table_column_views(data)
-    return {name: values for name, values in columns.items() if name not in names}
-
-
 def vector_values(name: str, values: Any) -> list[Any]:
     kind = detect_table_kind(values)
     if kind == "numpy":

@@ -26,7 +26,6 @@ from ._model import Model
 from ._multinomial import MultinomialModel
 from ._tables import (
     _table_column_views,
-    drop_columns,
     table_column_names,
     table_row_count,
     with_columns,
@@ -183,15 +182,14 @@ class _BaseGAMEstimator(BaseEstimator):
         """Validate ``X`` against the fitted features and bind it for prediction.
 
         Named inputs must carry exactly the fitted feature names in the fitted
-        order; the fit-time response column, when ``X`` carried it at fit, is
-        dropped first because it is never needed to predict. Unnamed inputs
+        order; the fit-time response column, when ``X`` carried it at fit, may
+        be there or not, because a prediction does not read it. Unnamed inputs
         must have ``n_features_in_`` columns and bind positionally.
         """
         _require_fitted(self)
         estimator = type(self).__name__
         names = _input_column_names(X)
         if names is not None and self._response_column in names:
-            X = drop_columns(X, [self._response_column])
             names = [name for name in names if name != self._response_column]
         fitted = getattr(self, "feature_names_in_", None)
         if names is not None and fitted is not None:
