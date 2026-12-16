@@ -4289,7 +4289,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     newton_polish: None,
                     curvature_floor: None,
                     criterion_error: None,
-                    value_band: None,
+                    // Measured at this same point, before the probes.
+                    value_band: Some(point_band),
                 };
                 // Move the certified curvature onto the result; the mint path returns
                 // immediately, so the fall-through below never observes the move.
