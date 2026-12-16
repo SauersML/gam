@@ -122,230 +122,113 @@ impl SparseCholeskyOperator {
         out
     }
 
-    pub(crate) fn trace_hinv_operator_exact(&self, op: &dyn HyperOperator) -> f64 {
-        let (range_start, range_end) = op
-            .block_local_data()
-            .map(|(_, start, end)| (start, end))
-            .unwrap_or((0, self.n_dim));
+    /// The coefficient range `op` acts on.
+    fn operator_range(&self, op: &dyn HyperOperator) -> std::ops::Range<usize> {
+        op.block_local_data()
+            .map_or(0..self.n_dim, |(_, start, end)| start..end)
+    }
+
+    /// `op`'s columns over `range`, in chunks of [`Self::OPERATOR_SOLVE_CHUNK`].
+    fn for_each_operator_chunk(
+        &self,
+        op: &dyn HyperOperator,
+        range: std::ops::Range<usize>,
+        mut visit: impl FnMut(usize, ArrayView2<'_, f64>),
+    ) {
         let chunk = Self::OPERATOR_SOLVE_CHUNK.min(self.n_dim.max(1));
-        let mut trace = 0.0_f64;
-        let mut rhs_block = Array2::<f64>::zeros((self.n_dim, chunk));
-        let mut start = range_start;
-
-        while start < range_end {
-            let end = (start + chunk).min(range_end);
-            let cols = end - start;
-            op.mul_basis_columns_into(start, rhs_block.slice_mut(ndarray::s![.., ..cols]));
-
-            let diagonal_sum = if cols == chunk {
-                gam_linalg::sparse_exact::solve_sparse_spdmulti_diagonal_sum(
-                    &self.factor,
-                    &rhs_block,
-                    start,
-                )
-            } else {
-                let rhs_view = rhs_block.slice(ndarray::s![.., ..cols]);
-                gam_linalg::sparse_exact::solve_sparse_spdmulti_diagonal_sum(
-                    &self.factor,
-                    &rhs_view,
-                    start,
-                )
-            };
-            trace += diagonal_sum.unwrap_or_else(|e| {
-                // SAFETY: `SparseCholeskyOperator` is constructed only with a
-                // successfully-factorized SPD `self.factor`. The sparse SPD
-                // multi-RHS solve only fails on factor corruption or RHS
-                // shape mismatch; the RHS comes from `mul_basis_columns_into`
-                // matching the factor's dimension, so failure here means
-                // the cached factor was corrupted after construction —
-                // a hard invariant violation.
-                // SAFETY: self.factor is validated SPD; sparse-SPD solve only fails on factor corruption.
-                reml_contract_panic(format!(
-                    "SparseCholeskyOperator exact trace_hinv_operator solve failed: {e}"
-                ))
-            });
-            start = end;
+        let mut columns = Array2::<f64>::zeros((self.n_dim, chunk));
+        let mut start = range.start;
+        while start < range.end {
+            let width = chunk.min(range.end - start);
+            op.mul_basis_columns_into(start, columns.slice_mut(ndarray::s![.., ..width]));
+            visit(start, columns.slice(ndarray::s![.., ..width]));
+            start += width;
         }
+    }
 
+    /// `H⁻¹·rhs`.
+    fn solve_columns(&self, rhs: ArrayView2<'_, f64>) -> Array2<f64> {
+        Self::solved(gam_linalg::sparse_exact::solve_sparse_spdmulti(
+            &self.factor,
+            &rhs,
+        ))
+    }
+
+    /// Unwrap a solve against the factor. The factor exists only after a
+    /// successful SPD factorization and every right-hand side is built `n_dim`
+    /// rows tall, so a failure means a corrupted factor.
+    fn solved<T>(result: Result<T, impl std::fmt::Display>) -> T {
+        result.unwrap_or_else(|error| {
+            // SAFETY: self.factor is validated SPD; a sparse solve only fails on factor corruption.
+            reml_contract_panic(format!("SparseCholeskyOperator solve failed: {error}"))
+        })
+    }
+
+    pub(crate) fn trace_hinv_operator_exact(&self, op: &dyn HyperOperator) -> f64 {
+        let mut trace = 0.0_f64;
+        self.for_each_operator_chunk(op, self.operator_range(op), |start, columns| {
+            trace += Self::solved(
+                gam_linalg::sparse_exact::solve_sparse_spdmulti_diagonal_sum(
+                    &self.factor,
+                    &columns,
+                    start,
+                ),
+            );
+        });
         trace
     }
 
-    pub(crate) fn solve_operator_column_range_rows_exact(
+    /// `(H⁻¹·op)` on `rows × cols`.
+    fn solve_operator_block(
         &self,
         op: &dyn HyperOperator,
-        col_start: usize,
-        col_end: usize,
-        row_start: usize,
-        row_end: usize,
-    ) -> Result<Array2<f64>, String> {
-        let chunk = Self::OPERATOR_SOLVE_CHUNK.min(self.n_dim.max(1));
-        let cols_total = col_end - col_start;
-        let rows_total = row_end - row_start;
-        let mut solved = Array2::<f64>::zeros((rows_total, cols_total));
-        let mut rhs_block = Array2::<f64>::zeros((self.n_dim, chunk));
-        let mut start = col_start;
-
-        while start < col_end {
-            let end = (start + chunk).min(col_end);
-            let cols = end - start;
-            op.mul_basis_columns_into(start, rhs_block.slice_mut(ndarray::s![.., ..cols]));
-
-            let solved_block = if cols == chunk {
-                gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
-                    &self.factor,
-                    &rhs_block,
-                    row_start,
-                    row_end,
-                )
-            } else {
-                let rhs_view = rhs_block.slice(ndarray::s![.., ..cols]);
-                gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
-                    &self.factor,
-                    &rhs_view,
-                    row_start,
-                    row_end,
-                )
-            }
-            .map_err(|e| {
-                format!(
-                    "SparseCholeskyOperator::solve_operator_column_range_rows_exact multi-solve failed: {e}"
-                )
-            })?;
+        cols: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+    ) -> Array2<f64> {
+        let mut solved = Array2::<f64>::zeros((rows.len(), cols.len()));
+        let first = cols.start;
+        self.for_each_operator_chunk(op, cols, |start, columns| {
+            let offset = start - first;
             solved
-                .slice_mut(ndarray::s![.., start - col_start..end - col_start])
-                .assign(&solved_block);
-            start = end;
-        }
-
-        Ok(solved)
+                .slice_mut(ndarray::s![.., offset..offset + columns.ncols()])
+                .assign(&Self::solved(
+                    gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
+                        &self.factor,
+                        &columns,
+                        rows.start,
+                        rows.end,
+                    ),
+                ));
+        });
+        solved
     }
 
+    /// `tr(H⁻¹·matrix·H⁻¹·op)`: over the operator's columns `j`, the product of
+    /// row `j` of `H⁻¹·matrix` with column `j` of `H⁻¹·op`. An operator on part
+    /// of the coefficients needs only those rows, which come from unit solves.
     pub(crate) fn trace_hinv_matrix_operator_cross_exact(
         &self,
         matrix: &Array2<f64>,
         op: &dyn HyperOperator,
     ) -> f64 {
-        if let Some((_, range_start, range_end)) = op.block_local_data()
-            && range_end - range_start < self.n_dim
-        {
-            return self.trace_hinv_matrix_block_operator_cross_exact(
-                matrix,
-                op,
-                range_start,
-                range_end,
-            );
-        }
-
-        let solved_matrix = self.solve_multi(matrix);
-        let chunk = Self::OPERATOR_SOLVE_CHUNK.min(self.n_dim.max(1));
-        let mut rhs_block = Array2::<f64>::zeros((self.n_dim, chunk));
+        let range = self.operator_range(op);
+        let solved_matrix = (range.len() == self.n_dim).then(|| self.solve_multi(matrix));
         let mut trace = 0.0_f64;
-        let (range_start, range_end) = op
-            .block_local_data()
-            .map(|(_, start, end)| (start, end))
-            .unwrap_or((0, self.n_dim));
-        let mut start = range_start;
-
-        while start < range_end {
-            let end = (start + chunk).min(range_end);
-            let cols = end - start;
-            op.mul_basis_columns_into(start, rhs_block.slice_mut(ndarray::s![.., ..cols]));
-
-            let solved_op = if cols == chunk {
-                gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &rhs_block)
-            } else {
-                let rhs_view = rhs_block.slice(ndarray::s![.., ..cols]);
-                gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &rhs_view)
-            };
-
-            let solved_op = solved_op.unwrap_or_else(|e| {
-                // SAFETY: `self.factor` is the validated SPD Cholesky factor
-                // (set only after successful factorization); the RHS shape
-                // is `n_dim × cols` by construction. A sparse-SPD multi-RHS
-                // failure here would mean factor corruption, which the
-                // construction invariant forbids.
-                // SAFETY: self.factor is validated SPD; matrix/operator multi-solve only fails on corruption.
-                panic!("SparseCholeskyOperator exact matrix/operator cross solve failed: {e}")
-            });
-
-            for local_col in 0..cols {
-                let matrix_row = start + local_col;
-                for row in 0..self.n_dim {
-                    trace += solved_matrix[[matrix_row, row]] * solved_op[[row, local_col]];
+        self.for_each_operator_chunk(op, range, |start, columns| {
+            let end = start + columns.ncols();
+            let solved_op = self.solve_columns(columns);
+            let rows_t = match solved_matrix.as_ref() {
+                Some(solved) => solved.slice(ndarray::s![start..end, ..]).t().to_owned(),
+                None => {
+                    let mut unit = Array2::<f64>::zeros((self.n_dim, end - start));
+                    for (local, index) in (start..end).enumerate() {
+                        unit[[index, local]] = 1.0;
+                    }
+                    matrix.t().dot(&self.solve_columns(unit.view()))
                 }
-            }
-            start = end;
-        }
-
-        trace
-    }
-
-    pub(crate) fn trace_hinv_matrix_block_operator_cross_exact(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-        range_start: usize,
-        range_end: usize,
-    ) -> f64 {
-        let chunk = Self::OPERATOR_SOLVE_CHUNK.min(self.n_dim.max(1));
-        let mut op_rhs_block = Array2::<f64>::zeros((self.n_dim, chunk));
-        let mut eye_rhs_block = Array2::<f64>::zeros((self.n_dim, chunk));
-        let mut trace = 0.0_f64;
-        let mut start = range_start;
-
-        while start < range_end {
-            let end = (start + chunk).min(range_end);
-            let cols = end - start;
-            op.mul_basis_columns_into(start, op_rhs_block.slice_mut(ndarray::s![.., ..cols]));
-
-            eye_rhs_block.fill(0.0);
-            for local_col in 0..cols {
-                eye_rhs_block[[start + local_col, local_col]] = 1.0;
-            }
-
-            let solved_op = if cols == chunk {
-                gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &op_rhs_block)
-            } else {
-                let rhs_view = op_rhs_block.slice(ndarray::s![.., ..cols]);
-                gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &rhs_view)
             };
-            let solved_op = solved_op.unwrap_or_else(|e| {
-                // SAFETY: same invariant — `self.factor` is the validated
-                // SPD factor and `op_rhs_block` is allocated as
-                // `n_dim × chunk`, so dimensions are compatible by
-                // construction. Any failure indicates factor corruption.
-                // SAFETY: self.factor is validated SPD; block-operator multi-solve only fails on corruption.
-                panic!(
-                    "SparseCholeskyOperator exact matrix/block-operator cross operator solve failed: {e}"
-                )
-            });
-
-            let solved_eye = if cols == chunk {
-                gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &eye_rhs_block)
-            } else {
-                let rhs_view = eye_rhs_block.slice(ndarray::s![.., ..cols]);
-                gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &rhs_view)
-            };
-            let solved_eye = solved_eye.unwrap_or_else(|e| {
-                // SAFETY: same invariant — `self.factor` is validated SPD
-                // and `eye_rhs_block` was just filled as an identity-block
-                // RHS sized `n_dim × chunk`. Failure indicates factor
-                // corruption, forbidden by the construction invariant.
-                // SAFETY: self.factor is validated SPD; identity-RHS multi-solve only fails on corruption.
-                panic!(
-                    "SparseCholeskyOperator exact matrix/block-operator cross identity solve failed: {e}"
-                )
-            });
-
-            let selected_rows_t = matrix.t().dot(&solved_eye);
-            for local_col in 0..cols {
-                for row in 0..self.n_dim {
-                    trace += selected_rows_t[[row, local_col]] * solved_op[[row, local_col]];
-                }
-            }
-            start = end;
-        }
-
+            trace += (&rows_t * &solved_op).sum();
+        });
         trace
     }
 
@@ -354,68 +237,14 @@ impl SparseCholeskyOperator {
         left: &dyn HyperOperator,
         right: &dyn HyperOperator,
     ) -> f64 {
-        let (left_start, left_end) = left
-            .block_local_data()
-            .map(|(_, start, end)| (start, end))
-            .unwrap_or((0, self.n_dim));
-        let (right_start, right_end) = right
-            .block_local_data()
-            .map(|(_, start, end)| (start, end))
-            .unwrap_or((0, self.n_dim));
-
-        let solved_left = self
-            .solve_operator_column_range_rows_exact(
-                left,
-                left_start,
-                left_end,
-                right_start,
-                right_end,
-            )
-            .unwrap_or_else(|e| {
-                // SAFETY: `solve_operator_column_range_rows_exact` only
-                // forwards `solve_sparse_spdmulti` errors. `self.factor` is
-                // the validated SPD Cholesky factor; column ranges come
-                // from the operator's own `block_local_data` (or fall back
-                // to `0..n_dim`), so failure indicates factor corruption.
-                // SAFETY: self.factor is validated SPD; operator cross-left solve only fails on corruption.
-                panic!("SparseCholeskyOperator exact operator cross left solve failed: {e}")
-            });
-        let same_operator =
-            std::ptr::addr_eq(left, right) && left_start == right_start && left_end == right_end;
-        let solved_right = if same_operator {
-            None
-        } else {
-            Some(
-                self.solve_operator_column_range_rows_exact(
-                    right,
-                    right_start,
-                    right_end,
-                    left_start,
-                    left_end,
-                )
-                .unwrap_or_else(|e| {
-                    // SAFETY: mirrors the left-solve invariant above —
-                    // `self.factor` is validated SPD and the column range
-                    // is taken from `right`'s own `block_local_data`,
-                    // so failure indicates factor corruption.
-                    // SAFETY: self.factor is validated SPD; operator cross-right solve only fails on corruption.
-                    panic!("SparseCholeskyOperator exact operator cross right solve failed: {e}")
-                }),
-            )
-        };
-
-        let right_cols = right_end - right_start;
-        let mut trace = 0.0;
-        for left_col in 0..(left_end - left_start) {
-            for right_col in 0..right_cols {
-                let right_value = match solved_right.as_ref() {
-                    Some(solved) => solved[[left_col, right_col]],
-                    None => solved_left[[left_col, right_col]],
-                };
-                trace += solved_left[[right_col, left_col]] * right_value;
-            }
+        let (left_range, right_range) = (self.operator_range(left), self.operator_range(right));
+        let solved_left =
+            self.solve_operator_block(left, left_range.clone(), right_range.clone());
+        if std::ptr::addr_eq(left, right) {
+            return dense::trace_product(&solved_left, &solved_left);
         }
-        trace
+        let solved_right = self.solve_operator_block(right, right_range, left_range);
+        (&solved_left * &solved_right.t()).sum()
     }
 }
 
@@ -626,11 +455,7 @@ impl SparseCholeskyOperator {
                 for (c, &index) in cols.iter().enumerate() {
                     rhs[[index, c]] = 1.0;
                 }
-                let solved = gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, &rhs)
-                    .unwrap_or_else(|e| {
-                        // SAFETY: self.factor is validated SPD; unit-column solves only fail on corruption.
-                        panic!("SparseCholeskyOperator principal inverse block solve failed: {e}")
-                    });
+                let solved = self.solve_columns(rhs.view());
                 let mut out = Array2::<f64>::zeros((m, cols.len()));
                 for (r, &index) in indices.iter().enumerate() {
                     out.row_mut(r).assign(&solved.row(index));
@@ -684,16 +509,12 @@ impl SparseCholeskyOperator {
                     }
                 }
                 // (H⁻¹)_{Ib,Ia} Raᵀ for this chunk of Ra's rows.
-                let z = gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
+                let z = Self::solved(gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
                     &self.factor,
                     &rhs,
                     other.start,
                     other.end,
-                )
-                .unwrap_or_else(|e| {
-                    // SAFETY: self.factor is validated SPD; root-row solves only fail on corruption.
-                    panic!("SparseCholeskyOperator block-root cross solve failed: {e}")
-                });
+                ));
                 let mut sum = 0.0;
                 for other_row in 0..other_rows.rows() {
                     let support = other_rows.row(other_row);
@@ -781,18 +602,7 @@ impl HessianFactorization for SparseCholeskyOperator {
             }
             return trace;
         }
-        gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, a)
-            .unwrap_or_else(|e| {
-                // SAFETY: `self.factor` is the validated SPD Cholesky factor
-                // (created by `SparseCholeskyOperator::new` only after a
-                // successful factorization); a single-square multi-RHS solve
-                // here can only fail on factor corruption, which the
-                // construction invariant forbids.
-                // SAFETY: self.factor is validated SPD; single-square multi-solve only fails on corruption.
-                panic!("SparseCholeskyOperator exact trace_hinv_product solve failed: {e}")
-            })
-            .diag()
-            .sum()
+        self.solve_columns(a.view()).diag().sum()
     }
 
     fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
@@ -850,22 +660,11 @@ impl HessianFactorization for SparseCholeskyOperator {
     }
 
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        // SAFETY: `self.factor` is the validated SPD Cholesky factor stored
-        // at construction time; a triangular solve against an already-built
-        // factor can only fail on factor corruption, which the
-        // `SparseCholeskyOperator` construction invariant forbids.
-        gam_linalg::sparse_exact::solve_sparse_spd(&self.factor, rhs)
-            // SAFETY: self.factor is validated SPD; triangular solve only fails on corruption.
-            .unwrap_or_else(|e| panic!("SparseCholeskyOperator exact solve failed: {e}"))
+        Self::solved(gam_linalg::sparse_exact::solve_sparse_spd(&self.factor, rhs))
     }
 
     fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        // SAFETY: same SPD-factor invariant as `solve` above — `self.factor`
-        // was created from a successful Cholesky factorization, so a
-        // multi-RHS solve can only fail on factor corruption.
-        gam_linalg::sparse_exact::solve_sparse_spdmulti(&self.factor, rhs)
-            // SAFETY: self.factor is validated SPD; multi-RHS solve only fails on corruption.
-            .unwrap_or_else(|e| panic!("SparseCholeskyOperator exact multi-solve failed: {e}"))
+        self.solve_columns(rhs.view())
     }
 
     fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
@@ -996,12 +795,6 @@ impl HessianFactorization for SparseCholeskyOperator {
     }
 }
 
-// BlockCoupledDerivativeProvider was removed — its functionality is now handled
-// by the `deriv_provider` trait (HessianDerivativeProvider), with concrete
-// implementations like JointModelDerivProvider and SurvivalDerivProvider
-// capturing the full correction including Jacobian sensitivity, weight
-// sensitivity, and basis sensitivity.
-
 // ═══════════════════════════════════════════════════════════════════════════
 //  Cholesky-backed exact positive-definite HessianFactorization
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1039,35 +832,21 @@ impl DenseCholeskyOperator {
     /// `tr(H⁻¹A) = tr(FᵀAF)` and
     /// `tr(H⁻¹AH⁻¹B) = tr((FᵀAF)(FᵀBF))`.
     fn inverse_transpose_root(lower: &Array2<f64>) -> Array2<f64> {
+        // Solve `L·R = I` for the lower-triangular `R` a row at a time, each a
+        // combination of finished rows.
         let n = lower.nrows();
-        let lower_values = lower
-            .as_slice()
-            .expect("Cholesky lower triangle is standard-layout");
-        let mut lower_inverse = vec![0.0_f64; n * n];
-
-        // Solve L R = I one column at a time. Only row >= column can be
-        // nonzero because both L and R are lower triangular.
-        for column in 0..n {
-            for row in column..n {
-                let mut value = if row == column { 1.0 } else { 0.0 };
-                for inner in column..row {
-                    value -= lower_values[row * n + inner] * lower_inverse[inner * n + column];
-                }
-                lower_inverse[row * n + column] = value / lower_values[row * n + row];
-            }
-        }
-
-        // F = Rᵀ.
-        let mut inverse_root = Array2::<f64>::zeros((n, n));
-        let root_values = inverse_root
-            .as_slice_mut()
-            .expect("fresh inverse root is standard-layout");
+        let mut lower_inverse = Array2::<f64>::eye(n);
         for row in 0..n {
-            for column in row..n {
-                root_values[row * n + column] = lower_inverse[column * n + row];
+            let (done, mut rest) = lower_inverse.view_mut().split_at(ndarray::Axis(0), row);
+            let mut target = rest.row_mut(0);
+            for inner in 0..row {
+                target
+                    .slice_mut(ndarray::s![..=inner])
+                    .scaled_add(-lower[[row, inner]], &done.slice(ndarray::s![inner, ..=inner]));
             }
+            target /= lower[[row, row]];
         }
-        inverse_root
+        lower_inverse.t().as_standard_layout().into_owned()
     }
 
     #[inline]
@@ -1144,7 +923,6 @@ impl DenseCholeskyOperator {
             inverse_root,
         })
     }
-
 }
 
 impl HessianFactorization for DenseCholeskyOperator {
@@ -1219,6 +997,17 @@ impl HessianFactorization for DenseCholeskyOperator {
         Self::projected_cross(&projected_left, &projected_right)
     }
 
+    /// `tr(H⁻¹RᵀR) = ‖R·F_block‖_F²`, without squaring `R` (#2644).
+    fn trace_logdet_block_root(
+        &self,
+        root: ArrayView2<'_, f64>,
+        start: usize,
+        end: usize,
+    ) -> f64 {
+        let factor_block = self.inverse_root.slice(ndarray::s![start..end, ..]);
+        root.dot(&factor_block).iter().map(|&v| v * v).sum()
+    }
+
     fn trace_logdet_block_local(
         &self,
         block: &Array2<f64>,
@@ -1289,217 +1078,32 @@ impl HessianFactorization for DenseCholeskyOperator {
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Block-coupled HessianFactorization for joint multi-block models
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Block-coupled Hessian operator for joint multi-block models (GAMLSS, survival).
-///
-/// Retains block-structure metadata around one factorization of the full
-/// assembled joint Hessian. Strictly positive-definite models use LLT; models
-/// with genuine quotient or smooth pseudo-logdet semantics use one spectral
-/// decomposition. Every [`HessianFactorization`] operation delegates to that
-/// same inner factorization.
-///
-/// # Block structure
-///
-/// A joint model with B parameter blocks has a joint Hessian of dimension
-/// `p_total = sum_b p_b`. Each block occupies rows/columns
-/// # When to use
-///
-/// Use `BlockCoupledOperator` whenever building an [`InnerSolution`] for a joint
-/// multi-block model. It replaces the pattern of constructing a raw
-/// `DenseSpectralOperator` and manually tracking block ranges separately.
-enum BlockCoupledFactorization {
-    Spectral(DenseSpectralOperator),
-    PositiveDefinite(DenseCholeskyOperator),
-}
-
-impl BlockCoupledFactorization {
-    fn as_factorization(&self) -> &dyn HessianFactorization {
-        match self {
-            Self::Spectral(operator) => operator,
-            Self::PositiveDefinite(operator) => operator,
-        }
-    }
-}
-
-pub struct BlockCoupledOperator {
-    /// One exact factorization over the full joint Hessian. Positive-definite
-    /// models use LLT; pseudo-logdet modes retain their spectral semantics.
-    inner: BlockCoupledFactorization,
-}
-
-impl BlockCoupledOperator {
-    /// Construct from an assembled joint Hessian using the supplied
-    /// [`PseudoLogdetMode`]. Positive-definite mode uses an exact LLT;
-    /// pseudo-logdet modes use a single eigendecomposition.
-    pub fn from_joint_hessian_with_mode(
-        joint_hessian: &Array2<f64>,
-        mode: PseudoLogdetMode,
-    ) -> Result<Self, String> {
-        let inner = match mode {
-            PseudoLogdetMode::PositiveDefinite => BlockCoupledFactorization::PositiveDefinite(
-                DenseCholeskyOperator::from_positive_definite(joint_hessian)
-                    .map_err(|e| format!("BlockCoupledOperator positive-definite factor: {e}"))?,
-            ),
-            // On a positive-definite, fully active spectrum the log-determinant's
-            // forward error is the LLT's componentwise one, which a diagonal
-            // rescaling of the coefficients does not move; the eigensolver's
-            // normwise Weyl bound `p·ε·‖H‖₂·Σ1/σᵢ` does (gam#3879, see
-            // `DenseSpectralOperator::with_cholesky_logdet`). Any other spectrum
-            // is left exactly as it was.
-            PseudoLogdetMode::Smooth | PseudoLogdetMode::HardPseudo => {
-                BlockCoupledFactorization::Spectral(
-                    DenseSpectralOperator::from_symmetric_with_mode(joint_hessian, mode)
-                        .map_err(|e| format!("BlockCoupledOperator eigendecomposition: {e}"))?
-                        .with_cholesky_logdet(joint_hessian),
-                )
-            }
-        };
-
-        Ok(Self { inner })
-    }
-}
-
-impl HessianFactorization for BlockCoupledOperator {
-    fn logdet(&self) -> f64 {
-        self.inner.as_factorization().logdet()
-    }
-
-    /// The inner factorization's, whose `logdet` this is (#3321).
-    fn logdet_forward_error(&self) -> Option<f64> {
-        self.inner.as_factorization().logdet_forward_error()
-    }
-
-    fn as_exact_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        match &self.inner {
-            BlockCoupledFactorization::Spectral(operator) => Some(operator),
-            BlockCoupledFactorization::PositiveDefinite(_) => None,
-        }
-    }
-
-    /// The inner factorization's span (gam#2765).
-    fn inverted_span(&self) -> Option<InvertedSpan> {
-        self.inner.as_factorization().inverted_span()
-    }
-
-    fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
-        self.inner
-            .as_factorization()
-            .assemble_h_dense_for_tangent_projection()
-    }
-
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        self.inner.as_factorization().trace_hinv_product(a)
-    }
-
-    fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        self.inner.as_factorization().trace_hinv_operator(op)
-    }
-
-    fn trace_logdet_gradient(&self, a: &Array2<f64>) -> f64 {
-        self.inner.as_factorization().trace_logdet_gradient(a)
-    }
-
-    fn xt_logdet_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
-        self.inner.as_factorization().xt_logdet_kernel_x_diagonal(x)
-    }
-
-    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        self.inner.as_factorization().trace_logdet_operator(op)
-    }
-
-    fn trace_logdet_block_local(
-        &self,
-        block: &Array2<f64>,
-        scale: f64,
-        start: usize,
-        end: usize,
-    ) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_logdet_block_local(block, scale, start, end)
-    }
-
-    fn trace_logdet_hessian_cross(&self, h_i: &Array2<f64>, h_j: &Array2<f64>) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_logdet_hessian_cross(h_i, h_j)
-    }
-
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_logdet_hessian_cross_matrix_operator(h_i, h_j)
-    }
-
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_logdet_hessian_cross_operator(h_i, h_j)
-    }
-
-    fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        self.inner.as_factorization().solve(rhs)
-    }
-
-    fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        self.inner.as_factorization().solve_multi(rhs)
-    }
-
-    fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        self.inner.as_factorization().trace_hinv_product_cross(a, b)
-    }
-
-    fn trace_hinv_matrix_operator_cross(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_hinv_matrix_operator_cross(matrix, op)
-    }
-
-    fn trace_hinv_operator_cross(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_hinv_operator_cross(left, right)
-    }
-
-    fn active_rank(&self) -> usize {
-        self.inner.as_factorization().active_rank()
-    }
-
-    fn dim(&self) -> usize {
-        self.inner.as_factorization().dim()
-    }
-
-    fn logdet_traces_match_hinv_kernel(&self) -> bool {
-        self.inner
-            .as_factorization()
-            .logdet_traces_match_hinv_kernel()
-    }
-
-    fn as_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        match &self.inner {
-            BlockCoupledFactorization::Spectral(operator) => Some(operator),
-            BlockCoupledFactorization::PositiveDefinite(_) => None,
-        }
-    }
+/// Factor an assembled joint Hessian the way `mode` asks: one exact LLT for
+/// [`PseudoLogdetMode::PositiveDefinite`], one eigendecomposition for the
+/// pseudo-logdet modes. Either reads the lower triangle, so the caller
+/// symmetrizes first.
+pub fn factor_joint_hessian(
+    joint_hessian: &Array2<f64>,
+    mode: PseudoLogdetMode,
+) -> Result<Arc<dyn HessianFactorization>, String> {
+    let factorization: Arc<dyn HessianFactorization> = match mode {
+        PseudoLogdetMode::PositiveDefinite => Arc::new(
+            DenseCholeskyOperator::from_positive_definite(joint_hessian)
+                .map_err(|e| format!("joint Hessian positive-definite factor: {e}"))?,
+        ),
+        // On a positive-definite, fully active spectrum the log-determinant's
+        // forward error is the LLT's componentwise one, which a diagonal
+        // rescaling of the coefficients does not move; the eigensolver's
+        // normwise Weyl bound `p·ε·‖H‖₂·Σ1/σᵢ` does (gam#3879, see
+        // `DenseSpectralOperator::with_cholesky_logdet`). Any other spectrum
+        // is left exactly as it was.
+        PseudoLogdetMode::Smooth | PseudoLogdetMode::HardPseudo => Arc::new(
+            DenseSpectralOperator::from_symmetric_with_mode(joint_hessian, mode)
+                .map_err(|e| format!("joint Hessian eigendecomposition: {e}"))?
+                .with_cholesky_logdet(joint_hessian),
+        ),
+    };
+    Ok(factorization)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

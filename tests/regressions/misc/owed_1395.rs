@@ -15,7 +15,7 @@
 //!
 //! DISPOSITION (current `origin/main`) — the analytic objective now computes the
 //! EXACT closed form. A by-hand term-by-term trace of the objective path
-//! (`joint_outer_evaluate` → `BlockCoupledOperator`/`DenseSpectralOperator`
+//! (`joint_outer_evaluate` → `factor_joint_hessian`/`DenseSpectralOperator`
 //! logdet → `0.5·(log|H| − log|S|) − log L + penalty`) shows `log|H| = ln 2`
 //! with no halving.
 //!

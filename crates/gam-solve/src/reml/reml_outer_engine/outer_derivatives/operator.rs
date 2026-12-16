@@ -907,7 +907,7 @@ pub(crate) fn build_outer_hessian_operator(
             DriftDerivResult::Dense(matrix) => base_dense = Some(matrix),
             DriftDerivResult::Operator(op) => base_operators.push(op),
         }
-        let dense_rotated = match (hop.as_dense_spectral(), total_dense.as_ref()) {
+        let dense_rotated = match (hop.as_exact_dense_spectral(), total_dense.as_ref()) {
             (Some(dense_hop), Some(matrix)) => Some(dense_hop.rotate_to_eigenbasis(matrix)),
             _ => None,
         };
@@ -930,7 +930,7 @@ pub(crate) fn build_outer_hessian_operator(
         let (total_dense, total_operators) =
             hyper_coord_total_drift_parts(&coord.drift, correction);
         let (base_dense, base_operators) = hyper_coord_total_drift_parts(&coord.drift, None);
-        let dense_rotated = match (hop.as_dense_spectral(), total_dense.as_ref()) {
+        let dense_rotated = match (hop.as_exact_dense_spectral(), total_dense.as_ref()) {
             (Some(dense_hop), Some(matrix)) => Some(dense_hop.rotate_to_eigenbasis(matrix)),
             _ => None,
         };
@@ -1149,7 +1149,7 @@ pub(crate) fn build_outer_hessian_operator(
     // `alpha_dense_rotated`, and `alpha_op` at every HVP.
     let cross_trace: Option<Array2<f64>> = if incl_logdet_h {
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let dense_hop_opt = hop.as_dense_spectral();
+        let dense_hop_opt = hop.as_exact_dense_spectral();
         if let Some(kernel) = subspace {
             let drift_parts = coords
                 .iter()
