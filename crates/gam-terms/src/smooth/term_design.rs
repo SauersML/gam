@@ -232,6 +232,12 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         random_effect_levels.push((block.name.clone(), block.kept_levels.clone()));
         col_cursor = end;
     }
+    for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
+        if spec.basis.is_random_curve() {
+            let range = &term.coeff_range;
+            exchangeable_ranges.push(col_cursor + range.start..col_cursor + range.end);
+        }
+    }
 
     // ── Assemble the full DesignMatrix ────────────────────────────────
     //
@@ -2079,12 +2085,17 @@ fn design_cross_relative_residual(
 /// A factor does not count. `x:g` has a slope for every level unless `x` is a term of its
 /// own, so its columns carry `x` together.
 ///
+/// A random curve gives up nothing ([`SmoothBasisSpec::is_random_curve`]).
+///
 /// The value design stacks the block and the derivative design differentiates it in this
 /// order, so a row of the correction means the same column in both.
 fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
 ) -> Vec<Vec<usize>> {
+    if termspec.basis.is_random_curve() {
+        return Vec::new();
+    }
     let feature_cols = smooth_term_feature_cols(termspec);
     let mut products = Vec::new();
     for linear in linear_terms {
