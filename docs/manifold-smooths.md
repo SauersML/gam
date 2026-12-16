@@ -96,39 +96,6 @@ A smaller Python-only entry point (a tilted 3-D circle with a localized
 radial spike, fit via `gamfit.fit` directly) is in
 [`scripts/circle_3d_cyclic_demo.py`](https://github.com/SauersML/gam/blob/main/scripts/circle_3d_cyclic_demo.py).
 
-## Torch-side: `gamfit.torch.ManifoldSAE`
-
-The Torch class is a frozen tensor adapter for the converged object returned by
-`gamfit.sae.sae_manifold_fit`. All model mathematics, topology choices, assignment,
-smoothing selection, and out-of-sample latent inference remain in the native
-fit.
-
-```python no-exec
-import torch
-import gamfit
-from gamfit.torch import ManifoldSAE
-
-fit = gamfit.sae.sae_manifold_fit(
-    X=training_activations,
-    K=F,
-    d_atom=1,
-    atom_topology="circle",
-    assignment="softmax",
-)
-module = ManifoldSAE(fit)
-out = module(torch.as_tensor(test_activations, dtype=torch.float64))
-```
-
-The adapter has no trainable parameters and no `.fit()` method. Inputs that
-require gradients are rejected because inference crosses the Torch/native
-boundary. Its output exposes the native reconstruction, codes, per-atom
-coordinates, and the batch's own penalized-loss score, all from one native
-solve on that batch. `out.fit` separately carries the training fit's
-penalized-loss diagnostic, its terminal custom quasi-Laplace criterion (not
-LAML, REML, or model evidence), and its selected smoothness precisions.
-Use `gamfit.torch.circular_concordance` on coordinate vectors from independent
-native fits to report O(2)-quotiented circle stability.
-
 ## Related reading
 
 - [Formula DSL — periodic / cyclic smooths](formulas.md#periodic-cyclic-smooths)

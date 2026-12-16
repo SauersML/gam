@@ -1,0 +1,43 @@
+name: Changed-code gate
+
+# The scheduled suites publish their results to main, so its tip moves every day
+# even when the code does not. A scheduled run is skipped when the last finished
+# scheduled run of the same workflow passed on the same code. Mondays always run,
+# so a retired runner image or a broken download still turns red on a quiet main.
+on:
+  workflow_call:
+    outputs:
+      run:
+        description: "'true' when the calling run should measure this commit"
+        value: ${{ jobs.gate.outputs.run }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'schedule'
+      - id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALLER: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$(date -u +%u)" != 1 ]]; then
+            caller=$(basename "${CALLER%@*}")
+            last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$caller/runs?event=schedule&status=completed&per_page=1" \
+              --jq '.workflow_runs[] | select(.conclusion == "success") | .head_sha')
+            if [[ -n "$last" ]] && git fetch --quiet --depth=1 --filter=blob:none origin "$last" &&
+              git diff --quiet --no-renames "$last" HEAD -- . ':(exclude)bench/gha_results'; then
+              echo "::notice::Skipped: only bench/gha_results changed since $last, which $caller already passed on."
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"

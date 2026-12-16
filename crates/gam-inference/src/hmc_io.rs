@@ -1147,6 +1147,53 @@ mod tests {
         assert_eq!(cfg.dense_max_dim, 0, "no dense-metric cap under diagonal adaptation");
     }
 
+    /// Every variance of a Gaussian whose scales differ by 10⁴ is recovered, so
+    /// the adapted metric is far from the identity. A sampler that ends its
+    /// trajectories by the wrong turn criterion under a metric inflates the widest
+    /// variance by 1.4 to 2.6 times.
+    #[test]
+    fn nuts_recovers_every_variance_of_unequal_scales() {
+        #[derive(Clone)]
+        struct IndependentGaussian {
+            variances: Array1<f64>,
+        }
+        impl HamiltonianTarget<Array1<f64>> for IndependentGaussian {
+            fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
+                grad.assign(&-(position / &self.variances));
+                0.5 * position.dot(grad)
+            }
+        }
+        let scales = array![0.01, 0.1, 1.0, 10.0, 100.0];
+        let variances = scales.mapv(|scale: f64| scale * scale);
+        let (draws, _, _) = super::run_whitened_nuts_samples(
+            IndependentGaussian {
+                variances: variances.clone(),
+            },
+            vec![scales.clone(), -&scales],
+            &NutsConfig {
+                n_samples: 4000,
+                seed: 20,
+            },
+            super::nuts_mass_matrix_config(),
+            0,
+            "unequal scales",
+        )
+        .expect("NUTS draws");
+        // The mean is known to be zero, so x²/σ² has mean 1 and variance 2.
+        let squares = &draws * &draws / &variances;
+        let (_, ess) = super::split_rhat_mean_ess(squares.view());
+        for (axis, &ess) in ess.iter().enumerate() {
+            let ratio = squares.index_axis(Axis(2), axis).mean().expect("draws");
+            let band = 5.0 * (2.0 / ess).sqrt();
+            assert!(band < 0.4, "scale {}: band {band} is too wide", scales[axis]);
+            assert!(
+                (ratio - 1.0).abs() < band,
+                "scale {}: sampled over true variance {ratio}, band {band}",
+                scales[axis]
+            );
+        }
+    }
+
     use super::{
         FamilyNutsInputs, GlmFlatInputs, NUTS_CHAINS, NutsConfig, NutsPosterior, NutsResult,
         SharedData, exact_glm_logp_and_grad_into, firth_jeffreys_logp_and_grad,
