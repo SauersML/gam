@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **A survival fit whose rows all enter late no longer needs a single best fit.** The likelihood of
+  such rows has only differences of the cumulative hazard, and it often grows until the baseline
+  stops rising, at a level without limit. gam refused these tables: about half of 240 simulated
+  ones with 12 to 900 rows. The posterior is an ordinary one, and where the search finds no best
+  fit, `survival_likelihood="transformation"` now averages over the baseline's total rise and
+  reports the mean and the covariance of that average. Fits that already worked do not change.
+  Weibull fits and fits of several causes still need a best fit.
+
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
