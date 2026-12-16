@@ -14,6 +14,11 @@
 //! terms of order `e^{−m²/2s²}` and every moment keeps the normal's expansion in `s/m`.
 //! At `s = 0` each moment is the plug-in.
 //!
+//! The density falls to zero at the boundary, as a likelihood does that rules the
+//! boundary out: the gamma's at `η = 0`, and the binomial's at `μ = 1` once a trial has
+//! failed. The likelihood of an inverse Gaussian, and of trials that all succeeded, stays
+//! positive there, and the law puts too little mass beside the boundary.
+//!
 //! Every routine requires `m > 0` and `s ≥ 0`.
 
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
