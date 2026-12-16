@@ -3,6 +3,7 @@ use super::*;
 // payload assembly moved to `gam::inference::model_payload_builders` (#2470),
 // so only these tests still reach them.
 use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION, ModelKind};
+use gam::types::{InverseLink, LikelihoodSpec, StandardLink};
 use ndarray::array;
 
 #[test]

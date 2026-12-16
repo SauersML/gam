@@ -6,8 +6,7 @@ use survival_prediction::{
 
 use gam::families::inference::coefficient_layout::{coefficient_layout, draw_names};
 use gam::families::inference::saved_summary::{
-    prediction_model_class_label, saved_model_report_input, scan_introspection,
-    scan_smooth_label,
+    prediction_model_class_label, saved_model_report_input,
 };
 
 use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
