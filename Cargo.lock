@@ -3632,9 +3632,7 @@ name = "gam-gpu"
 version = "0.3.157"
 dependencies = [
  "cudarc",
- "faer",
  "gam-linalg",
- "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "libloading 0.9.0",

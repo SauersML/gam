@@ -51,8 +51,8 @@ pub use evidence::{
 pub use topology_selector::{
     TopologyCandidateEvidence, TopologyCandidateFailure, TopologyCandidateFailureStage,
     TopologyCandidateOutcome, TopologyCandidateRanked, TopologyCandidateSelectionResult,
-    TopologyRaceParallelCandidate, TopologySelectionScoreKind, TopologySelectionScoreScale,
-    run_topology_race_parallel, select_topology_candidate_lifecycle, tk_normalized_score,
+    TopologySelectionScoreKind, TopologySelectionScoreScale, select_topology_candidate_lifecycle,
+    tk_normalized_score,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.

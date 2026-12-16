@@ -1,6 +1,4 @@
 use gam::inference::probability::signed_log_sum_exp;
-use gam::linalg::utils::solve_spd_pcg;
-use ndarray::{Array1, array};
 
 #[test]
 fn signed_log_sum_exp_matches_two_term_logsumexp_wide_range() {
@@ -24,22 +22,4 @@ fn signed_log_sum_exp_matches_two_term_logsumexp_wide_range() {
             "Two-term log-sum-exp should agree with stable reference to at least 1e-12"
         );
     }
-}
-
-#[test]
-fn solve_spd_pcg_recovers_solution_with_residual_tolerance() {
-    let a = array![[6.0, 2.0, 1.0], [2.0, 5.0, 1.0], [1.0, 1.0, 4.0],];
-    let x_true = array![1.0, -2.0, 0.5];
-    let b = a.dot(&x_true);
-    let m = array![a[[0, 0]], a[[1, 1]], a[[2, 2]]];
-
-    let x = solve_spd_pcg(|v| a.dot(v), &b, &m, 1e-12, 50)
-        .expect("PCG should solve SPD system with diagonal preconditioner");
-    let residual: Array1<f64> = a.dot(&x) - &b;
-    let rinf = residual.iter().fold(0.0_f64, |acc, &ri| acc.max(ri.abs()));
-
-    assert!(
-        rinf <= 1e-10,
-        "PCG solve should satisfy Ax=b within configured tolerance for SPD input"
-    );
 }

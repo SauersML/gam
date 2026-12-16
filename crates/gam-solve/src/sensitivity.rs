@@ -14,23 +14,11 @@
 //! responses (data attribution). One identity, read off in whichever
 //! direction a diagnostic needs it.
 //!
-//! Before this, the tree computed `H⁻¹·` in independent dialects with
-//! independent factorizations — an
-//! `ift_dbeta_drho_from_solver` solve-closure and a separate coned variant
-//! (evidence.rs), and the projected pseudo-inverse of the rank-deficient
-//! LAML kernel (unified.rs) — so each site had to answer on its own the
-//! question that actually causes bugs: **which inverse is "H⁻¹"?** The
-//! large-scale fix 0dc469bd and the #901 layer-2 investigation are both
-//! incidents of two sites answering differently.
-//!
-//! [`FitSensitivity`] is the single answer. It is built once at the optimum
-//! from whichever factored form the solver already has — a faer Cholesky
-//! factor, a raw lower-triangular (arrow-Schur) factor, or the projected
-//! pseudo-inverse `U · M⁻¹ · Uᵀ` (the #752/#901 intrinsic-quotient
-//! convention) — and every consumer asks it, never a factor directly.
-//! Consumers therefore cannot disagree about the inverse, and every
-//! batching/cone improvement made inside `FitSensitivity::apply_multi` is
-//! inherited by all of them at once.
+//! [`FitSensitivity`] is the single answer to **which inverse is "H⁻¹"?** It is
+//! built once at the optimum from whichever factored form the solver already
+//! has — a faer Cholesky factor, or the projected pseudo-inverse
+//! `U · M⁻¹ · Uᵀ` of a rank-deficient LAML kernel (#752/#901) — and every
+//! consumer asks it, never a factor directly, so no two of them can disagree.
 //!
 //! The channels, each a one-line restatement of the identity above:
 //!
@@ -57,9 +45,6 @@ pub enum FittedInverse<'a> {
     /// Cholesky factor of the (stabilized) penalized Hessian: the
     /// full-rank convention (PIRLS / ALO path).
     FaerCholesky(&'a FaerCholeskyFactor),
-    /// Raw lower-triangular Cholesky factor `L` with `H = L·Lᵀ` (the
-    /// arrow-Schur reduced factor in evidence.rs).
-    LowerTriangular(&'a Array2<f64>),
     /// Projected (pseudo-)inverse `U · M⁻¹ · Uᵀ` over a column basis `U`
     /// (p × r) with reduced inverse `M⁻¹` (r × r) — the rank-deficient
     /// LAML convention (#752/0dc469bd/#901): the inverse acts on
@@ -105,9 +90,6 @@ impl<'a> FitSensitivity<'a> {
         assert_eq!(rhs.len(), self.dim, "FitSensitivity rhs dimension");
         match &self.inverse {
             FittedInverse::FaerCholesky(factor) => factor.solvevec(rhs),
-            FittedInverse::LowerTriangular(factor) => {
-                gam_linalg::triangular::cholesky_solve_vector(factor.view(), rhs.view())
-            }
             FittedInverse::Projected {
                 basis,
                 reduced_inverse,
@@ -133,9 +115,6 @@ impl<'a> FitSensitivity<'a> {
                 let mut out = rhs.to_owned();
                 factor.solve_mat_in_place(&mut out);
                 out
-            }
-            FittedInverse::LowerTriangular(factor) => {
-                gam_linalg::triangular::cholesky_solve_matrix(*factor, rhs)
             }
             FittedInverse::Projected {
                 basis,
@@ -196,7 +175,7 @@ impl<'a> FitSensitivity<'a> {
         {
             return None;
         }
-        let labels = crate::evidence::coupling_components(hessian);
+        let labels = coupling_components(hessian);
         if labels.len() != p {
             return None;
         }
@@ -211,7 +190,7 @@ impl<'a> FitSensitivity<'a> {
                 .filter(|idx| *idx < p)
                 .filter(|idx| dg_dt[[*idx, a]] != 0.0)
                 .collect();
-            let cone = crate::evidence::cone_of_influence(&labels, &support);
+            let cone = cone_of_influence(&labels, &support);
             if !cone.is_empty() {
                 active.push((a, cone));
             }
@@ -240,6 +219,111 @@ impl<'a> FitSensitivity<'a> {
 
 }
 
+/// Coupling components of a symmetric coefficient Hessian: the connected
+/// components of the graph whose vertices are coefficient indices `0..p` and
+/// whose edges are the structurally nonzero off-diagonal entries of `H` (#779).
+///
+/// Returns a length-`p` vector of component labels in `0..num_components`,
+/// where two indices share a label iff they are connected through a chain of
+/// nonzero `H[i,j]` couplings. This is the exact structural partition the
+/// cone-of-influence sensitivity reuse is keyed on: a smoothing-parameter move
+/// whose stationarity-gradient derivative `∂g/∂ρ` is supported only inside one
+/// component can change `β = -H⁻¹ ∂g/∂ρ` only inside that same component, so
+/// the sensitivity of every *other* component is provably unchanged and may be
+/// reused unrecomputed (lazy/local propagation).
+///
+/// The nonzero test is exact (`!= 0.0`), matching the structural-coupling gate
+/// used elsewhere for the joint inner Hessian: a tolerance would risk dropping a
+/// genuine (small) coupling edge and silently biasing the propagated sensitivity
+/// — the failure mode #779/#740 explicitly guard against. A block-diagonal `H`
+/// yields the all-singletons partition (one component per block-decoupled
+/// coordinate); a fully coupled `H` yields a single component (no shortcut, the
+/// full joint solve is required — and is what the non-coned path performs).
+fn coupling_components(hessian: ArrayView2<'_, f64>) -> Vec<usize> {
+    let p = hessian.nrows();
+    if p == 0 || hessian.ncols() != p {
+        return Vec::new();
+    }
+    // Union-find with path compression and union by size.
+    let mut parent: Vec<usize> = (0..p).collect();
+    let mut size: Vec<usize> = vec![1; p];
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    for i in 0..p {
+        for j in (i + 1)..p {
+            // Symmetric structure: an edge exists if either triangle is nonzero,
+            // so a numerically one-sided fill still couples the two indices.
+            if hessian[[i, j]] != 0.0 || hessian[[j, i]] != 0.0 {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    let (small, large) = if size[ri] < size[rj] {
+                        (ri, rj)
+                    } else {
+                        (rj, ri)
+                    };
+                    parent[small] = large;
+                    size[large] += size[small];
+                }
+            }
+        }
+    }
+
+    // Relabel roots to a dense `0..num_components` range, preserving
+    // first-seen order so labels are deterministic.
+    let mut label_of_root: Vec<Option<usize>> = vec![None; p];
+    let mut next_label = 0usize;
+    let mut labels = vec![0usize; p];
+    for idx in 0..p {
+        let root = find(&mut parent, idx);
+        let label = match label_of_root[root] {
+            Some(l) => l,
+            None => {
+                let l = next_label;
+                label_of_root[root] = Some(l);
+                next_label += 1;
+                l
+            }
+        };
+        labels[idx] = label;
+    }
+    labels
+}
+
+/// The cone of influence of a single stationarity-gradient derivative column
+/// whose support (the coefficient indices where `∂g/∂ρ_k` is nonzero) lies in
+/// `support`: the set of coefficient indices in the same coupling component(s)
+/// as that support, given precomputed `labels` from `coupling_components`.
+///
+/// `β_k = -H⁻¹ ∂g/∂ρ_k` is exactly zero outside this cone, so a confined solve
+/// (or reuse of a cached zero) is exact, not an approximation. An empty support
+/// (a structurally inactive `ρ_k`, e.g. a rank-0 or out-of-range penalty block)
+/// yields an empty cone: the sensitivity is identically zero and no solve is
+/// needed at all.
+fn cone_of_influence(labels: &[usize], support: &[usize]) -> Vec<usize> {
+    if support.is_empty() {
+        return Vec::new();
+    }
+    let mut in_cone_labels: Vec<usize> = support
+        .iter()
+        .filter_map(|&idx| labels.get(idx).copied())
+        .collect();
+    in_cone_labels.sort_unstable();
+    in_cone_labels.dedup();
+    if in_cone_labels.is_empty() {
+        return Vec::new();
+    }
+    (0..labels.len())
+        .filter(|idx| in_cone_labels.binary_search(&labels[*idx]).is_ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +340,209 @@ mod tests {
         assert!(s.mode_response(bad.view()).is_none());
         let wrong_dim = array![[1.0], [0.0], [0.0]];
         assert!(s.mode_response(wrong_dim.view()).is_none());
+    }
+
+    // Dense `H⁻¹` apply via explicit inverse (test-only reference solver).
+    fn dense_inverse(h: &Array2<f64>) -> Array2<f64> {
+        let p = h.nrows();
+        let mut aug = Array2::<f64>::zeros((p, 2 * p));
+        for i in 0..p {
+            for j in 0..p {
+                aug[[i, j]] = h[[i, j]];
+            }
+            aug[[i, p + i]] = 1.0;
+        }
+        for col in 0..p {
+            let mut pivot = col;
+            for row in (col + 1)..p {
+                if aug[[row, col]].abs() > aug[[pivot, col]].abs() {
+                    pivot = row;
+                }
+            }
+            if pivot != col {
+                for j in 0..(2 * p) {
+                    aug.swap([col, j], [pivot, j]);
+                }
+            }
+            let d = aug[[col, col]];
+            for j in 0..(2 * p) {
+                aug[[col, j]] /= d;
+            }
+            for row in 0..p {
+                if row == col {
+                    continue;
+                }
+                let f = aug[[row, col]];
+                if f != 0.0 {
+                    for j in 0..(2 * p) {
+                        aug[[row, j]] -= f * aug[[col, j]];
+                    }
+                }
+            }
+        }
+        let mut inv = Array2::<f64>::zeros((p, p));
+        for i in 0..p {
+            for j in 0..p {
+                inv[[i, j]] = aug[[i, p + j]];
+            }
+        }
+        inv
+    }
+
+    #[test]
+    fn coupling_components_block_diagonal_is_all_singletons_by_block() {
+        // Two decoupled 2x2 blocks: {0,1} and {2,3}.
+        let mut h = Array2::<f64>::eye(4);
+        h[[0, 1]] = 0.3;
+        h[[1, 0]] = 0.3;
+        h[[2, 3]] = 0.7;
+        h[[3, 2]] = 0.7;
+        let labels = coupling_components(h.view());
+        assert_eq!(labels[0], labels[1]);
+        assert_eq!(labels[2], labels[3]);
+        assert_ne!(labels[0], labels[2]);
+        // Exactly two components.
+        let mut uniq = labels.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 2);
+    }
+
+    #[test]
+    fn coupling_components_fully_coupled_is_one_component() {
+        let mut h = Array2::<f64>::eye(3);
+        for i in 0..3 {
+            for j in 0..3 {
+                if i != j {
+                    h[[i, j]] = 0.1;
+                }
+            }
+        }
+        let labels = coupling_components(h.view());
+        assert!(labels.iter().all(|&l| l == labels[0]));
+    }
+
+    #[test]
+    fn coupling_components_transitive_chain_merges() {
+        // 0-1 and 1-2 coupled (but no direct 0-2 edge) must form one component.
+        let mut h = Array2::<f64>::eye(3);
+        h[[0, 1]] = 0.5;
+        h[[1, 0]] = 0.5;
+        h[[1, 2]] = 0.5;
+        h[[2, 1]] = 0.5;
+        let labels = coupling_components(h.view());
+        assert_eq!(labels[0], labels[1]);
+        assert_eq!(labels[1], labels[2]);
+    }
+
+    #[test]
+    fn cone_of_influence_empty_support_is_empty() {
+        let labels = vec![0usize, 0, 1, 1];
+        assert!(cone_of_influence(&labels, &[]).is_empty());
+    }
+
+    #[test]
+    fn cone_of_influence_returns_full_component() {
+        let labels = vec![0usize, 0, 1, 1];
+        // Support in component 0 -> cone is {0,1}.
+        assert_eq!(cone_of_influence(&labels, &[0]), vec![0, 1]);
+        // Support spanning both -> cone is everything.
+        assert_eq!(cone_of_influence(&labels, &[1, 2]), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn coned_matches_full_solve_on_fully_coupled_hessian() {
+        // Fully coupled SPD H: cone is the whole space, result must equal the
+        // unconfined sensitivity-operator mode response bit-for-bit.
+        let h = Array2::from_shape_vec((3, 3), vec![4.0, 1.0, 0.5, 1.0, 3.0, 0.8, 0.5, 0.8, 2.5])
+            .unwrap();
+        let inv = dense_inverse(&h);
+        // Two ρ-columns, each supported on a single coefficient.
+        let mut dg = Array2::<f64>::zeros((3, 2));
+        dg[[0, 0]] = 1.3;
+        dg[[2, 1]] = -0.7;
+        let supports = vec![0..1usize, 2..3usize];
+
+        let eye: Array2<f64> = Array2::eye(3);
+        let op = FitSensitivity::from_projected(&eye, &inv);
+        let full = op.mode_response(dg.view()).unwrap();
+        let coned = op
+            .mode_response_coned(h.view(), dg.view(), &supports)
+            .unwrap();
+        for i in 0..3 {
+            for a in 0..2 {
+                assert!(
+                    (full[[i, a]] - coned[[i, a]]).abs() < 1e-12,
+                    "fully-coupled mismatch at ({i},{a}): {} vs {}",
+                    full[[i, a]],
+                    coned[[i, a]]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coned_confines_to_component_on_decoupled_hessian() {
+        // Block-decoupled H: blocks {0,1} and {2,3}. A column supported only in
+        // block {0,1} must produce sensitivity zero in block {2,3}, and match
+        // the exact solution within its own block.
+        let mut h = Array2::<f64>::zeros((4, 4));
+        // Block A.
+        h[[0, 0]] = 4.0;
+        h[[1, 1]] = 3.0;
+        h[[0, 1]] = 1.0;
+        h[[1, 0]] = 1.0;
+        // Block B.
+        h[[2, 2]] = 2.0;
+        h[[3, 3]] = 5.0;
+        h[[2, 3]] = 0.6;
+        h[[3, 2]] = 0.6;
+        let inv = dense_inverse(&h);
+
+        let mut dg = Array2::<f64>::zeros((4, 1));
+        dg[[0, 0]] = 0.9;
+        dg[[1, 0]] = -0.4;
+        let support_range = 0..2usize;
+        let supports = std::slice::from_ref(&support_range);
+
+        let eye: Array2<f64> = Array2::eye(4);
+        let coned = FitSensitivity::from_projected(&eye, &inv)
+            .mode_response_coned(h.view(), dg.view(), supports)
+            .unwrap();
+        // Exact reference: -H⁻¹ q. Off-block entries are exactly zero already
+        // (decoupled inverse), and the cone must preserve the in-block ones.
+        let q = dg.column(0).to_owned();
+        let exact = inv.dot(&q).mapv(|v| -v);
+        for i in 0..4 {
+            assert!(
+                (coned[[i, 0]] - exact[[i]]).abs() < 1e-12,
+                "decoupled mismatch at {i}: {} vs {}",
+                coned[[i, 0]],
+                exact[[i]]
+            );
+        }
+        // Block B is outside the cone -> exactly zero.
+        assert_eq!(coned[[2, 0]], 0.0);
+        assert_eq!(coned[[3, 0]], 0.0);
+    }
+
+    #[test]
+    fn coned_skips_inactive_column_with_empty_support() {
+        let h = Array2::<f64>::eye(2);
+        let dg = Array2::<f64>::zeros((2, 1));
+        // Inactive ρ: empty support, must be skipped without solving.
+        let empty_support = 0..0usize;
+        let supports = std::slice::from_ref(&empty_support);
+        // A NaN inverse: an empty-support column must be skipped WITHOUT
+        // solving, so the operator's finite-check never sees the NaN and the
+        // result is `Some(zeros)`. Were the inactive column ever solved, the
+        // NaN would propagate and `mode_response_coned` would return `None`.
+        let eye: Array2<f64> = Array2::eye(2);
+        let nan_inv = Array2::<f64>::from_elem((2, 2), f64::NAN);
+        let coned = FitSensitivity::from_projected(&eye, &nan_inv)
+            .mode_response_coned(h.view(), dg.view(), supports)
+            .unwrap();
+        assert_eq!(coned[[0, 0]], 0.0);
+        assert_eq!(coned[[1, 0]], 0.0);
     }
 }

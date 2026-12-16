@@ -14,7 +14,6 @@ pub mod device;
 pub mod device_cache;
 pub mod device_runtime;
 pub mod driver;
-pub mod engagement;
 pub mod linalg_dispatch;
 pub mod numerics_device;
 pub mod numerics_host;
@@ -24,14 +23,11 @@ pub mod row_kernel_race;
 pub mod solver;
 
 pub use device::GpuDeviceInfo;
-pub use linalg_dispatch::CholeskyVerdict;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};
 pub use gpu_error::GpuError;
 pub use policy::GpuDispatchPolicy;
 pub use pool::{balanced_partition, scatter_batched};
-pub use row_kernel_race::{
-    ReusedStateRace, RowKernelShape, race_row_kernel, run_measured_row_kernel,
-};
+pub use row_kernel_race::{ReusedStateRace, RowKernelShape, race_row_kernel};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -78,13 +74,7 @@ impl fmt::Display for GpuPolicy {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GpuKernel {
-    DenseMatvec,
-    DenseTransposeMatvec,
     DenseXtWX,
-    CandidateScreen,
-    DenseSolve,
-    MatrixFreePcg,
-    SparseAssembly,
     /// The BMS FLEX row-primary Hessian kept device-resident with its dense
     /// designs, raced over one inner step: its build and every HVP against it.
     MarginalSlopeRows,
@@ -104,20 +94,13 @@ pub enum GpuKernel {
     RowHessianMatvec,
     /// The BMS per-row Hessian diagonal over host-resident rows.
     RowHessianDiagonal,
-    RemlTrace,
     FinalInference,
 }
 
 impl GpuKernel {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DenseMatvec => "dense-matvec",
-            Self::DenseTransposeMatvec => "dense-transpose-matvec",
             Self::DenseXtWX => "dense-xtwx",
-            Self::CandidateScreen => "candidate-screen",
-            Self::DenseSolve => "dense-solve",
-            Self::MatrixFreePcg => "matrix-free-pcg",
-            Self::SparseAssembly => "sparse-assembly",
             Self::MarginalSlopeRows => "marginal-slope-rows",
             Self::MarginalSlopeRowsHostPin => "marginal-slope-rows-host-pin",
             Self::SurvivalMarginalSlopeRows => "survival-marginal-slope-rows",
@@ -127,7 +110,6 @@ impl GpuKernel {
             Self::SaeRowJetBilinear => "sae-row-jet-bilinear",
             Self::RowHessianMatvec => "row-hessian-matvec",
             Self::RowHessianDiagonal => "row-hessian-diagonal",
-            Self::RemlTrace => "reml-trace",
             Self::FinalInference => "final-inference",
         }
     }
@@ -486,21 +468,13 @@ pub fn log_backend_inventory_once() {
             "none"
         };
         log::trace!(
-            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference",
+            "[GPU backend] policy={} compiled_backends={} kernels=dense-xtwx,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,final-inference",
             global_policy().as_str(),
             compiled_backends
         );
     });
 }
 
-#[inline]
-pub fn try_fast_atb_on_ordinal(
-    ordinal: usize,
-    a: ndarray::ArrayView2<'_, f64>,
-    b: ndarray::ArrayView2<'_, f64>,
-) -> Option<ndarray::Array2<f64>> {
-    linalg_dispatch::try_fast_atb_on_ordinal(ordinal, a, b)
-}
 #[inline]
 pub fn try_fast_ab_broadcast_b_batched(
     a: ndarray::ArrayView3<'_, f64>,
@@ -522,23 +496,6 @@ pub fn try_fast_abt_strided_batched_with_policy(
     policy: GpuPolicy,
 ) -> Option<ndarray::Array3<f64>> {
     linalg_dispatch::try_fast_abt_strided_batched_with_policy(a, b, policy)
-}
-#[inline]
-pub fn try_cholesky_lower_inplace(a: &mut ndarray::Array2<f64>) -> Option<CholeskyVerdict> {
-    linalg_dispatch::try_cholesky_lower_inplace(a)
-}
-#[inline]
-pub fn try_cholesky_batched_lower_inplace(
-    matrices: &mut [ndarray::Array2<f64>],
-) -> Option<CholeskyVerdict> {
-    linalg_dispatch::try_cholesky_batched_lower_inplace(matrices)
-}
-#[inline]
-pub fn try_cholesky_batched_lower_inplace_with_policy(
-    matrices: &mut [ndarray::Array2<f64>],
-    policy: GpuPolicy,
-) -> Option<CholeskyVerdict> {
-    linalg_dispatch::try_cholesky_batched_lower_inplace_with_policy(matrices, policy)
 }
 #[inline]
 pub fn try_solve_lower_triangular_matrix(
@@ -570,18 +527,6 @@ mod policy_tests {
         assert_eq!(GpuPolicy::parse("cpu"), None);
         assert_eq!(GpuPolicy::parse(""), None);
         assert_eq!(GpuPolicy::parse("wat"), None);
-    }
-
-    #[test]
-    fn execution_path_defaults_to_cpu() {
-        use gam_problem::ExecutionPath;
-        // The truthful execution-path classifier must default to the CPU path,
-        // so a result struct that is never told otherwise cannot claim the
-        // device (the original `used_device: bool` defaulted the same way, but
-        // now the "no device" state is a named, non-lying variant).
-        assert_eq!(ExecutionPath::default(), ExecutionPath::Cpu);
-        assert!(!ExecutionPath::Cpu.used_device());
-        assert!(ExecutionPath::GpuResidentFull.used_device());
     }
 
     #[test]

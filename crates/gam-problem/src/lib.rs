@@ -28,7 +28,6 @@ pub mod dispersion;
 pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
-pub mod execution_path;
 pub mod failure_category;
 pub mod family_options;
 pub mod finite_validation;
@@ -132,7 +131,6 @@ pub use estimation_error::{
     StationarityStandard,
 };
 pub use estimation_error::FitStationarityEvidence;
-pub use execution_path::ExecutionPath;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
 pub use family_options::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};

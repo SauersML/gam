@@ -10,7 +10,6 @@ repository = "https://github.com/SauersML/gam"
 workspace = true
 
 [dependencies]
-faer = "0.24.4"
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 libloading = "0.9.0"
@@ -25,5 +24,4 @@ cudarc.workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
-gam-problem = { path = "../gam-problem" }
 tempfile = "3.27.0"

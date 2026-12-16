@@ -1229,13 +1229,18 @@ where
         hv
     };
 
-    let solution =
-        gam_linalg::utils::solve_spd_pcg(apply_h, gradient, &precond_diag, rel_tol, max_iter)
-            .ok_or(EstimationError::LinearSystemSolveFailed(
-                FaerLinalgError::FactorizationFailed {
-                    context: "PIRLS implicit PCG solve exhausted",
-                },
-            ))?;
+    let (solution, _) = gam_linalg::utils::solve_spd_pcg_with_info_into(
+        |v, out| out.assign(&apply_h(v)),
+        gradient,
+        &precond_diag,
+        rel_tol,
+        max_iter,
+    )
+    .ok_or(EstimationError::LinearSystemSolveFailed(
+        FaerLinalgError::FactorizationFailed {
+            context: "PIRLS implicit PCG solve exhausted",
+        },
+    ))?;
 
     direction_out.assign(&solution);
     direction_out.mapv_inplace(|v| -v);
