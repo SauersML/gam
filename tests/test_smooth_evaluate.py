@@ -210,7 +210,7 @@ def test_matern_is_the_closed_form_kernel(nu: float) -> None:
         (CASES["bspline"][0], (LINE[:, None],), "one-dimensional"),
         (BSpline(), (LINE,), "whole knot vector"),
         (BSpline(knots="ten"), (LINE,), "a number of knots or a list of knots"),
-        (BSpline(knots=5, period=-1.0), (LINE,), "positive period"),
+        (BSpline(knots=5, period=-1.0, origin=0.0), (LINE,), "positive period"),
         (Duchon(centers=5), (LINE,), "one row per center"),
         (Matern(centers=CENTERS), PLANE.T, "length_scale"),
         (Sphere(degree=50), PLANE.T, "cap is 32"),
@@ -240,7 +240,7 @@ def test_a_penalty_is_symmetric_and_never_negative(name: str) -> None:
         (Duchon(centers=np.array([0.0, 0.1, 0.35, 0.5, 0.8, 0.95])), 1.0),
         (Duchon(centers=np.array([0.0, 0.1, 0.35, 0.5, 0.8, 0.95]), periods=(1.0,)), 1.0),
         (BSpline(knots=CLAMPED), 1.0),
-        (BSpline(knots=7, period=2.5), 2.5),
+        (BSpline(knots=7, period=2.5, origin=0.0), 2.5),
     ],
 )
 def test_a_penalty_is_the_integral_of_the_squared_second_derivative(
