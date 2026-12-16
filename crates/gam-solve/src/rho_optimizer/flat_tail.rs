@@ -18,7 +18,7 @@ use super::bridges::evaluate_with_certificate_evidence;
 use super::decrement_bands::outer_value_band;
 use super::run::{
     OuterConfig, outer_dominance_band, outer_model_domain_bounds_template,
-    outer_value_agreement_bound,
+    outer_value_agreement_bound, terminal_state_is_reset,
 };
 use super::{OuterEvalOrder, OuterObjective, OuterResult};
 use crate::estimate::EstimationError;
@@ -57,7 +57,9 @@ pub(super) enum FlatTail {
 ///
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
 /// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
-/// does not hide the others; a coordinate refused alone ends that way.
+/// does not hide the others; a coordinate refused alone ends that way. Each group starts from
+/// the baseline the point itself was evaluated from: where the inner problem has two modes, the
+/// last trial can have left it in the worse one, which would hide a fall.
 ///
 /// Towards either end the penalized Hessian can lose its condition, and the criterion is then
 /// computed with an error far above the band `b`. A trial is lower only by what exceeds `b`
@@ -93,6 +95,9 @@ pub(super) fn walk_tails(
             .collect();
         let mut groups = vec![walking];
         while let Some(mut walking) = groups.pop() {
+            if !walking.is_empty() && terminal_state_is_reset(obj, config) {
+                obj.reset();
+            }
             let mut slopes = gradient.clone();
             let mut reach = 0.0;
             while !walking.is_empty() {
