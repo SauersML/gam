@@ -33,10 +33,10 @@ use ndarray::array;
 /// the real defect's shape, where the two inner optima share the outer
 /// gradient but differ in objective value.
 ///
-/// Consequence: with NO terminal reset, two evaluations of the certified point can
-/// differ by `BASIN_BUMP` (whole-basin disagreement, not roundoff), and the
-/// certificate refuses the point. With the terminal reset, every one of them
-/// starts from the un-bumped baseline and they agree bitwise.
+/// Consequence: with NO terminal reset, `finalize` and the certifying re-eval
+/// are one flip apart, so their objective values differ by `BASIN_BUMP`
+/// (whole-basin disagreement, not roundoff). With the terminal reset, both
+/// start from the un-bumped baseline and agree bitwise.
 struct BimodalTerminalObjective {
     owns_terminal: bool,
     warm_bumped: Arc<Mutex<bool>>,
@@ -182,7 +182,7 @@ impl OuterObjective for BimodalTerminalObjective {
     }
 }
 
-fn run_bimodal_terminal(owns_terminal: bool) -> Result<(f64, f64), EstimationError> {
+fn run_bimodal_terminal(owns_terminal: bool) -> (f64, f64) {
     let warm_bumped = Arc::new(Mutex::new(false));
     let finalize_installed = Arc::new(Mutex::new(None));
     let mut obj = BimodalTerminalObjective {
@@ -196,13 +196,15 @@ fn run_bimodal_terminal(owns_terminal: bool) -> Result<(f64, f64), EstimationErr
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
         .with_initial_rho(array![0.0]);
-    let result = problem.run(&mut obj, "bimodal-terminal")?;
+    let result = problem
+        .run(&mut obj, "bimodal-terminal")
+        .expect("stationary seed must certify");
     assert!(result.converged(), "stationary seed must converge");
     let installed = finalize_installed
         .lock()
         .expect("the finalize_installed mutex is not poisoned")
         .expect("finalize must have installed a terminal mode");
-    Ok((installed, result.final_value))
+    (installed, result.final_value)
 }
 
 #[test]
@@ -210,8 +212,7 @@ fn terminal_reset_binds_bimodal_mode_owner_bitwise() {
     // WITH the ownership flag: the terminal reset fires before BOTH the
     // finalize install and the certifying re-eval, so the mode's objective and
     // the certified value come from the same un-bumped baseline — bitwise equal.
-    let (installed, final_value) =
-        run_bimodal_terminal(true).expect("a reset terminal state must certify");
+    let (installed, final_value) = run_bimodal_terminal(true);
     assert_eq!(
         installed.to_bits(),
         final_value.to_bits(),
@@ -221,21 +222,22 @@ fn terminal_reset_binds_bimodal_mode_owner_bitwise() {
 }
 
 #[test]
-fn without_ownership_flag_a_bimodal_terminal_is_refused() {
-    // WITHOUT the flag (and no inner_progress wired) nothing resets the state, so the
-    // certified point, evaluated again after the tail walk, lands in the other basin.
-    // Its value depends on what was evaluated before, and the certificate says so.
-    let refusal = run_bimodal_terminal(false)
-        .expect_err("control: without the ownership flag the terminal state must be refused")
-        .to_string();
-    assert!(refusal.contains("does not reproduce its value"), "{refusal}");
-    // At ρ = 0 the two basins are worth exactly 0 and BASIN_BUMP.
-    for basin in [0.0, BASIN_BUMP] {
-        assert!(
-            refusal.contains(&format!("{basin:.16e}")),
-            "the two values must be a whole basin apart ({basin:.16e}): {refusal}"
-        );
-    }
+fn without_ownership_flag_bimodal_terminal_bind_fails() {
+    // WITHOUT the flag (and no inner_progress wired): no terminal reset, so
+    // finalize and the certifying re-eval are one warm-parity flip apart and
+    // settle in different basins — a whole-basin bitwise mismatch, i.e. the
+    // spurious bind failure this fix removes.
+    let (installed, final_value) = run_bimodal_terminal(false);
+    assert_ne!(
+        installed.to_bits(),
+        final_value.to_bits(),
+        "control: without the ownership flag the bimodal finalize/certify pair must disagree",
+    );
+    assert!(
+        (installed - final_value).abs() >= BASIN_BUMP - 1e-9,
+        "the disagreement must be a whole-basin gap (~{BASIN_BUMP}), not roundoff: \
+         installed={installed:.17e} final_value={final_value:.17e}",
+    );
 }
 
 // ─── #2357 interior strict-saddle escape ──────────────────────────
