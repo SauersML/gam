@@ -41,5 +41,5 @@ pyGAM 20, gam grows the basis with the data), so read time and error together.
 - A process over `--limit` seconds is stopped and reported, and that tool skips the larger sizes
   of that model. A failed fit is reported, never dropped.
 
-The nightly numbers and the losses, sorted by how far gam is behind, are in
+The published numbers and the losses, sorted by how far gam is behind, are in
 [docs/benchmarks.md](../../docs/benchmarks.md).
