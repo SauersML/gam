@@ -108,7 +108,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
 // under one of those readings and no mixture, so it is a different wire shape at the same
 // field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
+// v42 carries the shape of a joint latent law that moves with the covariates (#2949):
+// `SurvivalJointLatentLaw` gains `shape`, from which a row's node weights are formed. A
+// reader without the field would anchor every row on the pooled weights.
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///
