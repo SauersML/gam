@@ -12,8 +12,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
 
-pub use gam_problem::ExecutionPath;
-
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
     profiled_gaussian_standard_deviation: Option<f64>,

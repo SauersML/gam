@@ -24,5 +24,4 @@ cudarc.workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
-gam-problem = { path = "../gam-problem" }
 tempfile = "3.27.0"
