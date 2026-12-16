@@ -2166,7 +2166,7 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
     ) -> Result<(EvalShared, Option<std::sync::Arc<super::CriterionRankDecision>>), EstimationError>
     {
-        let bundle = self.obtain_eval_bundle(rho)?;
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
         if bundle.criterion_rank_decision().is_none()
             && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
         {

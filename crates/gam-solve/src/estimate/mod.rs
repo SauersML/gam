@@ -73,6 +73,7 @@ mod parametric_term_summary;
 mod penalty;
 mod prefit;
 pub mod rho_domain;
+mod search_start;
 mod smooth_term_summary;
 pub(crate) mod smoothing_correction;
 pub mod smoothing_curvature;

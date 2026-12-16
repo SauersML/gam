@@ -1240,6 +1240,44 @@ pub(crate) fn conditioned_outer_response(
     }
 }
 
+/// The Gaussian sufficient statistics of the original response, from those of
+/// the response [`conditioned_outer_response`] built.
+///
+/// With `u` the conditioned response less the offset, `y − offset = s·u + c·1`:
+/// the scale `s` differs from one only where the offset is zero
+/// ([`gaussian_identity_response_scale`]). The intercept column is the constant
+/// `1` a nonzero `c` was taken against, so `XᵀW1` is that column of `XᵀWX` and
+///
+/// ```text
+///   XᵀW(y − offset) = s·XᵀWu + c·XᵀW1,
+///   ‖y − offset‖²_W = s²·‖u‖²_W + 2sc·1ᵀWu + c²·1ᵀW1.
+/// ```
+///
+/// No row is read, so the accept fit costs no second `XᵀWX`.
+fn unconditioned_response_statistics(
+    conditioned: &pirls::GaussianFixedCache,
+    center: f64,
+    scale: f64,
+    intercept: Option<usize>,
+) -> pirls::GaussianFixedCache {
+    let mut xtwy_orig = &conditioned.xtwy_orig * scale;
+    let mut centered_weighted_y_sq = scale * scale * conditioned.centered_weighted_y_sq;
+    if let Some(intercept) = intercept {
+        centered_weighted_y_sq += center
+            * (2.0 * scale * conditioned.xtwy_orig[intercept]
+                + center * conditioned.xtwx_orig[[intercept, intercept]]);
+        xtwy_orig.scaled_add(center, &conditioned.xtwx_orig.column(intercept));
+    }
+    pirls::GaussianFixedCache {
+        xtwx_orig: conditioned.xtwx_orig.clone(),
+        xtwy_orig,
+        centered_weighted_y_sq,
+        row_prediction_is_stale: conditioned.row_prediction_is_stale,
+        xtwx_sparse_orig: conditioned.xtwx_sparse_orig.clone(),
+        frozen_rows: None,
+    }
+}
+
 /// Pin the λ-search nuisance freeze to a canonical, cache-independent anchor
 /// (#2363).
 ///
@@ -1670,18 +1708,15 @@ where
     // fixed while `λ̂` moves with those units, off the domain's lower face in
     // small units. It needs no inner solve, so it exists where the solve at the
     // canonical anchor refuses.
-    let domain_weights = if k == 0 {
-        w_o.to_owned()
+    let start_curvature = if k == 0 {
+        None
     } else {
-        reml_state.start_curvature_weights()?
+        Some(reml_state.start_curvature()?)
     };
-    let rho_resolvability =
-        crate::estimate::rho_domain::resolvability_domain_and_limit_faces_from_design(
-            domain_weights.view(),
-            &reml_state.x,
-            canonical_shared.as_slice(),
-        )
-        .map_err(EstimationError::LayoutError)?;
+    let rho_resolvability = crate::estimate::rho_domain::resolvability_domain_and_limit_faces(
+        start_curvature.as_ref(),
+        canonical_shared.as_slice(),
+    );
     // The domain is a numerical device, not the prior: the ρ-posterior
     // integrates over all of ℝ^K and continues the criterion past each
     // saturated face (#2812).
@@ -1927,8 +1962,11 @@ where
                 // The `initial.sp` point balances each penalty against the
                 // working weight at the cold P-IRLS start, which needs no inner
                 // solve, so it exists even where the solve at `anchor` refuses.
-                reml_state
-                    .analytic_initial_sp_rho(&anchor, start_bounds)?
+                start_curvature
+                    .as_ref()
+                    .and_then(|curvature| {
+                        reml_state.analytic_initial_sp_rho(&anchor, start_bounds, curvature)
+                    })
                     .unwrap_or(anchor)
             };
             log::debug!(
@@ -2749,22 +2787,19 @@ where
             continue;
         }
 
-        // Reuse the Gaussian-Identity XᵀWX cache the outer loop already populated,
-        // so the final accept-fit skips the streaming GEMM as well.
-        //
-        // When the outer loop conditioned the response (centering for #1000, scaling
-        // for #1127), that cache holds `XᵀW((y−center)/scale)`; the accept-fit runs
-        // on the *original* response `y_o`, so reusing the conditioned `XᵀWy` would
-        // solve on the shifted/rescaled scale and report every fitted value, residual
-        // and dispersion off the user's scale. Rebuild the cross-product from the
-        // original response in that case — the constant `XᵀWX` block is the only part
-        // the cache would have saved, a one-off cost paid only on the rare
-        // large-mean / small-magnitude responses that trigger conditioning.
-        let final_cache_handle = if response_center.is_some() || response_scale.is_some() {
-            None
-        } else {
-            reml_state.gaussian_fixed_cache_if_eligible()
-        };
+        // The accept fit solves for the original response from the search's own
+        // `XᵀWX`: the response conditioning moves only `XᵀW(y − offset)`.
+        let final_cache_handle = reml_state.gaussian_fixed_cache_if_eligible().map(|cache| {
+            match (response_center, response_scale) {
+                (None, None) => cache,
+                (center, scale) => Arc::new(unconditioned_response_statistics(
+                    &cache,
+                    center.unwrap_or(0.0),
+                    scale.unwrap_or(1.0),
+                    conditioning.intercept_idx,
+                )),
+            }
+        });
         let pirls_res_pair = pirls::fit_model_for_fixed_rho_configured(
             LogSmoothingParamsView::new(final_rho.view())?,
             pirls::PirlsProblem {
@@ -2854,12 +2889,9 @@ where
     let n = w_o.iter().filter(|&&wi| wi > 0.0).count() as f64;
     let mut identity_fit_is_exact = false;
     let weighted_rss = if cfg.likelihood.spec.is_gaussian_identity() {
-        let fitted = {
-            let mut eta = offset_o.clone();
-            eta += &x_o.matrixvectormultiply(&beta_orig);
-            eta
-        };
-        let resid = y_o.to_owned() - &fitted;
+        // The accept fit's own `η = offset + Xβ̂`.
+        let fitted = &pirls_res.final_eta;
+        let resid = &y_o - fitted;
         let raw: f64 = w_o
             .iter()
             .zip(resid.iter())
@@ -4819,6 +4851,61 @@ where
     drop(dense_covariance_reservation);
     drop(factorized_inference_reservation);
     conditioning.backtransform_external_result(result)
+}
+
+#[cfg(test)]
+mod unconditioned_response_statistics_tests {
+    use super::*;
+
+    /// The statistics mapped back from a centred and scaled response equal the
+    /// ones accumulated from the original response, with and without an offset.
+    #[test]
+    fn mapped_statistics_equal_the_original_responses() {
+        let n = 40;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| {
+            let t = (i as f64 + 0.5) / n as f64;
+            [1.0, t - 0.5, (7.0 * t).sin()][j]
+        });
+        let w = Array1::from_shape_fn(n, |i| 0.25 + (i % 5) as f64);
+        let y = Array1::from_shape_fn(n, |i| 1987.0 + 30.0 * ((i * i) as f64 * 0.37).cos());
+        let statistics = |response: &Array1<f64>, offset: &Array1<f64>| {
+            let u = response - offset;
+            let wu = &w * &u;
+            pirls::GaussianFixedCache {
+                xtwx_orig: x.t().dot(&(&x * &w.view().insert_axis(Axis(1)))),
+                xtwy_orig: x.t().dot(&wu),
+                centered_weighted_y_sq: u.dot(&wu),
+                row_prediction_is_stale: false,
+                xtwx_sparse_orig: None,
+                frozen_rows: None,
+            }
+        };
+        let no_offset = Array1::<f64>::zeros(n);
+        let offset = Array1::from_shape_fn(n, |i| 0.1 * i as f64);
+        for (offset, center, scale) in [(&no_offset, 1990.0, 21.0), (&offset, 1985.0, 1.0)] {
+            let conditioned =
+                conditioned_outer_response(Some(center), Some(scale), y.view()).expect("applied");
+            let mapped = unconditioned_response_statistics(
+                &statistics(&conditioned, offset),
+                center,
+                scale,
+                Some(0),
+            );
+            let direct = statistics(&y, offset);
+            let close = |a: f64, b: f64, magnitude: f64| {
+                assert!((a - b).abs() <= 1e-13 * magnitude, "{a} vs {b}");
+            };
+            close(
+                mapped.centered_weighted_y_sq,
+                direct.centered_weighted_y_sq,
+                direct.centered_weighted_y_sq,
+            );
+            let magnitude = direct.xtwy_orig.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            for (&a, &b) in mapped.xtwy_orig.iter().zip(&direct.xtwy_orig) {
+                close(a, b, magnitude);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
