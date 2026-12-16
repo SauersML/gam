@@ -492,6 +492,9 @@ pub fn fit_response_geometry(
         &gaussian_identity(fit_config),
     )
     .map_err(ResponseGeometryError::Fit)?;
+    if let Some(spec) = &payload.resolved_termspec {
+        spec.refuse_restricted_terms("a response-geometry model")?;
+    }
     let template = FittedModel::from_payload(payload);
     let joint = fit_shared_tangent_design(
         design,
@@ -808,6 +811,20 @@ mod tests {
                 Some(r#"{"family": "auto", "firth": false}"#),
             )
             .is_ok()
+        );
+    }
+
+    /// The joint tangent fit solves without inequalities.
+    #[test]
+    fn a_shape_the_joint_fit_would_not_hold_is_refused() {
+        let formula = "y0 ~ s(x, shape=monotone_increasing)";
+        let refusal = fit_response_geometry(&sphere_dataset(40), formula, &sphere_request(), None)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            refusal.contains("a response-geometry model cannot hold the shape of"),
+            "{refusal}"
         );
     }
 

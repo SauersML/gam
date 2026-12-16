@@ -124,7 +124,8 @@ Required options: `min` and `max` (finite, `min < max`).
 
 Bounds on a coefficient and `shape=` on a smooth need a standard fit with a
 fixed link. A model with a noise formula, a flexible link, a survival response,
-a slope formula or several classes refuses them and names the term.
+a slope formula, several classes or a response on a manifold refuses them and
+names the term.
 
 ### bounded() priors
 
