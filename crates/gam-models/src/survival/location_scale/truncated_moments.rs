@@ -433,11 +433,7 @@ impl<'a> ConeFrame<'a> {
         // that is how it is formed. The subtraction rounds at the size of `Σ`; where
         // the constraint rows carry nearly all of the variance that is far above
         // `Σ_res` itself, and the block came out indefinite.
-        let ambient_factor = factorize_psd_covariance(
-            &ambient,
-            "survival location-scale ambient covariance",
-        )?
-        .factor;
+        let ambient_factor = factorize_psd_covariance(&ambient, "ambient covariance")?;
         let residual_root = &ambient_factor - &lift.dot(&pulled_rows.dot(&ambient_factor));
         let residual_covariance =
             symmetrize_and_clip_covariance(&residual_root.dot(&residual_root.t()));
@@ -489,7 +485,9 @@ pub(crate) fn replicate_standard_error(estimates: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coefficient_law::{CoefficientLaw, FunctionalScale, Functionals};
+    use crate::coefficient_law::{
+        CoefficientLaw, FunctionalScale, Functionals, RELATIVE_ACCURACY,
+    };
     use crate::survival::predict::PosteriorMoment;
     use gam_problem::gauge::Gauge;
     use gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance;
@@ -685,16 +683,12 @@ mod tests {
             mean_error(&truncated),
             sd_error(&truncated)
         );
-        assert!(
-            mean_error(&truncated) < 0.25 * mean_error(&normal)
-                && sd_error(&truncated) < 0.25 * sd_error(&normal),
-            "the truncated rule must be decisively closer to the exact pushforward than the \
-             moment-matched normal: mean {:.3e} against {:.3e}, sd {:.3e} against {:.3e}",
-            mean_error(&truncated),
-            mean_error(&normal),
-            sd_error(&truncated),
-            sd_error(&normal)
-        );
+        // The rule certifies a moment to this much. The spread of the moment-matched normal is off
+        // by more than three times as much, its mean by less.
+        let certified = RELATIVE_ACCURACY * reference_sd;
+        assert!(mean_error(&truncated) <= certified, "mean off by {:.3e}", mean_error(&truncated));
+        assert!(sd_error(&truncated) <= certified, "sd off by {:.3e}", sd_error(&truncated));
+        assert!(sd_error(&normal) > 3.0 * certified, "the normal is only {:.3e} off", sd_error(&normal));
         for (k, moment) in truncated[4..].iter().enumerate() {
             let sd = sigma_pi[[6 + k, 6 + k]].sqrt();
             assert!((moment.mean() - beta_pi[6 + k]).abs() <= 0.04 * sd);
@@ -749,8 +743,7 @@ mod tests {
             .pieces(&constrained, &correction, lift, ambient)
             .expect("the law's pieces");
         let factor = factorize_psd_covariance(&pieces.residual_covariance, "residual")
-            .expect("a covariance's Gram form is positive semidefinite")
-            .factor;
+            .expect("a covariance's Gram form is positive semidefinite");
         assert_eq!(factor.ncols(), 1, "the residual law has one direction left");
         let tangent = root.column(2);
         for i in 0..4 {
