@@ -198,7 +198,7 @@ test = pd.DataFrame({"x": [0.5, 2.0, 3.5]})
 model = gamfit.fit(
     train,
     "composition ~ s(x)",          # LHS is a label; RHS is reused per coord
-    response_geometry="simplex",   # or "alr"
+    response_geometry="simplex",
     response_columns=["sand", "silt", "clay"],
 )
 pred = model.predict(test)         # columns: sand, silt, clay
@@ -219,7 +219,7 @@ test = pd.DataFrame({"x": [0.5, 1.5, 2.5]})
 model = gamfit.fit(
     train,
     "direction ~ s(x)",
-    response_geometry="spherical",
+    response_geometry="sphere",
     response_columns=["nx", "ny", "nz"],
 )
 pred = model.predict(test)         # columns: nx, ny, nz
@@ -623,7 +623,7 @@ Focused demos live under `examples/`:
 | --- | --- |
 | Topology | `topology_selection_demo.py` |
 | Streaming / scale | `streaming_bspline_demo.py`, `streaming_matern_demo.py`, `streaming_arrow_schur_k100k_demo.py` |
-| Response geometry / topology | `sphere_optimization_demo.py`, `product_torus_demo.py`, `grassmann_subspace_demo.py`, `spd_metric_learning_demo.py` |
+| Response geometry / topology | `sphere_optimization_demo.py`, `spd_metric_learning_demo.py` |
 
 Performance-oriented Rust examples live under `examples/perf/`.
 

@@ -35,7 +35,7 @@ import pandas as pd
 import pytest
 
 import gamfit
-from gamfit.errors import FitConvergenceError, InvalidConfigurationError
+from gamfit.errors import ConvergenceError, FormulaError
 
 ALPHA = 0.1
 # alpha * (n + 1) is an integer, so the conformal quantile has no rounding
@@ -116,7 +116,7 @@ def _penalty_model(family: str, rng: np.random.Generator):
     for _ in range(5):
         try:
             return gamfit.fit(_draw(family, rng, N_TRAIN), "y ~ s(x, k=6)", family=family)
-        except FitConvergenceError as err:
+        except ConvergenceError as err:
             refusals.append(err)
     raise AssertionError(f"{family}: every penalty fit refused: {refusals}")
 
@@ -241,7 +241,7 @@ def test_prior_weights_refuse_and_name_split_conformal() -> None:
     # Integer weights: a Poisson fit reads them as frequency weights.
     train["w"] = rng.integers(1, 4, len(train)).astype(float)
     model = gamfit.fit(train, "y ~ s(x, k=6)", family="poisson", weights="w")
-    with pytest.raises(InvalidConfigurationError, match="calibration="):
+    with pytest.raises(FormulaError, match="calibration="):
         model.predict(train[["x"]].head(3), interval="conformal", training_data=train)
 
 

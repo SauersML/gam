@@ -1,7 +1,7 @@
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_linalg::faer_ndarray::{FaerArrayView, array2_to_matmut, matmul_parallelism};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2, concatenate};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, flatten, from_flat, identity,
@@ -57,11 +57,12 @@ impl StiefelManifold {
         Ok(Self { k, n })
     }
 
-    /// The `n × k` matrix a flat vector stores, as a view (no copy).
-    fn frame<'a>(&self, v: ArrayView1<'a, f64>, what: &'static str) -> GeometryResult<ArrayView2<'a, f64>> {
+    /// The `n × k` matrix a flat vector stores: a view of it, or a copy when its entries are
+    /// not next to each other, as in a column of a matrix.
+    fn frame<'a>(&self, v: &'a ArrayView1<'_, f64>, what: &'static str) -> GeometryResult<CowArray<'a, f64, Ix2>> {
         check_len(what, v.len(), self.n * self.k)?;
-        v.into_shape_with_order((self.n, self.k))
-            .map_err(|_| GeometryError::InvalidPoint("Stiefel: a flat frame is not contiguous"))
+        v.to_shape((self.n, self.k))
+            .map_err(|_| GeometryError::InvalidPoint("Stiefel: a flat frame has another size"))
     }
 
     /// For `k == 1` the Stiefel manifold `St(n, 1)` is exactly the unit sphere
@@ -236,8 +237,9 @@ impl RiemannianManifold for StiefelManifold {
         if let Some(sphere) = self.as_sphere() {
             return sphere.metric_product(point, tangent);
         }
-        let y = self.frame(point, "Stiefel metric point")?;
-        let delta = self.frame(tangent, "Stiefel metric tangent")?;
+        let y = self.frame(&point, "Stiefel metric point")?;
+        let delta = self.frame(&tangent, "Stiefel metric tangent")?;
+        let (y, delta) = (y.view(), delta.view());
         Ok(flatten(&minus_y_times(delta, y, product(y.t(), delta).view(), 0.5)))
     }
 
@@ -275,8 +277,9 @@ impl RiemannianManifold for StiefelManifold {
         point: ArrayView1<'_, f64>,
         vec: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel projection point")?;
-        let z = self.frame(vec, "Stiefel projection vector")?;
+        let y = self.frame(&point, "Stiefel projection point")?;
+        let z = self.frame(&vec, "Stiefel projection vector")?;
+        let (y, z) = (y.view(), z.view());
         // Tangent projection Z − Y·sym(YᵀZ).
         Ok(flatten(&minus_y_times(z, y, sym(&product(y.t(), z)).view(), 1.0)))
     }
@@ -308,8 +311,9 @@ impl RiemannianManifold for StiefelManifold {
         if let Some(sphere) = self.as_sphere() {
             return sphere.riemannian_gradient(point, euclidean_grad);
         }
-        let y = self.frame(point, "Stiefel gradient point")?;
-        let e = self.frame(euclidean_grad, "Stiefel gradient")?;
+        let y = self.frame(&point, "Stiefel gradient point")?;
+        let e = self.frame(&euclidean_grad, "Stiefel gradient")?;
+        let (y, e) = (y.view(), e.view());
         // grad = E − Y (Eᵀ Y).
         Ok(flatten(&minus_y_times(e, y, product(e.t(), y).view(), 1.0)))
     }
@@ -326,9 +330,9 @@ impl RiemannianManifold for StiefelManifold {
         point: ArrayView1<'_, f64>,
         tangent_vec: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel point")?;
-        let delta_flat = self.project_tangent(point, tangent_vec)?;
-        let delta = self.frame(delta_flat.view(), "Stiefel tangent")?;
+        let y = self.frame(&point, "Stiefel point")?;
+        let delta = from_flat(self.project_tangent(point, tangent_vec)?.view(), self.n, self.k)?;
+        let (y, delta) = (y.view(), delta.view());
         let p_hat_delta = minus_y_times(delta, y, product(y.t(), delta).view(), 0.5);
         let negated = -&p_hat_delta;
         let u = concatenate(Axis(1), &[p_hat_delta.view(), y]).map_err(|_| GeometryError::InvalidPoint("Stiefel retraction: shapes"))?;
@@ -362,10 +366,11 @@ impl RiemannianManifold for StiefelManifold {
         euclidean_hessian_product: ArrayView1<'_, f64>,
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel Hessian point")?;
-        let g = self.frame(euclidean_grad, "Stiefel Hessian gradient")?;
-        let h = self.frame(euclidean_hessian_product, "Stiefel Hessian product")?;
-        let delta = self.frame(tangent, "Stiefel Hessian tangent")?;
+        let y = self.frame(&point, "Stiefel Hessian point")?;
+        let g = self.frame(&euclidean_grad, "Stiefel Hessian gradient")?;
+        let h = self.frame(&euclidean_hessian_product, "Stiefel Hessian product")?;
+        let delta = self.frame(&tangent, "Stiefel Hessian tangent")?;
+        let (y, g, delta) = (y.view(), g.view(), delta.view());
         let ytg = product(y.t(), g);
         let s = &ytg + &ytg.t();
         let mut b = h.to_owned();

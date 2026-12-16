@@ -1,12 +1,10 @@
 
-fn sample_encoded_table_impl(
+fn sample_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    dataset: EncodedDataset,
     samples: Option<usize>,
     seed: Option<u64>,
 ) -> Result<SamplePayload, String> {
-    let dataset =
-        project_observed_to_model_schema(model, &source).map_err(|error| error.to_string())?;
     let cfg = resolve_nuts_config(&model, samples, seed);
     let col_map = dataset.column_map();
     let training_headers = model.training_headers.as_ref();
@@ -228,9 +226,14 @@ fn difference_smooth_impl(
                 .map_err(|error| error.to_string())?,
         },
         request,
-        |headers, rows| {
-            let dataset = dataset_with_model_schema(&model, headers, rows)?;
-            gam_predict::partial_effect::standard_mean_design(&model, dataset)
+        |values| {
+            let rows = EncodedDataset {
+                headers: schema.columns.iter().map(|column| column.name.clone()).collect(),
+                values,
+                schema: schema.clone(),
+                column_kinds: schema.columns.iter().map(|column| column.kind).collect(),
+            };
+            gam_predict::partial_effect::standard_mean_design(model, rows)
         },
     )?;
     serde_json::to_value(rows)
@@ -417,15 +420,11 @@ fn curvature_verdict_label(v: gam::geometry::CurvatureVerdict) -> &'static str {
     }
 }
 
-/// #944: re-profile `V_p(κ)` for every `curv(...)` smooth and emit κ̂ + profile
-/// CI + κ = 0 flatness test. The κ̂ lives in the saved (fitted) spec; the data
-/// supply the responses/weights/offset the per-κ profile refits read. We
-/// materialize a Standard fit request from the model's training formula + data,
-/// then swap in the model's fitted spec and family so the profile oracle refits
-/// at the EXACT estimand the model was fitted under — only κ moves.
+/// For every `curv(...)` smooth the estimate of its curvature, the interval from the profile
+/// `V_p(κ)` and the test of κ = 0 (#944). Only κ moves: the terms and the family are the fit's.
 fn curvature_inference_dataset_json_impl(
     model: &FittedModel,
-    dataset: EncodedDataset,
+    training: &EncodedDataset,
     level: f64,
 ) -> Result<String, String> {
     use gam::terms::smooth::SmoothBasisSpec;
@@ -434,50 +433,21 @@ fn curvature_inference_dataset_json_impl(
             "curvature_inference: confidence level must be in (0, 1), got {level}"
         ));
     }
-    let formula = model.payload().formula.clone();
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| {
-            "curvature_inference requires the saved resolved_termspec (carries κ̂); refit"
-                .to_string()
-        })?
-        .clone();
-    // Fast bail: no constant-curvature term ⇒ empty report (no refit, no data
-    // materialization needed).
-    let has_curv = spec
-        .smooth_terms
-        .iter()
-        .any(|t| matches!(t.basis, SmoothBasisSpec::ConstantCurvature { .. }));
-    if !has_curv {
-        let payload = CurvatureInferencePayload {
+    let has_curvature = model.resolved_termspec.as_ref().is_some_and(|spec| {
+        spec.smooth_terms
+            .iter()
+            .any(|term| matches!(term.basis, SmoothBasisSpec::ConstantCurvature { .. }))
+    });
+    if !has_curvature {
+        return serde_json::to_string(&CurvatureInferencePayload {
             level,
             curvature_terms: Vec::new(),
-        };
-        return serde_json::to_string(&payload)
-            .map_err(|err| format!("failed to serialize curvature inference: {err}"));
+        })
+        .map_err(|err| format!("failed to serialize curvature inference: {err}"));
     }
-
-    // Materialize responses/weights/offset/options from the training data under
-    // the model's own family. We replace the materialized (default-κ) spec with
-    // the FITTED spec so the V_p oracle profiles around κ̂ — only κ moves.
-    let fit_config = postfit_standard_materialization_config(&model)?;
-    let materialized = materialize(&formula, &dataset, &fit_config)?;
-    let standard = match materialized.request {
-        FitRequest::Standard(request) => request,
-        _ => {
-            return Err(
-                "curvature_inference: only standard (non marginal-slope / non survival) \
-                 models carry a profileable κ; this model uses a specialized fit request"
-                    .to_string(),
-            );
-        }
-    };
-
-    let family = model.likelihood();
+    let standard = standard_training_request(model, training, "curvature_inference")?;
     let mut terms_out = Vec::<CurvatureInferenceRow>::new();
-    for (term_idx, term) in spec.smooth_terms.iter().enumerate() {
+    for (term_idx, term) in standard.spec.smooth_terms.iter().enumerate() {
         if !matches!(term.basis, SmoothBasisSpec::ConstantCurvature { .. }) {
             continue;
         }
@@ -486,9 +456,9 @@ fn curvature_inference_dataset_json_impl(
             standard.y.view(),
             standard.weights.view(),
             standard.offset.view(),
-            &spec,
+            &standard.spec,
             term_idx,
-            family.clone(),
+            standard.family.clone(),
             level,
         )
         .map_err(|e| format!("curvature_inference for term {term_idx}: {e}"))?;
@@ -518,62 +488,28 @@ fn curvature_inference_dataset_json_impl(
         .map_err(|err| format!("failed to serialize curvature inference: {err}"))
 }
 
-/// #1063: per-term likelihood-ratio significance for every penalized smooth term
-/// in a fitted model, Bartlett-corrected by default. The summary table reports
-/// Wood's rank-truncated **Wald** statistic, which the Lawley LR factor would
-/// correct wrongly under penalization; this entry computes a genuine LR
-/// statistic by a constrained fit (the smooth's block fixed at zero, every
-/// other smoothing parameter held at the full fit's `λ̂`) and corrects *that*.
-///
-/// Like `curvature_inference_json`, the honest LR needs the model's training
-/// data: we materialize a Standard fit request from the model's training formula
-/// + data, swap in the model's fitted (frozen) spec and family, then run the
-/// core LR + Bartlett driver. The fitted spec carries the exact estimand the
-/// model was fitted under.
+/// The likelihood-ratio test of every penalized smooth, Bartlett-corrected (#1063). The null fit
+/// holds the smooth's block at zero and every other smoothing parameter at the full fit's `λ̂`.
+/// The summary's Wald statistic is another one, which that correction would not fit.
 fn smooth_term_lr_inference_dataset_json_impl(
     model: &FittedModel,
-    dataset: EncodedDataset,
+    training: &EncodedDataset,
 ) -> Result<String, String> {
-    let formula = model.payload().formula.clone();
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| {
-            "smooth_term_lr_inference requires the saved resolved_termspec; refit".to_string()
-        })?
-        .clone();
-    // Fast bail: no smooth terms ⇒ empty report (no refit, no data needed).
-    if spec.smooth_terms.is_empty() {
-        let payload = SmoothTermLrPayload {
+    if model.resolved_termspec.as_ref().is_some_and(|spec| spec.smooth_terms.is_empty()) {
+        return serde_json::to_string(&SmoothTermLrPayload {
             smooth_terms: Vec::new(),
             unavailable: Vec::new(),
-        };
-        return serde_json::to_string(&payload)
-            .map_err(|err| format!("failed to serialize smooth-term LR inference: {err}"));
+        })
+        .map_err(|err| format!("failed to serialize smooth-term LR inference: {err}"));
     }
-
-    let fit_config = postfit_standard_materialization_config(&model)?;
-    let materialized = materialize(&formula, &dataset, &fit_config)?;
-    let standard = match materialized.request {
-        FitRequest::Standard(request) => request,
-        _ => {
-            return Err(
-                "smooth_term_lr_inference: only standard (non marginal-slope / non survival) \
-                 models carry a per-term central-χ² LR; this model uses a specialized fit request"
-                    .to_string(),
-            );
-        }
-    };
-
-    let family = model.likelihood();
+    let standard = standard_training_request(model, training, "smooth_term_lr_inference")?;
     let reports = gam::families::fit_orchestration::drivers::smooth_term_lr_inference_forspec(
         standard.data.view(),
         standard.y.view(),
         standard.weights.view(),
         standard.offset.view(),
-        &spec,
-        family,
+        &standard.spec,
+        standard.family.clone(),
         &standard.options,
     )
     .map_err(|e| format!("smooth_term_lr_inference: {e}"))?;
@@ -628,7 +564,7 @@ fn smooth_term_lr_inference_dataset_json_impl(
         .collect::<Vec<_>>();
 
     let unavailable =
-        gam::families::fit_orchestration::drivers::smooth_term_lr_unavailable_forspec(&spec)
+        gam::families::fit_orchestration::drivers::smooth_term_lr_unavailable_forspec(&standard.spec)
             .into_iter()
             .map(|r| SmoothTermLrUnavailableRow {
                 name: r.name,
@@ -686,49 +622,30 @@ struct BasisAdequacyPayload {
 /// wants the check against rows other than the ones a summary happens to carry.
 fn basis_adequacy_dataset_json_impl(
     model: &FittedModel,
-    dataset: EncodedDataset,
+    training: &EncodedDataset,
 ) -> Result<String, String> {
-    let formula = model.payload().formula.clone();
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| "basis_adequacy requires the saved resolved_termspec; refit".to_string())?
-        .clone();
-    if spec.smooth_terms.is_empty() {
+    if model.resolved_termspec.as_ref().is_some_and(|spec| spec.smooth_terms.is_empty()) {
         return serde_json::to_string(&BasisAdequacyPayload {
             level: gam::families::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL,
             basis_checks: Vec::new(),
         })
         .map_err(|err| format!("failed to serialize basis adequacy: {err}"));
     }
-
-    let fit_config = postfit_standard_materialization_config(&model)?;
-    let materialized = materialize(&formula, &dataset, &fit_config)?;
-    let standard = match materialized.request {
-        FitRequest::Standard(request) => request,
-        _ => {
-            return Err(
-                "basis_adequacy: only standard (non marginal-slope / non survival) models carry                  a per-smooth residual lack-of-fit report; this model uses a specialized fit                  request"
-                    .to_string(),
-            );
-        }
-    };
-    let family = model.likelihood();
+    let standard = standard_training_request(model, training, "basis_adequacy")?;
     // The refit below is a plain standard fit at the frozen spec — no link
     // wiggle and no latent-coordinate estimation — so its row law is the
     // canonical family's whenever the likelihood is.
     let canonical_family =
         gam::families::fit_orchestration::drivers::basis_adequacy_canonical_family(
-            &family, false, false,
+            &standard.family, false, false,
         );
     let fitted = gam::families::fit_orchestration::drivers::fit_term_collection_forspec(
         standard.data.view(),
         standard.y.view(),
         standard.weights.view(),
         standard.offset.view(),
-        &spec,
-        family,
+        &standard.spec,
+        standard.family.clone(),
         &standard.options,
     )
     .map_err(|err| format!("basis_adequacy refit at the frozen spec: {err}"))?;
@@ -736,7 +653,7 @@ fn basis_adequacy_dataset_json_impl(
     let rows = gam::families::fit_orchestration::drivers::basis_adequacy_report(
         standard.data.view(),
         &fitted.design,
-        &spec,
+        &standard.spec,
         &fitted.fit,
         &gam::families::fit_orchestration::drivers::BasisAdequacyResponse {
             y: standard.y.view(),
@@ -766,28 +683,6 @@ fn basis_adequacy_dataset_json_impl(
         .map_err(|err| format!("failed to serialize basis adequacy: {err}"))
 }
 
-fn postfit_standard_materialization_config(model: &FittedModel) -> Result<FitConfig, String> {
-    let mut fit_config = parse_fit_config(None)?;
-    fit_config.weight_column = model.weight_column.clone();
-    fit_config.offset_column = model.offset_column.clone();
-    Ok(fit_config)
-}
-
-fn check_dataset_json_impl(model: &FittedModel, dataset: EncodedDataset) -> Result<String, String> {
-    let check = schema_check_encoded(&model, &dataset)?;
-    serde_json::to_string(&check).map_err(|err| format!("failed to serialize schema check: {err}"))
-}
-
-fn report_html_impl(
-    model: &FittedModel,
-    source: Option<&EncodedDataset>,
-) -> Result<String, String> {
-    let table = source
-        .map(|source| project_observed_to_model_schema(model, source))
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    let label = "<in-memory>".to_string();
-    render_html(&saved_model_report(model, label, table.as_ref())?)
 }
 
 /// The analytic penalties of `penalties_json` on the latent blocks of `latents_json`.
@@ -796,7 +691,7 @@ fn read_analytic_penalties(
     penalties_json: &str,
 ) -> Result<AnalyticPenaltyRegistry, String> {
     let parse = |json: &str| serde_json::from_str(json).map_err(|error| error.to_string());
-    build_analytic_penalty_registry_from_json(
+    build_analytic_penalty_registry_from_descriptors(
         Some(&parse(latents_json)?),
         Some(&parse(penalties_json)?),
     )
@@ -816,649 +711,56 @@ fn sheaf_harmonic_modes(latents_json: &str, penalties_json: &str) -> PyResult<us
     }
 }
 
-/// Install the caller's decoder jets on every isometry penalty in `registry`, and
-/// check each holds the jets an evaluation of `order` reads.
-///
-/// An isometry penalty is a function of the decoder Jacobian `J`, never of the
-/// target directly, so a call without `J` refuses by name. `J` alone is an
-/// independent input: an isometry penalty is then constant in the target, so its
-/// target derivatives are exactly zero and its gradient is the returned `∂P/∂J`.
-/// `J` with `H = ∂J/∂t` moves with the target, and the target derivatives are the
-/// total ones through that motion. The exact Hessian of that motion also reads the
-/// third decoder jet `K = ∂H/∂t`, which only a moving `J` carries (#2933 F02).
-/// Returns whether `J` moves with the target.
-fn install_isometry_decoder_jets(
-    registry: &mut AnalyticPenaltyRegistry,
-    isometry_jacobian: Option<Array2<f64>>,
-    isometry_jacobian_second: Option<Array2<f64>>,
-    isometry_jacobian_third: Option<Array3<f64>>,
-    order: IsometryEvaluationOrder,
-    target_len: usize,
-) -> Result<bool, String> {
-    let registers_isometry = registry
-        .penalties
-        .iter()
-        .any(|penalty| matches!(penalty, AnalyticPenaltyKind::Isometry(_)));
-    if !registers_isometry {
-        if isometry_jacobian.is_some()
-            || isometry_jacobian_second.is_some()
-            || isometry_jacobian_third.is_some()
-        {
-            return Err(
-                "isometry_jacobian, isometry_jacobian_second and isometry_jacobian_third are the \
-                 decoder jets of an isometry penalty, and penalties_json registers none"
-                    .to_string(),
-            );
-        }
-        return Ok(false);
+/// Calls `visit` with every penalty and its outer coordinates, which are all zero: the strength
+/// that its descriptor gives.
+fn each_analytic_penalty(
+    latents_json: &str,
+    penalties_json: &str,
+    mut visit: impl FnMut(&AnalyticPenaltyKind, ArrayView1<'_, f64>),
+) -> PyResult<()> {
+    let registry =
+        read_analytic_penalties(latents_json, penalties_json).map_err(py_value_error)?;
+    let rho = Array1::<f64>::zeros(registry.total_rho_count());
+    registry.validate_rho(rho.view()).map_err(py_value_error)?;
+    for (penalty, (range, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
+        visit(penalty, rho.slice(s![range]));
     }
-    if isometry_jacobian.is_none() && isometry_jacobian_second.is_some() {
-        return Err(
-            "isometry_jacobian_second is the motion H = ∂J/∂t of a decoder Jacobian, and no \
-             isometry_jacobian was supplied"
-                .to_string(),
-        );
-    }
-    if isometry_jacobian_second.is_none() && isometry_jacobian_third.is_some() {
-        return Err(
-            "isometry_jacobian_third is the motion K = ∂H/∂t of a decoder Jacobian's motion, \
-             and no isometry_jacobian_second was supplied"
-                .to_string(),
-        );
-    }
-    let jacobian = isometry_jacobian.map(Arc::new);
-    let jacobian_second = isometry_jacobian_second.map(Arc::new);
-    let jacobian_third = isometry_jacobian_third.map(Arc::new);
-    let moves_with_target = jacobian_second.is_some();
-    for penalty in &mut registry.penalties {
-        if let AnalyticPenaltyKind::Isometry(inner) = penalty {
-            let installed = (**inner).clone();
-            installed.refresh_caches(jacobian.clone(), jacobian_second.clone());
-            installed.set_third_decoder_derivative(jacobian_third.clone());
-            *penalty = AnalyticPenaltyKind::Isometry(Arc::new(installed));
-        }
-    }
-    let read_order = if moves_with_target {
-        order
-    } else {
-        IsometryEvaluationOrder::Value
-    };
-    registry
-        .isometry_evaluation_precondition(read_order, target_len)
-        .map_err(|reason| {
-            format!(
-                "{reason}; pass J as isometry_jacobian, H as isometry_jacobian_second only when J \
-                 moves with the target, and K as isometry_jacobian_third for that motion's exact \
-                 Hessian"
-            )
-        })?;
-    Ok(moves_with_target)
+    Ok(())
 }
 
-/// Value and gradients `(P, ∂P/∂t, ∂P/∂ρ, ∂P/∂J)` of the analytic-penalty registry
-/// at `(target, rho)`. An isometry penalty reads the decoder jets the caller
-/// supplies; `install_isometry_decoder_jets` states what each combination means.
-#[pyfunction(signature = (
-    latents_json,
-    penalties_json,
-    target,
-    rho = None,
-    isometry_jacobian = None,
-    isometry_jacobian_second = None
-))]
+/// The sum of the penalties at `target`, and its gradient.
+#[pyfunction]
 fn analytic_penalty_value_grad<'py>(
     py: Python<'py>,
     latents_json: &str,
     penalties_json: &str,
     target: PyReadonlyArray1<'py, f64>,
-    rho: Option<PyReadonlyArray1<'py, f64>>,
-    isometry_jacobian: Option<PyReadonlyArray2<'py, f64>>,
-    isometry_jacobian_second: Option<PyReadonlyArray2<'py, f64>>,
-) -> PyResult<(
-    f64,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Option<Py<PyArray2<f64>>>,
-)> {
-    let mut registry =
-        read_analytic_penalties(latents_json, penalties_json).map_err(py_value_error)?;
-
-    let want_jacobian_grad = isometry_jacobian.is_some();
-    let target_view = target.as_array();
-    let isometry_jacobian_moves = install_isometry_decoder_jets(
-        &mut registry,
-        isometry_jacobian.map(|j| j.as_array().to_owned()),
-        isometry_jacobian_second.map(|h| h.as_array().to_owned()),
-        None,
-        IsometryEvaluationOrder::Gradient,
-        target_view.len(),
-    )
-    .map_err(|reason| py_value_error(format!("analytic_penalty_value_grad: {reason}")))?;
-
-    let rho_owned = match rho {
-        Some(rho) => rho.as_array().to_owned(),
-        None => Array1::<f64>::zeros(registry.total_rho_count()),
-    };
-    if rho_owned.len() != registry.total_rho_count() {
-        return Err(py_value_error(format!(
-            "rho length {} does not match analytic penalty rho_count {}",
-            rho_owned.len(),
-            registry.total_rho_count()
-        )));
-    }
-    registry
-        .validate_rho(rho_owned.view())
-        .map_err(py_value_error)?;
-
-    let mut value = 0.0_f64;
-    let mut grad = Array1::<f64>::zeros(target_view.len());
-    let mut grad_rho = Array1::<f64>::zeros(rho_owned.len());
-    let mut grad_jacobian: Option<Array2<f64>> = None;
-    for (penalty, (rho_slice, tier, _name)) in registry.penalties.iter().zip(registry.rho_layout())
-    {
-        if matches!(tier, PenaltyTier::Rho) {
-            continue;
-        }
-        let rho_local = rho_owned.slice(s![rho_slice.clone()]);
-        value += penalty.value(target_view.view(), rho_local);
-        // An isometry penalty reads the target only through the decoder Jacobian, so
-        // with an independent Jacobian its target gradient is exactly zero.
-        if isometry_jacobian_moves || !matches!(penalty, AnalyticPenaltyKind::Isometry(_)) {
-            grad += &penalty.grad_target(target_view.view(), rho_local);
-        }
-        let local_grad_rho = penalty.grad_rho(target_view.view(), rho_local);
-        for (local, global) in (rho_slice.start..rho_slice.end).enumerate() {
-            grad_rho[global] += local_grad_rho[local];
-        }
-        if want_jacobian_grad {
-            if let AnalyticPenaltyKind::Isometry(inner) = penalty {
-                let contrib = inner.grad_jacobian(target_view.view(), rho_local);
-                match grad_jacobian.as_mut() {
-                    Some(acc) => *acc += &contrib,
-                    None => grad_jacobian = Some(contrib),
-                }
-            }
-        }
-    }
-    Ok((
-        value,
-        grad.into_pyarray(py).unbind(),
-        grad_rho.into_pyarray(py).unbind(),
-        grad_jacobian.map(|g| g.into_pyarray(py).unbind()),
-    ))
+) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+    let target = target.as_array();
+    let mut value = 0.0;
+    let mut grad = Array1::<f64>::zeros(target.len());
+    each_analytic_penalty(latents_json, penalties_json, |penalty, rho| {
+        value += penalty.value(target, rho);
+        grad += &penalty.grad_target(target, rho);
+    })?;
+    Ok((value, grad.into_pyarray(py)))
 }
 
-/// Hessian-vector product `H · v` of the analytic-penalty registry frozen at
-/// `(target, rho)`, accumulated across all penalties whose target tier lives
-/// on `target` (`PenaltyTier::Psi`). This is the same kernel that `PIRLS`
-/// uses when it folds analytic-penalty Hessians into the inner Newton step;
-/// the result is `Σ_p (∂²P_p / ∂target²) · v` evaluated at the supplied
-/// iterate.
-///
-/// `rho` defaults to a zero vector of the registry's total ρ-length, which
-/// makes the contribution of each penalty equal to its descriptor-pinned
-/// weight (no REML shrinkage offset). Pass an explicit `rho` if the caller
-/// is mid-REML and wants the corresponding `exp(ρ)` scaling.
-///
-/// An isometry penalty reads the decoder jets the caller supplies;
-/// `install_isometry_decoder_jets` states what each combination means.
-#[pyfunction(signature = (
-    latents_json,
-    penalties_json,
-    target,
-    v,
-    rho = None,
-    isometry_jacobian = None,
-    isometry_jacobian_second = None,
-    isometry_jacobian_third = None
-))]
+/// The Hessian of the sum of the penalties at `target`, times `v`.
+#[pyfunction]
 fn analytic_penalty_hvp<'py>(
     py: Python<'py>,
     latents_json: &str,
     penalties_json: &str,
     target: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray1<'py, f64>,
-    rho: Option<PyReadonlyArray1<'py, f64>>,
-    isometry_jacobian: Option<PyReadonlyArray2<'py, f64>>,
-    isometry_jacobian_second: Option<PyReadonlyArray2<'py, f64>>,
-    isometry_jacobian_third: Option<PyReadonlyArray3<'py, f64>>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let out = analytic_penalty_hvp_impl(
-        latents_json,
-        penalties_json,
-        target.as_array(),
-        v.as_array(),
-        rho.as_ref().map(|rho| rho.as_array()),
-        isometry_jacobian.map(|j| j.as_array().to_owned()),
-        isometry_jacobian_second.map(|h| h.as_array().to_owned()),
-        isometry_jacobian_third.map(|k| k.as_array().to_owned()),
-    )
-    .map_err(py_value_error)?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-/// The GIL-free core of [`analytic_penalty_hvp`]: the registry Hessian-vector
-/// product at `(target, rho)` with the caller's decoder jets installed.
-fn analytic_penalty_hvp_impl(
-    latents_json: &str,
-    penalties_json: &str,
-    target: ArrayView1<'_, f64>,
-    v: ArrayView1<'_, f64>,
-    rho: Option<ArrayView1<'_, f64>>,
-    isometry_jacobian: Option<Array2<f64>>,
-    isometry_jacobian_second: Option<Array2<f64>>,
-    isometry_jacobian_third: Option<Array3<f64>>,
-) -> Result<Array1<f64>, String> {
-    let mut registry = read_analytic_penalties(latents_json, penalties_json)?;
-
-    let isometry_jacobian_moves = install_isometry_decoder_jets(
-        &mut registry,
-        isometry_jacobian,
-        isometry_jacobian_second,
-        isometry_jacobian_third,
-        IsometryEvaluationOrder::Hessian,
-        target.len(),
-    )
-    .map_err(|reason| format!("analytic_penalty_hvp: {reason}"))?;
-
-    if v.len() != target.len() {
-        return Err(format!(
-            "analytic_penalty_hvp: v length {} does not match target length {}",
-            v.len(),
-            target.len()
-        ));
-    }
-    let rho_owned = match rho {
-        Some(rho) => rho.to_owned(),
-        None => Array1::<f64>::zeros(registry.total_rho_count()),
-    };
-    if rho_owned.len() != registry.total_rho_count() {
-        return Err(format!(
-            "rho length {} does not match analytic penalty rho_count {}",
-            rho_owned.len(),
-            registry.total_rho_count()
-        ));
-    }
-    registry.validate_rho(rho_owned.view())?;
-
-    let mut out = Array1::<f64>::zeros(target.len());
-    for (penalty, (rho_slice, tier, _name)) in registry.penalties.iter().zip(registry.rho_layout())
-    {
-        if matches!(tier, PenaltyTier::Rho) {
-            continue;
-        }
-        // With an independent decoder Jacobian an isometry penalty is constant in the
-        // target, so its target Hessian is exactly zero.
-        if !isometry_jacobian_moves && matches!(penalty, AnalyticPenaltyKind::Isometry(_)) {
-            continue;
-        }
-        let rho_local = rho_owned.slice(s![rho_slice.clone()]);
-        let contrib = penalty.hvp(target, rho_local, v);
-        out += &contrib;
-    }
-    Ok(out)
-}
-
-/// #2933 F02 — the exact isometry Hessian of a moving decoder Jacobian carries the
-/// residual-curvature term `K_{a,cd}ᵀ W J_b + J_aᵀ W K_{b,cd}`, so it reads the third
-/// decoder jet `K = ∂H/∂t`. The facade takes `K` as `isometry_jacobian_third` and must
-/// compute the exact product with it, not only refuse without it.
-#[cfg(test)]
-mod isometry_decoder_jet_facade_tests {
-    use super::*;
-    use ndarray::array;
-
-    const LATENTS: &str = r#"{"t": {"name": "t", "n": 3, "d": 1}}"#;
-    const ISOMETRY: &str = r#"[{"kind": "isometry", "target": "t", "weight": 1.0, "p_out": 2}]"#;
-
-    type Basis = fn(f64, usize) -> Array1<f64>;
-
-    // d^r/dt^r of [cos ωt, sin ωt] is ω^r [cos(ωt + rπ/2), sin(ωt + rπ/2)].
-    fn periodic(t: f64, order: usize) -> Array1<f64> {
-        let phase = order as f64 * std::f64::consts::FRAC_PI_2;
-        let mut out = Array1::<f64>::zeros(4);
-        for (idx, omega) in [1.0_f64, 2.0].into_iter().enumerate() {
-            let scale = omega.powi(order as i32);
-            out[2 * idx] = scale * (omega * t + phase).cos();
-            out[2 * idx + 1] = scale * (omega * t + phase).sin();
-        }
-        out
-    }
-
-    fn quadratic(t: f64, order: usize) -> Array1<f64> {
-        match order {
-            1 => array![1.0, 2.0 * t],
-            2 => array![0.0, 2.0],
-            _ => array![0.0, 0.0],
-        }
-    }
-
-    /// Decoder jets at latent dimension 1 in the facade layouts: `J` and `H` as
-    /// `(n_obs, p)`, `K` as `(n_obs, p, 1)`, with `B` shaped `(basis, p)`.
-    fn decoder_jets(t: &Array1<f64>, b: &Array2<f64>, basis: Basis) -> (Array2<f64>, Array2<f64>, Array3<f64>) {
-        let (n_obs, p) = (t.len(), b.ncols());
-        let mut j = Array2::<f64>::zeros((n_obs, p));
-        let mut h = Array2::<f64>::zeros((n_obs, p));
-        let mut k = Array3::<f64>::zeros((n_obs, p, 1));
-        for n in 0..n_obs {
-            j.row_mut(n).assign(&b.t().dot(&basis(t[n], 1)));
-            h.row_mut(n).assign(&b.t().dot(&basis(t[n], 2)));
-            k.slice_mut(s![n, .., 0]).assign(&b.t().dot(&basis(t[n], 3)));
-        }
-        (j, h, k)
-    }
-
-    /// Independent oracle for `vᵀ∇²P v`: at latent dimension 1, with the Euclidean
-    /// reference and unit weight, `P = ½ Σ_n (g_n/ḡ − 1)²` with `g_n = ‖J_n‖²`. Its
-    /// central second difference along `v` at `h` and `2h` has truncation error
-    /// `|fd(h) − fd(2h)|/3`, bounded here with a factor-3 margin, and the
-    /// `1e-6·max(1, |fd|)` floor sits far above the roundoff `4·ε·|P|/h² ≈ 1e-9`.
-    fn second_difference(t: &Array1<f64>, v: &Array1<f64>, b: &Array2<f64>, basis: Basis) -> (f64, f64) {
-        let energy_at = |shift: f64| {
-            let (j, _, _) = decoder_jets(&(t + &(v * shift)), b, basis);
-            let g: Vec<f64> = (0..j.nrows()).map(|n| j.row(n).dot(&j.row(n))).collect();
-            let g_bar = g.iter().sum::<f64>() / g.len() as f64;
-            0.5 * g.iter().map(|g_n| (g_n / g_bar - 1.0).powi(2)).sum::<f64>()
-        };
-        let at_step = |h: f64| (energy_at(h) - 2.0 * energy_at(0.0) + energy_at(-h)) / (h * h);
-        let (fine, coarse) = (at_step(1.0e-3), at_step(2.0e-3));
-        (fine, (fine - coarse).abs() + 1.0e-6 * fine.abs().max(1.0))
-    }
-
-    fn facade_hvp(
-        t: &Array1<f64>,
-        v: &Array1<f64>,
-        j: Option<Array2<f64>>,
-        h: Option<Array2<f64>>,
-        k: Option<Array3<f64>>,
-    ) -> Result<Array1<f64>, String> {
-        // #4531 — TAKE THE RHO ARITY FROM THE REGISTRY INSTEAD OF RESTATING IT.
-        //
-        // `ISOMETRY` declares `weight: 1.0` and no learnable strength, and since
-        // `484c0311a9` an analytic penalty owns a strength coordinate only where it
-        // prices its own prior mass, so this registry's `total_rho_count()` is 0.
-        // The hand-built length-1 rho therefore made `analytic_penalty_hvp_impl`
-        // refuse at its arity check with "rho length 1 does not match analytic
-        // penalty rho_count 0", every one of this test's four facade calls returned
-        // `Err`, and the assertions read that as a wrong Hessian rather than as a
-        // rejected call. `None` makes the impl build `zeros(total_rho_count())`
-        // itself, so the fixture cannot go stale the next time a declared arity
-        // moves. The numerics are unchanged: a fixed `weight = 1.0` and a learnable
-        // `weight · exp(0)` are the same strength.
-        analytic_penalty_hvp_impl(LATENTS, ISOMETRY, t.view(), v.view(), None, j, h, k)
-    }
-
-    /// Premises, free to fail: the closed-form second difference resolves a nonzero
-    /// curvature, and a zero `K` moves the facade product resolvably away from it.
-    /// Claims: the facade with `J`, `H` and `K` of `B·[cos t, sin t, cos 2t, sin 2t]`
-    /// matches the second difference; omitting `K` refuses by naming it; `K` without
-    /// `H` refuses; and `B·[t, t²]`, whose third jet vanishes, matches its own
-    /// second difference with an explicit zero `K`.
-    #[test]
-    fn facade_isometry_hvp_with_the_third_decoder_jet_is_the_exact_hessian_2933() {
-        let t = array![0.3_f64, -0.7, 1.4];
-        let v = array![0.8_f64, -1.3, 0.5];
-        let b_periodic = array![[0.9_f64, -0.4], [0.2, 1.1], [-0.5, 0.3], [0.35, 0.6]];
-        let (j, h, k) = decoder_jets(&t, &b_periodic, periodic);
-        let (oracle, tolerance) = second_difference(&t, &v, &b_periodic, periodic);
-        let with_k = facade_hvp(&t, &v, Some(j.clone()), Some(h.clone()), Some(k.clone()));
-        let zero_k = facade_hvp(
-            &t,
-            &v,
-            Some(j.clone()),
-            Some(h.clone()),
-            Some(Array3::<f64>::zeros(k.dim())),
-        );
-        let without_k = facade_hvp(&t, &v, Some(j.clone()), Some(h.clone()), None);
-        let k_without_h = facade_hvp(&t, &v, Some(j), None, Some(k));
-        let quad = |result: &Result<Array1<f64>, String>| -> Result<f64, String> {
-            result.as_ref().map(|hv| v.dot(hv)).map_err(|reason| reason.clone())
-        };
-        let b_quadratic = array![[0.7_f64, -0.2], [0.45, 0.9]];
-        let (jq, hq, kq) = decoder_jets(&t, &b_quadratic, quadratic);
-        let (quad_oracle, quad_tolerance) = second_difference(&t, &v, &b_quadratic, quadratic);
-        let certified = facade_hvp(&t, &v, Some(jq), Some(hq), Some(kq));
-        eprintln!(
-            "[#2933 F02 facade K] periodic: second difference vᵀHv = {oracle:.9e} (tol \
-             {tolerance:.3e}); with K = {:?}; zero K = {:?}; without K = {without_k:?}; K \
-             without H = {k_without_h:?}; quadratic: second difference = {quad_oracle:.9e} (tol \
-             {quad_tolerance:.3e}), certified-zero K = {:?}",
-            quad(&with_k),
-            quad(&zero_k),
-            quad(&certified)
-        );
-        assert!(
-            oracle.abs() > 100.0 * tolerance && quad_oracle.abs() > 100.0 * quad_tolerance,
-            "premise: both second differences must resolve a nonzero curvature"
-        );
-        assert!(
-            quad(&zero_k).is_ok_and(|zero_quad| (zero_quad - oracle).abs() > 100.0 * tolerance),
-            "premise: a zero K must move the exact isometry Hessian resolvably; got {:?}",
-            quad(&zero_k)
-        );
-        assert!(
-            quad(&with_k).is_ok_and(|with_quad| (with_quad - oracle).abs() <= tolerance),
-            "the facade hvp with J, H and K must be the exact Hessian: {:?} vs {oracle:.9e} (tol \
-             {tolerance:.3e})",
-            quad(&with_k)
-        );
-        assert!(
-            without_k.as_ref().is_err_and(|reason| reason.contains("K = ∂H/∂t")),
-            "the facade hvp without K must refuse by naming K; got {:?}",
-            quad(&without_k)
-        );
-        assert!(
-            k_without_h.as_ref().is_err_and(|reason| reason.contains("isometry_jacobian_third")),
-            "K without H must be refused; got {:?}",
-            quad(&k_without_h)
-        );
-        assert!(
-            quad(&certified)
-                .is_ok_and(|certified_quad| (certified_quad - quad_oracle).abs() <= quad_tolerance),
-            "a certified-zero K must stay exact for a quadratic decoder: {:?} vs \
-             {quad_oracle:.9e} (tol {quad_tolerance:.3e})",
-            quad(&certified)
-        );
-    }
-}
-
-/// Batched Riemannian exponential map: for each row, return ``exp_p(v)``.
-/// ``points`` has shape ``(N, ambient_dim)`` and ``vecs`` has shape
-/// ``(N, ambient_dim)``. The manifold descriptor is parsed from
-/// ``manifold_json`` using the same schema as
-/// :func:`riemannian_gradient_step`.
-#[pyfunction(signature = (manifold_json, points, vecs))]
-fn manifold_exp_map<'py>(
-    py: Python<'py>,
-    manifold_json: &str,
-    points: PyReadonlyArray2<'py, f64>,
-    vecs: PyReadonlyArray2<'py, f64>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let value: serde_json::Value = serde_json::from_str(manifold_json)
-        .map_err(|err| py_value_error(format!("invalid manifold json: {err}")))?;
-    let kind = gam::geometry::ManifoldSpec::from_descriptor(&value).map_err(py_value_error)?;
-    let manifold = kind
-        .build()
-        .map_err(|err| py_value_error(err.to_string()))?;
-    let p = points.as_array();
-    let v = vecs.as_array();
-    if p.dim() != v.dim() {
-        return Err(py_value_error(format!(
-            "manifold_exp_map: points shape {:?} does not match vecs shape {:?}",
-            p.dim(),
-            v.dim()
-        )));
-    }
-    if p.ncols() != manifold.ambient_dim() {
-        return Err(py_value_error(format!(
-            "manifold_exp_map: points width {} does not match manifold ambient_dim {}",
-            p.ncols(),
-            manifold.ambient_dim()
-        )));
-    }
-    let mut out = Array2::<f64>::zeros(p.dim());
-    for row in 0..p.nrows() {
-        let next = manifold
-            .exp_map(p.row(row), v.row(row))
-            .map_err(|err| py_value_error(err.to_string()))?;
-        out.row_mut(row).assign(&next);
-    }
-    Ok(out.into_pyarray(py).unbind())
-}
-
-/// Batched vector–Jacobian product of the Riemannian exponential map.
-///
-/// Given base points ``points`` ``(N, ambient_dim)``, raw tangent inputs
-/// ``vecs`` ``(N, ambient_dim)``, and a cotangent ``grad_output``
-/// ``(N, ambient_dim)`` w.r.t. the output of :func:`manifold_exp_map`, returns
-/// ``(grad_points, grad_vecs)`` — the analytic pullbacks w.r.t. ``points`` and
-/// ``vecs``. This is the backward used by the Python ``torch.autograd.Function``
-/// wrapping ``manifold_exp_map``; it routes through the canonical Rust
-/// ``RiemannianManifold::exp_map_vjp`` so Sphere, Grassmann, Stiefel, SPD, and
-/// products of supported components get their true analytic pullbacks instead
-/// of a silent straight-through identity.
-#[pyfunction(signature = (manifold_json, points, vecs, grad_output))]
-fn manifold_exp_map_vjp<'py>(
-    py: Python<'py>,
-    manifold_json: &str,
-    points: PyReadonlyArray2<'py, f64>,
-    vecs: PyReadonlyArray2<'py, f64>,
-    grad_output: PyReadonlyArray2<'py, f64>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    let value: serde_json::Value = serde_json::from_str(manifold_json)
-        .map_err(|err| py_value_error(format!("invalid manifold json: {err}")))?;
-    let kind = gam::geometry::ManifoldSpec::from_descriptor(&value).map_err(py_value_error)?;
-    let manifold = kind
-        .build()
-        .map_err(|err| py_value_error(err.to_string()))?;
-    let p = points.as_array();
-    let v = vecs.as_array();
-    let g = grad_output.as_array();
-    if p.dim() != v.dim() {
-        return Err(py_value_error(format!(
-            "manifold_exp_map_vjp: points shape {:?} does not match vecs shape {:?}",
-            p.dim(),
-            v.dim()
-        )));
-    }
-    if p.dim() != g.dim() {
-        return Err(py_value_error(format!(
-            "manifold_exp_map_vjp: points shape {:?} does not match grad_output shape {:?}",
-            p.dim(),
-            g.dim()
-        )));
-    }
-    if p.ncols() != manifold.ambient_dim() {
-        return Err(py_value_error(format!(
-            "manifold_exp_map_vjp: points width {} does not match manifold ambient_dim {}",
-            p.ncols(),
-            manifold.ambient_dim()
-        )));
-    }
-    let mut grad_points = Array2::<f64>::zeros(p.dim());
-    let mut grad_vecs = Array2::<f64>::zeros(p.dim());
-    for row in 0..p.nrows() {
-        let (gp, gv) = manifold
-            .exp_map_vjp(p.row(row), v.row(row), g.row(row))
-            .map_err(|err| py_value_error(err.to_string()))?;
-        grad_points.row_mut(row).assign(&gp);
-        grad_vecs.row_mut(row).assign(&gv);
-    }
-    Ok((
-        grad_points.into_pyarray(py).unbind(),
-        grad_vecs.into_pyarray(py).unbind(),
-    ))
-}
-
-/// Batched Riemannian log map: for each row, return ``log_p(q)``.
-#[pyfunction(signature = (manifold_json, p_from, p_to))]
-fn manifold_log_map<'py>(
-    py: Python<'py>,
-    manifold_json: &str,
-    p_from: PyReadonlyArray2<'py, f64>,
-    p_to: PyReadonlyArray2<'py, f64>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let value: serde_json::Value = serde_json::from_str(manifold_json)
-        .map_err(|err| py_value_error(format!("invalid manifold json: {err}")))?;
-    let kind = gam::geometry::ManifoldSpec::from_descriptor(&value).map_err(py_value_error)?;
-    let manifold = kind
-        .build()
-        .map_err(|err| py_value_error(err.to_string()))?;
-    let p = p_from.as_array();
-    let q = p_to.as_array();
-    if p.dim() != q.dim() {
-        return Err(py_value_error(format!(
-            "manifold_log_map: p_from shape {:?} does not match p_to shape {:?}",
-            p.dim(),
-            q.dim()
-        )));
-    }
-    if p.ncols() != manifold.ambient_dim() {
-        return Err(py_value_error(format!(
-            "manifold_log_map: point width {} does not match manifold ambient_dim {}",
-            p.ncols(),
-            manifold.ambient_dim()
-        )));
-    }
-    let mut out = Array2::<f64>::zeros(p.dim());
-    for row in 0..p.nrows() {
-        let vec = manifold
-            .log_map(p.row(row), q.row(row))
-            .map_err(|err| py_value_error(err.to_string()))?;
-        out.row_mut(row).assign(&vec);
-    }
-    Ok(out.into_pyarray(py).unbind())
-}
-
-/// Metric tensor at a single point: ``(ambient_dim, ambient_dim)`` ndarray.
-#[pyfunction(signature = (manifold_json, point))]
-fn manifold_metric_tensor<'py>(
-    py: Python<'py>,
-    manifold_json: &str,
-    point: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let value: serde_json::Value = serde_json::from_str(manifold_json)
-        .map_err(|err| py_value_error(format!("invalid manifold json: {err}")))?;
-    let kind = gam::geometry::ManifoldSpec::from_descriptor(&value).map_err(py_value_error)?;
-    let manifold = kind
-        .build()
-        .map_err(|err| py_value_error(err.to_string()))?;
-    let p = point.as_array();
-    if p.len() != manifold.ambient_dim() {
-        return Err(py_value_error(format!(
-            "manifold_metric_tensor: point length {} does not match manifold ambient_dim {}",
-            p.len(),
-            manifold.ambient_dim()
-        )));
-    }
-    let g = manifold
-        .metric_tensor(p)
-        .map_err(|err| py_value_error(err.to_string()))?;
-    Ok(g.into_pyarray(py).unbind())
-}
-
-/// Manifold intrinsic dimension parsed from the JSON descriptor.
-#[pyfunction(signature = (manifold_json))]
-fn manifold_dimension(manifold_json: &str) -> PyResult<usize> {
-    let value: serde_json::Value = serde_json::from_str(manifold_json)
-        .map_err(|err| py_value_error(format!("invalid manifold json: {err}")))?;
-    let kind = gam::geometry::ManifoldSpec::from_descriptor(&value).map_err(py_value_error)?;
-    let manifold = kind
-        .build()
-        .map_err(|err| py_value_error(err.to_string()))?;
-    Ok(manifold.dim())
-}
-
-/// Manifold ambient dimension parsed from the JSON descriptor.
-#[pyfunction(signature = (manifold_json))]
-fn manifold_ambient_dimension(manifold_json: &str) -> PyResult<usize> {
-    let value: serde_json::Value = serde_json::from_str(manifold_json)
-        .map_err(|err| py_value_error(format!("invalid manifold json: {err}")))?;
-    let kind = gam::geometry::ManifoldSpec::from_descriptor(&value).map_err(py_value_error)?;
-    let manifold = kind
-        .build()
-        .map_err(|err| py_value_error(err.to_string()))?;
-    Ok(manifold.ambient_dim())
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let (target, v) = (target.as_array(), v.as_array());
+    let mut product = Array1::<f64>::zeros(target.len());
+    each_analytic_penalty(latents_json, penalties_json, |penalty, rho| {
+        product += &penalty.hvp(target, rho, v);
+    })?;
+    Ok(product.into_pyarray(py))
 }
 
 fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {
@@ -1515,178 +817,6 @@ fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str) {
     }
 }
 
-fn dataset_with_model_schema(
-    model: &FittedModel,
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<EncodedDataset, String> {
-    // Headers-only validation up-front (mirrors the missing-column path in
-    // schema_check). We deliberately skip the schema_check call here because
-    // schema_check would otherwise do a full encode internally, doubling the
-    // O(N·p) FFI ingest cost. Any encoding errors below surface directly.
-    let expected_names = model.prediction_required_columns()?;
-    let present_names = headers.iter().cloned().collect::<BTreeSet<_>>();
-    let missing = expected_names
-        .difference(&present_names)
-        .map(|name| format!("missing required column '{name}'"))
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(missing.join(" "));
-    }
-    // Drop columns the model does not reference *before* encoding, so an
-    // unrelated ID/label column with a held-out categorical level is ignored
-    // rather than aborting predict against the training schema (#840).
-    let (headers, rows) = project_frame_to_model_columns(model, headers, rows)?;
-    let schema = model.require_data_schema()?;
-    let records = string_records_from_rows(&headers, &rows)?;
-    let policy =
-        UnseenCategoryPolicy::encode_unknown_for_columns(model.random_effect_group_columns());
-    encode_recordswith_schema(headers, records, schema, policy)
-}
-
-fn dataset_from_xy_arrays(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    formula: &str,
-) -> Result<EncodedDataset, String> {
-    if x.nrows() == 0 || y.nrows() == 0 {
-        return Err("array data cannot be empty".to_string());
-    }
-    if x.nrows() != y.nrows() {
-        return Err(format!(
-            "X/Y row mismatch: X has {} rows but Y has {} rows",
-            x.nrows(),
-            y.nrows()
-        ));
-    }
-    if x.ncols() == 0 {
-        return Err("X must have at least one column".to_string());
-    }
-    if y.ncols() == 0 {
-        return Err("Y must have at least one column".to_string());
-    }
-    let response_name = response_column_name(formula).unwrap_or_else(|| "y".to_string());
-    let mut headers = Vec::<String>::with_capacity(y.ncols() + x.ncols());
-    if y.ncols() == 1 {
-        headers.push(response_name);
-    } else {
-        headers.extend((0..y.ncols()).map(|index| format!("y{index}")));
-    }
-    headers.extend((0..x.ncols()).map(|index| format!("x{index}")));
-    ensure_unique_headers(&headers)?;
-
-    let mut values = Array2::<f64>::zeros((x.nrows(), headers.len()));
-    values.slice_mut(ndarray::s![.., 0..y.ncols()]).assign(&y);
-    values.slice_mut(ndarray::s![.., y.ncols()..]).assign(&x);
-    dataset_from_numeric_array(headers, values)
-}
-
-fn dataset_from_x_array_with_model_schema(
-    model: &FittedModel,
-    x: ArrayView2<'_, f64>,
-) -> Result<EncodedDataset, String> {
-    if x.nrows() == 0 {
-        return Err("array data cannot be empty".to_string());
-    }
-    if x.ncols() == 0 {
-        return Err("X must have at least one column".to_string());
-    }
-    // Issue #341 — principled scope for predict_array:
-    //
-    // Positional X has a well-defined meaning only when the model itself
-    // was fit from a positional array (i.e. via `fit_array`), because
-    // `fit_array` is the only path that synthesizes a known column ordering
-    // (`x0, x1, ..., x{p-1}`) and bakes that ordering into both the saved
-    // schema and the user's formula. For models fit from a named table
-    // (`fit(df, formula)`) the schema speaks the user's own column names
-    // and there is NO way at the `.values` boundary to tell `df[["a","b"]]`
-    // from `df[["b","a"]]` apart — both arrive as an anonymous (n, 2) f64
-    // block. Quietly choosing one ordering (e.g. "training_headers order")
-    // produces silently wrong predictions on column swap, which is exactly
-    // the kind of footgun a principled API must refuse. So: refuse.
-    //
-    // Detection is cheap and exact. `fit_array` writes training_headers as
-    // `[<response>, "x0", "x1", ..., "x{p-1}"]` (or `[y0..yk-1, x0..xp-1]`
-    // for multi-response), which means the predictor-column suffix of
-    // training_headers is exactly the sorted positional sequence
-    // `x0..x{p-1}`. Anything else is a table-fit and must use
-    // `Model.predict(df_or_dict)` instead.
-    let schema = model.require_data_schema()?;
-    let payload = model.payload();
-    let training_headers = payload.training_headers.as_ref().ok_or_else(|| {
-        "predict_array requires a model fitted via fit_array (no training headers saved); \
-             call Model.predict(df_or_dict) instead so predictor columns can be matched by name"
-            .to_string()
-    })?;
-    let required = model.prediction_required_columns()?;
-    let positional_feature_names: Vec<String> = training_headers
-        .iter()
-        .filter(|name| required.contains(name.as_str()))
-        .cloned()
-        .collect();
-    let expected_positional: Vec<String> = (0..positional_feature_names.len())
-        .map(|index| format!("x{index}"))
-        .collect();
-    if positional_feature_names != expected_positional {
-        return Err(format!(
-            "predict_array is only defined for models fitted via fit_array \
-             (predictor columns must be the synthetic positional sequence \
-             x0..x{{p-1}}); this model was fitted from a named table with \
-             predictor columns {positional_feature_names:?}. Call \
-             Model.predict(df_or_dict) instead so columns can be matched by name."
-        ));
-    }
-    if positional_feature_names.len() != x.ncols() {
-        return Err(format!(
-            "predict_array expected {} positional feature column(s) to match \
-             the fit_array training schema, but the input X has {} column(s)",
-            positional_feature_names.len(),
-            x.ncols()
-        ));
-    }
-    dataset_from_numeric_array_with_schema(positional_feature_names, x.to_owned(), schema)
-}
-
-fn dataset_from_numeric_array(
-    headers: Vec<String>,
-    values: Array2<f64>,
-) -> Result<EncodedDataset, String> {
-    ensure_unique_headers(&headers)?;
-    validate_numeric_array_values(&headers, values.view())?;
-    let mut schema_cols = Vec::<SchemaColumn>::with_capacity(headers.len());
-    let mut column_kinds = Vec::<ColumnKindTag>::with_capacity(headers.len());
-    for (j, name) in headers.iter().enumerate() {
-        let kind = gam::data::infer_numeric_column_kind(values.column(j).iter().copied());
-        column_kinds.push(kind);
-        schema_cols.push(SchemaColumn {
-            name: name.clone(),
-            kind,
-            levels: Vec::new(),
-        });
-    }
-    Ok(EncodedDataset {
-        headers,
-        values,
-        schema: DataSchema {
-            columns: schema_cols,
-        },
-        column_kinds,
-    })
-}
-
-/// Re-encode a positional prediction matrix against the training schema through
-/// gam-data's [`gam::data::project_encoded_to_schema`], the projection every
-/// typed front door uses.
-fn dataset_from_numeric_array_with_schema(
-    headers: Vec<String>,
-    values: Array2<f64>,
-    schema: &DataSchema,
-) -> Result<EncodedDataset, String> {
-    let inferred = dataset_from_numeric_array(headers, values)?;
-    gam::data::project_encoded_to_schema(inferred, schema, &gam::data::UnseenCategoryPolicy::Error)
-        .map_err(|error| error.to_string())
-}
-
 fn ensure_unique_headers(headers: &[String]) -> Result<(), String> {
     if headers.is_empty() {
         return Err("table must have at least one column".to_string());
@@ -1703,600 +833,9 @@ fn ensure_unique_headers(headers: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_numeric_array_values(
-    headers: &[String],
-    values: ArrayView2<'_, f64>,
-) -> Result<(), String> {
-    if values.nrows() == 0 {
-        return Err("array data cannot be empty".to_string());
-    }
-    if values.ncols() != headers.len() {
-        return Err(format!(
-            "array column count {} does not match header count {}",
-            values.ncols(),
-            headers.len()
-        ));
-    }
-    for ((row, col), value) in values.indexed_iter() {
-        if !value.is_finite() {
-            return Err(format!(
-                "non-finite value at row {}, column '{}'",
-                row + 1,
-                headers[col]
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[pyfunction]
 fn response_column_name(formula: &str) -> Option<String> {
     gam::terms::inference::formula_dsl::formula_response_column(formula)
-}
-
-/// The saved model's class decisions, from its fitted family state and
-/// `prediction_model_class_label`, so the Python `Model` never mirrors the
-/// class taxonomy: survival (including latent survival), marginal-slope
-/// (bernoulli or survival), transformation-normal, whether the likelihood is a
-/// binary response (which selects the classification diagnostics panel), and
-/// the response-scale point column of the class's prediction payload.
-#[pyfunction]
-fn saved_model_class_traits(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> PyResult<Py<PyDict>> {
-    let model = &*model.model;
-    let label = prediction_model_class_label(&model);
-    let family_state = &model.payload().family_state;
-    let binary_response = match family_state {
-        FittedFamily::LatentBinary { .. } => true,
-        FittedFamily::Standard { likelihood, .. }
-        | FittedFamily::LocationScale { likelihood, .. }
-        | FittedFamily::MarginalSlope { likelihood, .. } => {
-            matches!(likelihood.response, ResponseFamily::Binomial)
-        }
-        FittedFamily::Survival { .. }
-        | FittedFamily::TransformationNormal { .. }
-        | FittedFamily::LatentSurvival { .. } => false,
-    };
-    let out = PyDict::new(py);
-    out.set_item(
-        "is_survival",
-        matches!(
-            family_state,
-            FittedFamily::Survival { .. } | FittedFamily::LatentSurvival { .. }
-        ),
-    )?;
-    out.set_item(
-        "is_marginal_slope",
-        matches!(
-            label.as_str(),
-            "bernoulli marginal-slope" | "survival marginal-slope"
-        ),
-    )?;
-    out.set_item(
-        "is_transformation_normal",
-        matches!(family_state, FittedFamily::TransformationNormal { .. }),
-    )?;
-    out.set_item("binary_response", binary_response)?;
-    out.set_item("point_column", model.prediction_point_column())?;
-    out.set_item("model_class", label)?;
-    Ok(out.unbind())
-}
-
-/// Project a prediction frame onto the columns the model actually references,
-/// preserving the input column order.
-///
-/// A fitted GAM is a function of exactly the variables in its formula (+
-/// offset / weights / response). Columns the model never references must not
-/// participate in prediction: in particular they must *not* be strictly
-/// re-encoded against the training schema. Without this projection, an
-/// unrelated categorical column — e.g. a `color`/`group`/`id` label kept in
-/// the frame for downstream bookkeeping — is re-validated against the training
-/// levels, so a held-out CV fold carrying a brand-new level aborts predict
-/// with `unseen level '…' in categorical column '…'` (the classic
-/// leave-one-group-out foot-gun, #840). Dropping such columns here mirrors
-/// mgcv / glm / scikit-learn `Pipeline` semantics, where extra frame columns
-/// are simply ignored.
-///
-/// All downstream prediction machinery resolves columns *by name* (the term
-/// spec is remapped through `training_headers` → name → prediction `col_map`,
-/// and offset/clip resolution look columns up by name with a graceful skip),
-/// so narrowing the encoded dataset to a subset of named columns is safe.
-fn project_frame_to_model_columns(
-    model: &FittedModel,
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
-    let consumable = prediction_consumable_columns(model)?;
-    let keep: Vec<usize> = headers
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| consumable.contains(name.as_str()))
-        .map(|(idx, _)| idx)
-        .collect();
-    // Keep the frame verbatim when there is nothing to drop (the common case
-    // where the caller passes exactly the model's columns), or when a row's
-    // width disagrees with the header count — in the latter case we defer to
-    // the canonical width validation in `string_records_from_rows` instead of
-    // risking an out-of-bounds projection here.
-    let width_consistent = rows.iter().all(|row| row.len() == headers.len());
-    // Never collapse the frame to zero columns: a covariate-free model
-    // (`y ~ 1`) consumes none of the held-out frame's columns, but the frame
-    // still carries the one thing prediction needs — its row count. Dropping
-    // every column hands `string_records_from_rows` an empty table and aborts
-    // with "table must have at least one column" on a perfectly valid frame
-    // (#1316). Keeping the frame verbatim is safe because every downstream
-    // consumer resolves columns by name and an intercept-only model references
-    // none of them.
-    if keep.is_empty() || keep.len() == headers.len() || !width_consistent {
-        return Ok((headers.to_vec(), rows.to_vec()));
-    }
-    let filtered_headers = keep.iter().map(|&i| headers[i].clone()).collect::<Vec<_>>();
-    let filtered_rows = rows
-        .iter()
-        .map(|row| keep.iter().map(|&i| row[i].clone()).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    Ok((filtered_headers, filtered_rows))
-}
-
-fn string_records_from_rows(
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<Vec<StringRecord>, String> {
-    if headers.is_empty() {
-        return Err("table must have at least one column".to_string());
-    }
-    if headers.iter().any(|header| header.trim().is_empty()) {
-        return Err("table headers must be non-empty strings".to_string());
-    }
-    let mut unique_headers = BTreeSet::<String>::new();
-    for header in headers {
-        if !unique_headers.insert(header.clone()) {
-            return Err(format!("duplicate column name '{header}'"));
-        }
-    }
-    rows.iter()
-        .enumerate()
-        .map(|(index, row)| {
-            if row.len() != headers.len() {
-                return Err(format!(
-                    "row {} has width {} but expected {}",
-                    index + 1,
-                    row.len(),
-                    headers.len()
-                ));
-            }
-            // A typed Python frame marks categorical-dtype cells with a leading
-            // sentinel (forces factor inference at fit time, #1317/#1318). The
-            // saved schema stores clean level labels, so strip the marker here
-            // before the schema-guided encode matches a cell against a level.
-            let cleaned: Vec<&str> = row
-                .iter()
-                .map(|cell| gam::data::strip_categorical_sentinel(cell).0)
-                .collect();
-            Ok(StringRecord::from(cleaned))
-        })
-        .collect()
-}
-
-/// Dense `(N, K)` periodic cyclic B-spline derivative of the requested
-/// `order`, on the closed parameter circle `domain = (left, right)` with
-/// `num_basis` cyclic control points.
-///
-/// `order == 0` returns the periodic value basis (the partition of unity).
-/// `1 <= order <= degree` squeezes the exact closed-form `(N, K, 1)` jet from
-/// `periodic_bspline_derivative_nd`; at `order == 1` that is the jet
-/// `basis_with_jet` and the latent periodic-curve fits rely on, so the dense
-/// matrix and the modelling path agree to machine precision. Because the value
-/// basis is a partition of unity, each derivative row sums to ~0. The core
-/// refuses `order > degree`.
-fn periodic_bspline_derivative_dense(
-    t: ArrayView1<'_, f64>,
-    domain: (f64, f64),
-    degree: usize,
-    num_basis: usize,
-    order: usize,
-) -> Result<Array2<f64>, String> {
-    if order == 0 {
-        return periodic_bspline_basis_dense_via_spec(t, domain, degree, num_basis);
-    }
-    let coords = column_array(t);
-    let jet = periodic_bspline_derivative_nd(coords.view(), domain, degree, num_basis, order)
-        .map_err(|err| format!("failed to evaluate periodic B-spline derivative: {err}"))?;
-    Ok(jet.index_axis_move(Axis(2), 0))
-}
-
-fn bspline_basis_impl(
-    t: ArrayView1<'_, f64>,
-    knots: ArrayView1<'_, f64>,
-    degree: usize,
-    periodic: bool,
-) -> Result<Array2<f64>, String> {
-    validate_vector("t", t)?;
-    validate_vector("knots", knots)?;
-    if periodic {
-        let (left, right, num_basis) = periodic_knot_domain(knots)?;
-        periodic_bspline_basis_dense_via_spec(t, (left, right), degree, num_basis)
-    } else {
-        let (basis, _) = create_basis::<Dense>(
-            t,
-            gam::terms::basis::KnotSource::Provided(knots),
-            degree,
-            BasisOptions::value(),
-        )
-        .map_err(|err| format!("failed to evaluate B-spline basis: {err}"))?;
-        Ok((*basis).clone())
-    }
-}
-
-fn bspline_basis_derivative_impl(
-    t: ArrayView1<'_, f64>,
-    knots: ArrayView1<'_, f64>,
-    degree: usize,
-    order: usize,
-    periodic: bool,
-) -> Result<Array2<f64>, String> {
-    validate_vector("t", t)?;
-    validate_vector("knots", knots)?;
-    if periodic {
-        let (left, right, num_basis) = periodic_knot_domain(knots)?;
-        return periodic_bspline_derivative_dense(t, (left, right), degree, num_basis, order);
-    }
-    let options = match order {
-        0 => BasisOptions::value(),
-        1 => BasisOptions::first_derivative(),
-        2 => BasisOptions::second_derivative(),
-        _ => {
-            return Err(format!(
-                "B-spline derivative supports orders 0, 1, and 2; got order={order}"
-            ));
-        }
-    };
-    let (basis, _) = create_basis::<Dense>(
-        t,
-        gam::terms::basis::KnotSource::Provided(knots),
-        degree,
-        options,
-    )
-    .map_err(|err| format!("failed to evaluate B-spline derivative: {err}"))?;
-    Ok((*basis).clone())
-}
-
-fn smoothness_penalty_impl(
-    knots: ArrayView1<'_, f64>,
-    degree: usize,
-    order: usize,
-) -> Result<(Array2<f64>, Array2<f64>), String> {
-    validate_vector("knots", knots)?;
-    if knots.len() <= degree + 1 {
-        return Err(format!(
-            "knot vector is too short for degree={degree}: got {} knots",
-            knots.len()
-        ));
-    }
-    let penalty = bspline_derivative_penalty_matrix(knots, degree, order)
-        .map_err(|err| format!("failed to build smoothness penalty: {err}"))?;
-    let (null_basis, _) = gam::linalg::faer_ndarray::rrqr_nullspace_basis(&penalty)
-        .map_err(|err| format!("failed to build penalty null basis: {err}"))?;
-    Ok((penalty, null_basis))
-}
-
-#[cfg(test)]
-mod batch_tests {
-    use super::*;
-    use ndarray::{array, s};
-
-    fn assert_close(lhs: ArrayView2<'_, f64>, rhs: ArrayView2<'_, f64>, tol: f64) {
-        assert_eq!(lhs.dim(), rhs.dim());
-        for ((i, j), value) in lhs.indexed_iter() {
-            let diff = (*value - rhs[[i, j]]).abs();
-            assert!(
-                diff <= tol,
-                "matrix mismatch at ({i}, {j}): lhs={}, rhs={}, diff={diff}",
-                value,
-                rhs[[i, j]]
-            );
-        }
-    }
-
-    #[test]
-    fn gaussian_reml_batched_matches_single_fit_on_ragged_offsets() {
-        let x = array![
-            [1.0, 0.0],
-            [1.0, 1.0],
-            [1.0, 2.0],
-            [1.0, -1.0],
-            [1.0, 0.5],
-            [1.0, 1.5],
-        ];
-        let y = array![[0.0], [1.0], [1.8], [-1.0], [0.2], [1.1]];
-        let weights = array![1.0, 0.7, 1.3, 1.0, 1.1, 0.9];
-        let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-        let offsets = array![0_usize, 3_usize, 6_usize];
-
-        let batched = gaussian_reml_fit_batched_impl(
-            x.view(),
-            y.view(),
-            offsets.view(),
-            penalty.view(),
-            Some(weights.view()),
-            Some(0.5),
-        )
-        .unwrap();
-
-        for b in 0..2 {
-            let start = offsets[b];
-            let end = offsets[b + 1];
-            let single = gaussian_reml_multi_closed_form_with_cache(
-                x.slice(s![start..end, ..]),
-                y.slice(s![start..end, ..]),
-                penalty.view(),
-                Some(weights.slice(s![start..end])),
-                Some(0.5),
-                None,
-            )
-            .unwrap();
-            assert_eq!(batched.statuses[b], "ok");
-            assert!((batched.lambdas[b] - single.lambda).abs() < 1.0e-10);
-            assert!((batched.reml_grad_lambdas[b] - single.reml_grad_lambda).abs() < 1.0e-10);
-            assert!((batched.reml_hess_lambdas[b] - single.reml_hess_lambda).abs() < 1.0e-10);
-            assert!((batched.reml_grad_rhos[b] - single.reml_grad_rho).abs() < 1.0e-10);
-            assert!((batched.reml_hess_rhos[b] - single.reml_hess_rho).abs() < 1.0e-10);
-            assert_close(
-                batched.coefficients.slice(s![b, .., ..]),
-                single.coefficients.view(),
-                1.0e-10,
-            );
-            assert_close(
-                batched.fitted.slice(s![start..end, ..]),
-                single.fitted.view(),
-                1.0e-10,
-            );
-        }
-    }
-
-    #[test]
-    fn gaussian_reml_batched_backward_matches_single_backward_on_ragged_offsets() {
-        let x = array![
-            [1.0, 0.0],
-            [1.0, 1.0],
-            [1.0, 2.0],
-            [1.0, -1.0],
-            [1.0, 0.5],
-            [1.0, 1.5],
-        ];
-        let y = array![[0.0], [1.0], [1.8], [-1.0], [0.2], [1.1]];
-        let weights = array![1.0, 0.7, 1.3, 1.0, 1.1, 0.9];
-        let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-        let offsets = array![0_usize, 3_usize, 6_usize];
-        let grad_lambda = array![0.17, -0.03];
-        let grad_coefficients =
-            Array3::from_shape_vec((2, 2, 1), vec![0.2, -0.1, 0.05, 0.07]).unwrap();
-        let grad_fitted = array![[0.01], [0.03], [-0.02], [0.04], [-0.01], [0.02]];
-        let grad_reml_score = array![-0.11, 0.09];
-
-        let batched = gaussian_reml_fit_batched_backward_impl(
-            x.view(),
-            y.view(),
-            offsets.view(),
-            penalty.view(),
-            Some(weights.view()),
-            Some(0.5),
-            Some(grad_lambda.view()),
-            Some(grad_coefficients.view()),
-            Some(grad_fitted.view()),
-            Some(grad_reml_score.view()),
-            None,
-            None,
-        )
-        .unwrap();
-
-        for b in 0..2 {
-            let start = offsets[b];
-            let end = offsets[b + 1];
-            let single = gaussian_reml_multi_closed_form_backward(
-                x.slice(s![start..end, ..]),
-                y.slice(s![start..end, ..]),
-                penalty.view(),
-                Some(weights.slice(s![start..end])),
-                Some(0.5),
-                grad_lambda[b],
-                Some(grad_coefficients.slice(s![b, .., ..])),
-                Some(grad_fitted.slice(s![start..end, ..])),
-                grad_reml_score[b],
-                0.0,
-            )
-            .unwrap();
-            assert_eq!(batched.statuses[b], "ok");
-            assert_close(
-                batched.grad_x.slice(s![start..end, ..]),
-                single.grad_x.view(),
-                1.0e-10,
-            );
-            assert_close(
-                batched.grad_y.slice(s![start..end, ..]),
-                single.grad_y.view(),
-                1.0e-10,
-            );
-            for row in start..end {
-                assert!(
-                    (batched.grad_weights[row] - single.grad_weights[row - start]).abs() <= 1.0e-10
-                );
-            }
-        }
-    }
-
-}
-
-fn validate_vector(name: &str, values: ArrayView1<'_, f64>) -> Result<(), String> {
-    if values.is_empty() {
-        return Err(format!("{name} cannot be empty"));
-    }
-    if values.iter().any(|value| !value.is_finite()) {
-        return Err(format!("{name} must contain only finite values"));
-    }
-    Ok::<(), _>(())
-}
-
-/// Read an explicit periodic knot vector as the uniform cyclic lattice the
-/// periodic evaluator builds: `len - 1` equal intervals of
-/// `[knots[0], knots[last]]`, one cyclic control per interval.
-///
-/// The cyclic B-spline core is uniform-only, so the interior grid points are
-/// not free parameters: they are REQUIRED to be that lattice, and a vector that
-/// is not — non-uniform spacing, or a clamped open vector with its repeated
-/// endpoints — is refused. It used to be reduced to its first point, last
-/// point and length, so any two arrays agreeing on those three numbers built
-/// the same basis whatever their interior said, and a clamped open vector's
-/// `2·(degree + 1)` boundary copies were counted as `2·degree + 1` extra
-/// cyclic controls.
-fn periodic_knot_domain(knots: ArrayView1<'_, f64>) -> Result<(f64, f64, usize), String> {
-    if knots.len() < 2 {
-        return Err("periodic knots must contain at least start and end".to_string());
-    }
-    let left = knots[0];
-    let right = knots[knots.len() - 1];
-    if left >= right {
-        return Err(format!(
-            "periodic knot domain must be increasing; got [{left}, {right}]"
-        ));
-    }
-    let num_basis = knots.len() - 1;
-    let span = right - left;
-    let spacing = span / num_basis as f64;
-    let tolerance = 1e-8 * span.max(left.abs()).max(right.abs());
-    for (j, &knot) in knots.iter().enumerate() {
-        let lattice = left + j as f64 * spacing;
-        if (knot - lattice).abs() > tolerance {
-            return Err(format!(
-                "periodic B-spline knots must be a strictly increasing, uniformly spaced grid \
-                 (the cyclic basis places one control per equal interval of [{left}, {right}]); \
-                 knots[{j}] = {knot} but the uniform lattice has {lattice} there. A clamped \
-                 open knot vector with repeated endpoints is not a periodic grid; pass \
-                 linspace(origin, origin + period, num_basis + 1) instead"
-            ));
-        }
-    }
-    Ok((left, right, num_basis))
-}
-
-/// Parse the ``nullspace_order`` keyword on the primitive Duchon bindings.
-/// Accepted strings:
-/// ``"zero"`` (constant nullspace), ``"linear"`` (constant + linear),
-/// or ``"degree<k>"`` for k ≥ 2 (polynomials of total degree ≤ k).
-fn parse_nullspace_order(raw: Option<&str>) -> PyResult<DuchonNullspaceOrder> {
-    let Some(raw) = raw else {
-        return Err(py_value_error(
-            "nullspace_order is required; pass 'zero', 'linear', or 'degree<k>'".to_string(),
-        ));
-    };
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "zero" => Ok(DuchonNullspaceOrder::Zero),
-        "linear" => Ok(DuchonNullspaceOrder::Linear),
-        other if other.starts_with("degree") => {
-            let suffix = other.trim_start_matches("degree").trim_start_matches('=');
-            let k: usize = suffix.parse().map_err(|_| {
-                py_value_error(format!(
-                    "invalid nullspace_order '{raw}'; expected 'zero', 'linear', or 'degree<k>' with integer k ≥ 2"
-                ))
-            })?;
-            if k < 2 {
-                return Err(py_value_error(format!(
-                    "nullspace_order 'degree{k}' must have k ≥ 2; use 'zero' or 'linear' instead"
-                )));
-            }
-            Ok(DuchonNullspaceOrder::Degree(k))
-        }
-        _ => Err(py_value_error(format!(
-            "invalid nullspace_order '{raw}'; expected 'zero', 'linear', or 'degree<k>'"
-        ))),
-    }
-}
-
-/// Resolved Duchon hybrid-mode configuration as derived from the public
-/// keyword surface (``length_scale``, ``nullspace_order``, ``power``).
-/// All three primitives share this resolver so the auto-resolution policy
-/// matches the formula path 1:1.
-struct DuchonHybridConfig {
-    length_scale: Option<f64>,
-    nullspace_order: DuchonNullspaceOrder,
-    power: f64,
-}
-
-/// Resolve the (nullspace_order, power) pair given the optional public
-/// keywords. ``max_op`` is the highest radial-derivative order required by
-/// the downstream consumer of this spec:
-///
-/// * ``max_op = 0`` — consumers that never assemble operator penalties: both
-///   the Python ``duchon_basis`` PyFFI (returns only the design matrix) AND
-///   the ``duchon_function_norm_penalty`` PyFFI (returns only the native
-///   reproducing-norm Gram ``PenaltySource::Primary`` plus a null-space
-///   shrinkage ridge). Only kernel-existence (``2(p+s) > d``) and the
-///   pure-Duchon CPD guard (``2s < d``) apply; D1 / D2 collocation is not
-///   required. These two primitives MUST resolve identically so the penalty
-///   matches the basis it penalizes (gam#880).
-/// * ``max_op = 2`` — collocation up to the curvature operator (mass +
-///   tension + stiffness). No PyFFI primitive routes through this any longer;
-///   it is retained for any future consumer that re-introduces the closed-form
-///   collocation operator Grams. The formula path does NOT route through this
-///   resolver either: the non-periodic Euclidean smooth term resolves
-///   ``(nullspace_order, power)`` via the cubic structural rule (``Linear``
-///   null space, spectral power ``s = (d−1)/2``) and ships the native
-///   reproducing-norm Gram plus a null-space shrinkage ridge, not the operator
-///   triplet.
-///
-/// When ``any_periodic`` is set, the spec is destined for the mixed-periodicity
-/// (cylinder/torus) builder, whose additive per-axis reproducing kernel is
-/// derived only for the pure-polyharmonic spectrum (Sobolev tail ``s = 0``):
-/// the periodic Bernoulli Green's function and the non-periodic Sobolev kernel
-/// have no validated fractional-power generalization. The auto-power branch
-/// therefore pins ``power = 0`` on periodic requests, keeping the SAME cubic
-/// ``Linear`` null space (so the ``{1, y}`` polynomial block still matches
-/// ``duchon_p_from_nullspace_order``) rather than emitting the Euclidean
-/// ``s = (d−1)/2`` default the periodic builder cannot represent.
-fn resolve_duchon_hybrid_config(
-    dim: usize,
-    length_scale: Option<f64>,
-    nullspace_order: Option<&str>,
-    explicit_power: Option<f64>,
-    max_op: usize,
-    any_periodic: bool,
-) -> PyResult<DuchonHybridConfig> {
-    let requested_nullspace = parse_nullspace_order(nullspace_order)?;
-    // Pure, auto-power requests (no `length_scale`, no explicit `power`) resolve
-    // via the SAME cubic structural default the formula/CLI front-ends use
-    // (`duchon_cubic_default`): an affine (`Linear`) null space plus the
-    // fractional spectral power `s = (d-1)/2`, i.e. the r³ Duchon kernel in every
-    // dimension. This is what keeps the kernel admissible — `2(p+s) = d+1 > d`
-    // with only the `d+1` affine columns — and, crucially, robust to the
-    // center-count-driven null-space degradation that the integer-power operator
-    // resolver below cannot survive: that path escalates the null space to absorb
-    // the pure-mode CPD order at an *integer* `s` (e.g. d=2 ⇒ `Degree(2)`, six
-    // polynomial columns, `s=0`), but on sparse centers the escalated polynomial
-    // block degrades back down while `s` stays put, leaving `2(p+s) ≤ d` and an
-    // inadmissible kernel (gam#880). The integer-power resolver is reserved for
-    // an explicit `power` or the hybrid Matérn-blended kernel (`length_scale`),
-    // whose partial-fraction spectrum is only defined for integer `s`.
-    if length_scale.is_none() && explicit_power.is_none() {
-        let (nullspace_order, power) = duchon_cubic_default_with_periodicity(dim, any_periodic);
-        return Ok(DuchonHybridConfig {
-            length_scale,
-            nullspace_order,
-            power,
-        });
-    }
-    let (resolved_nullspace, auto_power) =
-        resolve_duchon_orders(dim, requested_nullspace, max_op, length_scale);
-    let power = explicit_power.unwrap_or(auto_power as f64);
-    Ok(DuchonHybridConfig {
-        length_scale,
-        nullspace_order: resolved_nullspace,
-        power,
-    })
-}
-
-fn column_array(values: ArrayView1<'_, f64>) -> Array2<f64> {
-    values.to_owned().insert_axis(Axis(1))
 }
 
 #[cfg(test)]

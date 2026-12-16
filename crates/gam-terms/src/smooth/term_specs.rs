@@ -127,16 +127,7 @@ pub enum ShapeConstraint {
     Concave,
 }
 
-/// Parse a shape-constraint string into a [`ShapeConstraint`].
-///
-/// This is the single source of truth shared by the formula DSL
-/// (`s(x, shape=...)`) and the `smooths={...}` override path
-/// (`Smooth.shape_constraint`). The accepted spellings cover the canonical
-/// Python `ShapeConstraintLiteral` strings exactly
-/// (`"none"` / `"monotone_increasing"` / `"monotone_decreasing"` /
-/// `"convex"` / `"concave"`) plus a few common aliases. Hyphens and case are
-/// normalized, so `"Monotone-Increasing"` and `"mono_inc"` both resolve to
-/// [`ShapeConstraint::MonotoneIncreasing`].
+/// Read the `shape=` option of a smooth. Hyphens and case do not matter.
 pub fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, String> {
     let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
@@ -1520,7 +1511,7 @@ impl TermCollectionSpec {
     ///
     /// The persistent warm-start `cache_key` hashes only family + raw input
     /// dimensions, so two fits on the same data that differ *only* in their
-    /// smooth topology (the `s(..., type=AUTO)` candidate enumeration: sphere
+    /// smooth topology (the `s(..., bs=auto)` candidate enumeration: sphere
     /// vs torus vs euclidean vs duchon) collide on one key and seed each other
     /// with geometrically incompatible β/ρ. Folding the per-term structural
     /// kind + feature columns + linear/random-effect counts into the shape hash
@@ -2755,9 +2746,6 @@ pub struct StandardLatentCoordConfig {
     pub values: std::sync::Arc<crate::latent::LatentCoordValues>,
     pub term_index: gam_problem::types::SmoothTermIdx,
     pub feature_cols: Vec<usize>,
-    pub manifold: crate::latent::LatentManifold,
-    pub manifold_auto: bool,
-    pub retraction_registry: gam_problem::LatentRetractionRegistry,
     pub analytic_penalties: Option<std::sync::Arc<crate::AnalyticPenaltyRegistry>>,
 }
 

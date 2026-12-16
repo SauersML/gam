@@ -26,7 +26,7 @@ def main() -> None:
     )
     race = gamfit.topology.select_topology(
         data,
-        "y ~ s(theta, type=AUTO, k=32)",
+        "y ~ s(theta, bs=auto, k=32, period=6.283185307179586)",
         ["euclidean", "circle"],
         latents={"theta": latent},
         family="gaussian",

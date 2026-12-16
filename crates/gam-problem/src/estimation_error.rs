@@ -494,8 +494,8 @@ pub enum EstimationError {
 
     #[error(
         "{context} has no certified smoothing optimum: {reason}. \
-         A fit is only minted from a converged optimization; resume from the \
-         checkpoint by passing `init_rhos` = {rho_checkpoint:?}."
+         A fit is only minted from a converged optimization; resume the search \
+         from the log smoothing parameters {rho_checkpoint:?}."
     )]
     BlockRemlDidNotConverge {
         /// Which block Gaussian REML route refused: block-orthogonal or exact
@@ -504,7 +504,7 @@ pub enum EstimationError {
         /// Why the certified Newton trust region on the scale-profiled
         /// objective returned no stationary point.
         reason: String,
-        /// Last iterate of the smoothing search, resumable through `init_rhos`.
+        /// Last iterate of the smoothing search, where a new one can start.
         rho_checkpoint: Vec<f64>,
     },
 

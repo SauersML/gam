@@ -116,9 +116,8 @@ is bit-for-bit identical to the allocating call for the same data, draw count,
 and seed. Both forms are useful for simulation, posterior-predictive checks,
 and calibration probes.
 
-Multinomial models expose the categorical analogue, `posterior_predict`, which
-draws replicate class labels with the probabilities `predict` returns. You can
-feed them into your own posterior-predictive check:
+A multinomial model has `sample_replicates` too. It draws class labels with the
+probabilities that `predict` returns, for your own posterior-predictive check:
 
 ```python
 import numpy as np
@@ -130,7 +129,7 @@ site = np.array(["A", "B", "C"])[np.digitize(x + rng.normal(0, 1, 300), [-1, 1])
 train_df = {"x": x, "site": site}
 
 model = gamfit.fit(train_df, "site ~ s(x)", family="multinomial")
-reps = model.posterior_predict(train_df, n_draws=200, seed=42)
+reps = model.sample_replicates(train_df, n_draws=200, seed=42)
 # shape: (200, n_rows); object array of class labels
 ```
 
@@ -198,8 +197,7 @@ Fields:
 | `seed` | `int` |
 
 `n_warmup` is the warmup the run spent per chain (`0` for independent
-draws), and `n_chains` is always `2`. `posterior.config.to_dict()` returns
-the same fields as a plain dict.
+draws), and `n_chains` is always `2`.
 
 ## PosteriorSamples
 
@@ -260,8 +258,7 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
 ci = posterior.interval(level=0.95)        # (n_coeffs, 2)
-summary = posterior.summary(level=0.95)    # Summary object
-print(summary)                             # text repr; HTML in notebooks
+print(posterior.summary(level=0.95))       # mean, std, lower, upper; requires pandas
 ```
 
 `interval` and `summary` reject `level` outside `(0, 1)`.
