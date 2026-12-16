@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
+  `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
+  default), but the fitted model recorded order 1, so every prediction evaluated a different
+  kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
+  the existing tests checked. Models saved before this fix must be refitted.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

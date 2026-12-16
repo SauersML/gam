@@ -85,6 +85,7 @@ fn spatial_and_tensor_predictions_are_functions_of_the_row() {
         ("duchon(x1, x2, centers=15, length_scale=0.4)", Some(0.7)),
         ("thinplate(x1, x2, centers=15)", Some(0.7)),
         ("te(x1, x2, k=5)", None),
+        ("duchon(x1, centers=12, periodic=true, period=1)", None),
     ] {
         let parsed = parse_formula(&format!("y ~ {body}")).expect("parse the formula");
         let mut spec = build_termspec(&parsed.terms, &data, &data.column_map(), &mut Vec::new())
