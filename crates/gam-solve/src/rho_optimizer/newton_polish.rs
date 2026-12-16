@@ -433,6 +433,12 @@ pub(super) fn settle_the_mint(
         return Ok(None);
     }
     *probes_ran = true;
+    // Each point is judged from the reset state, not from the inner mode of the one before: the
+    // value published there is the one a fit resumed at that point evaluates again.
+    let from_reset = super::run::terminal_state_is_reset(obj, config);
+    if from_reset {
+        obj.reset();
+    }
     if let Ok((trial_cost, judged)) = judged_cost(obj, &point)
         && trial_cost - cost <= evidence.band_f
     {
@@ -461,8 +467,7 @@ pub(super) fn settle_the_mint(
             ),
         }
     }
-    // The point is evaluated again as it was judged, not from the trial's inner mode.
-    if super::run::terminal_state_is_reset(obj, config) {
+    if from_reset {
         obj.reset();
     }
     Ok(None)
