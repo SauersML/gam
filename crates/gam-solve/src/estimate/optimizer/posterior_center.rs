@@ -155,7 +155,9 @@ fn evidence(response: &ResponseFamily, y: ArrayView1<'_, f64>, w: ArrayView1<'_,
 /// The averaged curvature can be many times the mode's, where a level has no events, or a fraction
 /// of it. The length of a step is therefore the inverse curvature that the one before it showed.
 /// Where the averaged log posterior is concave a step that is short enough always closes in, so a
-/// centre that exists is found.
+/// centre that exists is found. No step is longer than one posterior spread, so none moves a
+/// row's linear predictor by more than its own spread: a level without events would otherwise
+/// carry the others to where their scores no longer change.
 fn shift_to_center(
     coefficients: usize,
     gradient: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
@@ -175,6 +177,7 @@ fn shift_to_center(
         step_at(&shift).map_err(|error: EstimationError| error.to_string())?;
     let mut length = 1.0;
     while distance > SETTLED {
+        length = length.min(1.0 / distance);
         let trial = &shift + &(&step * length);
         match step_at(&trial) {
             Ok((next_slope, next_step, left)) if left < distance => {
@@ -240,6 +243,7 @@ impl RowLaw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_linalg::faer_ndarray::FaerCholesky;
     use ndarray::array;
 
     fn row(value: f64) -> Array1<f64> {
@@ -291,29 +295,45 @@ mod tests {
         assert!(reason.contains("no maximum"), "{reason}");
     }
 
-    /// Three rows of zero counts under a wide normal prior: at the mode the average is a million,
-    /// at the centre 0.033, and over the posterior itself 0.019.
+    /// Two levels around a free intercept, 2 events in 100 rows and none in 5, under a normal prior of
+    /// deviation 5 on each. At the mode the level without events averages 266, at the centre 0.039,
+    /// and its first step is thousands of spreads long.
     #[test]
-    fn a_level_without_events_has_a_centre() {
-        let (rows, precision) = (3.0, 1.0 / 225.0);
-        let slope = |eta: f64, mean: f64| -rows * mean - precision * eta;
-        let mut mode = 0.0_f64;
-        for _ in 0..200 {
-            mode += slope(mode, mode.exp()) / (rows * mode.exp() + precision);
+    fn a_level_without_events_has_a_centre_beside_one_with_events() {
+        let x = array![[1.0, 1.0, 0.0], [1.0, 0.0, 1.0]];
+        let (rows, events) = (array![100.0, 5.0], array![2.0, 0.0]);
+        let prior = array![0.0, 0.04, 0.04];
+        let slope = |at: &Array1<f64>, mean: &Array1<f64>| {
+            x.t().dot(&(&events - &(&rows * mean))) - &prior * at
+        };
+        let mut mode = array![-4.0, 0.0, 0.0];
+        let mut covariance = Array2::<f64>::eye(3);
+        for _ in 0..30 {
+            let mean = x.dot(&mode).mapv(f64::exp);
+            let curvature =
+                x.t().dot(&Array2::from_diag(&(&rows * &mean)).dot(&x)) + Array2::from_diag(&prior);
+            covariance = curvature
+                .cholesky(faer::Side::Lower)
+                .expect("a positive definite curvature")
+                .solve_mat(&Array2::eye(3));
+            mode = &mode + &covariance.dot(&slope(&mode, &mean));
         }
-        let variance = 1.0 / (rows * mode.exp() + precision);
-        let law = RowLaw::new(row(variance.sqrt()));
-        let averaged = |shift: f64| {
-            law.average(&row(mode + shift), |eta| Ok(eta.mapv(f64::exp))).expect("an average")[0]
+        let law = RowLaw::new(x.dot(&covariance).dot(&x.t()).diag().mapv(f64::sqrt));
+        let averaged = |shift: &Array1<f64>| {
+            law.average(&x.dot(&(&mode + shift)), |eta| Ok(eta.mapv(f64::exp)))
         };
         let shift = shift_to_center(
-            1,
-            |shift| Ok(row(slope(mode + shift[0], averaged(shift[0])))),
-            |gradient| Ok(gradient * variance),
+            3,
+            |shift| Ok(slope(&(&mode + shift), &averaged(shift)?)),
+            |gradient| Ok(covariance.dot(gradient)),
         )
-        .expect("a centre")[0];
-        assert!(averaged(0.0) > 1e6, "{}", averaged(0.0));
-        assert!((averaged(shift) / 0.0332 - 1.0).abs() < 1e-2, "{}", averaged(shift));
+        .expect("a centre");
+        let at_mode = averaged(&Array1::zeros(3)).expect("an average");
+        assert!(at_mode[1] > 100.0, "{at_mode}");
+        let found = averaged(&shift).expect("an average");
+        for (found, wanted) in found.iter().zip([0.01804, 0.0391]) {
+            assert!((found / wanted - 1.0).abs() < 1e-2, "{found} against {wanted}");
+        }
     }
 
     /// Where a score can't be formed a step is shortened, and it never ends there.
