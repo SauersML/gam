@@ -3125,45 +3125,6 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
     })
 }
 
-/// Applies a sum-to-zero constraint to a basis matrix for model identifiability.
-///
-/// This is achieved by reparameterizing the basis to be orthogonal to the weighted intercept.
-/// In GAMs, this constraint removes the confounding between the intercept and smooth functions.
-/// For weighted models (e.g., GLM-IRLS), the constraint is B^T W 1 = 0 instead of B^T 1 = 0.
-///
-/// # Arguments
-/// * `basis_matrix`: An `ArrayView2<f64>` of the original, unconstrained basis matrix.
-/// * `weights`: Optional weights for the constraint. If None, uses unweighted constraint.
-///
-/// # Returns
-/// A tuple containing:
-/// - The new, constrained basis matrix (with `k - rank(c)` columns).
-/// - The transformation matrix `Z` used to create it.
-pub fn apply_sum_to_zero_constraint(
-    basis_matrix: ArrayView2<f64>,
-    weights: Option<ArrayView1<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let n = basis_matrix.nrows();
-
-    // c = B^T w (weighted constraint) or B^T 1 (unweighted constraint)
-    let constraintvector = match weights {
-        Some(w) => {
-            if w.len() != n {
-                return Err(BasisError::WeightsDimensionMismatch {
-                    expected: n,
-                    found: w.len(),
-                });
-            }
-            w.to_owned()
-        }
-        None => Array1::<f64>::ones(n),
-    };
-    let c = basis_matrix.t().dot(&constraintvector); // shape k
-
-    let z = sum_to_zero_transform(&c)?;
-    Ok((fast_ab(&basis_matrix, &z), z))
-}
-
 /// Orthonormal basis `Z` of the coefficients `β` with `crossᵀβ = 0`.
 ///
 /// With `cross = Bᵀw` these are the smooths `Bβ` whose `w`-weighted sum over the

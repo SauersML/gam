@@ -370,37 +370,6 @@ pub struct MeasureJetBand {
     pub log_step: f64,
 }
 
-/// Householder vector `u` for the uniform sum-to-zero constraint: the
-/// reflection `H = I − 2uuᵀ` maps `c̄ = 1/√m·1` onto `e₁`, so columns 2..m
-/// of `H` are an orthonormal basis of `1⊥` — the same model space as the
-/// generic RRQR nullspace basis, but with O(rows·m) STRUCTURED application
-/// (`X·z = (X − 2(Xu)uᵀ) minus column 1`) instead of the O(rows·m²)
-/// constraint GEMM that the scale-smoke gate identified as the dominant
-/// build cost.
-pub(crate) fn householder_sum_to_zero_u(m: usize) -> Array1<f64> {
-    let c = 1.0 / (m as f64).sqrt();
-    let mut u = Array1::<f64>::from_elem(m, c);
-    u[0] -= 1.0;
-    let norm = u.dot(&u).sqrt();
-    u.mapv_inplace(|v| v / norm);
-    u
-}
-
-/// Materialize the Householder sum-to-zero basis `z` (m × (m−1)) — columns
-/// 2..m of `H = I − 2uuᵀ` — for the frozen-replay metadata. O(m²), built
-/// once per fit.
-pub(crate) fn householder_sum_to_zero_z(u: &Array1<f64>) -> Array2<f64> {
-    let m = u.len();
-    let mut z = Array2::<f64>::zeros((m, m - 1));
-    for j in 0..(m - 1) {
-        for i in 0..m {
-            let h = if i == j + 1 { 1.0 } else { 0.0 } - 2.0 * u[i] * u[j + 1];
-            z[(i, j)] = h;
-        }
-    }
-    z
-}
-
 /// Rank-revealing pseudo-inverse of a symmetric Gram.
 ///
 /// `assembly_band` bounds, in spectral norm, the rounding the Gram's formation
@@ -661,14 +630,19 @@ fn pullback_center_form_log_length_cross(
 /// * the energy annihilates ambient-affine center values EXACTLY (the module's
 ///   no-mass / exact-affine-projection contract), so a coefficient whose center
 ///   values are `head_cc·b_head` — pure affine — is annihilated for EVERY `ℓ`;
-/// * the single-scale gauge restricts the representer block to `null(AᵀW K_cc)`,
+/// * the gauge restricts the representer block to `null(AᵀW K_cc)`,
 ///   so its center values are mass-orthogonal to the affine space. A nonzero
 ///   representer part therefore cannot land in the energy's null space:
 ///   `K_cc z_rbf b_rbf ∈ A ∩ A^⊥ = {0}` forces `z_rbf b_rbf = 0`.
 ///
-/// So `null(Primary) = { b : (z·b)|representer rows = 0 }` exactly, in the
+/// So the null space of the energy is `{ b : (z·b)|representer rows = 0 }`, in the
 /// fit-time chart AND in any composed frozen chart, because both statements are
 /// about `z` alone. Nothing here reads `ℓ`.
+///
+/// The energy of a single scale has this null space too, but can have a larger one: a scale
+/// whose neighborhoods do not reach across a gap between the centers lets the curve be a
+/// different straight line on each side. [`filter_penalty_candidates`] then keeps the larger
+/// space it measures. The widest scale ties all centers together.
 ///
 /// Without the declaration the topology is decided by a rank test on the
 /// pullback `kzᵀ Q kz`, whose numerical rank falls as the range grows and the
@@ -677,18 +651,15 @@ fn pullback_center_form_log_length_cross(
 /// the double-penalty ridge between outer trials — the `incremental realizer
 /// topology changed` abort, and the `#860` penalty-count desync class.
 ///
-/// Returns `None` in multiscale mode, where there is no affine head: the
-/// energy's null space is then a genuinely `ℓ`-dependent subspace of the
-/// representer block, and declaring an EMPTY frame would assert the opposite of
-/// the truth (that the Primary has no null space at all) and silently delete the
-/// null component. Measuring is the honest fallback there.
-fn measure_jet_primary_structural_null_frame(
+/// An empty frame says that the chart has absorbed every affine direction. That is the answer in
+/// a composed frozen chart where the parametric columns have taken the whole head, and it is the
+/// chart every ψ trial rebuilds in.
+fn measure_jet_structural_null_frame(
     z: &Array2<f64>,
     representer_count: usize,
-    head_rank: usize,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    if head_rank == 0 || representer_count == 0 || z.ncols() == 0 {
-        return Ok(None);
+) -> Result<Array2<f64>, BasisError> {
+    if z.ncols() == 0 {
+        return Ok(Array2::zeros((0, 0)));
     }
     // `rrqr_nullspace_basis(B)` returns `null(Bᵀ)`, so pass the transpose of the
     // representer rows to get the coefficient-space null vectors.
@@ -696,16 +667,7 @@ fn measure_jet_primary_structural_null_frame(
     let (frame, _) =
         rrqr_nullspace_basis(&representer_rows.t().to_owned())
             .map_err(BasisError::LinalgError)?;
-    // An EMPTY frame is a declaration, not a missing one: it says the chart has
-    // absorbed every affine-head direction, so the Primary has no null space
-    // here. That is the answer in a composed frozen chart, where the global
-    // parametric orthogonalization has already taken the head — and it is
-    // exactly the chart every ψ trial rebuilds in. Returning `None` there would
-    // send the topology decision back to the rank test the declaration exists
-    // to replace, reinstating the ℓ-dependence on the one path that cannot
-    // tolerate it. `None` is reserved for "this construction does not apply"
-    // (multiscale, no head).
-    Ok(Some(frame))
+    Ok(frame)
 }
 
 /// Fixed-rank constructive witness for the affine/null quadratic in center-value
@@ -1273,14 +1235,36 @@ fn representer_section_log_length_jets(
         symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
     let mut motion_first = Array2::<f64>::zeros((width, chart.kept.len()));
     let mut motion_second = Array2::<f64>::zeros((width, chart.kept.len()));
-    for (column, &(k, sign)) in chart.kept.iter().enumerate() {
-        for i in 0..width {
-            let slope = chart.first_difference(i, k);
-            let bend = (0..width)
-                .map(|l| chart.second_difference(i, l, k) * gram_first[(i, l)] * gram_first[(l, k)])
-                .sum::<f64>();
-            motion_first[(i, column)] = sign * slope * gram_first[(i, k)];
-            motion_second[(i, column)] = sign * (slope * gram_second[(i, k)] + 2.0 * bend);
+    // `width² · kept` divided differences, the slowest step at many centers. Two matrix
+    // products could replace them, but only by dividing by `λ_i − λ_k` afterwards, which
+    // loses the digits of close directions.
+    let columns: Vec<Vec<(f64, f64)>> = chart
+        .kept
+        .par_iter()
+        .map(|&(k, sign)| {
+            let towards = gram_first.row(k);
+            (0..width)
+                .map(|i| {
+                    let slope = chart.first_difference(i, k);
+                    let bend = gram_first
+                        .row(i)
+                        .iter()
+                        .zip(towards)
+                        .enumerate()
+                        .map(|(l, (&from, &to))| chart.second_difference(i, l, k) * from * to)
+                        .sum::<f64>();
+                    (
+                        sign * slope * towards[i],
+                        sign * (slope * gram_second[(i, k)] + 2.0 * bend),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    for (column, values) in columns.into_iter().enumerate() {
+        for (i, (first, second)) in values.into_iter().enumerate() {
+            motion_first[(i, column)] = first;
+            motion_second[(i, column)] = second;
         }
     }
     let motion_first = basis.dot(&motion_first);
@@ -2322,17 +2306,12 @@ pub fn measure_jet_affine_head_lift(
 }
 
 /// Realize the affine head block `[1 | points] · T_aff` for the lift returned
-/// by [`measure_jet_affine_head_lift`]. A zero-column lift (multiscale mode,
-/// which carries no head) yields a zero-column block.
+/// by [`measure_jet_affine_head_lift`].
 pub(crate) fn measure_jet_affine_head_block(
     points: ArrayView2<'_, f64>,
     lift: ArrayView2<'_, f64>,
 ) -> Array2<f64> {
     let n = points.nrows();
-    let width = lift.ncols();
-    if width == 0 {
-        return Array2::<f64>::zeros((n, 0));
-    }
     let d = points.ncols();
     assert_eq!(
         lift.nrows(),
@@ -2386,8 +2365,7 @@ pub(crate) struct RealizedMeasureJetGeometry {
     pub(crate) kz: Array2<f64>,
     /// Affine head lift `T_aff` ((d+1) × head_width): the energy's null space
     /// appended to the representer design (#1845), constant included (#2751).
-    /// The head columns evaluate as `[1 | points] · T_aff`; empty
-    /// (`(d+1) × 0`) in multiscale mode, which carries no head. Deterministic
+    /// The head columns evaluate as `[1 | points] · T_aff`. Deterministic
     /// in the frozen centers + masses, so predict-time replay rebuilds it
     /// verbatim.
     pub(crate) head_lift: Array2<f64>,
@@ -2455,22 +2433,13 @@ pub(crate) fn realize_measure_jet_geometry(
     // training mean) across an unsupported gap, and so the collection's
     // parametric orthogonalization has the constant to consume instead of a
     // linear direction.
-    // The extrapolation head is the single-scale (fused) gap-bridge path. In
-    // multiscale mode the per-scale spectral penalties carry their own
-    // structure and the design stays the pure representer basis (the per-level
-    // replay + width contracts pin `m − 1` columns), so the head is added only
-    // when the term is single-scale.
-    let head_lift = if spec.multiscale {
-        Array2::<f64>::zeros((centers.ncols() + 1, 0))
-    } else {
-        measure_jet_affine_head_lift(centers.view(), masses.view())
-    };
+    let head_lift = measure_jet_affine_head_lift(centers.view(), masses.view());
     let head_width = head_lift.ncols();
     let m_aug = m + head_width;
     let k_cc = measure_jet_design_matrix(centers.view(), centers.view(), length_scale)?;
     let head_cc = measure_jet_affine_head_block(centers.view(), head_lift.view());
-    // Realized-design constraint transform. In single-scale mode the explicit
-    // affine head and Gaussian representers can otherwise carry the same affine
+    // Realized-design constraint transform. The explicit affine head and the
+    // Gaussian representers can otherwise carry the same affine
     // CENTER values in two different ways. That is a genuine gauge redundancy,
     // not a reason to ridge either coefficient block. At fit time remove it
     // exactly by restricting the RBF center values to the mass-orthogonal
@@ -2480,9 +2449,7 @@ pub(crate) fn realize_measure_jet_geometry(
     //
     // The head then passes through as an identity block. The frozen composed
     // `z · z_parametric` is replayed verbatim at prediction/ψ trials (#532), so
-    // the rank-revealed section never changes after fit-time realization. In
-    // multiscale mode there is no explicit head, hence no affine duplication;
-    // retain the existing representer sum-to-zero section there.
+    // the rank-revealed section never changes after fit-time realization.
     let (z, coefficient_gauge) = match &spec.identifiability {
         MeasureJetIdentifiability::FrozenTransform { transform } => {
             if transform.nrows() != m_aug {
@@ -2499,12 +2466,7 @@ pub(crate) fn realize_measure_jet_geometry(
             )
         }
         MeasureJetIdentifiability::CenterSumToZero => {
-            let z_rbf = if head_width > 0 {
-                representer_null_section(&k_cc, &head_cc, masses.view())?.1
-            } else {
-                let u = householder_sum_to_zero_u(m);
-                householder_sum_to_zero_z(&u)
-            };
+            let z_rbf = representer_null_section(&k_cc, &head_cc, masses.view())?.1;
             let z_rbf = condition_representer_section(&k_cc, &z_rbf)?;
             let rbf_rank = z_rbf.ncols();
             let mut z_block = Array2::<f64>::zeros((m_aug, rbf_rank + head_width));
@@ -2526,9 +2488,7 @@ pub(crate) fn realize_measure_jet_geometry(
     // (affine) to machine precision, so it stays the unpenalized null space.
     let mut k_aug = Array2::<f64>::zeros((m, m_aug));
     k_aug.slice_mut(ndarray::s![.., ..m]).assign(&k_cc);
-    if head_width > 0 {
-        k_aug.slice_mut(ndarray::s![.., m..]).assign(&head_cc);
-    }
+    k_aug.slice_mut(ndarray::s![.., m..]).assign(&head_cc);
     let kz = coefficient_gauge.restrict_design(&k_aug);
     Ok(RealizedMeasureJetGeometry {
         centers,
@@ -2722,12 +2682,9 @@ pub fn build_measure_jet_basis(
     raw_design
         .slice_mut(ndarray::s![.., ..m])
         .assign(&kernel_design);
-    if head_width > 0 {
-        let head_design = measure_jet_affine_head_block(data, head_lift.view());
-        raw_design
-            .slice_mut(ndarray::s![.., m..])
-            .assign(&head_design);
-    }
+    raw_design
+        .slice_mut(ndarray::s![.., m..])
+        .assign(&measure_jet_affine_head_block(data, head_lift.view()));
     let constrained_design = coefficient_gauge.restrict_design(&raw_design);
     let design = gam_linalg::matrix::DesignMatrix::Dense(
         gam_linalg::matrix::DenseDesignMatrix::from(constrained_design),
@@ -2746,6 +2703,10 @@ pub fn build_measure_jet_basis(
     // marker: a replay MUST re-enter the same mode or the penalty count
     // desyncs (the gam#860 trap class).
     let mut candidates = Vec::new();
+    // The affine head is null by theorem, and the numerical rank of a pullback falls as the
+    // representer range grows, so a rank test would let a design-moving ℓ decide which
+    // penalties the smooth has (#2445, #2761).
+    let null_frame = measure_jet_structural_null_frame(&z, m)?;
     let mut penalty_normalization_scales = Vec::new();
     let mut raw_penalty_normalization_scales = Vec::new();
     let mut fused_penalty_normalization_scale = None;
@@ -2769,8 +2730,10 @@ pub fn build_measure_jet_basis(
             penalty_normalization_scales.push(c_l);
             raw_penalty_normalization_scales.push(c_l / scale_weight);
             candidates.push(PenaltyCandidate {
-                matrix: s_l.scaled(1.0 / c_l, "normalized measure-jet scale penalty")?,
-                source: PenaltySource::Other(format!("measure_jet_scale_{level}")),
+                matrix: s_l
+                    .scaled(1.0 / c_l, "normalized measure-jet scale penalty")?
+                    .with_structural_null_frame(null_frame.clone(), "measure-jet scale penalty")?,
+                source: PenaltySource::MeasureJetScale { level },
                 normalization_scale: c_l,
                 kronecker_factors: None,
                 op: None,
@@ -2792,21 +2755,10 @@ pub fn build_measure_jet_basis(
             constructive_pullback_center_form(&kz, &q_form, "measure-jet primary penalty")?;
         let c_primary = constructive_frobenius_scale(&penalty);
         fused_penalty_normalization_scale = Some(c_primary);
-        // Declare the energy's structural null frame on the shipped Primary
-        // (#2761, the #2445 mechanism): the affine head is null by theorem, and
-        // the pullback's NUMERICAL rank falls as the representer range grows, so
-        // a rank test on the shipped matrix would let a design-moving ℓ decide
-        // the double-penalty topology between outer trials.
-        let mut primary =
-            penalty.scaled(1.0 / c_primary, "normalized measure-jet primary penalty")?;
-        if let Some(frame) = measure_jet_primary_structural_null_frame(&z, m, head_width)? {
-            primary = primary.with_structural_null_frame(
-                frame,
-                "measure-jet primary structural null declaration",
-            )?;
-        }
         candidates.push(PenaltyCandidate {
-            matrix: primary,
+            matrix: penalty
+                .scaled(1.0 / c_primary, "normalized measure-jet primary penalty")?
+                .with_structural_null_frame(null_frame.clone(), "measure-jet primary penalty")?,
             source: PenaltySource::Primary,
             normalization_scale: c_primary,
             kronecker_factors: None,
@@ -2829,63 +2781,10 @@ pub fn build_measure_jet_basis(
             kronecker_factors: None,
             op: None,
         });
-        // Decide the ridge's fate in THIS chart, the way the term-collection
-        // chokepoint decides it in its own (#2433's repair, which periodic
-        // Duchon already carries verbatim, extended here for #2761).
-        //
-        // The collection applies its global gauge and then rebuilds the ridge
-        // from `null(Primary_constrained)`; a chart that has taken the last
-        // structural null direction leaves nothing for the ridge to shrink and
-        // the collection drops it. A frozen composed chart — which is what
-        // every outer ψ trial and every predict-time replay rebuilds in — is
-        // exactly such a chart for a 1-D measure-jet term, where the parametric
-        // orthogonalization absorbs the whole affine head. Emitting the raw
-        // ridge there produces a LOCAL topology of 2 against the collection's
-        // cached 1, and the incremental realizer aborts the outer search with
-        // `topology changed ... active_penalties=2, cached_penalties=1`.
-        //
-        // Running the same rebuild locally makes the two layers agree by
-        // construction instead of by coincidence. In the cold chart the head is
-        // still present, the rebuild keeps the ridge, and this is a no-op on
-        // the shipped topology.
-        let primary_physical = candidates
-            .iter()
-            .find(|candidate| matches!(candidate.source, PenaltySource::Primary))
-            .map(|candidate| {
-                candidate.matrix.scaled(
-                    candidate.normalization_scale,
-                    "physical measure-jet primary",
-                )
-            })
-            .transpose()?;
-        if let Some(primary_physical) = primary_physical {
-            let width = primary_physical.nrows();
-            for candidate in &mut candidates {
-                if !matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                    continue;
-                }
-                let ridge_physical = candidate.matrix.scaled(
-                    candidate.normalization_scale,
-                    "physical measure-jet null-function penalty",
-                )?;
-                match super::rebuild_metric_consistent_ridge(&primary_physical, &ridge_physical)? {
-                    Some(rebuilt) => {
-                        let normalized = super::normalize_constructive_penalty_candidate(
-                            rebuilt,
-                            PenaltySource::DoublePenaltyNullspace,
-                        )?;
-                        candidate.matrix = normalized.matrix;
-                        candidate.normalization_scale = normalized.normalization_scale;
-                    }
-                    None => {
-                        candidate.matrix = ConstructiveQuadratic::zero(width);
-                        candidate.normalization_scale = 1.0;
-                    }
-                }
-                candidate.kronecker_factors = None;
-                candidate.op = None;
-            }
-        }
+        // The chart of a frozen fit can have taken the whole affine head. The ridge then
+        // goes here as it did in the fit, so that every trial of the range search has the
+        // penalties of the fit (#2433, #2761).
+        super::rebuild_null_ridges(&mut candidates)?;
     }
     let filtered = filter_penalty_candidates(candidates)?;
     // #2225: compute the errors-in-variables input-noise scale while `centers`
@@ -3009,8 +2908,7 @@ pub fn build_measure_jet_basis_psi_derivatives(
         if matches!(
             spec.identifiability,
             MeasureJetIdentifiability::CenterSumToZero
-        ) && geom.head_lift.ncols() > 0
-        {
+        ) {
             let kernel_centers = measure_jet_design_matrix(
                 geom.centers.view(),
                 geom.centers.view(),
@@ -3103,10 +3001,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     // in single-scale mode. Candidate order exactly mirrors the value builder:
     // scale candidates or Primary first, then the optional null-component
     // candidate. Active filtering aligns through `ActivePenaltyInfo::original_index`.
-    // The single-scale Primary, when there is one. `None` in per-level mode,
-    // which emits scale candidates instead and therefore never rebuilds the
-    // null component.
-    let mut single_scale_primary: Option<ConstructiveQuadratic> = None;
     let mut raw: Vec<RawPenaltyJets> = if geom.per_level {
         let l_count = band.eps.len();
         // Three forms per scale: value, ∂α, ∂α² — same blocks, one walk
@@ -3177,23 +3071,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
             first[0] = ell_first;
             second_diag[0] = ell_second;
         }
-        // Keep the Primary the builder would emit: the null component's shipped
-        // matrix is a REBUILD off it, so the producer needs the same object to
-        // differentiate the same thing (see below).
-        single_scale_primary = Some(constructive_pullback_center_form(
-            &geom.kz,
-            &q_form,
-            "measure-jet primary penalty",
-        )?);
-        if let (Some(primary), Some(frame)) = (
-            single_scale_primary.as_mut(),
-            measure_jet_primary_structural_null_frame(&geom.z, m, geom.head_lift.ncols())?,
-        ) {
-            *primary = primary.clone().with_structural_null_frame(
-                frame,
-                "measure-jet primary structural null declaration",
-            )?;
-        }
         vec![RawPenaltyJets {
             value: sandwich(&q_form),
             first,
@@ -3213,59 +3090,25 @@ pub fn build_measure_jet_basis_psi_derivatives(
             first[0] = ell_first;
             second_diag[0] = ell_second;
         }
-        let mut value = sandwich(null_form);
-        // The builder does NOT ship this raw pullback when a Primary exists: it
-        // ships `rebuild_metric_consistent_ridge`'s output, `R = N M Nᵀ` with
-        // `M = Nᵀ (EᵀH₀E) N` and `N` the Primary's declared structural null
-        // frame. Differentiating the raw pullback instead is an
-        // objective↔gradient desync on the `ln ℓ` coordinate, and #2761
-        // measured it as the WHOLE of that coordinate's gradient error:
-        //
-        //   arm                       analytic     Ridders FD     rel
-        //   double_penalty = true    -1.124278e1  -1.149171e1   2.2e-2
-        //   double_penalty = false   -1.1255398e1 -1.1255398e1   9e-10
-        //
-        // with the total's per-atom breakdown putting it in `logdet_S`
-        // (−0.2369) and `fixed_beta` (+0.4858). λ_null being tiny does not
-        // shrink it: on the directions the Primary annihilates, `S_λ` IS
-        // `λ_null·S_null`, so `λ_null` cancels out of
-        // `tr(S_λ⁺ ∂S_λ/∂ψ)` and a wrong `∂S_null/∂ψ` lands at full size.
-        //
-        // The exact jets of the rebuilt object are `N (Nᵀ ∂S_raw N) Nᵀ`, since
-        // `N` is ψ-fixed by construction (it is a declaration, not a rank
-        // test). They are numerically ZERO here — `N`'s columns carry no
-        // representer coefficients, so `E·N` is ℓ-invariant and `M` cannot
-        // move — but computing them rather than asserting them keeps the
-        // producer correct if a future frame does move.
-        if let Some(primary) = single_scale_primary.as_ref() {
-            let ridge_physical = ConstructiveQuadratic::from_energy_factor(
-                null_center.factor().dot(&geom.kz),
-                "measure-jet affine/null coefficient penalty",
-            )?;
-            match super::rebuild_metric_consistent_ridge(primary, &ridge_physical)? {
-                Some(rebuilt) => {
-                    let frame = primary
-                        .structural_null_frame()
-                        .cloned()
-                        .unwrap_or_else(|| Array2::<f64>::zeros((p, 0)));
-                    for coord in 0..n_coords {
-                        first[coord] = restrict_jet_to_frame(&first[coord], &frame);
-                        second_diag[coord] = restrict_jet_to_frame(&second_diag[coord], &frame);
-                    }
-                    value = rebuilt.dense().clone();
-                }
-                None => {
-                    // The rebuild declined, so the builder ships an exact zero
-                    // and the candidate is dropped. A dropped candidate has no
-                    // derivative.
-                    for coord in 0..n_coords {
-                        first[coord] = zero_p();
-                        second_diag[coord] = zero_p();
-                    }
-                    value = zero_p();
-                }
-            }
+        // The builder ships the ridge `N (Nᵀ EᵀH₀E N) Nᵀ` on the energy's null frame `N`
+        // (`rebuild_null_ridges`), not the raw pullback `EᵀH₀E`. `N` does not depend on ψ, so
+        // the jets of the ridge are `N (Nᵀ ∂(EᵀH₀E) N) Nᵀ` (#2761). An empty frame leaves an
+        // exact zero, which the builder drops.
+        let frame = measure_jet_structural_null_frame(&geom.z, m)?;
+        for jet in first.iter_mut().chain(&mut second_diag) {
+            *jet = restrict_jet_to_frame(jet, &frame);
         }
+        let value = if frame.ncols() == 0 {
+            zero_p()
+        } else {
+            super::constructive_ridge_from_null_metric_factor(
+                &frame,
+                &null_center.factor().dot(&geom.kz),
+                "measure-jet null component",
+            )?
+            .dense()
+            .clone()
+        };
         raw.push(RawPenaltyJets {
             value,
             first,
@@ -3841,26 +3684,6 @@ mod tests {
         );
     }
 
-    /// The Householder basis must be orthonormal with sum-to-zero columns.
-    #[test]
-    pub(crate) fn householder_sum_to_zero_basis_is_orthonormal() {
-        let m = 9usize;
-        let u = householder_sum_to_zero_u(m);
-        let z = householder_sum_to_zero_z(&u);
-        for j in 0..(m - 1) {
-            let col_j = z.column(j);
-            assert!(col_j.sum().abs() <= 1e-12, "column {j} must sum to zero");
-            for j2 in j..(m - 1) {
-                let dot = col_j.dot(&z.column(j2));
-                let want = if j == j2 { 1.0 } else { 0.0 };
-                assert!(
-                    (dot - want).abs() <= 1e-12,
-                    "orthonormality failure at ({j}, {j2}): {dot}"
-                );
-            }
-        }
-    }
-
     /// Frozen-geometry fixture shared by the ψ-producer FD gates: build
     /// once, pin everything (nodes, masses, band, transform, realized ℓ),
     /// and return the pinned spec so dial-perturbed rebuilds move ONLY the
@@ -4001,6 +3824,68 @@ mod tests {
         );
     }
 
+    /// Every scale leaves exactly the affine functions free, and the null component charges
+    /// those alone, also in the chart of a smooth beside a linear term: it has given up the
+    /// constant and one slope, and its curved functions carry a share of both.
+    #[test]
+    fn every_scale_leaves_the_null_component_free() {
+        let (data, mut spec) = frozen_spec_fixture(0.0, true);
+        let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability
+        else {
+            panic!("the fixture freezes its chart");
+        };
+        let p = transform.ncols();
+        let mut chart = Array2::<f64>::zeros((p, p - 2));
+        for column in 0..p - 3 {
+            chart[(column, column)] = 1.0;
+            chart[(p - 3, column)] = 0.3;
+            chart[(p - 2, column)] = -0.2;
+        }
+        chart[(p - 1, p - 3)] = 1.0;
+        spec.identifiability =
+            MeasureJetIdentifiability::FrozenTransform { transform: transform.dot(&chart) };
+        let built = build_measure_jet_basis(data.view(), &spec).expect("composed chart");
+        let (ridge, scales) = built.active_penalties.split_last().expect("penalties");
+        assert_eq!(ridge.info.source, PenaltySource::DoublePenaltyNullspace);
+        // One free direction: a normalized ridge of rank one has trace one.
+        assert!((ridge.matrix.diag().sum() - 1.0).abs() < 1e-12);
+        assert!(scales.len() > 1);
+        for (level, scale) in scales.iter().enumerate() {
+            assert_eq!(scale.info.source, PenaltySource::MeasureJetScale { level });
+            let shared = scale.matrix.dot(&ridge.matrix);
+            assert!(shared.iter().all(|value| value.abs() < 1e-10), "scale {level}: {shared:?}");
+        }
+    }
+
+    /// Two groups of centers with a wide gap: a straight line on each side costs nothing at the
+    /// smallest scale, but the widest scale charges it, so all penalties together leave nothing
+    /// free, and the null component still charges the affine functions alone.
+    #[test]
+    fn a_gap_between_the_centers_is_tied_by_the_widest_scale() {
+        let data = Array2::<f64>::from_shape_fn((120, 1), |(i, _)| {
+            (i % 60) as f64 / 59.0 + if i < 60 { 0.0 } else { 9.0 }
+        });
+        let spec = MeasureJetBasisSpec {
+            center_strategy: CenterStrategy::FarthestPoint { num_centers: 20 },
+            multiscale: true,
+            ..MeasureJetBasisSpec::default()
+        };
+        let built = build_measure_jet_basis(data.view(), &spec).expect("two groups");
+        let (ridge, scales) = built.active_penalties.split_last().expect("penalties");
+        let (first, last) = (&scales[0], &scales[scales.len() - 1]);
+        assert_eq!((first.nullity, last.nullity), (4, 2), "two lines, then one");
+        for scale in scales {
+            let shared = scale.matrix.dot(&ridge.matrix);
+            assert!(shared.iter().all(|value| value.abs() < 1e-10), "{shared:?}");
+        }
+        let together = built
+            .active_penalties
+            .iter()
+            .fold(Array2::<f64>::zeros(ridge.matrix.dim()), |sum, penalty| sum + &penalty.matrix);
+        let (values, _) = together.eigh(Side::Lower).expect("symmetric penalty");
+        assert!(values.iter().all(|value| *value > 1e-10), "{values:?}");
+    }
+
     /// #2902: the α window is measured off the node cloud. It is centred on the
     /// flat weighting `α = ½`, and an isotropic rescale of the data, which leaves
     /// every kernel mass unchanged, leaves the window unchanged.
@@ -4043,23 +3928,33 @@ mod tests {
     /// and `E(ℓ)ᵀH₀E(ℓ)` are not.
     #[test]
     pub(crate) fn psi_producer_matches_fd_length_scale() {
-        // Single-scale with opt-in ℓ learning; frozen geometry so only ℓ moves
-        // across the FD trials.
-        let (data, mut frozen) = frozen_spec_fixture(0.0, false);
+        check_length_scale_jets(false);
+    }
+
+    /// The same with one penalty per scale, whose null component is a ridge on the affine
+    /// directions that all scales leave free.
+    #[test]
+    fn length_scale_jets_match_differences_with_one_penalty_per_scale() {
+        check_length_scale_jets(true);
+    }
+
+    fn check_length_scale_jets(multiscale: bool) {
+        // Frozen geometry, so that only ℓ moves across the trials.
+        let (data, mut frozen) = frozen_spec_fixture(0.0, multiscale);
         frozen.learn_length_scale = true;
+        let energies = if multiscale {
+            frozen.frozen_quadrature.as_ref().expect("frozen quadrature").eps_band.len()
+        } else {
+            1
+        };
         let derivs =
             build_measure_jet_basis_psi_derivatives(data.view(), &frozen).expect("psi derivatives");
-        // ℓ is the only coordinate in single-scale + learn_length_scale.
         assert_eq!(
             derivs.design_first.len(),
-            1,
-            "single-scale + learn_length_scale enrolls exactly the ℓ coordinate"
+            1 + usize::from(multiscale),
+            "ℓ is the first coordinate, α the second with one penalty per scale"
         );
-        assert_eq!(
-            derivs.penalties_first[0].len(),
-            2,
-            "single-scale double penalty carries Primary + affine/null component"
-        );
+        assert_eq!(derivs.penalties_first[0].len(), energies + 1);
         // Rebuild design and normalized penalties at ℓ·e^{±h}; the explicit
         // positive length_scale is honored verbatim while the frozen transform
         // keeps the coefficient chart fixed.
@@ -4075,21 +3970,9 @@ mod tests {
         let plus = build_at(ell0 * h.exp());
         let minus = build_at(ell0 * (-h).exp());
         let at = build_at(ell0);
-        assert_eq!(
-            plus.active_penalties.len(),
-            2,
-            "fixture must keep both candidates active"
-        );
-        assert_eq!(
-            minus.active_penalties.len(),
-            2,
-            "fixture must keep both candidates active"
-        );
-        assert_eq!(
-            at.active_penalties.len(),
-            2,
-            "fixture must keep both candidates active"
-        );
+        for built in [&plus, &minus, &at] {
+            assert_eq!(built.active_penalties.len(), energies + 1, "every penalty stays active");
+        }
 
         let x_plus = plus.design.to_dense();
         let x_minus = minus.design.to_dense();
@@ -4111,7 +3994,7 @@ mod tests {
             );
         }
 
-        for candidate in 0..2 {
+        for candidate in 0..=energies {
             let fd_penalty_first = (&plus.active_penalties[candidate].matrix
                 - &minus.active_penalties[candidate].matrix)
                 / (2.0 * h);

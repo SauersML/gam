@@ -6758,24 +6758,40 @@ pub(crate) fn run_outer_uncertified(
     // The resume rests on one premise: the next plan continues, from the
     // incumbent, the descent the refused plan could not finish. A stop whose
     // guard saw a refused trial whose model promised at most the incumbent's
-    // resolution (`domain_wall_refusals`) refutes it (#3400). Such a trial proves the
-    // criterion's domain ends within an unresolvable step along its direction, so
-    // no plan can continue the descent there, and exact curvature only re-proves
-    // the wall. On the Gaussian location-scale fit, BFGS stopped against the
-    // inner-mode fold (#2765) at 78.6854; ARC resumed there spent 78 iterations on
-    // trials the fold refused and died at its reject floor, while ARC from the
-    // derived start certified a lower interior optimum at 77.2273. Such a stop
-    // stays this ladder's comparator (`best_checkpoint`), and the next plan
-    // searches from the start the caller derived.
+    // resolution (`domain_wall_refusals`) puts it in doubt (#3400): the criterion's
+    // domain ends within an unresolvable step along that trial's direction. On the
+    // Gaussian location-scale fit, BFGS stopped against the inner-mode fold (#2765)
+    // at 78.6854; ARC resumed there spent 78 iterations on trials the fold refused
+    // and died at its reject floor, while ARC from the derived start certified a
+    // lower interior optimum at 77.2273. Such a stop stays this ladder's comparator
+    // (`best_checkpoint`), and the next plan searches from the start the caller derived.
+    //
+    // Another plan can still descend from there in another direction. When the search
+    // from the derived start certifies nothing, the last plan therefore runs once more,
+    // from the walled stop. On a binomial location-scale fit with a link wiggle, BFGS
+    // stopped at 22.0543 and rounding decided whether its last trial was refused. ARC
+    // certified 21.5395 from there and nothing from the derived start.
     let mut ladder_incumbent: Option<OuterResult> = None;
+    let mut walled_incumbent: Option<OuterResult> = None;
     // Iterations spent by attempts whose results this function discards: a plan
     // the degraded ladder replaces, a fixed-point walk handed to BFGS.
     // `OuterResult.iterations` is the total across solver restarts and these are
     // the restarts, so the returned result carries them (#2817).
     let mut spent_iterations: usize = 0;
 
-    'plan_attempts: for (attempt_idx, attempt_cap) in attempts.iter().enumerate() {
+    'plan_attempts: for (attempt_idx, attempt_cap) in
+        attempts.iter().chain(attempts.last()).enumerate()
+    {
         let the_plan = plan(attempt_cap);
+        if attempt_idx == attempts.len() {
+            // The solver that stopped at the wall would only stop there again.
+            match walled_incumbent.take() {
+                Some(walled) if walled.plan_used.solver != the_plan.solver => {
+                    ladder_incumbent = Some(walled);
+                }
+                _ => break,
+            }
+        }
         if attempt_idx > 0 {
             log::trace!("[OUTER] {context}: primary plan failed; falling back to {the_plan}");
         }
@@ -7000,13 +7016,16 @@ pub(crate) fn run_outer_uncertified(
                         !checkpoint.final_value.is_finite()
                             || result.final_value < checkpoint.final_value
                     });
-                let improves_incumbent = result.final_value.is_finite()
-                    && result.domain_wall_refusals == 0
-                    && ladder_incumbent
+                if result.final_value.is_finite() {
+                    if result.domain_wall_refusals > 0 {
+                        // The first one: a later wall is the last plan's own.
+                        walled_incumbent.get_or_insert_with(|| result.clone());
+                    } else if ladder_incumbent
                         .as_ref()
-                        .is_none_or(|incumbent| result.final_value < incumbent.final_value);
-                if improves_incumbent {
-                    ladder_incumbent = Some(result.clone());
+                        .is_none_or(|incumbent| result.final_value < incumbent.final_value)
+                    {
+                        ladder_incumbent = Some(result.clone());
+                    }
                 }
                 if improves_checkpoint {
                     best_checkpoint = Some(result);

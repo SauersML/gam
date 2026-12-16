@@ -6,11 +6,8 @@ use ndarray::array;
 /// at `x` and at `x + period` must yield the same derivative row.
 ///
 /// This is the periodic closed form that a fixed basis and the fits on latent
-/// coordinates use. It wraps its own input into the base period internally
-/// (`wrap_periodic_phase`), so periodicity is a property of the basis itself —
-/// it does NOT depend on the open-basis derivative evaluator wrapping its eval
-/// point (that geometric wrap incorrectly fired for non-periodic open knots and
-/// corrupted boundary spans, gam#1348; it was removed).
+/// coordinates use. It wraps its input into the base period itself; the open-knot
+/// evaluator never wraps a point (gam#1348).
 #[test]
 fn cyclic_bspline_first_derivative_periodicity_breaks() {
     let degree = 3usize;

@@ -2,15 +2,16 @@
 //! The thin-plate side-condition frame `Z = null(P(C)ᵀ)` must be the same
 //! orthonormal basis whether a caller hands in raw or mean-centered centers.
 //! The dense builder factors knot-mean-centered knots and freezes its radial
-//! reparam `V` in that frame; the n-free penalty re-key, the ψ / log-κ
-//! derivatives and the lazy design all rebuild `Z` from the RAW frozen centers
-//! and apply that `V`. With the RRQR pivots depending on the coordinate
+//! reparam `V` in that frame; the ψ / log-κ derivatives and the lazy design
+//! rebuild `Z` from the RAW frozen centers and apply that `V`. With the RRQR pivots depending on the coordinate
 //! location, an offset domain rotated `Z` under the frozen `V`.
 use crate::basis::{
-    BasisMetadata, BasisWorkspace, CenterStrategy, SpatialIdentifiability, ThinPlateBasisSpec,
-    build_thin_plate_basiswithworkspace, mean_centered_centers,
-    thin_plate_kernel_constraint_nullspace, thin_plate_penalties_at_length_scale,
+    BasisMetadata, BasisWorkspace, CenterStrategy, PenaltySource, SpatialIdentifiability,
+    ThinPlateBasisSpec, build_thin_plate_basiswithworkspace, build_thin_plate_penalty_matrices,
+    mean_centered_centers, thin_plate_kernel_constraint_nullspace,
 };
+use faer::Side;
+use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::Array2;
 
 /// Deterministic scattered 2-D cloud on `offset + scale·[0, 1)²`.
@@ -54,61 +55,64 @@ fn thin_plate_constraint_frame_is_translation_invariant() {
     }
 }
 
+/// A stored penalty times its scale is the penalty itself. For the ridge that is the metric it was
+/// built from, on the directions the bending leaves free.
 #[test]
-fn thin_plate_n_free_rekey_matches_cold_penalty_on_offset_domain() {
-    // Offset and wide domains are where the RRQR pivot order of the raw
-    // `[1, x, y]` block differs from the centered one.
-    for &(offset, scale) in &[(100.0, 1.0), (0.0, 10.0)] {
-        let data = scattered_cloud(60, offset, scale);
-        let length_scale = scale;
-        let spec = ThinPlateBasisSpec {
-            center_strategy: CenterStrategy::FarthestPoint { num_centers: 14 },
-            periodic: None,
-            length_scale,
-            identifiability: SpatialIdentifiability::OrthogonalToParametric,
-            double_penalty: false,
-            radial_reparam: None,
-        };
-        let mut workspace = BasisWorkspace::default();
-        let cold = build_thin_plate_basiswithworkspace(data.view(), &spec, &mut workspace)
-            .expect("cold thin-plate build");
-        let BasisMetadata::ThinPlate {
-            centers,
-            identifiability_transform,
-            radial_reparam,
-            ..
-        } = &cold.metadata
-        else {
-            panic!("thin-plate build must emit ThinPlate metadata");
-        };
-        let mut rekey_workspace = BasisWorkspace::default();
-        let (rekeyed, _) = thin_plate_penalties_at_length_scale(
-            centers.view(),
-            identifiability_transform.as_ref(),
-            radial_reparam.as_ref(),
-            length_scale,
-            false,
-            &mut rekey_workspace,
-        )
-        .expect("n-free thin-plate re-key");
-        assert_eq!(
-            rekeyed.len(),
-            cold.active_penalties.len(),
-            "offset={offset} scale={scale}: re-key penalty count"
-        );
-        for (index, (fresh, built)) in rekeyed.iter().zip(cold.active_penalties.iter()).enumerate()
-        {
-            let peak = built
-                .matrix
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-                .max(f64::MIN_POSITIVE);
-            let diff = max_abs_diff(fresh, &built.matrix) / peak;
-            assert!(
-                diff <= 1e-8,
-                "offset={offset} scale={scale}: re-keyed penalty {index} at the fitted length \
-                 scale must equal the cold penalty, relative max |ΔS| = {diff:e}"
-            );
+fn a_thin_plate_penalty_times_its_scale_is_the_penalty() {
+    let (data, length_scale) = (scattered_cloud(60, 0.0, 10.0), 10.0);
+    let spec = ThinPlateBasisSpec {
+        center_strategy: CenterStrategy::FarthestPoint { num_centers: 14 },
+        periodic: None,
+        length_scale,
+        identifiability: SpatialIdentifiability::OrthogonalToParametric,
+        double_penalty: true,
+        radial_reparam: None,
+    };
+    let mut workspace = BasisWorkspace::default();
+    let built = build_thin_plate_basiswithworkspace(data.view(), &spec, &mut workspace)
+        .expect("thin-plate build");
+    let BasisMetadata::ThinPlate {
+        centers,
+        identifiability_transform: Some(chart),
+        radial_reparam: Some(radial),
+        ..
+    } = &built.metadata
+    else {
+        panic!("a thin-plate build records its charts");
+    };
+    let kernel = thin_plate_kernel_constraint_nullspace(centers.view(), &mut workspace.cache)
+        .expect("side conditions")
+        .dot(radial);
+    let (bending, ridge) =
+        build_thin_plate_penalty_matrices(centers.view(), length_scale, &kernel, true)
+            .expect("raw penalties");
+    let restricted = |raw: &Array2<f64>| chart.t().dot(raw).dot(chart);
+    let stored = |source: PenaltySource| {
+        let penalty = built
+            .active_penalties
+            .iter()
+            .find(|penalty| penalty.info.source == source)
+            .expect("both penalties are active");
+        &penalty.matrix * penalty.info.normalization_scale
+    };
+    let peak = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+
+    let bending = restricted(&bending);
+    let gap = max_abs_diff(&stored(PenaltySource::Primary), &bending);
+    assert!(gap <= 1e-9 * peak(&bending), "bending differs by {gap:e}");
+
+    let metric = restricted(&ridge.expect("a double penalty has a ridge"));
+    let (values, directions) = stored(PenaltySource::DoublePenaltyNullspace)
+        .eigh(Side::Lower)
+        .expect("symmetric ridge");
+    let top = values.iter().fold(0.0_f64, |acc, v| acc.max(*v));
+    let mut free = 0;
+    for (value, direction) in values.iter().zip(directions.columns()) {
+        if *value > 1e-9 * top {
+            free += 1;
+            let wanted = direction.dot(&metric.dot(&direction));
+            assert!((value - wanted).abs() <= 1e-9 * top, "ridge {value:e}, metric {wanted:e}");
         }
     }
+    assert_eq!(free, 2, "the two slopes are free, the constant belongs to the intercept");
 }

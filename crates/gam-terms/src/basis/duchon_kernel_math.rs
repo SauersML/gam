@@ -3176,29 +3176,6 @@ mod bessel_k_accuracy_tests {
         }
     }
 
-    /// The crate carries a SECOND `K` — `closed_form_penalty::bessel_k`, a
-    /// Temme-series/Steed-continued-fraction evaluator for arbitrary real order.
-    /// It is full precision and always was, so before the Chebyshev fit the two
-    /// implementations of `K₀`/`K₁` in this crate disagreed by up to `1.6e−7`
-    /// depending on which one a caller happened to reach. They must not.
-    #[test]
-    fn the_two_bessel_k_implementations_in_this_crate_agree() {
-        use crate::basis::closed_form_penalty::bessel_k;
-        for x in [
-            0.01_f64, 0.1, 0.5, 1.0, 1.99, 2.0, 2.01, 2.5, 4.0, 7.0, 15.0, 40.0, 120.0,
-        ] {
-            for (order, fast) in [(0.0_f64, bessel_k0_stable(x)), (1.0, bessel_k1_stable(x))] {
-                let general = bessel_k(order, x);
-                let error = (fast - general).abs() / general.abs();
-                assert!(
-                    error < 1e-13,
-                    "K{order}({x}): fast path {fast:.17e} vs Temme/Steed {general:.17e} \
-                     (rel {error:.3e})"
-                );
-            }
-        }
-    }
-
     /// `K` obeys `K_{ν−1}(x) − K_{ν+1}(x) = −(2ν/x)·K_ν(x)` and the Wronskian
     /// `I₀(x)K₁(x) + I₁(x)K₀(x) = 1/x`. The Wronskian ties `K` to an evaluator
     /// it shares no code with (`gam_math`'s modified Bessel `I`), so it is a

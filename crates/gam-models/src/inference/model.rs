@@ -4124,7 +4124,7 @@ impl FittedModel {
             };
             let n_levels = frozen.eps_band.len();
             // λ̂ per level from the replayed layout: per-scale candidates carry
-            // `PenaltySource::Other("measure_jet_scale_ℓ")`; fused
+            // `PenaltySource::MeasureJetScale`; fused
             // (pinned-order) mode carries one Primary charged once for the
             // whole band. The DoublePenaltyNullspace ridge is EXCLUDED — it shrinks
             // coefficients, it is not a scale amplitude, and counting it would
@@ -4149,19 +4149,8 @@ impl FittedModel {
                     continue;
                 }
                 match &info.penalty.source {
-                    PenaltySource::Other(label) => {
-                        if let Some(level_txt) = label.strip_prefix("measure_jet_scale_") {
-                            let level: usize = level_txt.parse().map_err(|_| {
-                                FittedModelError::SchemaMismatch {
-                                    reason: format!(
-                                        "measure-jet term '{}': unparseable penalty label \
-                                        '{label}'",
-                                        term.name
-                                    ),
-                                }
-                            })?;
-                            per_scale.push((level, read_lambda(info.global_index)?));
-                        }
+                    PenaltySource::MeasureJetScale { level } => {
+                        per_scale.push((*level, read_lambda(info.global_index)?));
                     }
                     PenaltySource::Primary => {
                         fused = Some(read_lambda(info.global_index)?);
@@ -4169,7 +4158,7 @@ impl FittedModel {
                     // Not a measure-jet scale amplitude. The nullspace ridge is
                     // excluded on purpose (see above); the operator/tensor
                     // sources belong to other basis kinds and never carry a
-                    // `measure_jet_scale_*` λ. Enumerated so a new penalty
+                    // scale's λ. Enumerated so a new penalty
                     // source has to be classified here rather than silently
                     // dropping out of the spectrum.
                     PenaltySource::DoublePenaltyNullspace
@@ -4180,7 +4169,8 @@ impl FittedModel {
                     | PenaltySource::OperatorRelevance { .. }
                     | PenaltySource::TensorMarginal { .. }
                     | PenaltySource::TensorSeparable { .. }
-                    | PenaltySource::TensorGlobalRidge => {}
+                    | PenaltySource::TensorGlobalRidge
+                    | PenaltySource::Other(_) => {}
                 }
             }
             let mut lambda_phys = Vec::with_capacity(n_levels);
@@ -5314,29 +5304,6 @@ pub fn load_survival_time_basis_config_from_model(
     {
         "none" => Ok(SurvivalTimeBasisConfig::None),
         "linear" => Ok(SurvivalTimeBasisConfig::Linear),
-        "bspline" => {
-            let degree =
-                model
-                    .survival_time_degree
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "saved survival bspline model missing survival_time_degree"
-                            .to_string(),
-                    })?;
-            let knots = model.survival_time_knots.clone().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "saved survival bspline model missing survival_time_knots".to_string(),
-                }
-            })?;
-            if degree < 1 || knots.is_empty() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "saved survival bspline time basis metadata is invalid".to_string(),
-                });
-            }
-            Ok(SurvivalTimeBasisConfig::BSpline {
-                degree,
-                knots: Array1::from_vec(knots),
-            })
-        }
         "ispline" => {
             let degree =
                 model
