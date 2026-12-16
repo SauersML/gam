@@ -1144,10 +1144,6 @@
                 None
             }
 
-            fn exact_newton_outerobjective(&self) -> gam_problem::ExactNewtonOuterObjective {
-                self.0.exact_newton_outerobjective()
-            }
-
             fn outer_derivative_policy(
                 &self,
                 specs: &[ParameterBlockSpec],

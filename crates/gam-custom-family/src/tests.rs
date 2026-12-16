@@ -20,13 +20,17 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
     let jeffreys = OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))?
         .map(|jeffreys| jeffreys.calculus);
+    let unpenalized: Vec<Array2<f64>> = specs
+        .iter()
+        .map(|spec| Array2::zeros((spec.design.ncols(), spec.design.ncols())))
+        .collect();
     PsiCalculus::with_workspace(
         family,
         states,
         specs,
         &Arc::new(layout),
         &vec![Array1::zeros(0); specs.len()],
-        None,
+        &unpenalized,
         Some(likelihood),
         jeffreys_rows,
         jeffreys.as_ref(),
@@ -546,7 +550,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
     );
     let per_block = vec![rho.clone()];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
@@ -560,8 +563,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
-        true,
-        true,
         true,
         EvalMode::ValueAndGradient,
         &options,
@@ -581,8 +582,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
-        true,
-        true,
         false,
         EvalMode::ValueAndGradient,
         &options,
@@ -656,7 +655,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
     );
     let per_block = vec![rho.clone()];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
@@ -670,8 +668,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
-        true,
-        true,
         true,
         EvalMode::ValueAndGradient,
         &options,
@@ -750,7 +746,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
         );
         let per_block = vec![rho.clone()];
         let options = BlockwiseFitOptions {
-            use_remlobjective: true,
             use_outer_hessian: false,
             ..BlockwiseFitOptions::default()
         };
@@ -765,8 +760,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             LikelihoodCurvature::unscaled(h.clone()),
             curvature_without_drift(),
             &ranges,
-            true,
-            true,
             true,
             EvalMode::ValueAndGradient,
             &options,
@@ -787,8 +780,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             LikelihoodCurvature::unscaled(h.clone()),
             curvature_without_drift(),
             &ranges,
-            true,
-            true,
             false,
             EvalMode::ValueAndGradient,
             &options,
@@ -1044,7 +1035,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
     );
 
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
@@ -1058,8 +1048,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
-        true,
-        true,
         true,
         EvalMode::ValueAndGradient,
         &options,
@@ -1669,7 +1657,6 @@ pub(crate) fn inner_workspace_prevalidation_reuses_cycle0_hessian_without_family
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -1936,7 +1923,6 @@ fn declared_dense_quartic_specs() -> Vec<ParameterBlockSpec> {
 fn declared_dense_quartic_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     }
@@ -3596,7 +3582,6 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         compute_covariance: false,
         inner_max_cycles: 1,
@@ -3654,7 +3639,6 @@ pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
         &family,
         &declared_dense_quartic_specs(),
         &BlockwiseFitOptions {
-            use_remlobjective: true,
             use_outer_hessian: true,
             compute_covariance: false,
             inner_max_cycles: 1,
@@ -3678,86 +3662,6 @@ pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
 }
 
 #[test]
-pub(crate) fn custom_family_outer_derivatives_exposes_surrogate_second_order_geometry() {
-    // RidgedQuadraticReml is the default objective; its analytic outer
-    // Hessian is routed to ARC, which handles indefinite Hessians via
-    // cubic regularization. The previous behavior forced these families
-    // onto BFGS+BfgsApprox and caused benchmark hangs at iter 0.
-    #[derive(Clone)]
-    struct SurrogateFamily;
-
-    impl CustomFamily for SurrogateFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
-        }
-    }
-
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        initial_log_lambdas: array![0.0],
-        ..spec_from_dense("x", array![[1.0]])
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let (gradient, hessian) = custom_family_outer_derivatives(&SurrogateFamily, &specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-}
-
-#[test]
-pub(crate) fn custom_family_outer_derivatives_keeps_strict_second_order_geometry() {
-    #[derive(Clone)]
-    struct StrictFamily;
-
-    impl CustomFamily for StrictFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
-        }
-
-        fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-            ExactNewtonOuterObjective::StrictPseudoLaplace
-        }
-    }
-
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        initial_log_lambdas: array![0.0],
-        ..spec_from_dense("x", array![[1.0]])
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let (gradient, hessian) = custom_family_outer_derivatives(&StrictFamily, &specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-}
-
-#[test]
 fn an_uncertified_fixed_lambda_fit_records_its_cycle_budget_2943() {
     // gam#2943: the refusal records the budget the inner solve ran against where
     // the refusal is built, so the boundary that ends a fit can report cycles of
@@ -3771,7 +3675,6 @@ fn an_uncertified_fixed_lambda_fit_records_its_cycle_budget_2943() {
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
         inner_tol: 1e-11,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -3862,7 +3765,7 @@ struct OneBlockQuarticExactFamily {
 impl CustomFamily for OneBlockQuarticExactFamily {
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         // h(β) = 1 + curvature·β² genuinely depends on β; the default
-        // (false for RidgedQuadraticReml) would short-circuit the joint
+        // (false) would short-circuit the joint
         // d²H aggregator to zeros and drop the per-block override below
         // before it ever reaches the outer Hessian's drift contribution.
         true
@@ -3924,7 +3827,6 @@ pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_remlobjective: true,
         use_outer_hessian: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
@@ -4003,7 +3905,6 @@ fn cached_mode_is_corrected_when_the_requested_accuracy_tightens_979() {
     }];
     let loose_options = BlockwiseFitOptions {
         inner_tol: 1e-2,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -4585,55 +4486,27 @@ pub(crate) fn jeffreys_second_order_completion_exact_contracts_span_directions_2
     );
 }
 
+/// The outer Hessian has one row per smoothing coordinate, so neither the rows nor the columns
+/// of the inner problem decide whether it is declared.
 #[test]
-pub(crate) fn custom_family_outer_derivatives_keeps_second_order_for_large_inner_problem() {
-    // Inner (n, p) scale does not block the analytic outer Hessian: the
-    // outer Hessian assembled by `compute_outer_hessian` is shape
-    // (K+ext_dim)×(K+ext_dim) where K = total penalties. For large inner
-    // problems with modest K (the common case: n=50000, p=50, K=2) the
-    // outer Hessian is tiny and must remain available so ARC can drive
-    // the outer iteration. Prior versions of this test enforced an
-    // inner-size cutoff that disabled the Hessian for exactly the
-    // benchmark sizes (medium: n=50000,p=50; pathological: n=50000,p=80)
-    // that were hanging 45-minute GH jobs on BFGS+BfgsApprox Strong Wolfe
-    // failures at iter 0.
-    #[derive(Clone)]
-    struct StrictFamily;
-
-    impl CustomFamily for StrictFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
-        }
-
-        fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-            ExactNewtonOuterObjective::StrictPseudoLaplace
-        }
+fn the_outer_hessian_is_declared_at_every_inner_size() {
+    for (rows, columns) in [(1, 1), (20_100, 50)] {
+        let spec = ParameterBlockSpec {
+            penalties: vec![PenaltyMatrix::Dense(Array2::eye(columns))],
+            initial_log_lambdas: array![0.0],
+            ..spec_from_dense("x", Array2::zeros((rows, columns)))
+        };
+        let declared = custom_family_outer_derivatives(
+            &OneBlockIdentityFamily,
+            &[spec],
+            &BlockwiseFitOptions::default(),
+        );
+        assert_eq!(
+            declared,
+            (gam_problem::Derivative::Analytic, gam_problem::DeclaredHessianForm::Either),
+            "{rows} rows, {columns} columns"
+        );
     }
-
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(50))],
-        initial_log_lambdas: array![0.0],
-        ..spec_from_dense("x", Array2::<f64>::zeros((20_100, 50)))
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-
-    let (gradient, hessian) = custom_family_outer_derivatives(&StrictFamily, &specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
 }
 
 impl CustomFamily for OneBlockIdentityFamily {
@@ -4781,7 +4654,6 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-10,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -4916,7 +4788,6 @@ pub(crate) fn fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_
         &family,
         &specs,
         &BlockwiseFitOptions {
-            use_remlobjective: false,
             compute_covariance: true,
             ..BlockwiseFitOptions::default()
         },
@@ -5018,7 +4889,6 @@ fn no_smoothing_constrained_fit_reports_log_likelihood_at_published_mean_2921() 
         &family,
         &specs,
         &BlockwiseFitOptions {
-            use_remlobjective: false,
             compute_covariance: true,
             ..BlockwiseFitOptions::default()
         },
@@ -5493,7 +5363,6 @@ fn a_count_capped_inner_solve_never_publishes_a_certificate_above_its_target_262
         let options = BlockwiseFitOptions {
             inner_max_cycles: 12,
             inner_tol: 1e-6,
-            use_remlobjective: false,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
@@ -5548,7 +5417,6 @@ fn a_decrement_at_the_step_floor_never_certifies_a_mode_above_its_target_2627() 
     let options = BlockwiseFitOptions {
         inner_max_cycles: 6,
         inner_tol: 1e-6,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -5597,7 +5465,6 @@ fn a_head_never_settles_above_its_residual_target_at_decrement_resolution_2627()
         let options = BlockwiseFitOptions {
             inner_max_cycles: 6,
             inner_tol: 1e-6,
-            use_remlobjective: false,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
@@ -5658,7 +5525,6 @@ fn a_revoked_settlement_is_never_re_marked_without_a_step_2627() {
         let options = BlockwiseFitOptions {
             inner_max_cycles: 40,
             inner_tol: 1e-6,
-            use_remlobjective: false,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
@@ -5718,7 +5584,6 @@ fn a_correction_the_line_search_rejects_is_refused_not_certified_at_an_unchanged
     let options = BlockwiseFitOptions {
         inner_max_cycles: 30,
         inner_tol: 1e-6,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -5776,7 +5641,6 @@ fn a_mode_marked_without_a_step_is_settled_on_its_own_residual_2627() {
         let options = BlockwiseFitOptions {
             inner_max_cycles: 40,
             inner_tol: 1e-6,
-            use_remlobjective: false,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
@@ -6051,7 +5915,6 @@ pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned
         &[Array1::zeros(0), Array1::zeros(0)],
         &BlockwiseFitOptions {
             inner_max_cycles: 1,
-            use_remlobjective: false,
             ..BlockwiseFitOptions::default()
         },
         None,
@@ -6093,7 +5956,7 @@ pub(crate) fn a_radius_left_by_refusals_does_not_certify_a_saddle() {
         &DoubleWell { near_step_taken: Arc::default() },
         &[spec_from_dense("x", array![[1.0]])],
         &[Array1::zeros(0)],
-        &BlockwiseFitOptions { use_remlobjective: false, ..BlockwiseFitOptions::default() },
+        &BlockwiseFitOptions::default(),
         None,
     )
     .expect("the solve returns the point it stopped at");
@@ -6217,10 +6080,7 @@ pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace()
 pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_cycles() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions {
-        use_remlobjective: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let result = inner_blockwise_fit(
         &family,
         &specs,
@@ -6255,7 +6115,6 @@ fn a_capped_constrained_saddle_is_refused_not_escaped_past_the_budget_2627() {
         &[Array1::zeros(0), Array1::zeros(0)],
         &BlockwiseFitOptions {
             inner_max_cycles: 1,
-            use_remlobjective: false,
             ..BlockwiseFitOptions::default()
         },
         None,
@@ -6319,7 +6178,6 @@ pub(crate) fn owned_mode_outer_finalizer_rejects_certified_objective_mismatch() 
         ..spec_from_dense("certified_fixed_rho", array![[1.0]])
     }];
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -6372,7 +6230,6 @@ pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
     }];
     let family = OneBlockGaussianFamily { y: array![1.0] };
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -6438,7 +6295,6 @@ pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
         ..spec_from_dense("terminal_gradient_identity", array![[1.0]])
     }];
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -6488,7 +6344,6 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         ..spec_from_dense("tied_terminal_rho", array![[1.0]])
     }];
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -6707,7 +6562,6 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         .expect("valid joint-penalty layout");
     let theta = array![std::f64::consts::LN_2];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -6833,7 +6687,6 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
         ..spec_from_dense("active_jeffreys", array![[1.0]])
     }];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -6930,7 +6783,6 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
         ..spec_from_dense("failed_terminal_probe", array![[1.0]])
     }];
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -6965,7 +6817,6 @@ pub(crate) fn returned_mode_finalizer_preserves_owned_mode_without_family_replay
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs_with_outer_coordinate();
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -7049,7 +6900,6 @@ pub(crate) fn returned_mode_finalizer_rejects_different_certified_theta() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -7087,7 +6937,6 @@ pub(crate) fn returned_mode_finalizer_rejects_different_certified_objective() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -7703,7 +7552,6 @@ pub(crate) fn completion_priced_outer_hessian_matches_central_differences_with_g
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()

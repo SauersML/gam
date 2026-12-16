@@ -19,8 +19,6 @@ fn inner_assembly<'dp>(
     penalty_subspace_trace: Option<Arc<PenaltySubspaceTrace>>,
     rho_curvature_scale: f64,
     hessian_logdet_correction: f64,
-    include_logdet_h: bool,
-    include_logdet_s: bool,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     deriv_provider: Box<dyn HessianDerivativeProvider + 'dp>,
@@ -75,8 +73,8 @@ fn inner_assembly<'dp>(
         penalty_logdet,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
-            include_logdet_h,
-            include_logdet_s,
+            include_logdet_h: true,
+            include_logdet_s: true,
         },
         rho_curvature_scale,
         rho_prior,
@@ -228,13 +226,9 @@ pub(crate) fn completion_curvature_ablated(term: CompletionCurvatureAblation) ->
 pub(crate) fn criterion_is_projected(
     inner: &BlockwiseInnerResult,
     project_hessian_logdet: bool,
-    include_logdet_h: bool,
-    include_logdet_s: bool,
     pseudo_logdet_mode: PseudoLogdetMode,
 ) -> bool {
     project_hessian_logdet
-        && include_logdet_h
-        && include_logdet_s
         && pseudo_logdet_mode == PseudoLogdetMode::Smooth
         && inner.cone_normalizer.is_none()
 }
@@ -256,8 +250,6 @@ pub(crate) fn joint_outer_evaluate(
     likelihood: LikelihoodCurvature,
     drifts: JointDerivProvider,
     ranges: &[(usize, usize)],
-    include_logdet_h: bool,
-    include_logdet_s: bool,
     project_hessian_logdet: bool,
     eval_mode: EvalMode,
     options: &BlockwiseFitOptions,
@@ -291,8 +283,6 @@ pub(crate) fn joint_outer_evaluate(
     let projected = criterion_is_projected(
         inner,
         project_hessian_logdet,
-        include_logdet_h,
-        include_logdet_s,
         pseudo_logdet_mode,
     );
     let kernel = if projected {
@@ -353,8 +343,6 @@ pub(crate) fn joint_outer_evaluate(
         kernel,
         scale,
         likelihood.hessian_logdet_correction,
-        include_logdet_h,
-        include_logdet_s,
         options,
         rho_prior,
         provider,
@@ -437,8 +425,6 @@ pub(crate) fn joint_outer_evaluate_efs(
     likelihood: LikelihoodCurvature,
     drifts: JointDerivProvider,
     ranges: &[(usize, usize)],
-    include_logdet_h: bool,
-    include_logdet_s: bool,
     project_hessian_logdet: bool,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
@@ -452,8 +438,6 @@ pub(crate) fn joint_outer_evaluate_efs(
     let kernel = if criterion_is_projected(
         inner,
         project_hessian_logdet,
-        include_logdet_h,
-        include_logdet_s,
         pseudo_logdet_mode,
     ) {
         projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
@@ -470,8 +454,6 @@ pub(crate) fn joint_outer_evaluate_efs(
         kernel,
         scale,
         likelihood.hessian_logdet_correction,
-        include_logdet_h,
-        include_logdet_s,
         options,
         rho_prior,
         Box::new(drifts),
@@ -549,8 +531,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
     ),
     CustomFamilyError,
 > {
-    let include_logdet_h = include_exact_newton_logdet_h(family, options);
-    let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho, penalty_counts)?;
     let inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
     if !inner.converged {
@@ -582,8 +562,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
         mode.likelihood,
         drifts,
         &ranges,
-        include_logdet_h,
-        include_logdet_s,
         family.use_projected_penalty_logdet(),
         options,
         rho_prior,

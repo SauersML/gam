@@ -28,8 +28,7 @@ pub struct PsiCalculus<F> {
     beta: Array1<f64>,
     ranges: Vec<(usize, usize)>,
     lambdas: Vec<Array1<f64>>,
-    /// The pseudo-determinant of each block's penalty, where the criterion prices it.
-    logdet_s: Option<Vec<PenaltyPseudologdet>>,
+    logdet_s: Vec<PenaltyPseudologdet>,
     penalties: Vec<Option<AxisPenalty>>,
     workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
     jeffreys_rows: JeffreysPsiWorkspace,
@@ -39,6 +38,19 @@ pub struct PsiCalculus<F> {
     completion_priced: bool,
     /// Where the certificate reads which second-order terms the family does not publish.
     missing: Arc<std::sync::OnceLock<&'static str>>,
+}
+
+/// The pseudo-determinant of each block's penalty, which its value and every derivative in
+/// ρ and ψ read, from the eigenspace of the assembled matrix (#192, #318, #2954).
+fn penalty_logdet_blocks(
+    s_lambdas: &[Array2<f64>],
+) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+    s_lambdas
+        .par_iter()
+        .map(|s_lambda| PenaltyPseudologdet::from_assembled(s_lambda.clone(), None))
+        .collect::<Result<_, String>>()
+        .map_err(CustomFamilyError::trial_point)
 }
 
 /// Whether the axis moves its block's design. The likelihood does not depend on a design axis
@@ -156,7 +168,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         options: &BlockwiseFitOptions,
         layout: &SharedCustomFamilyHyperLayout,
         per_block: &[Array1<f64>],
-        logdet_s: Option<Vec<PenaltyPseudologdet>>,
+        s_lambdas: &[Array2<f64>],
         jeffreys: Option<&Arc<JeffreysCalculus<F>>>,
         completion_priced: bool,
         eval_mode: EvalMode,
@@ -182,7 +194,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             specs,
             layout,
             per_block,
-            logdet_s,
+            s_lambdas,
             workspace,
             jeffreys_rows,
             jeffreys,
@@ -198,7 +210,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         specs: &[ParameterBlockSpec],
         layout: &SharedCustomFamilyHyperLayout,
         per_block: &[Array1<f64>],
-        logdet_s: Option<Vec<PenaltyPseudologdet>>,
+        s_lambdas: &[Array2<f64>],
         workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
         jeffreys_rows: JeffreysPsiWorkspace,
         jeffreys: Option<&Arc<JeffreysCalculus<F>>>,
@@ -228,7 +240,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             beta: flatten_state_betas(states, specs),
             ranges,
             lambdas,
-            logdet_s,
+            logdet_s: penalty_logdet_blocks(s_lambdas)?,
             penalties,
             workspace,
             jeffreys_rows,
@@ -337,9 +349,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                             })
                         }
                     }
-                    if let Some(blocks) = self.logdet_s.as_ref() {
-                        ld_s = blocks[penalty.block].tau_gradient_component(&penalty.derivative);
-                    }
+                    ld_s =
+                        self.logdet_s[penalty.block].tau_gradient_component(&penalty.derivative);
                 }
                 // The criterion subtracts `Φ` and its curvature adds the Jeffreys curvature.
                 if let Some(motion) = jeffreys.next() {
@@ -424,10 +435,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let s_beta = second.dot(&beta);
         row.objective += 0.5 * beta.dot(&s_beta);
         row.score.slice_mut(s![start..end]).scaled_add(1.0, &s_beta);
-        if let Some(blocks) = self.logdet_s.as_ref() {
-            row.ld_s =
-                blocks[own.block].tau_hessian_component(&own.derivative, &first, Some(&second));
-        }
+        row.ld_s = self.logdet_s[own.block].tau_hessian_component(
+            &own.derivative,
+            &first,
+            Some(&second),
+        );
         row.hessian = match row.hessian {
             DriftDerivResult::Dense(mut matrix) => {
                 matrix
@@ -690,14 +702,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             &only,
             end - start,
         );
-        if let Some(blocks) = self.logdet_s.as_ref() {
-            pair.ld_s = blocks[block].rho_tau_hessian_component(
-                &self.specs[block].penalties[before].to_dense(),
-                lambda,
-                &axis.derivative,
-                Some(&moved),
-            );
-        }
+        pair.ld_s = self.logdet_s[block].rho_tau_hessian_component(
+            &self.specs[block].penalties[before].to_dense(),
+            lambda,
+            &axis.derivative,
+            Some(&moved),
+        );
         let beta = self.beta.slice(s![start..end]);
         let s_beta = moved.dot(&beta) * lambda;
         pair.a = 0.5 * beta.dot(&s_beta);

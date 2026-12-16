@@ -3794,9 +3794,7 @@ pub fn fit_dispersion_glm_location_scale_terms(
     // drive) needs the joint `(β_μ, β_d)` posterior covariance, and so does the
     // reported total EDF / coefficient SEs. The block-diagonal joint Hessian is
     // always assembled here (`exact_newton_joint_hessian_with_specs` →
-    // `compute_joint_covariance`, which for this family's `RidgedQuadraticReml`
-    // outer objective uses the never-erroring SPD-retry → positive-part
-    // pseudo-inverse), so we can — and must — request the covariance
+    // `compute_joint_covariance`), so we can — and must — request the covariance
     // unconditionally rather than leaving `covariance_conditional = None`
     // whenever the outer optimizer happens to *converge* (the only family-
     // independent reason NB sometimes populated covariance was that it escalated

@@ -764,7 +764,6 @@ fn penalized_quadratic_specs(
 
 fn custom_family_opts() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         inner_tol: 1e-10,
         ..BlockwiseFitOptions::default()

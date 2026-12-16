@@ -10,12 +10,7 @@ use ndarray::Array1;
 use std::ops::Range;
 use std::sync::Arc;
 
-// Moved to `gam-problem` (#1521 CustomFamily-cone inversion): the neutral,
-// dependency-free outer-objective + exact-derivative-order capability enums now
-// live in `gam_problem::family_options` and are re-exported here so every
-// `custom_family::ExactNewtonOuterObjective` / `ExactOuterDerivativeOrder` path
-// keeps resolving byte-for-byte.
-pub use gam_problem::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
+pub use gam_problem::ExactOuterDerivativeOrder;
 
 // The block-spec consistency validator is neutral (no `CustomFamily`
 // dependency), so it lives in `gam-problem`. Coefficient damping
@@ -468,10 +463,6 @@ pub struct BlockwiseFitOptions {
     /// penalty boundary (the multinomial's derived minimum strength) raises
     /// the lower edge here; nothing here supplies an upper wall.
     pub rho_lower_bound: Option<f64>,
-    /// If true, outer smoothing optimization uses a Laplace/REML-style objective:
-    ///   -loglik + penalty + 0.5(log|H| - log|S|_+)
-    /// where H is blockwise working curvature and S is blockwise penalty.
-    pub use_remlobjective: bool,
     /// If false, the outer smoothing optimizer uses exact gradients but does
     /// not request an analytic outer Hessian from the family.
     pub use_outer_hessian: bool,
@@ -622,7 +613,6 @@ impl Default for BlockwiseFitOptions {
             // regularize rejected Newton steps, but none of it enters the
             // objective or its derivatives and convergence is certified on the
             // undamped KKT residual.
-            use_remlobjective: true,
             // Default ON: families expose exact outer Hessians whenever their
             // analytic dense or operator representation is implemented.
             use_outer_hessian: true,

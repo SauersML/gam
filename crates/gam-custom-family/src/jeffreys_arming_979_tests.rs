@@ -133,7 +133,6 @@ fn quartic_specs() -> Vec<ParameterBlockSpec> {
 fn quartic_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_remlobjective: true,
         use_outer_hessian: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()

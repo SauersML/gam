@@ -2285,7 +2285,6 @@ pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
     );
 
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         ..BlockwiseFitOptions::default()
     };
@@ -2326,7 +2325,6 @@ pub(crate) fn ctn_outer_hvp_capability_keeps_analytic_outer_derivatives() {
     // must still return analytic curvature.
 
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         ..BlockwiseFitOptions::default()
     };

@@ -397,11 +397,11 @@ impl CustomFamily for TwoBlockJointSurrogateFamily {
 }
 
 #[derive(Clone)]
-pub(crate) struct OneBlockPseudoLaplaceExactFamily {
+pub(crate) struct OneBlockQuadraticFamily {
     pub(crate) target: f64,
 }
 
-impl CustomFamily for OneBlockPseudoLaplaceExactFamily {
+impl CustomFamily for OneBlockQuadraticFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let beta = block_states
             .first()
@@ -420,10 +420,6 @@ impl CustomFamily for OneBlockPseudoLaplaceExactFamily {
         })
     }
 
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::StrictPseudoLaplace
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -432,7 +428,7 @@ impl CustomFamily for OneBlockPseudoLaplaceExactFamily {
             block_states,
             1,
             1,
-            "OneBlockPseudoLaplaceExactFamily::exact_newton_joint_hessian",
+            "OneBlockQuadraticFamily::exact_newton_joint_hessian",
         )?;
         Ok(Some(array![[2.0]]))
     }
@@ -447,11 +443,11 @@ impl CustomFamily for OneBlockPseudoLaplaceExactFamily {
             block_states,
             1,
             1,
-            "OneBlockPseudoLaplaceExactFamily::exact_newton_hessian_directional_derivative",
+            "OneBlockQuadraticFamily::exact_newton_hessian_directional_derivative",
         )?;
         if block != 0 {
             return Err(format!(
-                "OneBlockPseudoLaplaceExactFamily::exact_newton_hessian_directional_derivative: \
+                "OneBlockQuadraticFamily::exact_newton_hessian_directional_derivative: \
                  block index {block} out of range for a one-block family"
             ));
         }
@@ -468,7 +464,7 @@ impl CustomFamily for OneBlockPseudoLaplaceExactFamily {
             block_states,
             1,
             1,
-            "OneBlockPseudoLaplaceExactFamily::exact_newton_joint_hessian_directional_derivative",
+            "OneBlockQuadraticFamily::exact_newton_joint_hessian_directional_derivative",
         )?;
         assert!(arr.iter().all(|v| !v.is_nan()));
         Ok(Some(array![[0.0]]))
@@ -488,10 +484,6 @@ impl CustomFamily for OneBlockExactPsiHookFamily {
                 hessian: SymmetricMatrix::Dense(array![[1.0]]),
             }],
         })
-    }
-
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::StrictPseudoLaplace
     }
 
     fn exact_newton_joint_hessian(
@@ -581,15 +573,15 @@ impl CustomFamily for OneBlockExactPsiHookFamily {
 }
 
 #[derive(Clone)]
-pub(crate) struct OneBlockIndefinitePseudoLaplaceFamily;
+pub(crate) struct OneBlockIndefiniteFamily;
 
-impl CustomFamily for OneBlockIndefinitePseudoLaplaceFamily {
+impl CustomFamily for OneBlockIndefiniteFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         require_layout(
             block_states,
             1,
             1,
-            "OneBlockIndefinitePseudoLaplaceFamily::evaluate",
+            "OneBlockIndefiniteFamily::evaluate",
         )?;
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
@@ -600,10 +592,6 @@ impl CustomFamily for OneBlockIndefinitePseudoLaplaceFamily {
         })
     }
 
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::StrictPseudoLaplace
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -612,16 +600,16 @@ impl CustomFamily for OneBlockIndefinitePseudoLaplaceFamily {
             block_states,
             1,
             1,
-            "OneBlockIndefinitePseudoLaplaceFamily::exact_newton_joint_hessian",
+            "OneBlockIndefiniteFamily::exact_newton_joint_hessian",
         )?;
         Ok(Some(array![[-1.0]]))
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct OneBlockNearlySymmetricPseudoLaplaceFamily;
+pub(crate) struct OneBlockAsymmetricHessianFamily;
 
-impl CustomFamily for OneBlockNearlySymmetricPseudoLaplaceFamily {
+impl CustomFamily for OneBlockAsymmetricHessianFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let beta = block_states
             .first()
@@ -639,10 +627,6 @@ impl CustomFamily for OneBlockNearlySymmetricPseudoLaplaceFamily {
         })
     }
 
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::StrictPseudoLaplace
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -651,7 +635,7 @@ impl CustomFamily for OneBlockNearlySymmetricPseudoLaplaceFamily {
             block_states,
             1,
             2,
-            "OneBlockNearlySymmetricPseudoLaplaceFamily::exact_newton_joint_hessian",
+            "OneBlockAsymmetricHessianFamily::exact_newton_joint_hessian",
         )?;
         Ok(Some(array![[2.0, 0.1], [3.0, 2.0]]))
     }
@@ -723,7 +707,6 @@ pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() 
         outer_max_iter: 1,
         outer_tol: 1e-8,
         rho_lower_bound: Some(-10.0),
-        use_remlobjective: false,
         compute_covariance: false,
         use_outer_hessian: false,
         early_exit_threshold: None,
@@ -761,10 +744,7 @@ pub(crate) fn outergradient_matches_finite_difference_for_one_block() {
         initial_log_lambdas: array![0.2],
         ..spec_from_dense("b0", Array2::from_elem((n, 1), 1.0))
     };
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let penalty_counts = vec![1usize];
     let rho = array![0.1];
     let (f0, g0, _) = outerobjective_andgradient(
@@ -840,10 +820,7 @@ pub(crate) fn outergradient_matches_finite_difference_with_active_inequality_fac
         initial_log_lambdas: array![0.2],
         ..spec_from_dense("cone", Array2::eye(2))
     };
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let penalty_counts = vec![1usize];
     let family = TwoCoefConstrainedExactFamily {
         target: array![1.0, -0.5],
@@ -901,10 +878,7 @@ pub(crate) fn outergradient_matches_finite_difference_on_active_face_joint_exact
         ..spec_from_dense(name, array![[1.0]])
     };
     let specs = vec![spec_for("face_a", 0.2), spec_for("face_b", -0.1)];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let penalty_counts = vec![1usize, 1];
     let family = TwoBlockJointActiveFaceFamily {
         coupling: 0.4,
@@ -956,10 +930,7 @@ pub(crate) fn outergradient_prefers_joint_exact_pathwhen_available() {
         initial_beta: Some(array![0.0]),
         ..spec_from_dense("joint_exact", array![[1.0]])
     };
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let penalty_counts = vec![1usize];
     let rho = array![0.0];
 
@@ -1398,7 +1369,6 @@ pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family()
         ..spec_from_dense("block1", array![[1.0], [1.0]])
     };
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         outer_max_iter: 1,
         ..BlockwiseFitOptions::default()
     };
@@ -1421,26 +1391,25 @@ pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family()
 }
 
 #[test]
-pub(crate) fn exact_newton_pseudo_laplace_objective_uses_logdet_h_without_logdet_s() {
+pub(crate) fn an_unpenalized_objective_is_half_the_log_determinant_of_h() {
     let spec = ParameterBlockSpec {
         initial_beta: Some(array![0.0]),
-        ..spec_from_dense("pseudo_laplace", array![[1.0]])
+        ..spec_from_dense("unpenalized", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let fit = fit_custom_family(
-        &OneBlockPseudoLaplaceExactFamily { target: 1.5 },
+        &OneBlockQuadraticFamily { target: 1.5 },
         &[spec],
         &options,
     )
-    .expect("pseudo-laplace exact-newton fit");
+    .expect("unpenalized exact-Newton fit");
     let expected = 0.5 * 2.0_f64.ln();
     assert!(
         (fit.penalized_objective().expect("objective present") - expected).abs() < 1e-8,
-        "pseudo-Laplace objective mismatch: got {:?}, expected {}",
+        "objective mismatch: got {:?}, expected {}",
         fit.penalized_objective(),
         expected
     );
@@ -1471,7 +1440,6 @@ pub(crate) fn exact_newton_joint_psi_hook_can_supply_fixed_beta_termswithout_qua
         &OneBlockExactPsiHookFamily,
         &[spec],
         &BlockwiseFitOptions {
-            use_remlobjective: true,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         },
@@ -1490,34 +1458,24 @@ pub(crate) fn exact_newton_joint_psi_hook_can_supply_fixed_beta_termswithout_qua
 }
 
 #[test]
-pub(crate) fn pseudo_laplace_exact_newton_rejects_indefinite_hessian() {
-    // #748: an indefinite joint coefficient Hessian (here a 1×1 block with
-    // H=-1) is a real defect — a mis-signed / non-convex curvature, or a β
-    // that is not at the inner block optimum. The strict pseudo-Laplace
-    // REML logdet must REJECT such a ρ-trial, not mask it. The earlier path
-    // returned `log|H + δI|` with δ escalated to 10 (so H+δI=[[9]],
-    // logdet=log 9) and let the fit "succeed" — but the analytic REML
-    // gradient still used `tr((H+S_λ)⁻¹·)` on the un-ridged H, so value and
-    // gradient described two different objectives. Rejecting is the honest
-    // signal: the outer optimizer steps back instead of optimizing a biased,
-    // δ-shifted surface. The fit therefore now ERRORS where it formerly
-    // returned a masked result.
+pub(crate) fn an_indefinite_hessian_is_rejected_748() {
+    // `H = [[-1]]` is no minimum. A log-determinant of `H + δI` would price it while the gradient
+    // still differentiates `H`, so the trial is refused.
     let spec = ParameterBlockSpec {
         initial_beta: Some(array![0.0]),
         ..spec_from_dense("indefinite", array![[1.0]])
     };
     let result = fit_custom_family(
-        &OneBlockIndefinitePseudoLaplaceFamily,
+        &OneBlockIndefiniteFamily,
         &[spec],
         &BlockwiseFitOptions {
-            use_remlobjective: true,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         },
     );
     let err = result
             .expect_err(
-                "strict pseudo-Laplace must reject the indefinite Hessian H=[[-1]], not δ-ridge mask it",
+                "the indefinite Hessian H=[[-1]] must be rejected, not masked by a ridge",
             )
             .to_string();
     assert!(
@@ -1527,26 +1485,24 @@ pub(crate) fn pseudo_laplace_exact_newton_rejects_indefinite_hessian() {
 }
 
 #[test]
-pub(crate) fn pseudo_laplace_exact_newton_symmetrizes_nearly_symmetrichessian() {
+pub(crate) fn an_asymmetric_hessian_is_priced_by_its_symmetric_part() {
     let spec = ParameterBlockSpec {
         initial_beta: Some(array![0.0, 0.0]),
         ..spec_from_dense("nearly_symmetric", array![[1.0, 0.0], [0.0, 1.0]])
     };
     let fit = fit_custom_family(
-        &OneBlockNearlySymmetricPseudoLaplaceFamily,
+        &OneBlockAsymmetricHessianFamily,
         &[spec],
         &BlockwiseFitOptions {
-            use_remlobjective: true,
             compute_covariance: false,
             ..BlockwiseFitOptions::default()
         },
     )
-    .expect("nearly symmetric pseudo-laplace Hessian should be accepted after symmetrization");
-    assert!(
-        fit.penalized_objective().is_some_and(f64::is_finite),
-        "expected finite pseudo-laplace objective, got {:?}",
-        fit.penalized_objective()
-    );
+    .expect("an asymmetric Hessian is accepted after symmetrization");
+    // The symmetric part of `[[2, 0.1], [3, 2]]` has the off-diagonal 1.55.
+    let expected = 0.5 * (4.0_f64 - 1.55 * 1.55).ln();
+    let objective = fit.penalized_objective().expect("objective present");
+    assert!((objective - expected).abs() < 1e-12, "got {objective}, expected {expected}");
 }
 
 #[test]
@@ -2184,7 +2140,6 @@ pub(crate) fn fit_fails_when_requested_covariance_cannot_be_computed() {
         ..spec_from_dense("cov_block", array![[1.0], [1.0]])
     };
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -2293,7 +2248,6 @@ pub(crate) fn exact_newton_nan_hessian_fails_loudly_before_eigendecomposition() 
     let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2321,7 +2275,6 @@ pub(crate) fn exact_newton_finite_hessian_succeeds_where_nan_hessian_fails() {
     let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2451,7 +2404,6 @@ pub(crate) fn coupled_blocks_without_a_joint_hessian_are_refused() {
     let penalty_counts = vec![0usize, 0usize];
     let rho = Array1::zeros(0);
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         outer_max_iter: 1,
         ..BlockwiseFitOptions::default()
     };
@@ -2617,7 +2569,6 @@ pub(crate) fn uniform_eta_lengths_do_not_panic() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 3,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2642,7 +2593,6 @@ pub(crate) fn heterogeneous_eta_lengths_inner_fit_completes() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 3,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2660,7 +2610,6 @@ pub(crate) fn heterogeneous_eta_single_cycle_completes() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2720,7 +2669,6 @@ pub(crate) fn heterogeneous_eta_no_panic_when_all_blocks_converged() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2783,7 +2731,6 @@ pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };

@@ -22,8 +22,8 @@ use crate::families::custom_family::psi_design::{
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::{
     BlockGeometryDirectionalDerivative, BlockWorkingSet, ExactNewtonJointPsiSecondOrderTerms,
-    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ExactNewtonOuterObjective,
-    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
+    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ExactOuterDerivativeOrder,
+    ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -493,38 +493,15 @@ pub trait CustomFamily {
         self.log_likelihood_only(block_states)
     }
 
-    /// Selects the outer objective semantics for exact-Newton families.
-    ///
-    /// `RidgedQuadraticReml` is the explicit ridged surrogate REML surface:
-    ///
-    ///   -loglik + penalty + 0.5 (log|H| - log|S|_+)
-    ///
-    /// The determinant terms in this mode are evaluated on the penalized
-    /// curvature `H + S(λ)`; solver damping never enters them.
-    ///
-    /// `StrictPseudoLaplace` is the exact-mode pseudo-Laplace surface used by the
-    /// Charbonnier spatial family:
-    ///
-    ///   -loglik + penalty + 0.5 log|H|
-    ///
-    /// The latter deliberately omits the quadratic-only `-0.5 log|S|_+`
-    /// normalization term because there is no tractable exact analogue for the
-    /// nonquadratic prior without introducing the intractable prior normalizer.
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::RidgedQuadraticReml
-    }
-
     /// Whether the joint likelihood Hessian H_L depends on β.
     ///
     /// When `true`, the unified evaluator includes M_j\[u\] = D_β B_j\[u\]
     /// moving-design drift correction for ψ coordinates and marks
     /// `HyperCoord::b_depends_on_beta = true`.
     ///
-    /// Default: `true` for StrictPseudoLaplace, `false` for RidgedQuadraticReml.
-    /// Gaussian location-scale must override to `true` because their
-    /// joint Hessian depends on β even though outer objective is RidgedQuadraticReml.
+    /// A family whose Hessian moves with β must say so; the default states a constant one.
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        self.exact_newton_outerobjective() != ExactNewtonOuterObjective::RidgedQuadraticReml
+        false
     }
 
     /// Whether the complete inner coefficient objective is globally convex on
@@ -596,8 +573,8 @@ pub trait CustomFamily {
     /// This is a value/gradient SUBSPACE-CONSISTENCY concern, orthogonal to
     /// whether the Hessian depends on β (`exact_newton_joint_hessian_beta_dependent`,
     /// which gates the *drift* corrections). The previous code conflated the two
-    /// by gating the projected logdet on β-dependence, so `RidgedQuadraticReml`
-    /// families (survival/bernoulli marginal-slope) silently used the
+    /// by gating the projected logdet on β-dependence, so the survival and
+    /// bernoulli marginal-slope families silently used the
     /// `range(Sλ)`-only determinant: on a near-collinear penalty-null trend (the
     /// clustered-PC matern marginal-slope geometry) that DROPS the penalty-null
     /// likelihood determinant `log|U_kᵀ H U_k|` from the value while
@@ -1512,12 +1489,10 @@ pub trait CustomFamily {
     /// Whether the family's inner/outer solves need the full-span Jeffreys
     /// curvature `H_Φ` and score `∇Φ`.
     ///
-    /// Default `false`: the documented exact-Newton outer objectives
-    /// (`RidgedQuadraticReml`: `−ℓ + penalty + ½(log|H| − log|S|)`,
-    /// `StrictPseudoLaplace`: `−ℓ + penalty + ½log|H|`) carry NO Jeffreys/Firth
-    /// prior term, so the analytic objective must NOT fold `−Φ(β̂)` (the Jeffreys
+    /// Default `false`: the outer objective `−ℓ + penalty + ½(log|H| − log|S|₊)`
+    /// carries NO Jeffreys/Firth prior term, so it must NOT fold `−Φ(β̂)` (the Jeffreys
     /// prior value) nor augment the inner mode with `−Φ`. Arming the term by
-    /// default made the analytic objective `−ℓ + penalty + ½log|H| − Φ` —
+    /// default made the analytic objective `−ℓ + penalty + ½(log|H| − log|S|₊) − Φ` —
     /// subtracting a spurious `Φ` and, when `H` depends on `β`, shifting the inner
     /// mode `β̂` away from the un-augmented stationary point — so the exact-Newton
     /// fixtures disagreed with their num-dual / closed-form references by exactly

@@ -537,7 +537,6 @@ fn exact_joint_quadratic_lamlgradient_matches_three_autodiff_engines() {
         Vec::<CustomFamilyBlockPsiDerivative>::new(),
     ];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -610,7 +609,6 @@ fn exact_joint_quadratic_lamlgradient_respects_active_constraint_tangent_space()
     }];
     let derivative_blocks = vec![Vec::<CustomFamilyBlockPsiDerivative>::new()];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -703,7 +701,6 @@ fn exact_joint_quadratic_lamlgradient_requires_joint_stationarity() {
         Vec::<CustomFamilyBlockPsiDerivative>::new(),
     ];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         inner_tol: 1e-3,
         ..BlockwiseFitOptions::default()
@@ -800,7 +797,6 @@ fn exact_joint_quadratic_lamlhessian_matches_gradient_finite_difference() {
         Vec::<CustomFamilyBlockPsiDerivative>::new(),
     ];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };

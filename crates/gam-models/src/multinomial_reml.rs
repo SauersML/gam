@@ -6869,7 +6869,6 @@ mod tests {
         crate::custom_family::BlockwiseFitOptions {
             inner_max_cycles,
             inner_tol: SUMMAND_FLOOR_INNER_TOL,
-            use_remlobjective: false,
             compute_covariance: false,
             ..crate::custom_family::BlockwiseFitOptions::default()
         }

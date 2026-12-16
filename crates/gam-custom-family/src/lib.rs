@@ -119,7 +119,6 @@ pub use gam_problem::{
     CustomFamilyHyperAxis,
     CustomFamilyHyperLayout,
     CustomFamilyPsiDerivativeOperator,
-    ExactNewtonOuterObjective,
     FamilyLinearizationState,
     ParameterBlockSpec,
     ParameterBlockState,

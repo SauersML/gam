@@ -825,7 +825,6 @@ fn beta_logit_custom_family_recovers_truth_and_generalises() {
     ];
 
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };

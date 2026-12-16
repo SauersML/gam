@@ -184,7 +184,6 @@ fn fit_result(
     let options = BlockwiseFitOptions {
         inner_max_cycles,
         inner_tol: INNER_TOL,
-        use_remlobjective: false,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };

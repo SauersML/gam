@@ -67,7 +67,6 @@ fn laml_value_and_gradient_use_the_same_nonlinear_mode() {
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-2,
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };

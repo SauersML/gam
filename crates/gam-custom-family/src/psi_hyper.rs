@@ -72,7 +72,6 @@ pub(crate) fn criterion_inner_solve_options<F: CustomFamily + ?Sized>(
 ) -> Option<BlockwiseFitOptions> {
     const JOINT_LAML_INNER_TOL_FLOOR: f64 = 1e-11;
     let tighten_inner_for_laml = psi_dim == 0
-        && include_exact_newton_logdet_h(family, options)
         && family.has_explicit_joint_hessian()
         && options.inner_tol > JOINT_LAML_INNER_TOL_FLOOR;
     tighten_inner_for_laml.then(|| {
@@ -155,19 +154,6 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     Ok(())
 }
 
-/// The pseudo-determinant of each block's penalty, which its value and every derivative in
-/// ρ and ψ read, from the eigenspace of the assembled matrix (#192, #318, #2954).
-fn penalty_logdet_blocks(
-    s_lambdas: &[Array2<f64>],
-) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
-    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    s_lambdas
-        .par_iter()
-        .map(|s_lambda| PenaltyPseudologdet::from_assembled(s_lambda.clone(), None))
-        .collect::<Result<_, String>>()
-        .map_err(CustomFamilyError::trial_point)
-}
-
 fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -206,8 +192,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         );
     }
 
-    let include_logdet_h = include_exact_newton_logdet_h(family, options);
-    let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
 
     let tightened_options = criterion_inner_solve_options(family, options, psi_dim);
@@ -274,12 +258,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             .map(|batch| {
                 batched_outer_gradient_terms_match(&batch, rho_dim + psi_dim)?;
                 let mut gradient = batch.objective_theta;
-                if include_logdet_h {
-                    gradient.scaled_add(0.5, &batch.trace_h_inv_hdot);
-                }
-                if include_logdet_s {
-                    gradient.scaled_add(-0.5, &batch.trace_s_pinv_sdot);
-                }
+                gradient.scaled_add(0.5, &batch.trace_h_inv_hdot);
+                gradient.scaled_add(-0.5, &batch.trace_s_pinv_sdot);
                 Ok::<_, CustomFamilyError>(gradient)
             })
             .transpose()?
@@ -302,8 +282,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     let completion_priced = criterion_is_projected(
         &inner,
         project_hessian_logdet,
-        include_logdet_h,
-        include_logdet_s,
         family.pseudo_logdet_mode(),
     ) && jeffreys
         .as_ref()
@@ -316,9 +294,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             options,
             &hyper_layout,
             &per_block,
-            include_logdet_s
-                .then(|| penalty_logdet_blocks(&inner.s_lambdas))
-                .transpose()?,
+            &inner.s_lambdas,
             jeffreys
                 .as_ref()
                 .map(|jeffreys| &jeffreys.calculus),
@@ -338,8 +314,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         mode.likelihood,
         drifts,
         &ranges,
-        include_logdet_h,
-        include_logdet_s,
         project_hessian_logdet,
         assembly_mode,
         options,
@@ -897,8 +871,6 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         );
     }
 
-    let include_logdet_h = include_exact_newton_logdet_h(family, options);
-    let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
     let inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
     if !inner.converged {
@@ -934,9 +906,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         options,
         &hyper_layout,
         &per_block,
-        include_logdet_s
-            .then(|| penalty_logdet_blocks(&inner.s_lambdas))
-            .transpose()?,
+        &inner.s_lambdas,
         None,
         false,
         EvalMode::ValueAndGradient,
@@ -962,8 +932,6 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         mode.likelihood,
         drifts,
         &ranges,
-        include_logdet_h,
-        include_logdet_s,
         family.use_projected_penalty_logdet(),
         options,
         gam_problem::RhoPrior::Flat,

@@ -288,7 +288,6 @@ fn double_well_options() -> BlockwiseFitOptions {
         outer_max_iter: 50,
         outer_tol: 1e-8,
         rho_lower_bound: Some(-10.0),
-        use_remlobjective: true,
         compute_covariance: false,
         use_outer_hessian: false,
         early_exit_threshold: None,

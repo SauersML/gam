@@ -497,18 +497,6 @@ pub(crate) fn distinct_direction_index<'d>(
     distinct.len() - 1
 }
 
-pub(crate) fn include_exact_newton_logdet_h<F: CustomFamily + ?Sized>(
-    family: &F,
-    options: &BlockwiseFitOptions,
-) -> bool {
-    options.use_remlobjective
-        && matches!(
-            family.exact_newton_outerobjective(),
-            ExactNewtonOuterObjective::RidgedQuadraticReml
-                | ExactNewtonOuterObjective::StrictPseudoLaplace
-        )
-}
-
 pub fn custom_family_outer_derivatives<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -548,8 +536,6 @@ pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
     // outer Hessian (`JeffreysCalculus`).
     if !options.use_outer_hessian {
         Some(OuterHessianAbsence::DisabledByOptions)
-    } else if !include_exact_newton_logdet_h(family, options) {
-        Some(OuterHessianAbsence::ObjectiveWithoutLogdetH)
     } else if !family
         .outer_derivative_policy(specs, options)
         .capability
@@ -563,14 +549,6 @@ pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
     } else {
         None
     }
-}
-
-pub(crate) fn include_exact_newton_logdet_s<F: CustomFamily + ?Sized>(
-    family: &F,
-    options: &BlockwiseFitOptions,
-) -> bool {
-    family.exact_newton_outerobjective() == ExactNewtonOuterObjective::RidgedQuadraticReml
-        && options.use_remlobjective
 }
 
 /// The band `ε_f` one evaluation of the inner objective is accurate to, as the
