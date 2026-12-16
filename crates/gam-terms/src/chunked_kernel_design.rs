@@ -1,9 +1,7 @@
 //! Spatial-kernel design operators for basis construction.
 
-use faer::Par;
-use gam_linalg::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, fast_atv, fast_av, stream_weighted_crossprod_into,
-};
+use faer::{Accum, Par};
+use gam_linalg::faer_ndarray::{fast_atv, fast_av, stream_weighted_crossprod_into};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, LinearOperator};
 use gam_problem::Gauge;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
@@ -228,8 +226,7 @@ impl<K: SpatialKernelEvaluator> LinearOperator for ChunkedKernelDesignOperator<K
                         &self.row_chunk_combined(rows.clone()),
                         &weights.slice(s![rows.clone()]),
                         &mut sum,
-                        CrossprodStructure::SymmetricLower,
-                        CrossprodAccum::Add,
+                        Accum::Add,
                         Par::Seq,
                     );
                 }

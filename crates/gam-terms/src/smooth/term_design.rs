@@ -1111,9 +1111,7 @@ fn penalty_balanced_collection_chart(
     active_penalties: &[ActivePenalty],
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::{
-        FaerArrayView, FaerEigh, FaerLinalgError, fast_ab, fast_atb, self_adjoint_eigenvalues,
-    };
+    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
     let p = design_local.ncols();
     if frame.ncols() == 0 || active_penalties.is_empty() {
         return Ok(frame);
@@ -1124,10 +1122,8 @@ fn penalty_balanced_collection_chart(
                 "collection chart for term '{termname}': a penalty or the design is not finite on the kept span"
             );
         }
-        let view = FaerArrayView::new(matrix);
-        let eigenvalues = self_adjoint_eigenvalues(view.as_ref(), faer::Side::Lower)
-            .map_err(|error| BasisError::LinalgError(FaerLinalgError::SelfAdjointEigen(error)))?;
-        Ok(eigenvalues.column_vector().iter().copied().fold(0.0_f64, f64::max))
+        let (eigenvalues, _) = matrix.eigh(faer::Side::Lower).map_err(BasisError::LinalgError)?;
+        Ok(eigenvalues.iter().copied().fold(0.0_f64, f64::max))
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
     let mut penalty_sum = Array2::<f64>::zeros((frame.ncols(), frame.ncols()));
