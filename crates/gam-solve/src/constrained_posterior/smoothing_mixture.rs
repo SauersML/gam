@@ -87,6 +87,7 @@ use super::{
     constrained_posterior_correction_from_covariance, normal_cdf_and_pdf, normal_logsf,
     scalar_truncated_moments, standard_normal_quantile,
 };
+use crate::estimate::ParametricColumnConditioning;
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
@@ -273,6 +274,19 @@ struct NodeMoments {
 }
 
 impl SmoothingMixture {
+    /// [`ConstrainedPosteriorGeometry::rebase`]. A drift is a precision, `M⁻ᵀD_kM⁻¹`.
+    pub(super) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
+        self.center = conditioning.backtransform_beta(&self.center);
+        self.mean = conditioning.backtransform_beta(&self.mean);
+        for root in &mut self.drift_roots {
+            *root = conditioning.right_multiply_by_m_inv(root);
+        }
+        self.covariance = self
+            .covariance
+            .take()
+            .map(|covariance| conditioning.backtransform_covariance(&covariance));
+    }
+
     /// Build the mixture of a constrained fit. `factor_node` factors the node
     /// precision `M̂ + Σ_k w_k R_kᵀR_k` for the weights it is handed, in the
     /// route's own way ([`DenseNodePrecision`] on a dense route). Fails when an

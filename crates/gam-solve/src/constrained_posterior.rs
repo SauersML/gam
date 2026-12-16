@@ -135,6 +135,7 @@ use gam_math::probability::{
     normal_cdf_and_pdf, normal_logsf, signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
     standard_normal_quantile_from_log_cdf,
 };
+use crate::estimate::ParametricColumnConditioning;
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -848,16 +849,19 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
-    pub(crate) fn available_parts_mut(
-        &mut self,
-    ) -> Option<(&mut Array1<f64>, Option<&mut ConstrainedPosteriorCorrection>)> {
-        match &self.moment_status {
-            ConstrainedPosteriorMomentStatus::Available => Some((
-                self.unconstrained_center.as_mut()?,
-                self.correction.as_mut(),
-            )),
-            ConstrainedPosteriorMomentStatus::Declined(_)
-            | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
+    /// The same posterior for the coefficients of the original columns, from the one
+    /// for the conditioned columns a standard fit solves in.
+    pub(crate) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
+        self.constraints.a = conditioning.right_multiply_by_m_inv(&self.constraints.a);
+        self.mode = conditioning.backtransform_beta(&self.mode);
+        if let Some(center) = self.unconstrained_center.as_mut() {
+            *center = conditioning.backtransform_beta(center);
+        }
+        if let Some(correction) = self.correction.as_mut() {
+            correction.lift = conditioning.left_multiply_by_m(&correction.lift);
+        }
+        if let Some(mixture) = self.smoothing_mixture.as_mut() {
+            mixture.rebase(conditioning);
         }
     }
 

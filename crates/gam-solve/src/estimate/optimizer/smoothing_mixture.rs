@@ -253,3 +253,77 @@ pub(super) fn standard_route_smoothing_mixture(
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constrained_posterior::DenseNodePrecision;
+    use ndarray::array;
+
+    /// A parametric covariate far from zero is centred and scaled for the solve. The
+    /// published mixture is in the original coefficients like the covariance and the
+    /// Hessian beside it.
+    #[test]
+    fn the_mixture_moves_with_its_columns() {
+        let n = 60;
+        let x = Array2::from_shape_fn((n, 4), |(i, j)| {
+            let t = (i as f64 + 0.5) / n as f64;
+            [1.0, 40.0 + 5.0 * (11.0 * t).sin(), t - 0.5, (6.0 * t).cos()][j]
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            0.3 * x[[i, 1]] + 0.1 * x[[i, 2]] + 0.7 * x[[i, 3]] + 0.5 * ((i * i) as f64).sin()
+        });
+        let options = FitOptions {
+            compute_inference: true,
+            max_iter: 200,
+            tol: 1e-10,
+            nullspace_dims: vec![0],
+            linear_constraints: Some(
+                gam_problem::LinearInequalityConstraints::new(
+                    array![[0.0, 0.0, 1.0, 0.0]],
+                    array![0.0],
+                )
+                .expect("one bound on one coefficient"),
+            ),
+            ..FitOptions::default()
+        };
+        let fit = fit_gamwith_heuristic_log_lambdas(
+            x,
+            y.view(),
+            Array1::ones(n).view(),
+            Array1::zeros(n).view(),
+            &[BlockwisePenalty::new(2..4, Array2::eye(2))],
+            None,
+            LikelihoodSpec::gaussian_identity(),
+            &options,
+        )
+        .expect("a bounded Gaussian fit");
+        let geometry = fit.geometry.as_ref().expect("a constrained fit keeps its geometry");
+        let posterior = geometry.constrained_posterior.as_ref().expect("a truncated posterior");
+        let mixture = posterior.smoothing_mixture().expect("one smoothing parameter was searched");
+        let corrected = fit.covariance_corrected.as_ref().expect("a corrected covariance");
+        let published = mixture.covariance().expect("a dense fit");
+        let largest = corrected.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        for (&a, &b) in published.iter().zip(corrected) {
+            assert!((a - b).abs() <= 1e-10 * largest, "covariance {a:e} against {b:e}");
+        }
+        // A predictor rebuilds the node laws from the published Hessian.
+        let hessian = geometry.penalized_hessian.as_array();
+        let nodes = mixture
+            .node_truncations(hessian.view(), &posterior.constraints, |index| {
+                DenseNodePrecision::factor(
+                    mixture.node_precision(hessian.view(), index)?.view(),
+                    &[],
+                    &[],
+                )
+            })
+            .expect("the node laws");
+        let mean = nodes
+            .iter()
+            .fold(Array1::<f64>::zeros(4), |sum, (_, node)| sum + &node.mean)
+            / nodes.len() as f64;
+        for (&a, &b) in mean.iter().zip(mixture.mean()) {
+            assert!((a - b).abs() <= 1e-8 * largest.sqrt(), "mean {a:e} against {b:e}");
+        }
+    }
+}
