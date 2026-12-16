@@ -40,6 +40,12 @@
   long step took it below zero, which no logit or Poisson weight can reach. The check now moves the
   logarithm of the weight.
 
+- **Fits with many zeros or a flexible link are no longer refused for one distant integration node.**
+  The correction for a skewed posterior looks at points far from the best fit. At a linear predictor
+  beyond 700, a log link had no curvature there, and a beta-logistic or sinh-arcsinh link divided by
+  a probability that had become zero, so Tweedie and beta-logistic fits ended with an error. The
+  curvature now comes from formulas that hold at any distance.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

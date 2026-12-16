@@ -326,26 +326,6 @@ pub(crate) fn weight_family_for_glm_likelihood(
 }
 
 #[inline]
-pub(crate) fn weight_link_for_inverse_link(inverse_link: &InverseLink) -> WeightLink {
-    match inverse_link {
-        InverseLink::Standard(StandardLink::Log) => WeightLink::Log,
-        InverseLink::Standard(StandardLink::Identity)
-        | InverseLink::Standard(StandardLink::Inverse)
-        | InverseLink::Standard(StandardLink::InverseSquared)
-        | InverseLink::Standard(StandardLink::Sqrt)
-        | InverseLink::Standard(StandardLink::Logit)
-        | InverseLink::Standard(StandardLink::Probit)
-        | InverseLink::Standard(StandardLink::CLogLog)
-        | InverseLink::Standard(StandardLink::LogLog)
-        | InverseLink::Standard(StandardLink::Cauchit)
-        | InverseLink::LatentCLogLog(_)
-        | InverseLink::Sas(_)
-        | InverseLink::BetaLogistic(_)
-        | InverseLink::Mixture(_) => WeightLink::Other,
-    }
-}
-
-#[inline]
 pub(crate) fn supports_observed_hessian_curvature_for_likelihood(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
@@ -359,7 +339,7 @@ pub(crate) fn supports_observed_hessian_curvature_for_likelihood(
     }
     // NB-log and Tweedie-log (1<p<2; the canonical Tweedie link is
     // μ^{1−p}/(1−p)) are non-canonical: their observed information carries the
-    // residual term and has a closed form in `observed_weight_dispatch`.
+    // residual term and has a closed form in `observed_weight_log_link`.
     if matches!(
         spec.response,
         ResponseFamily::NegativeBinomial { .. } | ResponseFamily::Tweedie { .. }
@@ -491,7 +471,7 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
     }
 
     let weight_family = weight_family_for_glm_likelihood(likelihood)?;
-    let weight_link = weight_link_for_inverse_link(inverse_link);
+    let log_link = matches!(inverse_link, InverseLink::Standard(StandardLink::Log));
     let phi = fixed_glm_dispersion(likelihood)?;
 
     // Compute into an indexed certificate buffer before touching caller-owned
@@ -514,7 +494,12 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
         // Every jet and every variance carrier is evaluated at this exact
         // eta.  A non-representable tail is refused below rather than
         // projected onto a different Hessian surface.
-        let (w_obs, c_obs, d_obs) = if matches!(weight_family, WeightFamily::Binomial) {
+        let closed_form = log_link
+            .then(|| observed_weight_log_link(weight_family, y[i], eta_used, phi, priorweights[i]))
+            .flatten();
+        let (w_obs, c_obs, d_obs) = if let Some(weights) = closed_form {
+            weights
+        } else if matches!(weight_family, WeightFamily::Binomial) {
             let [w, c, d, _, _] = bernoulli_observed_information_jet(
                 inverse_link,
                 eta_used,
@@ -537,7 +522,6 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
             );
             observed_weight_dispatch(
                 weight_family,
-                weight_link,
                 y[i],
                 jet.mu,
                 one_minus_mu,
@@ -802,104 +786,67 @@ pub(crate) fn e_obs_from_jets(
     pw * e_obs
 }
 
-// Closed-form observed-information weights for the log-link Gamma, Tweedie
-// and negative-binomial pairs: algebraically identical to the generic tower, but
-// free of its large-η intermediates (each item states its algebra).
-
-/// Gamma family with log link: `V(μ)=μ²`, `μ=exp(η)`.
+/// Observed information of a log-link row and its first two η-derivatives, in closed form in `η`;
+/// `None` for a family that has none.
 ///
-/// For a Gamma exponential-dispersion model the negative log-likelihood
-/// second derivative with respect to `η` is exactly `y / (φ μ)`.  The generic
-/// observed-information formula computes the same value as
-/// `W_Fisher - (y - μ)·B`; with `V=μ²` and log-link derivatives this subtracts
-/// two `1/φ`-scale terms to leave the small positive `y/(φμ)` tail, and its
-/// intermediate `V²`/`V³` products overflow for large trial `η`.  This
-/// closed form is algebraically identical but cancellation- and overflow-free.
+/// With `V(μ) = μ^p` and up to `s = ω/φ`, the row's negative log-likelihood is
+/// `ψ(η) = e^{(2−p)η}/(2−p) − y e^{(1−p)η}/(1−p)`, so `ψ''` is a sum of two exponentials:
 ///
 /// ```text
-/// w_obs =  ω y / (φ μ)
-/// c_obs = -ω y / (φ μ)
-/// d_obs =  ω y / (φ μ)
-/// ```
-#[inline]
-pub(crate) fn observed_weight_gamma_log(y: f64, mu: f64, phi: f64, pw: f64) -> (f64, f64, f64) {
-    let w = (pw / phi) * (y / mu);
-    (w, -w, w)
-}
-
-/// Tweedie family (1<p<2) with log link: `V(μ)=μ^p`, `μ=exp(η)`.
-///
-/// Up to `ω/φ` the row's negative log-likelihood is
-/// `ψ(η) = e^{(2−p)η}/(2−p) − y e^{(1−p)η}/(1−p)`, so `W_obs = ψ''` is a sum
-/// of two exponentials of `η`:
-///
-/// ```text
-/// A = (ω/φ) (p−1) y μ^{1−p}   (η-rate 1−p),   B = (ω/φ) (2−p) μ^{2−p}   (η-rate 2−p)
-/// w_obs = A + B
-/// c_obs = (1−p) A + (2−p) B
-/// d_obs = (1−p)² A + (2−p)² B
+/// A = s (p−1) y e^{(1−p)η},   B = s (2−p) e^{(2−p)η}
+/// w_obs = A + B,   c_obs = (1−p) A + (2−p) B,   d_obs = (1−p)² A + (2−p)² B
 /// ```
 ///
-/// `A, B ≥ 0`, so `w_obs` and `d_obs` are sums of non-negative terms, and the
-/// only sign change (in `c_obs`) is the true one. The generic tower forms the
-/// same `w_obs` as `W_F − (y−μ)·T₁`, which at `y = 0` subtracts two same-sign
-/// terms and keeps only a `(2−p)` fraction of them, amplifying the relative
-/// error by about `(2−p)^{−k}` in the k-th η-derivative. The closed form
-/// reduces to Gamma-log at `p = 2` and to Poisson-log at `p = 1`.
-#[inline]
-pub(crate) fn observed_weight_tweedie_log(
+/// `p` is 1 for Poisson, 2 for Gamma and 3 for the inverse Gaussian. The generic tower forms the
+/// same weights as a Fisher weight less a residual term, which cancel in a tail, and from powers
+/// of `μ`, which overflow. Neither exponential here needs `μ`, so a row far from the mode has its
+/// curvature wherever [`deviance_eta_row_on_measure`] gives its value and score.
+pub(crate) fn observed_weight_log_link(
+    family: WeightFamily,
     y: f64,
-    mu: f64,
-    p: f64,
+    eta: f64,
     phi: f64,
-    pw: f64,
-) -> (f64, f64, f64) {
-    let rate_y = 1.0 - p;
-    let rate_mu = 2.0 - p;
-    let scale = pw / phi;
-    // A zero row has no `y`-term; skipping it keeps an underflowed `μ = 0`
-    // from forming `0·∞`.
-    let term_y = if y == 0.0 {
-        0.0
-    } else {
-        scale * (p - 1.0) * y * mu.powf(rate_y)
+    prior_weight: f64,
+) -> Option<(f64, f64, f64)> {
+    let variance_power = match family {
+        WeightFamily::Poisson => 1.0,
+        WeightFamily::Tweedie { p } => p,
+        WeightFamily::Gamma => 2.0,
+        WeightFamily::InverseGaussian => 3.0,
+        WeightFamily::NegativeBinomial { theta } => {
+            return Some(observed_weight_negative_binomial_log(y, eta, theta, prior_weight));
+        }
+        WeightFamily::Gaussian | WeightFamily::Binomial | WeightFamily::Beta { .. } => return None,
     };
-    let term_mu = scale * rate_mu * mu.powf(rate_mu);
-    let w = term_y + term_mu;
-    let c = rate_y * term_y + rate_mu * term_mu;
-    let d = rate_y * rate_y * term_y + rate_mu * rate_mu * term_mu;
-    (w, c, d)
+    let scale = prior_weight / phi;
+    let (rate_y, rate_mu) = (1.0 - variance_power, 2.0 - variance_power);
+    // A term with a zero coefficient is absent, also where its exponential overflows.
+    let term = |coefficient: f64, rate: f64| {
+        if coefficient == 0.0 { 0.0 } else { scale * coefficient * (rate * eta).exp() }
+    };
+    let (a, b) = (term(-rate_y * y, rate_y), term(rate_mu, rate_mu));
+    Some((
+        a + b,
+        rate_y * a + rate_mu * b,
+        rate_y * rate_y * a + rate_mu * rate_mu * b,
+    ))
 }
 
-/// NB2 observed information under the log link, evaluated through bounded
-/// ratios.  With `r = theta/(theta+mu)` and `s = mu/(theta+mu) = 1-r`,
-/// `W_obs = prior (y+theta) r s`, `W' = W(r-s)`, and
-/// `W'' = W((r-s)^2 - 2rs)`.
+/// NB2 observed information under the log link: with `r = θ/(θ+μ)` and `s = μ/(θ+μ)`,
+/// `W_obs = ω (y+θ) r s`, `W' = W(r−s)` and `W'' = W((r−s)² − 2rs)`.
 ///
-/// Both `r` and `s` are formed directly from the ratio `q = mu/theta` (or its
-/// reciprocal) instead of computing `s` as `1 - r`. In the Poisson limit
-/// `mu << theta`, `1 - r` would lose `log10(theta/mu)` digits, and it becomes
-/// exactly zero once `mu/theta < eps/2`.
-#[inline]
-pub(crate) fn observed_weight_negative_binomial_log(
+/// `r` and `s` both come from `q = e^{−|η − ln θ|}`, the smaller of `μ/θ` and `θ/μ`. In the
+/// Poisson limit `μ ≪ θ`, `s = 1 − r` would lose `log10(θ/μ)` digits.
+fn observed_weight_negative_binomial_log(
     y: f64,
-    mu: f64,
+    eta: f64,
     theta: f64,
     prior_weight: f64,
 ) -> (f64, f64, f64) {
-    let (r, s) = if theta >= mu {
-        let mu_over_theta = mu / theta;
-        (
-            1.0 / (1.0 + mu_over_theta),
-            mu_over_theta / (1.0 + mu_over_theta),
-        )
-    } else {
-        let theta_over_mu = theta / mu;
-        (
-            theta_over_mu / (1.0 + theta_over_mu),
-            1.0 / (1.0 + theta_over_mu),
-        )
-    };
+    let log_ratio = eta - theta.ln();
+    let q = (-log_ratio.abs()).exp();
+    let (large, small) = (1.0 / (1.0 + q), q / (1.0 + q));
+    let (r, s) = if log_ratio <= 0.0 { (large, small) } else { (small, large) };
     let w = prior_weight * (y + theta) * r * s;
     let c = w * (r - s);
     let d = w * ((r - s) * (r - s) - 2.0 * r * s);
@@ -980,17 +927,6 @@ pub(crate) enum WeightFamily {
     Beta { phi: f64 },
     Gamma,
     InverseGaussian,
-}
-
-/// Link tag for the observed-information weight dispatch.
-///
-/// Identifies the link function for selecting closed-form weight
-/// specializations in `observed_weight_dispatch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WeightLink {
-    Log,
-    /// Any other link — falls back to the generic noncanonical formula.
-    Other,
 }
 
 /// `one_minus_mu` is the cancellation-free complement of `mu` (#2273). It is a
@@ -1082,7 +1018,6 @@ pub(crate) fn bernoulli_observed_information_jet(
 
 pub(crate) fn observed_weight_dispatch(
     family: WeightFamily,
-    link: WeightLink,
     y: f64,
     mu: f64,
     one_minus_mu: f64,
@@ -1091,21 +1026,12 @@ pub(crate) fn observed_weight_dispatch(
     jet: MixtureInverseLinkJet,
     h4: f64,
 ) -> (f64, f64, f64) {
-    match (family, link) {
+    match family {
         // The Beta family is logit-only (the gate and the deviance row both
         // enforce it), and its likelihood is not the quasi-likelihood the
         // generic variance tower below would evaluate.
-        (WeightFamily::Beta { phi: precision }, _) => {
+        WeightFamily::Beta { phi: precision } => {
             observed_weight_beta_logit(y, mu, one_minus_mu, precision, prior_weight, jet, h4)
-        }
-        (WeightFamily::Gamma, WeightLink::Log) => {
-            observed_weight_gamma_log(y, mu, phi, prior_weight)
-        }
-        (WeightFamily::NegativeBinomial { theta }, WeightLink::Log) => {
-            observed_weight_negative_binomial_log(y, mu, theta, prior_weight)
-        }
-        (WeightFamily::Tweedie { p }, WeightLink::Log) => {
-            observed_weight_tweedie_log(y, mu, p, phi, prior_weight)
         }
         _ => {
             // Generic noncanonical path via the full variance-function jet.

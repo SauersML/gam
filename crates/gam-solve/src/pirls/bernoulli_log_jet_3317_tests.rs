@@ -274,7 +274,6 @@ fn observed_information_matches_the_ratio_tower_3317() {
                     variance_jet_for_weight_family(WeightFamily::Binomial, jet.mu, one_minus_mu);
                 let (w, c, d) = observed_weight_dispatch(
                     WeightFamily::Binomial,
-                    WeightLink::Other,
                     y,
                     jet.mu,
                     one_minus_mu,
