@@ -293,7 +293,7 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
             },
         ) => col_a == col_b && bspline_nests(a, b),
         (B::FactorSmooth { spec: a }, B::FactorSmooth { spec: b }) => {
-            a.continuous_cols == b.continuous_cols
+            a.feature_col == b.feature_col
                 && a.group_col == b.group_col
                 && std::mem::discriminant(&a.flavour) == std::mem::discriminant(&b.flavour)
                 && bspline_nests(&a.marginal, &b.marginal)
@@ -416,9 +416,7 @@ pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolut
             _ => None,
         },
         B::FactorSmooth { spec }
-            if spec.adaptive
-                && spec.continuous_cols.len() == 1
-                && !matches!(spec.flavour, FactorSmoothFlavour::Re) =>
+            if spec.adaptive && !matches!(spec.flavour, FactorSmoothFlavour::Re) =>
         {
             match &spec.marginal.knotspec {
                 BSplineKnotSpec::Generate {
@@ -557,7 +555,7 @@ pub fn starting_resolution(
         }
         (AdaptiveResolution::InternalKnots(_), B::FactorSmooth { spec }) => {
             AdaptiveResolution::InternalKnots(factor_smooth_pilot_internal_knots(
-                column(data, spec.continuous_cols[0])?,
+                column(data, spec.feature_col)?,
                 column(data, spec.group_col)?,
                 spec.marginal.degree,
                 spec.marginal.penalty_order,
@@ -702,7 +700,7 @@ pub fn adaptive_resolution_support(
             // The groups share one marginal basis, so its identifiable span is
             // the pooled covariate's; each group's curve is penalized toward
             // the shared fit, never identified by its own rows alone.
-            let u = distinct_finite(column(data, spec.continuous_cols[0])?);
+            let u = distinct_finite(column(data, spec.feature_col)?);
             Some(AdaptiveResolution::InternalKnots(
                 u.saturating_sub(spec.marginal.degree + 1),
             ))

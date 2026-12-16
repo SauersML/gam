@@ -752,7 +752,7 @@ mod tests {
                 "s(x, g, bs=sz)",
                 SmoothBasisSpec::FactorSmooth {
                     spec: FactorSmoothSpec {
-                        continuous_cols: vec![0],
+                        feature_col: 0,
                         group_col: 1,
                         marginal: marginal(),
                         flavour: FactorSmoothFlavour::Sz,

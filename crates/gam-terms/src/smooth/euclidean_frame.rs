@@ -114,7 +114,7 @@ mod tests {
     fn factor_smooth(flavour: FactorSmoothFlavour, scale: f64) -> SmoothBasisSpec {
         SmoothBasisSpec::FactorSmooth {
             spec: FactorSmoothSpec {
-                continuous_cols: vec![0],
+                feature_col: 0,
                 group_col: 1,
                 marginal: open_marginal(scale),
                 flavour,

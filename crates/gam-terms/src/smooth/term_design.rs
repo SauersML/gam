@@ -2211,7 +2211,7 @@ fn map_identifiability_transform(
             identifiability_transform: chart(identifiability_transform.as_ref())?,
         }),
         BasisMetadata::FactorSmooth {
-            continuous_cols,
+            feature_col,
             group_col,
             knots,
             degree,
@@ -2226,7 +2226,7 @@ fn map_identifiability_transform(
                 );
             }
             Ok(BasisMetadata::FactorSmooth {
-                continuous_cols: continuous_cols.clone(),
+                feature_col: *feature_col,
                 group_col: *group_col,
                 knots: knots.clone(),
                 degree: *degree,

@@ -926,7 +926,7 @@ fn push_factor_level_slope_terms(
             name: format!("level_slopes({},{})", header(axis), header(by_col)),
             basis: SmoothBasisSpec::FactorSmooth {
                 spec: FactorSmoothSpec {
-                    continuous_cols: vec![axis],
+                    feature_col: axis,
                     group_col: by_col,
                     marginal: BSplineBasisSpec {
                         degree: 1,

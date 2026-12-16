@@ -1630,7 +1630,7 @@ pub enum BasisMetadata {
     /// The marginal B-spline and the levels of a factor smooth
     /// (`s(x, g, bs="fs"|"sz"|"re")`).
     FactorSmooth {
-        continuous_cols: Vec<usize>,
+        feature_col: usize,
         group_col: usize,
         knots: Array1<f64>,
         degree: usize,

@@ -1073,7 +1073,7 @@ mod factor_smooth_null_component_tests {
 
     fn build(flavour: FactorSmoothFlavour, n_levels: usize) -> LocalSmoothTermBuild {
         let spec = FactorSmoothSpec {
-            continuous_cols: vec![0],
+            feature_col: 0,
             group_col: 1,
             marginal: marginal(),
             flavour,
@@ -1323,7 +1323,7 @@ mod factor_smooth_heldout_group_tests {
             name: "fs_heldout".to_string(),
             basis: SmoothBasisSpec::FactorSmooth {
                 spec: FactorSmoothSpec {
-                    continuous_cols: vec![0],
+                    feature_col: 0,
                     group_col: 1,
                     marginal: pinned_marginal(),
                     flavour,
@@ -1520,7 +1520,7 @@ mod frozen_factor_level_collection_tests {
             },
             inner: Box::new(SmoothBasisSpec::FactorSmooth {
                 spec: FactorSmoothSpec {
-                    continuous_cols: vec![8],
+                    feature_col: 8,
                     group_col: 3,
                     marginal: marginal(),
                     flavour: FactorSmoothFlavour::Sz,

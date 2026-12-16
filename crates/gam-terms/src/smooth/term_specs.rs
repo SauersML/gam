@@ -313,7 +313,7 @@ impl SmoothBasisSpec {
     pub fn structural_feature_cols(&self) -> Vec<usize> {
         match self {
             Self::ByVariable { inner, .. } => inner.structural_feature_cols(),
-            Self::FactorSmooth { spec } => spec.continuous_cols.clone(),
+            Self::FactorSmooth { spec } => vec![spec.feature_col],
             Self::BSpline1D { feature_col, .. } => vec![*feature_col],
             Self::ThinPlate { feature_cols, .. }
             | Self::Sphere { feature_cols, .. }
@@ -349,7 +349,7 @@ impl ByVariableSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorSmoothSpec {
-    pub continuous_cols: Vec<usize>,
+    pub feature_col: usize,
     pub group_col: usize,
     pub marginal: BSplineBasisSpec,
     pub flavour: FactorSmoothFlavour,
@@ -1428,9 +1428,7 @@ where
             *feature_col = remap(*feature_col)?;
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            for fc in spec.continuous_cols.iter_mut() {
-                *fc = remap(*fc)?;
-            }
+            spec.feature_col = remap(spec.feature_col)?;
             spec.group_col = remap(spec.group_col)?;
         }
         SmoothBasisSpec::ThinPlate { feature_cols, .. }
@@ -6575,14 +6573,7 @@ pub(crate) fn build_factor_smooth(
     realize_penalties: bool,
 ) -> Result<LocalSmoothTermBuild, BasisError> {
     use FactorSmoothFlavour::{Fs, LevelSlopes, Re, Sz};
-    let &[feature_col] = spec.continuous_cols.as_slice() else {
-        crate::bail_invalid_basis!(
-            "factor smooth term '{}' currently supports exactly one continuous covariate; found {}",
-            term_name,
-            spec.continuous_cols.len()
-        );
-    };
-    let group_col = spec.group_col;
+    let FactorSmoothSpec { feature_col, group_col, .. } = *spec;
     if feature_col >= data.ncols() || group_col >= data.ncols() {
         crate::bail_dim_basis!(
             "factor smooth term '{}' references columns ({}, {}) out of bounds for {} columns",
@@ -6642,7 +6633,7 @@ pub(crate) fn build_factor_smooth(
         );
     };
     let metadata = BasisMetadata::FactorSmooth {
-        continuous_cols: spec.continuous_cols.clone(),
+        feature_col,
         group_col,
         knots: knots.clone(),
         degree: degree.unwrap_or(spec.marginal.degree),

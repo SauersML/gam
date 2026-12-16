@@ -3062,11 +3062,7 @@ fn collect_smooth_extrapolation_axes(
         // Factor-smooth: the continuous marginal axes are B-splines that
         // linear-extend; the group column is categorical and is left to the
         // random-effect / level-lookup machinery.
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            for &c in &spec.continuous_cols {
-                push(c, out);
-            }
-        }
+        SmoothBasisSpec::FactorSmooth { spec } => push(spec.feature_col, out),
         // Wrappers delegate to the inner smooth they modulate / replicate.
         SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_smooth_extrapolation_axes(inner, n_training_headers, out)

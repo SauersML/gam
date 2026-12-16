@@ -129,7 +129,7 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 name: "factor_smooth".to_string(),
                 basis: SmoothBasisSpec::FactorSmooth {
                     spec: FactorSmoothSpec {
-                        continuous_cols: vec![8],
+                        feature_col: 8,
                         group_col: 9,
                         marginal: match remap_test_bspline(0) {
                             SmoothBasisSpec::BSpline1D { spec, .. } => spec,
@@ -195,7 +195,7 @@ fn collect_feature_columns(spec: &TermCollectionSpec) -> Vec<usize> {
             }
             SmoothBasisSpec::BSpline1D { feature_col, .. } => out.push(*feature_col),
             SmoothBasisSpec::FactorSmooth { spec } => {
-                out.extend(spec.continuous_cols.iter().copied());
+                out.push(spec.feature_col);
                 out.push(spec.group_col);
             }
             SmoothBasisSpec::ThinPlate { feature_cols, .. }

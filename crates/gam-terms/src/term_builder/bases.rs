@@ -301,7 +301,7 @@ impl Smooth<'_> {
         )?;
         Ok(SmoothBasisSpec::FactorSmooth {
             spec: FactorSmoothSpec {
-                continuous_cols: vec![col],
+                feature_col: col,
                 group_col,
                 marginal: BSplineBasisSpec {
                     degree: size.degree,
