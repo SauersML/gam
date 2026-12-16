@@ -1300,7 +1300,6 @@ where
 /// * the target is Weibull;
 /// * the offset is the log-cumulative-hazard channel (not the probit channel
 ///   `−Φ⁻¹(exp(−H₀))`, which is nonlinear in `log t`);
-/// * there is no time wiggle (a wiggle composes with the target);
 /// * the time basis is the structural I-spline, and its single penalty keeps
 ///   the affine null direction;
 /// * the location carries an unpenalized constant.
@@ -1312,12 +1311,10 @@ pub fn weibull_scaffold_direct_sum(
     cfg: &SurvivalBaselineConfig,
     time_build: &SurvivalTimeBuildOutput,
     log_cumulative_hazard_channel: bool,
-    has_timewiggle: bool,
     location_level: gam_terms::smooth::ModelLevel,
 ) -> Option<SurvivalBaselineConfig> {
     let aliased = cfg.target == SurvivalBaselineTarget::Weibull
         && log_cumulative_hazard_channel
-        && !has_timewiggle
         && survival_basis_supports_structural_monotonicity(&time_build.basisname)
         && time_build.nullspace_dims == [1]
         && location_level == gam_terms::smooth::ModelLevel::Intercept;

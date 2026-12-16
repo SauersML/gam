@@ -382,13 +382,6 @@ pub fn predict_latent_window_survival(
             ),
         });
     }
-    if model.has_baseline_time_wiggle() {
-        return Err(SurvivalPredictError::IncompatibleSchema {
-            reason:
-                "saved latent survival/binary model contains forbidden baseline timewiggle metadata"
-                    .to_string(),
-        });
-    }
 
     let n = data.nrows();
     if primary_offset.len() != n || noise_offset.len() != n {
@@ -707,21 +700,15 @@ fn saved_model_with_survival_coefficients(
         | SavedModel::TransformationNormal { payload } => payload,
     };
 
-    let (beta_time, beta_time_blocks) = {
+    let beta_time = {
         let fit = payload.fit_result.as_mut().ok_or_else(|| {
             SurvivalPredictError::MissingFitMetadata {
                 reason: "saved survival model is missing canonical fit_result".to_string(),
             }
         })?;
         assign_survival_fit_coefficients(fit, coefficients)?;
-        (
-            fit.block_by_role(BlockRole::Time)
-                .map(|block| block.beta.to_vec()),
-            fit.blocks
-                .iter()
-                .map(|block| block.beta.to_vec())
-                .collect::<Vec<_>>(),
-        )
+        fit.block_by_role(BlockRole::Time)
+            .map(|block| block.beta.to_vec())
     };
 
     if let (Some(saved), Some(time_beta)) = (
@@ -738,29 +725,6 @@ fn saved_model_with_survival_coefficients(
             });
         }
         *saved = time_beta[time_beta.len() - saved.len()..].to_vec();
-    }
-    if let Some(saved_by_cause) = payload.beta_baseline_timewiggle_by_cause.as_mut() {
-        if saved_by_cause.len() != beta_time_blocks.len() {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "saved cause-specific timewiggles have {} blocks, but the fit has {} cause blocks",
-                    saved_by_cause.len(),
-                    beta_time_blocks.len()
-                ),
-            });
-        }
-        for (saved, block) in saved_by_cause.iter_mut().zip(&beta_time_blocks) {
-            if saved.len() > block.len() {
-                return Err(SurvivalPredictError::IncompatibleSchema {
-                    reason: format!(
-                        "saved cause-specific timewiggle has {} coefficients, but its endpoint block has {}",
-                        saved.len(),
-                        block.len()
-                    ),
-                });
-            }
-            *saved = block[block.len() - saved.len()..].to_vec();
-        }
     }
     Ok(draw_model)
 }
@@ -925,8 +889,8 @@ where
 ///
 /// Only the transformation (Royston-Parmar) family carries a *coordinate* cone:
 /// the fit realizes structural monotonicity as a per-coordinate lower-bound box
-/// `lb[j] = 0` over the leading `p_time_base + p_timewiggle` columns of every
-/// cause block (`fit_survival_transformation_model` /
+/// `lb[j] = 0` over the leading time-basis columns of every cause block
+/// (`fit_survival_transformation_model` /
 /// `fit_cause_specific_survival_transformation_custom`). Weibull carries a
 /// parametric `log t` baseline with no structural cone; marginal-slope enforces
 /// monotonicity with row-wise (not coordinate) constraints; location-scale and
@@ -940,60 +904,24 @@ fn survival_posterior_cone_coordinates(
         return Ok(Vec::new());
     }
     // Baseline I-spline width (time-independent: it is fixed by the saved knots
-    // / kept columns, not the evaluation times). The timewiggle arm saves the
-    // base basis as `None`, in which case the whole learned time block is the
-    // monotone wiggle tail counted separately below.
+    // / kept columns, not the evaluation times).
     let time_cfg = load_survival_time_basis_config_from_model(model)
         .map_err(|err| SurvivalPredictError::MissingFitMetadata {
             reason: err.to_string(),
         })?;
-    let p_time_base = if matches!(
-        time_cfg,
-        crate::survival::construction::SurvivalTimeBasisConfig::None
-    ) {
-        0
-    } else {
-        let dummy = Array1::from_elem(1, 1.0_f64);
-        build_survival_time_basis(&dummy, &dummy, time_cfg, None)
-            .map_err(|reason| SurvivalPredictError::MissingFitMetadata { reason })?
-            .x_exit_time
-            .ncols()
-    };
+    let dummy = Array1::from_elem(1, 1.0_f64);
+    let p_time = build_survival_time_basis(&dummy, &dummy, time_cfg, None)
+        .map_err(|reason| SurvivalPredictError::MissingFitMetadata { reason })?
+        .x_exit_time
+        .ncols();
 
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let cause_count = model
-        .survival_cause_count
-        .unwrap_or(fit.blocks.len())
-        .max(1);
-    // Per-cause monotone timewiggle width (0 when the model carries none). The
-    // cone spans the leading `p_time_base + p_timewiggle` coefficients of each
-    // cause block — exactly the structural columns the fit lower-bounds at 0.
-    let per_cause_wiggle: Vec<usize> = if cause_count > 1 {
-        saved_cause_specific_timewiggles(model, &fit, cause_count)?
-            .iter()
-            .map(|w| w.as_ref().map_or(0, |runtime| runtime.beta.len()))
-            .collect()
-    } else {
-        vec![
-            model
-                .saved_baseline_time_wiggle()
-                .map_err(|err| SurvivalPredictError::MissingFitMetadata {
-                    reason: err.to_string(),
-                })?
-                .map_or(0, |runtime| runtime.beta.len()),
-        ]
-    };
-
     let mut cone = Vec::new();
     let mut cursor = 0usize;
-    for (cause, block) in fit.blocks.iter().enumerate() {
+    for block in &fit.blocks {
         let block_len = block.beta.len();
-        let width = (p_time_base + per_cause_wiggle.get(cause).copied().unwrap_or(0)).min(block_len);
-        for j in cursor..cursor + width {
-            if j < active_len {
-                cone.push(j);
-            }
-        }
+        let end = cursor + p_time.min(block_len);
+        cone.extend((cursor..end).filter(|&j| j < active_len));
         cursor += block_len;
     }
     Ok(cone)
@@ -3255,8 +3183,8 @@ fn predict_survival_surfaces(
         time_build.knots.as_ref(),
         time_build.keep_cols.as_ref(),
     )?;
-    // Single-cause Weibull without a learned baseline timewiggle carries its
-    // ENTIRE log-cumulative-hazard baseline in the fitted `[1, log t]` linear
+    // Single-cause Weibull carries its ENTIRE log-cumulative-hazard baseline
+    // in the fitted `[1, log t]` linear
     // time-basis coefficients, not in a parametric offset. The fit centers that
     // basis at the survival time anchor (`center_survival_time_designs_at_anchor`
     // in the workflow), which zeroes the constant column so `beta[0]` is
@@ -3268,11 +3196,8 @@ fn predict_survival_surfaces(
     // against the UN-centered basis, collapses the survival surface to the
     // degenerate `S(t) == 1` (issue #897). Mirror the fit here: center the basis
     // at the anchor and carry a zero baseline offset, so predict reproduces the
-    // fitted `beta[1] * (log t - log anchor)`. Weibull-WITH-timewiggle is a
-    // different regime (the parametric offset is the baseline and beta carries
-    // only the wiggle deviation), so it is excluded.
-    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle();
+    // fitted `beta[1] * (log t - log anchor)`.
+    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull;
     // The FIT centers the time design at the anchor UNCONDITIONALLY — every
     // front end routes through `center_survival_time_designs_at_anchor`
     // immediately after building the basis, for every likelihood mode
@@ -3849,15 +3774,14 @@ fn predict_competing_risks_coefficient_law(
         time_build.keep_cols.as_ref(),
     )?;
     // See the single-cause `predict_survival` note: per-cause Weibull baselines
-    // (no learned timewiggle) live in the anchor-centered linear time-basis
+    // live in the anchor-centered linear time-basis
     // coefficients, so prediction must center the basis at the saved anchor and
     // carry a zero parametric baseline offset rather than re-adding the saved
     // (reporting-only) `Weibull` target as an offset (issues #897 / #689 / #690).
     // The ambient `time_build` is consumed only for the structural-basis check;
     // the per-(cause, row) loop rebuilds and centers its own `row_time`, so the
     // anchor row is all that needs threading through.
-    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle();
+    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull;
     // Unconditional, for the reason given at the single-cause site: the fit
     // centers every time design at the anchor, so the saved coefficients are
     // the centered ones and a per-cause Royston-Parmar baseline predicted
@@ -3874,8 +3798,7 @@ fn predict_competing_risks_coefficient_law(
     } else {
         None
     };
-    if saved_likelihood_mode != SurvivalLikelihoodMode::Weibull && !model.has_baseline_time_wiggle()
-    {
+    if saved_likelihood_mode != SurvivalLikelihoodMode::Weibull {
         require_structural_survival_time_basis(
             &time_build.basisname,
             "saved competing-risks survival prediction",
@@ -3976,7 +3899,6 @@ fn predict_competing_risks_coefficient_law(
         refined_times.len()
     };
 
-    let saved_timewiggle_by_cause = saved_cause_specific_timewiggles(model, &fit, cause_count)?;
     let cov_rows = (0..n)
         .map(|i| design_row_owned(&cov_design.design, i, "competing-risks covariate row"))
         .collect::<Result<Vec<_>, _>>()?;
@@ -4024,7 +3946,6 @@ fn predict_competing_risks_coefficient_law(
             let cause = flat / n;
             let i = flat % n;
             let block = &fit.blocks[cause];
-            let timewiggle = saved_timewiggle_by_cause[cause].as_ref();
             let evaluate_at = |t_query: f64| -> Result<RpRowEvaluation, SurvivalPredictError> {
                 let t_entry = age_entry[i].min(t_query);
                 let single_entry = Array1::from_elem(1, t_entry);
@@ -4052,7 +3973,6 @@ fn predict_competing_risks_coefficient_law(
                 };
                 evaluate_rp_row_with_beta(
                     &block.beta,
-                    timewiggle,
                     &row_time,
                     &cov_rows[i],
                     r_eta_exit,
@@ -4252,74 +4172,6 @@ fn predict_competing_risks_coefficient_law(
         eta_se: None,
         bands: None,
     })
-}
-
-fn saved_cause_specific_timewiggles(
-    model: &SavedModel,
-    fit: &UnifiedFitResult,
-    cause_count: usize,
-) -> Result<Vec<Option<SavedBaselineTimeWiggleRuntime>>, SurvivalPredictError> {
-    let has_metadata = model.baseline_timewiggle_knots.is_some()
-        || model.baseline_timewiggle_degree.is_some()
-        || model.baseline_timewiggle_penalty_orders.is_some()
-        || model.baseline_timewiggle_double_penalty.is_some()
-        || model.beta_baseline_timewiggle_by_cause.is_some();
-    if !has_metadata {
-        return Ok(vec![None; cause_count]);
-    }
-    let knots = model.baseline_timewiggle_knots.clone().ok_or_else(|| {
-        "joint cause-specific survival missing baseline_timewiggle_knots".to_string()
-    })?;
-    let degree = model.baseline_timewiggle_degree.ok_or_else(|| {
-        "joint cause-specific survival missing baseline_timewiggle_degree".to_string()
-    })?;
-    let penalty_orders = model
-        .baseline_timewiggle_penalty_orders
-        .clone()
-        .ok_or_else(|| {
-            "joint cause-specific survival missing baseline_timewiggle_penalty_orders".to_string()
-        })?;
-    let double_penalty = model.baseline_timewiggle_double_penalty.ok_or_else(|| {
-        "joint cause-specific survival missing baseline_timewiggle_double_penalty".to_string()
-    })?;
-    let by_cause = model
-        .beta_baseline_timewiggle_by_cause
-        .as_ref()
-        .ok_or_else(|| {
-            "joint cause-specific survival missing beta_baseline_timewiggle_by_cause".to_string()
-        })?;
-    if by_cause.len() != cause_count {
-        return Err(SurvivalPredictError::IncompatibleSchema {
-            reason: format!(
-                "joint cause-specific survival has {} timewiggle coefficient blocks, expected {cause_count}",
-                by_cause.len()
-            ),
-        });
-    }
-    for (cause, (block, beta_w)) in fit.blocks.iter().zip(by_cause).enumerate() {
-        if beta_w.len() > block.beta.len() {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "joint cause-specific survival cause {} timewiggle beta has length {}, but endpoint beta has {} coefficients",
-                    cause + 1,
-                    beta_w.len(),
-                    block.beta.len()
-                ),
-            });
-        }
-    }
-    Ok(by_cause
-        .iter()
-        .map(|beta| {
-            Some(SavedBaselineTimeWiggleRuntime {
-                knots: knots.clone(),
-                degree,
-                penalty_orders: penalty_orders.clone(),
-                double_penalty,
-                beta: beta.clone(),
-            })
-        })
-        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -5110,10 +4962,8 @@ fn evaluate_rp_row(
     primary_offset_row: f64,
 ) -> Result<(f64, f64, f64), SurvivalPredictError> {
     let fit_saved = fit_result_from_saved_model_for_prediction(model)?;
-    let saved_runtime = model.saved_prediction_runtime()?;
     evaluate_rp_row_with_beta(
         &fit_saved.beta,
-        saved_runtime.baseline_time_wiggle.as_ref(),
         row_time,
         cov_row,
         eta_time_offset_row,
@@ -5139,7 +4989,6 @@ type RpRowEvaluation = (f64, f64, f64, f64);
 /// decrease of `H` between two evaluations from a real one (#3529).
 fn evaluate_rp_row_with_beta(
     beta: &Array1<f64>,
-    saved_timewiggle: Option<&SavedBaselineTimeWiggleRuntime>,
     row_time: &SurvivalTimeBuildOutput,
     cov_row: &Array1<f64>,
     eta_time_offset_row: f64,
@@ -5147,9 +4996,8 @@ fn evaluate_rp_row_with_beta(
     primary_offset_row: f64,
 ) -> Result<RpRowEvaluation, SurvivalPredictError> {
     let p_time = row_time.x_exit_time.ncols();
-    let p_timewiggle = saved_timewiggle.map_or(0, |runtime| runtime.beta.len());
     let p_cov = cov_row.len();
-    let p = p_time + p_timewiggle + p_cov;
+    let p = p_time + p_cov;
     if beta.len() != p {
         let hint = stale_weibull_time_basis_hint(&row_time.basisname, beta.len() == p + 1);
         return Err(SurvivalPredictError::IncompatibleSchema {
@@ -5175,39 +5023,6 @@ fn evaluate_rp_row_with_beta(
             .dot(&beta.slice(s![..p_time]).to_owned())[0];
         eta_derivative += time_derivative_component;
     }
-    let mut wiggle_derivative_component = 0.0_f64;
-    if let Some(runtime) = saved_timewiggle {
-        let knots = Array1::from_vec(runtime.knots.clone());
-        let beta_w = beta.slice(s![p_time..p_time + p_timewiggle]).to_owned();
-        let eta_exit_row = Array1::from_elem(1, eta_time_offset_row);
-        let derivative_exit_row = Array1::from_elem(1, derivative_time_offset_row);
-        let exit_design = monotone_wiggle_basis_with_derivative_order(
-            eta_exit_row.view(),
-            &knots,
-            runtime.degree,
-            0,
-        )?;
-        if exit_design.ncols() != p_timewiggle {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "survival RP timewiggle design mismatch: rebuilt {} columns but runtime expects {}",
-                    exit_design.ncols(),
-                    p_timewiggle
-                ),
-            });
-        }
-        x_exit
-            .slice_mut(s![.., p_time..p_time + p_timewiggle])
-            .assign(&exit_design);
-        let derivative_design = build_survival_timewiggle_derivative_design(
-            &eta_exit_row,
-            &derivative_exit_row,
-            &knots,
-            runtime.degree,
-        )?;
-        wiggle_derivative_component = derivative_design.dot(&beta_w)[0];
-        eta_derivative += wiggle_derivative_component;
-    }
     // Cold-path diagnostic (fires only where the assembled log-cumulative-hazard
     // derivative is negative or non-finite, which a published surface refuses):
     // decompose `eta_t` into its additive components and report the
@@ -5221,16 +5036,12 @@ fn evaluate_rp_row_with_beta(
         let dmin = dtime.iter().copied().fold(f64::INFINITY, f64::min);
         let dmax = dtime.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         log::debug!(
-            "[rp-predict/eta_t-refusal] eta_t={eta_derivative:.12e} = offset({offset_derivative_component:.12e}) + time({time_derivative_component:.12e}) + wiggle({wiggle_derivative_component:.12e}); p_time={p_time} p_timewiggle={p_timewiggle} p_cov={p_cov} time_beta=[{beta_min:.6e},{beta_max:.6e}] x_derivative_time=[{dmin:.6e},{dmax:.6e}] has_wiggle={}",
-            saved_timewiggle.is_some(),
+            "[rp-predict/eta_t-refusal] eta_t={eta_derivative:.12e} = offset({offset_derivative_component:.12e}) + time({time_derivative_component:.12e}); p_time={p_time} p_cov={p_cov} time_beta=[{beta_min:.6e},{beta_max:.6e}] x_derivative_time=[{dmin:.6e},{dmax:.6e}]",
         );
     }
     if p_cov > 0 {
         x_exit
-            .slice_mut(s![
-                ..,
-                (p_time + p_timewiggle)..(p_time + p_timewiggle + p_cov)
-            ])
+            .slice_mut(s![.., p_time..])
             .row_mut(0)
             .assign(cov_row);
     }

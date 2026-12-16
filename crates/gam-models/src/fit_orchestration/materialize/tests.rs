@@ -2704,24 +2704,35 @@ fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
 }
 
 #[test]
-fn timewiggle_still_accepted_in_survival_formula() {
-    // Guard must not regress the legitimate survival path: a Surv(...)
-    // response still consumes timewiggle(...) without hitting the
-    // non-survival rejection. We assert it does not error with the
-    // non-survival "only supported in the main survival formula" message.
+fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     let data = load_survival_dataset();
-    let result = materialize(
-        "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
-        &data,
-        &FitConfig::default(),
-    );
-    if let Err(err) = result {
-        let msg = err.to_string();
+    let request = |likelihood: &str, noise: Option<&str>| {
+        let config = FitConfig {
+            survival_likelihood: Some(likelihood.to_string()),
+            baseline_target: "weibull".to_string(),
+            noise_formula: noise.map(str::to_string),
+            ..FitConfig::default()
+        };
+        materialize(
+            "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
+            &data,
+            &config,
+        )
+        .map(|model| matches!(model.request, FitRequest::SurvivalLocationScale(_)))
+        .map_err(|err| err.to_string())
+    };
+    for (likelihood, instead) in [
+        ("transformation", "already carries a penalized monotone spline"),
+        ("weibull", "use survival_likelihood='transformation'"),
+    ] {
+        let err = request(likelihood, None).expect_err("a term the fit cannot read is refused");
         assert!(
-            !(msg.contains("timewiggle(...)") && msg.contains("meaningless")),
-            "survival timewiggle wrongly rejected by the non-survival guard: {msg}"
+            err.contains(&format!("not defined for survival_likelihood='{likelihood}'"))
+                && err.contains(instead),
+            "{err}"
         );
     }
+    assert_eq!(request("location-scale", Some("1")), Ok(true));
 }
 
 // ---- #430 location-scale wiggle-pilot unification: parity tests ---------

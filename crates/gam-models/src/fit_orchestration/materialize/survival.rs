@@ -283,6 +283,30 @@ pub(crate) fn materialize_survival<'a>(
         }
         .into());
     }
+    if parsed.timewiggle.is_some()
+        && !matches!(
+            survival_mode,
+            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
+        )
+    {
+        let instead = match survival_mode {
+            SurvivalLikelihoodMode::Transformation => {
+                "; its baseline already carries a penalized monotone spline in time"
+            }
+            SurvivalLikelihoodMode::Weibull => {
+                "; for a baseline that departs from a Weibull use \
+                 survival_likelihood='transformation'"
+            }
+            _ => "",
+        };
+        return Err(WorkflowError::InvalidConfig {
+            reason: format!(
+                "timewiggle(...) is not defined for survival_likelihood='{}'{instead}",
+                config.resolved_survival_likelihood()
+            ),
+        }
+        .into());
+    }
     if matches!(
         survival_mode,
         SurvivalLikelihoodMode::Transformation
@@ -355,7 +379,6 @@ pub(crate) fn materialize_survival<'a>(
     }
     let effective_timewiggle = parsed.timewiggle.clone();
     let baseline_target_raw = match survival_mode {
-        SurvivalLikelihoodMode::Weibull if effective_timewiggle.is_some() => "weibull",
         SurvivalLikelihoodMode::Weibull => "linear",
         _ => &config.baseline_target,
     };
@@ -833,18 +856,6 @@ pub(crate) fn materialize_survival<'a>(
         }
         .into());
     }
-    if effective_timewiggle.is_some()
-        && matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-        )
-    {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "timewiggle is not implemented for latent survival/binary likelihoods"
-                .to_string(),
-        }
-        .into());
-    }
     let latent_loading = if matches!(
         survival_mode,
         SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
@@ -1224,9 +1235,7 @@ pub(crate) fn materialize_survival<'a>(
 
     let request = match survival_mode {
         SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {
-            let weibull_seed = if survival_mode == SurvivalLikelihoodMode::Weibull
-                && effective_timewiggle.is_none()
-            {
+            let weibull_seed = if survival_mode == SurvivalLikelihoodMode::Weibull {
                 let scale = config
                     .baseline_scale
                     .unwrap_or_else(|| positive_survival_time_seed(&age_exit));
@@ -1256,7 +1265,6 @@ pub(crate) fn materialize_survival<'a>(
                     likelihood_mode: survival_mode,
                     time_anchor,
                     time_build: time_build.clone(),
-                    timewiggle: effective_timewiggle.clone(),
                     weibull_seed,
                     penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
                 },
