@@ -214,11 +214,6 @@ name = "sae_decoder_refresh_scaling"
 path = "bench/cargo_benches/sae_decoder_refresh_scaling.rs"
 harness = false
 
-[[bench]]
-name = "joint_absolute_risk"
-path = "bench/cargo_benches/joint_absolute_risk.rs"
-harness = false
-
 [[example]]
 name = "arrow_schur_hill_climb"
 path = "examples/perf/arrow_schur_hill_climb.rs"
