@@ -1303,7 +1303,7 @@ fn cone_rejection_draws(
 /// Each published mean and standard deviation is the draws' within four Monte Carlo standard errors
 /// plus four of the replicate standard errors the rule certifies it to, a hundredth of the posterior
 /// standard deviation each. A functional without spread is reproduced exactly.
-fn assert_moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) {
+fn moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) -> Result<(), String> {
     let count = draws.len() as f64;
     for cell in 0..mean.len() {
         let mc_mean = draws.iter().map(|draw| draw[cell]).sum::<f64>() / count;
@@ -1313,21 +1313,30 @@ fn assert_moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) 
         let mc_variance = central(2);
         let mc_sd = mc_variance.sqrt();
         if draws.iter().all(|draw| draw[cell] == draws[0][cell]) {
-            assert_eq!((mean[cell], spread[cell]), (draws[0][cell], 0.0), "cell {cell}");
+            if (mean[cell], spread[cell]) != (draws[0][cell], 0.0) {
+                return Err(format!("cell {cell} is {} in every draw, not {}", draws[0][cell], mean[cell]));
+            }
             continue;
         }
-        assert!(
-            (mean[cell] - mc_mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * mc_sd,
-            "cell {cell}: mean {} against Monte Carlo {mc_mean} (sd {mc_sd})",
-            mean[cell]
-        );
+        // Each bound is asked to hold, so that a NaN is refused.
+        let mean_holds = (mean[cell] - mc_mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * mc_sd;
+        if !mean_holds {
+            return Err(format!(
+                "cell {cell}: mean {} against Monte Carlo {mc_mean} (sd {mc_sd})",
+                mean[cell]
+            ));
+        }
         let variance_error = 4.0 * ((central(4) - mc_variance.powi(2)).max(0.0) / count).sqrt();
-        assert!(
-            (spread[cell].powi(2) - mc_variance).abs() <= variance_error + 8.0e-2 * mc_variance,
-            "cell {cell}: standard deviation {} against Monte Carlo {mc_sd}",
-            spread[cell]
-        );
+        let spread_holds =
+            (spread[cell].powi(2) - mc_variance).abs() <= variance_error + 8.0e-2 * mc_variance;
+        if !spread_holds {
+            return Err(format!(
+                "cell {cell}: standard deviation {} against Monte Carlo {mc_sd}",
+                spread[cell]
+            ));
+        }
     }
+    Ok(())
 }
 
 /// gam#3038: a location-scale survival fit whose time channel sits against its cone publishes the
@@ -1386,11 +1395,12 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
     let survival_draws: Vec<Vec<f64>> =
         draws.iter().map(|draw| draw[..published.survival.len()].to_vec()).collect();
     let spread = published.survival_se.as_ref().expect("survival SE");
-    assert_moments_match_draws(
+    moments_match_draws(
         &survival_draws,
         &published.survival.iter().copied().collect::<Vec<_>>(),
         &spread.iter().copied().collect::<Vec<_>>(),
-    );
+    )
+    .expect("the published moments are those of the truncated law");
     // The published hazard is `E[f]/E[S]`, the hazard of the published survival.
     let count = draws.len() as f64;
     for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
@@ -1475,11 +1485,13 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         .into_iter()
         .collect()
     });
-    assert_moments_match_draws(
-        &draws,
-        &published.survival.iter().copied().collect::<Vec<_>>(),
-        &spread.iter().copied().collect::<Vec<_>>(),
-    );
+    let flat = |surface: &Array2<f64>| surface.iter().copied().collect::<Vec<_>>();
+    moments_match_draws(&draws, &flat(&published.survival), &flat(spread))
+        .expect("the published moments are those of the truncated law");
+    // What the replaced rule published: the plug-in, and a standard error near zero.
+    let plugin = published.survival_plugin.as_ref().expect("plug-in survival");
+    assert!(moments_match_draws(&draws, &flat(plugin), &flat(spread)).is_err());
+    assert!(moments_match_draws(&draws, &flat(&published.survival), &flat(&(spread * 1e-3))).is_err());
 
     // The smoothing-corrected law is the mixture whose moments the fit publishes under that name.
     let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
@@ -1641,7 +1653,8 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
         [&bands.cif_upper, &bands.hazard_upper, &bands.survival_upper],
         &bands.eta_upper,
     );
-    assert_moments_match_draws(&draws, &mean, &spread);
+    moments_match_draws(&draws, &mean, &spread)
+        .expect("the published moments are those of the truncated law");
     let count = draws.len() as f64;
     let tail = 0.5 * (1.0 - level);
     let tail_error = 4.0 * (tail * (1.0 - tail) / count).sqrt() + 4.0e-2 * tail.sqrt();
