@@ -17,6 +17,8 @@
 - **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
   the penalized negative log-likelihood, which does not compare models with different smoothing.
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+  The marginal likelihood needs a positive definite Hessian, so a fit without smoothing is now
+  refused when two of its columns repeat each other.
 
 - **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
   where survival is one. It used to read survival one all the way up to its first knot.
