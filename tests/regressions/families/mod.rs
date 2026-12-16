@@ -3,4 +3,4 @@ mod estimate_external_family_and_links;
 mod gamlss_binomial_location_scale_bug_hunt_3_of_3;
 mod iso_kappa_2d_binomial;
 mod poisson_observation_interval_below_support;
-mod sample_generative_polya_gamma;
+mod generative_round_trip;

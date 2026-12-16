@@ -31,13 +31,8 @@ fn cli_and_ffi_standard_fit_paths_are_identical_by_construction() {
         };
         let used = &request.options;
         assert_eq!(
-            (used.tol, used.max_iter, used.compute_inference, used.skip_rho_posterior_inference),
-            (
-                policy.tol,
-                policy.max_iter,
-                policy.compute_inference,
-                policy.skip_rho_posterior_inference
-            ),
+            (used.tol, used.max_iter, used.compute_inference),
+            (policy.tol, policy.max_iter, policy.compute_inference),
             "`{formula}` does not use the shared options"
         );
         let payload = fit_formula_to_payload(formula.clone(), &data, &config)

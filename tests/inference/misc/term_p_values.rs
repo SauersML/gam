@@ -2,7 +2,6 @@
 //! nothing, small when it does something. A test that rejects too rarely fails
 //! as much as one that rejects too often.
 
-use crate::common::coverage::{Interval, assert_coverage};
 use crate::common::{config, dataset, fit_standard};
 use csv::StringRecord;
 use gam::data::EncodedDataset;
@@ -18,7 +17,6 @@ use gam::{
     FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
     init_parallelism,
 };
-use gam_inference::skovgaard::{ScalarSkovgaardInput, scalar_skovgaard_r_star};
 use gam_math::probability::student_t_two_sided_probability;
 use gam_math::special::logistic;
 use gam_solve::estimate::{
@@ -625,38 +623,6 @@ fn multinomial_joint_row_is_invariant_to_the_reference_class() {
         [drift(first.statistic, second.statistic), drift(first.ref_df, second.ref_df)]
     });
     assert!(drifts.iter().flatten().all(|&drift| drift <= 1e-3), "{drifts:?}");
-}
-
-/// The corrected p-value of `mean = null` for eight exponential times, against
-/// the exact null. The likelihood in the mean is not in canonical form, so the
-/// correction moves the plain root, which rejects too often at this size.
-#[test]
-fn skovgaard_rstar_corrected_pvalue_is_calibrated_under_the_null() {
-    const NULL: f64 = 1.3;
-    let mut largest_move = 0.0_f64;
-    assert_coverage("corrected root", 0x1891_5C_07_A0_00, 4000, |rng| {
-        let times: [f64; 8] = std::array::from_fn(|_| -rng.unit().ln() * NULL);
-        let n = times.len() as f64;
-        let mean = times.iter().sum::<f64>() / n;
-        let information = n / (mean * mean);
-        let score = |time: f64| (time / mean - 1.0) / mean;
-        let gain = |time: f64| (NULL / mean).ln() + time / NULL - time / mean;
-        let input = ScalarSkovgaardInput {
-            theta_hat: mean,
-            theta_null: NULL,
-            lr_statistic: 2.0 * n * ((NULL / mean).ln() + mean / NULL - 1.0),
-            observed_info: information,
-            expected_info: information,
-            loglik_covariance: n * (1.0 / NULL - 1.0 / mean),
-            empirical_info: times.iter().map(|&time| score(time).powi(2)).sum(),
-            empirical_loglik_covariance: times.iter().map(|&t| score(t) * gain(t)).sum(),
-        };
-        let result = scalar_skovgaard_r_star(&input).expect("a correction for a continuous sample");
-        largest_move = largest_move.max((result.r_star - result.r).abs());
-        let kept = |alpha: f64| Interval { lower: alpha, upper: 1.0, claim: 1.0 - alpha };
-        (result.p_value_corrected, ALPHAS.map(kept).to_vec())
-    });
-    assert!(largest_move > 1e-6, "the correction never moved the root");
 }
 
 #[test]

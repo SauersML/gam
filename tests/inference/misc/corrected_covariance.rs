@@ -117,7 +117,6 @@ fn an_exact_response_has_a_covariance_2490() {
     let y = x.dot(&array![0.8, -1.1, 0.55]);
     let penalty = BlockwisePenalty::new(0..3, Array2::from_diag(&array![0.0, 0.0, 1.0]));
     let options = FitOptions {
-        skip_rho_posterior_inference: true,
         max_iter: 80,
         tol: 1e-8,
         nullspace_dims: vec![2],

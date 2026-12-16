@@ -589,8 +589,8 @@ def test_predict_point_estimate_is_invariant_to_interval_request() -> None:
     it is the posterior mean ``E[g⁻¹(Xβ)]`` (matching the ``gam predict`` CLI
     default), not the plug-in mode ``g⁻¹(Xβ̂)``. The binomial/logit case below
     additionally asserts the reported mean really is that integrated posterior
-    mean — it differs from the naive ``sigmoid(linear_predictor)`` and is pulled
-    toward 0.5 by Jensen's inequality.
+    mean: it differs from the naive ``sigmoid(linear_predictor)``, and over the
+    training rows it adds up to the events.
     """
     rng = np.random.default_rng(11)
     n = 2000
@@ -666,19 +666,18 @@ def test_predict_point_estimate_is_invariant_to_interval_request() -> None:
         # SPEC: the default point estimate is the posterior mean, not the
         # plug-in mode. For the logit link this is observable: the reported
         # ``mean`` is the coefficient-uncertainty-integrated ``E[sigmoid(η)]``,
-        # which differs from the naive plug-in ``sigmoid(η̂)`` (bit-identical to
-        # what the old plug-in path emitted) and is shrunk toward 0.5 by
-        # Jensen's inequality on the sigmoid.
+        # which differs from the naive plug-in ``sigmoid(η̂)``. Averaging bends
+        # the curve toward 0.5, and the posterior is centred where that cancels
+        # over the data. Averaged around ``η̂`` instead, every probability was
+        # closer to 0.5 than the plug-in and the total was off.
         if name == "binomial":
             plugin_prob = 1.0 / (1.0 + np.exp(-plain_lp))
             assert not np.allclose(plain, plugin_prob, atol=1e-6), (
                 "binomial default predict must be the posterior mean "
                 "E[sigmoid(η)], not the plug-in sigmoid(η̂)"
             )
-            assert np.all(np.abs(plain - 0.5) <= np.abs(plugin_prob - 0.5) + 1e-9), (
-                "posterior-mean probabilities must be pulled toward 0.5 "
-                "relative to the plug-in"
-            )
+            fitted = np.asarray(model.predict(df), dtype=float)
+            np.testing.assert_allclose(fitted.sum(), y_bin.sum(), rtol=1e-3)
 
         # On identity-link Gaussian, the (now un-shifted) plug-in estimate is
         # the one that tracks the truth; a recentred estimate measurably
@@ -826,6 +825,23 @@ def test_transformation_normal_predicts_without_raw_pgs(
     cond_mean = np.asarray(model.predict(covariate_only), dtype=float)
     assert cond_mean.shape == (len(df),)
     assert np.all(np.isfinite(cond_mean))
+
+
+def test_transformation_normal_returns_its_observation_interval() -> None:
+    """The documented call: the quantiles of a fresh response beside the posterior mean."""
+    _require_extension()
+    y = np.exp(np.random.default_rng(0).standard_normal(256))
+    model = gamfit.fit({"y": y}, "y ~ 1", transformation_normal=True)
+
+    point = np.asarray(model.predict({"y": y[:3]}), dtype=float)
+    band = model.predict(
+        {"y": y[:3]}, interval=0.95, observation_interval=True, return_type="dict"
+    )
+
+    np.testing.assert_array_equal(band["mean"], point)
+    assert np.all(np.asarray(band["observation_lower"], dtype=float) < point)
+    assert np.all(point < np.asarray(band["observation_upper"], dtype=float))
+    assert "std_error" not in band and "mean_lower" not in band
 
 
 def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(

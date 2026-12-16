@@ -107,9 +107,9 @@ static MATRIXMULTIPLY_CONFINED: AtomicBool = AtomicBool::new(false);
 /// Keep every `matrixmultiply` product on the thread that issues it.
 ///
 /// ndarray's dense products (`.dot`, `general_mat_mul`) run through
-/// `matrixmultiply`, and the dependency graph builds it with its `threading`
-/// feature: burn's ndarray backend enables it, and burn comes in through
-/// general-mcmc. With that feature the first product large enough to split
+/// `matrixmultiply`. Any crate in the dependency graph can turn on its
+/// `threading` feature for all of them, and the workspace's own test builds have
+/// it on. With that feature the first product large enough to split
 /// starts a private tree of up to three threads, sized from the physical core
 /// count or `MATMUL_NUM_THREADS`, outside the process pool. Those threads are
 /// the hazard the pool exists to remove: a forked child inherits the tree but

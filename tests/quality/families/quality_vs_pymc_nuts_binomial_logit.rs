@@ -227,7 +227,6 @@ fn gam_nuts_binomial_logit_recovers_truth_and_is_calibrated() {
     let nuts_cfg = NutsConfig {
         n_samples: 1500,
         seed: 42,
-        ..NutsConfig::for_dimension(p)
     };
     let nuts = sample_saved_model(
         &model,
@@ -633,7 +632,6 @@ fn gam_nuts_binomial_logit_recovers_truth_and_is_calibrated_on_real_data() {
     let nuts_cfg = NutsConfig {
         n_samples: REAL_DATA_POSTERIOR_SAMPLES,
         seed: 42,
-        ..NutsConfig::for_dimension(p)
     };
     let nuts = sample_saved_model(
         &model,

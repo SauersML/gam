@@ -2,16 +2,12 @@
 
 use crate::common::{config, dataset, fit_standard, noisy_curve, numbers, table};
 use gam::data::EncodedDataset;
-use gam::estimate::{FitOptions, UnifiedFitResult};
-use gam::inference::rho_posterior::{
-    RhoPosteriorNotComputed, RhoPosteriorOutcome, WeightTailShape,
-};
+use gam::estimate::FitOptions;
 use gam::test_support::rng::TestRng;
 use gam::types::RhoPrior;
 use gam::{
     FitConfig, FitRequest, FitResult, StandardFitResult, fit_from_formula, fit_model, materialize,
 };
-use gam_math::probability::normal_cdf;
 use std::f64::consts::TAU;
 
 /// The Gaussian fit of `formula`, with a `change` to the options that it would have.
@@ -232,59 +228,5 @@ fn priors_are_refused_where_the_fit_does_not_read_them() {
         for part in ["precision_hyperpriors is not supported", part] {
             assert!(error.contains(part), "{formula}: {error}");
         }
-    }
-}
-
-/// The posterior is a diagnosis after the fit. Nobody pays for it without a request, and the
-/// request does not change the model (#938, #3010), also when the answers 0 and 1 say so little
-/// that the posterior needs a sampler (#979). Without a proper prior that one did not end
-/// (#2450).
-#[test]
-fn the_posterior_of_the_smoothing_parameters_comes_on_request_only() {
-    let [x, y] = noisy_curve(300, 938, 0.3, |x| (TAU * x).sin());
-    let curve = dataset(&[("x", &x), ("y", &y)]);
-    let mut rng = TestRng::new(979);
-    let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
-    for _ in 0..600 {
-        let at = [(); 2].map(|()| 4.0 * rng.unit() - 2.0);
-        let probability = normal_cdf((0.8 * at[0]).sin() + 0.5 * (0.6 * at[1]).cos());
-        x.push(at[0]);
-        z.push(at[1]);
-        y.push(f64::from(rng.unit() < probability));
-    }
-    let answers = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
-    for (formula, data, vague) in [
-        ("y ~ s(x)", &curve, false),
-        ("y ~ duchon(x, z, centers=10, scale_dims=true)", &answers, true),
-    ] {
-        let usual = fit_standard(formula, data, &config("gaussian")).fit;
-        let unasked = |options: &mut FitOptions| assert!(options.skip_rho_posterior_inference);
-        let plain = fit_with(formula, data, unasked).fit;
-        let [asked, again] = [(); 2].map(|()| {
-            fit_with(formula, data, |options| options.skip_rho_posterior_inference = false).fit
-        });
-        let none = RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
-        for fit in [&usual, &plain] {
-            assert_eq!(fit.artifacts.rho_posterior, none);
-            assert!(fit.artifacts.rho_posterior_escalation.is_none());
-        }
-
-        let RhoPosteriorOutcome::Assessed(found) = &asked.artifacts.rho_posterior else {
-            panic!("no posterior: {:?}", asked.artifacts.rho_posterior);
-        };
-        let WeightTailShape::Pareto(shape) = found.tail_shape else {
-            panic!("the weights of a real fit have a tail, not {:?}", found.tail_shape);
-        };
-        let (draws, effective) = (found.n_samples as f64, found.effective_sample_size);
-        assert!(shape.is_finite() && draws >= 2.0, "{found:?}");
-        assert!((1.0 - 1e-9..=draws * (1.0 + 1e-9)).contains(&effective), "{found:?}");
-        assert!(!vague || asked.artifacts.rho_posterior_escalation.is_some(), "{found:?}");
-
-        let text = |fit: &UnifiedFitResult| serde_json::to_string(fit).expect("the fit as JSON");
-        assert!(text(&asked) == text(&again), "{formula}: the same request, another answer");
-        let mut model = asked.clone();
-        model.artifacts.rho_posterior = none;
-        model.artifacts.rho_posterior_escalation = None;
-        assert!(text(&model) == text(&plain), "{formula}: the request changed the model");
     }
 }

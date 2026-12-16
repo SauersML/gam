@@ -184,7 +184,6 @@ fn production_probit_gradient_at_rho_six(oracle: &ProbitOracle) -> f64 {
             InverseLink::Standard(StandardLink::Probit),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 400,
         tol: 1.0e-12,
         nullspace_dims: vec![1],

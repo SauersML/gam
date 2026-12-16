@@ -49,7 +49,6 @@ fn options(family: LikelihoodSpec, nullspace_dims: Vec<usize>) -> ExternalOptimO
         optimize_sas: false,
         family,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 600,
         tol: 1e-12,
         nullspace_dims,
@@ -210,7 +209,6 @@ impl Problem {
     pub(crate) fn fit_from(&self, start: f64) -> Optimum {
         let options = ExternalOptimOptions {
             compute_inference: false,
-            skip_rho_posterior_inference: true,
             tol: 1e-8,
             ..self.options.clone()
         };
