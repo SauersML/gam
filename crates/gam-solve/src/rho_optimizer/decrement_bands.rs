@@ -344,7 +344,10 @@ pub(crate) struct ObjectiveBand {
     pub(crate) channels: f64,
     /// `½·δ_logdet`, the inner factor's forward error in the `½·log|H_β|` channel.
     pub(crate) factor: f64,
-    /// `|½·rᵀH_β⁻¹r|`, the error the inner mode's residual leaves in `V`.
+    /// `|½·rᵀH_β⁻¹r|`, what the inner mode's residual leaves in `V` to second order. An
+    /// estimate, not a bound: on straight lines in 100,000 rows with `ln λ` from 40 to 44 it
+    /// fell short of the measured error at half of the points, mostly by less than 0.1 %,
+    /// once by 6 %. The errors there are 0.2 and more, far above what a certificate accepts.
     pub(crate) inner_residual: f64,
     /// The #784 block-local quadrature's certified error in `Δ_b`, which `V`
     /// carries as `−Δ_b`. Exactly zero where no correction is spliced (#3004).
