@@ -54,6 +54,10 @@ pub struct DenseSpectralOperator {
     /// were taken at. `None` for a penalty the root carries no rows for; empty for
     /// an operator from an eigendecomposition (#2959 D2).
     pub(crate) root_penalty_leverage: Vec<Option<(Array2<f64>, f64)>>,
+    /// The rounding band of the singular values `√σ_i` of that root, every one of
+    /// which exceeds it. `None` for an operator from an eigendecomposition, whose
+    /// eigenvalues carry the band `p·ε·‖H‖₂` instead.
+    pub(crate) root_band: Option<f64>,
     /// `log|H|` and its componentwise forward-error bound from an LLT of the
     /// same matrix, installed by [`Self::with_cholesky_logdet`] only when that
     /// bound is tighter than the eigensolver's Weyl bound (#1561). `None` for
@@ -384,6 +388,7 @@ impl DenseSpectralOperator {
             raw_eigenvalues: eigenvalues.to_vec(),
             epsilon,
             root_penalty_leverage: Vec::new(),
+            root_band: None,
             factored_logdet: None,
         })
     }
@@ -456,12 +461,15 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// This operator with each penalty's left-singular rows attached; see
+    /// This operator as priced from a root whose singular values have rounding band
+    /// `band`, with each penalty's left-singular rows attached; see
     /// [`Self::root_penalty_mode_terms`] (#2959 D2).
-    pub(crate) fn with_root_penalty_leverage(
+    pub(crate) fn with_root(
         mut self,
+        band: f64,
         leverage: Vec<Option<(Array2<f64>, f64)>>,
     ) -> Self {
+        self.root_band = Some(band);
         self.root_penalty_leverage = leverage;
         self
     }
@@ -1545,20 +1553,25 @@ impl HessianFactorization for DenseSpectralOperator {
     /// most `p·ε·‖H‖₂·Σ_active 1/σ_i` to first order. The error is normwise, so
     /// no diagonal equilibration tightens it; where an LLT's componentwise bound
     /// is tighter, [`DenseSpectralOperator::with_cholesky_logdet`] prices the
-    /// value and this reports that bound.
+    /// value and this reports that bound. An operator priced from a root carries
+    /// that root's error instead: each `√σ_i` moves by at most its band, so
+    /// `log|H|` moves by at most `2·band·Σ 1/√σ_i`.
     fn logdet_forward_error(&self) -> Option<f64> {
         if let Some((_, bound)) = self.factored_logdet {
             return Some(bound);
         }
-        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues);
-        let inverse_sum: f64 = self
+        let active = self
             .reg_eigenvalues
             .iter()
             .zip(self.active_mask.iter())
-            .filter(|(_, active)| **active)
-            .map(|(value, _)| value.abs().recip())
-            .sum();
-        let bound = band * inverse_sum;
+            .filter(|(_, active)| **active);
+        let bound = match self.root_band {
+            Some(band) => 2.0 * band * active.map(|(value, _)| value.sqrt().recip()).sum::<f64>(),
+            None => {
+                gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
+                    * active.map(|(value, _)| value.abs().recip()).sum::<f64>()
+            }
+        };
         bound.is_finite().then_some(bound)
     }
 
