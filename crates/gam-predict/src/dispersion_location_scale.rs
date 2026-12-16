@@ -156,6 +156,7 @@ mod tests {
             eta: &eta,
             standard_error: Array1::from_elem(eta.len(), covariance[[0, 0]].sqrt()),
             covariance: &backend,
+            truncated: None,
         };
         let moments = law_moments(&model.law(), &posterior).expect("moments of the mean");
         let noise = model.scale_moments(input, &backend).expect("the moments of σ");

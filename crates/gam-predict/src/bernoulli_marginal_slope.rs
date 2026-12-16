@@ -9,12 +9,12 @@ use crate::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::linear_block::second_design;
 use crate::observation::MeanMoments;
 use crate::predictor::{
-    EtaPosterior, Predictor, QUADRATURE, ScoreDerivative, bivariate_expectations, law_moments,
+    EtaPosterior, Predictor, ScoreDerivative, bivariate_expectations, law_mean, law_moments,
 };
 use crate::{BernoulliMarginalSlopePredictor, PredictInput};
 use gam_linalg::matrix::DesignMatrix;
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
-use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy, strategy_for_spec};
+use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_problem::EstimationError;
 use gam_solve::quadrature::GhqValue;
 use ndarray::{Array1, Array2, s};
@@ -97,21 +97,14 @@ impl Predictor for BernoulliMarginalSlopePredictor {
 
     /// `E[Φ(η)]` and, from the same nodes, `E[φ(η)·∂η/∂z]`: the anchor never reads the row's own
     /// score, so `∂η/∂z = s·b·∂ζ/∂z` for the fitted score map `ζ`. Where
-    /// the anchor reads more than `(q, b)` the point is `E[Φ(η)]` over the Gaussian law of `η`, first
+    /// the anchor reads more than `(q, b)` the point is `E[Φ(η)]` over the law of `η`, first
     /// order in the coefficients, and no derivative is reported.
     fn posterior_mean(
         &self,
         posterior: &EtaPosterior<'_>,
     ) -> Result<(Array1<f64>, Option<ScoreDerivative>), EstimationError> {
         if !anchored(self) {
-            let law = self.law();
-            let mean = posterior
-                .eta
-                .iter()
-                .zip(&posterior.standard_error)
-                .map(|(&eta, &error)| law.posterior_mean(&QUADRATURE, eta, error))
-                .collect::<Result<Array1<f64>, _>>()?;
-            return Ok((mean, None));
+            return Ok((law_mean(&self.law(), posterior)?, None));
         }
         let per_slope: Vec<f64> = self
             .anchored_row_kernels(posterior.input)?

@@ -12,6 +12,13 @@
     events, as in "no posterior mean can be computed from 1 event in 50 rows". One such model had
     predicted 7e37 events. The fit itself and its summary are still available.
 
+- **A constrained fit with a curved link averages over its own posterior.** The mean of a monotone or
+  bounded fit under a log, logit or other curved link, its standard error and the band of a fresh
+  response were taken over a normal with the posterior's mean and variance. They are now taken over
+  the truncated posterior itself, as the credible band was. For a log-link coefficient with a standard
+  normal posterior cut at zero the predicted mean is 2.774, where it was 2.664. Fits with an identity
+  link do not change.
+
 - **`gam diagnose` reads the right curvature under a link that is not canonical.** The leverage of a row
   of a probit, cloglog or gamma-log fit took the expected curvature of the row and the inverse of a
   Hessian made of observed ones, so the leverages did not add up to the effective degrees of freedom
