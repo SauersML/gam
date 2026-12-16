@@ -16,12 +16,12 @@
 //!   nodes, and the designs there, do not depend on the coefficients. How fine
 //!   the mesh and the rule must be is `super::posterior`'s to decide.
 
-use super::chain::{GaussHermite, Grid, SplitDensity, log_sum_exp, product_grid_size};
+use super::chain::{GaussHermite, log_sum_exp, product_grid_size};
 use super::cohort::{
     CohortNodes, CovariateSegment, EventHistoryCohort, EventHistoryError, MarkKind, SubjectHistory,
     SubjectNodes, cell_rule, expand_nodes, mesh_cells,
 };
-use super::marginal::{ForwardPass, SubjectInputs, expected_intensities, forward_filter};
+use super::marginal::{FilteredNode, SubjectInputs, expected_intensities, filter_to_end};
 use super::predictor::{EventHistoryPredictor, ParameterState};
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2, ArrayView2, s};
@@ -229,31 +229,11 @@ pub(crate) struct Window<'a> {
     horizons: usize,
 }
 
-/// A filtered latent state: the grid and log density at a time, with the
-/// density's split for the kernel out of it.
-struct LatentState {
-    grid: Arc<Grid<f64>>,
-    log_alpha: Vec<f64>,
-    density: SplitDensity<f64>,
-    time: f64,
-}
-
-impl LatentState {
-    /// The state a filter pass ends in, at `time`.
-    fn after(mut pass: ForwardPass<f64>, time: f64) -> Self {
-        Self {
-            grid: pass.grids.pop().expect("a chain has nodes"),
-            log_alpha: pass.log_alpha.pop().expect("a chain has nodes"),
-            density: pass.densities.pop().expect("a chain has nodes"),
-            time,
-        }
-    }
-}
-
 /// Where a killed run stands at a time.
 #[derive(Clone)]
 struct Position {
-    state: Option<Arc<LatentState>>,
+    /// The filtered latent state and its time.
+    state: Option<(Arc<FilteredNode<f64>>, f64)>,
     log_survival: f64,
     counts: Vec<f64>,
 }
@@ -363,20 +343,18 @@ impl Window<'_> {
     /// at one parameter state under Gauss-Hermite rule `gh`.
     pub(crate) fn evaluate(&self, state: &ParameterState, gh: &GaussHermite) -> Result<Array2<f64>, EventHistoryError> {
         let marks = self.model.mark_kinds().len();
-        // A filter keeps three densities per node of its longest chain.
-        let chain = self.model.document.quadrature_order + 1;
-        let longest = self.opening.as_ref().map_or(chain, |(history, _)| history.subject().len().max(chain));
+        // Each run holds the densities of the state it stands at.
         within_budget(
-            3.0 * longest as f64 * product_grid_size(gh.order, state.rates.len())? as f64,
-            &format!("a forecast's filter chain of {longest} nodes at Gauss-Hermite order {} over {} atoms", gh.order, state.rates.len()),
+            6.0 * self.runs.len() as f64 * product_grid_size(gh.order, state.rates.len())? as f64,
+            &format!("a forecast's latent states at Gauss-Hermite order {} over {} atoms", gh.order, state.rates.len()),
         )?;
         let intensities = self.rows.at(state, self.stratum)?;
         let opened = match &self.opening {
             Some((history, compensated)) => {
                 let at_history = history.rows.at(state, self.stratum)?;
                 let nodes = history.subject();
-                let pass = forward_filter(&at_history.inputs(self.model, state, gh, nodes), None, compensated)?;
-                Some(Arc::new(LatentState::after(pass, nodes.times[nodes.len() - 1])))
+                let (_, last) = filter_to_end(&at_history.inputs(self.model, state, gh, nodes), None, compensated)?;
+                Some((last, nodes.times[nodes.len() - 1]))
             }
             None => None,
         };
@@ -421,7 +399,7 @@ impl Window<'_> {
     ) -> Result<Position, EventHistoryError> {
         let marks = run.exposed.len();
         let order = self.model.document.quadrature_order;
-        let filter = |first_row: usize, count: usize| -> Result<ForwardPass<f64>, EventHistoryError> {
+        let filter = |first_row: usize, count: usize| -> Result<(f64, Arc<FilteredNode<f64>>), EventHistoryError> {
             let rows = first_row..first_row + count;
             let times = self.rows.times[rows.clone()].to_vec();
             let weights = self.weights[rows].to_vec();
@@ -435,20 +413,18 @@ impl Window<'_> {
                 weights,
             };
             let mut inputs = intensities.inputs(self.model, state, gh, &nodes);
-            let from = from.state.as_deref();
-            inputs.continuation_gap = from.map_or(0.0, |s| nodes.times[0] - s.time);
-            forward_filter(&inputs, from.map(|s| (&*s.grid, s.log_alpha.as_slice(), &s.density)), &run.exposed)
+            inputs.continuation_gap = from.state.as_ref().map_or(0.0, |(_, time)| nodes.times[0] - time);
+            filter_to_end(&inputs, from.state.as_ref().map(|(node, _)| &**node), &run.exposed)
         };
         // Every sum starts from no mass, which is all an idle mark has.
         let mut log_sub_densities = vec![vec![f64::NEG_INFINITY]; marks];
         for j in 0..order {
             let first_row = step.first_row + order + j * (order + 1);
-            let pass = filter(first_row, order + 1)?;
-            let log_survival: f64 = pass.log_normalisers.iter().sum();
+            let (log_survival, last) = filter(first_row, order + 1)?;
             let row = (first_row + order) * marks..(first_row + order + 1) * marks;
             let expected = expected_intensities(
-                &pass.grids[order],
-                &pass.log_predicted[order],
+                &last.grid,
+                &last.log_predicted,
                 &intensities.eta0[row.clone()],
                 &state.loadings,
                 intensities.log_normaliser.as_ref().map(|values| &values[row]),
@@ -459,9 +435,9 @@ impl Window<'_> {
                 log_sub_densities[d].push((self.weights[step.first_row + j] * expected[d]).ln() + log_survival);
             }
         }
-        let pass = filter(step.first_row, order)?;
+        let (log_survival, last) = filter(step.first_row, order)?;
         let log_sub_densities: Vec<f64> = log_sub_densities.iter().map(|terms| log_sum_exp(terms)).collect();
-        let (log_decrement, increments) = coupled(run, pass.log_normalisers.iter().sum(), &log_sub_densities);
+        let (log_decrement, increments) = coupled(run, log_survival, &log_sub_densities);
         let survival = from.log_survival.exp();
         let mut counts = from.counts.clone();
         if survival > 0.0 {
@@ -470,7 +446,7 @@ impl Window<'_> {
             }
         }
         Ok(Position {
-            state: Some(Arc::new(LatentState::after(pass, self.rows.times[step.first_row + order - 1]))),
+            state: Some((last, self.rows.times[step.first_row + order - 1])),
             log_survival: from.log_survival + log_decrement,
             counts,
         })

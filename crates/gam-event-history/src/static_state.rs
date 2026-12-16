@@ -15,7 +15,7 @@
 
 use crate::chain::{Grid, SplitDensity, log_standard_prior, log_sum_exp, precision_factor};
 use crate::cohort::EventHistoryError;
-use crate::marginal::{ForwardPass, NodeLikelihood, Spell, SubjectInputs, centred_baseline, condition, node_likelihood};
+use crate::marginal::{FilteredNode, Spell, SubjectInputs, centred_baseline, condition};
 use crate::scalar::{add_real, div, exp, ln, sqrt};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_math::nested_dual::{JET_ORDER_CAP, JetField};
@@ -37,48 +37,41 @@ pub(crate) fn is_static<S: JetField>(rates: &[S]) -> bool {
     !rates.is_empty() && rates.iter().all(|r| r.value() == 0.0)
 }
 
-pub(crate) fn filter<S: JetField>(inputs: &SubjectInputs<'_, S>, initial: Option<(&Grid<S>, &[S], &SplitDensity<S>)>,
-    compensated: &[bool]) -> Result<ForwardPass<S>, EventHistoryError> {
-    Ok(conditioned(inputs, initial, compensated, false)?.0)
-}
-
-/// [`filter`] together with the likelihood each node was conditioned on, every
-/// one on the pass's single grid; `derivatives` keeps their scores and
-/// curvatures too, for a caller that differentiates the pass.
-pub(crate) fn conditioned<S: JetField>(inputs: &SubjectInputs<'_, S>,
-    initial: Option<(&Grid<S>, &[S], &SplitDensity<S>)>, compensated: &[bool], derivatives: bool)
-    -> Result<(ForwardPass<S>, Vec<NodeLikelihood<S>>), EventHistoryError> {
-    let like = &inputs.eta0[0];
-    let marks = inputs.nodes.counts.ncols();
-    let atoms = inputs.rates.len();
-    let (grid, mut log_density) = match initial {
-        Some((grid, log_density, _)) => (grid.clone(), log_density.to_vec()),
+/// The static case of [`crate::marginal::forward_filter`]: every node is
+/// conditioned on the one grid the pass starts with.
+pub(crate) fn filter<S: JetField>(
+    inputs: &SubjectInputs<'_, S>,
+    initial: Option<&FilteredNode<S>>,
+    compensated: &[bool],
+    derivatives: bool,
+    visit: &mut dyn FnMut(&Arc<FilteredNode<S>>),
+) -> Result<(), EventHistoryError> {
+    let (grid, mut log_predicted) = match initial {
+        Some(from) => (Arc::clone(&from.grid), from.log_alpha.clone()),
         None => {
             let grid = posterior_grid(inputs, compensated)?;
-            let log_density = log_standard_prior(&grid, like);
-            (grid, log_density)
+            let log_prior = log_standard_prior(&grid, &inputs.eta0[0]);
+            (Arc::new(grid), log_prior)
         }
     };
-    let grid = Arc::new(grid);
-    let mut pass = ForwardPass { grids: Vec::new(), log_alpha: Vec::new(), log_predicted: Vec::new(),
-        log_normalisers: Vec::new(), densities: Vec::new() };
-    let mut likelihoods = Vec::with_capacity(inputs.nodes.len());
     for n in 0..inputs.nodes.len() {
-        let likelihood = node_likelihood(&grid, &inputs.eta0[n * marks..(n + 1) * marks],
-            inputs.loadings, &inputs.nodes.counts.row(n).to_vec(), &inputs.nodes.exposure_row(n),
-            Some(compensated), inputs.log_normaliser.map(|m| &m[n * marks..(n + 1) * marks]), marks, atoms,
-            derivatives);
-        let updated = condition(&grid, &log_density, &likelihood.ell, likelihood.shift, "static frailty")?;
-        pass.log_predicted.push(log_density);
-        pass.grids.push(Arc::clone(&grid));
-        pass.log_normalisers.push(add_real(&updated.log_normaliser, likelihood.shift));
-        pass.log_alpha.push(updated.log_alpha.clone());
-        // No gap moves a static frailty, so no kernel ever reads a split.
-        pass.densities.push(SplitDensity::whole(&updated.log_alpha));
-        likelihoods.push(likelihood);
-        log_density = updated.log_alpha;
+        let likelihood = inputs.node_likelihood(&grid, n, compensated, derivatives);
+        let state = condition(&grid, &log_predicted, &likelihood.ell, likelihood.shift, "static frailty")?;
+        let next = state.log_alpha.clone();
+        visit(&Arc::new(FilteredNode {
+            grid: Arc::clone(&grid),
+            transitions: Vec::new(),
+            log_predicted,
+            // No gap moves a static frailty, so no kernel ever reads a split.
+            density: SplitDensity::whole(&state.log_alpha),
+            log_alpha: state.log_alpha,
+            alpha: state.alpha,
+            log_normaliser: state.log_normaliser,
+            likelihood,
+        }));
+        log_predicted = next;
     }
-    Ok((pass, likelihoods))
+    Ok(())
 }
 
 /// The spells of a static factor's follow-up (see [`crate::marginal::spells`]).

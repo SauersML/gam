@@ -919,13 +919,13 @@ impl EventHistoryFamily {
                     designs: None,
                     log_normaliser: normaliser.as_deref(),
                 };
-                let pass = forward_filter(&inputs, None, &all_marks).map_err(|e| e.to_string())?;
                 let mut scores = Vec::with_capacity(n * marks);
                 let mut curvatures = Vec::with_capacity(n * marks);
-                for node in 0..n {
+                let mut node = 0;
+                forward_filter(&inputs, None, &all_marks, false, &mut |filtered| {
                     let intensities = expected_intensities(
-                        &pass.grids[node],
-                        &pass.log_predicted[node],
+                        &filtered.grid,
+                        &filtered.log_predicted,
                         &eta0[node * marks..(node + 1) * marks],
                         &loadings,
                         normaliser.as_ref().map(|m| &m[node * marks..(node + 1) * marks]),
@@ -937,7 +937,9 @@ impl EventHistoryFamily {
                         scores.push(subject.counts[[node, d]] - c);
                         curvatures.push(c);
                     }
-                }
+                    node += 1;
+                })
+                .map_err(|e| e.to_string())?;
                 Ok(SubjectResiduals {
                     times: subject.times.clone(),
                     scores,
@@ -1796,26 +1798,21 @@ impl Built {
     }
 }
 
-/// Bytes the family's evaluation may hold at once: the streamed backward
-/// kernel row for one gap, the carried `P × S` conditional expectations,
-/// the per-node densities of every node and the one forward kernel built at
-/// a time (the bases at one row's inner points, `3K + 1` numbers per target
-/// point, and the log ratio and inner weights over the grid), per parallel
-/// subject, in the widest scalar the outer solve uses (sixteen channels for mixed
-/// reference sensitivities nested over two outer directions).
+/// Bytes the family's evaluation may hold at once, one subject per thread.
+///
+/// Every path holds a node or two and one forward kernel: a few densities on the
+/// grid, one row's bases and inner points, and `3K + 1` numbers per target point.
+/// A computed path keeps nothing else, in up to `4 (1 + TANGENT_WIDTH)²` channels
+/// (the block jet under two outer directions). Louis' sweep has at most four
+/// channels, and keeps every node's densities and the carried conditional
+/// expectation of every coefficient.
 fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, EventHistoryError> {
     let s = product_grid_size(order, size.axes)? as f64;
-    let g = order as f64;
-    let n = size.nodes as f64;
-    let per_subject = 4.0 * s
-        + size.width as f64 * s
-        + n * s * (4.0 + size.marks as f64)
-        + 2.0 * (g + 1.0) * s
-        + (3.0 * size.axes as f64 + 1.0) * s
-        + 2.0 * s;
-    let channels = 16.0;
-    let bytes = 8.0 * channels * per_subject * rayon::current_num_threads() as f64;
-    Ok(bytes)
+    let marks = size.marks as f64;
+    let step = s * (2.0 * (order as f64 + 1.0) + 3.0 * size.axes as f64 + 1.0 + 2.0 * (6.0 + marks));
+    let chain = s * (size.width as f64 + size.nodes as f64 * (4.0 + marks));
+    let block = 4.0 * (1.0 + crate::scalar::TANGENT_WIDTH as f64).powi(2);
+    Ok(8.0 * (block * step).max(4.0 * (step + chain)) * rayon::current_num_threads() as f64)
 }
 
 fn preflight(order: usize, size: EvaluationSize) -> Result<(), EventHistoryError> {

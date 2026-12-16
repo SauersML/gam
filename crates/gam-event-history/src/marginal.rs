@@ -92,6 +92,27 @@ pub(crate) struct SubjectInputs<'a, S> {
     pub log_normaliser: Option<&'a [S]>,
 }
 
+impl<S: JetField> SubjectInputs<'_, S> {
+    /// Node `n`'s likelihood pieces on `grid`, with the compensators of the
+    /// `compensated` marks.
+    pub fn node_likelihood(&self, grid: &Grid<S>, n: usize, compensated: &[bool], derivatives: bool) -> NodeLikelihood<S> {
+        let marks = self.nodes.counts.ncols();
+        let row = n * marks..(n + 1) * marks;
+        node_likelihood(
+            grid,
+            &self.eta0[row.clone()],
+            self.loadings,
+            &self.nodes.counts.row(n).to_vec(),
+            &self.nodes.exposure_row(n),
+            Some(compensated),
+            self.log_normaliser.map(|m| &m[row]),
+            marks,
+            self.rates.len(),
+            derivatives,
+        )
+    }
+}
+
 /// Marginal log-likelihood and its derivatives in the subject-local parameter
 /// vector `[β_0 | … | β_{D−1} | a (marks × atoms) | ν (atoms)]`.
 pub(crate) struct SubjectOutput<S> {
@@ -580,6 +601,14 @@ pub(crate) struct FilteredNode<S> {
     pub density: SplitDensity<S>,
 }
 
+impl<S: JetField> FilteredNode<S> {
+    /// The log predictive probability of the node's counts given the history
+    /// before it.
+    pub fn log_evidence(&self) -> S {
+        add_real(&self.log_normaliser, self.likelihood.shift)
+    }
+}
+
 /// The node's own term `ell − shift − ln c`, as a function of the state.
 fn normalised_factor<S: JetField>(likelihood: &NodeLikelihood<S>, log_normaliser: &S) -> LogFactor<S> {
     likelihood.factor.shifted(&add_real(&log_normaliser.neg(), -likelihood.shift))
@@ -630,7 +659,7 @@ pub(crate) fn conditioned_density<S: JetField>(
 /// integrated intensity at one node) makes the ratio a narrow bump that the
 /// rule resolves only at high order; the mesh refinement of the fit is what
 /// keeps every node mildly informative.
-pub(crate) fn filter_start<S: JetField>(
+fn filter_start<S: JetField>(
     gh: &GaussHermite,
     like: &S,
     rates: &[S],
@@ -691,12 +720,11 @@ fn filtered_node<S: JetField>(
 fn predictive_grid<S: JetField>(
     gh: &GaussHermite,
     previous_grid: &Grid<S>,
-    previous_log_alpha: &[S],
+    previous_alpha: &[S],
     transitions: &[AtomTransition<S>],
     label: &str,
 ) -> Result<Grid<S>, EventHistoryError> {
-    let previous_alpha: Vec<S> = previous_log_alpha.iter().map(exp).collect();
-    let (means, covariance) = posterior_moments(previous_grid, &previous_alpha, label)?;
+    let (means, covariance) = posterior_moments(previous_grid, previous_alpha, label)?;
     let centre = transitions.iter().zip(&means).map(|(t, mean)| t.phi.mul(mean)).collect();
     Ok(previous_grid.at(gh, centre, &predicted_covariance(&covariance, transitions)))
 }
@@ -714,42 +742,122 @@ pub(crate) fn predict<S: JetField>(
     if !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0) {
         return Ok((previous_grid.clone(), previous_log_alpha.to_vec()));
     }
-    let grid = predictive_grid(gh, previous_grid, previous_log_alpha, transitions, label)?;
+    let alpha: Vec<S> = previous_log_alpha.iter().map(exp).collect();
+    let grid = predictive_grid(gh, previous_grid, &alpha, transitions, label)?;
     let log_predicted =
         ForwardKernel::new(gh, previous_grid, previous_density, &grid, transitions).log_predicted();
     Ok((grid, log_predicted))
 }
 
-/// Predict the filtered state on `previous_grid` across one gap and condition
-/// on a node, on a grid placed at the posterior mean with the predictive
-/// spread (see [`filter_start`]).
-pub(crate) fn filter_step<S: JetField>(
+/// Predict the filtered node `from` across one gap and condition on the next, on a
+/// grid placed at the posterior mean with the predictive spread (see
+/// [`filter_start`]).
+fn filter_step<S: JetField>(
     gh: &GaussHermite,
-    previous_grid: &Grid<S>,
-    previous_log_alpha: &[S],
-    previous_density: &SplitDensity<S>,
+    from: &FilteredNode<S>,
     transitions: Vec<AtomTransition<S>>,
     node_terms: &dyn Fn(&Grid<S>, bool) -> NodeLikelihood<S>,
     derivatives: bool,
     label: &str,
 ) -> Result<FilteredNode<S>, EventHistoryError> {
     if !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0) {
-        let likelihood = node_terms(previous_grid, derivatives);
-        let state = condition(previous_grid, previous_log_alpha, &likelihood.ell,
-            likelihood.shift, label)?;
+        let likelihood = node_terms(&from.grid, derivatives);
+        let state = condition(&from.grid, &from.log_alpha, &likelihood.ell, likelihood.shift, label)?;
         // The state does not move: the density conditioned on is the previous
         // one, whose explicit factors stay explicit.
-        let density = conditioned_density(previous_density.smooth.clone(),
-            Some(&previous_density.factor), &likelihood, &state.log_normaliser);
-        return Ok(FilteredNode { grid: Arc::new(previous_grid.clone()), transitions,
-            log_predicted: previous_log_alpha.to_vec(), log_alpha: state.log_alpha,
+        let density = conditioned_density(from.density.smooth.clone(), Some(&from.density.factor),
+            &likelihood, &state.log_normaliser);
+        return Ok(FilteredNode { grid: Arc::clone(&from.grid), transitions,
+            log_predicted: from.log_alpha.clone(), log_alpha: state.log_alpha,
             alpha: state.alpha, log_normaliser: state.log_normaliser, likelihood, density });
     }
-    let predictive = predictive_grid(gh, previous_grid, previous_log_alpha, &transitions, label)?;
+    let predictive = predictive_grid(gh, &from.grid, &from.alpha, &transitions, label)?;
     let grid = placed_grid(gh, &predictive, node_terms, label)?;
     let log_predicted =
-        ForwardKernel::new(gh, previous_grid, previous_density, &grid, &transitions).log_predicted();
+        ForwardKernel::new(gh, &from.grid, &from.density, &grid, &transitions).log_predicted();
     filtered_node(grid, transitions, log_predicted, node_terms, derivatives, label)
+}
+
+/// The forward filter: a subject's nodes conditioned in time order, from the
+/// stationary law or, across `inputs.continuation_gap`, from the filtered node
+/// `initial`. `visit` is handed each one, and only the last is held here.
+///
+/// The compensator is restricted to the `compensated` marks (a forecast conditions
+/// on the absorbing marks not having fired), and `derivatives` keeps every node's
+/// scores and curvatures. A static frailty's nodes share one whole-history grid
+/// (`super::static_state`): only its total and its final state are resolved, so
+/// chronological quantities come from [`spells`].
+pub(crate) fn forward_filter<S: JetField>(
+    inputs: &SubjectInputs<'_, S>,
+    initial: Option<&FilteredNode<S>>,
+    compensated: &[bool],
+    derivatives: bool,
+    visit: &mut dyn FnMut(&Arc<FilteredNode<S>>),
+) -> Result<(), EventHistoryError> {
+    let nodes = inputs.nodes;
+    let marks = nodes.counts.ncols();
+    if nodes.len() == 0 || marks == 0 || compensated.len() != marks {
+        return Err(numerical("a forward filter needs nodes, marks and a compensator mask"));
+    }
+    if crate::static_state::is_static(inputs.rates) {
+        return crate::static_state::filter(inputs, initial, compensated, derivatives, visit);
+    }
+    let gh = inputs.gh;
+    let mut previous: Option<Arc<FilteredNode<S>>> = None;
+    for n in 0..nodes.len() {
+        let label = format!("node {n}");
+        let node_terms =
+            |grid: &Grid<S>, derivatives: bool| inputs.node_likelihood(grid, n, compensated, derivatives);
+        let node = match previous.as_deref().or(initial) {
+            None => filter_start(gh, &inputs.eta0[0], inputs.rates, &node_terms, derivatives, &label)?,
+            Some(from) => {
+                let gap = if n == 0 { inputs.continuation_gap } else { nodes.gaps[n - 1] };
+                let transitions = transitions_across(inputs.rates, gap, inputs.time_scale)?;
+                filter_step(gh, from, transitions, &node_terms, derivatives, &label)?
+            }
+        };
+        let node = Arc::new(node);
+        visit(&node);
+        previous = Some(node);
+    }
+    Ok(())
+}
+
+/// Every node of a [`forward_filter`] from the stationary law.
+pub(crate) fn filter_nodes<S: JetField>(
+    inputs: &SubjectInputs<'_, S>,
+    compensated: &[bool],
+    derivatives: bool,
+) -> Result<Vec<Arc<FilteredNode<S>>>, EventHistoryError> {
+    let mut nodes = Vec::with_capacity(inputs.nodes.len());
+    forward_filter(inputs, None, compensated, derivatives, &mut |node| nodes.push(Arc::clone(node)))?;
+    Ok(nodes)
+}
+
+/// The log predictive probability of all of a chain's counts and its last filtered
+/// node, for a caller that reads no node between.
+pub(crate) fn filter_to_end<S: JetField>(
+    inputs: &SubjectInputs<'_, S>,
+    initial: Option<&FilteredNode<S>>,
+    compensated: &[bool],
+) -> Result<(S, Arc<FilteredNode<S>>), EventHistoryError> {
+    let mut evidence = Vec::with_capacity(inputs.nodes.len());
+    let mut last = None;
+    forward_filter(inputs, initial, compensated, false, &mut |node| {
+        evidence.push(node.log_evidence());
+        last = Some(Arc::clone(node));
+    })?;
+    let last = last.ok_or_else(|| numerical("a forward filter visited no node"))?;
+    Ok((total_evidence(&evidence)?, last))
+}
+
+fn total_evidence<S: JetField>(evidence: &[S]) -> Result<S, EventHistoryError> {
+    let total = pairwise_sum(evidence, &evidence[0].constant_like(0.0));
+    if total.value().is_finite() {
+        Ok(total)
+    } else {
+        Err(numerical("subject marginal log-likelihood is not finite"))
+    }
 }
 
 /// Coefficient layout of one subject's local parameter vector.
@@ -802,30 +910,15 @@ pub(crate) fn subject_marginal<S: JetField>(
     }
     let like = &inputs.eta0[0];
     let zero = like.constant_like(0.0);
-    let counts_rows: Vec<Vec<f64>> = (0..n_nodes).map(|n| nodes.counts.row(n).to_vec()).collect();
-    let exposure_rows: Vec<Vec<f64>> = (0..n_nodes).map(|n| nodes.exposure_row(n)).collect();
-
     // ---- forward filter ------------------------------------------------
-    let derivatives = matches!(evaluation, Evaluation::Derivatives { .. });
-    let filtered = filter_nodes(inputs, derivatives, &counts_rows, &exposure_rows)?;
-    let node_loglik: Vec<S> = filtered
-        .iter()
-        .map(|node| node.log_normaliser.add(&like.constant_like(node.likelihood.shift)))
-        .collect();
-    let loglik = pairwise_sum(&node_loglik, &zero);
-    if !loglik.value().is_finite() {
-        return Err(numerical("subject marginal log-likelihood is not finite"));
-    }
-    let tolerance = match evaluation {
-        Evaluation::Value => {
-            return Ok(SubjectOutput {
-                loglik,
-                gradient: Vec::new(),
-                hessian: Vec::new(),
-            });
-        }
-        Evaluation::Derivatives { tolerance } => tolerance,
+    let compensated = vec![true; marks];
+    let Evaluation::Derivatives { tolerance } = evaluation else {
+        let (loglik, _) = filter_to_end(inputs, None, &compensated)?;
+        return Ok(SubjectOutput { loglik, gradient: Vec::new(), hessian: Vec::new() });
     };
+    let filtered = filter_nodes(inputs, &compensated, true)?;
+    let evidence: Vec<S> = filtered.iter().map(|node| node.log_evidence()).collect();
+    let loglik = total_evidence(&evidence)?;
 
     // ---- layout ------------------------------------------------------------
     // With designs, the coefficients are the per-mark blocks in mark order.
@@ -873,7 +966,7 @@ pub(crate) fn subject_marginal<S: JetField>(
     let is_static = crate::static_state::is_static(inputs.rates);
     let n_gaps = n_nodes.saturating_sub(1);
     let smoothed_chain =
-        backward_smoother(inputs, &filtered, &counts_rows, &exposure_rows, !is_static, tolerance)?;
+        backward_smoother(inputs, &filtered, &compensated, !is_static, tolerance)?;
 
     // ---- forward sweep: Fisher mean and Louis second moment ---------------
     // `carried[q * size + i]` is `C_m(z_i)[q]`, the conditional expectation
@@ -1005,9 +1098,8 @@ pub(crate) fn subject_marginal<S: JetField>(
         let centred = centred_on(grid);
         // The node's score and curvature in every mark's `η`, formed once
         // with the node factor itself, on the smoothed grid.
-        let own_likelihood = smoothed_chain.grids[m].as_ref().map(|grid| {
-            subject_node_likelihood(inputs, &counts_rows, &exposure_rows, grid, m, true)
-        });
+        let own_likelihood =
+            smoothed_chain.grids[m].as_ref().map(|grid| inputs.node_likelihood(grid, m, &compensated, true));
         let node = own_likelihood.as_ref().unwrap_or(&filtered[m].likelihood);
         let contracted: &[S] = carried_smoothed.as_deref().unwrap_or(&carried);
         let scores: Vec<&[S]> = (0..marks)
@@ -1468,91 +1560,6 @@ pub(crate) fn subject_marginal<S: JetField>(
     })
 }
 
-/// Node `n`'s likelihood pieces on `grid`, for one subject.
-fn subject_node_likelihood<S: JetField>(
-    inputs: &SubjectInputs<'_, S>,
-    counts_rows: &[Vec<f64>],
-    exposure_rows: &[Vec<f64>],
-    grid: &Grid<S>,
-    n: usize,
-    derivatives: bool,
-) -> NodeLikelihood<S> {
-    let marks = inputs.nodes.counts.ncols();
-    node_likelihood(
-        grid,
-        &inputs.eta0[n * marks..(n + 1) * marks],
-        inputs.loadings,
-        &counts_rows[n],
-        &exposure_rows[n],
-        None,
-        inputs
-            .log_normaliser
-            .map(|m| &m[n * marks..(n + 1) * marks]),
-        marks,
-        inputs.rates.len(),
-        derivatives,
-    )
-}
-
-/// The forward filter over every node of a subject, each node keeping the
-/// transitions that reached it so a backward pass can be run on the result.
-fn filter_nodes<S: JetField>(
-    inputs: &SubjectInputs<'_, S>,
-    derivatives: bool,
-    counts_rows: &[Vec<f64>],
-    exposure_rows: &[Vec<f64>],
-) -> Result<Vec<FilteredNode<S>>, EventHistoryError> {
-    let nodes = inputs.nodes;
-    let n_nodes = nodes.len();
-    let marks = nodes.counts.ncols();
-    let gh = inputs.gh;
-    let like = &inputs.eta0[0];
-    if crate::static_state::is_static(inputs.rates) {
-        // Every node shares the one whole-history grid of `static_state::filter`,
-        // so a node's scores live on the grid the carried vector already lives on,
-        // and the likelihood the pass conditioned on is the node's own.
-        let (pass, likelihoods) =
-            crate::static_state::conditioned(inputs, None, &vec![true; marks], derivatives)?;
-        let ForwardPass { grids, log_alpha, log_predicted, log_normalisers, densities } = pass;
-        return Ok(grids.into_iter().zip(log_alpha).zip(log_predicted).zip(log_normalisers)
-            .zip(densities).zip(likelihoods)
-            .map(|(((((grid, log_alpha), log_predicted), log_normaliser), density), likelihood)| {
-                let alpha = log_alpha.iter().map(exp).collect();
-                FilteredNode { grid, transitions: Vec::new(), log_predicted, log_alpha, alpha,
-                    log_normaliser: add_real(&log_normaliser, -likelihood.shift), likelihood,
-                    density }
-            })
-            .collect());
-    }
-    let mut filtered: Vec<FilteredNode<S>> = Vec::with_capacity(n_nodes);
-    let node_terms = |grid: &Grid<S>, n: usize, store: bool| -> NodeLikelihood<S> {
-        subject_node_likelihood(inputs, counts_rows, exposure_rows, grid, n, store)
-    };
-    filtered.push(filter_start(
-        gh,
-        like,
-        inputs.rates,
-        &|grid, store| node_terms(grid, 0, store),
-        derivatives,
-        "first node",
-    )?);
-    for n in 0..n_nodes - 1 {
-        let transitions = transitions_across(inputs.rates, nodes.gaps[n], inputs.time_scale)?;
-        let step = filter_step(
-            gh,
-            &filtered[n].grid,
-            &filtered[n].log_alpha,
-            &filtered[n].density,
-            transitions,
-            &|grid, store| node_terms(grid, n + 1, store),
-            derivatives,
-            &format!("node {}", n + 1),
-        )?;
-        filtered.push(step);
-    }
-    Ok(filtered)
-}
-
 /// What the backward pass yields: the grid every node's smoothed marginal
 /// lives on, that marginal (normalised to a probability), and the smoothed
 /// innovation moments of every gap when they were asked for, on the grid of
@@ -1577,7 +1584,7 @@ struct Smoothed<S> {
 
 impl<S> Smoothed<S> {
     /// The grid node `n`'s smoothed marginal lives on.
-    fn grid<'a>(&'a self, n: usize, filtered: &'a [FilteredNode<S>]) -> &'a Grid<S> {
+    fn grid<'a>(&'a self, n: usize, filtered: &'a [Arc<FilteredNode<S>>]) -> &'a Grid<S> {
         self.grids[n].as_ref().unwrap_or(&filtered[n].grid)
     }
 }
@@ -1688,9 +1695,8 @@ fn smoothed_marginal<S: JetField>(
 /// smoothed grid. The last node's smoothed marginal is its filtered one.
 fn backward_smoother<S: JetField>(
     inputs: &SubjectInputs<'_, S>,
-    filtered: &[FilteredNode<S>],
-    counts_rows: &[Vec<f64>],
-    exposure_rows: &[Vec<f64>],
+    filtered: &[Arc<FilteredNode<S>>],
+    compensated: &[bool],
     derivatives: bool,
     tolerance: f64,
 ) -> Result<Smoothed<S>, EventHistoryError> {
@@ -1789,8 +1795,7 @@ fn backward_smoother<S: JetField>(
                 filter_operators[n - 1] + 1,
             )
         };
-        let likelihood =
-            subject_node_likelihood(inputs, counts_rows, exposure_rows, &grid, n, false);
+        let likelihood = inputs.node_likelihood(&grid, n, compensated, false);
         let log_raw: Vec<S> = log_predicted
             .iter()
             .zip(likelihood.ell.iter())
@@ -1867,11 +1872,9 @@ pub(crate) fn latent_state_moments(
             "latent state moments received mismatched parameter slices",
         ));
     }
-    let counts_rows: Vec<Vec<f64>> = (0..n_nodes).map(|n| nodes.counts.row(n).to_vec()).collect();
-    let exposure_rows: Vec<Vec<f64>> = (0..n_nodes).map(|n| nodes.exposure_row(n)).collect();
-    let filtered = filter_nodes(inputs, false, &counts_rows, &exposure_rows)?;
-    let smoothed =
-        backward_smoother(inputs, &filtered, &counts_rows, &exposure_rows, false, tolerance)?;
+    let compensated = vec![true; marks];
+    let filtered = filter_nodes(inputs, &compensated, false)?;
+    let smoothed = backward_smoother(inputs, &filtered, &compensated, false, tolerance)?;
     Ok(smoothed
         .marginals
         .iter()
@@ -1898,117 +1901,6 @@ pub(crate) fn latent_state_moments(
             (mean, covariance)
         })
         .collect())
-}
-
-/// One completed forward filter: per-node grids, filtered log densities, the
-/// predicted (pre-update) log densities, and the per-node log normalisers
-/// `ln c_n + m_n`, whose running sum is the log predictive probability of the
-/// observed counts. A static frailty's pass shares one whole-history grid
-/// across the nodes (`super::static_state`): only its total and its final
-/// state are resolved, so chronological quantities come from [`spells`].
-pub(crate) struct ForwardPass<S> {
-    pub grids: Vec<Arc<Grid<S>>>,
-    pub log_alpha: Vec<Vec<S>>,
-    pub log_predicted: Vec<Vec<S>>,
-    pub log_normalisers: Vec<S>,
-    /// Each node's filtered log density split for the kernel out of it
-    /// ([`SplitDensity`]).
-    pub densities: Vec<SplitDensity<S>>,
-}
-
-/// Forward filter only, optionally continuing from a filtered state and
-/// optionally restricting the compensator to a subset of marks (a forecast
-/// conditions on the absorbing marks not having fired).
-pub(crate) fn forward_filter<S: JetField>(
-    inputs: &SubjectInputs<'_, S>,
-    initial: Option<(&Grid<S>, &[S], &SplitDensity<S>)>,
-    compensated: &[bool],
-) -> Result<ForwardPass<S>, EventHistoryError> {
-    let nodes = inputs.nodes;
-    let n_nodes = nodes.len();
-    let marks = nodes.counts.ncols();
-    let atoms = inputs.rates.len();
-    let gh = inputs.gh;
-    if n_nodes == 0 || marks == 0 || compensated.len() != marks {
-        return Err(numerical(
-            "forward filter needs nodes, marks and a compensator mask",
-        ));
-    }
-    if crate::static_state::is_static(inputs.rates) {
-        return crate::static_state::filter(inputs, initial, compensated);
-    }
-    let like = &inputs.eta0[0];
-    let mut grids: Vec<Arc<Grid<S>>> = Vec::with_capacity(n_nodes);
-    let mut log_alpha: Vec<Vec<S>> = Vec::with_capacity(n_nodes);
-    let mut log_predicted: Vec<Vec<S>> = Vec::with_capacity(n_nodes);
-    let mut log_normalisers: Vec<S> = Vec::with_capacity(n_nodes);
-    let mut densities: Vec<SplitDensity<S>> = Vec::with_capacity(n_nodes);
-    let node_terms = |grid: &Grid<S>, n: usize| -> NodeLikelihood<S> {
-        node_likelihood(
-            grid,
-            &inputs.eta0[n * marks..(n + 1) * marks],
-            inputs.loadings,
-            &nodes.counts.row(n).to_vec(),
-            &nodes.exposure_row(n),
-            Some(compensated),
-            inputs
-                .log_normaliser
-                .map(|m| &m[n * marks..(n + 1) * marks]),
-            marks,
-            atoms,
-            false,
-        )
-    };
-    // Node 0: either the stationary prior or a continuation of a filtered state.
-    let first = match initial {
-        None => filter_start(
-            gh,
-            like,
-            inputs.rates,
-            &|grid, _| node_terms(grid, 0),
-            false,
-            "forecast first node",
-        )?,
-        Some((grid, filtered, density)) => filter_step(
-            gh,
-            grid,
-            filtered,
-            density,
-            transitions_across(inputs.rates, inputs.continuation_gap, inputs.time_scale)?,
-            &|grid, _| node_terms(grid, 0),
-            false,
-            "forecast first node",
-        )?,
-    };
-    log_normalisers.push(first.log_normaliser.add(&like.constant_like(first.likelihood.shift)));
-    log_predicted.push(first.log_predicted);
-    log_alpha.push(first.log_alpha);
-    densities.push(first.density);
-    grids.push(first.grid);
-    for n in 0..n_nodes - 1 {
-        let step = filter_step(
-            gh,
-            &grids[n],
-            &log_alpha[n],
-            &densities[n],
-            transitions_across(inputs.rates, nodes.gaps[n], inputs.time_scale)?,
-            &|grid, _| node_terms(grid, n + 1),
-            false,
-            &format!("forecast node {}", n + 1),
-        )?;
-        log_normalisers.push(step.log_normaliser.add(&like.constant_like(step.likelihood.shift)));
-        log_predicted.push(step.log_predicted);
-        log_alpha.push(step.log_alpha);
-        densities.push(step.density);
-        grids.push(step.grid);
-    }
-    Ok(ForwardPass {
-        grids,
-        log_alpha,
-        log_predicted,
-        log_normalisers,
-        densities,
-    })
 }
 
 /// One spell of a subject's follow-up as a chronological diagnostic reads it:
@@ -2052,7 +1944,7 @@ pub(crate) fn spells(
     if crate::static_state::is_static(inputs.rates) {
         return crate::static_state::spells(inputs, compensated);
     }
-    let pass = forward_filter(inputs, None, compensated)?;
+    let filtered = filter_nodes(inputs, compensated, false)?;
     let mut spells = Vec::new();
     // A node's normaliser `ln c + shift` sums `size` positive terms (relative
     // error `γ_{size+2}` with the weight and exponential), and the logarithm,
@@ -2061,16 +1953,16 @@ pub(crate) fn spells(
     let mut open = false;
     for n in 0..n_nodes {
         if !nodes.is_event(n) {
-            let log_normaliser = pass.log_normalisers[n];
-            log_survival += log_normaliser;
-            log_survival_roundoff += accumulation_growth(pass.grids[n].size() + 2)
-                + f64::EPSILON * (2.0 * log_normaliser.abs() + log_survival.abs());
+            let log_evidence = filtered[n].log_evidence();
+            log_survival += log_evidence;
+            log_survival_roundoff += accumulation_growth(filtered[n].grid.size() + 2)
+                + f64::EPSILON * (2.0 * log_evidence.abs() + log_survival.abs());
             open = true;
             continue;
         }
         let intensities = expected_intensities(
-            &pass.grids[n],
-            &pass.log_predicted[n],
+            &filtered[n].grid,
+            &filtered[n].log_predicted,
             &inputs.eta0[n * marks..(n + 1) * marks],
             inputs.loadings,
             inputs
@@ -2350,8 +2242,6 @@ mod tests {
         let views = [design.view()];
         let beta = [-0.4, 0.3];
         let loadings = [0.8, 0.5];
-        let counts_rows: Vec<Vec<f64>> = (0..n_nodes).map(|n| nodes.counts.row(n).to_vec()).collect();
-        let exposure_rows: Vec<Vec<f64>> = (0..n_nodes).map(|n| nodes.exposure_row(n)).collect();
         // Coordinate `q` of `[β | a]` seeded on both levels of the block jet;
         // a `q` past the width seeds a constant.
         let seed = |value: f64, q: usize| -> Block {
@@ -2376,8 +2266,8 @@ mod tests {
                     nodes: &nodes, eta0: &block_eta0, loadings: &block_loadings, rates: &block_rates,
                     time_scale: 1.0, gh: &gh, continuation_gap: 0.0, designs: None, log_normaliser: None,
                 };
-                let louis = filter_nodes(&louis_inputs, true, &counts_rows, &exposure_rows).unwrap();
-                let block = filter_nodes(&block_inputs, false, &counts_rows, &exposure_rows).unwrap();
+                let louis = filter_nodes(&louis_inputs, &[true], true).unwrap();
+                let block = filter_nodes(&block_inputs, &[true], false).unwrap();
                 for (n, (l, b)) in louis.iter().zip(&block).enumerate() {
                     let (l, b) = (grid_bits(&l.grid), grid_bits(&b.grid));
                     compared += l.len();
