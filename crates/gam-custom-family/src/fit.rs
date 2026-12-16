@@ -2363,6 +2363,243 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
     Ok(terminal.mode)
 }
 
+/// The coefficient mode the outer search starts from, and the rule that chose it (#2661).
+///
+/// A nonconvex inner objective can hold several modes at one ρ, and then the criterion is a
+/// function of ρ only once a rule picks one (#2366). A family's own homotopy at the caller's
+/// ρ is the strongest rule, the walk from the most smoothed point `rho_anchor` is the next,
+/// and `caller`'s start is what remains. A continuation that cannot certify its choice
+/// declines, and the fit records that its mode came from a seed (#2612).
+fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    layout: &PenaltyLabelLayout,
+    rho_prior: &gam_problem::RhoPrior,
+    rho_anchor: &Array1<f64>,
+    rho0: &Array1<f64>,
+    caller: Option<ConstrainedWarmStart>,
+) -> (
+    Option<ConstrainedWarmStart>,
+    gam_solve::model_types::CoefficientModeSelection,
+) {
+    use gam_solve::model_types::CoefficientModeSelection;
+    match coefficient_objective_homotopy_seed(family, specs, options, layout, rho_prior, rho0) {
+        Ok(Some(seed)) => {
+            log::debug!("[OUTER] objective homotopy: {:?}", seed.certificate);
+            return (
+                Some(seed.warm_start),
+                CoefficientModeSelection::ObjectiveHomotopy {
+                    steps: seed.certificate.steps,
+                },
+            );
+        }
+        Ok(None) => {}
+        Err(refusal) => log::debug!("[OUTER] objective homotopy declined: {refusal}"),
+    }
+    if !inner_objective_may_have_several_modes(family) {
+        return (caller, CoefficientModeSelection::UniqueMode);
+    }
+    match anchored_continuation_seed(family, specs, options, layout, rho_prior, rho_anchor, rho0) {
+        Ok(seed) => {
+            log::debug!("[OUTER] anchored continuation: {:?}", seed.certificate);
+            (
+                Some(seed.warm_start),
+                CoefficientModeSelection::AnchoredContinuation {
+                    steps: seed.certificate.steps,
+                    endpoint_discrepancy: seed.certificate.endpoint_discrepancy,
+                },
+            )
+        }
+        Err(refusal) => {
+            log::debug!("[OUTER] anchored continuation declined: {refusal}");
+            (caller, declined_continuation_selection(&refusal))
+        }
+    }
+}
+
+/// The outer criterion of one fit. The search's own history is in [`CustomOuterState`].
+struct OuterCriterion<'a> {
+    specs: &'a [ParameterBlockSpec],
+    options: &'a BlockwiseFitOptions,
+    layout: &'a PenaltyLabelLayout,
+    rho_prior: &'a gam_problem::RhoPrior,
+    /// Where a cold evaluation starts: the mode the fit's rule chose, so that dropping the
+    /// history does not change the branch (#2349).
+    canonical_start: Option<&'a ConstrainedWarmStart>,
+    store: Option<&'a PersistentCustomFamilyCache>,
+    hessian_declared: bool,
+}
+
+impl OuterCriterion<'_> {
+    /// Price the criterion at `rho` with the derivatives `order` asks for.
+    ///
+    /// A failure is a statement about this `rho`: the search steps away from it, and a cause
+    /// that does not depend on `rho` ends the run once every candidate has met it (#2590).
+    fn evaluate<F: CustomFamily + Clone + Send + Sync + 'static>(
+        &self,
+        family: &F,
+        outer: &mut CustomOuterState,
+        rho: &Array1<f64>,
+        order: gam_solve::rho_optimizer::OuterEvalOrder,
+    ) -> Result<gam_problem::OuterEval, gam_solve::model_types::EstimationError> {
+        use gam_problem::OuterEval;
+        use gam_solve::rho_optimizer::OuterEvalOrder;
+        let mode = match order {
+            OuterEvalOrder::Value => EvalMode::ValueOnly,
+            OuterEvalOrder::ValueGradientHessian if self.hessian_declared => {
+                EvalMode::ValueGradientHessian
+            }
+            _ => EvalMode::ValueAndGradient,
+        };
+        let force_cold = outer.take_force_cold();
+        outer.adopt_accepted_steps();
+        // A failed evaluation prices no criterion, so it publishes no rank (#2765).
+        outer.last_criterion_rank = None;
+        outer.last_incumbent_mode_excess = None;
+        if mode != EvalMode::ValueOnly {
+            outer.begin_terminal_evaluation();
+        }
+        let starts = if force_cold {
+            outer.cold_mode_starts_for(rho, self.canonical_start)
+        } else {
+            outer.mode_starts_for(rho)
+        };
+        let eval = match evaluate_on_branch(
+            family,
+            self.specs,
+            self.options,
+            self.layout,
+            rho,
+            starts,
+            self.rho_prior,
+            mode,
+        ) {
+            Ok(eval) => eval,
+            Err(error) => {
+                let refusal = error.into_trial_point();
+                outer.record_refusal(refusal.clone());
+                return Err(refusal.into());
+            }
+        };
+        if let Some(refusal) = self.refusal(&eval, mode, rho.len()) {
+            outer.record_refusal(refusal);
+            return Ok(OuterEval::infeasible(rho.len()));
+        }
+        crate::warm_start::publish_outer_selected_evaluation(&eval);
+        // The next evaluation at this very θ is served the mode found here (#979, #3322).
+        if force_cold {
+            outer.record_cold_mode(rho, self.canonical_start, eval.warm_start.clone());
+        } else if mode == EvalMode::ValueOnly {
+            let seed = crate::warm_start::SeedIdentity::of(outer.seed_for(rho));
+            outer.record_value_probe(rho, seed, eval.warm_start.clone());
+        }
+        outer.last_criterion_rank = eval.criterion_rank;
+        outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
+        outer.last_error = None;
+        let inner_beta_hint = Some(Array1::from_iter(
+            eval.warm_start
+                .block_beta
+                .iter()
+                .flat_map(|beta| beta.iter().copied()),
+        ));
+        if mode == EvalMode::ValueOnly {
+            return Ok(OuterEval::value_only(eval.objective, rho.len(), inner_beta_hint));
+        }
+        store_persistent_custom_family_warm_start(self.store, self.specs, &eval.warm_start);
+        outer.record_first_order_mode(eval.warm_start);
+        outer.install_terminal_mode(
+            rho,
+            eval.objective,
+            &eval.gradient,
+            CustomFamilyOwnedMode {
+                objective: eval.objective,
+                rho: rho.clone(),
+                hyper_values: Array1::zeros(0),
+                inner: eval.inner,
+                psi_scores: None,
+            },
+        );
+        Ok(OuterEval {
+            cost: eval.objective,
+            gradient: eval.gradient,
+            hessian: eval.outer_hessian,
+            inner_beta_hint,
+        })
+    }
+
+    /// Why an evaluation at `mode` cannot be used, naming the channel that failed.
+    fn refusal(
+        &self,
+        eval: &OuterObjectiveEvalResult,
+        mode: EvalMode,
+        dimension: usize,
+    ) -> Option<CustomFamilyError> {
+        use gam_problem::HessianValue;
+        if !eval.inner_converged {
+            return Some(inner_solve_not_converged_error(
+                &eval.inner,
+                self.options,
+                dimension,
+                0,
+            ));
+        }
+        let requested = mode == EvalMode::ValueGradientHessian;
+        let channel = if !eval.objective.is_finite() {
+            "the objective is non-finite"
+        } else if eval.gradient.iter().any(|value| !value.is_finite()) {
+            "the outer gradient is non-finite"
+        } else {
+            match &eval.outer_hessian {
+                HessianValue::Unavailable if requested => {
+                    "the outer Hessian was requested and is unavailable"
+                }
+                HessianValue::Dense(hessian) if hessian.iter().any(|value| !value.is_finite()) => {
+                    "the outer Hessian is non-finite"
+                }
+                HessianValue::Operator(operator) if requested && operator.dim() != dimension => {
+                    "the outer Hessian does not match the outer dimension"
+                }
+                _ => return None,
+            }
+        };
+        Some(CustomFamilyError::trial_point(format!(
+            "custom-family outer evaluation refused: {channel} (objective={})",
+            eval.objective
+        )))
+    }
+
+    /// The Fellner–Schall step at `rho`. It exists only at a converged mode.
+    fn fixed_point_step<F: CustomFamily + Clone + Send + Sync + 'static>(
+        &self,
+        family: &F,
+        outer: &mut CustomOuterState,
+        rho: &Array1<f64>,
+    ) -> Result<gam_problem::EfsEval, gam_solve::model_types::EstimationError> {
+        let refusal = match outerobjectiveefs(
+            family,
+            self.specs,
+            self.options,
+            &self.layout.penalty_counts,
+            rho,
+            outer.warm_start_for(rho),
+            self.rho_prior.clone(),
+        ) {
+            Ok((step, mode, true, _)) => {
+                outer.warm_cache = Some(mode);
+                outer.last_error = None;
+                return Ok(step);
+            }
+            Ok((_, _, false, inner)) => {
+                inner_solve_not_converged_error(&inner, self.options, rho.len(), 0)
+            }
+            Err(error) => error.into_trial_point(),
+        };
+        outer.record_refusal(refusal.clone());
+        Err(refusal.into())
+    }
+}
+
 pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -2402,33 +2639,11 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     } else {
         load_persistent_custom_family_warm_start::<F>(family, specs, options, rho0.len())?
     };
-    // The cross-fit `FitArtifact` transfer (consume/capture below) reuses
-    // per-block β/ρ from a structurally-matching prior fit under a descriptor
-    // key that deliberately EXCLUDES the response. Per the
-    // `persistent_warm_start_fingerprint` contract, reusing β across fits is
-    // only admissible for families that opt into persistent warm-starts by
-    // providing a likelihood-data fingerprint (which is exactly what makes
-    // `persistent_warm_start_cache` `Some`). A family that opts out refuses a
-    // configured store above (gam#3002), so with no store it cold-starts and
-    // repeat fits of the same model are
-    // bit-reproducible: without this gate a second structurally-identical fit
-    // warm-starts off the first and settles on a different point within the
-    // inner solve's flat-basin tolerance (gam#1607 cluster 4 — the location-
-    // scale engine-vs-reference exact-replay parity), and successive process
-    // runs drift as each seeds off the previous run's on-disk artifact.
-    // Cross-fit warm start: when the exact response-keyed inner cache MISSES
-    // (a new fold / row population / reduced width), fall back to the
-    // descriptor-indexed FitArtifact store and transfer BOTH the smoothing
-    // parameters ρ AND a function-space-projected starting β from a
-    // structurally-matching prior fit. The parent stores RAW β; we least-
-    // squares project it onto this fold's reduced subspace via the new gauge
-    // lift `T_b`, so the transfer survives a differing reduced width (the LOSO
-    // p=37 vs p=35 case that the exact-key path skips with "cached inner beta
-    // length mismatch"). This is exactness-preserving — a warm (ρ, β) only sets
-    // the inner Newton / outer REML starting iterate, which still runs to its
-    // KKT/REML certificate — and behavior-neutral on a cold store (no parent ⇒
-    // rho0 + cold β unchanged). Any anomaly degrades that block (or the whole
-    // transfer) to cold.
+    // When no record of this very fit exists, a structurally matching earlier fit lends its
+    // smoothing parameters and its coefficients, projected onto this fit's reduced space. The
+    // descriptor that finds it leaves the response out, so only a family that fingerprints its
+    // likelihood data has a store to read (gam#1607). A lent start changes where the solves
+    // begin and not what certifies them.
     if persistent_warm_start.is_none() && !rho0.is_empty() {
         if let Some(cache) = persistent_warm_start_cache.as_ref() {
             if let Some(warm) = consume_fit_artifact::<F>(
@@ -2459,6 +2674,14 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         }
     }
 
+    // A refusal names its descending ray in the coordinates of the caller's blocks (#979).
+    let in_raw_frame = |mut refusal: CustomFamilyError| {
+        refusal.map_descending_ray_direction(&|reduced| {
+            lift_direction_to_raw(&canonical.gauge, reduced)
+        });
+        refusal
+    };
+
     if rho0.is_empty() {
         let physical_rho0 = expand_labeled_log_lambdas(&rho0, &label_layout)?;
         let per_block = split_labeled_log_lambdas(&rho0, &label_layout)?;
@@ -2469,12 +2692,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             options,
             persistent_warm_start.as_ref(),
         )
-        .map_err(|mut refusal| {
-            refusal.map_descending_ray_direction(&|reduced| {
-                lift_direction_to_raw(&canonical.gauge, reduced)
-            });
-            refusal
-        })?;
+        .map_err(in_raw_frame)?;
         let warm_start = constrained_warm_start_from_inner(&rho0, &inner);
         // An unconverged solve never seeds a later fit (#2902).
         if inner.converged {
@@ -2488,11 +2706,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             // The terminal verdict travels typed, as the fixed-log-lambda route
             // returns it (#1561): the Jeffreys arming lifecycle reads its terminal
             // reason as arming evidence, and text carries none (#979).
-            let mut refusal = inner_solve_not_converged_error(&inner, options, 0, 0);
-            refusal.map_descending_ray_direction(&|reduced| {
-                lift_direction_to_raw(&canonical.gauge, reduced)
-            });
-            return Err(refusal);
+            return Err(in_raw_frame(inner_solve_not_converged_error(&inner, options, 0, 0)));
         }
         refresh_all_block_etas(family, specs, &mut inner.block_states)?;
         let penalized_objective = inner_penalized_objective(
@@ -2543,68 +2757,21 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         return Ok(fit);
     }
 
-    use gam_problem::OuterEval;
-    use gam_solve::model_types::EstimationError;
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
 
-    // #2349 — shared "re-evaluate COLD" pulse. The outer cost-stall guard raises
-    // it when it grants a STUCK-stall escape (a near-separating profiled fit
-    // whose warm-started trajectory carries value hysteresis on a near-flat
-    // inner ridge). The outer-eval closures below observe it, drop the warm
-    // cache, and re-solve the inner problem cold so search descends a consistent
-    // objective surface instead of grinding to `max_iter` at a non-stationary
-    // point.
-    let outer_force_cold = Arc::new(AtomicBool::new(false));
-    // #2668 — accepted outer steps, advanced by the optimizer's accept observer.
-    // The outer-eval closures read it so that only an accepted iterate's inner
-    // mode seeds the search, and a rejected trial never does.
-    let outer_accepted_steps = Arc::new(AtomicUsize::new(0));
-    let outer_options = options.clone();
-
     let n_rho = rho0.len();
-    let (cap_gradient, cap_hessian) =
-        custom_family_outer_derivatives(family, specs, &outer_options);
+    let (gradient, hessian) = custom_family_outer_derivatives(family, specs, options);
     let outer_hessian_absence =
-        crate::joint_newton::custom_family_outer_hessian_absence(family, specs, &outer_options);
-    let derivative_policy = family.outer_derivative_policy(specs, &outer_options);
-    let hessian = cap_hessian;
-    let need_outer_hessian = hessian.is_analytic();
-    log::debug!(
-        "[OUTER] custom family derivative-policy: n_params={} gradient={:?} hessian={:?} capability={:?} requested_outer_hessian={} inner_hvp_available={} outer_hvp_available={} outer_dense_available={}",
-        n_rho,
-        cap_gradient,
-        hessian,
-        derivative_policy.capability,
-        need_outer_hessian,
-        family.inner_coefficient_hessian_hvp_available(specs),
-        family.outer_hyper_hessian_hvp_available(specs),
-        family.outer_hyper_hessian_dense_available(specs),
-    );
-    // EFS / HybridEfs structural property (`H^{-1/2} B_k H^{-1/2} ≽ 0` plus a
-    // parameter-independent nullspace, Wood-Fasiolo) fails for multi-block
-    // families whose joint likelihood Hessian depends on β.
-    let multi_block_beta_dependent =
-        specs.len() > 1 && family.exact_newton_joint_hessian_beta_dependent();
-    // The criterion of a constrained family prices the cone normalizer, which the EFS fixed
-    // point does not model (gam#2765).
-    let prices_cone_normalizer = pre_fit_declares_linear_constraints(family, raw_specs);
-    // Calibrate the outer solver to the n-scaled profiled REML/LAML objective.
-    // The profiled criterion is a sum over n observations, so |f| ~ O(n) for
-    // every family. Without this calibration the outer search uses a bare
-    // absolute gradient floor of `outer_tol ≈ 1e-5`, forcing iteration until
-    // |g| ≤ 1e-5 even when |f| ~ 200 and τ·(1+|f|) ~ 2e-3 already signals
-    // convergence in the relative-to-cost sense.
-    // Mirroring the spatial exact-joint outer fix (#1053/#1066/#1069) and
-    // the primary REML outer (solver/estimate.rs) for the custom-family path.
-    let n_obs = criterion_observation_count(specs);
-    let p_total: usize = specs.iter().map(|s| s.design.ncols()).sum();
-    // Establish the ρ box once, validated, so its floor and ceiling reach both
-    // the optimizer bounds and the per-term tightening from a single source
-    // that cannot be transposed (#2370).
-    // The per-coordinate ρ at which each penalized term's structural effective
-    // df reaches one. This is both the optimizer's upper bound and — because
-    // every term sits on its penalty nullspace there, leaving a unique
-    // parametric mode — the anchor of the #2366 continuation below.
+        crate::joint_newton::custom_family_outer_hessian_absence(family, specs, options);
+    let hessian_declared = hessian.is_analytic();
+    // The fixed-point step needs `H^{-1/2} B_k H^{-1/2} ≽ 0` and a parameter-independent null
+    // space (Wood and Fasiolo). A coupled likelihood whose Hessian moves with β has neither, the
+    // step does not model the cone normalizer that a constrained criterion prices (gam#2765),
+    // and its evaluator reads one free ρ per per-block penalty.
+    let fixed_point_applies = !(specs.len() > 1
+        && family.exact_newton_joint_hessian_beta_dependent())
+        && !pre_fit_declares_linear_constraints(family, raw_specs)
+        && label_layout.supports_direct_physical_efs();
     let ResolvabilityRhoDomain {
         lower: rho_lower_bounds,
         upper: rho_upper_bounds,
@@ -2616,759 +2783,137 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         n_rho,
         options.rho_lower_bound,
     )?;
-    // The #2366 continuation anchor is the MAXIMAL-smoothing ρ — the uniform
-    // ceiling — and not the per-term upper bound above.
-    //
-    // The two coincided while the effective-df floor was absolute: a term that
-    // could not reach df = 1 was exempt, so its bound WAS the ceiling. #2608
-    // made the floor relative for exactly those terms, holding a rank-deficient
-    // term at a fraction of the df it can reach. That is a deliberately
-    // PARTIAL collapse, which is the opposite of what the anchor needs: the
-    // anchor's whole justification is that every penalized term sits on its
-    // penalty nullspace there, leaving a unique parametric mode that the
-    // caller's coefficients cannot select. Retaining half of a rank-1 term's
-    // attainable df leaves it at ρ = ln γ, where a nonconvex inner problem
-    // still has all of its modes — anchoring there hands branch selection back
-    // to the seed, which is the property #2366 exists to remove.
-    //
-    // The anchor is therefore derived from the ρ-box's own ceiling. It is not a
-    // fresh constant, and it can only ever sit at or above the per-term bound,
-    // so the continuation still starts at the most-smoothed admissible point.
-    let continuation_anchor = rho_upper_bounds.clone();
-
-    // #2366: for a family whose complete coefficient objective is nonconvex,
-    // `argmin_θ ℓ_p(θ, ρ)` can contain disconnected modes and the outer
-    // criterion is only a function of ρ once a selection rule is fixed. Seed
-    // the search with the mode that rule names — the endpoint of the
-    // continuation from the maximal-smoothing anchor — instead of with whatever
-    // mode the caller's coefficients happen to reach.
-    //
-    // Hessian β-dependence remains necessary because a β-independent Hessian
-    // defines a quadratic objective, but it is not sufficient for nonconvexity:
-    // multinomial logit's `XᵀW(β)X` varies with β while remaining PSD. A family
-    // that certifies global convexity has no competing basins, so an
-    // exponentially refined branch-tracking continuation is both mathematically
-    // irrelevant and potentially much more expensive than the fit itself.
-    // A family-owned objective homotopy is the strongest mode definition: its
-    // zero member supplies a unique coefficient mode at the caller's actual
-    // rho, and the path changes only the family augmentation being armed. In
-    // particular, a conditional Firth refit must follow Jeffreys strength
-    // 0→1 from the already-certified unbiased mode; walking rho from maximal
-    // smoothing solves a different selection problem and can discard that
-    // authoritative mode before the Firth objective is even reached.
-    // A continuation that cannot certify its mode selection DECLINES; it does
-    // not kill the fit (#2612).
-    //
-    // Its sibling `anchored_continuation_seed` has carried that contract since
-    // #2366 — "the production caller logs a refusal and keeps its existing seed,
-    // so declining a continuation still never turns a fit that works today into
-    // a failure" — and this call site was the one place that read the same kind
-    // of refusal as fatal. The asymmetry does not survive stating: refusing the
-    // whole fit does not make `V(ρ)` well defined, it only denies the caller the
-    // answer that the pre-#2366 seed would have produced. Measured on the
-    // penguins stride-4 armed refit, that asymmetry was the entire user-visible
-    // failure — a `FIT FAILED after 8.9s` where the seed the caller had already
-    // certified was sitting in `persistent_warm_start`.
-    //
-    // What a decline costs is real and is logged rather than hidden: the mode is
-    // then selected by the caller's coefficients, so `θ̂` is a functional of the
-    // seed for this fit and the #2366 guarantee does not hold for it.
-    let objective_homotopy_seed = match coefficient_objective_homotopy_seed(
+    // The upper bound is the most smoothed point of the domain: every penalized term sits on
+    // its penalty null space there, so the mode the continuation starts from is unique.
+    let (starting_mode, coefficient_mode_selection) = starting_coefficient_mode(
         family,
         specs,
-        &outer_options,
+        options,
         &label_layout,
         &rho_prior,
+        &rho_upper_bounds,
         &rho0,
-    ) {
-        Ok(seed) => seed,
-        Err(refusal) => {
-            log::debug!(
-                "[OUTER] coefficient-objective continuation declined with typed refusal: \
-                 {refusal}. The armed coefficient mode is therefore selected by the caller's \
-                 seed rather than by the continuation, so it is not the #2366 canonical mode \
-                 for this fit"
-            );
-            None
-        }
-    };
-    // The rule that selected the mode is recorded on the fit (#2661), so a
-    // declined continuation is visible to a caller, not only in this log.
-    let mode_seed = if let Some(certified) = objective_homotopy_seed {
-        // Report the quantity that CERTIFIED, which `continuation_refinement_decision` says is
-        // the criterion agreement over `REQUIRED_CONSECUTIVE_AGREEMENTS` refinements, never the
-        // state discrepancy. Printing `discrepancy <= inner tolerance` claimed a relation the rule
-        // does not test and that a real certificate can violate: the #2612 fixture certifies at a
-        // discrepancy of 5.4e-5 against an `inner_tol` of 1e-5, so the line asserted a false
-        // inequality about the very certificate it was announcing (gam#4567). The discrepancy and
-        // the tolerance are still printed, as the carried numbers they are.
-        log::debug!(
-            "[OUTER] coefficient-objective continuation certified at {} steps on {} consecutive \
-             agreement(s): criterion agreement {:.3e} <= criterion resolution {:.3e}; carried \
-             endpoint discrepancy {:.3e}, inner tolerance {:.3e}, observed contraction factor {:?}",
-            certified.certificate.steps,
-            certified.certificate.consecutive_agreements,
-            certified.certificate.criterion_agreement,
-            certified.certificate.criterion_resolution,
-            certified.certificate.endpoint_discrepancy,
-            certified.certificate.inner_tolerance,
-            certified.certificate.observed_contraction_factor,
-        );
-        (
-            Some(certified.warm_start),
-            gam_solve::model_types::CoefficientModeSelection::ObjectiveHomotopy {
-                steps: certified.certificate.steps,
-            },
-        )
-    } else if inner_objective_may_have_several_modes(family) {
-        match anchored_continuation_seed(
-            family,
-            specs,
-            &outer_options,
-            &label_layout,
-            &rho_prior,
-            &continuation_anchor,
-            &rho0,
-        ) {
-            Ok(certified) => {
-                // The certifying quantity, as above (gam#4567).
-                log::debug!(
-                    "[OUTER] #2661 anchored continuation certified at {} steps on {} consecutive \
-                     agreement(s): criterion agreement {:.3e} <= criterion resolution {:.3e}; \
-                     carried endpoint discrepancy {:.3e}, inner tolerance {:.3e}, observed \
-                     contraction factor {:?}",
-                    certified.certificate.steps,
-                    certified.certificate.consecutive_agreements,
-                    certified.certificate.criterion_agreement,
-                    certified.certificate.criterion_resolution,
-                    certified.certificate.endpoint_discrepancy,
-                    certified.certificate.inner_tolerance,
-                    certified.certificate.observed_contraction_factor,
-                );
-                (
-                    Some(certified.warm_start),
-                    gam_solve::model_types::CoefficientModeSelection::AnchoredContinuation {
-                        steps: certified.certificate.steps,
-                        endpoint_discrepancy: certified.certificate.endpoint_discrepancy,
-                    },
-                )
-            }
-            Err(refusal) => {
-                log::debug!(
-                    "[OUTER] #2661 anchored continuation declined with typed refusal: {refusal}"
-                );
-                (
-                    persistent_warm_start.clone(),
-                    declined_continuation_selection(&refusal),
-                )
-            }
-        }
-    } else {
-        (
-            persistent_warm_start.clone(),
-            gam_solve::model_types::CoefficientModeSelection::UniqueMode,
-        )
-    };
-    let (initial_warm_cache, coefficient_mode_selection) = mode_seed;
-    // What "cold" means when the stall guard drops the warm cache. Dropping it
-    // to `None` sends the inner solve back to whatever coefficients the caller
-    // supplied — trajectory-independent, but arbitrary, and for a nonconvex
-    // family that is a seed selecting a branch. The point of the pulse is to
-    // re-solve on a surface that does not depend on the path taken, so the
-    // fallback is the anchored mode: cold means CANONICAL, not arbitrary.
-    let canonical_seed = initial_warm_cache.clone();
-    // gam#3173: the fit's fixed starts, the anchored mode and the caller's seed. Every evaluation
-    // also solves a mode from each and publishes the certified one with the lowest penalized
-    // objective (`evaluate_on_branch`). A family whose inner objective has one mode needs none.
+        persistent_warm_start.clone(),
+    );
+    // Every evaluation also solves a mode from each of these and publishes the certified one
+    // with the lowest penalized objective (gam#3173).
     let fixed_starts = fixed_mode_starts(
         family,
-        [canonical_seed.clone(), persistent_warm_start.clone()],
+        [starting_mode.clone(), persistent_warm_start.clone()],
     );
-    let problem = OuterProblem::new(n_rho)
-        .with_stuck_stall_cold_reeval_signal(
-            Arc::clone(&outer_force_cold),
-            Arc::clone(&outer_accepted_steps),
-        )
-        .with_gradient(cap_gradient)
+    let mut problem = OuterProblem::new(n_rho)
+        .with_gradient(gradient)
         .with_hessian(hessian)
-        // #2359's optimize-3/certify-4 lifecycle (#2898), for an armed Jeffreys
-        // term only. The exact Hessian stays declared, and the terminal mint
-        // requests `ValueGradientHessian` from that declaration whatever the
-        // search plan is. With the term armed, the search runs BFGS on the exact
-        // analytic gradient, so the order-five Jeffreys curvature (D²H_Φ, the
-        // completion pair correction, the third information derivative) is
-        // priced once at the certificate instead of on every ARC trial, rejected
-        // trials included. At 2f844874e on survival marginal-slope 160×6, ARC
-        // search took 178.2 s to V=264.68231024 with 11 strict-saddle windows,
-        // and order five was 59-60% of that time; gradient-only search took
-        // 19.6 s to V=264.68203561 and minted (6,0,0) with λ_min=1.68e-4.
-        //
-        // An unarmed family has no order-five pieces, so that saving does not
-        // exist, and the exact-curvature search is the cheaper plan (#3306). On
-        // the unarmed binary Bernoulli marginal-slope fit (80,016 rows, p=81,
-        // 13 ρ), BFGS spent ~380 s per seed and ended in a line-search
-        // refusal, while ARC reached the certified value in 16-19 evaluations
-        // (~40-95 s).
+        // An armed Jeffreys term makes the outer Hessian an order-five computation, most of an
+        // evaluation's cost, so the search then runs on the gradient and the certificate alone
+        // prices the Hessian (#2898). Without the term the Hessian pays for itself (#3306).
         .with_prefer_gradient_only(family.joint_jeffreys_term_required())
-        // The mode-selection consumer below requires a certified local minimum,
-        // not merely a stationary point whose raw negative curvature was cleared
-        // by the generic gradient-residue floor. Declare that requirement before
-        // optimization so the mint can escape and re-optimize such a saddle.
-        //
-        // Gated on `need_outer_hessian` (this family's own
-        // `DeclaredHessianForm::is_analytic()`, computed above) because the
-        // requirement is only satisfiable when the family exposes an analytic
-        // outer Hessian. `custom_family_outer_derivatives` returns
-        // `DeclaredHessianForm::Unavailable` unless `use_outer_hessian`,
-        // `include_exact_newton_logdet_h` and `policy.capability.has_hessian()`
-        // all hold; the middle one needs `exact_newton_outerobjective()` to be
-        // `RidgedQuadraticReml` or `StrictPseudoLaplace`, which the dispersion
-        // location-scale families are not.
-        //
-        // When the form is `Unavailable`, `certify_fixed_point_optimality`
-        // never requests curvature (`wants_analytic_hessian` is false), so
-        // `certificate.hessian_psd()` is `None` — and
-        // `certificate_meets_curvature_requirement` treats `None` exactly like
-        // `Some(false)`. The fit is then refused for an ABSENCE of evidence
-        // rather than evidence of a saddle, with the escape path this
-        // requirement was declared to enable unable to engage because there is
-        // no measured curvature to escape from. Measured on a converged fit:
-        //
-        //   |Pg|=4.008e-3  bound=8.464e-3  -> stationary
-        //   hessian_psd=n/a  curvature_source=unavailable
-        //   plan=solver=Efs  claimed_converged=true  |step|=0.000000e0
-        //
-        // Demanding a measurement the family cannot produce refuses every such
-        // fit unconditionally. Where the family DOES expose an analytic Hessian
-        // the requirement is unchanged and still binds, saddle escape included.
-        .with_require_measured_psd(need_outer_hessian)
-        .with_disable_fixed_point(multi_block_beta_dependent || prices_cone_normalizer)
+        // The fit needs a local minimum and not only a stationary point. Where the family
+        // declares no Hessian nothing can measure that, and the requirement would refuse
+        // every fit for want of evidence.
+        .with_require_measured_psd(hessian_declared)
+        .with_disable_fixed_point(!fixed_point_applies)
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
         .with_initial_rho(rho0.clone())
-        .with_problem_size(n_obs, p_total.max(1))
-        // Per-coordinate ρ domain (#2812): the interval on which each term's
-        // penalty is resolvable against its own design curvature, derived in
-        // `resolvability_rho_domain`. Its lower edge is where the term is
-        // unpenalized to the gradient's resolution, its upper edge where the term sits
-        // on its penalty null space to the gradient's resolution; a search that
-        // reaches either has found a structural result, not a wall. The hand
-        // ceiling of 12 and the effective-df floor of one that used to bound
-        // this search are gone with it.
-        .with_bounds(rho_lower_bounds.clone(), rho_upper_bounds.clone())
-        // #2954: which of those edges are the terms' limit models, so the mint may
-        // rail an exponential tail there and refuses by type at a literal face.
+        // The criterion is a sum over the observations, and so is the scale its gradient is
+        // judged on (#1053).
+        .with_problem_size(criterion_observation_count(specs), reduced_total.max(1))
+        .with_bounds(rho_lower_bounds, rho_upper_bounds)
+        // Which bounds are a term's limit model, where the certificate may rail (#2954).
         .with_limit_faces(rho_lower_is_limit, rho_upper_is_limit);
-    // The search enters from the one start `rho0`: the caller's pinned ρ, the
-    // validated warm ρ, or the derived cold start. No seed lattice is ranked
-    // in front of it; the certified outer search owns every move from there.
-    let warm_start_present = persistent_warm_start.is_some();
-    // A low-level caller-keyed session wins. Otherwise derive the outer stream
-    // from the same explicit store and structural key used by the block record
-    // and cross-fit artifact owners.
-    // One warm-start source per fit: a warm start replaces the opportunistic
-    // outer cache.
-    let cache_session = if options.warm_start.is_some() {
-        None
-    } else {
-        options.cache_session.clone().or_else(|| {
+    // One source of starts per fit: a session the caller keyed, else one derived from the
+    // store, and neither beside a warm start.
+    let cache_session = match options.warm_start {
+        Some(_) => None,
+        None => options.cache_session.clone().or_else(|| {
             persistent_warm_start_cache.as_ref().and_then(|cache| {
                 gam_solve::persistent_warm_start::open_outer_session(&cache.store, &cache.key)
             })
-        })
+        }),
     };
-    let outer_cache_attached = cache_session.is_some();
-    let problem = if let Some(session) = cache_session {
-        let key_hex = session.key().to_hex();
-        log::debug!(
-            "[CACHE] attach key={}.. family-tag={} backend=outer-strategy mirrors={}",
-            &key_hex[..8.min(key_hex.len())],
-            std::any::type_name::<F>()
-                .rsplit("::")
-                .next()
-                .unwrap_or("?"),
-            options.cache_mirror_sessions.len(),
-        );
-        let mut p = problem.with_cache_session(session);
+    let start_is_named = persistent_warm_start.is_some() || cache_session.is_some();
+    if let Some(session) = cache_session {
+        problem = problem.with_cache_session(session);
         if !options.cache_mirror_sessions.is_empty() {
-            p = p.with_cache_mirror_sessions(options.cache_mirror_sessions.clone());
+            problem = problem.with_cache_mirror_sessions(options.cache_mirror_sessions.clone());
         }
-        p
-    } else {
-        problem
-    };
-    // The one warm-start rule (gam#3002, `OuterProblem::with_warm_start`): on the
-    // parent's inputs the point resumes the search that certified it, and every
-    // other search runs cold; on other inputs it can only join the independent
-    // multistart. A point of another width belongs to another search.
-    let problem = match options.warm_start.as_ref() {
-        Some(warm_start) => problem.with_warm_start(warm_start),
-        None => problem,
-    };
+    }
+    if let Some(warm_start) = options.warm_start.as_ref() {
+        problem = problem.with_warm_start(warm_start);
+    }
 
-    // An inner failure at one trial rho makes that trial infeasible, not the
-    // entire smoothing problem. Let the outer optimizer retreat and try its
-    // remaining certified strategies. If none reaches stationarity, the outer
-    // result below is returned as nonconvergence with checkpoint evidence;
-    // no fit or posterior approximation is assembled from the trial state.
-    let eval_outer = |family: &F,
-                      outer: &mut CustomOuterState,
-                      rho: &Array1<f64>,
-                      order: OuterEvalOrder|
-     -> Result<OuterEval, EstimationError> {
-        // #2349: consume the cold-reeval pulse once per outer evaluation. When
-        // active (a near-separating warm-start-hysteresis stall the outer guard
-        // flagged), every inner solve in this evaluation drops the warm cache
-        // and runs cold so search descends a trajectory-independent objective
-        // surface.
-        let force_cold = outer.take_force_cold();
-        // #2668: a step the optimizer accepted since the previous evaluation
-        // promotes its iterate's mode to the seed before this evaluation reads it.
-        outer.adopt_accepted_steps();
-        // A failed evaluation prices no criterion, so it publishes no rank (#2765).
-        outer.last_criterion_rank = None;
-        outer.last_incumbent_mode_excess = None;
-        // Genuinely value-only fulfilment (#979). A `Value` request from an outer
-        // cost or reactive-domain probe never consumes the outer
-        // gradient. The inner solve in `EvalMode::ValueOnly` already produces the
-        // converged block β; surface it as `inner_beta_hint` with a zero-length
-        // gradient and skip the full k²·n·p² coupled-joint LAML gradient assembly.
-        // A value probe seeds nothing: only an accepted iterate's mode does (#2668).
-        if matches!(order, OuterEvalOrder::Value) {
-            let seed_identity = crate::warm_start::SeedIdentity::of(outer.seed_for(rho));
-            let starts = if force_cold {
-                outer.cold_mode_starts_for(rho, canonical_seed.as_ref())
-            } else {
-                outer.mode_starts_for(rho)
-            };
-            return match evaluate_on_branch(
-                family,
-                specs,
-                &outer_options,
-                &label_layout,
-                rho,
-                starts,
-                &rho_prior,
-                EvalMode::ValueOnly,
-            ) {
-                Ok(eval) if eval.inner_converged && eval.objective.is_finite() => {
-                    crate::warm_start::publish_outer_selected_evaluation(&eval);
-                    // The gradient at this θ starts from the same seed and would
-                    // re-derive this mode; it is served there instead (#979, #3322).
-                    if force_cold {
-                        outer.record_cold_mode(rho, canonical_seed.as_ref(), eval.warm_start.clone());
-                    } else {
-                        outer.record_value_probe(rho, seed_identity, eval.warm_start.clone());
-                    }
-                    outer.last_criterion_rank = eval.criterion_rank;
-                    outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
-                    let inner_beta_hint = Some(Array1::from_iter(
-                        eval.warm_start
-                            .block_beta
-                            .iter()
-                            .flat_map(|beta| beta.iter().copied()),
-                    ));
-                    outer.last_error = None;
-                    Ok(OuterEval {
-                        cost: eval.objective,
-                        gradient: Array1::zeros(rho.len()),
-                        hessian: gam_problem::HessianValue::Unavailable,
-                        inner_beta_hint,
-                    })
-                }
-                Ok(eval) => {
-                    let failure = if eval.inner_converged {
-                        CustomFamilyError::trial_point(format!(
-                            "custom-family value-only outer objective was non-finite ({})",
-                            eval.objective
-                        ))
-                    } else {
-                        inner_solve_not_converged_error(&eval.inner, &outer_options, rho.len(), 0)
-                    };
-                    // A value probe never seeds the next evaluation (#2668), and an
-                    // unconverged solve never does either (#2902).
-                    outer.record_refusal(failure);
-                    Ok(OuterEval::infeasible(rho.len()))
-                }
-                Err(e) => {
-                    // The outer-objective evaluator's whole contract is "produce
-                    // the REML/LAML objective AT THIS rho", so every failure it
-                    // can report is a failure to evaluate at this rho, and the
-                    // outer optimizer's documented response to that is to reject
-                    // the trial and step away. Stringifying it into
-                    // `RemlOptimizationFailed` erased that: the variant carries
-                    // prose, `is_trial_point_infeasible` answers `false` for it,
-                    // and `into_objective_error` therefore graded a rho-local
-                    // refusal `Fatal`. A correctly typed
-                    // `CustomFamilyError::InnerSolveNotConverged` — a variant
-                    // that says in its own name that the trial point is
-                    // infeasible — died the same death here, which is why fixing
-                    // only the producer's type changed the message and not the
-                    // outcome (#2590).
-                    //
-                    // The classification is not a guess. If the cause really is
-                    // rho-independent it recurs at every probed rho, the seed
-                    // loop exhausts, and the run still ends — with this same
-                    // reason quoted, after a bounded number of cheap identical
-                    // failures. The reverse mistake killed fits that were
-                    // perfectly fittable one rho away (#2553, #2590). The two
-                    // costs are not comparable, so the boundary takes the safe
-                    // one.
-                    //
-                    // `into_trial_point` and not `trial_point`: the evaluator
-                    // now hands back a typed `CustomFamilyError`, and one that
-                    // already answers this question must be passed through, not
-                    // re-wrapped -- re-wrapping rendered it to text and prefixed
-                    // it a second time (gam#2667).
-                    let failure = e.into_trial_point();
-                    outer.record_refusal(failure.clone());
-                    Err(EstimationError::CustomFamily(failure))
-                }
-            };
-        }
-        let request_hessian =
-            matches!(order, OuterEvalOrder::ValueGradientHessian) && need_outer_hessian;
-        // Only a successful derivative-bearing evaluation may own the mode
-        // consumed by certified fit assembly. A failed analytic probe must not
-        // leave an older mode available for accidental substitution.
-        outer.begin_terminal_evaluation();
-        let starts = if force_cold {
-            outer.cold_mode_starts_for(rho, canonical_seed.as_ref())
-        } else {
-            outer.mode_starts_for(rho)
-        };
-        let eval_result = match evaluate_on_branch(
-            family,
-            specs,
-            &outer_options,
-            &label_layout,
-            rho,
-            starts,
-            &rho_prior,
-            if request_hessian {
-                EvalMode::ValueGradientHessian
-            } else {
-                EvalMode::ValueAndGradient
-            },
-        ) {
-            Ok(eval) if !eval.inner_converged => {
-                let failure = inner_solve_not_converged_error(&eval.inner, &outer_options, rho.len(), 0);
-                // An unconverged solve never seeds the next evaluation (#2902).
-                outer.record_refusal(failure);
-                // Recoverable at the trial level: the outer optimizer may
-                // retreat to another rho, but this state can never certify the
-                // outer solve or reach result assembly.
-                return Ok(OuterEval::infeasible(rho.len()));
-            }
-            Ok(eval)
-                if eval.objective.is_finite()
-                    && eval.gradient.iter().all(|v| v.is_finite())
-                    && match &eval.outer_hessian {
-                        gam_problem::HessianValue::Dense(hessian) => {
-                            hessian.iter().all(|v| v.is_finite())
-                        }
-                        gam_problem::HessianValue::Operator(op) => {
-                            !request_hessian || op.dim() == rho.len()
-                        }
-                        gam_problem::HessianValue::Unavailable => !request_hessian,
-                    } =>
-            {
-                let warm_start = eval.warm_start.clone();
-                // A cold evaluation's mode is served again at bitwise this θ (#3322).
-                if force_cold {
-                    outer.record_cold_mode(rho, canonical_seed.as_ref(), warm_start.clone());
-                }
-                outer.record_first_order_mode(warm_start.clone());
-                store_persistent_custom_family_warm_start(
-                    persistent_warm_start_cache.as_ref(),
-                    specs,
-                    &warm_start,
-                );
-                outer.last_error = None;
-                outer.last_criterion_rank = eval.criterion_rank;
-                outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
-                eval
-            }
-            Ok(eval) => {
-                // Name the failing channel. A requested Hessian that is simply unavailable
-                // was reported as "non-finite", which is how #979's terminal refusal came to
-                // read "value or gradient is non-finite" at a state whose search evaluations
-                // were all finite (job 1131465).
-                let channel = if !eval.objective.is_finite() {
-                    "the objective is non-finite"
-                } else if !eval.gradient.iter().all(|v| v.is_finite()) {
-                    "the outer gradient is non-finite"
-                } else if matches!(eval.outer_hessian, gam_problem::HessianValue::Unavailable) {
-                    "the outer Hessian was requested and is unavailable"
-                } else {
-                    "the outer Hessian is non-finite or does not match the outer dimension"
-                };
-                outer.record_refusal(CustomFamilyError::trial_point(format!(
-                    "custom-family outer evaluation refused: {channel} (objective={})",
-                    eval.objective
-                )));
-                // Recoverable (data-driven): the objective/derivatives became
-                // non-finite at this trial rho (e.g. separation / near-singular
-                // information), so the outer optimizer retreats from this infeasible
-                // point rather than the whole run hard-erroring. Exhausting
-                // those alternatives becomes a terminal nonconvergence error.
-                return Ok(OuterEval::infeasible(rho.len()));
-            }
-            Err(e) => {
-                // A failure to evaluate the objective at this rho is a
-                // statement about this rho — see the value-only probe above for
-                // why the boundary owns that classification (#2590), and why a
-                // typed error that already says so is passed through (#2667).
-                let failure = e.into_trial_point();
-                outer.record_refusal(failure.clone());
-                return Err(EstimationError::CustomFamily(failure));
-            }
-        };
-        crate::warm_start::publish_outer_selected_evaluation(&eval_result);
-        let inner_beta_hint = Some(Array1::from_iter(
-            eval_result
-                .warm_start
-                .block_beta
-                .iter()
-                .flat_map(|beta| beta.iter().copied()),
-        ));
-        let objective = eval_result.objective;
-        let gradient = eval_result.gradient;
-        let outer_hessian = eval_result.outer_hessian;
-        let mode = CustomFamilyOwnedMode {
-            objective,
-            // `pullback_labeled_outer_eval` has already made `rho` the
-            // semantic outer coordinate and added the labeled prior. Retain
-            // that coordinate rather than the evaluator's expanded physical
-            // smoothing vector.
-            rho: rho.clone(),
-            hyper_values: Array1::zeros(0),
-            inner: eval_result.inner,
-            psi_scores: None,
-        };
-        log::trace!(
-            "[OUTER-EVAL] order={order:?} request_hessian={request_hessian} cost={objective:.6e} \
-             |g|={:.6e} warm={} rho0={:.4}",
-            gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
-            outer.warm_cache.is_some(),
-            rho[0],
+    let criterion = OuterCriterion {
+        specs,
+        options,
+        layout: &label_layout,
+        rho_prior: &rho_prior,
+        canonical_start: starting_mode.as_ref(),
+        store: persistent_warm_start_cache.as_ref(),
+        hessian_declared,
+    };
+    // One complete search from `problem`'s seeds with its own state. The search raises
+    // `force_cold` to leave a stall that its history of modes caused (#2349), and advances
+    // `accepted_steps`, so that only an accepted step's mode seeds the next one (#2668).
+    let run_search = |family: &F, problem: OuterProblem| {
+        let force_cold = Arc::new(AtomicBool::new(false));
+        let accepted_steps = Arc::new(AtomicUsize::new(0));
+        let problem = problem.with_stuck_stall_cold_reeval_signal(
+            Arc::clone(&force_cold),
+            Arc::clone(&accepted_steps),
         );
-        outer.install_terminal_mode(rho, objective, &gradient, mode);
-        Ok(OuterEval {
-            cost: objective,
-            gradient,
-            hessian: outer_hessian,
-            inner_beta_hint,
-        })
+        let mut objective = problem
+            .build_objective_with_eval_order(
+                CustomOuterState::new_with_cold_signal(
+                    starting_mode.clone(),
+                    force_cold,
+                    accepted_steps,
+                )
+                .with_outer_derivative_pilot(family.outer_derivative_pilot_schedule())
+                .with_fixed_starts(fixed_starts.clone()),
+                |outer: &mut CustomOuterState, rho: &Array1<f64>| {
+                    let eval = criterion.evaluate(family, outer, rho, OuterEvalOrder::Value)?;
+                    Ok(eval.cost)
+                },
+                |outer: &mut CustomOuterState, rho: &Array1<f64>| {
+                    criterion.evaluate(family, outer, rho, OuterEvalOrder::ValueGradientHessian)
+                },
+                |outer: &mut CustomOuterState, rho: &Array1<f64>, order: OuterEvalOrder| {
+                    criterion.evaluate(family, outer, rho, order)
+                },
+                Some(|outer: &mut CustomOuterState| outer.reset()),
+                Some(|outer: &mut CustomOuterState, rho: &Array1<f64>| {
+                    criterion.fixed_point_step(family, outer, rho)
+                }),
+            )
+            .with_seed_inner_state(|outer: &mut CustomOuterState, beta: &Array1<f64>| {
+                outer.seed_cached_beta(n_rho, specs, beta)
+            })
+            .with_exact_polish(CustomOuterState::begin_exact_polish)
+            // The projected criterion prices a determinant over a rank that moves with the
+            // mode's face, so the search keeps each run on one rank (#2765).
+            .with_criterion_rank(|outer: &CustomOuterState| {
+                outer
+                    .last_criterion_rank
+                    .map(gam_solve::rho_optimizer::CriterionRank::single)
+            })
+            .with_incumbent_mode_excess(|outer: &CustomOuterState| {
+                outer.last_incumbent_mode_excess
+            })
+            // The mode the fit is built from is installed by value and gradient. The
+            // certificate asks for the Hessian at the same point itself (#2898).
+            .with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
+        let outcome = problem.run_certified(&mut objective, "custom family");
+        (outcome, objective.state)
     };
 
-    // One complete outer search from `problem`'s seeds, with its own objective
-    // state, stall pulse and accepted-step counter (#2349, #2668). A parallel
-    // multistart runs one per seed (gnomon#2359).
-    let run_outer =
-        |family: &F,
-         problem: &OuterProblem,
-         force_cold: Arc<AtomicBool>,
-         accepted_steps: Arc<AtomicUsize>|
-         -> (
-            Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
-            CustomOuterState,
-        ) {
-            let mut obj = problem.build_objective_with_eval_order(
-        CustomOuterState::new_with_cold_signal(
-            initial_warm_cache.clone(),
-            force_cold,
-            accepted_steps,
-        )
-        .with_outer_derivative_pilot(family.outer_derivative_pilot_schedule())
-        .with_fixed_starts(fixed_starts.clone()),
-        |outer: &mut CustomOuterState, rho: &Array1<f64>| {
-            // Start from the incumbent's inner mode when there is one — a converged
-            // inner solution gives a much better starting point. This was previously
-            // disabled for exact-Hessian families, forcing every inner solve to start
-            // from scratch (5-10 Newton steps instead of 1-2 with warm start).
-            //
-            // #2349: once the outer cost-stall guard has raised the cold-reeval
-            // pulse (near-separating warm-start hysteresis), drop the warm cache
-            // and run this probe cold so the profiled objective is a consistent
-            // function of ρ.
-            let force_cold = outer.take_force_cold();
-            // #2668: an accepted step promotes its iterate's mode before this probe
-            // reads the seed, and the probe itself never replaces it.
-            outer.adopt_accepted_steps();
-            outer.last_criterion_rank = None;
-            outer.last_incumbent_mode_excess = None;
-            let seed_identity = crate::warm_start::SeedIdentity::of(outer.seed_for(rho));
-            let starts = if force_cold {
-                outer.cold_mode_starts_for(rho, canonical_seed.as_ref())
-            } else {
-                outer.mode_starts_for(rho)
-            };
-            match evaluate_on_branch(
-                family,
-                specs,
-                &outer_options,
-                &label_layout,
-                rho,
-                starts,
-                &rho_prior,
-                EvalMode::ValueOnly,
-            ) {
-                Ok(eval) if eval.inner_converged && eval.objective.is_finite() => {
-                    crate::warm_start::publish_outer_selected_evaluation(&eval);
-                    // The gradient at this θ starts from the same seed and would
-                    // re-derive this mode; it is served there instead (#979, #3322).
-                    if force_cold {
-                        outer.record_cold_mode(rho, canonical_seed.as_ref(), eval.warm_start.clone());
-                    } else {
-                        outer.record_value_probe(rho, seed_identity, eval.warm_start.clone());
-                    }
-                    outer.last_criterion_rank = eval.criterion_rank;
-                    outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
-                    outer.last_error = None;
-                    Ok(eval.objective)
-                }
-                Ok(eval) => {
-                    let failure = if eval.inner_converged {
-                        CustomFamilyError::trial_point(format!(
-                            "custom-family value-only outer objective was non-finite ({})",
-                            eval.objective
-                        ))
-                    } else {
-                        inner_solve_not_converged_error(&eval.inner, &outer_options, rho.len(), 0)
-                    };
-                    // A value probe never seeds the next evaluation (#2668), and an
-                    // unconverged solve never does either (#2902).
-                    outer.record_refusal(failure);
-                    // Recoverable (data-driven): this value-only probe is the
-                    // line-search cost the outer optimizer calls most often. A
-                    // non-converged inner solve / non-finite objective at this trial
-                    // rho means the point is infeasible — return an infinite cost so
-                    // the line search retreats. If every candidate remains
-                    // infeasible, `problem.run` returns a terminal error and no
-                    // fit is assembled.
-                    Ok(f64::INFINITY)
-                }
-                Err(e) => {
-                    // A failure to evaluate the cost at this rho is a
-                    // statement about this rho (#2590); a typed error that
-                    // already says so is passed through, not re-prefixed
-                    // (#2667).
-                    let failure = e.into_trial_point();
-                    outer.record_refusal(failure.clone());
-                    Err(EstimationError::CustomFamily(failure))
-                }
-            }
-        },
-        |outer: &mut CustomOuterState, rho: &Array1<f64>| {
-            eval_outer(
-                family,
-                outer,
-                rho,
-                if need_outer_hessian {
-                    OuterEvalOrder::ValueGradientHessian
-                } else {
-                    OuterEvalOrder::ValueAndGradient
-                },
-            )
-        },
-        |outer: &mut CustomOuterState, rho: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(family, outer, rho, order)
-        },
-        Some(|outer: &mut CustomOuterState| {
-            outer.reset();
-        }),
-        Some(|outer: &mut CustomOuterState, rho: &Array1<f64>| {
-            if !label_layout.supports_direct_physical_efs() {
-                let failure = CustomFamilyError::UnsupportedConfiguration {
-                    reason: "custom-family EFS requires an identity per-block \
-                         penalty-coordinate layout with no fixed, tied, or joint penalties"
-                        .to_string(),
-                };
-                outer.record_refusal(failure.clone());
-                return Err(EstimationError::CustomFamily(failure));
-            }
-            let warm_ref = outer.warm_start_for(rho);
-            match outerobjectiveefs(
-                family,
-                specs,
-                &outer_options,
-                &label_layout.penalty_counts,
-                rho,
-                warm_ref,
-                rho_prior.clone(),
-            ) {
-                Ok((eval, warm, true, _inner)) => {
-                    outer.warm_cache = Some(warm);
-                    outer.last_error = None;
-                    Ok(eval)
-                }
-                Ok((_eval, _warm, false, inner)) => {
-                    let failure =
-                        inner_solve_not_converged_error(&inner, &outer_options, rho.len(), 0);
-                    // An unconverged solve never seeds the next evaluation (#2902).
-                    outer.record_refusal(failure.clone());
-                    // EFS cannot form a valid fixed-point update away from an
-                    // inner mode. Returning an error lets the outer strategy
-                    // runner try an analytically valid alternative; exhaustion
-                    // remains a terminal nonconvergence error.
-                    Err(EstimationError::CustomFamily(failure))
-                }
-                Err(e) => {
-                    // A failure to build the EFS update at this rho is a
-                    // statement about this rho (#2590).
-                    let failure = e.into_trial_point();
-                    outer.record_refusal(failure.clone());
-                    Err(EstimationError::CustomFamily(failure))
-                }
-            }
-        }),
-    )
-    .with_seed_inner_state(|outer: &mut CustomOuterState, beta: &Array1<f64>| {
-        outer.seed_cached_beta(n_rho, specs, beta)
-    })
-    .with_exact_polish(CustomOuterState::begin_exact_polish)
-    // #2765: the projected criterion prices `½·log|ZᵀMZ|₊` over a kept rank that moves
-    // with the inner mode's face, so the outer search keeps each run on one rank.
-    .with_criterion_rank(|outer: &CustomOuterState| {
-        outer
-            .last_criterion_rank
-            .map(gam_solve::rho_optimizer::CriterionRank::single)
-    })
-    // gam#3173: and beside the rank, the evidence that separates a trial which merely wandered
-    // to another rank from one that reached a mode this run's branch does not. The stratum rule
-    // chooses its restart candidate on this, because `f` is rank-independent and a criterion
-    // value is not.
-    .with_incumbent_mode_excess(|outer: &CustomOuterState| outer.last_incumbent_mode_excess)
-    // EFS may discover the optimum, but only the labeled analytic evaluator
-    // owns the exact objective/gradient/coefficient-mode identity consumed by
-    // fit assembly. Force the runner's final full-fidelity installation
-    // through that evaluator regardless of the search plan.
-    //
-    // That installation needs objective, gradient and mode, not curvature
-    // (#2898). The mint that follows at the same rho requests
-    // `ValueGradientHessian` wherever the Hessian is declared, re-installs the
-    // mode, and owns the Hessian the certificate judges and the smoothing
-    // correction reads. Installing at order four as well assembled the outer
-    // Hessian, order-five Jeffreys pieces included, twice at the selected point
-    // and discarded the first.
-    .with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
-            let outer_result = problem.run_certified(&mut obj, "custom family");
-            (outer_result, obj.state)
-        };
-
-    // A family that declares starts beside the fit's own searches each one in its
-    // own run, in parallel, and keeps the best certified (gnomon#2359), when it runs
-    // each search on its own member. A warm start or a cached outer session already
-    // names the search's start, so those fits run the one search from it.
+    // A family may declare further starts, each searched on its own member in parallel, and
+    // the best certified one is kept (gnomon#2359). A fit whose start is already named runs
+    // the one search from it.
     let independent_search = family.independent_outer_search().filter(|search| {
-        !search.additional_outer_start_levels().is_empty()
-            && !warm_start_present
-            && !outer_cache_attached
+        !search.additional_outer_start_levels().is_empty() && !start_is_named
     });
     let (outer_result, mut outer_state) = if let Some(search) = independent_search {
-        // The family predicts one search's working set with its caches at the
-        // size they take running alone on the availability read here, once.
         let serial_available =
             gam_runtime::resource::resample_memory_availability().available_bytes();
         let working_set = search.outer_search_working_set_bytes(specs, serial_available);
@@ -3377,43 +2922,24 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             "custom family",
             serial_available,
             usize::try_from(working_set).unwrap_or(usize::MAX),
-            |_, seed_problem, lane| {
-                // Each seed searches on its own member of the family: its
-                // per-fit state fresh and its memory choices read from its lane.
-                let member = search.outer_search_member(lane);
-                let force_cold = Arc::new(AtomicBool::new(false));
-                let accepted_steps = Arc::new(AtomicUsize::new(0));
-                let seed_problem = seed_problem.with_stuck_stall_cold_reeval_signal(
-                    Arc::clone(&force_cold),
-                    Arc::clone(&accepted_steps),
-                );
-                run_outer(&member, &seed_problem, force_cold, accepted_steps)
-            },
+            |_, seed_problem, lane| run_search(&search.outer_search_member(lane), seed_problem),
         );
         match multistart {
             Ok(mut outcome) => match outcome.winner {
                 Some(winner) => (outcome.outcomes.swap_remove(winner), outcome.payload),
-                // No seed certified: refuse with every seed's outcome. The
-                // first seed (the fit's own initial rho) lends its state for
-                // the refusal's last-evaluation evidence.
                 None => (Err(outcome.refusal("custom family")), outcome.payload),
             },
             Err(error) => (
                 Err(error),
                 CustomOuterState::new_with_cold_signal(
-                    initial_warm_cache.clone(),
-                    Arc::clone(&outer_force_cold),
-                    Arc::clone(&outer_accepted_steps),
+                    starting_mode.clone(),
+                    Arc::default(),
+                    Arc::default(),
                 ),
             ),
         }
     } else {
-        run_outer(
-            family,
-            &problem,
-            Arc::clone(&outer_force_cold),
-            Arc::clone(&outer_accepted_steps),
-        )
+        run_search(family, problem)
     };
 
     let last_error_detail = outer_state
@@ -3429,20 +2955,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let certified_outer = match outer_result {
         Ok(outer) => outer,
         Err(e) => {
-            // `rho_checkpoint` has ONE owner: `EstimationError::RemlDidNotConverge`
-            // carries the best iterate and tells the caller to resume the outer
-            // search there, and every other emission of the name in this file is
-            // the ρ its fit is actually at (`rho_star`, or the caller's fixed ρ).
-            // The warm cache is not that quantity — it is overwritten at EVERY
-            // objective evaluation, including rejected trial steps, so on a
-            // failed run it holds wherever the search died.
-            // Emitting it under the same name minted a second definition, and the
-            // two do diverge: on the #2501 by-group seed-3 refusal both appear in
-            // ONE message, agreeing on seven of eight coordinates and differing by
-            // a full 18.0 on the eighth, because the last evaluation was a
-            // near-floor trial point while the best iterate sat interior.
-            // `{e}` already carries the optimizer-owned checkpoint; this reports
-            // the cache as what it is.
+            // `{e}` carries the point to resume from. This is only where the search last stood,
+            // so it does not go by the name `rho_checkpoint`.
             let last_evaluated_rho = outer_state
                 .warm_cache
                 .as_ref()
@@ -3461,21 +2975,15 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                      {e}; last_evaluated_rho={last_evaluated_rho:?}; no fit was assembled.\
                      {last_error_detail}"
                 ),
-                last_refusal: outer_state.last_error.take().map(|mut refusal| {
-                    refusal.map_descending_ray_direction(&|reduced| {
-                        lift_direction_to_raw(&canonical.gauge, reduced)
-                    });
-                    Box::new(refusal)
-                }),
-                // The search's most recent uncertified inner solve, which a finite
-                // trial after it does not clear. Only the fit boundary reads it
-                // (#2943).
-                search_inner_refusal: outer_state.last_inner_refusal.take().map(|mut refusal| {
-                    refusal.map_descending_ray_direction(&|reduced| {
-                        lift_direction_to_raw(&canonical.gauge, reduced)
-                    });
-                    Box::new(refusal)
-                }),
+                last_refusal: outer_state
+                    .last_error
+                    .take()
+                    .map(|refusal| Box::new(in_raw_frame(refusal))),
+                // A finite trial after an uncertified inner solve does not clear it (#2943).
+                search_inner_refusal: outer_state
+                    .last_inner_refusal
+                    .take()
+                    .map(|refusal| Box::new(in_raw_frame(refusal))),
                 outer_error: std::sync::Arc::new(e),
             });
         }
