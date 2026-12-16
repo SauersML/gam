@@ -1377,8 +1377,9 @@ pub struct OuterCriterionCertificate {
     pub newton_polish: Option<NewtonPolishRecord>,
     /// How far the reported criterion value can sit from the criterion's true
     /// minimum, when the certificate's own evidence bounds it (#3331). `Some`
-    /// only when the Newton decrement certified the point: the decrement is the
-    /// one verdict that bounds the decrease left to the minimum. A first-order
+    /// only when a Newton decrement was formed at the point: it is the one
+    /// verdict that bounds the decrease left to the minimum, also where the
+    /// value's own rounding is above what the data can resolve. A first-order
     /// (gradient-band) certificate bounds the slope, not the value, so it
     /// carries `None`, as does a certificate stored before this field existed.
     #[serde(default)]
