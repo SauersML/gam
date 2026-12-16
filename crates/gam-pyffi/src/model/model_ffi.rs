@@ -149,7 +149,7 @@ impl PyFittedModel {
 
     #[getter]
     fn used_device(&self) -> bool {
-        self.model.payload().used_device
+        self.model.payload().used_device()
     }
 
     /// The columns a prediction reads.
@@ -194,9 +194,8 @@ impl PyFittedModel {
     /// survival"`, `"latent survival"`, `"gaussian location-scale"`,
     /// `"transformation-normal"`, or `"standard"`.
     ///
-    /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
-    /// which collapses distinct model classes onto a single tag; this label is
-    /// derived from the fitted family state.
+    /// Derived from the fitted family state, as the predict payloads and the CLI
+    /// derive it.
     #[getter]
     fn predict_class_name(&self) -> String {
         prediction_model_class_label(&self.model)

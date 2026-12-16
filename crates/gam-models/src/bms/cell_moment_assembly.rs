@@ -860,7 +860,6 @@ impl BernoulliMarginalSlopeFamily {
         }
         let point = BmsFlexProgramPoint::new(
             primary,
-            slope,
             beta_h,
             beta_w,
             intercept_root,
@@ -4959,7 +4958,6 @@ mod empirical_flex_jet_oracle_tests {
             let signed = observed_sign * eval_coeff4_at(&obs.coeff, z_obs);
             let point = BmsFlexProgramPoint::new(
                 &fx.primary,
-                b,
                 beta_h,
                 beta_w,
                 root,

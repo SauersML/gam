@@ -34,6 +34,7 @@ mod psis_gpd_moments_khat_saturates_heavy_tail;
 mod regression_affine_anchor_moment_both_tails;
 mod regression_decoder_incoherence_majorizer_is_psd_gauss_newton;
 mod regression_ordered_beta_bernoulli_assignment_hvp_block_structure;
+mod saved_model_round_trip;
 mod scad_mcp_majorizer_contract;
 mod scad_mcp_majorizer_not_psd;
 mod shape_constrained_alo_seed_validation_aborts_1191;

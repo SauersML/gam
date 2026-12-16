@@ -2629,6 +2629,9 @@ pub(crate) struct InnerObjectiveState {
     /// Joint-bundle `log λ`, parallel to the bundle's specs; empty when the
     /// family declares no joint penalties.
     joint: Vec<f64>,
+    /// The direction the solve held at a place, where it is one fit of an average
+    /// over a line.
+    held: Option<gam_problem::HeldDirection>,
     /// The family's Jeffreys/Firth augmentation strength `τ`, which multiplies
     /// every Jeffreys value, score and curvature the inner objective carries.
     /// `0` on the unbiased objective, `1` on the fully armed one, and the
@@ -2647,6 +2650,7 @@ impl InnerObjectiveState {
             joint: joint_bundle
                 .map(|bundle| bundle.log_lambdas().to_vec())
                 .unwrap_or_default(),
+            held: joint_bundle.and_then(|bundle| bundle.held().cloned()),
             jeffreys_strength: family.joint_jeffreys_term_strength(),
         }
     }
@@ -2681,6 +2685,7 @@ mod test_support {
                 joint: joint_bundle
                     .map(|bundle| bundle.log_lambdas().to_vec())
                     .unwrap_or_default(),
+                held: joint_bundle.and_then(|bundle| bundle.held().cloned()),
                 jeffreys_strength: 0.0,
             }
         }

@@ -1317,7 +1317,6 @@ dependencies = [
  "log",
  "ndarray",
  "num-dual",
- "opt",
  "rand 0.10.2",
  "rand_distr 0.6.0",
  "rayon",
@@ -1730,7 +1729,6 @@ dependencies = [
  "gam-terms",
  "gam-workspace-hack",
  "ndarray",
- "npyz 0.9.1",
  "rand 0.10.2",
  "statrs",
 ]

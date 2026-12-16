@@ -34,6 +34,16 @@ pub struct CrossBlockIdentifiabilityWarning {
     pub reason: String,
 }
 
+impl CrossBlockIdentifiabilityWarning {
+    /// The advisory of a fit that is smaller than the requested one.
+    pub(crate) fn advisory(&self) -> String {
+        format!(
+            "the {} block was dropped from the fit, because {} already reproduce it: {}",
+            self.candidate_label, self.anchor_summary, self.reason
+        )
+    }
+}
+
 /// Verdict of [`audit_and_compile_flex_candidate`].
 enum CandidateCompile {
     /// The candidate keeps `compiled.t_lw.ncols() > 0` directions.

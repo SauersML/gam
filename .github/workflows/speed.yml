@@ -4,7 +4,9 @@ name: Speed
 # models. The report is the job summary. The weekly run publishes its measurements to
 # bench/gha_results/speed, and only when every step finished: a run that broke off or measured a
 # selection would replace the whole table by a part of it. Its files are in the artifact.
-# A shared runner measures, it does not gate: a fit over the time limit is a line in the table.
+# A shared runner measures times, it does not gate them: a fit over the time limit is a line in the
+# table. Only the last step can fail on a result: whether gam finds the known best smoothing does
+# not depend on the runner.
 
 on:
   workflow_dispatch:
@@ -90,3 +92,9 @@ jobs:
         with:
           name: speed
           files: results
+
+      - name: Look for the best smoothing where it is hard to find
+        if: ${{ !cancelled() && !inputs.options }}
+        run: |
+          set -o pipefail
+          python bench/speed/optima.py | tee -a "$GITHUB_STEP_SUMMARY"

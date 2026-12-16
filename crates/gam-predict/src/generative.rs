@@ -625,7 +625,7 @@ pub fn generative_spec_for_saved_model(
 mod tests {
     use super::*;
     use gam_models::inference::model::{
-        FittedModel, FittedModelPayload, ModelKind,
+        FittedModel, FittedModelPayload,
     };
     use ndarray::Array2;
 
@@ -658,7 +658,6 @@ mod tests {
     fn expectile_surface_refuses_to_invent_a_gaussian_observation_law() {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
                 link: Some(gam_problem::types::StandardLink::Identity),
