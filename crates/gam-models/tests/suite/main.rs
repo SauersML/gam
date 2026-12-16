@@ -25,6 +25,7 @@ mod multinomial_dominated_face_2627;
 mod multinomial_lambda_selection_561;
 mod multinomial_parametric_penalty_2612;
 mod multinomial_payload_matches_the_fit_2612;
+mod multinomial_predict_factor_levels;
 mod multinomial_predictive_ratio_2612;
 mod multinomial_separation_arming_2612;
 mod negbin_theta_joint_certificate_3349;
