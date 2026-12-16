@@ -1360,6 +1360,57 @@ impl Lcg3038 {
     }
 }
 
+/// Proposals for `z ~ N(0, I)` inside the cone `rows·z + slack ≥ 0`, to be rejected outside it.
+///
+/// For any `λ ≥ 0` the cone lies in the half-space `(rowsᵀλ)·z ≥ −λ·slack`, so normal draws from that
+/// half-space, rejected outside the cone, have the same law. Draws from the whole space hardly
+/// ever reach a cone out in its tail, and a fit with several coefficients on their bounds has one.
+struct ConeProposals {
+    /// The half-space's normal, of any length.
+    normal: Array1<f64>,
+    /// Its distance from the origin, not positive when the cone holds the origin.
+    depth: f64,
+}
+
+impl ConeProposals {
+    /// The deepest such half-space, by Hildreth's iteration.
+    fn new(rows: &Array2<f64>, slack: &Array1<f64>) -> Self {
+        let mut multipliers = Array1::<f64>::zeros(rows.nrows());
+        let mut normal = Array1::<f64>::zeros(rows.ncols());
+        for i in (0..rows.nrows()).cycle().take(1000 * rows.nrows()) {
+            let row = rows.row(i);
+            let square = row.dot(&row);
+            if square > 0.0 {
+                let step = (-(row.dot(&normal) + slack[i]) / square).max(-multipliers[i]);
+                multipliers[i] += step;
+                normal.scaled_add(step, &row);
+            }
+        }
+        let length = normal.dot(&normal).sqrt();
+        let depth = if length > 0.0 { -multipliers.dot(slack) / length } else { 0.0 };
+        Self { normal, depth }
+    }
+
+    /// The `count`-th proposal. A cone that four million of them do not fill fails its test.
+    fn draw(&self, rng: &mut Lcg3038, count: usize) -> Array1<f64> {
+        assert!(count < 4_000_000, "the cone's half-space is {} deep and still too wide", self.depth);
+        let mut z = Array1::from_shape_fn(self.normal.len(), |_| rng.normal());
+        if self.depth > 0.0 {
+            // Marsaglia's exact draw of a normal beyond `depth`.
+            let beyond = loop {
+                let value = (self.depth * self.depth - 2.0 * rng.unit().ln()).sqrt();
+                if rng.unit() * value <= self.depth {
+                    break value;
+                }
+            };
+            let length = self.normal.dot(&self.normal).sqrt();
+            let along = z.dot(&self.normal) / length;
+            z.scaled_add((beyond - along) / length, &self.normal);
+        }
+        z
+    }
+}
+
 /// gam#3038: a location-scale survival fit whose time channel sits against
 /// its cone publishes its posterior-mean surfaces by integrating the
 /// cone-truncated posterior `π = N(β_unc, Σ) | C` it reports, not the
@@ -1485,6 +1536,11 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
         scaled.dot(&scaled.t())
     };
 
+    let proposed = {
+        let active = normal_inverse.dot(&gauge.t_full.t()).dot(&factor);
+        let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
+        ConeProposals::new(&constrained.constraints.a.dot(&active), &slack)
+    };
     let chunks = 16usize;
     let per_chunk = 250usize;
     let (n_rows, n_times) = published.survival.dim();
@@ -1500,8 +1556,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
             let mut accepted = 0usize;
             while accepted < per_chunk {
                 proposals += 1;
-                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
-                let displacement = factor.dot(&z);
+                let displacement = factor.dot(&proposed.draw(&mut rng, proposals));
                 let active = unconstrained
                     + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
                 let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
@@ -1776,6 +1831,11 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         }
         log_hazard.mapv(|value| (-value.exp()).exp())
     };
+    let proposed = {
+        let active = normal_inverse.dot(&gauge.t_full.t()).dot(&factor);
+        let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
+        ConeProposals::new(&constrained.constraints.a.dot(&active), &slack)
+    };
     let chunks = 16usize;
     let per_chunk = 250usize;
     let (samples, proposals) = (0..chunks)
@@ -1786,8 +1846,7 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
             let mut proposals = 0usize;
             while samples.len() < per_chunk {
                 proposals += 1;
-                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
-                let displacement = factor.dot(&z);
+                let displacement = factor.dot(&proposed.draw(&mut rng, proposals));
                 let active = unconstrained
                     + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
                 let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
