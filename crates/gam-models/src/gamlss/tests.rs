@@ -2573,11 +2573,6 @@ pub(crate) fn gaussian_location_scale_exact_newton_spatial_joint_hyper_returns_f
         .build_blocks(&rho, &mean_design, &noise_design, None, None)
         .expect("build blocks");
     assert_eq!(
-        noise_design.penalties.len(),
-        noise_design.penalties.len(),
-        "Gaussian scale-block rho layout must contain only formula-native penalties"
-    );
-    assert_eq!(
         blocks[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA]
             .penalties
             .len(),
@@ -4627,11 +4622,6 @@ pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879()
         build_term_collection_design(data.view(), &gauged).expect("gauge-fixed design");
     assert!(noise_design.intercept_range.is_empty());
     assert_eq!(noise_design.design.ncols(), 1);
-    assert_eq!(
-        noise_design.penalties.len(),
-        noise_design.penalties.len(),
-        "#3879: the binomial log-sigma rho layout carries only formula-native penalties"
-    );
     let rho = compose_theta_from_hints_test(
         mean_design.penalties.len(),
         noise_design.penalties.len(),

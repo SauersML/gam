@@ -2521,11 +2521,13 @@ pub(crate) fn fit_binomial_mean_wiggle(
     let mut last_measured_multiplier = f64::NAN;
     let mut mixer = FrozenIndexMixer::new(options.outer_max_iter)?;
     // The outer bound may be unbounded, so this loop carries its own stop. A pass whose residual
-    // did not fall discards the mixer's history and takes the scalar relaxed step. After an
-    // accelerated step the residual quotient is not a reading of the multiplier, so that step is
-    // damped by an older one and its failure only supplies the current one. The loop therefore
-    // gives up when a step damped by the multiplier measured on its own pass does not contract.
-    let mut damped_by_fresh_multiplier = false;
+    // did not fall discards the mixer's history and takes the scalar relaxed step. One such pass
+    // proves nothing: its damping may come from an older multiplier, and two more passes measure
+    // the current one and use it. But the map can also cycle through discards for ever. So the
+    // loop gives up at a discard once the lowest residual is older than the passes that led to
+    // it, those two aside.
+    let mut lowest_residual = f64::INFINITY;
+    let mut lowest_residual_pass = 0usize;
     let mut stopped = "the pass budget ran out";
     let mut dominant_multiplier = f64::NAN;
     // The operating point the de-aliasing metric is evaluated at: the composite
@@ -2675,15 +2677,18 @@ pub(crate) fn fit_binomial_mean_wiggle(
             .chain(step.iter().copied())
             .collect();
         let (advance, advance_kind, history_reset) = mixer.advance(&residual, relaxation)?;
-        if history_reset && damped_by_fresh_multiplier {
-            stopped = "a step damped by the multiplier just measured did not contract the residual";
+        let residual_norm = mixer.last_residual_norm().unwrap_or(f64::NAN);
+        if residual_norm < lowest_residual {
+            lowest_residual = residual_norm;
+            lowest_residual_pass = passes;
+        } else if history_reset && passes - lowest_residual_pass > lowest_residual_pass + 2 {
+            stopped = "the residual stopped reaching new lows";
             break;
         }
-        damped_by_fresh_multiplier = history_reset && dominant_multiplier.is_finite();
         log::debug!(
             "[WIGGLE-OUTER] #2748 pass {passes}: advance={advance_kind} |residual|={:.6e} \
              history_reset={history_reset}",
-            mixer.last_residual_norm().unwrap_or(f64::NAN),
+            residual_norm,
         );
         // The quotient of the next pass is `(1−t) + t·mu` only after a scalar
         // relaxed step; after an accelerated step it is not a reading of `mu`.
