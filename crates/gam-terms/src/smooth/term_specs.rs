@@ -1889,9 +1889,6 @@ impl TermCollectionDesign {
 // drivers to `gam-models` (`crate::fit_orchestration::drivers`) — they hold a
 // `gam_solve::UnifiedFitResult` and are consumed only by those drivers (#1521).
 
-
-}
-
 #[derive(Clone)]
 pub struct SpatialPsiDerivative {
     // These are derivatives with respect to psi = log(kappa), not log(length_scale).
