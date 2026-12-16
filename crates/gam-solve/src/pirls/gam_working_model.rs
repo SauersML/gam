@@ -12,6 +12,11 @@ use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
+use rayon::iter::IntoParallelIterator;
+
+/// Rows of an elementwise product that one task takes. A core multiplies this
+/// many in the time it takes to wake another one.
+const PRODUCT_ROWS_PER_TASK: usize = 16_384;
 
 fn size_buffer(buffer: &mut Array1<f64>, n: usize) {
     if buffer.len() != n {
@@ -1000,7 +1005,9 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             ndarray::Zip::from(&mut self.lastz)
                 .and(&jeffreys_eta_score)
                 .and(&self.lastweights)
-                .par_for_each(|zi, &score_i, &wi| {
+                .into_par_iter()
+                .with_min_len(PRODUCT_ROWS_PER_TASK)
+                .for_each(|(zi, &score_i, &wi)| {
                     if wi > 0.0 {
                         *zi += score_i / wi;
                     }
@@ -1015,7 +1022,9 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         ndarray::Zip::from(&mut self.workspace.weighted_residual)
             .and(&self.workspace.eta_buf)
             .and(&self.lastweights)
-            .par_for_each(|wr, &eta, &wi| {
+            .into_par_iter()
+            .with_min_len(PRODUCT_ROWS_PER_TASK)
+            .for_each(|(wr, &eta, &wi)| {
                 *wr = eta * wi;
             });
         let xt_w_eta = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
@@ -1024,7 +1033,9 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             .and(&self.workspace.eta_buf)
             .and(z)
             .and(&self.lastweights)
-            .par_for_each(|wr, &eta, &zi, &wi| {
+            .into_par_iter()
+            .with_min_len(PRODUCT_ROWS_PER_TASK)
+            .for_each(|(wr, &eta, &zi, &wi)| {
                 *wr = (eta - zi) * wi;
             });
         let mut gradient = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
