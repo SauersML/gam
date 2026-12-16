@@ -11,6 +11,11 @@
   (gam#4594). Such a mark pins the factors through their weighted sum only, so their joint law is
   a narrow ridge, and the filter's grid, laid along each factor by itself, stepped over it. The
   grid now follows the factors' joint covariance, at the same number of points.
+- **Laboratory values and other measurements enter an event-history model** (gam#2961). Declare a
+  mark `measured` and give its rows in the events table a `value`. Each reading is its formula's
+  mean, plus the latent state that all marks share, plus Gaussian noise with a fitted standard
+  deviation (`measurement_noise`). Readings then move the forecast risk of the diagnoses they go
+  together with, through `gamfit.fit_event_history`, `forecast_history` and `gam fit-events` alike.
 - **Event-history forecasts are posterior means.** `forecast`, `forecast_history`,
   `population_forecast` and `gam fit-events` returned the probability at the fitted coefficients.
   They now average it over the coefficients' posterior and return its standard deviation too

@@ -18,16 +18,38 @@ baseline predictor. Smooth genetic-score effects such as `s(time, by=prs)`
 enter that predictor.
 
 This is an exponential-of-linear Gaussian latent model. It is not a positive
-sum of signature intensities, and supplied covariates are not joint measurement
-channels. Missing covariates, genetic effects on latent dynamics, and learned
+sum of signature intensities, and a covariate is not a measurement of the latent
+state; a measured mark is. Missing covariates, genetic effects on latent dynamics, and learned
 disease-triggered state transitions require additional probability-model
 components; this API does not implement those components. Their mathematical
 target is specified in [latent-signatures.md](latent-signatures.md).
 
-Marks can be recurrent, once-only, or terminal. A once-only event removes its
-own mark from the risk set. A terminal event ends follow-up. Covariate changes
-are predictable: an event uses the covariate row in force immediately before
-its time.
+Marks can be recurrent, once-only, terminal, or measured. A once-only event
+removes its own mark from the risk set. A terminal event ends follow-up. Covariate
+changes are predictable: an event uses the covariate row in force immediately
+before its time.
+
+### Measured marks
+
+A measured mark never fires. Its rows are readings of the latent state, such as
+laboratory values, taken at any times within the follow-up:
+
+```text
+value = centre_d + scale_d (eta0_id(t) + a_d' z_i(t) + sigma_d e),   e ~ N(0, 1).
+```
+
+`centre_d` and `scale_d` are the mean and the standard deviation of the training
+readings, so that the loadings of every mark share one prior in one unit.
+`sigma_d` is fitted; `measurement_noise` returns it in the mark's own unit. The
+latent state is the one the other marks share. A high value therefore raises the
+risk of a diagnosis exactly as far as the two go together in the training data,
+and an early diagnosis tells the model what to expect of the next value. The
+readings' update of the latent state is exact, however precise they are.
+
+The model takes the times of the readings as given. When people are measured
+because they are ill, the visits carry information that this likelihood ignores.
+Skewed values belong on a scale where the noise is roughly symmetric, such as
+their logarithm.
 
 The recorded follow-up is the observation window. Pre-entry diagnoses establish
 risk status, but do not by themselves supply a fitted latent entry-state law.
@@ -177,7 +199,9 @@ therefore is not a way to read that disease's marginal baseline.
 Future terminal survival and mark counts integrate the killed latent process.
 Terminal counts are cumulative incidences, once-only counts are first-event
 probabilities before termination, and recurrent counts are expected numbers of
-events before termination.
+events before termination. A measured mark's count is zero: its readings move the
+state a forecast opens with. Pass them to `forecast_history` as
+`(time, mark, value)` among the events.
 
 ### What a forecast averages over
 
@@ -196,7 +220,8 @@ mesh, the Gauss-Hermite rule and the number of draws are each refined until
 their error is within the fit's `0.05` posterior standard deviations. The draws
 are seeded, so a forecast is reproducible.
 
-`baseline_rates` is the posterior mean of `exp(eta0)`. `latent_state` and `pit`
+`baseline_rates` is the posterior mean of `exp(eta0)`, and for a measured mark that
+of its mean value. `latent_state` and `pit`
 describe the training data under the fitted coefficients.
 
 ### Saving a predictor
@@ -248,7 +273,8 @@ model.forecast_history(
 
 The reference interval must include the requested horizon.
 Tables have columns `subjects: id, entry, exit`, `events: id, time, mark`,
-and `covariates: id, start, ...`. Categorical covariates retain their labels.
+and `covariates: id, start, ...`. With a mark declared `"measured"`, `events` also
+has a column `value`, empty for every other mark. Categorical covariates retain their labels.
 All declared covariates are required by this conditional model.
 
 ## Validation and interpretation
