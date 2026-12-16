@@ -1776,8 +1776,7 @@ pub struct ConstraintRowDependence {
 /// INDEX SPACE: every id here is a [`ConstraintRowId`] in the reduced set's own
 /// constraint-row space (`0..nrows()`), addressing `values()` / `bound()` /
 /// `row_norm()`. It is NOT a coefficient index, and `ConstraintSet` exposes no
-/// row-to-β map; a Khatri-Rao cone row's β support comes from
-/// `gam_problem::KhatriRaoConeConstraints::row_column_support`.
+/// row-to-β map.
 #[derive(Clone, Debug)]
 pub struct ReducedFace {
     /// Kept independent rows — the lowest-flat-index representative per direction,

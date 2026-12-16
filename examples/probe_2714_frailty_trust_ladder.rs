@@ -2,8 +2,7 @@
 //!
 //! The issue records that the quality binary installs no `log` backend, so
 //! everything the joint-Newton inner emits about WHY it refuses — the
-//! per-attempt trust ladder, the `TrustRatioRefinementWitness` model-consistency
-//! fault, the objective's measured resolution — is dropped. Every lane that has
+//! per-attempt trust ladder and the objective's measured resolution — is dropped. Every lane that has
 //! read this fixture has read it blind on that half, and turning it on costs one
 //! line.
 //!
