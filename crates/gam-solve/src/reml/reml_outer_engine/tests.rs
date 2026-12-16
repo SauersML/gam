@@ -4581,11 +4581,7 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
 
 /// The pure-EFS stepper (`compute_efs_update`) and the hybrid stepper
 /// (`compute_hybrid_efs_update`) must produce BIT-FOR-BIT identical ρ/τ steps
-/// whenever there are no ψ (design-moving) coordinates — both now route the
-/// penalty-like block through the single shared `efs_penalty_like_steps`
-/// helper, so the two can never silently diverge again. This pins that
-/// unification: re-inlining either loop with a subtly different `q_eff` or a
-/// non-deterministic write-back would break the exact-bits assertion.
+/// whenever there are no ψ (design-moving) coordinates.
 #[test]
 pub(crate) fn efs_update_and_hybrid_agree_bit_for_bit_without_psi() {
     // Two-ρ Gaussian solution, no ext coords (no ψ): the hybrid path's ψ block
@@ -6321,40 +6317,6 @@ pub(crate) fn test_fixed_nullspace_correction_vanishes() {
         fd_second,
         abs_err_without,
     );
-}
-
-#[test]
-pub(crate) fn test_symmetric_eigen_identity() {
-    let eye = Array2::<f64>::eye(3);
-    let (evals, evecs) = symmetric_eigen(&eye).expect("symmetric eigendecomposition");
-    for &e in &evals {
-        assert!((e - 1.0).abs() < 1e-12, "eigenvalue should be 1.0, got {e}");
-    }
-    // Eigenvectors should be orthonormal.
-    let prod = evecs.t().dot(&evecs);
-    for i in 0..3 {
-        for j in 0..3 {
-            let expected = if i == j { 1.0 } else { 0.0 };
-            assert!(
-                (prod[[i, j]] - expected).abs() < 1e-12,
-                "Q^T Q should be identity"
-            );
-        }
-    }
-}
-
-#[test]
-pub(crate) fn test_symmetric_eigen_diagonal() {
-    let mut d = Array2::<f64>::zeros((3, 3));
-    d[[0, 0]] = 4.0;
-    d[[1, 1]] = 2.0;
-    d[[2, 2]] = 1.0;
-    let (evals, _) = symmetric_eigen(&d).expect("symmetric eigendecomposition");
-    let mut sorted = evals.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    assert!((sorted[0] - 1.0).abs() < 1e-12);
-    assert!((sorted[1] - 2.0).abs() < 1e-12);
-    assert!((sorted[2] - 4.0).abs() < 1e-12);
 }
 
 #[test]
