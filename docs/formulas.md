@@ -634,13 +634,11 @@ zero (recover the null by default; opt into overfitting). Scale-free unless
 | `centers` (`k`) | auto | Number of centres. |
 | `length_scale` | none (scale-free) | Omitted: the pure polyharmonic kernel (no scale). `length_scale=auto`: the hybrid Duchon-Matérn kernel (κ = 1/length_scale) with κ derived from the data and learned by REML. `length_scale=<number>`: the hybrid kernel with κ pinned exactly as given, in every family (standard, survival, location-scale/GAMLSS, marginal-slope); a pinned number cannot be combined with `scale_dims=true`. |
 | `scale_dims` | `false` | Per-axis **relevance** (ARD by shrinkage): one gradient penalty `Σ(∂f/∂x_a)²` per input axis, each its own REML `λ_a`. REML flattens the surface along axes that don't earn their keep — automatic variable relevance via plain penalties. The kernel metric is held fixed at its knot-geometry init (not separately optimized). |
-| `periodic`, `period` | — | Axes that wrap (see below). |
+| `periodic`, `period` | — | Of one variable only: wrap (see below). |
 
-Radial smooths follow the same period rule as the rest of the DSL: declaring a
-period makes that axis periodic, so `matern(x, y, period=[2*pi, None])` needs no
-separate `periodic=`. In **one** dimension the period may be left out:
-`duchon(x, periodic=true)` wraps at the observed range. In two or more dimensions
-an axis that wraps must give its period.
+`duchon(x, period=2*pi)` wraps, and `duchon(x, periodic=true)` wraps at the observed
+range. The other radial smooths, and `duchon()` of several variables, have no
+periodic form; use `cyclic(x, period=...)` or `te(x, y, period=[2*pi, None])`.
 
 `duchon()` rejects `double_penalty` — the Hilbert-scale penalty (curvature +
 trend + mass + tension) is built in, each block with its own REML smoothing
@@ -803,9 +801,8 @@ and defaults to the smallest observed value. Both take numeric expressions such 
 
 `periodic=` names axes that wrap without giving a length: `periodic=true`, one
 `true`/`false` per variable, or a list of axis numbers from 0 (`periodic=[0]`). Only
-a cyclic basis (`cyclic()`, or `bs='cyclic'` on a tensor margin) and a radial smooth
-of one variable can take the length from the data; every other axis needs
-`period=`.
+a cyclic basis (`cyclic()`, or `bs='cyclic'` on a tensor margin) and `duchon()` of
+one variable can take the length from the data; every other axis needs `period=`.
 
 These are refused, because they contradict themselves or do not say which axis they
 mean:

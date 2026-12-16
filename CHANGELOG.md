@@ -32,9 +32,12 @@
   `docs/pvalues.md` gives the sizes.
 
 - **Smooths wrap where the formula says.** `duchon(x, periodic=true, period=2*pi)` wrapped at the
-  observed range and ignored the period. `matern(x, periodic=true)` and `thinplate(x, periodic=true)`
-  built a smooth that did not wrap. `te(x, z, bs='cyclic')` left both margins open; only the vector
-  form `bs=c('cyclic', 'cyclic')` wrapped them. All of them now wrap.
+  observed range and ignored the period, and `te(x, z, bs='cyclic')` left both margins open unless
+  it was written `bs=c('cyclic', 'cyclic')`. Both now wrap.
+  **Breaking:** `period=` and `periodic=` are refused on `matern()`, `thinplate()` and `duchon()` of
+  several variables. The first two added copies of the centers one period away, each with its own
+  coefficient, so the ends of the period did not meet. The third fits a sum of one-variable functions
+  and no interaction. Use `cyclic(x, period=...)` or `te(x, z, period=[...])`.
 
 - **Breaking: one spelling for each smooth option.** A period is `period=`, `origin=` and, for an axis
   whose length comes from the data, `periodic=`; the condition at an end of a spline is `bc=`,
@@ -43,7 +46,8 @@
   refused with the name to use. `period_start=a, period_end=b` is now `period=b-a, origin=a`; `side=`
   is `bc_left=` or `bc_right=`; `units=radians` is `radians=true`; `k_x=5, k_z=8` is `k=[5, 8]`.
   The values of `identifiability=` and `knot_placement=` have one name each too, and an error for
-  an unknown value lists the valid ones.
+  an unknown value lists the valid ones. `curv()` no longer takes `double_penalty=`, which had no
+  effect.
   `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing.
 
 - **A three-way interaction no longer depends on the names of the factor levels.** In

@@ -2491,15 +2491,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             ("matern", "double_penalty") => {
                 Some("resolved by the fit-time bootstrap-κ spectral test, not the cold build")
             }
-            // The constant-curvature RKHS Gram is full-rank positive
-            // definite (#1464), so it has no null space for a shrinkage
-            // ridge to act on: the candidate is built, comes out identically
-            // zero, and `filter_penalty_candidates` drops it as
-            // `ZeroMatrix`. The flag is therefore inert in BOTH directions
-            // here — which is exactly why the arm defaults it off.
-            ("curvature", "double_penalty") => {
-                Some("the curvature Gram is full-rank PD, so the ridge is identically zero")
-            }
             // `scale_dims=true` arms per-axis anisotropy for the Duchon arm as
             // `aniso_log_scales = Some(0, …, 0)`, which the spatial optimizer
             // then learns during the fit. Zero anisotropy is a literal model
@@ -2748,7 +2739,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
     // must reach the builder and CHANGE the spec.
     let probed = honoured + refused + inert.len();
     assert!(
-        probed >= 100,
+        probed >= 90,
         "the sweep should cover the whole option surface, only reached {probed} probes"
     );
     assert!(
@@ -6353,31 +6344,37 @@ fn build_wrapping(formula: &str) -> Result<SmoothBasisSpec, String> {
     Ok(terms.smooth_terms.remove(0).basis)
 }
 
-/// `duchon(x, periodic=true, period=8)` wrapped at the observed range, and a Matern
-/// or thin-plate smooth with `periodic=true` alone did not wrap at all.
+/// `duchon(x, periodic=true, period=8)` wrapped at the observed range.
 #[test]
-fn a_radial_smooth_wraps_at_its_period_or_the_observed_range() {
-    for kind in ["duchon", "matern", "thinplate"] {
-        for (options, expected) in [
-            ("periodic=true, period=8", Some(8.0)),
-            ("period=8", Some(8.0)),
-            ("periodic=true", Some(6.0)),
-            ("periodic=false", None),
-        ] {
-            let formula = format!("y ~ {kind}(x, {options})");
-            let basis = build_wrapping(&formula).unwrap_or_else(|error| panic!("{formula}: {error}"));
-            let (periodic, open) = match basis {
-                SmoothBasisSpec::Duchon { spec, .. } => (spec.periodic, spec.boundary.period().is_none()),
-                SmoothBasisSpec::Matern { spec, .. } => (spec.periodic, true),
-                SmoothBasisSpec::ThinPlate { spec, .. } => (spec.periodic, true),
-                other => panic!("{formula} built {other:?}"),
-            };
-            // A Duchon boundary would override the period.
-            assert!(open, "{formula}");
-            assert_eq!(periodic, expected.map(|period: f64| vec![Some(period)]), "{formula}");
-        }
-        let error = build_wrapping(&format!("y ~ {kind}(x, z, periodic=[0])")).expect_err(kind);
-        assert!(error.contains("`x` wraps") && error.contains("period="), "{error}");
+fn a_periodic_duchon_smooth_wraps_at_its_period_or_the_observed_range() {
+    for (options, expected) in [
+        ("periodic=true, period=8", Some(8.0)),
+        ("period=8", Some(8.0)),
+        ("periodic=true", Some(6.0)),
+        ("periodic=false", None),
+    ] {
+        let formula = format!("y ~ duchon(x, {options})");
+        let SmoothBasisSpec::Duchon { spec, .. } = build_wrapping(&formula).expect(options) else {
+            panic!("{formula} builds a Duchon smooth");
+        };
+        // A boundary would override the period.
+        assert!(spec.boundary.period().is_none(), "{formula}");
+        assert_eq!(spec.periodic, expected.map(|period: f64| vec![Some(period)]), "{formula}");
+    }
+}
+
+/// These built a smooth whose ends did not meet, or one without an interaction.
+#[test]
+fn a_radial_smooth_that_cannot_wrap_says_what_can() {
+    for (term, instead) in [
+        ("matern(x, periodic=true)", "cyclic(x, period=<length>)"),
+        ("thinplate(x, period=8)", "cyclic(x, period=<length>)"),
+        ("matern(x, z, period=[8, none])", "te(x, z, period=[...])"),
+        ("s(x, z, bs=tps, period=[8, none])", "te(x, z, period=[...])"),
+        ("duchon(x, z, period=[8, none], power=0)", "te(x, z, period=[...])"),
+    ] {
+        let error = build_wrapping(&format!("y ~ {term}")).expect_err(term);
+        assert!(error.contains("cannot be periodic") && error.contains(instead), "{error}");
     }
 }
 

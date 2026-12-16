@@ -1434,35 +1434,29 @@ fn resolve_bspline_identifiability(
 const DOMAIN_ON_A_WRAP: &str = "domain= fixes the interval of an open spline; an axis that wraps \
      takes its interval from period= and origin= instead";
 
-/// The per-axis periods of a radial smooth, or `None` when no axis wraps. A smooth
-/// of one variable wraps at the observed range when the formula gives no period;
-/// several variables have no such default.
-fn parse_radial_periods(
+/// Refuse to wrap a smooth whose kernel is a function of the distance between
+/// points. Copies of the centers one period away do not make it wrap: each has its
+/// own coefficient, so the two ends of the period stay free of one another.
+fn refuse_radial_wrap(
+    kind: &str,
     options: &BTreeMap<String, String>,
     vars: &[String],
-    cols: &[usize],
-    ds: &Dataset,
-) -> Result<Option<Vec<Option<f64>>>, String> {
-    let wraps = parse_wraps(options, vars, &vec![false; vars.len()])?;
-    if wraps.iter().all(Option::is_none) {
-        return Ok(None);
+) -> Result<(), String> {
+    if !declares_a_wrap(options) {
+        return Ok(());
     }
-    let mut periods = Vec::with_capacity(wraps.len());
-    for (axis, wrap) in wraps.into_iter().enumerate() {
-        periods.push(match wrap {
-            None => None,
-            Some(wrap) => {
-                let range = col_minmax(ds.values.column(cols[axis]))?;
-                let (_, period) = if vars.len() == 1 {
-                    wrap.or_observed(range)?
-                } else {
-                    wrap.declared(range.0, &vars[axis])?
-                };
-                Some(period)
-            }
-        });
-    }
-    Ok(Some(periods))
+    let instead = match vars {
+        [var] => format!("cyclic({var}, period=<length>)"),
+        _ => format!(
+            "te({}, period=[...]), with one entry per variable and none where it does not wrap",
+            vars.join(", ")
+        ),
+    };
+    Err(TermBuilderError::unsupported_feature(format!(
+        "{kind}({}) cannot be periodic; use {instead}",
+        vars.join(", ")
+    ))
+    .to_string())
 }
 
 /// A tensor option with one value for every margin, or one per margin, where
@@ -2456,6 +2450,7 @@ pub(crate) fn build_smooth_basis(
             })
         }
         "tps" | "thinplate" | "thin-plate" => {
+            refuse_radial_wrap("thinplate", options, vars)?;
             validate_known_options("thinplate", options, THINPLATE_SMOOTH_OPTION_KEYS)?;
             // #1074: the mgcv-sized basis cap (`k = 10·3^(d-1)`) that used to live
             // here was DELETED. It masked the real defect — the n-scaling default
@@ -2486,12 +2481,11 @@ pub(crate) fn build_smooth_basis(
                 )
                 .to_string());
             }
-            let periodic = parse_radial_periods(options, vars, cols, ds)?;
             Ok(SmoothBasisSpec::ThinPlate {
                 feature_cols: cols.to_vec(),
                 spec: ThinPlateBasisSpec {
                     center_strategy,
-                    periodic,
+                    periodic: None,
                     // Sentinel: leave at 0.0 when the user didn't pass an
                     // explicit length_scale so `auto_init_length_scale_in_place`
                     // can replace it with a data-derived initialization. The
@@ -2702,13 +2696,9 @@ pub(crate) fn build_smooth_basis(
                     // basis builder (median chart center spacing, doubled).
                     length_scale,
                     length_scale_fixed,
-                    // Curvature smooth defaults to NO double-penalty ridge
-                    // (#1464): the curvature-blind ridge `I` absorbs the data fit
-                    // independently of κ and rails the fitted curvature to the
-                    // +chart bound (hyperbolic truth recovered as spherical). The
-                    // RKHS Gram penalty is already full-rank PD, so the ridge adds
-                    // no stability. Honour an EXPLICIT `double_penalty=` only.
-                    double_penalty: option_bool(options, "double_penalty")?.unwrap_or(false),
+                    // The kernel Gram is positive definite, so there is no null space
+                    // for a ridge to act on.
+                    double_penalty: false,
                     identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
                 },
             })
@@ -2802,6 +2792,7 @@ pub(crate) fn build_smooth_basis(
             // they get silently ignored and the user wonders why their
             // option had no effect. The matern() term accepts exactly
             // these options.
+            refuse_radial_wrap("matern", options, vars)?;
             validate_known_options("matern", options, MATERN_SMOOTH_OPTION_KEYS)?;
             // #1867: spline-equivalent floor so a 1-D radial basis is not
             // dimensioned coarser than the competing `s(x)` on identical data.
@@ -2858,12 +2849,11 @@ pub(crate) fn build_smooth_basis(
             } else {
                 None
             };
-            let periodic = parse_radial_periods(options, vars, cols, ds)?;
             Ok(SmoothBasisSpec::Matern {
                 feature_cols: cols.to_vec(),
                 spec: MaternBasisSpec {
                     center_strategy,
-                    periodic,
+                    periodic: None,
                     // Preserve whether the user supplied `length_scale` as typed
                     // provenance. The planner resolves `Auto` to the same
                     // data-derived wiggly-side initialization the thin-plate path
@@ -3032,7 +3022,21 @@ pub(crate) fn build_smooth_basis(
             // accuracy gain (gam#1718). Lower-order Hilbert-scale penalties remain
             // available to callers that construct an explicit DuchonBasisSpec.
             let operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
-            let periodic = parse_radial_periods(options, vars, cols, ds)?;
+            // The kernel of a periodic axis is exact in one dimension. For several
+            // variables there is only a sum of one-axis kernels, which holds no
+            // interaction between them.
+            let periodic = if let &[col] = cols {
+                match parse_wraps(options, vars, &[false])?.remove(0) {
+                    Some(wrap) => {
+                        let (_, period) = wrap.or_observed(col_minmax(ds.values.column(col))?)?;
+                        Some(vec![Some(period)])
+                    }
+                    None => None,
+                }
+            } else {
+                refuse_radial_wrap("duchon", options, vars)?;
+                None
+            };
             let is_periodic = periodic.is_some();
             if spectral_rank.is_some() && is_periodic {
                 return Err(TermBuilderError::incompatible_config(
@@ -4305,8 +4309,6 @@ pub(crate) const THINPLATE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "double_penalty",
     "id",
     "identifiability",
-    "periodic",
-    "period",
 ];
 
 pub(crate) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
@@ -4330,7 +4332,6 @@ pub(crate) const CURVATURE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "k",
     "kappa",
     "length_scale",
-    "double_penalty",
     "id",
 ];
 
@@ -4360,8 +4361,6 @@ pub(crate) const MATERN_SMOOTH_OPTION_KEYS: &[&str] = &[
     "double_penalty",
     "id",
     "identifiability",
-    "periodic",
-    "period",
     "scale_dims",
 ];
 

@@ -24,9 +24,8 @@ finds ``gamfit.basis.duchon_basis`` but ``gamfit.basis.matern_basis`` raises
 other exposed basis primitive.
 
 This is the same defect class as the accepted
-``bug_hunt_expectile_family_unreachable_from_public_interfaces`` /
-``bug_hunt_matern_periodic_option_rejected_despite_builder_support`` hunts: a
-real capability that exists in the engine but cannot be reached from the public
+``bug_hunt_expectile_family_unreachable_from_public_interfaces`` hunt: a real
+capability that exists in the engine but cannot be reached from the public
 interface.
 
 Root cause: a one-line omission in the ``from ._api import (...)`` block of
