@@ -1942,7 +1942,6 @@ fn declared_dense_quartic_options() -> BlockwiseFitOptions {
     }
 }
 
-const NON_FINITE_CURVATURE_REFUSAL: &str = "smooth-regularized logdet Hessian contains non-finite entry";
 
 /// #979: a fit of a workspace-source family reads its curvature off the workspace alone, and
 /// never materializes the dense one the family declares beside it.

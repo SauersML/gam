@@ -184,10 +184,11 @@ impl CustomFamily for TiltedDoubleWellFamily {
 
     fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
-        _: &[ParameterBlockState],
+        block_states: &[ParameterBlockState],
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
+        Self::beta(block_states)?;
         let quartic = self.homotopy_weights().map_or(1.0, |(quartic, _)| quartic);
         Ok(self
             .publishes_second_curvature_derivative
