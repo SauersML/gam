@@ -3,7 +3,7 @@
 
 use super::bases::*;
 use super::*;
-use crate::basis::{OperatorPenaltySpec, PenaltySource};
+use crate::basis::{OperatorPenaltySpec, PenaltySource, TensorBSplineSpec};
 use crate::smooth::ShapeConstraint;
 use crate::inference::formula_dsl::parse_formula;
 use gam_data::{DataSchema, SchemaColumn};
