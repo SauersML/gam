@@ -90,7 +90,7 @@ them and name the term.
 | Term | Meaning |
 | --- | --- |
 | `site`, `factor(site)` | One effect per level. |
-| `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted at the average. |
+| `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted as a new group. |
 | `s(x, site, bs="re")` | A random slope in `x` per level. Add `group(site)` for the intercepts; when `site` is a number, it is required. |
 | `s(x, by=site)` | A separate curve per level, with its own smoothness. |
 | `fs(x, site)` | A curve per level, all sharing one smoothness. Good for many small groups. |
@@ -100,6 +100,18 @@ them and name the term.
 Group effects are always shrunk toward their average, by an amount REML
 estimates. With plenty of rows per level the shrinkage is negligible. Use
 `factor(year)` to treat a numeric column as levels.
+
+With `group(site)` or `s(x, site, bs="re")`, a row from a new group gets the average
+prediction over groups, and its standard error and interval include the estimated
+variance between groups. `mean_plugin` is the value for an average group; under a
+curved link the two differ. The variance is still missing, and the intervals for a new
+group are too narrow, in:
+
+- location-scale, survival, marginal-slope, transformation-normal and multinomial
+  models;
+- fits with a shape constraint or a flexible link;
+- `s(x, site, bs="re")` with a `by=`;
+- draws from `sample` and `sample_replicates`.
 
 In `y ~ x + s(x, site, bs="re")` and `y ~ s(x) + fs(x, site)`, the standard error of the
 common part is for the population the groups come from, so it includes how much they

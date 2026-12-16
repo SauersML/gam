@@ -1300,10 +1300,9 @@ pub fn resolve_prediction_request(
                 (None, None, None) if prediction.observation_lower.is_some() => false,
                 (None, ..) => {
                     return Err(EstimationError::InvalidInput(
-                        "posterior-mean prediction returned no response-scale standard error, so \
-                         this model cannot report response-scale SE columns; the link-scale SE is \
-                         a different quantity and is not substituted for it. Where the model has \
-                         an observation interval, ask for that one"
+                        "this model has no standard error for its mean, so there is no interval \
+                         for the mean. For an interval for a new observation, add \
+                         observation_interval=True (--observation-interval on the command line)"
                             .to_string(),
                     ));
                 }
