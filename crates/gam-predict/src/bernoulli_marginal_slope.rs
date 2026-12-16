@@ -180,7 +180,6 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
-            latent_z_calibration: None,
             latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
             residual_repair: None,
             beta_residual: None,

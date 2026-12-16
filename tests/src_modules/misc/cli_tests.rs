@@ -55,10 +55,7 @@ use gam::families::survival::location_scale::{
     project_onto_linear_constraints,
 };
 use gam::families::survival::lognormal_kernel::FrailtyScale;
-use gam::families::survival::SurvivalLikelihoodMode;
-use gam::families::survival::predict::{
-    require_saved_survival_likelihood_mode, saved_baseline_timewiggle_components,
-};
+use gam::families::survival::predict::saved_baseline_timewiggle_components;
 use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
 use gam::generative::sampleobservation_seeded_replicates;
 use gam::inference::data::{
@@ -77,7 +74,6 @@ use gam::inference::model_payload_builders::{
     BernoulliMarginalSlopeInputs, SavedModelSourceMetadata,
     assemble_bernoulli_marginal_slope_payload,
 };
-use gam::matrix::DesignMatrix;
 use gam::mixture_link::mixture_inverse_link_jet;
 use gam::probability::normal_cdf;
 use gam::smooth::{
