@@ -5172,7 +5172,7 @@ mod tests {
         resolved_survival_time_basis_config_from_build,
     };
     use super::{
-        DesignMatrix, SurvivalCovariateTermBlockTemplate,
+        DesignMatrix, SurvivalCovariateTermBlockTemplate, SurvivalCovariateTimeBasis,
         build_time_varying_survival_covariate_template, slope_time_margin_rows,
         replay_slope_follow_up_designs, replay_slope_time_margin_value_tangent_design,
     };
