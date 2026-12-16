@@ -81,45 +81,6 @@ impl GamlssLambdaLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct GamlssBetaLayout {
-    pub(crate) pt: usize,
-    pub(crate) pls: usize,
-    pub(crate) pw: usize,
-}
-
-impl GamlssBetaLayout {
-    pub(crate) fn withwiggle(pt: usize, pls: usize, pw: usize) -> Self {
-        Self { pt, pls, pw }
-    }
-
-    pub(crate) fn total(self) -> usize {
-        self.pt + self.pls + self.pw
-    }
-
-    pub(crate) fn split_three(
-        self,
-        flat: &Array1<f64>,
-        context: &str,
-    ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-        if flat.len() != self.total() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "{context} length mismatch: got {}, expected {}",
-                    flat.len(),
-                    self.total()
-                ),
-            }
-            .into());
-        }
-        Ok((
-            flat.slice(s![0..self.pt]).to_owned(),
-            flat.slice(s![self.pt..self.pt + self.pls]).to_owned(),
-            flat.slice(s![self.pt + self.pls..self.total()]).to_owned(),
-        ))
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct FamilyMetadata {
     pub name: &'static str,
