@@ -32,7 +32,7 @@ model.predict(
 | `conformal_level` | `0.9` | Marginal coverage for `interval="conformal"`. Ignored for numeric Wald intervals. |
 | `calibration` | `None` | Held-out labeled calibration table for the split-conformal band; `interval="conformal"` only. It must include the response column. |
 | `training_data` | `None` | Labeled rows (normally the training table) for the exact full-conformal set; `interval="conformal"` only, exclusive with `calibration`. It must include the response column. |
-| `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Competing-risks predictions expose the resolved source as `covariance_source`; current cause-specific fits provide the full joint conditional covariance, so callers must request `"conditional"` until the fitter produces a smoothing correction. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
+| `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Cause-specific fits carry the full joint conditional covariance and no smoothing correction, so competing-risks bands are conditional. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
 | `observation_interval` | `False` | When `True` and `interval` is numeric, adds response-scale prediction interval columns for families with an observation variance. |
 | `return_type` | `None` | One of `"dict"`, `"numpy"`, `"pandas"`, `"polars"`, `"pyarrow"` for table-shaped outputs. Defaults to the input table kind, falling back to the training table kind. |
 | `id_column` | `None` | Name of a column in `data` whose stringified values are carried through into table outputs and `SurvivalPrediction`. |
@@ -457,9 +457,9 @@ Each band is the central interval of its surface's own posterior law, read off t
 posterior the point estimate integrates. `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
 curve, so its band evaluates that integral at each posterior node.
 
-Covariance selection is exact. Omitting `covariance_mode` means required
-smoothing-corrected covariance; if the fit has only conditional covariance,
-prediction raises instead of silently substituting it.
+Omitting `covariance_mode` uses the covariance the fit publishes, here the
+conditional one, and `covariance_source` names it. `"smoothing"` raises when the
+fit has no smoothing-corrected covariance.
 
 Latent and latent-binary models have no survival curve to expose: they predict
 the probability of each row's own window. `predict` returns that probability,

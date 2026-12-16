@@ -301,15 +301,14 @@ bands = posterior.predict(test_df, level=0.95)
 #  "posterior_mean",   "posterior_mean_lower",   "posterior_mean_upper"}
 ```
 
-`predict` builds the saved model's standard design matrix, computes
-`samples @ X.T`, and collapses the resulting link-scale draws to per-row
-mean and quantiles inside Rust. The link-scale columns are keyed
-`linear_predictor*`; no engine-internal `eta` key is exposed.
+Each draw takes the place of the fitted coefficients in the model's own
+predictor, so offsets, location-scale, flexible-link, marginal-slope and
+transformation-normal models are predicted as `Model.predict` predicts them. The
+rows are read in blocks: memory does not grow with `n_rows`.
 
-`predict` raises `RuntimeError` if the `PosteriorSamples` was loaded
-from disk without bundled model bytes. Model classes lacking a
-closed-form design matrix (link-wiggle, survival, others) raise from
-the FFI; use `Model.predict(...)` for those.
+`predict` raises if the `PosteriorSamples` was loaded from disk without bundled
+model bytes, and for a survival model, whose surfaces and their bands come from
+`Model.predict(..., interval=...)`.
 
 ### Full draws
 
@@ -334,9 +333,6 @@ pp.summary(level=0.95)   # same dict as posterior.predict
 `predict_draws` materializes the full `(n_draws, n_rows)` matrix. For
 large prediction sets prefer `posterior.predict(...)`.
 
-The response-scale inverse link supports `identity`, `logit`, `probit`,
-`cloglog`, and `log`; other tags raise a `gamfit.errors.GamfitError`.
-
 ### Trace plots
 
 ```python
@@ -356,12 +352,6 @@ fig = posterior.plot_trace(coefficients=["beta_0", "beta_1"], max_panels=4)
 Each row has two panels: the trace (draws vs iteration index) on the
 left, a marginal density histogram on the right. With `coefficients=None`
 the first `min(max_panels, n_coeffs)` coefficients are plotted.
-
-`posterior.predict(...)` works for models with a closed-form design
-matrix. Model classes that require the full saved-model predict path
-(link-wiggle, survival, Bernoulli marginal-slope, transformation-normal,
-and any model with a custom `predict` pipeline) raise from the FFI;
-use `Model.predict(...)` for those.
 
 ## Convergence
 
