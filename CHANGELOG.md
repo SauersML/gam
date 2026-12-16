@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **A Gaussian fit's coefficients stay right when the smoothing is very heavy.** A direct solve
+  of the penalized least-squares system loses digits of the data's part once a smoothing
+  parameter is large. The coefficients then missed the minimum, and the criterion that chooses
+  the smoothing was too high: by 0.12 at `ln lambda = 40` and by 0.22 at 41 on a straight line
+  with 100,000 rows, where it has to be right to 5e-6. The solution is now refined with the
+  factorization it came from until what is left is below rounding. Where one solve was enough,
+  the coefficients don't change.
+
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
   threw away the lowest range it had visited when no search could certify it. On five test curves
