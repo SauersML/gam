@@ -79,9 +79,13 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
             format_significant,
         ),
     );
+    let score = criterion_row(summary.reml_score, summary.raw_reml_score, format_significant);
     line(
         "REML score",
-        criterion_row(summary.reml_score, summary.raw_reml_score, format_significant),
+        match summary.reml_score_unavailable {
+            Some(reason) if summary.raw_reml_score.is_some() => format!("{score} ({reason})"),
+            _ => score,
+        },
     );
     line(
         "Log-likelihood",
@@ -364,7 +368,7 @@ mod tests {
         SummaryEstimator, SummaryInformationCriteria, SummaryOuterCertificate,
         SummaryParametricTermRow, SummarySmoothTermRow,
     };
-    use gam_solve::estimate::SmoothPValueUnavailable;
+    use gam_solve::estimate::PValueUnavailable;
 
     fn smooth_row(name: &str, edf: f64, label: Option<&str>) -> SummarySmoothTermRow {
         SummarySmoothTermRow {
@@ -583,7 +587,7 @@ Convergence: certified; inner P-IRLS: Converged after 5 iterations; 7 outer iter
         let mut constrained = smooth_row("s(x2)", 2.5, None);
         constrained.chi_sq = None;
         constrained.p_value = None;
-        constrained.p_value_unavailable = Some(SmoothPValueUnavailable::ShapeConstrained);
+        constrained.p_value_unavailable = Some(PValueUnavailable::ShapeConstrained);
         summary.smooth_terms = vec![smooth_row("s(x1)", 3.2, None), constrained];
         let text = render_summary_text(&summary);
         assert!(

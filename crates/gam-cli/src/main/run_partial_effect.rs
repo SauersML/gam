@@ -6,8 +6,7 @@ use gam_predict::partial_effect::{
 };
 
 pub(crate) fn run_partial_effect(args: PartialEffectArgs) -> CliResult<()> {
-    refuse_multi_output_model(&args.model, "partial-effect")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "partial-effect")?;
     let grid = match &args.grid {
         None => PartialDependenceGrid::TrainingRange {
             n_points: args.n_points,

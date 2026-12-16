@@ -1,8 +1,8 @@
 """``gamfit.compare_models`` reports the scores that each model's own summary reports.
 
-The REML score of a fit carries a normalizer for the null space of its penalty. For a Gaussian
-fit it is ``0.5 * null_dim * ln(2*pi*n*scale) - 0.5 * null_space_logdet``. The comparison table
-once added it where the summary did not, so the two disagreed about the same fit.
+The REML score of a fit carries a normalizer for the null space of its penalty,
+``0.5 * null_dim * ln(2*pi) - 0.5 * null_space_logdet``. The comparison table once added it
+where the summary did not, so the two disagreed about the same fit.
 """
 from __future__ import annotations
 

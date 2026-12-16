@@ -91,8 +91,6 @@ this choice affects power only, never size.
 The row's `p_value` is `None`, and a typed `p_value_unavailable` label gives
 the reason:
 
-- `unpenalized_direction`: the penalties do not cover the block, so the
-  block has a fixed effect that `τ = 0` does not remove.
 - `not_identified`: the other terms' `H_oo` is not positive definite, or the
   term's score has no variance left once they are fitted.
 - `indefinite_curvature`: the published curvature `G` leaves `C` with a

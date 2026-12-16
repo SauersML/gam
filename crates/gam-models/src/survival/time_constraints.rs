@@ -24,7 +24,7 @@
 
 use gam_linalg::matrix::DesignMatrix;
 use gam_solve::pirls::LinearInequalityConstraints;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView1};
 
 /// Admissible range for the derivative guard, made explicit per family.
 ///
@@ -137,6 +137,29 @@ pub enum GuardConstraintFailure {
     },
 }
 
+/// The guard system with the observation and the positive scale of each of its
+/// rows: row `r` states `D_i β / s_r ≥ (guard − o_i) / s_r` for `i = sources[r]`
+/// and `s_r = scales[r]`.
+#[derive(Clone, Debug)]
+pub struct TimeDerivativeGuardRows {
+    pub constraints: LinearInequalityConstraints,
+    pub sources: Vec<usize>,
+    pub scales: Array1<f64>,
+}
+
+impl TimeDerivativeGuardRows {
+    /// The system's rate when only the offsets move, at `offset_rate` per
+    /// observation: `(0, −ȯ_i / s_r)` at the rows' own scale.
+    pub fn offset_motion(&self, offset_rate: ArrayView1<'_, f64>) -> LinearInequalityConstraints {
+        LinearInequalityConstraints {
+            a: Array2::zeros(self.constraints.a.raw_dim()),
+            b: Array1::from_shape_fn(self.sources.len(), |row| {
+                -offset_rate[self.sources[row]] / self.scales[row]
+            }),
+        }
+    }
+}
+
 /// Build the row-wise `D β ≥ guard − o` derivative-guard constraints shared by
 /// the survival families.
 ///
@@ -153,7 +176,7 @@ pub fn build_time_derivative_guard_constraints(
     derivative_offset_exit: &Array1<f64>,
     derivative_guard: f64,
     guard_policy: GuardPolicy,
-) -> Result<Option<LinearInequalityConstraints>, GuardConstraintFailure> {
+) -> Result<Option<TimeDerivativeGuardRows>, GuardConstraintFailure> {
     if design_derivative_exit.nrows() != derivative_offset_exit.len() {
         return Err(GuardConstraintFailure::RowOffsetMismatch {
             rows: design_derivative_exit.nrows(),
@@ -219,6 +242,7 @@ pub fn build_time_derivative_guard_constraints(
 
     let mut a = Array2::<f64>::zeros((active_rows.len(), p));
     let mut b = Array1::<f64>::zeros(active_rows.len());
+    let mut scales = Array1::<f64>::zeros(active_rows.len());
     for (out_row, &src_row) in active_rows.iter().enumerate() {
         let row = dense.row(src_row);
         let rhs = derivative_guard - derivative_offset_exit[src_row];
@@ -228,11 +252,14 @@ pub fn build_time_derivative_guard_constraints(
             a[[out_row, col]] = dense[[src_row, col]] / scale;
         }
         b[out_row] = rhs / scale;
+        scales[out_row] = scale;
     }
-    Ok(Some(
-        LinearInequalityConstraints::new(a, b)
+    Ok(Some(TimeDerivativeGuardRows {
+        constraints: LinearInequalityConstraints::new(a, b)
             .expect("derivative-guard constraint shape invariant"),
-    ))
+        sources: active_rows,
+        scales,
+    }))
 }
 
 #[cfg(test)]
@@ -259,10 +286,12 @@ mod tests {
 
         let ls = build_time_derivative_guard_constraints(&design, &offsets, guard, LS_POLICY)
             .expect("location-scale policy must build")
-            .expect("expected active rows");
+            .expect("expected active rows")
+            .constraints;
         let ms = build_time_derivative_guard_constraints(&design, &offsets, guard, MS_POLICY)
             .expect("marginal-slope policy must build")
-            .expect("expected active rows");
+            .expect("expected active rows")
+            .constraints;
 
         assert_eq!(ls.a.shape(), ms.a.shape());
         assert_eq!(ls.b.len(), ms.b.len());
@@ -394,7 +423,7 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("c={c}: must build, got {failure:?}"))
                 .unwrap_or_else(|| panic!("c={c}: rows 0 and 2 are movable"));
                 assert_eq!(
-                    built.a.nrows(),
+                    built.constraints.a.nrows(),
                     2,
                     "c={c}: exactly the two movable rows are constrained"
                 );

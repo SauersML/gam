@@ -2,7 +2,9 @@
 //! criterion at other smoothing parameters then costs the same for any number of rows (#1033).
 
 use crate::common::outer_criterion::Problem;
+
 use crate::common::{dataset, grid};
+
 use std::f64::consts::TAU;
 
 #[test]
@@ -23,3 +25,4 @@ fn a_value_of_the_criterion_does_not_cost_more_with_more_rows_1033() {
     // A pass over the rows for each value costs sixteen times as much.
     assert!(many < 4.0 * few, "{few:.2e} s with 20,000 rows, {many:.2e} s with 320,000");
 }
+

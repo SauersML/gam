@@ -103,15 +103,15 @@ pub struct SurvivalEngineInputs<'a> {
     pub x_derivative: ArrayView2<'a, f64>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SurvivalTimeCovarInputs<'a> {
+/// The rows and designs of a fit on `[time | covariates]`. The covariates do not enter the
+/// time derivative. The time designs are moved in and the covariate design is shared, so
+/// the working model holds no second row-scaled copy of either.
+pub struct SurvivalTimeCovarInputs<'a> {
     pub age_entry: ArrayView1<'a, f64>,
     pub age_exit: ArrayView1<'a, f64>,
+    /// 1 for an event of any cause, 0 for a censored row.
     pub event_target: ArrayView1<'a, u8>,
-    pub event_competing: ArrayView1<'a, u8>,
     pub sampleweight: ArrayView1<'a, f64>,
-    /// The time designs are moved in and the covariate design is shared, so the
-    /// working model holds no second row-scaled copy of either.
     pub time_entry: Array2<f64>,
     pub time_exit: Array2<f64>,
     pub time_derivative: Array2<f64>,
@@ -296,8 +296,8 @@ pub struct CauseSpecificRoystonParmarBlock {
 /// Cause-specific competing-risks survival as a blockwise custom family.
 ///
 /// Each cause is represented by one `ParameterBlockState`, so endpoint-specific
-/// coefficients, shared smoothing labels, and user-defined coefficient groups
-/// stay on the existing `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
+/// coefficients and shared smoothing labels stay on the existing
+/// `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
 #[derive(Debug, Clone)]
 pub struct CauseSpecificRoystonParmarFamily {
     blocks: Vec<CauseSpecificRoystonParmarBlock>,
@@ -387,7 +387,7 @@ fn validate_cause_specific_block(
     }
     // A cause-specific block's `event_target` is the binary cause-k indicator.
     // The fit projects it per cause as `code == cause_code`, in
-    // `fit_cause_specific_survival_transformation_custom`
+    // `fit_cause_specific_hazards`
     // (fit_orchestration/fit.rs). A label > 1 here means the caller passed raw
     // multi-cause codes instead of projecting per cause. That is a valid finite
     // label, not non-finite input, so it gets its own clear error rather than
@@ -2051,51 +2051,43 @@ impl WorkingModelSurvival {
         ))
     }
 
-    pub(crate) fn from_time_covariate_inputswith_offsets(
+    /// The model with one hazard for an event of any cause.
+    pub fn from_time_and_covariates(
         inputs: SurvivalTimeCovarInputs<'_>,
-        offsets: Option<SurvivalBaselineOffsets<'_>>,
+        offsets: SurvivalBaselineOffsets<'_>,
         penalties: PenaltyBlocks,
-        monotonicity: SurvivalMonotonicityPenalty,
-        spec: SurvivalSpec,
     ) -> Result<Self, SurvivalError> {
-        if spec == SurvivalSpec::Crude {
-            return Err(SurvivalError::UnsupportedSpec("crude"));
-        }
         let n = inputs.age_entry.len();
-        let p_time = inputs.time_entry.ncols();
-        let p_cov = inputs.covariates.ncols();
-        let p = p_time + p_cov;
+        let time_shape = inputs.time_exit.dim();
         if inputs.age_exit.len() != n
             || inputs.event_target.len() != n
-            || inputs.event_competing.len() != n
             || inputs.sampleweight.len() != n
-            || inputs.time_entry.nrows() != n
-            || inputs.time_exit.nrows() != n
-            || inputs.time_derivative.nrows() != n
+            || time_shape.0 != n
+            || inputs.time_entry.dim() != time_shape
+            || inputs.time_derivative.dim() != time_shape
             || inputs.covariates.nrows() != n
-            || inputs.time_entry.ncols() != inputs.time_exit.ncols()
-            || inputs.time_entry.ncols() != inputs.time_derivative.ncols()
         {
             return Err(SurvivalError::DimensionMismatch);
         }
-        Self::validate_penalties(&penalties, p)?;
+        Self::validate_penalties(&penalties, time_shape.1 + inputs.covariates.ncols())?;
         Self::validate_common_inputs(
             &inputs.age_entry,
             &inputs.age_exit,
             &inputs.event_target,
-            &inputs.event_competing,
+            &Array1::zeros(n).view(),
             &inputs.sampleweight,
         )?;
-        if inputs.time_entry.iter().any(|v| !v.is_finite())
-            || inputs.time_exit.iter().any(|v| !v.is_finite())
-            || inputs.time_derivative.iter().any(|v| !v.is_finite())
-            || inputs.covariates.iter().any(|v| !v.is_finite())
-        {
+        let designs = [
+            &inputs.time_entry,
+            &inputs.time_exit,
+            &inputs.time_derivative,
+            &*inputs.covariates,
+        ];
+        if designs.iter().any(|design| design.iter().any(|v| !v.is_finite())) {
             return Err(SurvivalError::NonFiniteInput);
         }
         let (offset_eta_entry, offset_eta_exit, offset_derivative_exit) =
-            Self::validate_offsets(offsets, n)?;
-
+            Self::validate_offsets(Some(offsets), n)?;
         Ok(Self::finish_construction(
             inputs.age_entry,
             inputs.age_exit,
@@ -2111,8 +2103,38 @@ impl WorkingModelSurvival {
             offset_eta_exit,
             offset_derivative_exit,
             penalties,
-            monotonicity,
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
         ))
+    }
+
+    /// Replace the fixed part of the time predictor. A baseline search moves it while the
+    /// designs and the penalties stay.
+    pub(crate) fn set_baseline_offsets(
+        &mut self,
+        offsets: SurvivalBaselineOffsets<'_>,
+    ) -> Result<(), EstimationError> {
+        let (entry, exit, derivative) = Self::validate_offsets(Some(offsets), self.nrows())
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        if self.structurally_monotonic {
+            Self::require_nonnegative_derivative_offsets(&derivative)?;
+        }
+        self.offset_eta_entry = entry;
+        self.offset_eta_exit = exit;
+        self.offset_derivative_exit = derivative;
+        Ok(())
+    }
+
+    /// The sign is decided outside the rounding band `γ_n·max|offset|` of the arithmetic
+    /// that formed the offsets.
+    fn require_nonnegative_derivative_offsets(offsets: &Array1<f64>) -> Result<(), EstimationError> {
+        let band = gam_linalg::roundoff::accumulation_growth(offsets.len())
+            * offsets.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if let Some((i, offset)) = offsets.iter().enumerate().find(|(_, offset)| **offset < -band) {
+            crate::bail_invalid_estim!(
+                "structural monotonicity requires nonnegative derivative offsets; found offset_derivative_exit[{i}]={offset:.3e}"
+            );
+        }
+        Ok(())
     }
 
     /// Overwrite the per-block smoothing parameters `λ_k` in place.
@@ -2158,22 +2180,9 @@ impl WorkingModelSurvival {
         if time_columns == 0 {
             crate::bail_invalid_estim!("structural monotonicity requires at least one time column");
         }
-        // Offsets and basis entries are formed by arithmetic, so a sign or zero
-        // is decided outside each quantity's own rounding band: `γ_n·max|offset|`
-        // across the rows for an offset, `γ_p·max|entry|` across the row for a
-        // basis entry.
-        let offset_band = gam_linalg::roundoff::accumulation_growth(self.offset_derivative_exit.len())
-            * self
-                .offset_derivative_exit
-                .iter()
-                .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        for (i, &offset) in self.offset_derivative_exit.iter().enumerate() {
-            if offset < -offset_band {
-                crate::bail_invalid_estim!(
-                    "structural monotonicity requires nonnegative derivative offsets; found offset_derivative_exit[{i}]={offset:.3e}"
-                );
-            }
-        }
+        Self::require_nonnegative_derivative_offsets(&self.offset_derivative_exit)?;
+        // A basis entry's sign or zero is decided outside the rounding band
+        // `γ_p·max|entry|` across its row.
         let mut derivative_row = vec![0.0_f64; p];
         for i in 0..self.nrows() {
             self.fill_derivative_row(i, &mut derivative_row);
@@ -3200,8 +3209,7 @@ impl WorkingModelSurvival {
             RawInnerReparamContext, assemble_reparameterized_inner,
         };
         use gam_terms::construction::{
-            canonicalize_penalty_specs, precompute_reparam_invariant_from_canonical,
-            stable_reparameterizationwith_invariant,
+            PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
         };
         use gam_terms::penalty_spec::PenaltySpec;
 
@@ -3386,7 +3394,7 @@ impl WorkingModelSurvival {
         //     matrices+ranges — λ-INDEPENDENT, fixed across the whole outer loop
         //     (a future WorkingModelSurvival cache can memoize them; see the cost
         //     note in the Inc-2 handoff).
-        //   * `stable_reparameterizationwith_invariant` embeds λ = e^{ρ} into
+        //   * `stable_reparameterization` embeds λ = e^{ρ} into
         //     `e_transformed` / `canonical_transformed`, so it MUST be recomputed
         //     at every outer iterate. This is the only λ-dependent piece here.
         //
@@ -3401,7 +3409,6 @@ impl WorkingModelSurvival {
                 local: b.matrix.clone(),
                 col_range: b.range.clone(),
                 structure_hint: None,
-                op: None,
             })
             .collect();
         let nullspace_dims: Vec<usize> = active_penalty_blocks
@@ -3424,14 +3431,12 @@ impl WorkingModelSurvival {
                 k_count
             )));
         }
-        let reparam_invariant =
-            precompute_reparam_invariant_from_canonical(&canonical_penalties, p)
-                .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
-        let reparam = stable_reparameterizationwith_invariant(
+        let reparam = stable_reparameterization(
             &canonical_penalties,
             &lambdas,
             p,
-            &reparam_invariant,
+            None,
+            PenaltyFrame::Transformed,
         )
         .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
 
@@ -5872,22 +5877,19 @@ mod tests {
             SurvivalSpec::Net,
         )
         .expect("flat model");
-        let shared = WorkingModelSurvival::from_time_covariate_inputswith_offsets(
+        let shared = WorkingModelSurvival::from_time_and_covariates(
             SurvivalTimeCovarInputs {
                 age_entry: age_entry.view(),
                 age_exit: age_exit.view(),
                 event_target: event_target.view(),
-                event_competing: event_competing.view(),
                 sampleweight: sampleweight.view(),
                 time_entry,
                 time_exit,
                 time_derivative,
                 covariates: Arc::new(covariates),
             },
-            Some(offsets()),
+            offsets(),
             penalties(),
-            SurvivalMonotonicityPenalty { tolerance: 0.0 },
-            SurvivalSpec::Net,
         )
         .expect("shared model");
         let beta = Array1::from_shape_fn(13, |j| if j < 2 { 0.4 + j as f64 } else { 0.1 * (j as f64).cos() });
@@ -5916,11 +5918,6 @@ mod tests {
             );
         }
     }
-
-
-
-
-
 
     /// gam#3451: at an interior optimum of an unpenalised survival fit the score
     /// cancels to rounding, so a scale built from that score reads the certificate

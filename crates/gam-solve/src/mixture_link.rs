@@ -795,8 +795,9 @@ pub(crate) enum BernoulliSide {
 /// and the jet is the Taylor logarithm of each. Both stay representable where `μ'` and
 /// `1−μ` underflow together, as in a `y = 1` cloglog row at `η = 6.65`.
 ///
-/// Accuracy is relative wherever a side's probability is not small, and everywhere for
-/// logit, probit and the cloglog/loglog side `−e^{±η}`. Elsewhere the higher derivatives
+/// Accuracy is relative wherever a side's probability is not small, everywhere for logit and
+/// the cloglog/loglog side `−e^{±η}`, and for probit from four deviations out, where its
+/// continued fraction starts. Elsewhere the higher derivatives
 /// are small differences of terms of size `ρ^m`, `ρ` the side's first derivative (`1` for
 /// the cloglog probability at `η ≪ 0`), so the error there is absolute, `~ε·ρ^m`.
 pub(crate) fn bernoulli_log_jet6_for_inverse_link(
@@ -2370,6 +2371,43 @@ pub fn sas_inverse_link_jetwith_param_partials(
 mod tests {
     use super::*;
     use gam_problem::{InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec, SasLinkState};
+
+    /// The outer search takes both shape parameters to the ends of their ranges, where one side
+    /// of the link saturates in every row.
+    #[test]
+    fn every_derivative_of_the_sas_link_is_finite_over_its_range() {
+        let mut bad = Vec::new();
+        for eta in [-764.0, -40.0, -2.5, -0.3, 0.0, 1e-9, 0.7, 2.5, 40.0, 764.0] {
+            for epsilon in [-300.0, -118.0, -60.0, -5.0, -0.4, 0.0, 0.4, 5.0, 60.0, 118.0, 300.0] {
+                for log_delta in [-40.0, -18.0, -3.0, 0.0, 3.0, 18.0, 40.0] {
+                    let at = format!("eta {eta}, epsilon {epsilon}, log delta {log_delta}");
+                    for side in [BernoulliSide::Success, BernoulliSide::Failure] {
+                        let jet = sas_log_jet6(eta, epsilon, log_delta, side).expect("a jet");
+                        if !jet.iter().all(|value| value.is_finite()) {
+                            bad.push(format!("{at}, {side:?}: {jet:?}"));
+                        }
+                    }
+                    let link = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
+                        .expect("a jet");
+                    let first = [link.jet, link.djet_depsilon, link.djet_dlog_delta];
+                    let second = [&link.d2mu_dparams2, &link.d2d1_dparams2, &link.d2d2_dparams2];
+                    let third =
+                        sas_inverse_link_pdfthird_derivative_param_partials(eta, epsilon, log_delta)
+                            .expect("the partials");
+                    let finite = first
+                        .iter()
+                        .flat_map(|jet| [jet.mu, jet.d1, jet.d2, jet.d3])
+                        .chain(second.iter().flat_map(|matrix| matrix.iter().copied()))
+                        .chain(third)
+                        .all(f64::is_finite);
+                    if !finite {
+                        bad.push(format!("{at}: a partial in the parameters"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} places, the first: {:#?}", bad.len(), &bad[..bad.len().min(12)]);
+    }
 
     #[test]
     fn cauchit_derivatives_preserve_representable_extreme_tails() {

@@ -1077,15 +1077,16 @@ pub fn blockwise_fit_from_parts(
     if let Some(corrected) = smoothing_corrected.as_ref() {
         require_standard_errors("corrected covariance V_c", &corrected.covariance)?;
     }
-    let (smoothing_correction, smoothing_correction_method, corrected_cov) =
-        match smoothing_corrected {
-            Some(corrected) => (
-                Some(corrected.correction),
-                Some(corrected.method),
-                Some(corrected.covariance),
-            ),
-            None => (None, None, None),
-        };
+    let (correction, smoothing_correction_first_order, corrected_cov) = match smoothing_corrected
+    {
+        Some(corrected) => (
+            Some((corrected.correction, corrected.method)),
+            corrected.first_order,
+            Some(corrected.covariance),
+        ),
+        None => (None, None, None),
+    };
+    let (smoothing_correction, smoothing_correction_method) = correction.unzip();
     // The likelihood curvature `H − S(λ)` beside `H`, so the smooth score test
     // can read the score's covariance off the fit as it does on the standard
     // lane. It is stored in `H`'s own frame. Under a gauge `β = Tθ + a` that
@@ -1106,11 +1107,9 @@ pub fn blockwise_fit_from_parts(
         edf_total,
         smoothing_correction,
         smoothing_correction_method,
-        smoothing_correction_first_order: None,
-        smoothing_correction_method_first_order: None,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: geom.penalized_hessian.clone(),
-        reparam_qs: None,
         dispersion: gam_solve::model_types::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -1118,7 +1117,6 @@ pub fn blockwise_fit_from_parts(
         coefficient_influence: None,
         weighted_gram,
         identified_subspace: None,
-        working_residual: None,
     });
 
     gam_solve::model_types::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {

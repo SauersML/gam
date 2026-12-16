@@ -8,7 +8,7 @@ use crate::support::{Scratch, fixture};
 fn exact_separation_binomial_fit_saves_and_predicts_after_reload() {
     let scratch = Scratch::new();
     let data = fixture("exact_separation_binomial_n40_2273.csv");
-    scratch.gam(&["fit", &data, "y ~ x", "--family", "binomial-logit", "--out", "model.gam"]);
+    scratch.gam(&["fit", &data, "y ~ x", "--family", "binomial", "--out", "model.gam"]);
     // The zeros lie in [1, 3], the ones in [10, 12].
     scratch.write("grid.csv", "x\n2\n6\n11\n");
     scratch.gam(&["predict", "model.gam", "grid.csv", "--out", "predicted.csv"]);

@@ -4,24 +4,23 @@
 
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 
-use crate::fixtures::Splitmix64;
-
 fn dataset(rows: usize) -> gam::inference::data::EncodedDataset {
     let headers = ["entry_age", "exit_age", "event", "prs", "PC1", "PC2", "PC3", "sex"];
-    let mut rng = Splitmix64::new(0xB10B_A11C_5EED_2026_u64);
+    let mut rng = TestRng::new(0xB10B_A11C_5EED_2026);
     let records = (0..rows)
         .map(|_| {
-            let pc = [(); 3].map(|()| rng.next_gauss() * 0.5);
-            let prs = rng.next_gauss();
-            let sex = if rng.next_unit() < 0.5 { 1.0 } else { 0.0 };
-            let entry = 40.0 + 5.0 * rng.next_unit();
-            let exit = entry + 0.5 + 8.0 * rng.next_unit();
+            let pc = [(); 3].map(|()| rng.normal() * 0.5);
+            let prs = rng.normal();
+            let sex = if rng.unit() < 0.5 { 1.0 } else { 0.0 };
+            let entry = 40.0 + 5.0 * rng.unit();
+            let exit = entry + 0.5 + 8.0 * rng.unit();
             let risk = 0.3 * prs + 0.4 * pc[0] - 0.3 * pc[1] + 0.2 * pc[2] + 0.15 * sex;
-            let event = if risk + 0.2 * rng.next_gauss() > 0.0 { 1.0 } else { 0.0 };
+            let event = if risk + 0.2 * rng.normal() > 0.0 { 1.0 } else { 0.0 };
             StringRecord::from(
                 [entry, exit, event, prs, pc[0], pc[1], pc[2], sex]
                     .map(|value| value.to_string())

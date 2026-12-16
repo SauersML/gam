@@ -6,8 +6,7 @@ use gam_predict::model_report::saved_model_report;
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     validate_positive_optional_usize("--samples", args.samples)?;
-    refuse_multi_output_model(&args.model, "sample")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "sample")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
@@ -99,8 +98,7 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
-    refuse_multi_output_model(&args.model, "generate")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "generate")?;
 
     // A weighted fit draws each row at its own weight, so the weight column is an input here.
     let weight_column = model.weight_column.clone();
@@ -144,8 +142,7 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
     if saved_model_kind(&args.model).as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
         return run_summary_response_geometry(&args);
     }
-    refuse_multi_output_model(&args.model, "summary")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "summary")?;
     let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
     // `--json` prints the payload itself, the document gamfit's
     // `Model.summary()` reads; otherwise one renderer owns the text, and
@@ -164,8 +161,7 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
-    refuse_multi_output_model(&args.model, "report")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "report")?;
     let table = match args.data.as_ref() {
         Some(path) => {
             let table = load_datasetwith_model_schema_for_diagnostics(path, &model)?;

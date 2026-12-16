@@ -540,6 +540,6 @@ fn ctn_prediction_publishes_the_posterior_mean_and_the_observation_band() {
     // The spread of the mean is not known. It is left out, not reported as zero.
     assert!(band.column("std_error").is_none() && band.column("mean_lower").is_none());
 
-    let refusal = publish(Some(0.95), false).err().expect("no band of the mean");
-    assert!(refusal.contains("ask for the observation band"), "{refusal}");
+    let refusal = publish(Some(0.95), false).err().expect("no band of the mean").to_string();
+    assert!(refusal.contains("no interval for the mean"), "{refusal}");
 }

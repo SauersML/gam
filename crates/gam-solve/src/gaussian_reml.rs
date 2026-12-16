@@ -7,7 +7,8 @@ use gam_linalg::faer_ndarray::{
     fast_xt_diag_y, rrqr_with_permutation,
 };
 use gam_linalg::matrix::array2_bits_fingerprint;
-use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth, factor_singular_band};
+
+use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
@@ -547,6 +548,19 @@ impl GaussianRemlBlocksProfile {
         // exact only where `∂V/∂ρ = 0`, so the criterion's statistical resolution `1/(2n)`
         // would be too coarse a bar: every VJP would be off by `(∂V/∂ρ)·dρ̂/d(input)`.
         let growth = accumulation_growth(self.y.len() + p * p);
+        // Each `y − Xβ` rounds in proportion to its terms, not to the residual they leave. Beside a
+        // steep column the terms are a million times larger.
+        let residual_growth = accumulation_growth(p + 1)
+            * self
+                .design
+                .outer_iter()
+                .zip(self.y.iter().zip(self.weights.iter().zip(residual.iter())))
+                .map(|(row, (&response, (&weight, &left)))| {
+                    let terms: f64 = row.iter().zip(&coefficients).map(|(x, beta)| (x * beta).abs()).sum();
+                    2.0 * weight * left.abs() * (response.abs() + terms)
+                })
+                .sum::<f64>()
+            / q;
         let logdet_normal_magnitude = 2.0
             * (factor.diag().iter().map(|value| value.ln().abs()).sum::<f64>()
                 + scales.iter().map(|value| value.ln().abs()).sum::<f64>());
@@ -570,15 +584,13 @@ impl GaussianRemlBlocksProfile {
                     + logdet_normal_magnitude
                     + logdet_penalty_magnitude)
                 + self.observation_measure.value.abs())
+            + 0.5 * self.nu * residual_growth
             + inner_residual_energy;
         let gradient_band = Array1::from_iter((0..f_blocks).map(|block| {
-            growth
-                * 0.5
-                * (t_values[block]
-                    + self.domain.canonical_penalties[block].rank() as f64
-                    + tau * b_values[block])
+            0.5 * (growth * (t_values[block] + self.domain.canonical_penalties[block].rank() as f64)
+                + (growth + residual_growth) * tau * b_values[block])
         }));
-        let hessian_band = growth * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let hessian_band = (growth + 2.0 * residual_growth) * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
         let bands = DecrementBands {
             objective: objective_band,
             tolerance: objective_band,
@@ -760,7 +772,7 @@ pub fn gaussian_reml_fit_blocks_exact(
         .to_owned();
     // #2812: the ρ domain is derived per block from the weighted design Gram
     // and the block's penalty; the outer start is clamped into the same domain.
-    let (rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+    let (mut rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
         &xtwx,
         blockwise_penalties
             .iter()
@@ -783,6 +795,25 @@ pub fn gaussian_reml_fit_blocks_exact(
         penalty_basis,
         penalty_spectrum,
     };
+
+    // A corner that can't be factored moves no edge. The search meets the same refusal if it goes
+    // there.
+    if let Ok(free) = profile.evaluate(rho_lower.view()) {
+        let square = |values: &Array1<f64>| {
+            values.iter().zip(&profile.weights).map(|(v, w)| w * v * v).sum::<f64>()
+        };
+        let (left, total) = (square(&(&profile.y - &free.fitted)), square(&profile.y));
+        let rounding = gam_linalg::roundoff::accumulation_band(p_total, total.sqrt());
+        if left.sqrt() > rounding {
+            for (edge, penalty) in rho_lower.iter_mut().zip(&profile.domain.canonical_penalties) {
+                *edge = crate::estimate::rho_domain::lower_past_energy(
+                    *edge,
+                    left / profile.nu,
+                    penalty.quadratic(&free.coefficients, 1.0),
+                );
+            }
+        }
+    }
 
     // One start: the caller's ρ, else the commensurate-curvature start of each
     // block (its data-curvature trace against its penalty trace), clamped into
@@ -1147,24 +1178,6 @@ impl std::ops::AddAssign<TermDerivs> for ObjectiveEval {
     }
 }
 
-/// `θ = √λ·‖E‖₂`, where the cache's `δ` are the exact squared singular values of `W + E`
-/// instead of the whitened penalty root `W` ([`factor_singular_band`]).
-///
-/// With `G = I + λWᵀW` the score terms then move, to first order, by
-///
-/// ```text
-///   |Δ log|G||        ≤ 2λ·‖W·G⁻¹‖_*·‖E‖₂           = 2θ·Σ √w,
-///   |Δ dp| = |Δ cᵀG⁻¹c| ≤ 2λ·‖W·G⁻¹c‖·‖G⁻¹c‖·‖E‖₂  = 2θ·√(Σ c²w)·√(Σ c²v²).
-/// ```
-///
-/// `‖E‖₂` goes with the largest `√δ`, which belongs to the column the data see least. A design
-/// whose columns span many orders of size loses the digits of the modes that count.
-fn spectrum_perturbation(cache: &GaussianRemlEigenCache, rho: f64) -> f64 {
-    let largest = PenaltyRangeSpectrum::of(cache).iter().fold(0.0_f64, f64::max);
-    let size = cache.penalty_eigenvalues.len();
-    factor_singular_band(size, size, (0.5 * (rho + largest.ln())).exp())
-}
-
 /// `½d·(log|H| − log|S|_+)` value with its analytic ρ-gradient/Hessian.
 ///
 /// The penalty-eigenvalue sum produces all three quantities from the SAME
@@ -1178,7 +1191,6 @@ fn gaussian_reml_logdet_term(
     let mut logdet_h = cache.logdet_xtwx;
     let mut trace_h = 0.0;
     let mut trace_h_deriv = 0.0;
-    let mut root_trace = 0.0;
     let mut edf = 0.0;
     // #2729: magnitude of every term summed into the log-determinant difference,
     // accumulated in the SAME loop that sums the terms themselves. It is what the
@@ -1196,7 +1208,6 @@ fn gaussian_reml_logdet_term(
         if delta > 0.0 {
             trace_h += mode.u;
             trace_h_deriv += mode.w;
-            root_trace += mode.w.sqrt();
         }
         edf += mode.v;
     }
@@ -1225,8 +1236,7 @@ fn gaussian_reml_logdet_term(
         value,
         grad: 0.5 * n_outputs * (trace_h - cache.penalty_rank as f64),
         hess: 0.5 * n_outputs * trace_h_deriv,
-        roundoff: 0.5 * n_outputs * accumulation_growth(operation_count) * logdet_magnitude
-            + n_outputs * spectrum_perturbation(cache, rho) * root_trace,
+        roundoff: 0.5 * n_outputs * accumulation_growth(operation_count) * logdet_magnitude,
         hess_roundoff: 0.5 * n_outputs * accumulation_growth(hess_operation_count) * trace_h_deriv,
     };
     (term, edf)
@@ -1264,7 +1274,6 @@ fn dispersion_residual_parts(
     rho: f64,
 ) -> DispersionResidualParts {
     let mut total_c2 = 0.0;
-    let mut shrunk_c2 = 0.0;
     let mut penalized_residual = 0.0;
     let mut dp_grad = 0.0;
     let mut dp_hess = 0.0;
@@ -1278,7 +1287,6 @@ fn dispersion_residual_parts(
         let c2 = projected_rhs_squared[[eig, output]];
         let mode = modal_kernels(rho, spectrum.get(eig));
         total_c2 += c2;
-        shrunk_c2 += c2 * mode.v * mode.v;
         penalized_residual += c2 * mode.u;
         dp_grad += c2 * mode.w;
         dp_hess += c2 * mode.k;
@@ -1292,7 +1300,6 @@ fn dispersion_residual_parts(
         dp_hess,
         dp_hess_magnitude,
         total_c2,
-        shrunk_c2,
     }
 }
 
@@ -1313,8 +1320,6 @@ struct DispersionResidualParts {
     /// absolute error is denominated in. `dp_hess` itself cancels.
     dp_hess_magnitude: f64,
     total_c2: f64,
-    /// `Σ c²·v²`: the squared length of the coordinates the fit keeps.
-    shrunk_c2: f64,
 }
 
 /// Per-output dispersion-prior term `½ν·(1 + log(2π·dp/ν))` with its analytic
@@ -1332,8 +1337,10 @@ fn gaussian_reml_dispersion_term(
     nu: f64,
     rho: f64,
 ) -> TermDerivs {
+    let parts =
+        dispersion_residual_parts(cache, unpenalized_residual, projected_rhs_squared, output, rho);
     dispersion_term_from_parts(
-        dispersion_residual_parts(cache, unpenalized_residual, projected_rhs_squared, output, rho),
+        parts,
         ywy[output],
         cache.penalty_eigenvalues.len(),
         nu,
@@ -1357,8 +1364,6 @@ fn dispersion_term_from_parts(
     let operation_count = summands.saturating_mul(3).saturating_add(3);
     let dp_magnitude = ywy.abs() + parts.total_c2.abs() + parts.penalized_residual.abs();
     let dp_roundoff = accumulation_growth(operation_count) * dp_magnitude;
-    let dp_spectrum =
-        2.0 * spectrum_perturbation(cache, rho) * (parts.dp_grad * parts.shrunk_c2).sqrt();
     // `d/d(dp) of ½ν·log(dp) = ½ν/dp`: the logarithm converts `dp`'s RELATIVE
     // error into the value's absolute error, which is why a deviance sitting at
     // its own cancellation floor leaves this term with no significant digits.
@@ -1390,8 +1395,7 @@ fn dispersion_term_from_parts(
         value,
         grad: 0.5 * nu * parts.dp_grad / dp,
         hess,
-        roundoff: 0.5 * nu * ((dp_roundoff + dp_spectrum) / dp)
-            + accumulation_growth(4) * value.abs(),
+        roundoff: 0.5 * nu * (dp_roundoff / dp) + accumulation_growth(4) * value.abs(),
         hess_roundoff: 0.5 * nu * (a_roundoff + 2.0 * b.abs() * b_roundoff)
             + accumulation_growth(6) * hess.abs(),
     }
@@ -2009,7 +2013,7 @@ pub fn gaussian_reml_multi_closed_form_with_cache(
         .map(validate_initial_lambda)
         .transpose()?
         .map(f64::ln);
-    let rho = optimize_rho(&prepared, init_rho)?;
+    let (rho, rho_domain) = optimize_rho(&prepared, init_rho)?;
     let eval = prepared.evaluate(rho);
     let lambda = gam_problem::checked_exp_log_strength(rho)
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
@@ -2019,7 +2023,7 @@ pub fn gaussian_reml_multi_closed_form_with_cache(
     let (reml_grad_lambda, reml_hess_lambda) =
         rho_derivatives_to_lambda(lambda, eval.grad, eval.hess);
     Ok(GaussianRemlMultiResult {
-        rho_domain: prepared.cache.resolvability_rho_domain(),
+        rho_domain,
         lambda,
         rho,
         coefficients,
@@ -3296,9 +3300,8 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
         .filter(|&&value| value > natural_tolerance)
         .count();
     let nullity = p - penalty_rank;
-    // S = C'C. The singular values of C L^-T are accurate relative to the
-    // largest one, which the squared operator L^-1 S L^-T is only in its
-    // square. `spectrum_perturbation` prices what that leaves.
+    // S = C'C. Singular values of C L^-T preserve relative accuracy
+    // without forming the ill-conditioned squared operator L^-1 S L^-T.
     let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
         if col < nullity {
             0.0
@@ -4539,22 +4542,57 @@ fn enumerate_and_select_rho(
     )
 }
 
-/// Select ρ̂ = ln λ̂ by grid-free stationary-point enumeration (allocating path).
+/// Where a profile of dispersions with `nu` degrees of freedom each is searched: the
+/// [resolvability domain](GaussianRemlEigenCache::resolvability_rho_domain), and further down for a
+/// response whose penalized coefficients are far from zero beside its noise
+/// ([`lower_past_energy`](crate::estimate::rho_domain::lower_past_energy)). Its variance would hold
+/// the energy of the penalty otherwise. Residuals that are not resolved at the domain's lower edge
+/// refuse the fit, and further down they leave the edge where it is.
+fn profile_rho_domain(
+    cache: &GaussianRemlEigenCache,
+    ywy: ArrayView1<'_, f64>,
+    unpenalized_residual: ArrayView1<'_, f64>,
+    projected_rhs_squared: ArrayView2<'_, f64>,
+    observations: usize,
+    nu: f64,
+) -> Result<(f64, f64), EstimationError> {
+    let (lower, upper) = cache.resolvability_rho_domain();
+    let resolved = |rho: f64| {
+        validate_reml_profile_residuals(
+            cache,
+            ywy,
+            unpenalized_residual,
+            projected_rhs_squared,
+            observations,
+            rho,
+        )
+    };
+    resolved(lower)?;
+    let spectrum = PenaltyRangeSpectrum::of(cache);
+    let mut edge = lower;
+    for (squares, &left) in projected_rhs_squared.columns().into_iter().zip(&unpenalized_residual) {
+        let energy = spectrum.iter().zip(squares).map(|(delta, square)| delta * square).sum::<f64>();
+        edge = edge.min(crate::estimate::rho_domain::lower_past_energy(lower, left / nu, energy));
+    }
+    Ok((if resolved(edge).is_ok() { edge } else { lower }, upper))
+}
+
+/// Select ρ̂ = ln λ̂ by grid-free stationary-point enumeration (allocating path), and the domain it
+/// is selected on.
 fn optimize_rho(
     prepared: &GaussianRemlPrepared,
     init_rho: Option<f64>,
-) -> Result<f64, EstimationError> {
-    let (rho_lower, rho_upper) = prepared.cache.resolvability_rho_domain();
-    validate_reml_profile_residuals(
+) -> Result<(f64, (f64, f64)), EstimationError> {
+    let domain = profile_rho_domain(
         &prepared.cache,
         prepared.ywy.view(),
         prepared.unpenalized_residual.view(),
         prepared.projected_rhs_squared.view(),
         prepared.n_effective,
-        rho_lower,
+        prepared.nu(),
     )?;
     if prepared.cache.penalty_rank == 0 {
-        return Ok(init_rho.unwrap_or(0.0).clamp(rho_lower, rho_upper));
+        return Ok((init_rho.unwrap_or(0.0).clamp(domain.0, domain.1), domain));
     }
     let eval = |rho: f64| prepared.evaluate(rho);
     let enclose = |a: f64, b: f64| {
@@ -4568,14 +4606,7 @@ fn optimize_rho(
             b,
         )
     };
-    Ok(enumerate_and_select_rho(
-        eval,
-        enclose,
-        init_rho,
-        prepared.cache.resolvability_rho_domain(),
-        None,
-    )?
-    .rho)
+    Ok((enumerate_and_select_rho(eval, enclose, init_rho, domain, None)?.rho, domain))
 }
 
 /// `ln λ` at the global minimum of the REML criterion of a one-response problem given as its
@@ -4741,9 +4772,16 @@ mod tests {
         ];
         let y = array![[0.2], [1.4], [-0.3], [2.2], [0.9], [-1.0]];
         let penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.3], [0.0, 0.3, 1.0]];
-        let cache = prepare_gaussian_reml(x.view(), y.view(), penalty.view(), None, None)
-            .expect("the design is full rank")
-            .cache;
+        let cache = gaussian_reml_multi_closed_form_with_cache(
+            x.view(),
+            y.view(),
+            penalty.view(),
+            None,
+            None,
+            None,
+        )
+        .expect("the design is full rank")
+        .cache;
         gaussian_reml_multi_closed_form_with_cache(
             x.view(),
             y.view(),
@@ -5347,9 +5385,86 @@ mod tests {
         assert!(result.edf <= x.ncols() as f64 + 1.0e-10);
     }
 
-    /// #2830: assembling `X'X + exp(rho) S` in the user's coordinates loses positive
-    /// definiteness around rho=30 even when X is full rank and S is PSD. A start on that wall
-    /// must stay numerically feasible and converge.
+    /// The variance beside one ridged column is the noise's, however far from zero the coefficient.
+    /// A search held above the ridge's optimum reports the ridge's energy as variance too.
+    #[test]
+    fn a_steep_ridged_column_leaves_the_variance_alone() {
+        let n = 200;
+        let x = Array2::from_shape_fn((n, 1), |(row, _)| (row as f64 + 0.5) / n as f64 - 0.5);
+        let mut wrong = Vec::new();
+        for slope in [0.0, 1e3, 1e5, 1e6] {
+            let y = Array2::from_shape_fn((n, 2), |(row, column)| {
+                let noise = 0.14 * ((row * row + column) as f64 * 3.88).sin();
+                slope * x[[row, 0]] + noise
+            });
+            let ridge = Array2::<f64>::eye(1);
+            let fit = gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None);
+            let fit = fit.expect("a fit");
+            println!("slope {slope:e}: variance {}", fit.sigma2);
+            if fit.sigma2.iter().any(|&variance: &f64| (variance - 0.0098).abs() > 0.002) {
+                wrong.push((slope, fit.sigma2));
+            }
+        }
+        assert!(wrong.is_empty(), "the noise has a variance of 0.0098: {wrong:?}");
+    }
+
+    /// A ridge on a column far from zero has its optimum below the edge that its degrees of freedom
+    /// give. A search held above it counts the ridge's energy as residual variance, and flattens
+    /// the smooth beside it.
+    #[test]
+    fn a_steep_ridged_column_leaves_the_smooth_beside_it_alone() {
+        let (n, waves) = (200, 12);
+        let at = |row: usize| (row as f64 + 0.5) / n as f64;
+        let line = Array2::from_shape_fn((n, 1), |(row, _)| at(row * 73 % n) - 0.5);
+        let smooth = Array2::from_shape_fn((n, waves), |(row, wave)| {
+            (std::f64::consts::PI * (wave + 1) as f64 * at(row)).cos()
+        });
+        let truth = Array1::from_shape_fn(n, |row| smooth[[row, 2]] + 0.5 * smooth[[row, 4]]);
+        let roughness = Array2::from_diag(&Array1::from_shape_fn(waves, |wave| {
+            ((wave + 1) as f64).powi(4)
+        }));
+        let designs = [line, smooth];
+        let penalties = [Array2::<f64>::eye(1), roughness];
+
+        let joint = ndarray::concatenate(Axis(1), &[designs[0].view(), designs[1].view()])
+            .expect("one row count");
+        let mut embedded = [(); 2].map(|()| Array2::<f64>::zeros((waves + 1, waves + 1)));
+        embedded[0][[0, 0]] = 1.0;
+        embedded[1].slice_mut(s![1.., 1..]).assign(&penalties[1]);
+
+        let mut errors = Vec::new();
+        for slope in [0.0, 1e3, 1e5, 1e6] {
+            let y = Array1::from_shape_fn(n, |row| {
+                let noise = 0.14 * ((row * row) as f64 * 3.88).sin();
+                slope * designs[0][[row, 0]] + truth[row] + noise
+            });
+            let blocks = gaussian_reml_fit_blocks_exact(&designs, &penalties, y.view(), None, None)
+                .expect("the block solver");
+            let shared = crate::gaussian_reml_multi_penalty::GaussianRemlMultiPenaltyProblem::new(
+                joint.view(),
+                y.view().insert_axis(Axis(1)),
+                &embedded,
+                0,
+            )
+            .and_then(|problem| problem.fit(None))
+            .expect("the multi-penalty solver");
+            for (name, coefficients) in
+                [("blocks", &blocks.coefficients), ("multi-penalty", &shared.coefficients)]
+            {
+                let fitted: Array1<f64> = designs[1].dot(&coefficients.slice(s![1.., 0]));
+                let missed: f64 = fitted.iter().zip(&truth).map(|(a, b)| (a - b) * (a - b)).sum();
+                let error = (missed / n as f64).sqrt();
+                println!("{name}, slope {slope:e}: error of the smooth {error:.4}");
+                errors.push((name, slope, error));
+            }
+        }
+        let wrong: Vec<_> = errors.iter().filter(|(.., error)| !(*error < 0.05)).collect();
+        assert!(wrong.is_empty(), "the smooth is flattened: {wrong:?}");
+    }
+
+    /// #2830: assembling `X'X + exp(rho) S` in the user's coordinates loses
+    /// positive definiteness around rho=30 even when X is full rank and S is
+    /// PSD. A start on that wall must stay numerically feasible and converge.
     ///
     /// The criterion has an interior minimum and, at λ → ∞ in both blocks, a flat top, the
     /// penalty-null-space fit, whose slope and curvature decay like `e^{-ρ}`. Against the
@@ -6179,7 +6294,7 @@ mod tests {
             let mut explained = 0.0_f64;
             for design in &designs {
                 let gram = dense_xt_diag_x(design.view(), weight.view());
-                let rhs = fast_xt_diag_y(&design.view(), &weight.view(), &y.view());
+                let rhs = fast_xt_diag_y(design, &weight, &y);
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
                 let lower = hessian
@@ -8299,7 +8414,7 @@ mod perfect_fit_refusal_tests {
         let weight = Array1::<f64>::ones(n);
         let semi_normal = dense_atb(
             prepared.cache.coefficient_basis.view(),
-            fast_xt_diag_y(&x.view(), &weight.view(), &y.view()).view(),
+            fast_xt_diag_y(&x, &weight, &y).view(),
         );
         let semi_normal_residual =
             prepared.ywy[0] - semi_normal.iter().map(|value| value * value).sum::<f64>();
@@ -8361,13 +8476,12 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
             let t = 0.1 + 0.8 * row as f64 / 11.0;
             t.powi(col as i32) * 10.0_f64.powi(-(col as i32))
         });
+        let range = weighted_design_range(x.view(), Array1::ones(12).view()).unwrap();
         for scale in [1e-8, 1.0, 1e8] {
             let penalty = Array2::eye(5) * scale;
-            let cache = prepare_gaussian_reml(
-                x.view(), Array2::ones((12, 1)).view(), penalty.view(), None, None,
-            )
-            .expect("data conditioning cannot change the identity penalty's rank")
-            .cache;
+            let cache = gaussian_reml_eigen_cache_from_design_range(
+                &range, penalty.view(), array2_bits_fingerprint(&x.t().dot(&x)),
+            ).expect("data conditioning cannot change the identity penalty's rank");
             assert_eq!(cache.penalty_rank, 5);
             assert_eq!(cache.nullity, 0);
             validate_gaussian_reml_eigen_cache(&cache, 5).unwrap();
@@ -8542,5 +8656,3 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
     }
 }
 
-#[cfg(test)]
-mod spectrum_roundoff_tests;

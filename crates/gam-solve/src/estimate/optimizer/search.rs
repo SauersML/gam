@@ -27,8 +27,12 @@ pub(super) struct SearchProblem<'a> {
     /// The box ρ is searched in, which is also the box its certificate judges
     /// rails against (#2412, #2812).
     pub(super) domain: ResolvabilityDomain,
-    /// Where every term has lost its penalty: the domain's lower edge, or above it.
+    /// Where every term has lost its penalty. The criterion only rises below it, except along
+    /// a penalty whose energy still counts, so a second minimum is looked for here and not at
+    /// the edge of `domain`.
     pub(super) least_penalized: Array1<f64>,
+    /// The search only finds where another one starts (`FitOptions::preliminary`).
+    pub(super) preliminary: bool,
 }
 
 /// The certified Laplace optimum a search continues from under the #784
@@ -50,6 +54,7 @@ impl SearchProblem<'_> {
         let limits = |of_rho: &[bool]| [of_rho, &vec![false; tail]].concat();
         OuterProblem::new(domain.lower.len() + tail)
             .with_psi_dim(tail)
+            .with_preliminary(self.preliminary)
             .with_gradient(Derivative::Analytic)
             .with_hessian(if shape.is_some() || state.declares_analytic_outer_hessian() {
                 DeclaredHessianForm::Either
@@ -99,12 +104,16 @@ impl SearchProblem<'_> {
         {
             problem = problem.with_initial_curvature(rho.clone(), hessian.clone());
         }
-        let first = problem.clone().with_initial_rho(self.start_rho(state, restart)?);
+        let first = problem
+            .clone()
+            .with_initial_rho(self.start_rho(state, restart)?);
         let certified = run_over_rho(state, &first, analytic_hessian, corrected)?;
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
-        let face = self.least_penalized_face(certified.rho.view());
+        // The energy of a ridge that ended below that would hide every gain of the others.
+        let mut face = self.least_penalized.clone();
+        face.zip_mut_with(&certified.rho, |edge, &rho| *edge = edge.min(rho));
         probe_face_for_a_lower_basin(
             state,
             certified,
@@ -472,14 +481,15 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
 /// load-bearing, and was wrong, is WHERE ψ got captured.
 ///
 /// Capturing ψ at the first inner solve that happened to converge made the
-/// criterion a function of the search path: a donated start chooses which
+/// criterion a function of the search path: a donated start decides which
 /// solve that is, and one Beta fit reported REML −6.382e2 cold and −7.408e2 warm.
 ///
 /// So ψ is defined by a computation that depends on nothing but
 /// `(data, model spec)`: solve P-IRLS at the symmetric reference ρ = 0 (every
 /// λ = 1 — the same order-invariant reference point `canonical_rho_keys` uses to
-/// label ρ-coordinates) on a state that has no warm start attached, and let
-/// the ordinary capture path freeze ψ at THAT solve's converged η. If the reference point's inner solve does not converge,
+/// label ρ-coordinates) on a state that has no warm start attached, and let the
+/// ordinary capture path freeze ψ at THAT
+/// solve's converged η. If the reference point's inner solve does not converge,
 /// the caller's full-length heuristic ρ (clamped into the design's
 /// resolvability envelope) is the one other anchor tried, so the anchor stays a
 /// pure function of the problem in every branch.

@@ -11,11 +11,10 @@ use crate::survival::location_scale::{
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
-    WigglePenaltyMetadata, canonical_wiggle_function_penalties,
-    monotone_wiggle_basis_with_derivative_order, validate_monotone_wiggle_beta_nonnegative,
+    CentredWarp, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order,
+    validate_monotone_wiggle_beta_nonnegative,
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
-use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily, SasLinkSpec,
     SasLinkState, StandardLink,
@@ -25,8 +24,9 @@ use gam_solve::estimate::{BlockRole, FittedLinkState, UnifiedFitResult};
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec};
 use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::{
-    inverse_link_supports_joint_wiggle, joint_wiggle_unsupported_link_message, parse_formula,
-    parse_surv_interval_response, parse_surv_response, parsed_term_column_names,
+    formula_text, inverse_link_supports_joint_wiggle,
+    joint_wiggle_unsupported_link_message, parse_formula, parse_surv_interval_response,
+    parse_surv_response, parsed_term_column_names,
 };
 use gam_terms::smooth::TermCollectionSpec;
 // The data-schema value types live in the `gam-data` foundation crate; they
@@ -61,14 +61,24 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision. 46 stores its deviance in
-/// place of the penalized residual, and no longer `used_device`, which was false
-/// in every fit. It gives a multiscale measure-jet smooth its affine head, so
-/// its saved transform has rows for the head below those of the centers.
-/// 47 no longer stores the width and the design of a survival influence block,
-/// which no fit builds, nor a mixture of truncated laws: a constrained fit's
-/// smoothing-corrected law is one Gaussian of covariance `Σ + C`, truncated
-/// once.
+/// coefficients and the sparse posterior precision. 46 changes several things
+/// at once:
+/// * a constrained fit's smoothing-corrected law is one Gaussian of covariance
+///   `Σ + C`, truncated once, in place of a mixture of truncated laws;
+/// * a multiscale measure-jet smooth has an affine head, whose rows stand below
+///   those of the centers in its saved transform;
+/// * a fit's deviance is stored in place of the penalized residual, and
+///   `used_device`, which was false in every fit, no longer is;
+/// * a standard fit's learned link is kept in the coefficients of a
+///   [`CentredWarp`], without a shift of its index;
+/// * the influence columns of a survival marginal-slope fit are no longer stored;
+/// * the pooled `floor` of a local latent law is stored beside its `bandwidth`,
+///   without a choice of rule.
+///
+/// 47 stores every constraint row that a truncated law reaches: the rows beside
+/// the retained ones are walls `c·u ≥ t` on their coordinates. It has one kind of term for
+/// all effects of factor levels and their combinations, and the coefficients of a smooth in
+/// the coordinates its own chart gives them.
 pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.
@@ -309,9 +319,7 @@ pub struct FittedModelPayload {
     /// Persisted because it is EVIDENCE ABOUT THIS FIT, not a re-derivable
     /// property of the saved model: it is computed from the converged IRLS row
     /// state (weights, working response, linear predictor), and a saved model
-    /// carries none of those. `Model.basis_check(data)` recomputes it from the
-    /// training rows; this field is what `summary()` can report with no data at
-    /// all, which is the difference between a user seeing the warning and not.
+    /// carries none of those.
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
     pub fit_result: Option<UnifiedFitResult>,
     /// O(n log n) multiresolution residual-cascade fit (#1032): the persisted
@@ -342,14 +350,6 @@ pub struct FittedModelPayload {
     /// the sampler rebuilds these blocks through the canonical function-space
     /// constructor and rejects any topology or lambda-count mismatch.
     pub linkwiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
-    /// Frozen-index mean-coordinate shift `s` for the standard binomial-mean
-    /// link-warp predict runtime (#2141). Predict evaluates the warp basis at
-    /// the frozen index `η̂ = X·(β_saved + s)` the fit pinned `B` at, rather than
-    /// at the de-aliased base predictor `X·β_saved` — reproducing the fitted `q`
-    /// (and thus the fitted deviance) at predict time. `None` for models whose
-    /// warp path never de-aliased (location-scale / dynamic-basis), where the
-    /// base predictor already is the warp index.
-    pub link_wiggle_index_shift: Option<Vec<f64>>,
     pub baseline_timewiggle_knots: Option<Vec<f64>>,
     pub baseline_timewiggle_degree: Option<usize>,
     pub baseline_timewiggle_penalty_orders: Option<Vec<usize>>,
@@ -569,11 +569,17 @@ pub fn append_deployment_extension_columns(
                     extension.name, extension.term
                 ),
             })?;
+        let factor = term.main_effect_of().ok_or_else(|| FittedModelError::IncompatibleConfig {
+            reason: format!(
+                "deployment extension '{}' adds a level to '{}', which is not one factor",
+                extension.name, extension.term
+            ),
+        })?;
         let prediction_col = training_headers
-            .and_then(|headers| headers.get(term.feature_col))
+            .and_then(|headers| headers.get(factor))
             .and_then(|name| col_map.get(name))
             .copied()
-            .unwrap_or(term.feature_col);
+            .unwrap_or(factor);
         if prediction_col >= data.ncols() {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -624,7 +630,6 @@ impl FittedModelPayload {
             linkwiggle_knots: None,
             linkwiggle_degree: None,
             linkwiggle_penalty_metadata: None,
-            link_wiggle_index_shift: None,
             baseline_timewiggle_knots: None,
             baseline_timewiggle_degree: None,
             baseline_timewiggle_penalty_orders: None,
@@ -774,21 +779,21 @@ impl FittedModelPayload {
 
 /// A refusal of the shared saved-model reader or writer, as the model's own
 /// error. A document of another kind or version names the remedy: refit.
-fn saved_model_error(error: SavedModelError) -> FittedModelError {
-    match error {
-        SavedModelError::Kind { .. } | SavedModelError::Version { .. } => {
-            FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{error}. This build reads only saved GAM models of kind \"{SAVED_MODEL_KIND}\" \
-                     at version {MODEL_PAYLOAD_VERSION}; refit the model with this build"
-                ),
-            }
+impl From<SavedModelError> for FittedModelError {
+    fn from(error: SavedModelError) -> Self {
+        match error {
+            SavedModelError::Kind { .. } => Self::SchemaMismatch {
+                reason: format!("{error}; refit the model with this build"),
+            },
+            SavedModelError::Version { .. } => Self::SchemaMismatch {
+                reason: error.to_string(),
+            },
+            SavedModelError::Malformed { .. }
+            | SavedModelError::Inconsistent { .. }
+            | SavedModelError::Io { .. } => Self::PayloadCorrupt {
+                reason: error.to_string(),
+            },
         }
-        SavedModelError::Malformed { .. }
-        | SavedModelError::Inconsistent { .. }
-        | SavedModelError::Io { .. } => FittedModelError::PayloadCorrupt {
-            reason: error.to_string(),
-        },
     }
 }
 
@@ -966,14 +971,9 @@ pub struct SavedLinkWiggleRuntime {
     pub knots: Vec<f64>,
     pub degree: usize,
     pub beta: Vec<f64>,
-    /// Coefficients of the warp index the fit held fixed (#2141): the basis is
-    /// evaluated at `X·frozen_index_beta + offset`. This is data, not a function
-    /// of the mean coefficients. The fit's covariance is that of
-    /// `η = X·β + B(index)·β_w` at this index, so an index that followed `β`
-    /// would belong to a different model. Mandatory for standard link-wiggle
-    /// fits; `None` for the model classes whose warp index is their live base
-    /// predictor.
-    pub frozen_index_beta: Option<Vec<f64>>,
+    /// Whether `beta` belongs to a [`CentredWarp`], as in a standard fit, or to the monotone
+    /// basis itself, as in the location-scale families.
+    pub centred: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1657,12 +1657,12 @@ impl SavedLinkWiggleRuntime {
         basis_options: BasisOptions,
     ) -> Result<Array2<f64>, FittedModelError> {
         let knot_arr = Array1::from_vec(self.knots.clone());
-        let constrained = monotone_wiggle_basis_with_derivative_order(
-            q0.view(),
-            &knot_arr,
-            self.degree,
-            basis_options.derivative_order,
-        )
+        let order = basis_options.derivative_order;
+        let constrained = if self.centred {
+            CentredWarp::new(&knot_arr, self.degree).and_then(|warp| warp.basis(q0.view(), order))
+        } else {
+            monotone_wiggle_basis_with_derivative_order(q0.view(), &knot_arr, self.degree, order)
+        }
         .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
         if constrained.ncols() != self.beta.len() {
             return Err(FittedModelError::SchemaMismatch {
@@ -1679,38 +1679,6 @@ impl SavedLinkWiggleRuntime {
     pub fn design(&self, q0: &Array1<f64>) -> Result<Array2<f64>, FittedModelError> {
         self.validate_monotone_derivative(q0)?;
         self.constrained_basis(q0, BasisOptions::value())
-    }
-
-    /// The index a standard fit held its warp basis at, on the rows of
-    /// `mean_design` (#2141).
-    pub fn frozen_index(
-        &self,
-        mean_design: &DesignMatrix,
-        offset: &Array1<f64>,
-    ) -> Result<Array1<f64>, FittedModelError> {
-        let beta = self.frozen_index_beta.as_ref().ok_or_else(|| {
-            FittedModelError::MissingField {
-                reason: "standard link wiggle is missing its frozen warp index".to_string(),
-            }
-        })?;
-        if beta.len() != mean_design.ncols() || offset.len() != mean_design.nrows() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "link-wiggle frozen index has {} coefficients and {} offset rows, but the mean design is {}x{}",
-                    beta.len(),
-                    offset.len(),
-                    mean_design.nrows(),
-                    mean_design.ncols()
-                ),
-            });
-        }
-        let index = mean_design.dot(&Array1::from_vec(beta.clone())) + offset;
-        if let Some((row, value)) = index.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(FittedModelError::InvalidInput {
-                reason: format!("link-wiggle frozen index is non-finite at row {row}: {value}"),
-            });
-        }
-        Ok(index)
     }
 
     pub fn basis_row_scalar(&self, q0: f64) -> Result<Array1<f64>, FittedModelError> {
@@ -2369,15 +2337,12 @@ pub(crate) fn random_effect_group_columns(
     for spec in specs {
         for term in &spec.smooth_terms {
             collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
-            // `s(x, g, bs="re")` is a smooth term with a `FactorSmooth { flavour: Re }`
-            // basis, not a `random_effect_terms` entry (#2365).
-            lenient_cols.extend(re_factor_smooth_group_col(&term.basis));
         }
         lenient_cols.extend(
             spec.random_effect_terms
                 .iter()
                 .filter(|term| term.lenient_unseen)
-                .map(|term| term.feature_col),
+                .filter_map(|term| term.main_effect_of()),
         );
     }
     lenient_cols
@@ -2398,13 +2363,13 @@ pub(crate) fn unseen_numeric_factor_levels(
     let mut out = Vec::new();
     for spec in specs {
         for term in &spec.random_effect_terms {
-            if term.lenient_unseen {
-                continue;
-            }
-            let Some(levels) = term.frozen_levels.as_ref() else {
+            let (false, Some(factor), Some(frozen)) =
+                (term.lenient_unseen, term.main_effect_of(), &term.frozen)
+            else {
                 continue;
             };
-            let Some(name) = training_headers.get(term.feature_col) else {
+            let levels = frozen.levels(0);
+            let Some(name) = training_headers.get(factor) else {
                 continue;
             };
             // Skip string factors: they are Categorical in the schema and
@@ -2448,29 +2413,9 @@ pub(crate) fn unseen_numeric_factor_levels(
     out
 }
 
-/// The grouping column of a random-slope factor smooth (`s(x, g, bs="re")`),
-/// unwrapped through `by=`/sum-to-zero wrappers (#2365). `None` for every
-/// other basis: only the `Re` flavour is a genuine random effect under the
-/// held-out-group contract — `fs`/`sz` estimate a per-level deviation
-/// function, so an unseen level has no zero-deviation population fallback and
-/// stays strict, exactly like a fixed categorical factor (#2102/#2137).
-fn re_factor_smooth_group_col(basis: &gam_terms::smooth::SmoothBasisSpec) -> Option<usize> {
-    use gam_terms::smooth::{FactorSmoothFlavour, SmoothBasisSpec};
-    match basis {
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            matches!(spec.flavour, FactorSmoothFlavour::Re).then_some(spec.group_col)
-        }
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => re_factor_smooth_group_col(inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => re_factor_smooth_group_col(smooth),
-        _ => None,
-    }
-}
-
 /// Collect the factor columns a smooth basis estimates a per-level CURVE for:
 /// a factor `by=` level smooth (`s(x, by=g)`, stored as one `ByVariable`
-/// `Level` term per level, or as a `BySmooth` `Factor`), a sum-to-zero factor
-/// smooth, and the `fs`/`sz` factor smooths. None of them has a population
+/// `Level` term per level) and the `fs`/`sz` factor smooths. None of them has a population
 /// curve that an unseen level could fall back to. The `by=` level gate reads
 /// an out-of-vocabulary code as "no level matches", so the row's curve would be
 /// silently zero; the `fs`/`sz` operators refuse such a row. Either way the
@@ -2481,7 +2426,7 @@ fn collect_per_level_curve_group_cols(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     out: &mut HashSet<usize>,
 ) {
-    use gam_terms::smooth::{ByVarKind, ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
+    use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
     match basis {
         SmoothBasisSpec::ByVariable {
             inner, by_col, by, ..
@@ -2491,20 +2436,8 @@ fn collect_per_level_curve_group_cols(
             }
             collect_per_level_curve_group_cols(inner, out);
         }
-        SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {
-            out.insert(*by_col);
-            collect_per_level_curve_group_cols(inner, out);
-        }
-        SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-            if let ByVarKind::Factor { feature_col, .. } = by_kind {
-                out.insert(*feature_col);
-            }
-            collect_per_level_curve_group_cols(smooth, out);
-        }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            if !matches!(spec.flavour, FactorSmoothFlavour::Re) {
-                out.insert(spec.group_col);
-            }
+            out.insert(spec.group_col);
         }
         // Leaf bases read no grouping column. Enumerated rather than
         // wildcarded so a newly added per-level basis breaks this match
@@ -2564,18 +2497,10 @@ fn collect_smooth_extrapolation_axes(
         // Factor-smooth: the continuous marginal axes are B-splines that
         // linear-extend; the group column is categorical and is left to the
         // random-effect / level-lookup machinery.
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            for &c in &spec.continuous_cols {
-                push(c, out);
-            }
-        }
+        SmoothBasisSpec::FactorSmooth { spec } => push(spec.feature_col, out),
         // Wrappers delegate to the inner smooth they modulate / replicate.
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_smooth_extrapolation_axes(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            collect_smooth_extrapolation_axes(smooth, n_training_headers, out)
         }
         // Sphere: latitude is clipped to manifold bounds, longitude is periodic —
         // both handled elsewhere with non-plateau semantics. Pca: no extrapolation
@@ -2611,28 +2536,12 @@ fn collect_by_variable_numeric_axes(
     n_training_headers: usize,
     out: &mut std::collections::HashSet<usize>,
 ) {
-    use gam_terms::smooth::{BySmoothKind, ByVarKind, SmoothBasisSpec};
+    use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
     match basis {
-        SmoothBasisSpec::ByVariable {
-            inner,
-            by_col,
-            kind,
-            ..
-        } => {
-            if matches!(kind, BySmoothKind::Numeric) && *by_col < n_training_headers {
+        SmoothBasisSpec::ByVariable { inner, by_col, by } => {
+            if matches!(by, ByVariableSpec::Numeric) && *by_col < n_training_headers {
                 out.insert(*by_col);
             }
-            collect_by_variable_numeric_axes(inner, n_training_headers, out);
-        }
-        SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-            if let ByVarKind::Numeric { feature_col } = by_kind
-                && *feature_col < n_training_headers
-            {
-                out.insert(*feature_col);
-            }
-            collect_by_variable_numeric_axes(smooth, n_training_headers, out);
-        }
-        SmoothBasisSpec::FactorSumToZero { inner, .. } => {
             collect_by_variable_numeric_axes(inner, n_training_headers, out);
         }
         // Leaf bases: they carry no wrapped inner spec and no `by=` column, so
@@ -2700,12 +2609,8 @@ fn collect_periodic_axes(
                 }
             }
         }
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_periodic_axes(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            collect_periodic_axes(smooth, n_training_headers, out)
         }
         // Leaf bases with no wrap-around coordinate. Enumerated rather than
         // wildcarded so a newly added periodic basis breaks this match instead
@@ -2743,12 +2648,8 @@ fn collect_sphere_latitude_bounds(
                 out.insert(lat_col, (-bound, bound));
             }
         }
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
             collect_sphere_latitude_bounds(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            collect_sphere_latitude_bounds(smooth, n_training_headers, out)
         }
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
@@ -2925,13 +2826,9 @@ impl FittedModel {
     fn training_linear_axes(&self, n_training_headers: usize) -> std::collections::HashSet<usize> {
         let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for spec in self.saved_term_specs() {
-            for term in &spec.linear_terms {
-                for col in term.effective_feature_cols() {
-                    if col < n_training_headers {
-                        out.insert(col);
-                    }
-                }
-            }
+            let slopes = spec.random_effect_terms.iter().flat_map(|term| &term.numeric_cols);
+            let linear = spec.linear_terms.iter().flat_map(|term| &term.feature_cols);
+            out.extend(linear.chain(slopes).filter(|&&col| col < n_training_headers));
         }
         out
     }
@@ -2947,11 +2844,8 @@ impl FittedModel {
     ) -> std::collections::HashSet<usize> {
         let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if term.feature_col < n_training_headers {
-                    out.insert(term.feature_col);
-                }
-            }
+            let factors = spec.random_effect_terms.iter().flat_map(|term| &term.factor_cols);
+            out.extend(factors.filter(|&&col| col < n_training_headers));
         }
         out
     }
@@ -2974,7 +2868,7 @@ impl FittedModel {
     /// Only bases with a *bounded* out-of-hull contract are listed, so removing
     /// the clip cannot reintroduce the wild basis blow-up the clip guards against:
     ///   - B-spline 1D / tensor margins: first-order linear extension off the
-    ///     boundary slope — grows
+    ///     boundary slope (`BsplineRows`) — grows
     ///     at most linearly.
     ///   - Duchon / thin-plate: the natural-spline boundary conditions make the
     ///     fit linear outside the data span — also at most linear growth.
@@ -3420,7 +3314,7 @@ impl FittedModel {
         let formula = if trimmed.contains('~') {
             trimmed.to_string()
         } else {
-            gam_terms::inference::formula_dsl::formula_text(response, trimmed)?
+            formula_text(response, trimmed)?
         };
         let parsed = parse_formula(formula.as_str()).map_err(|e| e.to_string())?;
         parsed_term_column_names(&parsed.terms, required);
@@ -3493,72 +3387,32 @@ impl FittedModel {
                     .to_string(),
             }
         })?;
-        // The current frozen-basis fit residualizes `B` in observation space
-        // without changing the wiggle coefficient width. Saved-frame
-        // finalization then moves the complete fit, including every
-        // covariance, into `[Mean, LinkWiggle]` prediction coordinates, and
-        // the warp basis is evaluated at the frozen index `X·(β + s)`.
-        let mut frozen_index_beta = None;
-        if matches!(self.predict_model_class(), PredictModelClass::Standard) {
-            if fit.blocks.len() != 2
+        let centred = matches!(self.predict_model_class(), PredictModelClass::Standard);
+        if centred
+            && (fit.blocks.len() != 2
                 || fit.blocks[0].role != BlockRole::Mean
-                || fit.blocks[1].role != BlockRole::LinkWiggle
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason:
-                        "standard link-wiggle models must store blocks in [Mean, LinkWiggle] order"
-                            .to_string(),
-                });
-            }
-            let shift = payload.link_wiggle_index_shift.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "standard link-wiggle model is missing its frozen-index shift; refit"
-                        .to_string(),
-                }
-            })?;
-            if shift.len() != fit.blocks[0].beta.len() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "standard link-wiggle frozen-index shift has {} entries but the Mean block has {} coefficients",
-                        shift.len(),
-                        fit.blocks[0].beta.len(),
-                    ),
-                });
-            }
-            let source = fit.blocks[0].beta.iter().zip(shift).map(|(b, s)| b + s);
-            frozen_index_beta = Some(source.collect());
+                || fit.blocks[1].role != BlockRole::LinkWiggle)
+        {
+            return Err(FittedModelError::SchemaMismatch {
+                reason: "standard link-wiggle models must store blocks in [Mean, LinkWiggle] order"
+                    .to_string(),
+            });
         }
         let beta = block.beta.to_vec();
         if let Some(metadata) = payload.linkwiggle_penalty_metadata.as_ref() {
-            let canonical = canonical_wiggle_function_penalties(
-                &Array1::from_vec(knots.clone()),
-                degree,
-                &metadata.derivative_orders,
-                metadata.double_penalty,
-            )
-            .map_err(|reason| FittedModelError::PayloadCorrupt {
-                reason: format!("saved link-wiggle penalty metadata is invalid: {reason}"),
-            })?;
+            // Only a standard fit carries this metadata.
+            let canonical = CentredWarp::new(&Array1::from_vec(knots.clone()), degree)
+                .and_then(|warp| {
+                    warp.penalties(&metadata.derivative_orders, metadata.double_penalty)
+                })
+                .map_err(|reason| FittedModelError::PayloadCorrupt {
+                    reason: format!("saved link-wiggle penalty metadata is invalid: {reason}"),
+                })?;
             if canonical.metadata != *metadata {
-                // A saved model carries one log-lambda per penalty block, so a
-                // topology disagreement is not cosmetic: the coefficients and
-                // smoothing parameters in the payload belong to a different
-                // penalty system than the one this build assembles. gam#2647 is
-                // the expected trigger — a warp whose assembled penalty set left
-                // a reparameterization of the index unpenalized now gains one
-                // gauge-closure coordinate — and a model fitted before that gained
-                // its coefficients from a criterion with no minimiser, i.e. from
-                // wherever its inner budget happened to stop. Refitting is the
-                // remedy, and saying so is more useful than the bare comparison.
                 return Err(FittedModelError::SchemaMismatch {
                     reason: format!(
-                        "saved link-wiggle penalty topology {:?} disagrees with the topology this \
-                         build assembles from the same knots and orders, {:?}. The saved \
-                         coefficients and log-lambdas index the saved topology, so they cannot be \
-                         replayed against this one; refit the model. (A set gaining a \
-                         `NullspaceShrinkage` coordinate is gam#2647: the warp's linear element is \
-                         a rescale of the index it is composed onto, and leaving it unpenalized \
-                         made the penalized criterion unbounded below.)",
+                        "the saved link has the penalties {:?}, but its knots and orders give \
+                         {:?}; refit the model",
                         metadata.blocks, canonical.metadata.blocks,
                     ),
                 });
@@ -3568,7 +3422,7 @@ impl FittedModel {
             knots,
             degree,
             beta,
-            frozen_index_beta,
+            centred,
         }))
     }
 
@@ -4220,18 +4074,11 @@ impl FittedModel {
                         .sum();
                     let g0 = smooth_start + offset_in_smooth;
                     let beta_term = fit.beta.slice(ndarray::s![g0..g0 + term_cols]).to_owned();
-                    let weights = gam_terms::basis::measure_jet_function_weights(
-                        centers.view(),
-                        frozen.masses.view(),
-                        mj.length_scale,
-                        transform.dot(&beta_term).view().insert_axis(ndarray::Axis(1)),
-                    )
-                    .map_err(|error| FittedModelError::PayloadCorrupt {
-                        reason: format!("measure-jet term '{}': {error}", term.name),
-                    })?;
+                    // Lift to raw representer+head coefficients z_full = Z·β̂_term.
+                    let z_full = transform.dot(&beta_term);
                     let head_width = m_aug - m;
-                    let (representers, head_coeffs) =
-                        weights.column(0).split_at(ndarray::Axis(0), m);
+                    let rep = z_full.slice(ndarray::s![..m]).to_owned();
+                    let head_coeffs = z_full.slice(ndarray::s![m..]).to_owned();
                     // The AFFINE head lift (#2751): the head block spans the
                     // energy's whole null space, constant included, so the
                     // reconstruction has to rebuild the same object the design
@@ -4263,10 +4110,10 @@ impl FittedModel {
                         match gam_terms::basis::measure_jet_ambient_gradient(
                             queries.row(i),
                             centers.view(),
-                            representers,
+                            rep.view(),
                             mj.length_scale,
                             head_t.as_ref().map(|t| t.view()),
-                            head_coeffs,
+                            head_coeffs.view(),
                         ) {
                             Ok(grad) => {
                                 let norm_sq: f64 = grad.iter().map(|g| g * g).sum();
@@ -4312,7 +4159,7 @@ impl FittedModel {
         // model known to be finite; before them a NaN would surface as whatever check
         // it breaks first (`beta` no longer matching its blocks, since NaN != NaN).
         let text = saved_model_text(SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION), &normalized)
-            .map_err(saved_model_error)?;
+            .map_err(FittedModelError::from)?;
         normalized.validate_for_persistence()?;
         normalized.validate_numeric_finiteness()?;
         Ok(text.into_bytes())
@@ -4327,7 +4174,7 @@ impl FittedModel {
     pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, FittedModelError> {
         let model: Self =
             read_saved_model_bytes(bytes, SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION))
-                .map_err(saved_model_error)?;
+                .map_err(FittedModelError::from)?;
         let model = model.with_synchronized_stateful_link_metadata();
         model.validate_for_persistence()?;
         model.validate_numeric_finiteness()?;
@@ -4346,7 +4193,7 @@ impl FittedModel {
     /// corrupts the file already there.
     pub fn save_to_path(&self, path: &Path) -> Result<(), FittedModelError> {
         let bytes = self.to_saved_bytes()?;
-        write_saved_model(path, &bytes).map_err(saved_model_error)
+        write_saved_model(path, &bytes).map_err(FittedModelError::from)
     }
 
     pub fn require_data_schema(&self) -> Result<&DataSchema, FittedModelError> {
@@ -4420,9 +4267,8 @@ impl FittedModel {
     /// end refuse the level before the design operator
     /// (`build_random_effect_block`) is reached.
     ///
-    /// Only strict terms with concrete `frozen_levels` (captured at fit, the
-    /// complete training vocabulary) are checked, matching the operator's
-    /// strict gate.
+    /// Only the main effects of fixed factors are checked, as in the design. The factors of an
+    /// interaction are strings, and the schema refuses their unknown levels.
     pub fn unseen_numeric_factor_levels(
         &self,
         headers: &[String],
@@ -5028,9 +4874,6 @@ impl FittedModel {
         }
         if let Some(v) = self.gaussian_sigma_floor {
             ensure_finite_scalar("gaussian_sigma_floor", v).map_err(corrupt)?;
-        }
-        if let Some(v) = self.link_wiggle_index_shift.as_ref() {
-            validate_all_finite("link_wiggle_index_shift", v.iter().copied()).map_err(corrupt)?;
         }
         if let Some(v) = self.beta_baseline_timewiggle.as_ref() {
             validate_all_finite("beta_baseline_timewiggle", v.iter().copied()).map_err(corrupt)?;
@@ -5792,12 +5635,7 @@ mod tests {
         let mut group_spec = empty_termspec();
         group_spec
             .random_effect_terms
-            .push(gam_terms::smooth::RandomEffectTermSpec {
-                name: "g".to_string(),
-                feature_col: 0,
-                frozen_levels: Some(vec![0.0_f64.to_bits(), 7.0_f64.to_bits()]),
-                lenient_unseen: true,
-            });
+            .push(gam_terms::smooth::RandomEffectTermSpec::of_factor("g", 0, true).with_levels(&[0.0, 7.0]));
         group_payload.resolved_termspec = Some(group_spec);
         let group_model = FittedModel::from_payload(group_payload);
 
@@ -5823,7 +5661,9 @@ mod tests {
     #[test]
     fn axis_clip_treats_noise_and_by_wrapped_sphere_like_a_mean_sphere() {
         use gam_terms::basis::SphericalSplineBasisSpec;
-        use gam_terms::smooth::{ByVarKind, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec};
+        use gam_terms::smooth::{
+            ByVariableSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
+        };
         let sphere = SmoothBasisSpec::Sphere {
             feature_cols: vec![0, 1],
             spec: SphericalSplineBasisSpec::default(),
@@ -5836,7 +5676,6 @@ mod tests {
                 name: "sphere(lat, lon)".to_string(),
                 basis,
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -5869,9 +5708,10 @@ mod tests {
         let mut noise_surface = base.clone();
         noise_surface.resolved_termspec_noise = Some(single_smooth(sphere.clone()));
         let mut by_wrapped = base;
-        by_wrapped.resolved_termspec = Some(single_smooth(SmoothBasisSpec::BySmooth {
-            smooth: Box::new(sphere),
-            by_kind: ByVarKind::Numeric { feature_col: 2 },
+        by_wrapped.resolved_termspec = Some(single_smooth(SmoothBasisSpec::ByVariable {
+            inner: Box::new(sphere),
+            by_col: 2,
+            by: ByVariableSpec::Numeric,
         }));
 
         for (label, payload) in [
@@ -6043,8 +5883,7 @@ mod tests {
         use gam_data::{UnseenCategoryPolicy, encode_recordswith_schema};
         use gam_terms::basis::SphericalSplineBasisSpec;
         use gam_terms::smooth::{
-            BySmoothKind, ByVarKind, ByVariableSpec, RandomEffectTermSpec, ShapeConstraint,
-            SmoothBasisSpec, SmoothTermSpec,
+            ByVariableSpec, RandomEffectTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
         };
         let headers = ["x", "g", "h"];
         let levels = vec!["a".to_string(), "b".to_string(), "c".to_string()];
@@ -6071,9 +5910,6 @@ mod tests {
         let level_curve = |by_col: usize| SmoothBasisSpec::ByVariable {
             inner: Box::new(inner.clone()),
             by_col,
-            kind: BySmoothKind::Level {
-                level_bits: 0.0_f64.to_bits(),
-            },
             by: ByVariableSpec::Level {
                 value_bits: 0.0_f64.to_bits(),
                 label: "a".to_string(),
@@ -6088,18 +5924,12 @@ mod tests {
             );
             payload.resolved_termspec = Some(TermCollectionSpec {
                 linear_terms: vec![],
-                random_effect_terms: vec![RandomEffectTermSpec {
-                    name: "g".to_string(),
-                    feature_col: 1,
-                    frozen_levels: None,
-                    lenient_unseen: true,
-                }],
+                random_effect_terms: vec![RandomEffectTermSpec::of_factor("g", 1, true)],
                 smooth_terms: vec![SmoothTermSpec {
                     frozen_parametric_residualization: None,
                     name: "s(x):by".to_string(),
                     basis: curve,
                     shape: ShapeConstraint::None.into(),
-                    joint_null_rotation: None,
                 }],
                 level: Default::default(),
             });
@@ -6123,32 +5953,17 @@ mod tests {
             )
         };
 
-        for (label, curve) in [
-            ("by=g level smooth", level_curve(1)),
-            (
-                "BySmooth factor by=g",
-                SmoothBasisSpec::BySmooth {
-                    smooth: Box::new(inner.clone()),
-                    by_kind: ByVarKind::Factor {
-                        feature_col: 1,
-                        frozen_levels: None,
-                        ordered: false,
-                    },
-                },
-            ),
-        ] {
-            let model = model_with(curve);
-            assert!(
-                !model.random_effect_group_columns().contains("g"),
-                "{label}: g carries per-level curves, so it must not be lenient"
-            );
-            let err = encode_unseen_g(&model)
-                .expect_err("an unseen g must be refused when g carries per-level curves");
-            assert!(
-                err.contains("unseen level"),
-                "{label}: expected an unseen-level schema mismatch, got: {err}"
-            );
-        }
+        let model = model_with(level_curve(1));
+        assert!(
+            !model.random_effect_group_columns().contains("g"),
+            "g carries per-level curves, so it must not be lenient"
+        );
+        let err = encode_unseen_g(&model)
+            .expect_err("an unseen g must be refused when g carries per-level curves");
+        assert!(
+            err.contains("unseen level"),
+            "expected an unseen-level schema mismatch, got: {err}"
+        );
 
         let model = model_with(level_curve(2));
         assert!(
@@ -6537,26 +6352,6 @@ mod tests {
             assert_eq!(original.mu.to_bits(), restored.mu.to_bits(), "eta={eta}");
             assert_eq!(original.d1.to_bits(), restored.d1.to_bits(), "eta={eta}");
         }
-    }
-
-    #[test]
-    fn saved_link_wiggle_frozen_index_is_its_own_predictor_and_rejects_other_widths() {
-        let mut runtime = SavedLinkWiggleRuntime {
-            knots: vec![],
-            degree: 0,
-            beta: vec![],
-            frozen_index_beta: Some(vec![0.25, -0.5]),
-        };
-        let design = DesignMatrix::from(array![[1.0, 2.0], [-3.0, 0.5]]);
-        let offset = array![0.75, -0.25];
-        let index = runtime.frozen_index(&design, &offset).expect("complete frozen index");
-        assert_eq!(index, array![0.0, -1.25]);
-        runtime.frozen_index_beta = Some(vec![0.25]);
-        let error = runtime
-            .frozen_index(&design, &offset)
-            .expect_err("a partial frozen index must fail loudly");
-        assert!(error.to_string().contains("has 1 coefficients"), "{error}");
-        assert!(error.to_string().contains("2x2"), "{error}");
     }
 
     /// A location-scale fit's resolved spec is the location predictor's, so the

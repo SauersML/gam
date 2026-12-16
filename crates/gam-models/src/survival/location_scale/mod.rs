@@ -49,7 +49,8 @@ use crate::scale_design::infer_non_intercept_start_design;
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
 
 use crate::survival::time_constraints::{
-    GuardConstraintFailure, GuardPolicy, build_time_derivative_guard_constraints,
+    GuardConstraintFailure, GuardPolicy, TimeDerivativeGuardRows,
+    build_time_derivative_guard_constraints,
 };
 
 use crate::wiggle::{

@@ -28,68 +28,6 @@ pub(crate) struct Cli {
     pub(crate) verbose: u8,
 }
 
-#[derive(Args, Debug)]
-pub(crate) struct JointEventsArgs {
-    #[command(subcommand)]
-    pub(crate) action: JointEventsAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum JointEventsAction {
-    /// Fit the model from subjects and events tables and write the saved model.
-    Fit(JointEventsFitArgs),
-    /// Condition a saved model on each history and forecast after its exit.
-    Forecast(JointEventsForecastArgs),
-}
-
-#[derive(Args, Debug)]
-pub(crate) struct JointEventsFitArgs {
-    #[arg(long, value_name = "CSV", help = "Subjects table: columns id, entry, exit")]
-    pub(crate) subjects: PathBuf,
-    #[arg(
-        long,
-        value_name = "CSV",
-        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history"
-    )]
-    pub(crate) events: PathBuf,
-    #[arg(
-        long,
-        value_delimiter = ',',
-        value_name = "NAME:KIND",
-        help = "The mark vocabulary with each mark's kind (recurrent, once or terminal), e.g. diagnosis:once,death:terminal; without it the observed marks, all recurrent"
-    )]
-    pub(crate) marks: Vec<String>,
-    #[arg(long, value_name = "MODEL.json", help = "Write the saved model here")]
-    pub(crate) out: PathBuf,
-}
-
-#[derive(Args, Debug)]
-pub(crate) struct JointEventsForecastArgs {
-    #[arg(long, value_name = "MODEL.json", help = "A model saved by `gam joint-events fit`")]
-    pub(crate) model: PathBuf,
-    #[arg(
-        long,
-        value_name = "CSV",
-        help = "Histories to condition on: columns id, entry, exit; each forecast opens at its history's exit"
-    )]
-    pub(crate) subjects: PathBuf,
-    #[arg(
-        long,
-        value_name = "CSV",
-        help = "Their events: columns id, time, mark, with rows in any order"
-    )]
-    pub(crate) events: PathBuf,
-    #[arg(
-        long,
-        value_delimiter = ',',
-        required = true,
-        help = "Forecast horizons as offsets after each history's exit, comma separated"
-    )]
-    pub(crate) horizons: Vec<f64>,
-    #[arg(long, value_name = "JSON", help = "Write the forecasts here instead of stdout")]
-    pub(crate) out: Option<PathBuf>,
-}
-
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Fit a model to a table and save it.
@@ -118,14 +56,15 @@ pub(crate) enum Command {
     Sample(SampleArgs),
     /// Simulate responses for given covariates.
     Generate(GenerateArgs),
-    /// Fit a joint latent-signature model of events, or forecast with a saved one.
-    JointEvents(JointEventsArgs),
     /// Fit a model of repeated events per subject, with covariates that change over time.
     FitEvents(FitEventsArgs),
+    /// Forecast histories from a model `gam fit-events --save-model` wrote.
+    ForecastEvents(ForecastEventsArgs),
 }
 
+/// The tables of histories, and what to forecast for them.
 #[derive(Args, Debug)]
-pub(crate) struct FitEventsArgs {
+pub(crate) struct EventTablesArgs {
     #[arg(
         long,
         value_name = "CSV",
@@ -135,7 +74,7 @@ pub(crate) struct FitEventsArgs {
     #[arg(
         long,
         value_name = "CSV",
-        help = "Events table: columns id, time, mark"
+        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history"
     )]
     pub(crate) events: PathBuf,
     #[arg(
@@ -143,7 +82,45 @@ pub(crate) struct FitEventsArgs {
         value_name = "CSV",
         help = "Covariate segments: columns id, start, then the covariate columns; a subject's covariates hold from start until its next segment"
     )]
-    pub(crate) covariates: PathBuf,
+    pub(crate) covariates: Option<PathBuf>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Forecast horizons as offsets after each subject's exit (or after --forecast-cutoff), comma separated"
+    )]
+    pub(crate) horizons_after_exit: Vec<f64>,
+    #[arg(
+        long,
+        value_name = "TIME",
+        help = "Forecast every subject from what was known at this time: its history cut at the cutoff (events at or before it, covariate segments begun before it), the horizons counted from it; subjects not under follow-up at the cutoff are skipped"
+    )]
+    pub(crate) forecast_cutoff: Option<f64>,
+    #[arg(
+        long,
+        value_name = "COLUMN",
+        help = "Column of the subjects table with the index, from 0, of each subject's reference stratum: its --reference-row profile in the order given"
+    )]
+    pub(crate) reference_stratum: Option<String>,
+    #[arg(
+        long,
+        value_name = "JSON",
+        help = "Write the JSON document here instead of stdout"
+    )]
+    pub(crate) out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ForecastEventsArgs {
+    #[arg(long, value_name = "MODEL.json", help = "A model saved by `gam fit-events --save-model`")]
+    pub(crate) model: PathBuf,
+    #[command(flatten)]
+    pub(crate) tables: EventTablesArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct FitEventsArgs {
+    #[command(flatten)]
+    pub(crate) tables: EventTablesArgs,
     #[arg(
         long,
         value_name = "RHS",
@@ -165,34 +142,16 @@ pub(crate) struct FitEventsArgs {
     pub(crate) marks: Vec<String>,
     #[arg(
         long,
-        value_delimiter = ',',
-        help = "Forecast horizons as offsets after each subject's exit (or after --forecast-cutoff), comma separated"
-    )]
-    pub(crate) horizons_after_exit: Vec<f64>,
-    #[arg(
-        long,
-        value_name = "TIME",
-        help = "Forecast every subject from what was known at this time: its history cut at the cutoff (events at or before it, covariate segments begun before it), the horizons counted from it; subjects not under follow-up at the cutoff are skipped"
-    )]
-    pub(crate) forecast_cutoff: Option<f64>,
-    #[arg(
-        long,
         value_name = "ROW",
         help = "Centre the baselines on the risk sets rather than on the stationary prior, using this row of the covariates table as the reference population's profile: exp(baseline) is then the incidence among those still at risk at every time, not the rate over the cohort as it started. Repeat once per stratum, with --reference-stratum naming the column that assigns subjects to them"
     )]
     pub(crate) reference_row: Vec<usize>,
     #[arg(
         long,
-        value_name = "COLUMN",
-        help = "Column of the subjects table assigning each subject to a reference stratum; its distinct values, in sorted order, take the --reference-row profiles in the order given"
+        value_name = "MODEL.json",
+        help = "Write what the model predicts with here, for `gam forecast-events`; it holds no subject's records"
     )]
-    pub(crate) reference_stratum: Option<String>,
-    #[arg(
-        long,
-        value_name = "JSON",
-        help = "Write the summary here instead of stdout"
-    )]
-    pub(crate) out: Option<PathBuf>,
+    pub(crate) save_model: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -658,53 +617,6 @@ pub(crate) enum HazardLoadingArg {
 /// only — one knob, two vocabularies.
 pub(crate) fn parse_covariance_mode_arg(raw: &str) -> Result<InferenceCovarianceMode, String> {
     raw.parse()
-}
-
-pub(crate) struct CliFirthValidation<'a> {
-    pub(crate) enabled: bool,
-    pub(crate) family: LikelihoodSpec,
-    pub(crate) predict_noise: bool,
-    pub(crate) is_survival: bool,
-    pub(crate) link_choice: Option<&'a LinkChoice>,
-}
-
-pub(crate) fn validate_cli_firth_configuration(
-    ctx: CliFirthValidation<'_>,
-) -> Result<(), CliError> {
-    if !ctx.enabled {
-        return Ok(());
-    }
-
-    if ctx.is_survival {
-        return Err(CliError::IncompatibleConfig {
-            reason: "--firth is not supported for survival models".to_string(),
-        });
-    }
-    if ctx.predict_noise {
-        return Err(CliError::IncompatibleConfig {
-            reason: "--firth is not supported with --predict-noise location-scale fitting"
-                .to_string(),
-        });
-    }
-    if ctx.family.supports_firth() {
-        return Ok(());
-    }
-
-    if ctx
-        .link_choice
-        .is_some_and(|choice| matches!(choice.mode, LinkMode::Flexible))
-    {
-        return Err(CliError::IncompatibleConfig {
-            reason: "--firth with flexible(...) currently requires logit base link".to_string(),
-        });
-    }
-
-    Err(CliError::IncompatibleConfig {
-        reason: format!(
-            "--firth currently requires a Binomial inverse link with a Fisher-weight jet; resolved family is {}",
-            ctx.family.pretty_name()
-        ),
-    })
 }
 
 pub(crate) fn parse_positive_usize_cli(raw: &str) -> Result<usize, String> {

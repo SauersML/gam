@@ -183,7 +183,7 @@ def test_cyclic_smooth_gauge_is_read_and_still_wraps_under_none() -> None:
         ),
         ("y ~ s(x, k=10, bs='cr', identifiability='linear')", "cr"),
         ("y ~ s(x, k=10, identifiability='totally_bogus')", "totally_bogus"),
-        ("y ~ s(x, k=10, identifiability='frozen')", "internal-only"),
+        ("y ~ s(x, k=10, identifiability='frozen')", "none, sum_tozero, linear"),
     ],
 )
 def test_unsatisfiable_or_unknown_gauges_are_refused_with_a_reason(

@@ -684,7 +684,10 @@ impl NodeQuantile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::constrained_posterior_correction_from_covariance;
+    use super::super::{
+        ORTHANT_MOMENT_INITIAL_POINTS, ORTHANT_MOMENT_REPLICATES,
+        constrained_posterior_correction_from_covariance,
+    };
     use super::*;
     use gam_problem::LinearInequalityConstraints;
     use ndarray::array;
@@ -732,9 +735,11 @@ mod tests {
 
     /// The density jumps at a wall. With independent normals the constrained
     /// coordinate's law is a scalar truncated normal, so its CDF at the reported
-    /// ends has a closed form.
+    /// ends has a closed form. The tails are read off the nodes of the rule, and must be no
+    /// further off than one standard error of as many independent draws.
     #[test]
     fn the_interval_of_a_coordinate_on_its_wall_leaves_the_stated_tails() {
+        let draws = (ORTHANT_MOMENT_REPLICATES * ORTHANT_MOMENT_INITIAL_POINTS) as f64;
         for center in [0.0, -3.0] {
             for level in [0.95, 0.99, 0.999] {
                 let (lower, upper) =
@@ -744,7 +749,7 @@ mod tests {
                     let above = |x: f64| normal_cdf_and_pdf(center - x).0;
                     let cdf = 1.0 - above(end) / above(0.0);
                     assert!(
-                        (cdf - wanted).abs() < 2e-4,
+                        (cdf - wanted).abs() < (tail * (1.0 - tail) / draws).sqrt(),
                         "centre {center}, level {level}: the CDF at {end} is {cdf}, not {wanted}"
                     );
                 }

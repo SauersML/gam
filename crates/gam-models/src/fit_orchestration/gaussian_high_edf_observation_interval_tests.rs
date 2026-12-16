@@ -1,7 +1,7 @@
 //! End-to-end regression for #1765 at the real smooth-spline pipeline layer.
 //!
 //! This drives a low-noise additive
-//! `smooth(x1)+smooth(x2)+smooth(x3)` Gaussian fit through REML and asserts the
+//! `s(x1)+s(x2)+s(x3)` Gaussian fit through REML and asserts the
 //! 95% OBSERVATION interval covers fresh held-out responses at the nominal rate.
 //!
 //! The observation half-width is `z·sqrt(σ̂² + Var(μ̂))`, dominated by the
@@ -12,7 +12,7 @@
 //! coverage returns to nominal. This test fails if the pipeline's σ̂ (via the
 //! scale or the EDF feeding it) collapses again.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -87,7 +87,7 @@ fn gaussian_smooth_observation_interval_covers_nominal_1765() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x1) + smooth(x2) + smooth(x3)", &ds, &cfg)
+    let result = fit_from_formula("y ~ s(x1) + s(x2) + s(x3)", &ds, &cfg)
         .expect("3-smooth gaussian fit");
     let StandardFitResult {
         fit, resolvedspec, ..
@@ -236,7 +236,7 @@ fn additive_fit_to_interaction_truth_scale_diagnostic_1765() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x1) + smooth(x2) + smooth(x3)", &ds, &cfg)
+    let result = fit_from_formula("y ~ s(x1) + s(x2) + s(x3)", &ds, &cfg)
         .expect("3-smooth gaussian fit");
     let StandardFitResult {
         fit, resolvedspec, ..

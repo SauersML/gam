@@ -34,7 +34,9 @@
 //! certified-or-fallback discipline as the non-affine quadrature ladder and
 //! the cell-moment families.
 
-use super::{BasisError, RadialScalarKind};
+use super::{BasisError, RADIAL_PROFILE_MIN_PAIRS, RadialScalarKind};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use std::ops::Range;
 
 /// Relative ceiling on the Chebyshev coefficient tail for certification.
 ///
@@ -76,6 +78,41 @@ pub(crate) const PROFILE_NODE_LADDER: [usize; 3] = [64, 128, 256];
 /// Number of deterministic off-grid spot-check points.
 pub(crate) const PROFILE_SPOT_CHECK_POINTS: usize = 5;
 
+/// Smallest positive and largest `radius(row, center)` over `rows` and all
+/// `centers`; `(∞, 0)` when no radius is positive.
+pub(crate) fn radius_range(
+    rows: Range<usize>,
+    centers: usize,
+    radius: &impl Fn(usize, usize) -> f64,
+) -> (f64, f64) {
+    let mut range = (f64::INFINITY, 0.0_f64);
+    for i in rows {
+        for j in 0..centers {
+            let r = radius(i, j);
+            if r > 0.0 {
+                range = (range.0.min(r), range.1.max(r));
+            }
+        }
+    }
+    range
+}
+
+/// [`radius_range`] of the rows `0..n`, in parallel. Not for a caller that other
+/// workers wait on, such as the initializer of a `OnceLock`.
+pub(crate) fn par_radius_range(
+    n: usize,
+    centers: usize,
+    radius: impl Fn(usize, usize) -> f64 + Sync,
+) -> (f64, f64) {
+    (0..n)
+        .into_par_iter()
+        .map(|i| radius_range(i..i + 1, centers, &radius))
+        .reduce(
+            || (f64::INFINITY, 0.0_f64),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        )
+}
+
 /// Certified Chebyshev interpolant of `(φ, q, t)` over `u = ln r ∈
 /// [u_lo, u_hi]` for one frozen [`RadialScalarKind`].
 pub(crate) struct RadialProfile {
@@ -87,6 +124,22 @@ pub(crate) struct RadialProfile {
 }
 
 impl RadialProfile {
+    /// The profile for a sweep over `pairs` (row, center) pairs, or `None` when
+    /// evaluating every pair exactly is the cheaper way: a sweep too small to
+    /// repay the build, or a kernel whose exact triplet costs less than the
+    /// interpolation. `range` is asked for the radii only when a profile is wanted.
+    pub(crate) fn for_sweep(
+        kind: &RadialScalarKind,
+        pairs: usize,
+        range: impl FnOnce() -> (f64, f64),
+    ) -> Option<Self> {
+        if pairs < RADIAL_PROFILE_MIN_PAIRS || kind.has_elementary_triplet() {
+            return None;
+        }
+        let (r_min, r_max) = range();
+        Self::build(kind, r_min, r_max)
+    }
+
     /// Build and certify a profile for `kind` covering `[r_min, r_max]`.
     ///
     /// `None` when the radius range is degenerate/non-positive, any exact
@@ -266,7 +319,7 @@ impl RadialProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::duchon_partial_fraction_coeffs;
+    use super::super::{MaternNu, duchon_partial_fraction_coeffs};
     use super::*;
 
     pub(crate) fn production_duchon_kind() -> RadialScalarKind {
@@ -332,6 +385,38 @@ mod tests {
             let via = profile.eval_or_exact(&kind, r).expect("fallback");
             assert_eq!(exact, via, "fallback must be the exact evaluator verbatim");
         }
+    }
+
+    /// A Matérn or thin-plate triplet is one exponential or logarithm and a short
+    /// polynomial, so a sweep of any size evaluates it exactly and never walks the
+    /// pairs for their radii.
+    #[test]
+    fn a_kernel_with_an_elementary_triplet_takes_no_profile() {
+        let asks_for_radii = |kind: &RadialScalarKind, pairs: usize| {
+            let mut asked = false;
+            RadialProfile::for_sweep(kind, pairs, || {
+                asked = true;
+                (1.0, 10.0)
+            });
+            asked
+        };
+        for kind in [
+            RadialScalarKind::Matern { length_scale: 0.3, nu: MaternNu::FiveHalves },
+            RadialScalarKind::ThinPlate { length_scale: 1.0, dim: 2 },
+        ] {
+            assert!(!asks_for_radii(&kind, 1 << 40), "{kind:?}");
+        }
+        let hybrid = production_duchon_kind();
+        assert!(asks_for_radii(&hybrid, RADIAL_PROFILE_MIN_PAIRS));
+        assert!(!asks_for_radii(&hybrid, RADIAL_PROFILE_MIN_PAIRS - 1));
+    }
+
+    #[test]
+    fn the_radius_range_skips_collisions_and_does_not_depend_on_the_split() {
+        let radius = |i: usize, j: usize| i.abs_diff(3 * j) as f64;
+        assert_eq!(radius_range(0..40, 5, &radius), (1.0, 39.0));
+        assert_eq!(par_radius_range(40, 5, radius), (1.0, 39.0));
+        assert_eq!(par_radius_range(4, 2, |_, _| 0.0), (f64::INFINITY, 0.0));
     }
 
     #[test]

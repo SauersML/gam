@@ -7,12 +7,10 @@ use gam::hmc::{NUTS_CHAINS, NutsConfig, PosteriorSampler};
 use gam::inference::model::FittedModel;
 use gam::predict::input::build_transformation_normal_observed_scores;
 use gam::sample::sample_saved_model;
-use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::TestRng;
 use gam::test_support::synthetic::SplitMixNormalRng;
-use gam::{FitConfig, FitResult, fit_from_formula};
+use gam::FitConfig;
 use gam_math::probability::{normal_cdf, standard_normal_quantile};
-use gam_models::marginal_slope_orthogonal::score_influence_jacobian;
 use ndarray::Array1;
 
 fn settings() -> FitConfig {
@@ -114,43 +112,4 @@ fn ctn_predict_score_reproduces_the_fitted_score_2680() {
     let (n, mean, sd) = (scores.len() as f64, scores.mean().expect("scores"), scores.std(1.0));
     assert!(mean.abs() < 4.0 / n.sqrt(), "the scores have the mean {mean}");
     assert!((sd - 1.0).abs() < 4.0 / (2.0 * n).sqrt(), "the scores have the spread {sd}");
-}
-
-/// The derivatives of the scores by the coefficients, against differences of the scores the
-/// same function returns: one coefficient for every function of the response.
-#[test]
-fn ctn_score_influence_jacobian_matches_its_own_finite_difference_2680() {
-    let data = line();
-    let fit = match fit_from_formula("y ~ s(x, k=5)", &data, &settings()) {
-        Ok(FitResult::TransformationNormal(fit)) => fit,
-        Ok(_) => panic!("not a transformation-normal fit"),
-        Err(error) => panic!("{error:?}"),
-    };
-    let (y, zeros) = (data.values.column(1).to_owned(), Array1::zeros(data.values.nrows()));
-    let influence = |shift: Option<(usize, f64)>| {
-        let mut moved = fit.clone();
-        if let Some((index, step)) = shift {
-            moved.fit.block_states[0].beta[index] += step;
-        }
-        score_influence_jacobian(&moved, &y, data.values.view(), &zeros).expect("the influence")
-    };
-    let base = influence(None);
-    let design = build_term_collection_design(data.values.view(), &fit.covariate_spec_resolved);
-    let width = design.expect("the covariate design").design.ncols();
-    let functions = base.columns.ncols() / width;
-    assert!(functions >= 2 && base.columns.ncols() == functions * width);
-    for k in 0..functions {
-        let index = k * width + k % width;
-        let step = 1e-6 * fit.fit.block_states[0].beta[index].abs().max(1.0);
-        let slope = (influence(Some((index, step))).z - influence(Some((index, -step))).z)
-            / (2.0 * step);
-        // Beyond ±7.03 the score is a constant.
-        let inside = base.z.iter().enumerate().filter(|(_, z)| z.abs() < 7.0);
-        let pairs: Vec<_> =
-            inside.map(|(row, _)| (base.columns[[row, index]], slope[row])).collect();
-        assert!(pairs.len() > 190, "only {} scores are not at an end", pairs.len());
-        let scale = pairs.iter().fold(0.0, |most: f64, (exact, _)| most.max(exact.abs()));
-        let gap = pairs.iter().fold(0.0, |most: f64, (exact, d)| most.max((exact - d).abs()));
-        assert!(scale > 0.0 && gap < 1e-3 * scale, "function {k}: off by {gap:e} of {scale:e}");
-    }
 }

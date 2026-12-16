@@ -31,12 +31,11 @@ mod cli_bad_input_contract;
 mod criterion_absence_words_on_fit_lines_2627;
 #[cfg(test)]
 mod fit_data_boundary;
+mod fit_notes_on_request;
 #[cfg(test)]
 mod formula_dsl_surface;
 #[cfg(test)]
 mod frontend_payload_parity_2470;
-#[cfg(test)]
-mod joint_events_reload_2961;
 #[cfg(test)]
 mod regression_bspline_nonzero_anchor_pin_2297;
 #[cfg(test)]
@@ -53,5 +52,7 @@ mod transformation_normal_prediction;
 mod royston_parmar_survival_band_3560;
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod saved_event_history;
 #[cfg(test)]
 mod survival_predict_std_error_is_response_scale;

@@ -5,7 +5,7 @@ use crate::support::{Scratch, fixture};
 #[test]
 fn cli_refuses_all_zero_poisson_and_negative_binomial_before_optimization() {
     let data = fixture("bug_hunt_all_zero_count_2255.csv");
-    for family in ["poisson-log", "negative-binomial"] {
+    for family in ["poisson", "negative-binomial"] {
         let error = Scratch::new()
             .refused(&["fit", &data, "y ~ 1", "--family", family, "--out", "model.gam"]);
         for part in [

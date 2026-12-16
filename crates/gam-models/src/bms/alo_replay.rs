@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use super::deviation_runtime::{AnchorComponentTag, InstalledFlexBlock};
 use super::family::BernoulliMarginalSlopeFamily;
-use super::hessian_paths::{
-    block_slices, new_cell_moment_cache_stats, new_cell_moment_lru_cache, primary_slices,
-};
+use super::hessian_paths::{block_slices, primary_slices};
 use super::{DeviationRuntime, LatentMeasureKind};
 use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
 use gam_linalg::matrix::DesignMatrix;
@@ -401,8 +399,6 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         score_warp,
         link_dev,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -470,7 +466,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         })
     } else {
         Box::new(move |row| {
-            let context = family.build_row_exact_context(row, &block_states, None)?;
+            let context = family.build_row_exact_context(row, &block_states)?;
             let derivatives = family
                 .compute_row_primary_gradient_hessian(row, &block_states, &primary, &context)?;
             geometry(row, derivatives)

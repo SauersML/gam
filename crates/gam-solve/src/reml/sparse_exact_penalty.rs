@@ -50,7 +50,6 @@ mod tests {
             nullity: 0,
             local: local.into_shared(),
             positive_eigenvalues,
-            op: None,
         }
     }
 

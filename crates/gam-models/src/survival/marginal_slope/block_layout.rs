@@ -128,7 +128,6 @@ pub(crate) fn stripe_score_warp_across_z_coords(
                     local,
                     col_range: col_range.clone(),
                     structure_hint: None,
-                    op: None,
                 });
             // An empty base list means eigenvalue rank detection; defaulting a
             // missing entry to 0 would instead declare the copy full rank.
@@ -188,10 +187,8 @@ pub(crate) fn build_per_z_score_warp_aux_blockspec(
     if prepared.score_dim > 1 {
         // The physical penalty order mirrors the direct-sum coefficient
         // layout: all penalties for beta_1, then beta_2, ..., beta_K.  Giving
-        // each coordinate-local penalty a distinct precision label makes the
-        // default MAP problem one-lambda-per-W_k; task-04 coefficient-group
-        // penalties can still introduce intentionally shared precision
-        // factors without accidentally tying these base smoothness penalties.
+        // each coordinate-local penalty a distinct precision label gives every
+        // W_k a lambda of its own.
         if spec.penalties.len() % prepared.score_dim != 0 {
             return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
                 reason: format!(
@@ -224,10 +221,6 @@ pub(crate) struct BlockSlices {
     pub(crate) slope: std::ops::Range<usize>,
     pub(crate) score_warp: Option<std::ops::Range<usize>>,
     pub(crate) link_dev: Option<std::ops::Range<usize>>,
-    /// Absorbed Stage-1 influence block (#461), trailing the flex blocks. Its
-    /// width is `p₁` (the Stage-1 coefficient count), `None` when no CTN Stage-1
-    /// chain produced an influence Jacobian.
-    pub(crate) influence: Option<std::ops::Range<usize>>,
     pub(crate) total: usize,
 }
 
@@ -238,8 +231,7 @@ pub(crate) fn block_slices(
     if !block_states.is_empty() {
         let expected_blocks = 3
             + usize::from(family.score_warp.is_some())
-            + usize::from(family.link_dev.is_some())
-            + usize::from(family.influence_absorber.is_some());
+            + usize::from(family.link_dev.is_some());
         assert_eq!(
             block_states.len(),
             expected_blocks,
@@ -261,13 +253,6 @@ pub(crate) fn block_slices(
         cursor = range.end;
         range
     });
-    // Absorbed influence block trails the flex blocks: its width is the
-    // Stage-1 coefficient count `p₁` (= `Z̃_infl.ncols()`).
-    let influence = family.influence_absorber.as_ref().map(|z_tilde| {
-        let range = cursor..cursor + z_tilde.ncols();
-        cursor = range.end;
-        range
-    });
     let total = cursor;
     BlockSlices {
         time,
@@ -275,7 +260,6 @@ pub(crate) fn block_slices(
         slope,
         score_warp,
         link_dev,
-        influence,
         total,
     }
 }
@@ -293,12 +277,6 @@ pub(crate) struct FlexPrimarySlices {
     pub(crate) g: usize,
     pub(crate) h: Option<std::ops::Range<usize>>,
     pub(crate) w: Option<std::ops::Range<usize>>,
-    /// Single trailing primary index for the absorbed Stage-1 influence offset
-    /// `o_infl` (#461). Unlike `g`/`h`/`w`, `o_infl` does NOT enter the de-nested
-    /// calibration cells — it is a pure additive shift of the OBSERVED index η₁,
-    /// so its only non-zero primary partial is `∂η₁/∂o_infl = 1` injected at the
-    /// observed-timepoint reconstruction (cell-coefficient partials stay zero).
-    pub(crate) infl: Option<usize>,
     pub(crate) total: usize,
 }
 
@@ -318,15 +296,6 @@ pub(crate) fn flex_primary_slices(family: &SurvivalMarginalSlopeFamily) -> FlexP
         cursor = range.end;
         range
     });
-    // The absorber contributes a single primary scalar `o_infl` (trailing all
-    // flex bases). Its full coefficient block lives in the `Influence`
-    // ParameterBlockSpec; here it is one primary channel whose row-design is
-    // `Z̃_infl[row,:]`, projected by `add_pullback`.
-    let infl = family.influence_absorber.as_ref().map(|_| {
-        let idx = cursor;
-        cursor += 1;
-        idx
-    });
     FlexPrimarySlices {
         q0,
         q1,
@@ -334,7 +303,6 @@ pub(crate) fn flex_primary_slices(family: &SurvivalMarginalSlopeFamily) -> FlexP
         g,
         h,
         w,
-        infl,
         total: cursor,
     }
 }

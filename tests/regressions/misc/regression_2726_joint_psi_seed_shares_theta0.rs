@@ -123,7 +123,6 @@ pub(crate) fn spec_1d(length_scale: f64) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -163,7 +162,6 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
         options: fit_options(),
         kappa_options: kappa_options(max_outer_iter),
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
     }));
     match outcome {

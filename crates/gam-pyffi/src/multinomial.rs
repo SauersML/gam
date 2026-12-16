@@ -4,35 +4,14 @@ use crate::errors::{
     detach_estimation_result, detach_typed_py_result, estimation_error_to_pyerr,
     frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr,
 };
-use crate::fit::unsaved;
 use crate::table::PyEncodedTable;
-use gam::data::EncodedDataset;
-use gam::families::fit_orchestration::{
-    FitConfig, FitFailure, WorkflowError, drop_zero_weight_rows, expand_automatic_fit_formula,
-};
 use gam::families::multinomial::{
-    MultinomialFitRequest, MultinomialSavedModel, MultinomialSmoothContrast,
-    fit_penalized_multinomial_formula, posterior_predict_multinomial_formula,
+    MultinomialSavedModel, MultinomialSmoothContrast, posterior_predict_multinomial_formula,
     predict_multinomial_formula, predict_multinomial_formula_with_intervals,
 };
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
-
-/// The saved form of the model fitted to `dataset`.
-pub(crate) fn fit(
-    dataset: &EncodedDataset,
-    formula: &str,
-    fit_config: &FitConfig,
-) -> Result<Vec<u8>, WorkflowError> {
-    let dataset = &*drop_zero_weight_rows(dataset, fit_config)?;
-    let automatic = expand_automatic_fit_formula(formula, dataset, fit_config)?;
-    let request = MultinomialFitRequest::new(dataset, &automatic.formula, fit_config);
-    fit_penalized_multinomial_formula(&request)
-        .map_err(FitFailure::from)?
-        .to_saved_bytes()
-        .map_err(unsaved)
-}
 
 /// See `gamfit.MultinomialModel`.
 #[pyclass(module = "gamfit._rust", name = "_MultinomialModel", frozen)]

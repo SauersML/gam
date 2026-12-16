@@ -140,7 +140,6 @@ fn inference(coefficients: usize) -> FitInference {
         smoothing_correction: None,
         smoothing_correction_method: None,
         smoothing_correction_first_order: None,
-        smoothing_correction_method_first_order: None,
         smoothing_correction_absence: None,
         penalized_hessian: Array2::<f64>::eye(coefficients).into(),
         reparam_qs: None,

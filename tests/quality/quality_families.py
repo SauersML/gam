@@ -108,7 +108,7 @@ FAMILIES = [
     Family("tweedie", tweedie, {"family": "tweedie(p=1.5)"}, "Tweedie(p = 1.5, link = 'log')", 2.0, 0.40, 0.30),
     Family("beta", beta, {"family": "beta"}, "betar(link = 'logit')", 0.0, 0.20, 0.15),
     Family("binomial_logit", bernoulli, {"family": "binomial", "link": "logit"}, "binomial()", 0.0, 0.50, 0.40, 1000),
-    Family("binomial_probit", bernoulli_probit, {"family": "binomial-probit"}, "binomial(link = 'probit')", 0.0, 0.40, 0.30, 1000),
+    Family("binomial_probit", bernoulli_probit, {"family": "binomial", "link": "probit"}, "binomial(link = 'probit')", 0.0, 0.40, 0.30, 1000),
     Family("binomial_cloglog", bernoulli_cloglog, {"family": "binomial", "link": "cloglog"}, "binomial(link = 'cloglog')", -0.5, 0.40, 0.30, 1000),
     Family("student_t", outliers, {"family": "student-t"}, "scat()", 0.0, 0.15, 0.12),
 ]

@@ -9,13 +9,13 @@ use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
-use crate::estimate::reml::eval::SmoothingCorrectionOutcome;
 use crate::estimate::smoothing_correction::{
-    averaged_smoothing_correction, smoothing_correction_gram, unavailable_correction_refuses_fit,
+    averaged_smoothing_correction, eigenpair_residual_bounds, first_order_correction,
+    smoothing_correction_gram,
 };
 use crate::model_types::{
-    FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
-    SmoothingCorrectionMethod,
+    FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
+    SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
 };
 use crate::rho_optimizer::OuterResult;
 use gam_linalg::curvature_resolution::MeasuredHessianError;
@@ -73,8 +73,6 @@ pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) outer: &'a OuterResult,
     pub(super) rho: &'a Array1<f64>,
     pub(super) lambdas: &'a Array1<f64>,
-    /// The rows with a positive weight.
-    pub(super) rows: usize,
     /// The fit whose score and Hessian give the reported Gaussian.
     pub(super) pirls: &'a PirlsResult,
     /// The fit without inequality constraints, whose criterion `ρ̂` minimizes.
@@ -306,8 +304,6 @@ pub(super) struct FittedDispersion {
     /// out: a profiled Gaussian keeps `W` scale-free and takes `σ̂²`, and every
     /// other family folds its dispersion into `W` and takes one (#679).
     pub(super) covariance_scale: f64,
-    /// Whether `s` is estimated from the penalized deviance.
-    profiled: bool,
     /// `σ̂² = 0`: the fit reproduces its response, and has no density there.
     pub(super) is_zero: bool,
 }
@@ -350,7 +346,6 @@ impl FittedDispersion {
         Ok(Self {
             response,
             covariance_scale,
-            profiled,
             is_zero,
         })
     }
@@ -418,9 +413,7 @@ pub(super) struct CoefficientCovariance {
     pub(super) standard_errors: Option<Array1<f64>>,
     pub(super) correction: Option<Array2<f64>>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
-    /// `J·V_ρ·Jᵀ` where `correction` is an average.
-    pub(super) first_order: Option<Array2<f64>>,
-    pub(super) first_order_method: Option<SmoothingCorrectionMethod>,
+    pub(super) first_order_correction: Option<Array2<f64>>,
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
@@ -545,6 +538,9 @@ impl CoefficientCovariance {
         &mut self,
         fit: &AcceptedFit<'_, '_>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
+        if fit.rho.is_empty() {
+            return Ok(None);
+        }
         let outer = fit.outer;
         let certificate = outer.criterion_certificate.as_ref();
         // The correction judges the same ρ-Hessian at the same point as the
@@ -573,7 +569,8 @@ impl CoefficientCovariance {
         .filter_map(|(source, value)| Some(MeasuredHessianError::new(source, value?)))
         .collect();
         let no_gradient = Array1::<f64>::zeros(0);
-        let outcome = fit.state.compute_smoothing_correction_outcome(
+        let correction = first_order_correction(
+            fit.state,
             fit.rho,
             fit.lambdas,
             fit.free,
@@ -582,64 +579,61 @@ impl CoefficientCovariance {
             &measured_error,
             // `∂β̂/∂ρ_k = 0` at a rail, so those axes carry no variance.
             fit.railed,
-        );
-        if let SmoothingCorrectionOutcome::Unavailable { reason, .. } = &outcome {
-            if unavailable_correction_refuses_fit(reason) {
-                crate::bail_invalid_estim!(
-                    "exact smoothing-corrected covariance unavailable: {reason:?}"
-                );
-            }
-            // The criterion declares no ρ-Hessian, so nothing is missing
-            // (gam#3234).
+        )
+        .map_err(|reason| {
+            EstimationError::InvalidInput(format!(
+                "exact smoothing-corrected covariance unavailable: {reason}"
+            ))
+        })?;
+        let Some(correction) = correction else {
+            self.correction_absence = Some(SmoothingCorrectionAbsence::OuterHessianUndeclared {
+                reason: OuterHessianAbsence::NotPublished,
+            });
             return Ok(None);
-        }
-        self.rho_covariance = outcome.rho_covariance().cloned();
-        let (factor, method) = outcome.into_correction_with_method();
-        self.correction_method = method;
-        Ok(factor)
+        };
+        self.rho_covariance = Some(correction.rho_covariance);
+        self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+            active_rank: correction.factor.ncols(),
+            rho_dimension: fit.rho.len(),
+        });
+        Ok(Some(correction.factor))
     }
 
-    /// Exchange the first-order correction for the average over every smoothing parameter
-    /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate
-    /// `Vb`.
+    /// Exchanges each smoothing parameter's own part of the correction for the average over it
+    /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate `Vb`.
+    /// A fit without noise has no density to average with and keeps the first-order correction.
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
         untruncated: Option<&Array2<f64>>,
     ) -> Result<(), EstimationError> {
-        let gaussian = untruncated.or(self.conditional.as_ref());
-        let (Some(rho_covariance), Some(gaussian)) = (&self.rho_covariance, gaussian) else {
+        let (Some(ambient), Some(rho_covariance), false) = (
+            untruncated.or(self.conditional.as_ref()),
+            &self.rho_covariance,
+            dispersion.is_zero,
+        ) else {
             return Ok(());
         };
-        if fit.rho.is_empty() || dispersion.is_zero {
-            return Ok(());
-        }
-        let scale = dispersion.covariance_scale;
-        // `n − M_p`, the degrees of freedom of the profiled criterion.
-        let penalized = fit.pirls.reparam_result.e_transformed.nrows();
-        let degrees = (fit.rows + penalized) as f64 - gaussian.nrows() as f64;
         let averaged = averaged_smoothing_correction(
             fit.state,
             fit.pirls,
             fit.lambdas,
-            scale,
-            dispersion.profiled.then_some(degrees),
+            dispersion.covariance_scale,
             fit.hessian,
-            &(gaussian / scale),
+            &(ambient / dispersion.covariance_scale),
             rho_covariance,
         )?;
-        self.first_order = self.correction.replace(averaged);
-        self.first_order_method =
-            self.correction_method.replace(SmoothingCorrectionMethod::AveragedOverStrengths {
-                rho_dimension: fit.rho.len(),
-            });
+        self.first_order_correction = self.correction.replace(averaged);
+        self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
+            rho_dimension: fit.rho.len(),
+        });
         Ok(())
     }
 
     /// `Vp` where `Vb` is a matrix.
     ///
-    /// The correction `C` already carries the response's units, so it is on the variance
+    /// The correction already carries the response's units, so it is on the variance
     /// scale as `Vb` is and takes no `φ` (#582).
     ///
     /// `constrained` is the conditional posterior with its `s·H⁻¹` and the slope at the
@@ -811,7 +805,8 @@ pub(crate) fn certificate_curvature_verdict_resolution(
 /// the point ships. Along `v` the matrix predicted a decrease the criterion does
 /// not have, so the matrix is wrong there by at least `|λ_min|`. That is a
 /// MEASURED lower bound on `‖δH‖₂`, the currency the smoothing correction's
-/// definiteness gate spends.
+/// definiteness gate spends. The eigenpair's own residual is added, so that the
+/// value is not below the exact `|λ_min|`.
 ///
 /// `hessian` is the matrix the certificate judged and `invariance` the
 /// criterion's exact invariance at the same ρ. The block is taken by the owners
@@ -840,9 +835,11 @@ pub(crate) fn certificate_contradicted_curvature_error(
     let deflate = invariance.filter(|basis| basis.nrows() == n && basis.ncols() > 0);
     let judged = crate::penalty_invariance::judged_subspace_basis(n, &railed, deflate)?;
     let block = crate::penalty_invariance::compress_to_judged_subspace(hessian, &judged);
-    let (eigenvalues, _) = block.eigh(faer::Side::Lower).ok()?;
-    let lambda_min = eigenvalues
+    let (eigenvalues, vectors) = block.eigh(faer::Side::Lower).ok()?;
+    let residuals = eigenpair_residual_bounds(&block, &eigenvalues, &vectors).ok()?;
+    let (&lambda_min, residual) = eigenvalues
         .iter()
-        .fold(f64::INFINITY, |smallest, value| smallest.min(*value));
-    (lambda_min.is_finite() && lambda_min < 0.0).then_some(-lambda_min)
+        .zip(&residuals)
+        .min_by(|left, right| left.0.total_cmp(right.0))?;
+    (lambda_min < 0.0).then_some(residual - lambda_min)
 }

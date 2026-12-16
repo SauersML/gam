@@ -3,7 +3,6 @@ pub mod branch_free;
 pub mod categorical;
 mod double_double;
 pub mod edm_row;
-pub mod fractional_rank;
 pub mod gaussian_reciprocal;
 pub mod half_line_normal;
 pub mod jet_scalar;
@@ -14,6 +13,7 @@ pub mod nested_dual;
 /// library because the integration tests of other crates measure with it, and
 /// a `#[cfg(test)]` item cannot cross a crate boundary.
 pub mod paired_timing;
+mod polygamma;
 pub mod probability;
 pub mod quadrature;
 pub mod quantile;

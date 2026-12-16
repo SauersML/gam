@@ -1,9 +1,7 @@
 //! One coefficient block of a model, `q = X·β + offset`, and the link warp a mean block may carry:
 //! `η = q + B(u)·β_w`.
 //!
-//! A standard fit held the warp's index `u` fixed (gam#2141), so its `η` is linear in `[β, β_w]` and
-//! its covariance belongs to that linear predictor. A Gaussian location-scale fit reads the warp at
-//! `u = q`, which moves with `β`.
+//! The warp is read at `u = q`, which moves with `β`.
 
 use crate::PredictInput;
 use crate::linalg::block_gradient;
@@ -11,7 +9,8 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::utils::predict_gam_dimension_mismatch_message;
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::EstimationError;
-use ndarray::{Array1, Array2, Axis, s};
+use gam_terms::basis::BasisOptions;
+use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -37,18 +36,14 @@ impl LinearBlock<'_> {
         let Some(warp) = self.warp else {
             return Ok(base);
         };
-        let share = match warp.frozen_index_beta {
-            Some(_) => warp.contribution(&warp.frozen_index(self.design, self.offset)?)?,
-            None => warp.contribution(&base)?,
-        };
-        Ok(base + &share)
+        let (basis, _) = warp_at(warp, &base)?;
+        Ok(base + &basis.dot(&ArrayView1::from(&warp.beta)))
     }
 
     /// `∂η/∂β` at `rows`, over a coefficient vector of `width` entries that the mean block leads and
     /// the warp's block ends.
     ///
-    /// The warp's columns are `B(u)`. The mean's are `X` at a fixed index and
-    /// `diag(1 + B'(u)·β_w)·X` at one that moves with the mean coefficients.
+    /// The warp's columns are `B(u)` and the mean's `diag(1 + B'(u)·β_w)·X`.
     pub(crate) fn gradient(
         &self,
         rows: Range<usize>,
@@ -61,18 +56,29 @@ impl LinearBlock<'_> {
         let columns = self.design.ncols();
         let design = DesignMatrix::from(gradient.slice(s![.., ..columns]).to_owned());
         let offset = self.offset.slice(s![rows]).to_owned();
-        let index = if warp.frozen_index_beta.is_some() {
-            warp.frozen_index(&design, &offset)?
-        } else {
-            let index = design.dot(self.beta) + &offset;
-            gradient *= &warp.derivative_q0(&index)?.insert_axis(Axis(1));
-            index
-        };
-        gradient
-            .slice_mut(s![.., width - warp.beta.len()..])
-            .assign(&warp.design(&index)?);
+        let (basis, slope) = warp_at(warp, &(design.dot(self.beta) + &offset))?;
+        gradient *= &slope.insert_axis(Axis(1));
+        gradient.slice_mut(s![.., width - warp.beta.len()..]).assign(&basis);
         Ok(gradient)
     }
+}
+
+/// The warp's basis `B(u)` at `index` and the slope `1 + B'(u)·β_w` of the whole link there.
+///
+/// The learned link of a standard fit never falls, but it may be level, which the check of a
+/// location-scale warp refuses.
+pub(crate) fn warp_at(
+    warp: &SavedLinkWiggleRuntime,
+    index: &Array1<f64>,
+) -> Result<(Array2<f64>, Array1<f64>), EstimationError> {
+    let basis = warp.constrained_basis(index, BasisOptions::value())?;
+    let slope = if warp.centred {
+        let slopes = warp.constrained_basis(index, BasisOptions::first_derivative())?;
+        slopes.dot(&ArrayView1::from(&warp.beta)) + 1.0
+    } else {
+        warp.derivative_q0(index)?
+    };
+    Ok((basis, slope))
 }
 
 /// The design of a model's second block: the scale of a location-scale model, the slope of a
@@ -107,46 +113,67 @@ mod tests {
     use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
     use ndarray::array;
 
+    /// Under the warp of a location-scale fit and the learned link of a standard one (gam#4630).
     #[test]
-    fn the_gradient_follows_an_index_that_moves_with_the_mean_coefficients() {
-        let knots = array![-1.6, -1.6, -1.6, -1.6, -0.88, 0.04, 1.48, 2.4, 2.4, 2.4, 2.4];
-        let width = monotone_wiggle_basis_with_derivative_order(array![0.0].view(), &knots, 3, 0)
+    fn the_gradient_follows_the_index_that_moves_with_the_mean_coefficients() {
+        let monotone = array![-1.6, -1.6, -1.6, -1.6, -0.88, 0.04, 1.48, 2.4, 2.4, 2.4, 2.4];
+        let width = monotone_wiggle_basis_with_derivative_order(array![0.0].view(), &monotone, 3, 0)
             .expect("a warp basis")
             .ncols();
-        let warp = SavedLinkWiggleRuntime {
-            knots: knots.to_vec(),
-            degree: 3,
-            beta: (0..width).map(|j| 0.35 + 0.11 * j as f64).collect(),
-            frozen_index_beta: None,
-        };
+        let warps = [
+            SavedLinkWiggleRuntime {
+                knots: monotone.to_vec(),
+                degree: 3,
+                beta: (0..width).map(|j| 0.35 + 0.11 * j as f64).collect(),
+                centred: false,
+            },
+            SavedLinkWiggleRuntime {
+                knots: (0..12).map(|knot| f64::from(knot) - 5.0).collect(),
+                degree: 4,
+                beta: vec![0.3, -0.2, 0.25, 0.1, -0.15],
+                centred: true,
+            },
+        ];
         let x = array![[1.0, -0.60], [1.0, -0.20], [1.0, 0.15], [1.0, 0.55], [1.0, 0.90]];
         let (design, offset) = (DesignMatrix::from(x.clone()), array![0.05, -0.10, 0.00, 0.20, -0.15]);
         let beta = array![0.30, 0.85];
-        let fitted = LinearBlock {
-            design: &design,
-            offset: &offset,
-            beta: &beta,
-            warp: Some(&warp),
-        };
-        let gradient = fitted.gradient(0..5, 2 + 3 + width).expect("a gradient");
-        assert_eq!(gradient.dim(), (5, 2 + 3 + width));
-        assert!(gradient.slice(s![.., 2..5]).iter().all(|&value| value == 0.0));
-        let h = 1e-6;
-        let mut slope = 0.0_f64;
-        for column in 0..2 {
-            let mut step = Array1::zeros(2);
-            step[column] = h;
-            let eta = |beta: Array1<f64>| {
-                let moved = LinearBlock { beta: &beta, ..fitted };
-                moved.linear_predictor().expect("a predictor")
+        for warp in &warps {
+            let fitted = LinearBlock {
+                design: &design,
+                offset: &offset,
+                beta: &beta,
+                warp: Some(warp),
             };
-            let central = (eta(&beta + &step) - eta(&beta - &step)) / (2.0 * h);
-            for row in 0..5 {
-                let error = (gradient[[row, column]] - central[row]).abs();
-                assert!(error < 1e-6, "row {row} column {column}: off by {error:.3e}");
-                slope = slope.max((x[[row, column]] - central[row]).abs());
+            let width = 2 + 3 + warp.beta.len();
+            let gradient = fitted.gradient(0..5, width).expect("a gradient");
+            assert_eq!(gradient.dim(), (5, width));
+            assert!(gradient.slice(s![.., 2..5]).iter().all(|&value| value == 0.0));
+            let h = 1e-6;
+            let mut bend = 0.0_f64;
+            for column in (0..2).chain(5..width) {
+                let eta = |step: f64| {
+                    let (mut beta, mut warp) = (beta.clone(), warp.clone());
+                    match column.checked_sub(5) {
+                        None => beta[column] += step,
+                        Some(own) => warp.beta[own] += step,
+                    }
+                    let moved = LinearBlock {
+                        beta: &beta,
+                        warp: Some(&warp),
+                        ..fitted
+                    };
+                    moved.linear_predictor().expect("a predictor")
+                };
+                let central = (eta(h) - eta(-h)) / (2.0 * h);
+                for row in 0..5 {
+                    let error = (gradient[[row, column]] - central[row]).abs();
+                    assert!(error < 1e-6, "row {row} column {column}: off by {error:.3e}");
+                    if column < 2 {
+                        bend = bend.max((x[[row, column]] - central[row]).abs());
+                    }
+                }
             }
+            assert!(bend > 1e-2, "the warp is flat here, so the test shows nothing");
         }
-        assert!(slope > 1e-2, "the warp is flat here, so the test shows nothing");
     }
 }

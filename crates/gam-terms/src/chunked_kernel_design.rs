@@ -1,13 +1,11 @@
 //! Spatial-kernel design operators for basis construction.
 
-use faer::Accum;
-use faer::Par;
-use faer::linalg::matmul::matmul;
-use gam_linalg::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_atv, fast_av};
+use faer::{Accum, Par};
+use gam_linalg::faer_ndarray::{fast_atv, fast_av, stream_weighted_crossprod_into};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, LinearOperator};
 use gam_problem::Gauge;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
-use ndarray::{Array1, Array2, ArrayViewMut2, s};
+use ndarray::{Array1, Array2, ArrayViewMut2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 use std::ops::Range;
@@ -43,34 +41,30 @@ impl SpatialKernelEvaluator for Arc<dyn SpatialKernelEvaluator> {
     }
 }
 
-/// Chunked kernel design operator for spatial smooths (TPS, Matérn, Duchon).
-///
-/// Instead of storing a dense n × k matrix, evaluates K(data\[i\], center\[j\])
-/// on-the-fly in row chunks. Memory usage is O(chunk_size × k) instead of O(n × k).
-///
-/// The optional `poly_basis` appends polynomial columns after the kernel columns
-/// (e.g., linear polynomial for TPS identifiability).
-///
-/// The optional `kernel_gauge` restricts the kernel coefficient block through
-/// a Gauge section, so the effective design is [K_reduced | poly] instead of
-/// [K | poly].
+/// The design `[K·Z | P]` of a spatial smooth that is too large to store: rows of the
+/// kernel `K(data[i], centers[j])` are evaluated a chunk at a time, so it needs memory for
+/// one chunk and not for all rows. `Z` is the optional gauge of the kernel coefficients and
+/// `P` the optional polynomial columns.
 pub(crate) struct ChunkedKernelDesignOperator<K: SpatialKernelEvaluator> {
-    /// Observation data points (n × d).
     data: Arc<Array2<f64>>,
-    /// Radial basis centers (k × d).
     centers: Arc<Array2<f64>>,
-    /// Kernel evaluator: (data_row, center_row) -> f64.
     kernel: K,
-    /// Optional coefficient-space gauge applied to kernel columns.
     kernel_gauge: Option<Arc<Gauge>>,
-    /// Optional polynomial basis columns (n × m) appended after kernel columns.
     poly_basis: Option<Arc<Array2<f64>>>,
-    n: usize,
-    total_cols: usize,
-    /// The routing contract that selected this streamed representation. It is
-    /// propagated through coefficient/block wrappers so a later permissive
-    /// caller cannot silently materialize the full design.
+    /// Columns of `K·Z`.
+    kernel_cols: usize,
+    /// The policy that chose streaming. Wrappers pass it on, so that no later caller stores
+    /// the whole design after all.
     materialization_policy: MaterializationPolicy,
+}
+
+/// The same matrix with its rows contiguous.
+fn row_major(matrix: Arc<Array2<f64>>) -> Arc<Array2<f64>> {
+    if matrix.is_standard_layout() {
+        matrix
+    } else {
+        Arc::new(matrix.as_standard_layout().into_owned())
+    }
 }
 
 impl<K: SpatialKernelEvaluator> ChunkedKernelDesignOperator<K> {
@@ -109,26 +103,18 @@ impl<K: SpatialKernelEvaluator> ChunkedKernelDesignOperator<K> {
                 n,
             ));
         }
-        let k_eff = kernel_gauge.as_ref().map_or(k, |g| g.reduced_total());
-        let poly_cols = poly_basis.as_ref().map_or(0, |p| p.ncols());
         Ok(Self {
-            data: Arc::new(data.as_standard_layout().to_owned()),
-            centers: Arc::new(centers.as_standard_layout().to_owned()),
+            kernel_cols: kernel_gauge.as_ref().map_or(k, |gauge| gauge.reduced_total()),
+            data: row_major(data),
+            centers: row_major(centers),
             kernel,
             kernel_gauge,
             poly_basis,
-            n,
-            total_cols: k_eff + poly_cols,
             materialization_policy,
         })
     }
 
-    /// Evaluate kernel block for a range of rows, then restrict it through the
-    /// coefficient Gauge when present.
-    ///
-    /// This is not a matrix Kronecker product. The center rows are coordinate
-    /// arguments to `kernel.eval(data_row, center_row)`; each output entry is a
-    /// scalar kernel value before the optional column projection.
+    /// The rows `rows` of `K·Z`.
     fn kernel_chunk(&self, rows: Range<usize>) -> Array2<f64> {
         let chunk_n = rows.end - rows.start;
         let k_raw = self.centers.nrows();
@@ -157,142 +143,98 @@ impl<K: SpatialKernelEvaluator> ChunkedKernelDesignOperator<K> {
             });
         let kernel_block = Array2::from_shape_vec((chunk_n, k_raw), values)
             .expect("kernel chunk shape should match generated values");
-        if let Some(gauge) = self.kernel_gauge.as_ref() {
-            gauge.restrict_design(&kernel_block)
-        } else {
-            kernel_block
+        match &self.kernel_gauge {
+            Some(gauge) => gauge.restrict_design_owned(kernel_block),
+            None => kernel_block,
         }
+    }
+
+    /// The rows `rows` of the design.
+    pub(crate) fn row_chunk_combined(&self, rows: Range<usize>) -> Array2<f64> {
+        let kernel = self.kernel_chunk(rows.clone());
+        let Some(poly) = &self.poly_basis else {
+            return kernel;
+        };
+        let mut combined = Array2::<f64>::zeros((kernel.nrows(), self.ncols()));
+        combined.slice_mut(s![.., ..self.kernel_cols]).assign(&kernel);
+        combined.slice_mut(s![.., self.kernel_cols..]).assign(&poly.slice(s![rows, ..]));
+        combined
+    }
+
+    fn row_chunks(&self) -> Vec<Range<usize>> {
+        let n = self.data.nrows();
+        (0..n)
+            .step_by(KERNEL_OPERATOR_ROW_CHUNK_SIZE)
+            .map(|start| start..(start + KERNEL_OPERATOR_ROW_CHUNK_SIZE).min(n))
+            .collect()
     }
 }
 
 impl<K: SpatialKernelEvaluator> LinearOperator for ChunkedKernelDesignOperator<K> {
     fn nrows(&self) -> usize {
-        self.n
+        self.data.nrows()
     }
     fn ncols(&self) -> usize {
-        self.total_cols
+        self.kernel_cols + self.poly_basis.as_ref().map_or(0, |poly| poly.ncols())
     }
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-        let k_eff = self
-            .kernel_gauge
-            .as_ref()
-            .map_or(self.centers.nrows(), |g| g.reduced_total());
-        let v_kernel = vector.slice(s![..k_eff]);
-        let mut result = Array1::<f64>::zeros(self.n);
-        // Process in chunks to limit memory.
-        for start in (0..self.n).step_by(KERNEL_OPERATOR_ROW_CHUNK_SIZE) {
-            let end = (start + KERNEL_OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-            let chunk = self.kernel_chunk(start..end);
-            let partial = fast_av(&chunk, &v_kernel);
-            result.slice_mut(s![start..end]).assign(&partial);
+        let (kernel_part, poly_part) = vector.view().split_at(Axis(0), self.kernel_cols);
+        let mut result = Array1::<f64>::zeros(self.nrows());
+        for rows in self.row_chunks() {
+            let chunk = self.kernel_chunk(rows.clone());
+            result.slice_mut(s![rows]).assign(&fast_av(&chunk, &kernel_part));
         }
-        if let Some(poly) = self.poly_basis.as_ref() {
-            let v_poly = vector.slice(s![k_eff..]);
-            let poly_part = fast_av(poly, &v_poly);
-            result += &poly_part;
+        if let Some(poly) = &self.poly_basis {
+            result += &fast_av(poly, &poly_part);
         }
         result
     }
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-        let k_eff = self
-            .kernel_gauge
-            .as_ref()
-            .map_or(self.centers.nrows(), |g| g.reduced_total());
-        let mut result = Array1::<f64>::zeros(self.total_cols);
-        // Kernel part: chunked accumulation of K^T v.
-        for start in (0..self.n).step_by(KERNEL_OPERATOR_ROW_CHUNK_SIZE) {
-            let end = (start + KERNEL_OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-            let chunk = self.kernel_chunk(start..end);
-            let v_slice = vector.slice(s![start..end]);
-            let partial = fast_atv(&chunk, &v_slice);
-            result.slice_mut(s![..k_eff]).scaled_add(1.0, &partial);
+        let mut result = Array1::<f64>::zeros(self.ncols());
+        let (mut kernel_part, mut poly_part) =
+            result.view_mut().split_at(Axis(0), self.kernel_cols);
+        for rows in self.row_chunks() {
+            let chunk = self.kernel_chunk(rows.clone());
+            kernel_part += &fast_atv(&chunk, &vector.slice(s![rows]));
         }
-        // Poly part.
-        if let Some(poly) = self.poly_basis.as_ref() {
-            let poly_part = fast_atv(poly, vector);
-            result.slice_mut(s![k_eff..]).assign(&poly_part);
+        if let Some(poly) = &self.poly_basis {
+            poly_part.assign(&fast_atv(poly, vector));
         }
         result
     }
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        if weights.len() != self.n {
+        if weights.len() != self.nrows() {
             return Err(format!(
                 "ChunkedSpatialKernelDesign::diag_xtw_x weight length mismatch: weights={}, nrows={}",
                 weights.len(),
-                self.n
+                self.nrows()
             ));
         }
         FiniteSignedWeightsView::try_from_array(weights)
             .map_err(|reason| format!("ChunkedSpatialKernelDesign::diag_xtw_x: {reason}"))?;
-        let p = self.total_cols;
-        // The basis router chose this operator because the dense design was not
-        // admitted. Preserve that decision and accumulate XᵀWX from bounded
-        // row chunks instead of hiding a second, operator-local dense cache.
-        let n = self.n;
-        if n == 0 || p == 0 {
-            return Ok(Array2::<f64>::zeros((p, p)));
-        }
-        let chunk_starts: Vec<usize> = (0..n).step_by(KERNEL_OPERATOR_ROW_CHUNK_SIZE).collect();
-        // Deterministic parallel reduction over the row chunks: the pairwise tree
-        // split on the rows each chunk declares, so the accumulated XᵀWX never
-        // depends on thread count or rayon's demand-driven fold/reduce grouping
-        // (#2228), and a few large chunks still run on several workers (#979).
-        let xtwx = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
-            chunk_starts.len(),
+        let zeros = || Array2::<f64>::zeros((self.ncols(), self.ncols()));
+        let chunks = self.row_chunks();
+        // The sum over the chunks is a fixed tree, so its rounding does not depend on the
+        // number of threads (#2228).
+        let gram = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+            chunks.len(),
             KERNEL_OPERATOR_ROW_CHUNK_SIZE,
-            |idx_range: core::ops::Range<usize>| {
-                let mut acc = Array2::<f64>::zeros((p, p));
-                for &start in &chunk_starts[idx_range] {
-                    let end = (start + KERNEL_OPERATOR_ROW_CHUNK_SIZE).min(n);
-                    let chunk = self.row_chunk_combined(start..end);
-                    let mut wchunk = chunk.clone();
-                    for local in 0..(end - start) {
-                        let wi = weights[start + local];
-                        wchunk.row_mut(local).mapv_inplace(|v| v * wi);
-                    }
-                    let chunk_view = FaerArrayView::new(&chunk);
-                    let wchunk_view = FaerArrayView::new(&wchunk);
-                    let mut acc_view = array2_to_matmut(&mut acc);
-                    matmul(
-                        acc_view.as_mut(),
+            |block: Range<usize>| {
+                let mut sum = zeros();
+                for rows in &chunks[block] {
+                    stream_weighted_crossprod_into(
+                        &self.row_chunk_combined(rows.clone()),
+                        &weights.slice(s![rows.clone()]),
+                        &mut sum,
                         Accum::Add,
-                        chunk_view.as_ref().transpose(),
-                        wchunk_view.as_ref(),
-                        1.0,
                         Par::Seq,
                     );
                 }
-                acc
+                sum
             },
-            |mut a, b| {
-                a += &b;
-                a
-            },
-        )
-        .unwrap_or_else(|| Array2::<f64>::zeros((p, p)));
-        Ok(xtwx)
-    }
-}
-
-impl<K: SpatialKernelEvaluator> ChunkedKernelDesignOperator<K> {
-    /// Build a combined row chunk `[kernel_chunk | poly_chunk]` without ever
-    /// materializing the full design.
-    pub(crate) fn row_chunk_combined(&self, rows: Range<usize>) -> Array2<f64> {
-        let chunk_n = rows.end - rows.start;
-        let k_eff = self
-            .kernel_gauge
-            .as_ref()
-            .map_or(self.centers.nrows(), |g| g.reduced_total());
-        let kernel = self.kernel_chunk(rows.clone());
-        let poly_cols = self.poly_basis.as_ref().map_or(0, |p| p.ncols());
-        let mut combined = Array2::<f64>::zeros((chunk_n, k_eff + poly_cols));
-        combined.slice_mut(s![.., ..k_eff]).assign(&kernel);
-        if let Some(poly) = self.poly_basis.as_ref() {
-            combined
-                .slice_mut(s![.., k_eff..])
-                .assign(&poly.slice(s![rows, ..]));
-        }
-        combined
+            |a, b| a + b,
+        );
+        Ok(gram.unwrap_or_else(zeros))
     }
 }
 
@@ -313,7 +255,7 @@ impl<K: SpatialKernelEvaluator> DenseDesignOperator for ChunkedKernelDesignOpera
         rows: Range<usize>,
         mut out: ArrayViewMut2<'_, f64>,
     ) -> Result<(), MatrixMaterializationError> {
-        if out.nrows() != rows.end - rows.start || out.ncols() != self.total_cols {
+        if out.nrows() != rows.end - rows.start || out.ncols() != self.ncols() {
             return Err(MatrixMaterializationError::MissingRowChunk {
                 context: "ChunkedKernelDesignOperator::row_chunk_into shape mismatch",
             });
@@ -323,7 +265,7 @@ impl<K: SpatialKernelEvaluator> DenseDesignOperator for ChunkedKernelDesignOpera
     }
 
     fn to_dense(&self) -> Array2<f64> {
-        self.row_chunk_combined(0..self.n)
+        self.row_chunk_combined(0..self.nrows())
     }
 }
 

@@ -7,8 +7,6 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
-pub(crate) use gam::estimate::UnifiedFitResult;
-
 pub(crate) use gam::sample::NutsConfig;
 
 pub(crate) use gam::data::{
@@ -17,21 +15,9 @@ pub(crate) use gam::data::{
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
-pub(crate) use gam::inference::formula_dsl::{
-    LinkChoice, LinkMode, ParsedFormula, ParsedTerm,
-    parse_formula,
-    parse_surv_response,
-};
+pub(crate) use gam::inference::formula_dsl::{ParsedFormula, ParsedTerm, parse_formula};
 
-pub(crate) use gam::inference::model::{
-    FittedModel as SavedModel, FittedModelPayload, PredictModelClass,
-};
-
-pub(crate) use gam::inference::model_payload_builders::{
-    StandardPayloadInputs,
-    apply_request_metadata,
-    assemble_residual_cascade_payload, assemble_standard_payload,
-    };
+pub(crate) use gam::inference::model::{FittedModel as SavedModel, PredictModelClass};
 
 pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
 
@@ -44,25 +30,19 @@ pub(crate) use gam_predict::{
     conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
 };
 
+pub(crate) use gam::Model;
+
 pub(crate) use gam::report;
 
 pub(crate) use gam::smooth::TermCollectionSpec;
 
-pub(crate) use gam::families::survival::{
-    parse_survival_likelihood_mode, parse_survival_time_basis_config,
-};
-
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
-pub(crate) use gam::term_builder::{
-    resolve_role_col,
-};
-
-pub(crate) use gam::types::LikelihoodSpec;
+pub(crate) use gam::term_builder::resolve_role_col;
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitResult, WorkflowError, drop_zero_weight_rows, fit_from_formula_with_notes,
-    fit_required_columns, formula_columns, resolve_offset_column,
+    FitConfig, FitResult, WorkflowError, fit_required_columns, formula_columns,
+    resolve_offset_column,
 };
 
 pub(crate) use ndarray::{Array1, Array2};
@@ -116,8 +96,6 @@ mod run_partial_effect;
 mod run_summary;
 #[path = "main/run_fit.rs"]
 mod run_fit;
-#[path = "main/run_joint_events.rs"]
-mod run_joint_events;
 #[path = "main/run_predict.rs"]
 mod run_predict;
 #[path = "main/run_sample_generate_report.rs"]
@@ -142,7 +120,6 @@ pub(crate) use run_diagnose::*;
 pub(crate) use run_partial_effect::*;
 pub(crate) use run_summary::*;
 pub(crate) use run_fit::*;
-pub(crate) use run_joint_events::*;
 pub(crate) use run_predict::*;
 pub(crate) use run_sample_generate_report::*;
 pub(crate) use run_fit_events::*;
@@ -211,8 +188,8 @@ fn run() -> CliResult<()> {
         Command::Compare(args) => run_compare(args),
         Command::Sample(args) => run_sample(args),
         Command::Generate(args) => run_generate(args),
-        Command::JointEvents(args) => run_joint_events(args),
-        Command::FitEvents(args) => run_fit_events(args).map_err(CliError::from),
+        Command::FitEvents(args) => run_fit_events(args),
+        Command::ForecastEvents(args) => run_forecast_events(args),
     }
 }
 

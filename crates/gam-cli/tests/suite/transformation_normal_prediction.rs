@@ -48,5 +48,5 @@ fn a_transformation_normal_model_predicts_its_posterior_mean_and_its_quantiles()
     assert!(refusal.contains("ask for the conditional covariance"), "{refusal}");
 
     let refusal = predict(&["--uncertainty"]).expect_err("the spread of the mean is not known");
-    assert!(refusal.contains("ask for the observation band"), "{refusal}");
+    assert!(refusal.contains("no interval for the mean"), "{refusal}");
 }

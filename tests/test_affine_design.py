@@ -1,5 +1,7 @@
 """``design_matrix`` gives the linear predictor as ``offset + matrix @ coefficients``, with the
-covariances of the same coefficients (#1602, #2299)."""
+covariances of the same coefficients (#1602, #2299). ``eta_gradient`` is its derivative by the
+coefficients. A learned link is read at an index that the other coefficients move, so there it is
+not ``matrix`` (#4630)."""
 
 from __future__ import annotations
 
@@ -28,10 +30,22 @@ def _check(
     built = affine.offset + affine.matrix @ affine.coefficients
     np.testing.assert_allclose(built, eta, rtol=2e-12, atol=1e-11)
 
-    assert affine.eta_gradient is affine.matrix
+    gradient = affine.eta_gradient
+    if frame == "full":
+        assert gradient is affine.matrix
+    else:
+        np.testing.assert_array_equal(affine.posterior_center, affine.coefficients)
+        # The first column is the intercept, so its gradient is the slope of the link.
+        np.testing.assert_array_equal(affine.matrix[:, 0], 1.0)
+        slope = gradient[:, 0]
+        assert np.min(slope) > -1e-6, "a learned link never falls"
+        assert np.ptp(slope) > 1e-3, "the link does not bend"
+        for column, moved in zip(affine.matrix.T, gradient.T, strict=True):
+            of_the_link = np.array_equal(moved, column)
+            assert of_the_link or np.allclose(moved, slope * column, rtol=1e-12, atol=0.0)
     conditional = affine.covariance_conditional
     assert conditional is not None
-    variance = np.einsum("ij,jk,ik->i", affine.matrix, conditional, affine.matrix)
+    variance = np.einsum("ij,jk,ik->i", gradient, conditional, gradient)
     assert np.min(variance) >= -1e-12
     for covariance in (
         conditional,
@@ -92,7 +106,7 @@ def test_an_offset_that_the_smooth_could_follow_stays_apart() -> None:
 
 @pytest.mark.parametrize("spread", [0.0, 0.15])
 def test_a_flexible_link_brings_its_own_columns(spread: float) -> None:
-    """The columns of the link are those at the saved index (#2141). The true link is probit."""
+    """The columns of the link are those at the fitted index (#2141). The true link is probit."""
     rng = np.random.default_rng(11)
     x = rng.uniform(-2.5, 2.5, 2500)
     offset = rng.uniform(-spread, spread, 2500) if spread else np.zeros(2500)

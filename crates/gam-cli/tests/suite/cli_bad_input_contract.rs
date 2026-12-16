@@ -187,11 +187,12 @@ fn family_flag_accepts_the_library_family_names() {
     let with = |family: &'static str| {
         ["fit", &data, "y ~ x", "--family", family, "--out", "model.gam"]
     };
-    for family in ["gamma", "gamma-log", "Gamma(log)"] {
+    for family in ["gamma", "Gamma(log)"] {
         scratch.gam(&with(family));
     }
     for (family, reason) in [
         ("nb", "unknown family `nb`; use `negative-binomial`"),
+        ("gamma-log", "unknown family `gamma-log`; use `gamma(log)`"),
         ("gama", "unknown family 'gama'"),
     ] {
         let error = scratch.refused(&with(family));

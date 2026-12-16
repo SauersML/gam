@@ -38,7 +38,7 @@ fn cli_fit_reports_family_support_weight_and_row_errors_at_the_shared_boundary()
     for (csv, options, parts) in [
         (
             counts,
-            &["--family", "poisson-log"][..],
+            &["--family", "poisson"][..],
             &["column 'y'", "Poisson family", "first offending row 3 has value -2.5"][..],
         ),
         (

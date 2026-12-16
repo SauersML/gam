@@ -1,12 +1,11 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MultinomialFitRequest, MultinomialPredictionIntervals, MultinomialSavedModel,
-    fit_penalized_multinomial_formula, predict_multinomial_formula,
+    MultinomialPredictionIntervals, MultinomialSavedModel, predict_multinomial_formula,
     predict_multinomial_formula_with_intervals,
     predict_multinomial_formula_with_intervals_in_mode,
 };
-use gam_problem::saved_model::{saved_model_header, write_saved_model};
+use gam_problem::saved_model::saved_model_header;
 
 /// The kind of the saved model at `path`. A file that cannot be read has none: the caller's own load
 /// reports the error.
@@ -14,34 +13,20 @@ pub(crate) fn saved_model_kind(path: &Path) -> Option<String> {
     saved_model_header(&std::fs::read(path).ok()?).ok()?.kind
 }
 
-/// Refuse a model with several outputs at the entry of a command that reads only scalar models. The
-/// Python package has the same commands for these models.
-pub(crate) fn refuse_multi_output_model(path: &Path, command: &str) -> Result<(), String> {
+/// Load a model for a command that reads only models with one output. The Python package has the
+/// same commands for the others.
+pub(crate) fn load_formula_model(path: &Path, command: &str) -> CliResult<SavedModel> {
     let (kind, supported) = match saved_model_kind(path).as_deref() {
         Some(SAVED_MULTINOMIAL_KIND) => (SAVED_MULTINOMIAL_KIND, "`fit` and `predict`"),
         Some(SAVED_RESPONSE_GEOMETRY_KIND) => {
             (SAVED_RESPONSE_GEOMETRY_KIND, "`fit`, `predict` and `summary`")
         }
-        _ => return Ok(()),
+        _ => return Ok(SavedModel::load_from_path(path)?),
     };
-    Err(format!("`gam {command}` does not support {kind} models; they support {supported}"))
+    Err(format!("`gam {command}` does not support {kind} models; they support {supported}").into())
 }
 
-fn load_multinomial_model(path: &Path) -> Result<MultinomialSavedModel, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read multinomial model '{}': {e}", path.display()))?;
-    MultinomialSavedModel::from_saved_bytes(&bytes)
-        .map_err(|e| format!("failed to parse multinomial model '{}': {e}", path.display()))
-}
-
-fn write_multinomial_model(path: &Path, saved: &MultinomialSavedModel) -> Result<(), String> {
-    let bytes = saved.to_saved_bytes().map_err(|e| e.to_string())?;
-    write_saved_model(path, &bytes).map_err(|e| e.to_string())?;
-    cli_out!("saved model: {}", path.display());
-    Ok(())
-}
-
-fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
+pub(crate) fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
     let reference = saved.class_levels.last().map(String::as_str).unwrap_or("?");
     cli_out!(
         "multinomial fit | classes={} | reference={} | p_per_class={} | iterations={} | \
@@ -78,60 +63,14 @@ fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
     }
 }
 
-/// Fit a penalized multinomial-logit GAM from a Wilkinson formula through the
-/// same `fit_penalized_multinomial_formula` driver the Python surface uses, then
-/// persist the resulting model. Dispatched from `run_fit` before the standard
-/// service because the multinomial artifact is a softmax multi-output model, not
-/// a scalar `SavedModel`.
-pub(crate) fn run_fit_multinomial(
-    args: &FitArgs,
-    parsed: &ParsedFormula,
-    formula_text: &str,
-    fit_config: &FitConfig,
-) -> Result<(), String> {
-    let Some(out) = args.out.as_ref() else {
-        return Err(
-            "fit requires --out; refusing to run a training job that writes no model".to_string(),
-        );
-    };
-
-    let mut requested_columns = formula_columns(parsed)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect::<Vec<_>>();
-    // The weight column is consumed by the fit, not the formula; it must ride
-    // along in the projected dataset for the driver to resolve it by name.
-    requested_columns.extend(fit_config.weight_column.iter().cloned());
-    // Force the categorical response to a factor encoding. An untyped CSV cannot
-    // declare a column's type as a data frame does, so this
-    // is exactly the `response_is_categorical` role the dataset loader already
-    // plumbs (`load_fit_dataset_with_roles`).
-    let ds = load_fit_dataset_with_roles(&args.data, &requested_columns, parsed, true)?;
-    require_dataset_rows("fit", &args.data, ds.values.nrows())?;
-
-    let phase_start = std::time::Instant::now();
-    log::debug!("[PHASE] multinomial fit start n={}", ds.values.nrows());
-    let saved = fit_penalized_multinomial_formula(&MultinomialFitRequest::new(
-        &ds,
-        formula_text,
-        fit_config,
-    ))
-    .map_err(|e| format!("multinomial fit failed: {e}"))?;
-    log::debug!(
-        "[PHASE] multinomial fit end elapsed={:.3}s",
-        phase_start.elapsed().as_secs_f64()
-    );
-
-    print_multinomial_fit_summary(&saved);
-    write_multinomial_model(out, &saved)
-}
-
 /// `gam predict` on a multinomial model: one `prob_<class>` column per class, the posterior mean of
 /// its probability, then with `--uncertainty` the standard errors `prob_se_<class>` and the central
 /// interval `prob_lower_<class>`, `prob_upper_<class>` at `--level`. A row that can publish no
 /// interval leaves those cells empty and names why in `prob_decline` (#1082).
-pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> {
-    let saved = load_multinomial_model(&args.model)?;
+pub(crate) fn run_predict_multinomial(
+    args: &PredictArgs,
+    saved: &MultinomialSavedModel,
+) -> Result<(), String> {
     let parsed = parse_formula(&saved.formula)?;
 
     // Prediction is for label-free new data: request the formula's feature
@@ -155,15 +94,15 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
     let covariance_source = if args.uncertainty {
         let bands = match args.covariance_mode {
             Some(mode) => {
-                predict_multinomial_formula_with_intervals_in_mode(&saved, &ds, args.level, mode)
+                predict_multinomial_formula_with_intervals_in_mode(saved, &ds, args.level, mode)
             }
-            None => predict_multinomial_formula_with_intervals(&saved, &ds, args.level),
+            None => predict_multinomial_formula_with_intervals(saved, &ds, args.level),
         }
         .map_err(failed)?;
         write(&bands.mean, Some(&bands))?;
         Some(bands.covariance_source)
     } else {
-        write(&predict_multinomial_formula(&saved, &ds).map_err(failed)?, None)?;
+        write(&predict_multinomial_formula(saved, &ds).map_err(failed)?, None)?;
         None
     };
     cli_out!(

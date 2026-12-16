@@ -10,7 +10,7 @@ use crate::support::{Scratch, fixture};
 #[test]
 fn explicit_family_does_not_emit_wrong_inferred_family_note() {
     let data = fixture("bug_hunt_explicit_family_gamma.csv");
-    let family = ["--family", "gamma-log", "--out", "model.gam"];
+    let family = ["--family", "gamma(log)", "--out", "model.gam"];
     let ran = Scratch::new().gam(&[&["fit", &data, "y ~ s(x)"][..], &family].concat());
     assert!(!ran.stderr.contains("Inferred gaussian-identity family"), "{}", ran.stderr);
 }

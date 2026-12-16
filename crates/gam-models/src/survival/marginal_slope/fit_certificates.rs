@@ -305,12 +305,7 @@ pub(super) fn certify_moving_law(
         certificate.summary()
     );
     if certificate.chosen == certificate.fitted {
-        if let LatentLawConsumed::EstimatedMovingLaw {
-            certificate: slot, ..
-        } = consumed
-        {
-            *slot = Some(certificate);
-        }
+        *consumed = arms.choice(certificate)?.consumed;
         return Ok(None);
     }
     let fitted_axes = arms.score_axes(certificate.fitted);

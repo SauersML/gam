@@ -5,7 +5,7 @@
 
 use gam::families::multinomial::{MultinomialPredictionIntervals, MultinomialSmoothSignificance};
 use gam::families::survival::predict::SurvivalPredictResult;
-use gam::terms::inference::smooth_test::SmoothTestResult;
+use gam::terms::inference::smooth_score_test::SmoothTestResult;
 use gam_predict::{CredibleBand, InferenceCovarianceMode, ObservationBand, PosteriorPrediction};
 use gam_solve::inference::alo::MultiBlockAloDiagnostics;
 use std::collections::BTreeSet;
@@ -131,6 +131,7 @@ fn reported() -> Vec<(&'static str, Tests)> {
         statistic: NO_CLAIM,
         ref_df: NO_CLAIM,
         p_value: SMOOTH_P_VALUE,
+        signed_root: NO_CLAIM,
     }));
     fields.extend(measured!(MultinomialSmoothSignificance {
         contrast: NO_CLAIM,

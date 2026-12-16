@@ -79,8 +79,8 @@ impl SurvivalMarginalSlopeFamily {
     }
 
     /// Exact fifth likelihood derivatives exist for the rigid shared-slope row
-    /// program only: no per-score slope, score warp, link deviation, influence
-    /// absorber or time wiggle. A declared latent law has them too (gam#2945).
+    /// program only: no per-score slope, score warp, link deviation
+    /// or time wiggle. A declared latent law has them too (gam#2945).
     pub(crate) fn rigid_third_information_available(&self) -> bool {
         !(self.per_z_slope_active() || self.flex_active() || self.flex_timewiggle_active())
     }

@@ -557,13 +557,21 @@ def validate_method_spec(spec: MethodSpec) -> None:
             raise RuntimeError(
                 f"survival method '{spec.name}' requires survival_likelihood in {supported}"
             )
-        if (
-            spec.survival_likelihood != "marginal-slope"
-            and spec.survival_distribution not in SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS
-        ):
-            supported = "|".join(sorted(SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS))
+        if spec.survival_likelihood == "location-scale":
+            if spec.survival_distribution not in SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS:
+                supported = "|".join(sorted(SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS))
+                raise RuntimeError(
+                    f"survival method '{spec.name}' requires survival_distribution in {supported}"
+                )
+        elif spec.survival_distribution is not None:
             raise RuntimeError(
-                f"survival method '{spec.name}' requires survival_distribution in {supported}"
+                f"survival method '{spec.name}' must not set survival_distribution; "
+                "only survival_likelihood=location-scale reads it"
+            )
+        if spec.survival_likelihood != "marginal-slope" and spec.timewiggle_knots is not None:
+            raise RuntimeError(
+                f"survival method '{spec.name}' must not set timewiggle_knots; "
+                "only survival_likelihood=marginal-slope reads it"
             )
         if spec.survival_likelihood == "marginal-slope":
             if not spec.marginal_slope:
@@ -581,10 +589,6 @@ def validate_method_spec(spec: MethodSpec) -> None:
             if spec.timewiggle_knots is None:
                 raise RuntimeError(
                     f"survival marginal-slope method '{spec.name}' must set timewiggle_knots"
-                )
-            if spec.survival_distribution is not None:
-                raise RuntimeError(
-                    f"survival marginal-slope method '{spec.name}' must not set survival_distribution"
                 )
         if spec.include_sigma:
             raise RuntimeError(
@@ -672,7 +676,7 @@ def _large_scale_pc_smooth_term(spatial_basis: str, pc_count: int, centers: int)
     if spatial_basis == "duchon":
         return _large_scale_duchon_pc_term(pc_count, centers)
     if spatial_basis == "thinplate":
-        return f"thinplate({pc_cols}, knots={centers})"
+        return f"tps({pc_cols}, centers={centers})"
     if spatial_basis == "matern":
         return f"matern({pc_cols}, centers={centers})"
     raise RuntimeError(
@@ -1509,18 +1513,13 @@ _OUTER_EVAL_END_PATTERN = re.compile(
 # means the cascade had to escalate, which is startup cost at scale.
 
 # κ-optimization driver instrumentation: one `[KAPPA-PHASE]` per closure
-# invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit. Two summary
-# variants are emitted (the exact-joint driver prefixes `n_rows=` and
-# adds its failure counts), so the fields are captured by NAME rather
-# than by position — a positional read would silently shift by one
-# against the longer variant.
+# invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit.
 _KAPPA_PHASE_PATTERN = re.compile(
-    r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)(?:\s+order=\S+)?"
-    r"(?:\s+design_revision=\S+)?"
+    r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)\s+order=\S+\s+design_revision=\S+"
     r"\s+theta_norm=\S+\s+log_kappa_norm=\S+\s+elapsed_s=([\d.]+)"
 )
 _KAPPA_PHASE_SUMMARY_PATTERN = re.compile(
-    r"\[KAPPA-PHASE-SUMMARY\]\s+(?:n_rows=(?P<n_rows>\d+)\s+)?"
+    r"\[KAPPA-PHASE-SUMMARY\]\s+n_rows=(?P<n_rows>\d+)\s+"
     r"log_kappa_dim=(?P<log_kappa_dim>\d+)\s+"
     r"n_cost=(?P<n_cost>\d+)\s+cost_total_s=(?P<cost_total_s>[\d.]+)\s+"
     r"n_eval=(?P<n_eval>\d+)\s+eval_total_s=(?P<eval_total_s>[\d.]+)\s+"
@@ -2619,13 +2618,13 @@ def rust_formula_classification(spec: MethodSpec) -> tuple[str, str]:
     mean_terms = [
         "pgs_std",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     if spec.include_sigma:
         mean_terms.append("link(type=probit)")
     sigma_terms = [
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     return "phenotype ~ " + " + ".join(mean_terms), " + ".join(sigma_terms)
@@ -2641,11 +2640,11 @@ def rust_marginal_slope_formula_classification(spec: MethodSpec, centers: int) -
     mean_terms = [
         "link(type=probit)",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     slope_terms = [
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     if spec.mean_linkwiggle_knots is not None:
@@ -2734,12 +2733,12 @@ def run_rust_marginal_slope_classification(
 
 def rust_survival_marginal_slope_formula_parts(spec: MethodSpec, centers: int) -> tuple[str, str]:
     spatial = _large_scale_pc_smooth_term(spec.spatial_basis, int(spec.pc_count), centers)
-    mean_terms = ["sex", "smooth(age_entry_std)", spatial]
+    mean_terms = ["sex", "s(age_entry_std)", spatial]
     if spec.timewiggle_knots is not None:
         mean_terms.append(f"timewiggle(internal_knots={int(spec.timewiggle_knots)})")
     if spec.mean_linkwiggle_knots is not None:
         mean_terms.append(f"linkwiggle(internal_knots={int(spec.mean_linkwiggle_knots)})")
-    slope_terms = ["smooth(age_entry_std)", spatial]
+    slope_terms = ["s(age_entry_std)", spatial]
     if spec.slope_linkwiggle_knots is not None:
         slope_terms.append(
             f"linkwiggle(internal_knots={int(spec.slope_linkwiggle_knots)})"
@@ -2757,28 +2756,20 @@ def rust_survival_formula_rhs(spec: MethodSpec) -> str:
             int(spec.centers or 24),
         )[0].split(" ~ ", 1)[1]
 
-    distribution = spec.survival_distribution
-    if distribution is None:
-        raise RuntimeError(
-            f"survival method '{spec.name}' is missing survival_distribution"
-        )
     pc_count = int(spec.pc_count)
     centers = int(spec.centers or 60)
     pc_term = _large_scale_pc_smooth_term(spec.spatial_basis, pc_count, centers)
     terms = [
         "pgs_std",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         pc_term,
-        f"survmodel(spec=net, distribution={distribution})",
     ]
+    if spec.survival_distribution is not None:
+        terms.append(f"survmodel(spec=net, distribution={spec.survival_distribution})")
     if spec.mean_linkwiggle_knots is not None:
         terms.append(
             f"linkwiggle(internal_knots={int(spec.mean_linkwiggle_knots)})"
-        )
-    if spec.timewiggle_knots is not None:
-        terms.append(
-            f"timewiggle(internal_knots={int(spec.timewiggle_knots)})"
         )
     return " + ".join(terms)
 
@@ -2938,7 +2929,6 @@ def run_rust_survival(spec: MethodSpec, train_csv: Path, test_csv: Path, out_dir
             fit_cmd.extend(["--z-column", spec.z_column or PGS_CTN_Z_COLUMN])
             if spec.scale_dimensions:
                 fit_cmd.append("--scale-dimensions")
-        if spec.timewiggle_knots is not None or likelihood_mode == "marginal-slope":
             fit_cmd.extend(["--baseline-target", "gompertz-makeham"])
         fit_cmd.extend([str(train_fit_path), fit_formula])
         t0 = time.perf_counter()

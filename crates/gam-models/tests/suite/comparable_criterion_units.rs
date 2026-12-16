@@ -5,7 +5,12 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_model, materialize};
-use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_models::inference::model::FittedModel;
+use gam_models::inference::model_payload_builders::{
+    StandardPayloadInputs, assemble_standard_payload, fit_formula_to_payload,
+};
+use gam_models::inference::saved_summary::saved_model_summary;
+use gam_models::inference::summary_text::render_summary_text;
 use gam_solve::estimate::UnifiedFitResult;
 
 const ROWS: usize = 120;
@@ -134,7 +139,15 @@ fn weightless_rows_change_no_statistic_of_the_fit() {
         let FitResult::Standard(result) = fit_model(request).expect("the fit certifies") else {
             panic!("a standard formula gave another kind of fit");
         };
-        result.fit
+        assemble_standard_payload(StandardPayloadInputs {
+            formula: formula.to_string(),
+            dataset: &data,
+            fit_config: &config,
+            result,
+        })
+        .expect("a payload")
+        .fit_result
+        .expect("a standard payload carries its fit")
     };
     let weighted = || (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, y, 1.0]);
     let weightless = (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, 9.0 - y, 0.0]);
@@ -164,4 +177,45 @@ fn a_fit_without_null_space_metadata_has_no_comparable_score() {
     fit.artifacts.null_space_logdet = None;
     assert!(fit.reml_score().is_some());
     assert_eq!(fit.comparable_reml_score(), Ok(None));
+}
+
+/// The criterion leaves out what a shape rules out, so it ranks no models, and the
+/// printed summary says so beside the raw number.
+#[test]
+fn a_constrained_fit_has_no_comparable_score_and_its_summary_says_why() {
+    let rows = (0..ROWS).map(|i| {
+        let [x, z, y] = row(i);
+        [x, z, y, 1.0]
+    });
+    let formula = "y ~ s(z, shape=concave)".to_string();
+    let payload = fit_formula_to_payload(formula, &encode(rows), &config("gaussian"))
+        .expect("the constrained fit certifies");
+    let fit = payload.fit_result.as_ref().expect("a standard payload carries its fit");
+    assert!(fit.artifacts.null_space_dim.is_some());
+    assert_eq!(fit.comparable_reml_score(), Ok(None));
+    let summary = saved_model_summary(&FittedModel::from_payload(payload)).expect("summary");
+    assert!(summary.raw_reml_score.is_some() && summary.reml_score.is_none());
+    let reason = summary.reml_score_unavailable.expect("a reason for the absence");
+    assert!(reason.contains("inequality constraints"), "{reason}");
+    let text = render_summary_text(&summary);
+    assert!(text.contains(&format!("({reason})")), "{text}");
+}
+
+/// Curved the way its shape forbids, a fit lies on the constraint; curved the way it asks for,
+/// it never meets it.
+#[test]
+fn the_summary_warns_of_narrow_intervals_only_where_a_constraint_holds_the_fit() {
+    for (bend, held) in [(3.0, true), (-3.0, false)] {
+        let rows = (0..ROWS).map(|i| {
+            let [x, z, _] = row(i);
+            let y = bend * (2.0 * z - 1.0).powi(2) + 0.02 * (12.9898 * i as f64).sin();
+            [x, z, y, 1.0]
+        });
+        let formula = "y ~ s(z, shape=concave)".to_string();
+        let payload = fit_formula_to_payload(formula, &encode(rows), &config("gaussian"))
+            .expect("the constrained fit certifies");
+        let summary = saved_model_summary(&FittedModel::from_payload(payload)).expect("summary");
+        let warned = render_summary_text(&summary).contains("intervals can be far too narrow");
+        assert_eq!(warned, held, "bend {bend}: {:?}", summary.notes);
+    }
 }

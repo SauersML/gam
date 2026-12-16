@@ -227,8 +227,8 @@ fn transformation_normal_rows(
 ) -> Result<Prediction, String> {
     if options.level.is_some() && !options.observation_interval {
         return Err(
-            "a transformation-normal model reports the band of a fresh response, not a band of its \
-             mean: ask for the observation band"
+            "a transformation-normal model has no interval for the mean, only one for a new \
+             observation: add observation_interval=True (--observation-interval on the command line)"
                 .to_string(),
         );
     }

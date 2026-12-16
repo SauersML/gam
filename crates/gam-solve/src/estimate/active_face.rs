@@ -176,6 +176,13 @@ mod tests {
         .expect("a bounded fit")
     }
 
+    /// The mode of a bounded fit. Its published coefficients are the posterior mean, which lies
+    /// inside every bound.
+    fn mode(fit: &UnifiedFitResult) -> &Array1<f64> {
+        let geometry = fit.geometry.as_ref().expect("a fit with inference has a geometry");
+        &geometry.constrained_posterior.as_ref().expect("a bounded fit has its posterior").mode
+    }
+
     /// A covariate in base pairs has coefficients of about 1e-9. Three standard errors above its
     /// bound such a coefficient is free, and one that the data put five below it is on it, as in
     /// any other unit.
@@ -258,9 +265,10 @@ mod tests {
         let family =
             LikelihoodSpec::new(ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log));
         let fit = bounded_fit(&x, &y, family, -1.0);
-        let beta = fit.beta_flat();
-        assert_eq!(beta[2], 0.0, "the slope sits on its bound");
-        let total = x.dot(&beta).mapv(f64::exp).sum();
+        let mode = mode(&fit);
+        assert_eq!(mode[2], 0.0, "the slope sits on its bound");
+        assert!(fit.beta_flat()[2] < 0.0, "its posterior mean lies inside");
+        let total = x.dot(mode).mapv(f64::exp).sum();
         assert!((total / y.sum() - 1.0).abs() < 1e-6, "{total} against {}", y.sum());
     }
 
@@ -283,7 +291,7 @@ mod tests {
         let slack = bounded_fit(&x, &y, family.clone(), 1.0);
         let binding = bounded_fit(&x, &y, family, -1.0);
         assert!(slack.beta_flat()[2] > 1.0, "the bound is far from the fit");
-        assert_eq!(binding.beta_flat()[2], 0.0, "the slope sits on its bound");
+        assert_eq!(mode(&binding)[2], 0.0, "the slope sits on its bound");
         assert_eq!(binding.likelihood_scale, slack.likelihood_scale);
         let gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape } =
             binding.likelihood_scale

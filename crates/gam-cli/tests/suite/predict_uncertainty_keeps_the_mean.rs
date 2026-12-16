@@ -9,7 +9,7 @@ fn predict_uncertainty_does_not_move_the_posterior_mean() {
     let new_data = fixture("bug_hunt_uncertainty_point_swap_newdata.csv");
     for (family, train) in [
         ("gaussian", "bug_hunt_uncertainty_point_swap_gaussian_train.csv"),
-        ("binomial-logit", "bug_hunt_uncertainty_point_swap_train.csv"),
+        ("binomial", "bug_hunt_uncertainty_point_swap_train.csv"),
     ] {
         let scratch = Scratch::new();
         let train = fixture(train);

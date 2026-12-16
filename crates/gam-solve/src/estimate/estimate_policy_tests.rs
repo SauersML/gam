@@ -14,17 +14,24 @@ use super::prefit::{
     reject_prefit_unidentifiable_unpenalized_space, reject_prefit_unpenalized_rank_deficiency,
     reject_rank_deficient_columns,
 };
-use super::reml::hyper::link_binomial_aux;
 use super::*;
-use crate::mixture_link::{
-    sas_inverse_link_jet, sas_inverse_link_jetwith_param_partials, sas_link_complement,
-};
+use crate::mixture_link::{sas_inverse_link_jet, sas_inverse_link_jetwith_param_partials};
 use gam_linalg::utils::StableSolver;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::atomic::Ordering;
+
+/// `∂ℓ/∂μ` and `∂²ℓ/∂μ²` of a binomial row.
+fn binomial_mean_slopes(y: f64, weight: f64, mu: f64) -> [f64; 2] {
+    let part = |share: f64, p: f64| if share == 0.0 { 0.0 } else { share / p };
+    let complement = 1.0 - mu;
+    [
+        weight * (part(y, mu) - part(1.0 - y, complement)),
+        -weight * (part(y, mu * mu) + part(1.0 - y, complement * complement)),
+    ]
+}
 
 /// Two-smooth fixture for the outer-curvature routing check: an intercept plus
 /// one Gaussian-bump block per covariate, each block under its own
@@ -136,6 +143,8 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             offset.view(),
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
             None,
+            false,
+            false,
             &opts,
         )
         .unwrap_or_else(|error| panic!("{name}: fit failed: {error:?}"));
@@ -680,7 +689,6 @@ fn prefit_binomial_separation_reads_through_a_scalar_ridge_but_not_a_basis_penal
             local: Array2::<f64>::eye(col_range.len()),
             col_range,
             structure_hint: None,
-            op: None,
         };
         gam_terms::construction::canonicalize_penalty_specs(
             &[spec],
@@ -743,7 +751,6 @@ fn prefit_binomial_separation_reads_a_smooth_penalty_null_space_only() {
                 local,
                 col_range: 1..4,
                 structure_hint: None,
-                op: None,
             })
             .collect::<Vec<_>>(),
         &[1, 2],
@@ -801,7 +808,6 @@ fn prefit_binomial_separation_reads_a_smooth_penalty_null_space_only() {
             local: roughness,
             col_range: 1..4,
             structure_hint: None,
-            op: None,
         }],
         &[1],
         4,
@@ -880,7 +886,6 @@ fn prefit_binomial_separation_reads_a_smooth_null_space_but_not_its_range() {
                 local: local.clone(),
                 col_range: 1..p,
                 structure_hint: None,
-                op: None,
             })
             .collect();
         gam_terms::construction::canonicalize_penalty_specs(
@@ -1111,10 +1116,8 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
                 },
             ),
             smoothing_correction_first_order: None,
-            smoothing_correction_method_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: array![[2.0, 0.1], [0.1, 3.0]].into(),
-            reparam_qs: Some(array![[1.0, 0.0], [0.0, 1.0]]),
             // Coherent with this fixture's own scale: the family is
             // Gaussian/identity with `likelihood_scale: ProfiledGaussian` and
             // `standard_deviation: 1.1`, so the dispersion IS the profiled
@@ -1134,7 +1137,6 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         }),
         fitted_link: FittedLinkState::Standard(None),
         geometry: Some(FitGeometry {
@@ -1683,12 +1685,11 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
             )
             .expect("finite SAS eta");
             let mu = jets.jet.mu;
-            let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                .expect("finite binomial row geometry");
+            let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
             let d1 = jets.jet.d1;
             let dmu = jets.djet_depsilon.mu;
             let dd1 = jets.djet_depsilon.d1;
-            aux.a2 * dmu * d1 + aux.a1 * dd1
+            a2 * dmu * d1 + a1 * dd1
         })
         .collect();
     let du_by_eps = Array1::from_vec(du_vec);
@@ -1709,9 +1710,8 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
                 .expect("finite SAS eta");
                 let mu = jets.jet.mu;
                 let d1 = jets.jet.d1;
-                let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                    .expect("finite binomial row geometry");
-                aux.a1 * d1
+                let [a1, ..] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+                a1 * d1
             })
             .collect();
         Array1::from_vec(out_vec)
@@ -1743,9 +1743,8 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
             let mu = jets.jet.mu;
             let d1 = jets.jet.d1;
             let d2 = jets.jet.d2;
-            let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                .expect("finite binomial row geometry");
-            -(aux.a2 * d1 * d1 + aux.a1 * d2)
+            let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+            -(a2 * d1 * d1 + a1 * d2)
         })
         .collect();
     let neg_du_deta = Array1::from_vec(neg_du_deta_vec);
@@ -1933,9 +1932,8 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
             .expect("finite SAS eta");
             let mu = jets.jet.mu;
             let d1 = jets.jet.d1;
-            let aux = link_binomial_aux(i, eta[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-                .expect("finite binomial row geometry");
-            u[i] = aux.a1 * d1;
+            let [a1, ..] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+            u[i] = a1 * d1;
         }
         let mut g = -x_dense.t().dot(&u);
         g += &s_transformed.dot(beta);
@@ -1956,9 +1954,8 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
         let mu = jets.jet.mu;
         let d1 = jets.jet.d1;
         let d2 = jets.jet.d2;
-        let aux = link_binomial_aux(i, eta0[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-            .expect("finite binomial row geometry");
-        neg_du_deta[i] = -(aux.a2 * d1 * d1 + aux.a1 * d2);
+        let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+        neg_du_deta[i] = -(a2 * d1 * d1 + a1 * d2);
     }
     let weighted_x = &x_dense * &neg_du_deta.insert_axis(Axis(1));
     analytic_j.assign(&x_dense.t().dot(&weighted_x));
@@ -2096,9 +2093,8 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
         let mu = jets.jet.mu;
         let d1 = jets.jet.d1;
         let d2 = jets.jet.d2;
-        let aux = link_binomial_aux(i, eta0[i], y[i], w[i].max(0.0), mu, 1.0 - mu)
-            .expect("finite binomial row geometry");
-        neg_du_deta[i] = -(aux.a2 * d1 * d1 + aux.a1 * d2);
+        let [a1, a2] = binomial_mean_slopes(y[i], w[i].max(0.0), mu);
+        neg_du_deta[i] = -(a2 * d1 * d1 + a1 * d2);
     }
     let weighted_x = &x_dense * &neg_du_deta.insert_axis(Axis(1));
     let mut true_jacobian = x_dense.t().dot(&weighted_x);
@@ -2114,68 +2110,6 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
         max_abs_diff <= 2e-3,
         "expected PIRLS Hessian to match the true SAS score Jacobian, got max_abs_diff={max_abs_diff:.3e}"
     );
-}
-
-// The outer-REML binomial jet carries the stable complement `1 - mu` for SAS
-// links so a saturating row is not refused. A consistent fully-saturated row
-// (the complement itself underflows) has finite a1/a2 with variance -> 0, the
-// zero-Fisher-weight limit; an inconsistent one is a typed refusal.
-#[test]
-fn link_binomial_aux_carries_sas_complement_and_zero_weights_saturated_rows() {
-    let aux_at = |eta: f64, yi: f64, eps: f64, log_delta: f64| {
-        let mu = sas_inverse_link_jetwith_param_partials(eta, eps, log_delta)
-            .expect("finite SAS eta")
-            .jet
-            .mu;
-        let omm = sas_link_complement(eta, eps, log_delta, mu);
-        (mu, omm, link_binomial_aux(0, eta, yi, 1.0, mu, omm))
-    };
-
-    // Representable complement (probit-reduced SAS, delta=1, eps=0): `mu` rounds to
-    // exactly 1.0 at eta=10 but `1 - mu = Phi(-10) ≈ 7.6e-24` is a representable
-    // tail, so the carried complement keeps the variance strictly positive and the
-    // likelihood derivative cancellation-free.
-    let (mu, omm, res) = aux_at(10.0, 1.0, 0.0, 0.0);
-    let aux = res.expect("representable-complement SAS row must be representable");
-    assert_eq!(mu, 1.0, "mu rounds to 1.0 at eta=10 (probit-reduced SAS)");
-    assert!(
-        omm > 0.0 && aux.variance > 0.0,
-        "carried complement keeps variance positive; omm={omm} variance={}",
-        aux.variance
-    );
-    assert!(aux.a1.is_finite() && aux.a2.is_finite());
-
-    // Fully saturated CONSISTENT rows: the complement underflows to 0 (u saturates
-    // at the latent domain's edge, where `sinh(u)` is past the scale at which
-    // `Phi(-z)` is representable). The row is perfectly predicted —
-    // a1/a2 stay finite and variance is 0 (the caller contributes zero Fisher
-    // weight, the analytic eta -> ±inf limit).
-    for (eta, yi) in [(30.0, 1.0), (-30.0, 0.0)] {
-        let (_, _, res) = aux_at(eta, yi, 0.0, 12.0);
-        let aux = res.expect("consistent saturated SAS row must be representable");
-        assert!(
-            aux.a1.is_finite() && aux.a2.is_finite(),
-            "consistent saturated a1/a2 must be finite at eta={eta}"
-        );
-        assert!(
-            aux.variance.is_finite() && aux.variance >= 0.0,
-            "consistent saturated variance must be finite and >= 0 at eta={eta}; got {}",
-            aux.variance
-        );
-    }
-
-    // Fully saturated INCONSISTENT rows (response off the predicted boundary):
-    // -inf log-likelihood, a typed refusal — never silently zero-weighted.
-    for (eta, yi) in [(30.0, 0.0), (-30.0, 1.0)] {
-        let (_, _, res) = aux_at(eta, yi, 0.0, 12.0);
-        assert!(
-            matches!(
-                res,
-                Err(EstimationError::PirlsRowGeometryUnrepresentable { .. })
-            ),
-            "inconsistent saturated SAS row must be a typed refusal at eta={eta}; got {res:?}"
-        );
-    }
 }
 
 /// Build a Beta-precision (φ estimated) outer state on a deterministic
@@ -2429,7 +2363,6 @@ fn wide_smooth_block_penalties(
         local: d.t().dot(&d),
         col_range: start..start + k,
         structure_hint: None,
-        op: None,
     }];
     if double_penalty {
         let ones = Array1::<f64>::from_elem(k, 1.0 / (k as f64).sqrt());
@@ -2446,7 +2379,6 @@ fn wide_smooth_block_penalties(
             local: null_projector,
             col_range: start..start + k,
             structure_hint: None,
-            op: None,
         });
     }
     let nullspace_dims = vec![0; specs.len()];

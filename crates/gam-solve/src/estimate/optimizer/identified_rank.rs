@@ -108,16 +108,6 @@ pub(super) fn identified_subspace(
                 &spectrum,
                 fit.lambdas,
                 state.x(),
-                |eta| {
-                    pirls::working_rows(
-                        state.y,
-                        eta,
-                        state.weights,
-                        &priced.likelihood,
-                        &state.runtime_inverse_link(),
-                    )
-                    .map(|(weights, _)| weights)
-                },
                 OuterCertificatePoint {
                     hessian_rho,
                     gradient,

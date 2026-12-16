@@ -41,10 +41,24 @@ print(model.forecast_history(entry=0.0, exit=2.0, events=[], covariates={"risk":
 | Table | Columns |
 | --- | --- |
 | `subjects` | `id`, `entry`, `exit` |
-| `events` | `id`, `time`, `mark` |
+| `events` | `id`, `time`, `mark`, and `value` if a mark is measured |
 | `covariates` | `id`, `start`, and one column per covariate. Add a row when a value changes. |
 
-A mark is `"recurrent"`, `"once"` or `"terminal"`.
+A mark is `"recurrent"`, `"once"`, `"terminal"` or `"measured"`.
+
+Without covariates, leave out the third table and the formulas: every kind of event
+then has one constant rate.
+
+## Laboratory values and other measurements
+
+Declare a mark `"measured"` and give each of its rows a `value`; the other marks
+leave that column empty. A high value then raises the risk of a disease as far as
+the two go together in the data, and a diagnosis tells the model what to expect of
+the next value. `model.measurement_noise` is the spread of the readings around a
+person's true level.
+
+Values with a long tail belong on a log scale. The model takes the times of the
+readings as given, so it cannot use the fact that ill people are measured more often.
 
 ## Reading the result
 
@@ -55,30 +69,26 @@ A mark is `"recurrent"`, `"once"` or `"terminal"`.
 - **Forecasts.** `forecast` continues a training subject, `forecast_history` a new
   one, and `population_forecast` the reference population. They return
   probabilities for once-only and terminal marks and expected counts for recurrent
-  ones. Horizons must lie within the follow-up of the cohort.
-- **Uncertainty.** These use the estimated parameters. The
-  `posterior_predictive_*` versions average over the uncertainty in them, and take
-  longer.
+  ones. With `reference_profiles`, horizons must lie within the follow-up of the
+  cohort. For a measured mark, pass a person's readings as `(time, mark, value)`
+  among the `events`.
+- **Uncertainty.** Forecasts and baseline rates are averaged over the uncertainty in
+  the estimated parameters. `survival_sd` and `expected_count_sd` are the standard
+  deviations that remain.
+- **Kinds of events nobody had.** Their rate is estimated as if half an event had
+  happened, so the forecast is small but not zero, and its standard deviation is
+  about as large as the forecast. The same holds for a level of a covariate.
 - **Number of hidden traits.** gamfit adds one at a time for as long as the
   approximate marginal likelihood improves. The cost grows quickly with each one.
 - **Censoring** has to be unrelated to the future events of a person, given the
   covariates.
 
-On the command line, use `gam fit-events`; `gam fit-events --help` lists its
-options.
+## Saving
 
-## Constant rates
+`model.save(path)` writes what forecasts need and none of the people's records.
+`gamfit.load(path)` reads it back for `forecast_history`, `population_forecast` and
+`baseline_rates`. `forecast` needs the training data and is not available then.
 
-`fit_joint_event_model` is the simple case: no covariates, and one constant rate per
-mark. It fits at once, and its forecasts average over the exact posterior of the
-rates.
-
-```python
-joint = gamfit.fit_joint_event_model(subjects, events, marks={"disease": "once", "death": "terminal"})
-forecast = joint.forecast(entry=0.0, exit=2.0, events=[], horizons=[1.0, 2.0])
-print(forecast["survival"])                  # one value per horizon
-print(forecast["incidence"])                 # (horizons, marks)
-```
-
-Save it with `joint.save(path)` and read it back with `gamfit.load_joint_event_model`.
-On the command line, use `gam joint-events`.
+On the command line, `gam fit-events --save-model model.json` writes the same file and
+`gam forecast-events --model model.json` forecasts from it. `--help` lists the options
+of both.

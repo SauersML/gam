@@ -2,8 +2,8 @@
 //! numbering when its renormalization chokepoint re-filters the active blocks.
 //!
 //! The incremental realizer aligns a trial's rebuilt blocks to the cached
-//! topology by `(original_index, source)`. MSI job 1219335 printed README.md:201's
-//! fatal trial: at ψ = 21.09 (ℓ = 6.9e-10) its ν = 5/2 Matérn term had cached
+//! topology by `(original_index, source)`. A ν = 5/2 Matérn term at
+//! ψ = 21.09 (ℓ = 6.9e-10) had cached
 //! [Mass 0, Tension 1, Stiffness 2, ThirdOrder 3], and the rebuild returned
 //! active [Mass 0, Stiffness 1] beside dropped [Tension 1, ThirdOrder 3]. At a
 //! length scale far below the center spacing the kernel underflows between
@@ -59,14 +59,12 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
                     length_scale: crate::basis::MaternLengthScale::fixed(length_scale),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: Some(input_scale),
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
         let mut workspace = BasisWorkspace::default();
         build_single_local_smooth_term(data.view(), &term, &mut workspace)

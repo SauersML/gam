@@ -34,6 +34,6 @@ def test_a_feature_owned_by_a_smooth_and_a_line_warns_and_is_recorded() -> None:
     subjects, events, covariates = _simulate_cohort(240, 4.0, seed=7)
     # `time` in both a smooth and a linear term makes the fit residualize the
     # smooth against the line: the term builder's advisory must reach the user.
-    with pytest.warns(GamInferenceWarning, match="appear both"):
+    with pytest.warns(GamInferenceWarning, match="leaves `time` to the linear terms"):
         model = gamfit.fit_event_history(subjects, events, covariates, "time + s(time)")
-    assert any("appear both" in note and "[time]" in note for note in model.notes)
+    assert any("leaves `time` to the linear terms" in note for note in model.notes)

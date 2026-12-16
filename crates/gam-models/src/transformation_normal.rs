@@ -57,7 +57,6 @@ pub(crate) use gam_linalg::matrix::{
 pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
-pub(crate) use gam_terms::basis::initializewiggle_knots_from_seed;
 pub(crate) use gam_terms::basis::{
     ISplineBoundary, ispline_function_penalties, ispline_modelling_interval,
     ispline_value_and_first_derivative,

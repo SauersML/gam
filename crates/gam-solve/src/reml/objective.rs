@@ -2969,44 +2969,6 @@ impl<'a> RemlState<'a> {
     //  Unified REML evaluation with link-parameter ext_coords
     // ═══════════════════════════════════════════════════════════════════════════
 
-    /// Evaluate the unified REML/LAML objective with SAS or mixture link
-    /// parameters injected as ext_coords into the `InnerSolution`.
-    ///
-    /// This replaces the manual gradient computation in the outer optimizer's
-    /// eval_fn closure. The link parameter derivatives (du/dθ, dW/dθ, dℓ/dθ)
-    /// are wrapped as `HyperCoord` objects and passed through the same unified
-    /// evaluator that handles ρ coordinates, giving a single Newton/BFGS step
-    /// over `[ρ, θ_link]` jointly.
-    ///
-    /// # Parameters
-    ///
-    /// - `rho`: log-smoothing parameters (penalty coordinates only, length k)
-    /// - `mode`: evaluation mode (cost-only, cost+gradient, cost+gradient+Hessian)
-    ///
-    /// # Returns
-    ///
-    /// `RemlLamlResult` whose gradient (when requested) has length `k + aux_dim`,
-    /// with the link parameters appended after the ρ coordinates, in the
-    /// coordinates the outer optimizer searches.
-    /// Build link ext_coords from the current runtime link state.
-    pub(crate) fn build_link_ext_coords(
-        &self,
-        bundle: &EvalShared,
-    ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        if let Some(sas_state) = &self.runtime_sas_link_state {
-            let is_beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
-            self.build_sas_link_ext_coords(bundle, sas_state, is_beta_logistic)
-        } else if let Some(mix_state) = &self.runtime_mixture_link_state {
-            self.build_mixture_link_ext_coords(bundle, mix_state)
-        } else {
-            // Empty where the likelihood has no parameter searched with ρ.
-            self.build_likelihood_parameter_ext_coords(bundle)
-        }
-    }
-
     /// Check that Firth/Jeffreys is not active (incompatible with link ext_coords).
     pub(crate) fn reject_firth_link_ext(&self) -> Result<(), EstimationError> {
         if reml_robust_jeffreys_link(&self.config).is_some() {
@@ -3023,8 +2985,7 @@ impl<'a> RemlState<'a> {
     /// into the original coefficient basis, gated on the same predicate
     /// `build_auto_assembly` uses to select `build_dense_original_assembly`.
     ///
-    /// The SAS / mixture / beta-logistic link-ext builders
-    /// (`build_sas_link_ext_coords`, `build_mixture_link_ext_coords`) form
+    /// The builder of the link parameters (`build_link_ext_coords`) forms
     /// `g_j = −X_tᵀ·du/dθ_j` and `B_j = X_tᵀ·diag(dW/dθ_j)·X_t` from
     /// `pirls_result.x_transformed`, i.e. in the transformed basis.  When
     /// PIRLS is in `TransformedQs` with no active constraints,
@@ -3664,7 +3625,6 @@ mod ift_warm_start_tests {
             nullity,
             local: local.into_shared(),
             positive_eigenvalues,
-            op: None,
         }
     }
 

@@ -43,6 +43,9 @@
 
 #![warn(missing_docs)]
 
+mod model;
+pub use model::Model;
+
 /// Joint latent event histories, reference populations, and forecasting.
 pub use gam_event_history as event_history;
 
@@ -186,17 +189,11 @@ pub use terms::{basis, construction, term_builder};
 pub mod smooth {
     pub use crate::terms::smooth::*;
     pub use gam_models::fit_orchestration::drivers::{
-        CurvatureInference, FittedTermCollectionWithSpec, SmoothLrCorrection, SmoothLrPValue,
-        SmoothLrProfiledScale, SmoothLrReferenceDf, SmoothLrReferenceSource, SmoothLrSelection,
-        SmoothLrSelectionDecline, SmoothLrUnavailable, SmoothTermLrInference, SmoothTermLrReport,
-        SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
+        CurvatureInference, FittedTermCollectionWithSpec, SpatialLengthScaleOptimizationTiming,
         build_term_collection_designs_and_freeze_joint, build_term_collection_designs_joint,
         curvature_inference_forspec, fit_term_collection_forspec,
-        fit_term_collection_with_coefficient_groups,
-        fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
-        fit_term_collection_with_penalty_block_gamma_priors,
-        fit_term_collectionwith_spatial_length_scale_optimization, get_constant_curvature_kappa,
-        smooth_term_lr_inference_forspec, smooth_term_lr_unavailable_forspec,
+        fit_term_collectionwith_spatial_length_scale_optimization,
+        get_constant_curvature_kappa,
     };
 }
 
@@ -207,6 +204,6 @@ pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
     FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
     StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
-    SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
-    materialize, residual_cascade_fast_path, residual_cascade_structural_signature, resolve_family,
+    SurvivalTransformationFitResult, WorkflowError, materialize, residual_cascade_fast_path,
+    residual_cascade_structural_signature, resolve_family,
 };

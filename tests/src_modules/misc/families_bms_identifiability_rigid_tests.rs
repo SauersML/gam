@@ -33,28 +33,6 @@ fn rigid_test_design_hyper_layout(
     .expect("rigid BMS test design-hyper layout")
 }
 
-/// A layout that also declares the sigma auxiliary FAMILY axis.
-///
-/// `CustomFamilyHyperLayout` orders its coordinates design-axes-first, and
-/// `is_sigma_aux` recognizes the sigma channel by `family_axis(idx) == Some(0)`.
-/// A layout built with no family axes therefore has no sigma coordinate at all:
-/// every global index resolves to `DesignPenalty`, `is_sigma_aux` is false
-/// everywhere, and a workspace asked for the sigma terms silently routes to a
-/// design-psi axis instead. Tests that exercise the sigma path need this layout,
-/// and its sigma coordinate is the global index returned alongside it.
-fn rigid_test_sigma_aux_hyper_layout(
-    derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-) -> (crate::custom_family::CustomFamilyHyperLayout, usize) {
-    let design_axis_count: usize = derivative_blocks.iter().map(Vec::len).sum();
-    let layout = crate::custom_family::CustomFamilyHyperLayout::new(
-        derivative_blocks.to_vec(),
-        vec![0],
-        Array1::zeros(design_axis_count + 1),
-    )
-    .expect("rigid BMS test sigma-aux hyper layout");
-    (layout, design_axis_count)
-}
-
 #[inline]
 fn bernoulli_marginal_slope_probit_link() -> InverseLink {
     InverseLink::Standard(StandardLink::Probit)
@@ -119,8 +97,6 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         score_warp: None,
         link_dev: None,
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
-        cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
         intercept_warm_starts: None,
         outer_start_levels: None,
     }
@@ -491,13 +467,44 @@ fn flex_hessian_matvec_matches_dense_hessian() {
     let (family, states, cache, direction) = flex_hessian_matvec_fixture(96)
         .expect("flex Hv fixture");
     let dense = family
-        .exact_newton_joint_hessian_dense_from_cache(&states, &cache)
-        .expect("dense Hessian");
+        .flex_joint_gradient_hessian(&states, &cache)
+        .expect("dense Hessian")
+        .hessian;
     let from_matvec = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &cache)
+        .joint_hessian_product(&direction, &states, &cache)
         .expect("parallel chunked Hv");
     let from_dense = dense.dot(&direction);
     assert_allclose_relative(&from_matvec, &from_dense, 1.0e-13);
+}
+
+#[test]
+fn row_thirds_match_the_single_direction_contractions() {
+    let (family, states, cache, direction_a) = flex_hessian_matvec_fixture(24)
+        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex third fixture", e));
+    let direction_b = Array1::from_iter((0..cache.slices.total).map(|j| {
+        let x = j as f64 + 0.5;
+        0.02 * (0.7 * x).sin() - 0.015 * (0.31 * x).cos()
+    }));
+    for row in 0..6 {
+        let row_dirs = [&direction_a, &direction_b].map(|direction| {
+            family
+                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, direction)
+                .expect("row direction")
+        });
+        let many = family
+            .row_thirds(row, &states, &cache, &row_dirs)
+            .expect("many-direction third contraction");
+        for (contracted, row_dir) in many.iter().zip(&row_dirs) {
+            let single = family
+                .row_thirds(row, &states, &cache, std::slice::from_ref(row_dir))
+                .expect("single-direction third contraction")
+                .remove(0);
+            for (&many, &single) in contracted.iter().zip(&single) {
+                let rel = (single - many).abs() / single.abs().max(many.abs()).max(1.0);
+                assert!(rel <= 1.0e-12, "row {row}: many={many:.17e} single={single:.17e}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -677,7 +684,7 @@ fn bernoulli_margslope_flex_ll_early_exit_is_exact_or_provably_rejected() {
 }
 
 #[test]
-fn row_primary_fourth_contracted_rejects_bad_direction_lengths() {
+fn row_fourths_reject_bad_direction_lengths() {
     let family = test_family_with_zero_primary_designs(array![1.0], array![1.0], array![0.25]);
     let block_states = vec![
         ParameterBlockState {
@@ -693,20 +700,13 @@ fn row_primary_fourth_contracted_rejects_bad_direction_lengths() {
         .build_exact_eval_cache(&block_states)
         .expect("exact eval cache");
     let row_ctx = family
-        .build_row_exact_context(0, &block_states, None)
+        .build_row_exact_context(0, &block_states)
         .expect("row context");
     let bad_dir = array![1.0];
     let good_dir = array![0.0, 1.0];
 
     let err = family
-        .row_primary_fourth_contracted_ordered(
-            0,
-            &block_states,
-            &cache,
-            &row_ctx,
-            &bad_dir,
-            &good_dir,
-        )
+        .row_fourths(0, &block_states, &cache, &[(&bad_dir, &good_dir)])
         .expect_err("bad direction length should be rejected before indexing");
 
     assert!(
@@ -1365,9 +1365,6 @@ fn pair_distance(lhs: (f64, f64), rhs: (f64, f64)) -> f64 {
 /// per-row eta is simply the scalar block beta. No flex deviations are
 /// active, so `log_likelihood_only` takes the closed-form rigid path.
 fn make_rigid_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    // Pseudo-random labels and weights uncorrelated with row parity, so a
-    // half-data subsample over even rows is a representative subsample
-    // for the Horvitz-Thompson rescaling check below.
     let y: Array1<f64> =
         Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
     let weights: Array1<f64> =
@@ -1377,148 +1374,6 @@ fn make_rigid_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
     );
     let ones_col = Array2::from_shape_fn((n, 1), |_| 1.0);
     test_family_with_dense_designs(y, weights, z, ones_col.clone(), ones_col)
-}
-
-fn rigid_block_states(
-    family: &BernoulliMarginalSlopeFamily,
-    q: f64,
-    b: f64,
-) -> Vec<ParameterBlockState> {
-    let n = family.y.len();
-    vec![scalar_block_state(q, n), scalar_block_state(b, n)]
-}
-
-/// Checks how a sum over rows treats the outer row sample. `at` returns every
-/// channel of the result. A mask of all rows must give the unsampled value, and
-/// a half mask must give `n / m` times the plain sum over its rows. Returns the
-/// unsampled and the half-mask values.
-fn assert_row_mask_scales(
-    n: usize,
-    label: &str,
-    at: impl Fn(&BlockwiseFitOptions) -> Vec<f64>,
-) -> [Vec<f64>; 2] {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let masked = |mask: OuterScoreSubsample| {
-        let mut options = BlockwiseFitOptions::default();
-        options.outer_score_subsample = Some(Arc::new(mask));
-        at(&options)
-    };
-    let close = |mask: &str, got: &[f64], want: &[f64]| {
-        assert_eq!(got.len(), want.len(), "{label}, {mask}");
-        for (entry, (got, want)) in got.iter().zip(want).enumerate() {
-            assert!(
-                (got - want).abs() < 1e-12 * want.abs().max(1.0),
-                "{label}, {mask}, entry {entry}: {got} against {want}"
-            );
-        }
-    };
-    let unsampled = at(&BlockwiseFitOptions::default());
-    let every_row = OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 1);
-    close("every row", &masked(every_row), &unsampled);
-
-    let even: Vec<usize> = (0..n).step_by(2).collect();
-    let m = even.len();
-    let plain = masked(OuterScoreSubsample::with_uniform_weight(even.clone(), m, 0, 1.0));
-    let expected: Vec<f64> = plain.iter().map(|sum| sum * n as f64 / m as f64).collect();
-    let half = masked(OuterScoreSubsample::from_uniform_inclusion_mask(even, n, 2));
-    close("even rows", &half, &expected);
-    [unsampled, half]
-}
-
-/// The objective, score and dense Hessian channels as one vector.
-fn psi_channels(
-    objective: f64,
-    score: &Array1<f64>,
-    hessian: &Array2<f64>,
-    operator: Option<&Arc<dyn HyperOperator>>,
-) -> Vec<f64> {
-    let operator = operator.map(|operator| operator.to_dense()).unwrap_or_default();
-    std::iter::once(&objective)
-        .chain(score)
-        .chain(hessian)
-        .chain(&operator)
-        .copied()
-        .collect()
-}
-
-fn first_psi_channels(terms: ExactNewtonJointPsiTerms) -> Vec<f64> {
-    psi_channels(
-        terms.objective_psi,
-        &terms.score_psi,
-        &terms.hessian_psi,
-        terms.hessian_psi_operator.as_ref(),
-    )
-}
-
-fn second_psi_channels(terms: ExactNewtonJointPsiSecondOrderTerms) -> Vec<f64> {
-    psi_channels(
-        terms.objective_psi_psi,
-        &terms.score_psi_psi,
-        &terms.hessian_psi_psi,
-        terms.hessian_psi_psi_operator.as_ref(),
-    )
-}
-
-#[test]
-fn row_mask_scales_the_log_likelihood() {
-    let n = 200;
-    let family = make_rigid_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let [full, half] = assert_row_mask_scales(n, "log likelihood", |options| {
-        vec![
-            family
-                .log_likelihood_only_with_options(&states, options)
-                .expect("log likelihood"),
-        ]
-    });
-    assert!(
-        (half[0] - full[0]).abs() < 0.05 * full[0].abs().max(1.0),
-        "half the rows should estimate the whole sum: {half:?} against {full:?}"
-    );
-}
-
-#[test]
-fn row_mask_scales_every_sigma_derivative() {
-    let n = 200;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
-    assert_row_mask_scales(n, "first derivative", |options| {
-        first_psi_channels(
-            family
-                .sigma_exact_joint_psi_terms_with_options(&states, &specs, options)
-                .expect("sigma terms")
-                .expect("sigma terms present"),
-        )
-    });
-    assert_row_mask_scales(n, "second derivative", |options| {
-        second_psi_channels(
-            family
-                .sigma_exact_joint_psisecond_order_terms_with_options(&states, options)
-                .expect("second sigma terms")
-                .expect("second sigma terms present"),
-        )
-    });
-    assert_row_mask_scales(n, "Hessian drift", |options| {
-        family
-            .sigma_exact_joint_psihessian_directional_derivative_with_options(
-                &states,
-                &array![0.1, -0.2],
-                options,
-            )
-            .expect("sigma Hessian drift")
-            .expect("sigma Hessian drift present")
-            .into_iter()
-            .collect()
-    });
-}
-
-/// Same shape as `make_rigid_test_family` but with a non-zero
-/// gaussian_frailty_sd so the sigma-aware joint psi paths fire.
-fn make_sigma_aware_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let mut family = make_rigid_test_family(n);
-    family.gaussian_frailty_sd = Some(0.7);
-    family
 }
 
 /// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
@@ -1531,60 +1386,6 @@ fn rel_diff<D: ndarray::Dimension>(
         let gap = (a - b).abs() / b.abs().max(1.0);
         if gap.is_nan() || gap > max { gap } else { max }
     })
-}
-
-#[test]
-fn bernoulli_psi_workspace_with_options_threads_subsample_to_first_order() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
-    let empty = Array2::zeros((0, 0));
-    let derivative_blocks = vec![
-        Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative::new(None, empty.clone(), empty, None, None, None, None)],
-    ];
-    // The layout must declare the sigma family axis; `sigma_psi` is its global index.
-    let (hyper_layout, sigma_psi) = rigid_test_sigma_aux_hyper_layout(&derivative_blocks);
-    let through_workspace = |options: &BlockwiseFitOptions| {
-        first_psi_channels(
-            family
-                .exact_newton_joint_psi_workspace_with_options(
-                    &states,
-                    &specs,
-                    &hyper_layout,
-                    options,
-                )
-                .expect("workspace")
-                .expect("workspace present")
-                .first_order_terms(sigma_psi)
-                .expect("first order terms")
-                .expect("first order terms present"),
-        )
-    };
-    let mut half = BlockwiseFitOptions::default();
-    half.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-        (0..n).step_by(2).collect(),
-        n,
-        0xBEEF_CAFE,
-    )));
-    let direct = first_psi_channels(
-        family
-            .sigma_exact_joint_psi_terms_with_options(&states, &specs, &half)
-            .expect("direct sigma terms")
-            .expect("direct sigma terms present"),
-    );
-    // Both take the same masked rows and weights, so they agree bit for bit.
-    assert_eq!(through_workspace(&half), direct);
-    let full = through_workspace(&BlockwiseFitOptions::default());
-    assert!(
-        (full[0] - direct[0]).abs() > 1e-9,
-        "the row mask did not reach the workspace: {} {}",
-        full[0],
-        direct[0]
-    );
 }
 
 fn build_test_link_deviation_block_from_seed(
@@ -1756,7 +1557,7 @@ fn link_dev_without_score_warp_exposes_structural_derivative_lower_bounds() {
         .build_exact_eval_cache(&block_states)
         .expect("eval cache");
     let row_ctx = family
-        .build_row_exact_context(0, &block_states, None)
+        .build_row_exact_context(0, &block_states)
         .expect("row context");
     let (nll, grad, hess) = family
         .compute_row_primary_gradient_hessian(0, &block_states, &primary, &row_ctx)
@@ -1864,13 +1665,9 @@ fn zero_deviation_intercept_fast_path_matches_denested_calibration() {
         "denested derivative {f_a_rigid} != analytic {analytic_deriv}"
     );
 
-    let (a_fast, deriv_fast, fast_path) = family
-        .solve_row_intercept_base(0, marginal_eta, slope, Some(&beta_h), Some(&beta_w), None)
+    let (a_fast, deriv_fast) = family
+        .solve_row_intercept_base(0, marginal_eta, slope, Some(&beta_h), Some(&beta_w))
         .expect("zero-deviation solve");
-    assert!(
-        fast_path,
-        "zero coefficients should take analytic fast path"
-    );
     assert_eq!(a_fast, rigid_a);
     assert_eq!(deriv_fast, analytic_deriv);
 }
@@ -2636,9 +2433,17 @@ fn observed_denested_partials_include_third_a_derivative_for_piecewise_cubic_lin
     let a = 0.35;
     let b = 0.6;
     let row = 1usize;
-    let obs = family
-        .observed_denested_cell_partials(row, a, b, None, Some(&beta_w))
-        .expect("observed denested partials");
+    let obs = shared_observed_denested_cell_partials(
+        z[row],
+        a,
+        b,
+        None,
+        None,
+        family.link_dev.as_ref(),
+        Some(&beta_w),
+        family.probit_frailty_scale(),
+    )
+    .expect("observed denested partials");
     let u_obs = a + b * z[row];
     let link_span = link_prepared
         .runtime
@@ -2993,7 +2798,7 @@ fn rigid_fast_path_matches_the_exact_row_derivatives() {
         .build_exact_eval_cache(&states)
         .expect("rigid exact eval cache");
     let context = family
-        .build_row_exact_context(0, &states, None)
+        .build_row_exact_context(0, &states)
         .expect("rigid row context");
     let (_, gradient, hessian) = family
         .compute_row_primary_gradient_hessian(0, &states, &cache.primary, &context)
@@ -3007,10 +2812,7 @@ fn rigid_fast_path_matches_the_exact_row_derivatives() {
         else {
             panic!("block {block} should be exact Newton with a dense Hessian");
         };
-        let expected =
-            BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-                gradient[block],
-            );
+        let expected = -gradient[block];
         assert!((score[0] - expected).abs() < 1e-10, "block {block}: {score} {expected}");
         assert!(
             (curvature[[0, 0]] - hessian[[block, block]]).abs() < 1e-10,
@@ -3031,7 +2833,7 @@ fn flex_row_hessian_is_finite_and_symmetric_in_every_layout() {
         assert_eq!(primary.total, 2 + deviations, "{label}");
         for row in 0..family.z.len() {
             let context = family
-                .build_row_exact_context(row, &states, None)
+                .build_row_exact_context(row, &states)
                 .expect("row context");
             let (_, gradient, hessian) = family
                 .compute_row_primary_gradient_hessian(row, &states, &primary, &context)
@@ -3117,21 +2919,20 @@ fn flex_contractions_are_symmetric_and_multilinear_in_every_layout() {
         );
         let mut largest = (0.0_f64, 0.0_f64);
         for row in 0..family.z.len() {
-            let context = family
-                .build_row_exact_context(row, &states, None)
-                .expect("row context");
             let (third, fourth) = assert_contractions_are_multilinear(
                 &format!("{label}, row {row}"),
                 &along,
                 |u| {
                     family
-                        .row_primary_third_contracted(row, &states, &cache, &context, u)
+                        .row_thirds(row, &states, &cache, std::slice::from_ref(u))
                         .expect("row third derivative")
+                        .remove(0)
                 },
                 |u, v| {
                     family
-                        .row_primary_fourth_contracted(row, &states, &cache, &context, u, v)
+                        .row_fourths(row, &states, &cache, &[(u, v)])
                         .expect("row fourth derivative")
+                        .remove(0)
                 },
             );
             largest = (largest.0.max(third), largest.1.max(fourth));
@@ -4236,10 +4037,9 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
         scalar_block_state(0.25, z.len()),
         scalar_block_state(0.6, z.len()),
     ];
-    let specs = vec![dummy_blockspec(1, z.len()), dummy_blockspec(1, z.len())];
 
     let terms = family
-        .sigma_exact_joint_psi_terms(&block_states, &specs)
+        .sigma_exact_joint_psi_terms(&block_states)
         .expect("analytic sigma psi terms")
         .expect("sigma terms present");
     assert!(terms.objective_psi.is_finite());
@@ -4307,79 +4107,4 @@ fn block_psi_test_block_states(
             eta: design.to_dense().dot(&array![beta]),
         })
         .to_vec()
-}
-
-/// One hyperparameter that moves the marginal design and one that moves the
-/// slope design.
-fn block_psi_test_dual_derivative_blocks(n: usize) -> Vec<Vec<CustomFamilyBlockPsiDerivative>> {
-    let moving = |low: f64, width: f64, step: usize, shift: usize| {
-        let design = Array2::from_shape_fn((n, 1), |(i, _)| {
-            low + width * ((i * step + shift) % n) as f64 / n as f64
-        });
-        let penalty = Array2::zeros((1, 1));
-        vec![CustomFamilyBlockPsiDerivative::new(None, design, penalty, None, None, None, None)]
-    };
-    vec![moving(0.4, 0.3, 41, 13), moving(0.2, 0.5, 43, 17)]
-}
-
-#[test]
-fn row_mask_scales_every_design_derivative() {
-    let n = 200;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let designs = block_psi_test_dual_derivative_blocks(n);
-    let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
-    let direction = array![0.05, -0.04];
-    assert_eq!(cache.slices.total, direction.len());
-    assert_row_mask_scales(n, "first derivative", |options| {
-        first_psi_channels(
-            family
-                .exact_newton_joint_psi_terms_from_cache_with_options(
-                    &states, &designs, 0, &cache, options,
-                )
-                .expect("design terms")
-                .expect("design terms present"),
-        )
-    });
-    assert_row_mask_scales(n, "second derivative", |options| {
-        second_psi_channels(
-            family
-                .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
-                    &states, &designs, 0, 1, &cache, options,
-                )
-                .expect("second design terms")
-                .expect("second design terms present"),
-        )
-    });
-    assert_row_mask_scales(n, "Hessian drift", |options| {
-        family
-            .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
-                &states, &designs, 0, &direction, &cache, options,
-            )
-            .expect("Hessian drift")
-            .expect("Hessian drift present")
-            .into_iter()
-            .collect()
-    });
-    assert_row_mask_scales(n, "Hessian drift operator", |options| {
-        family
-            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-                &states, &designs, 0, &direction, &cache, options,
-            )
-            .expect("Hessian drift operator")
-            .expect("Hessian drift operator present")
-            .to_dense()
-            .into_iter()
-            .collect()
-    });
-    assert_row_mask_scales(n, "joint Hessian derivative", |options| {
-        family
-            .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
-                &states, &direction, &cache, options,
-            )
-            .expect("joint Hessian derivative")
-            .expect("joint Hessian derivative present")
-            .into_iter()
-            .collect()
-    });
 }
