@@ -110,7 +110,11 @@ pub fn set_measure_jet_psi_dials(
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("measure-jet ψ write-back: term index {term_idx} out of range");
     };
-    set_single_term_measure_jet_psi_dials(term, psi)
+    let moved = set_single_term_measure_jet_psi_dials(term, psi)?;
+    if moved {
+        spec.basis_moved(term_idx);
+    }
+    Ok(moved)
 }
 
 /// Write trial values into a measure-jet term. Returns whether anything moved. Everything
@@ -142,9 +146,6 @@ pub fn set_single_term_measure_jet_psi_dials(
             crate::bail_invalid_estim!("measure-jet ψ write-back produced {name} = {next}");
         }
         moved |= std::mem::replace(field, next) != next;
-    }
-    if moved {
-        term.basis_moved();
     }
     Ok(moved)
 }

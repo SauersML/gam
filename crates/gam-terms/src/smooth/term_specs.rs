@@ -458,16 +458,6 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
-impl SmoothTermSpec {
-    /// To be called after a change to the smooth's own basis parameters: a frozen `R` has to
-    /// follow the design (see [`ParametricResidualizationChart::correction_is_stale`]).
-    pub fn basis_moved(&mut self) {
-        if let Some(chart) = &mut self.frozen_parametric_residualization {
-            chart.correction_is_stale = true;
-        }
-    }
-}
-
 /// How a smooth's block is kept orthogonal to `C`, the columns other terms carry: it is
 /// `X·T − C·R`, with `X` the smooth's own build.
 ///
@@ -487,10 +477,11 @@ pub struct ParametricResidualizationChart {
     pub coefficient_transform: Array2<f64>,
     /// `R`, `q × k`.
     pub correction: Array2<f64>,
-    /// Set when a search moved the smooth's own basis parameters on a frozen spec. `C` and `T`
-    /// do not depend on them, but `R` is a function of the design: the old one leaves a block
-    /// orthogonal to nothing (#2747, #3171). A stale `R` is derived again on the rows being
-    /// built, which are the training rows whenever a search moved something. Never saved.
+    /// Set when a search moved, on a frozen spec, the basis parameters of the smooth or of one
+    /// whose columns are in `C` ([`TermCollectionSpec::basis_moved`]). `T` stays, but `R` is a
+    /// function of both designs: the old one leaves a block orthogonal to nothing (#2747,
+    /// #3171). A stale `R` is derived again on the rows being built, which are the training
+    /// rows whenever a search moved something. Never saved.
     #[serde(skip)]
     pub correction_is_stale: bool,
 }
@@ -1181,6 +1172,26 @@ fn validate_frozen_measure_jet(spec: &MeasureJetBasisSpec) -> Result<(), String>
 }
 
 impl TermCollectionSpec {
+    /// To be called after a change to the basis parameters of a smooth. The frozen `R` of the
+    /// smooth has to follow its design, and so has that of every smooth that gave up columns to
+    /// it, directly or through another one
+    /// (see [`ParametricResidualizationChart::correction_is_stale`]).
+    pub fn basis_moved(&mut self, term_idx: usize) {
+        let mut moved = vec![term_idx];
+        while let Some(owner) = moved.pop() {
+            for (index, smooth) in self.smooth_terms.iter_mut().enumerate() {
+                let Some(chart) = &mut smooth.frozen_parametric_residualization else {
+                    continue;
+                };
+                if index == owner {
+                    chart.correction_is_stale = true;
+                } else if !chart.correction_is_stale && chart.owner_terms.contains(&owner) {
+                    moved.push(index);
+                }
+            }
+        }
+    }
+
     /// Whether any linear term carries the bounded coefficient geometry (an
     /// exact interval transform), which routes the fit through the latent
     /// bounded-coefficient path and disables the closed forms that assume an
@@ -2606,13 +2617,12 @@ pub fn set_spatial_length_scale(
     term_idx: usize,
     length_scale: f64,
 ) -> Result<(), EstimationError> {
-    let moved = get_spatial_length_scale(spec, term_idx) != Some(length_scale);
+    if get_spatial_length_scale(spec, term_idx) != Some(length_scale) {
+        spec.basis_moved(term_idx);
+    }
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
-    if moved {
-        term.basis_moved();
-    }
     match &mut term.basis {
         SmoothBasisSpec::ThinPlate { spec, .. } => {
             spec.length_scale = length_scale;
@@ -2917,7 +2927,11 @@ pub fn set_constant_curvature_kappa(
             "constant-curvature κ write-back: term index {term_idx} out of range"
         );
     };
-    set_single_term_constant_curvature_kappa(term, psi)
+    let moved = set_single_term_constant_curvature_kappa(term, psi)?;
+    if moved {
+        spec.basis_moved(term_idx);
+    }
+    Ok(moved)
 }
 
 /// Single-term κ write-back: the shared validate+apply core, also used directly
@@ -2945,12 +2959,7 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    let moved = cc.kappa != next_kappa;
-    if moved {
-        cc.kappa = next_kappa;
-        term.basis_moved();
-    }
-    Ok(moved)
+    Ok(std::mem::replace(&mut cc.kappa, next_kappa) != next_kappa)
 }
 
 pub(crate) fn spatial_identifiability_policy(
@@ -3307,17 +3316,12 @@ pub fn set_spatial_aniso_log_scales(
             "spatial aniso_log_scales contrast {bad} has no representable metric weight exp(2ψ)"
         );
     }
+    if get_spatial_aniso_log_scales(spec, term_idx).as_ref() != Some(&eta) {
+        spec.basis_moved(term_idx);
+    }
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial aniso_log_scales term index {term_idx} out of range");
     };
-    let current = match &term.basis {
-        SmoothBasisSpec::Matern { spec, .. } => spec.aniso_log_scales.as_ref(),
-        SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.as_ref(),
-        _ => None,
-    };
-    if current != Some(&eta) {
-        term.basis_moved();
-    }
     match &mut term.basis {
         SmoothBasisSpec::Matern { spec, .. } => {
             spec.aniso_log_scales = Some(eta);

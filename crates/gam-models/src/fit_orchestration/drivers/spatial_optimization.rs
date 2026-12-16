@@ -7206,8 +7206,8 @@ fn spatial_kappa_incumbent(
             // reason the free-κ arm leaves it alone: a realized value frozen
             // into the spec must not be mistaken for a pin on a later fit.
             cc.length_scale = length_scale_hat;
-            term.basis_moved();
         }
+        resolvedspec.basis_moved(term_idx);
     }
     for term_idx in free_curvature_terms {
         let psi_hat = constant_curvature_kappa_profile_optimum(
@@ -7225,8 +7225,8 @@ fn spatial_kappa_incumbent(
             // realized value frozen into the spec must not be mistaken for a
             // pin on a later fit of the same spec.
             cc.length_scale = psi_hat.length_scale;
-            term.basis_moved();
         }
+        resolvedspec.basis_moved(term_idx);
     }
 
     let baseline_options = superseded_fit_options(options);
