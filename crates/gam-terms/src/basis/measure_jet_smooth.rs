@@ -1215,26 +1215,22 @@ fn representer_section_log_length_jets(
     // whether or not any direction was dropped: the graph chart reads their
     // OFF-diagonal kept/dropped block, and the column scales below read their
     // DIAGONAL, which moves at every range.
-    let evaluation = k_cc.dot(&section);
-    let evaluation_first = dk_cc.dot(&section) + k_cc.dot(&null_first);
+    //
+    // `E` is rotated before it is squared. Both readers divide by `σ_k²`, and a kept
+    // `σ_k` may sit at the retention bar; a product formed first carries
+    // `ε·‖E‖²` into every entry, which is many times that `σ_k²`.
+    let basis = &chart.right;
+    let evaluation = k_cc.dot(&section).dot(basis);
+    let evaluation_first = (dk_cc.dot(&section) + k_cc.dot(&null_first)).dot(basis);
     let evaluation_second =
-        d2k_cc.dot(&section) + dk_cc.dot(&null_first) * 2.0 + k_cc.dot(&null_second);
+        (d2k_cc.dot(&section) + dk_cc.dot(&null_first) * 2.0 + k_cc.dot(&null_second)).dot(basis);
     let symmetric_product = |left: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
         let half = left.t().dot(right);
         &half + &half.t()
     };
-    let basis = &chart.right;
-    let gram_first = basis
-        .t()
-        .dot(&symmetric_product(&evaluation_first, &evaluation))
-        .dot(basis);
-    let gram_second = basis
-        .t()
-        .dot(
-            &(symmetric_product(&evaluation_second, &evaluation)
-                + evaluation_first.t().dot(&evaluation_first) * 2.0),
-        )
-        .dot(basis);
+    let gram_first = symmetric_product(&evaluation_first, &evaluation);
+    let gram_second = symmetric_product(&evaluation_second, &evaluation)
+        + evaluation_first.t().dot(&evaluation_first) * 2.0;
     let (rotation_first, rotation_second) = if dropped.is_empty() {
         (
             Array2::<f64>::zeros((width, kept.len())),
