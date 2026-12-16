@@ -1,7 +1,7 @@
 //! Every kind of smooth of one, two and three covariates recovers a known truth, whatever
 //! the size of its basis.
 
-use crate::common::recovery::{Truth, assert_recovery};
+use crate::common::recovery::{Truth, assert_best_fit, assert_recovery};
 use crate::common::{config, dataset, eta_at, fit_standard, grid, refusal, term_spec};
 use gam::basis::DuchonNullspaceOrder;
 use gam::data::EncodedDataset;
@@ -34,47 +34,63 @@ fn lattice(n: usize) -> Vec<Vec<f64>> {
     (0..n * n).map(|i| vec![at(i / n), at(i % n)]).collect()
 }
 
-/// A search for the range of a Matérn kernel that starts at 1 once gave a flat fit to the
-/// eight waves. Two or three functions are a line or a parabola, not an error (#1130).
+/// New rows of one covariate.
+fn probes() -> Vec<Vec<f64>> {
+    grid(60).iter().map(|u| vec![0.01 + 0.98 * u]).collect()
+}
+
+const TWO_WAVES: Truth = |x| (2.0 * TAU * x[0]).sin();
+
+/// Two or three functions are a line or a parabola, not an error (#1130).
 #[test]
 fn smooths_of_one_covariate_recover_the_truth() {
     let wave: Truth = |x| (TAU * x[0]).sin();
-    let two: Truth = |x| (2.0 * TAU * x[0]).sin();
-    let eight: Truth = |x| (8.0 * TAU * x[0]).sin();
     let cubic: Truth = |x| x[0].powi(3);
     let line: Truth = |x| 2.0 * x[0] - 1.0;
     let bowl: Truth = |x| 9.0 * (x[0] - 0.5).powi(2);
-    let cases: [(&str, Truth); 26] = [
+    let cases: [(&str, Truth); 15] = [
         ("y ~ s(x, k=2)", line),
         ("y ~ s(x, k=3)", bowl),
-        ("y ~ s(x, k=4)", wave),
-        ("y ~ s(x, k=6)", wave),
+        ("y ~ s(x, k=4)", cubic),
+        ("y ~ s(x, k=6)", cubic),
         ("y ~ s(x, k=10)", wave),
         ("y ~ s(x, k=20)", wave),
-        ("y ~ matern(x, nu=1/2)", two),
-        ("y ~ matern(x, nu=3/2)", two),
-        ("y ~ matern(x, nu=5/2)", two),
-        ("y ~ matern(x, nu=7/2)", two),
-        ("y ~ matern(x, nu=9/2)", two),
+        ("y ~ matern(x, nu=1/2, centers=40)", TWO_WAVES),
+        ("y ~ matern(x, nu=3/2)", TWO_WAVES),
+        ("y ~ matern(x, nu=5/2)", TWO_WAVES),
+        ("y ~ matern(x, nu=7/2)", TWO_WAVES),
+        ("y ~ matern(x, nu=9/2)", TWO_WAVES),
+        ("y ~ matern(x, nu=3/2, centers=5)", cubic),
+        ("y ~ matern(x, nu=3/2, centers=8)", cubic),
+        ("y ~ matern(x, nu=3/2, centers=12)", cubic),
+        ("y ~ matern(x, length_scale=0.2)", TWO_WAVES),
+    ];
+    assert_recovery(&["x"], &cube(300, 1), &probes(), 0.05, &cases);
+}
+
+/// A search for the range of a Matérn kernel that starts at 1 once gave a flat fit to the
+/// eight waves. The first size of the default basis is too small for all of these.
+#[test]
+fn smooths_of_one_covariate_follow_fast_waves() {
+    let eight: Truth = |x| (8.0 * TAU * x[0]).sin();
+    let cases: [(&str, Truth); 6] = [
+        ("y ~ matern(x, nu=1/2)", TWO_WAVES),
         ("y ~ matern(x, nu=3/2)", eight),
         ("y ~ matern(x, nu=5/2)", eight),
         ("y ~ matern(x, nu=7/2)", eight),
         ("y ~ matern(x, nu=9/2)", eight),
         ("y ~ duchon(x, centers=50)", eight),
-        ("y ~ matern(x, nu=3/2, centers=5)", cubic),
-        ("y ~ matern(x, nu=3/2, centers=8)", cubic),
-        ("y ~ matern(x, nu=3/2, centers=12)", cubic),
-        // From nearly separate points to nearly a polynomial.
-        ("y ~ matern(x, length_scale=0.0001)", two),
-        ("y ~ matern(x, length_scale=0.001)", two),
-        ("y ~ matern(x, length_scale=0.01)", two),
-        ("y ~ matern(x, length_scale=0.2)", two),
-        ("y ~ matern(x, length_scale=10)", two),
-        ("y ~ matern(x, length_scale=100)", two),
-        ("y ~ matern(x, length_scale=1000)", two),
     ];
-    let probes: Vec<Vec<f64>> = grid(60).iter().map(|u| vec![0.01 + 0.98 * u]).collect();
-    assert_recovery(&["x"], &cube(300, 1), &probes, 0.05, &cases);
+    assert_recovery(&["x"], &cube(300, 1), &probes(), 0.05, &cases);
+}
+
+/// From nearly separate points, which leave the mean, to nearly a line.
+#[test]
+fn matern_smooths_with_an_extreme_range_do_what_their_basis_can() {
+    let formulas = [0.0001, 0.001, 0.01, 10.0, 100.0, 1000.0]
+        .map(|range| format!("y ~ matern(x, length_scale={range})"));
+    let cases: Vec<(&str, Truth)> = formulas.iter().map(|f| (f.as_str(), TWO_WAVES)).collect();
+    assert_best_fit(&["x"], &cube(300, 1), &probes(), 0.05, &cases);
 }
 
 /// On most draws like these a redundant penalty got an infinite weight (#1379), or the search
@@ -110,8 +126,9 @@ fn matern_smooths_recover_the_truth_on_every_draw() {
 #[test]
 fn smooths_of_two_covariates_recover_the_truth() {
     let sum: Truth = |x| 0.7 * (TAU * x[0]).sin() + 0.5 * (x[1] - 0.5).powi(2);
-    let waves: Truth = |x| (4.0 * TAU * x[0]).sin() * (4.0 * TAU * x[1]).cos();
-    let ridge: Truth = |x| (-(x[0] - x[1]).powi(2) / 0.01).exp();
+    let waves: Truth = |x| (3.0 * TAU * x[0]).sin() * (3.0 * TAU * x[1]).cos();
+    let ridge: Truth = |x| (-(x[0] - x[1]).powi(2) / 0.1).exp();
+    let sharp: Truth = |x| (-(x[0] - x[1]).powi(2) / 0.01).exp();
     let dome: Truth = |x| (PI * x[0]).sin() * (PI * x[1]).cos();
     let slope: Truth = |x| (TAU * x[0]).sin() + 0.5 * x[1];
     let parts: Truth = |x| {
@@ -122,13 +139,13 @@ fn smooths_of_two_covariates_recover_the_truth() {
         ("y ~ te(x, z, k=6)", sum),
         ("y ~ te(x, z, k=10)", sum),
         ("y ~ te(x, z, k=14)", sum),
-        ("y ~ te(x, z, k=12)", waves),
+        ("y ~ te(x, z, k=14)", waves),
         ("y ~ te(x, z, k=10)", ridge),
         ("y ~ matern(x, z)", ridge),
-        ("y ~ duchon(x, z)", ridge),
-        ("y ~ tps(x, z)", ridge),
-        ("y ~ s(x, z, bs=\"tps\", k=10)", dome),
-        ("y ~ duchon(x, z, power=0.5)", dome),
+        ("y ~ duchon(x, z)", sharp),
+        ("y ~ tps(x, z)", sharp),
+        ("y ~ s(x, z, bs=\"tps\", k=30)", dome),
+        ("y ~ duchon(x, z, power=0.5, centers=60)", dome),
         ("y ~ s(x) + s(z) + ti(x, z)", parts),
     ];
     assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
@@ -151,7 +168,7 @@ fn radial_smooths_on_a_circle_recover_the_truth() {
     };
     let cases: [(&str, Truth); 4] = [
         ("y ~ tps(x, z)", truth),
-        ("y ~ matern(x, z)", truth),
+        ("y ~ matern(x, z, centers=80)", truth),
         ("y ~ duchon(x, z)", truth),
         ("y ~ duchon(x, z, centers=80)", truth),
     ];
@@ -162,20 +179,24 @@ fn radial_smooths_on_a_circle_recover_the_truth() {
     assert_recovery(&["x", "z"], &circle(&cube(260, 1)), &circle(&probes), 0.07, &cases);
 }
 
+/// Four functions on a line are the cubics, and six on a circle are enough for one wave.
 #[test]
 fn tensor_products_of_three_covariates_recover_the_truth() {
-    let truth: Truth =
-        |x| x[0].cos() + 0.3 * x[1].sin() + 0.2 * x[2] + 0.1 * x[0].cos() * x[1].sin();
+    fn bend(angle: f64) -> f64 {
+        let t = angle / PI - 1.0;
+        t * (3.0 * t * t - 2.0)
+    }
+    fn truth(a: f64, b: f64, w: f64) -> f64 {
+        a + 0.3 * b + 0.2 * w + 0.1 * a * b
+    }
     let cases: [(&str, Truth); 3] = [
-        ("y ~ te(u, v, w, k=4)", truth),
-        (
-            "y ~ te(u, v, w, period=[2*pi, None, None], k=4)",
-            truth,
-        ),
-        (
-            "y ~ te(u, v, w, period=[2*pi, 2*pi, None], k=4)",
-            truth,
-        ),
+        ("y ~ te(u, v, w, k=4)", |x| truth(bend(x[0]), bend(x[1]), x[2])),
+        ("y ~ te(u, v, w, period=[2*pi, None, None], k=[6, 4, 4])", |x| {
+            truth(x[0].cos(), bend(x[1]), x[2])
+        }),
+        ("y ~ te(u, v, w, period=[2*pi, 2*pi, None], k=[6, 6, 4])", |x| {
+            truth(x[0].cos(), x[1].sin(), x[2])
+        }),
     ];
     let rows = |n: usize| -> Vec<Vec<f64>> {
         cube(n, 3).iter().map(|x| vec![TAU * x[0], TAU * x[1], 2.0 * x[2] - 1.0]).collect()

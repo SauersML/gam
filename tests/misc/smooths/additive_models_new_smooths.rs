@@ -11,8 +11,13 @@ fn sums_of_smooths_recover_the_truth() {
     let mut row = || {
         vec![rng.unit(), TAU * rng.unit(), 160.0 * rng.unit() - 80.0, 358.0 * rng.unit() - 179.0]
     };
-    let train: Vec<Vec<f64>> = (0..800).map(|_| row()).collect();
+    let mut train: Vec<Vec<f64>> = (0..800).map(|_| row()).collect();
     let probes: Vec<Vec<f64>> = (0..50).map(|_| row()).collect();
+    // The smooth on the circle has mean zero over the rows. Without an intercept the wave in
+    // the truth needs that too, so its angles are even.
+    for (i, row) in train.iter_mut().enumerate() {
+        row[1] = TAU * i as f64 / 800.0;
+    }
     // The part in `x` has value zero and slope zero at both ends, as an anchor asks.
     let line: Truth = |p| 8.0 * (p[0] * (1.0 - p[0])).powi(2) + 0.2 * p[2].to_radians().sin();
     let turn: Truth = |p| 0.5 + 0.4 * p[1].cos() + 0.2 * p[2].to_radians().sin();

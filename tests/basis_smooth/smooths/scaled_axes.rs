@@ -107,7 +107,8 @@ fn a_scale_without_a_kernel_does_not_end_the_search() {
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
     let mean = y.iter().sum::<f64>() / 500.0;
     let total: f64 = y.iter().map(|y| (y - mean).powi(2)).sum();
-    for term in ["duchon(x, z, centers=15)", "duchon(x, z, centers=15, power=1, length_scale=1)"] {
+    for options in ["", ", power=1, length_scale=auto"] {
+        let term = &format!("duchon(x, z, centers=15{options})");
         let fit = fit_scaled(term, &data, "gaussian");
         let values = eta_at(&fit, 3, &[(0, &x), (1, &z)]);
         let left: f64 = values.iter().zip(&y).map(|(value, y)| (value - y).powi(2)).sum();

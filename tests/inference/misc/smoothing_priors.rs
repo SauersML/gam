@@ -84,7 +84,7 @@ fn a_prior_reaches_every_kind_of_smooth_2463() {
         "s(x, k=24, double_penalty=false)",
         "s(x)",
         "s(x, bs=\"cr\")",
-        "tps(x)",
+        "tps(x, z)",
         "duchon(x, centers=20)",
         "matern(x, centers=20)",
         "te(x, z)",
@@ -194,13 +194,17 @@ fn the_posterior_of_the_smoothing_parameters_comes_on_request_only() {
         ("y ~ s(x)", &curve, false),
         ("y ~ duchon(x, z, centers=10, scale_dims=true)", &answers, true),
     ] {
-        let plain = fit_standard(formula, data, &config("gaussian")).fit;
+        let usual = fit_standard(formula, data, &config("gaussian")).fit;
+        let unasked = |options: &mut FitOptions| assert!(options.skip_rho_posterior_inference);
+        let plain = fit_with(formula, data, unasked).fit;
         let [asked, again] = [(); 2].map(|()| {
             fit_with(formula, data, |options| options.skip_rho_posterior_inference = false).fit
         });
         let none = RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
-        assert_eq!(plain.artifacts.rho_posterior, none);
-        assert!(plain.artifacts.rho_posterior_escalation.is_none());
+        for fit in [&usual, &plain] {
+            assert_eq!(fit.artifacts.rho_posterior, none);
+            assert!(fit.artifacts.rho_posterior_escalation.is_none());
+        }
 
         let RhoPosteriorOutcome::Assessed(found) = &asked.artifacts.rho_posterior else {
             panic!("no posterior: {:?}", asked.artifacts.rho_posterior);

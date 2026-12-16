@@ -20,7 +20,7 @@ fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedMode
 /// One draw per row, given `rows` of the training columns.
 fn draws(model: &FittedModel, data: &EncodedDataset, rows: ArrayView2<f64>) -> Array2<f64> {
     let p = model.fit_result.as_ref().expect("a saved fit").beta.len();
-    let config = NutsConfig { n_samples: 600, seed: 1507, ..NutsConfig::for_dimension(p) };
+    let config = NutsConfig { n_samples: 600, seed: 1507 };
     let headers = model.training_headers.as_ref();
     let result = sample_saved_model(model, rows, &data.column_map(), headers, &config);
     let result = result.expect("posterior draws");

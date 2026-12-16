@@ -4,9 +4,12 @@
 use crate::common::covariance::{assert_corrected, assert_covariance};
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
-use gam::solver::estimate::UnifiedFitResult;
+use gam::estimate::{FitOptions, UnifiedFitResult, fit_gamwith_heuristic_log_lambdas};
+use gam::smooth::BlockwisePenalty;
 use gam::test_support::rng::{Distributions, TestRng};
+use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitResult, fit_from_formula};
+use ndarray::{Array1, Array2, array};
 use std::f64::consts::TAU;
 
 /// The bounded coefficient is fitted in a latent coordinate, and the correction once stayed
@@ -55,12 +58,33 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
 /// free has no error to pass on (#2490).
 #[test]
 fn an_exact_response_has_a_covariance_2490() {
-    let x: Vec<f64> = grid(160).iter().map(|t| 6.0 * t - 3.0).collect();
-    let wave: Vec<f64> = x.iter().map(|x| (1.7 * x).sin()).collect();
-    let y: Vec<f64> = x.iter().zip(&wave).map(|(x, w)| 0.8 - 1.1 * x + 0.55 * w).collect();
-    let data = dataset(&[("x", &x), ("wave", &wave), ("y", &y)]);
-    let formula = "y ~ linear(x, double_penalty=false) + linear(wave)";
-    let fit = fit_standard(formula, &data, &config("gaussian")).fit;
+    let x = Array2::from_shape_fn((160, 3), |(i, j)| {
+        let at = 6.0 * (i as f64 + 0.5) / 160.0 - 3.0;
+        [1.0, at, (1.7 * at).sin()][j]
+    });
+    let y = x.dot(&array![0.8, -1.1, 0.55]);
+    let penalty = BlockwisePenalty::new(0..3, Array2::from_diag(&array![0.0, 0.0, 1.0]));
+    let options = FitOptions {
+        skip_rho_posterior_inference: true,
+        max_iter: 80,
+        tol: 1e-8,
+        nullspace_dims: vec![2],
+        ..FitOptions::default()
+    };
+    let identity = InverseLink::Standard(StandardLink::Identity);
+    let fit = fit_gamwith_heuristic_log_lambdas(
+        x.view(),
+        y.view(),
+        Array1::ones(160).view(),
+        Array1::zeros(160).view(),
+        &[penalty],
+        None,
+        LikelihoodSpec::new(ResponseFamily::Gaussian, identity),
+        &options,
+    )
+    .expect("a fit");
+    let dispersion = fit.dispersion_phi().expect("a dispersion");
+    assert!(dispersion.is_finite() && dispersion > 0.0, "the dispersion is {dispersion}");
     assert_covariance(&fit);
     let correction = fit.smoothing_correction_first_order().expect("the correction");
     let certificate = fit.convergence_evidence().outer_certificate();

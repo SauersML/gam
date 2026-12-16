@@ -1,7 +1,7 @@
 //! One check for every smooth with a known truth.
 
 use super::dataset;
-use super::smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
+use super::smooth_truth_scoring::{Coverage, FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
 use gam::test_support::rng::TestRng;
 
 /// The mean of the response at a row of covariates.
@@ -18,6 +18,38 @@ pub(crate) fn assert_recovery(
     probes: &[Vec<f64>],
     sd: f64,
     cases: &[(&str, Truth)],
+) {
+    // A basis built wrongly is a poor one: its best can be far from the truth.
+    assert_scores(names, train, probes, sd, cases, |score| {
+        if score.floor > score.error {
+            return Err(format!("the basis cannot express the truth: {score}"));
+        }
+        Ok(0.0)
+    });
+}
+
+/// The same for a basis that is too small or too rough for the truth: the fit has to come as
+/// close to it as the basis allows.
+#[track_caller]
+pub(crate) fn assert_best_fit(
+    names: &[&str],
+    train: &[Vec<f64>],
+    probes: &[Vec<f64>],
+    sd: f64,
+    cases: &[(&str, Truth)],
+) {
+    assert_scores(names, train, probes, sd, cases, |score| Ok(score.floor));
+}
+
+/// `basis` gives the error that belongs to the basis and not to the fit.
+#[track_caller]
+fn assert_scores(
+    names: &[&str],
+    train: &[Vec<f64>],
+    probes: &[Vec<f64>],
+    sd: f64,
+    cases: &[(&str, Truth)],
+    basis: fn(&Coverage) -> Result<f64, String>,
 ) {
     let alpha = FAMILY_WISE_ALPHA / cases.len() as f64;
     let covariates: Vec<Vec<f64>> =
@@ -37,12 +69,8 @@ pub(crate) fn assert_recovery(
         let at = probe_matrix(&with_response);
         let scored = fit_and_score(formula, &data, &at, &expected, &signal, alpha);
         let scored = scored.and_then(|score| {
-            // A basis built wrongly is a poor one: its best can be far from the truth.
-            if score.floor > score.error {
-                return Err(format!("the basis cannot express the truth: {score}"));
-            }
             // A band that is much too wide covers everything.
-            if score.rmse > sd {
+            if score.rmse > basis(&score)? + sd {
                 return Err(format!("the fit is further from the truth than a row: {score}"));
             }
             Ok(())

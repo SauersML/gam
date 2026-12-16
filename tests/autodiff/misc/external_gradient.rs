@@ -109,9 +109,10 @@ fn it_matches_up_to_a_huge_lambda() {
     let data = uniform_columns(31, (100, 8), -0.1, coin);
     Problem::new(data, vec![ridge(8, 1..8)], &[1], ResponseFamily::Binomial, StandardLink::Logit)
         .check("logit", &[&[2.0], &[4.0], &[6.0], &[8.0], &[10.0], &[12.0]], STEP, 2e-3);
+    // At ρ = 16 the matrix has entries of 1e7, whose rounding is all that a step of 1e-5 shows.
     let data = uniform_columns(32, (100, 7), 0.3, noisy);
     Problem::new(data, bending(6, 1), &[2], ResponseFamily::Gaussian, StandardLink::Identity)
-        .check("Gaussian", &[&[-3.0], &[4.0], &[8.0], &[16.0], &[24.0]], STEP, 1e-3);
+        .check("Gaussian", &[&[-3.0], &[4.0], &[8.0], &[16.0], &[24.0]], 1e-3, 1e-3);
 }
 
 /// Two ridges on the same columns have a joint rank below the sum of their ranks.

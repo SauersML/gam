@@ -4,8 +4,8 @@ use crate::common::{dataset, grid, refusal};
 
 #[test]
 fn smooth_on_constant_column_errors_with_clear_message() {
-    let data = dataset(&[("x", &[0.5; 50]), ("y", &grid(50))]);
-    for term in ["s(x)", "tps(x)", "matern(x)", "duchon(x)"] {
+    let data = dataset(&[("x", &[0.5; 50]), ("z", &grid(50)), ("y", &grid(50))]);
+    for term in ["s(x)", "tps(x, z)", "matern(x)", "duchon(x)"] {
         let error = refusal(&format!("y ~ {term}"), &data).to_lowercase();
         let named = ["'x'", " x ", "`x`"].iter().any(|name| error.contains(name));
         let told = ["constant", "one unique value", "degenerate"].iter();

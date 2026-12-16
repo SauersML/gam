@@ -1,7 +1,7 @@
 //! `sphere(lat, lon)` smooths: the Sobolev kernel, which is the default, and spherical
 //! harmonics.
 
-use crate::common::recovery::{Truth, assert_recovery};
+use crate::common::recovery::{Truth, assert_best_fit, assert_recovery};
 use crate::common::{
     cli_fit, cli_predict, config, dataset, eta_at, fit_standard, grid, refusal, write_csv,
 };
@@ -82,17 +82,19 @@ fn sphere_smooths_recover_the_truth() {
     assert_recovery(&names, &train, &radians(lattice(9, 9, 75.0)), 0.05, &cases);
 }
 
+/// The truth has harmonics of degree 2, which only the second group can hold.
 #[test]
 fn small_sphere_smooths_recover_the_truth_up_to_the_poles() {
     let probes = [[0.0, 0.0], [45.0, 90.0], [-30.0, -45.0], [89.0, 0.0], [-89.0, 180.0]];
-    let formulas: Vec<String> = [2, 3, 4, 5, 6, 8, 12]
-        .map(|k| format!("y ~ sphere(lat, lon, k={k})"))
-        .into_iter()
-        .chain([1, 2, 3, 4, 6].map(|degree| format!("y ~ sphere(lat, lon, max_degree={degree})")))
-        .collect();
-    let cases: Vec<(&str, Truth)> = formulas.iter().map(|f| (f.as_str(), SADDLE)).collect();
     let probes = probes.map(Vec::from);
-    assert_recovery(&["lat", "lon"], &lattice(12, 24, 75.0), &probes, 0.05, &cases);
+    let (names, train) = (["lat", "lon"], lattice(12, 24, 75.0));
+    let formula = |size: &str| format!("y ~ sphere(lat, lon, {size})");
+    let small = ["k=2", "k=3", "k=4", "k=5", "k=6", "k=8", "k=12", "max_degree=1"].map(formula);
+    let cases = small.each_ref().map(|formula| (formula.as_str(), SADDLE));
+    assert_best_fit(&names, &train, &probes, 0.05, &cases);
+    let enough = [2, 3, 4, 6].map(|degree| formula(&format!("max_degree={degree}")));
+    let cases = enough.each_ref().map(|formula| (formula.as_str(), SADDLE));
+    assert_recovery(&names, &train, &probes, 0.05, &cases);
 }
 
 /// A level and an amplitude far from 1, and half of the rows in one place.
@@ -116,7 +118,7 @@ fn sphere_smooths_recover_other_units_and_repeated_rows() {
 fn sphere_smooths_recover_the_truth_from_few_rows() {
     let cases: [(usize, &[&str]); 6] = [
         (20, &["k=10", "max_degree=2"]),
-        (30, &["k=50", "max_degree=8"]),
+        (30, &["max_degree=8"]),
         (50, &["k=10", "k=50", "max_degree=2", "max_degree=10"]),
         (100, &["k=10", "k=50", "k=100", "max_degree=2", "max_degree=10", "max_degree=12"]),
         (200, &["k=10", "max_degree=2"]),
@@ -129,6 +131,9 @@ fn sphere_smooths_recover_the_truth_from_few_rows() {
         let train = scatter(n, -80.0, 80.0);
         assert_recovery(&["lat", "lon"], &train, &lattice(12, 5, 75.0), 0.1, &cases);
     }
+    // Fifty bumps around centers have no harmonics, and thirty rows do not fix their sum.
+    let (case, train) = ([("y ~ sphere(lat, lon, k=50)", TILT)], scatter(30, -80.0, 80.0));
+    assert_best_fit(&["lat", "lon"], &train, &lattice(12, 5, 75.0), 0.1, &case);
 }
 
 #[test]

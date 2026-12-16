@@ -1,5 +1,6 @@
 //! The one-dimensional default smooths on curves that are hard for a smoother.
 
+use crate::common::smooth_truth_scoring::fit_gaussian;
 use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve};
 use gam::smooth::build_term_collection_design;
 use ndarray::Array2;
@@ -108,7 +109,13 @@ fn default_smooths_recover_difficult_curves() {
             points.retain(|x| (x - 0.5).abs() > 0.02);
         }
         for term in DEFAULTS.iter().chain(terms) {
-            let fit = fit_standard(&format!("y ~ {term}"), &data, &config("gaussian"));
+            let fit = match fit_gaussian(&format!("y ~ {term}"), &data) {
+                Ok(fit) => fit,
+                Err(error) => {
+                    failures.push(format!("{term} on {name}: {error}"));
+                    continue;
+                }
+            };
             let predicted = eta_at(&fit, 2, &[(0, &points)]);
             let errors = predicted.iter().zip(&points).map(|(value, &x)| (value - truth(x)).abs());
             let (mut squares, mut greatest) = (0.0, 0.0_f64);

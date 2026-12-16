@@ -756,15 +756,25 @@ fn penalties_are_positive_on_the_constrained_coefficients() {
         for _ in 0..3 {
             let centers = Array2::from_shape_simple_fn((d + 5, d), || rng.random::<f64>());
             let eta: Vec<f64> = (0..d).map(|_| rng.random_range(-0.2..0.2)).collect();
-            let full =
-                closed_form_anisotropic_pair_block(centers.view(), q, m, s, kappa, Some(&eta))
-                    .expect("a penalty");
             let linear =
                 polynomial_block_from_order(centers.view(), DuchonNullspaceOrder::Linear);
             let free = kernel_constraint_nullspace_from_matrix(linear.view()).expect("a basis");
             assert_eq!(free.ncols(), 4);
-            let penalty = symmetrize(&free.t().dot(&full).dot(&free));
-            let (values, _) = penalty.eigh(faer::Side::Lower).expect("eigenvalues");
+            // As the fits do. The kernel itself is so large that its constant part would leave
+            // only rounding in the constrained matrix.
+            let penalty = closed_form_operator_penalty_in_total_basis(
+                centers.view(),
+                q,
+                m,
+                s,
+                kappa,
+                Some(&eta),
+                Some(&free),
+                0,
+                None,
+                0.0,
+            );
+            let (values, _) = symmetrize(&penalty).eigh(faer::Side::Lower).expect("eigenvalues");
             let greatest = values.fold(0.0_f64, |a, v| a.max(v.abs()));
             let least = values.fold(f64::INFINITY, |a, v| a.min(*v));
             assert!(least > -1e-9 * greatest, "{q} {d} {m} {s} {kappa}: {least} of {greatest}");

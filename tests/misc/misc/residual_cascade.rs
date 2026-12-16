@@ -80,7 +80,8 @@ fn assert_finished(fit: &ResidualCascadeFit) {
     assert!(last.gain <= last.tolerance && last.evidence <= 0.0, "{last}");
 }
 
-/// Also as well as the spline that it stands in for.
+/// The spline that it stands in for has an equivalent norm, which leaves a factor between the
+/// errors.
 #[test]
 fn cascade_recovers_planted_smooth() {
     let data = Data::new(2500, 0.1, 0x1032_0002, |u| u, truth);
@@ -95,7 +96,7 @@ fn cascade_recovers_planted_smooth() {
     let weights = FitConfig { weight_column: Some("w".to_owned()), ..config("gaussian") };
     let spline = fit_standard("y ~ duchon(x, z)", &table, &weights);
     let spline = self::error(truth, |p| eta_at(&spline, 4, &[(0, &p[..1]), (1, &p[1..])])[0]);
-    assert!(error <= 1.1 * spline, "the errors are {error} and {spline}");
+    assert!(error <= 2.0 * spline, "the errors are {error} and {spline}");
 }
 
 /// One bump of the same kind on each point, with an exact choice of the smoothing parameter

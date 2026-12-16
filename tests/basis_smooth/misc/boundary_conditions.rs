@@ -45,20 +45,31 @@ fn every_pair_of_end_conditions_holds_at_the_ends() {
     }
 }
 
-/// Down to the least `k` that leaves a free coefficient.
+/// Down to the least `k` that leaves a free coefficient. The small bases hold their truths
+/// exactly.
 #[test]
 fn smooths_with_end_conditions_recover_the_truth() {
     // Value and slope are zero at both ends, so every condition allows this truth.
     let bump: Truth = |row| 16.0 * (row[0] * (1.0 - row[0])).powi(2);
+    // The cubic with slope zero at both ends, and the spline with a knot at 1/2 and value zero
+    // there too.
+    let rise: Truth = |row| row[0] * row[0] * (3.0 - 2.0 * row[0]);
+    let arch: Truth = |row| {
+        let u = row[0].min(1.0 - row[0]);
+        4.0 * u * u * (3.0 - 4.0 * u)
+    };
     let mut formulas = vec!["y ~ s(x, bc=clamped)".to_string(), "y ~ s(x, bc=anchored)".into()];
     for left in ENDS {
         for right in ENDS {
             formulas.push(format!("y ~ s(x, k=10, bc_left={left}, bc_right={right})"));
         }
     }
-    formulas.extend((4..8).map(|k| format!("y ~ s(x, bc=clamped, k={k})")));
-    formulas.extend((5..9).map(|k| format!("y ~ s(x, bc=anchored, k={k})")));
-    let cases: Vec<(&str, Truth)> = formulas.iter().map(|f| (f.as_str(), bump)).collect();
+    formulas.push("y ~ s(x, bc=anchored, k=8)".to_string());
+    let clamped = (4..8).map(|k| (format!("y ~ s(x, bc=clamped, k={k})"), rise));
+    let anchored = [5, 7].map(|k| (format!("y ~ s(x, bc=anchored, k={k})"), arch));
+    let small: Vec<(String, Truth)> = clamped.chain(anchored).collect();
+    let mut cases: Vec<(&str, Truth)> = formulas.iter().map(|f| (f.as_str(), bump)).collect();
+    cases.extend(small.iter().map(|(formula, truth)| (formula.as_str(), *truth)));
     let train: Vec<Vec<f64>> = grid(200).into_iter().map(|x| vec![x]).collect();
     let probes: Vec<Vec<f64>> = grid(20).into_iter().map(|x| vec![0.02 + 0.96 * x]).collect();
     assert_recovery(&["x"], &train, &probes, 0.05, &cases);
