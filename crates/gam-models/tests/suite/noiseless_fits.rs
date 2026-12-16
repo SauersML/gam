@@ -30,7 +30,7 @@ fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<
     let spread: f64 = y.iter().map(|value| (value - mean).powi(2)).sum();
     let missed: f64 = fitted.iter().zip(&y).map(|(fit, value)| (fit - value).powi(2)).sum();
     let error = (missed / spread).sqrt();
-    println!(
+    eprintln!(
         "{formula}: relative error {error:.3e}, EDF {:?}, {} outer iterations, lambdas {:?}",
         result.fit.edf_total(),
         result.fit.outer_iterations,
