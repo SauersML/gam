@@ -25,10 +25,6 @@
 //!     `zE = (τ − a)/b` and central-differencing a moving-domain quadrature, and
 //!   * a planted-corruption tripwire drops a fold term and asserts the witness
 //!     FAILS — proving the oracle has teeth.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod flex_verify_932_tests;` in
-//! `bms/mod.rs` (the `*_tests` allowed name), reaching the production path as a
-//! private child of the common ancestor `bms`.
 
 use super::family::*;
 use super::hessian_paths::*;

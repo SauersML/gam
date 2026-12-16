@@ -26,9 +26,7 @@ impl SurvivalMarginalSlopeFamily {
 
     /// Evaluate one rigid row's primary tower, at the order `S` carries, into `out`.
     ///
-    /// The one place a primary tower is seeded and evaluated (build.rs refuses a
-    /// tower seed anywhere else in this module's production code). The row
-    /// program keeps all of [`rigid_row_nll`]'s jet intermediates in this
+    /// The one place a primary tower is seeded and evaluated. The row program keeps all of [`rigid_row_nll`]'s jet intermediates in this
     /// function's own frame: 64 KiB for the four-primary frames and 276 KiB for
     /// the six-primary follow-up frame. Inlined into a Rayon closure, that frame
     /// can be inlined on into the recursive split helper and reserved again at

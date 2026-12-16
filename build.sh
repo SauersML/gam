@@ -555,9 +555,6 @@ is_full_lib_compile() {  # …and spans the whole workspace (no -p restriction)?
 # The engine: REQ, CMD[], and CACHEABLE must be set by the caller before calling.
 run_request() {
   local TREE KEY REQNORM REQHASH
-  # Lock-free fast-fail: reject a tree that can't possibly pass the 10k-line gate
-  # BEFORE taking the global lock or recompiling — this is what keeps a broken
-  # tree from serializing the whole fleet through doomed 15-min compiles.
   REQNORM="$(normalize_req "$REQ")"; REQHASH="$(sha_str "$REQNORM")"
   TREE="$(tree_hash)"; KEY="$(sha_str "$REQ"$'\n'"$TREE")"
   # An empty digest must never become a cache path: KEY="" makes CACHE=$CACHEDIR

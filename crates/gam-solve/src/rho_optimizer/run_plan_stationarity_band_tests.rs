@@ -16,11 +16,8 @@ use ndarray::array;
 /// pull-back, and that the recovery run terminates; the `eprintln` stream is
 /// the output.
 ///
-/// It RUNS. `#[ignore]` is a build-stopper here (`build.rs`'s ban scanner), and
-/// the reason that rule exists is exactly this shape: an ignored test is one
-/// nobody notices going red. The assertions above the print stream — the
-/// `expect_err` on the upper rail and the `expect` on the reseed — are the
-/// contract, and they hold at the tree this landed on.
+/// The assertions above the print stream — the `expect_err` on the upper rail and
+/// the `expect` on the reseed — are the contract.
 #[test]
 fn zz_measure_2613_gradient_only_stiff_ridge_trajectory() {
     const AMPLITUDE: f64 = 1.0e4;

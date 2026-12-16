@@ -1,16 +1,4 @@
-#![cfg(test)]
 //! Unit tests for [`super`], the formula-term builder.
-//!
-//! Split out of `term_builder.rs` under #2791: the parent crossed the 10,000
-//! line ceiling that `build.rs`'s `scan_for_oversized_tracked_files` enforces,
-//! and production code versus its unit tests is the one seam in this file that
-//! is genuinely cohesive on both sides. `use super::*` keeps every private item
-//! of the parent in scope, so the tests are unchanged apart from indentation.
-//!
-//! The `#![cfg(test)]` above is redundant with the sole declaration of this
-//! module (`#[cfg(test)] mod tests;` in the parent) and is there on purpose: it
-//! states the test-only scope to the COMPILER rather than to the file name,
-//! which is what `build.rs`'s scope tracker reads.
 
 use super::*;
 use crate::basis::{OperatorPenaltySpec, PenaltySource};

@@ -8,8 +8,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=SPEC.md");
-    let root = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    require_human_spec_edits(Path::new(&root));
+    // Cargo runs a build script in its package's directory.
+    require_human_spec_edits(Path::new("."));
 }
 
 /// `SPEC.md` holds the project's engineering rules and may only be changed by a

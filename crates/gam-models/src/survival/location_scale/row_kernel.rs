@@ -6341,10 +6341,6 @@ mod index_derivative_lowering_tests {
 
 #[cfg(test)]
 mod patterned_order2_perf_tests {
-    /// MOVED here from the crate body by the ban rule: `#[cfg(test)]` on a
-    /// bare `fn` under `src/` is a dead_code-lint escape hatch and aborts the ROOT
-    /// build.rs, which fails EVERY root-crate target. Its only caller is `hand_fused`
-    /// below, so it belongs inside this already-`#[cfg(test)]` module.
     /// Retired strongest-hand V/G/H schedule for the location-scale row. It remains
     /// test-only as the non-abstracted performance opponent for the generated
     /// whole-row [`sls_row_program_order2`] lowering.

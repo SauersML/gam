@@ -151,6 +151,13 @@ jobs:
             --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "speed-gate-logs/${{ matrix.package }}.log"
           exit "${PIPESTATUS[0]}"
 
+      # The unoptimized profile overflows a small worker stack whatever the code
+      # does, so only this profile shows a kernel that outgrew it (#2967).
+      - name: Fit on default worker stacks in the release profile
+        if: ${{ matrix.package == 'gam-models' }}
+        shell: bash
+        run: cargo test --locked --release -p gam-models --test default_worker_stack_2967
+
       - name: Disassemble the requested symbols on this runner
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.disassemble != '' }}
         shell: bash

@@ -8134,9 +8134,7 @@ impl BernoulliMarginalSlopeFamily {
     }
 }
 
-/// #2347 test-only debug surface, housed per the workspace ban-scanner
-/// contract (`#[cfg(test)]` items live inside an allowed test module; this
-/// inherent impl extends the family with the moment probe only under test).
+/// #2347: extends the family with the moment probe, only under test.
 #[cfg(test)]
 mod test_support {
     use super::*;

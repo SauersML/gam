@@ -9937,8 +9937,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
     })
 }
 
-// The unit-test modules of this file live in a sibling part-file so the
-// production module stays under the `build.rs` line-count gate (#780). They
-// are inlined here, in this module's own scope, so every `use super::…`
+// The unit-test modules of this file live in a sibling part-file. They are inlined here, in this module's own scope, so every `use super::…`
 // inside them resolves exactly as it did before the move.
 include!("term_specs_tests.rs");

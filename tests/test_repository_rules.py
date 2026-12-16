@@ -21,6 +21,18 @@ def _ignored_tests(root: Path) -> list[str]:
     return _git(root, "grep", "-lE", r"^[[:space:]]*#\[ignore", "--", "*.rs")
 
 
+def _silenced_lints(root: Path) -> list[str]:
+    # clippy's `allow_attributes` does not see `#[expect]`.
+    attribute = r"^[[:space:]]*#!?\[(cfg_attr\(.*, *)?(allow|expect)\("
+    return _git(root, "grep", "-lE", attribute, "--", "*.rs")
+
+
+def _thread_dependent_factorizations(root: Path) -> list[str]:
+    # faer's shorthand reads the global thread count, and its factor's last digits
+    # change with it. `gam_linalg` factorizes with an explicit count.
+    return _git(root, "grep", "-lF", "sp_cholesky(", "--", "*.rs")
+
+
 def _cluster_details(root: Path) -> list[str]:
     # The brackets keep this file from matching itself.
     return _git(root, "grep", "-lE", "projects[/]standard|S[B]ATCH")
@@ -45,6 +57,16 @@ RULES: dict[str, tuple[Callable[[Path], list[str]], str, str]] = {
         _ignored_tests,
         "src/lib.rs",
         "#[test]\n    #[ignore = \"slow\"]\nfn check() {}\n",
+    ),
+    "fix what a lint reports instead of silencing it": (
+        _silenced_lints,
+        "src/lib.rs",
+        "#[expect(dead_code)]\nfn unused() {}\n",
+    ),
+    "a sparse factorization names its thread count": (
+        _thread_dependent_factorizations,
+        "src/lib.rs",
+        "let factor = matrix.sp_cholesky(Side::Lower)?;\n",
     ),
     "cluster paths and batch headers stay out of the repository": (
         _cluster_details,

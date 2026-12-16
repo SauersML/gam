@@ -1064,8 +1064,7 @@ fn parse_tmp_pid(name: &str) -> Option<u32> {
 /// The token deliberately does NOT come from a build script. Cargo records
 /// every `cargo:rustc-env` in the crate fingerprint, so a code-identity value
 /// emitted that way dirties the lib fingerprint on every build and forces a
-/// full recompile of the workspace; the root `build.rs` measures that cost and
-/// forbids it. The running executable's own path, length and mtime need no
+/// full recompile of the workspace. The running executable's own path, length and mtime need no
 /// build-time support at all, and `current_exe` reaches them through an OS
 /// primitive rather than the banned `env::var` family — the same reasoning
 /// that already routes the persistent store root through `env::temp_dir`.

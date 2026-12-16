@@ -4582,19 +4582,17 @@ mod third_trace_2998_tests;
 #[cfg(test)]
 mod factored_link_block_3290_tests;
 // gam#2768 unit gates on the shared latent-measure decision and the conditional
-// location-scale calibration it escalates to. Bare `#[cfg(test)] mod` with the
+// location-scale calibration it escalates to.
 #[cfg(test)]
 mod latent_measure_2768_tests;
 // gam#979: the rigid ψ axis contractions against the materialized all-beta-axes
-// tensors. Bare `#[cfg(test)] mod` with the allowed `*_tests` name.
+// tensors.
 #[cfg(test)]
 mod psi_axis_contractions_979_tests;
-// gnomon#2359: a multistart member reuses only its own same-β stores. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+// gnomon#2359: a multistart member reuses only its own same-β stores.
 #[cfg(test)]
 mod multistart_member_2359_tests;
-// gam#3022: the rigid row kernel's per-row tensor tables. Bare
-// `#[cfg(test)] mod` with the allowed `*_tests` name.
+// gam#3022: the rigid row kernel's per-row tensor tables.
 #[cfg(test)]
 mod rigid_row_tensors_3022_tests;
 pub(crate) mod row_primary_hessian;
