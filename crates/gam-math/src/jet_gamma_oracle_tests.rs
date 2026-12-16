@@ -16,8 +16,8 @@
 //! What those elementary oracles do NOT exercise is the SPECIAL-FUNCTION
 //! composition path: the log-gamma normalizer `ln Γ(a)` with a
 //! parameter-dependent argument `a`, whose derivative tower threads the
-//! hand-certified polygamma stacks ([`crate::jet_tower::ln_gamma_derivative_stack`]
-//! / [`crate::jet_tower::digamma_derivative_stack`]) through the multivariate
+//! hand-certified polygamma stacks ([`crate::polygamma::ln_gamma_derivative_stack`]
+//! / [`crate::polygamma::polygamma_stack`]) through the multivariate
 //! Faà di Bruno composition. That path is what the Gamma / negative-binomial
 //! GAMLSS dispersion families ride, and a bug there (a mis-placed stack entry, a
 //! dropped composition cross-term, an inaccurate polygamma) would silently
@@ -61,7 +61,8 @@
 //! tensor order.
 
 use crate::jet_scalar::JetScalar;
-use crate::jet_tower::{Tower4, digamma_derivative_stack, ln_gamma_derivative_stack, program_full_tower};
+use crate::jet_tower::{Tower4, program_full_tower};
+use crate::polygamma::{ln_gamma_derivative_stack, polygamma_stack};
 
 /// A tiny deterministic LCG so the test points are pseudo-random yet fixed
 /// across runs (NO `rand`, NO clock seeding — per the #932 rules).
@@ -415,7 +416,7 @@ fn affine_special_function_composition_places_certified_stack_by_order() {
         let x0 = c0 * p0 + c1 * p1 + c2;
         // The SAME certified stack the `.ln_gamma()` / `.digamma()` compose reads.
         let stack = if digamma {
-            digamma_derivative_stack(x0)
+            polygamma_stack(x0, 5)
         } else {
             ln_gamma_derivative_stack(x0)
         };
