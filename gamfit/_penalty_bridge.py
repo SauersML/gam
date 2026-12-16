@@ -1,8 +1,7 @@
 """Single source of truth for the Python ↔ Rust analytic-penalty bridge.
 
 Every penalty surface in gamfit — the ``nn.Module`` autograd shells in
-:mod:`gamfit.torch.penalties`, the penalty-wrapper adapters in
-:mod:`gamfit._penalty_frames`, and the SAE regularizer payload in
+:mod:`gamfit.torch.penalties`, :mod:`gamfit.penalties`, and the SAE regularizer payload in
 :mod:`gamfit._sae_manifold` — shares the same plumbing:
 
 * build the latent / penalty JSON the Rust registry consumes

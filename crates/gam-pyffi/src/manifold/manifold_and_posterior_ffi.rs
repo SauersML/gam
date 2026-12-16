@@ -818,44 +818,30 @@ fn report_html_impl(model: &FittedModel) -> Result<String, String> {
     render_html(&report_input)
 }
 
-/// Python-facing wrapper that builds the analytic-penalty registry from a pair
-/// of JSON strings (`latents`, `descriptors`) and returns a JSON array where
-/// each entry exposes its canonical `kind` tag — the same string returned by
-/// `AnalyticPenaltyKind::name()`. This is the round-trip surface exercised by
-/// Python tests to confirm that descriptor JSON travels through the Rust side
-/// without losing identity.
-#[pyfunction]
-fn build_analytic_penalty_registry_json(
+/// The analytic penalties of `penalties_json` on the latent blocks of `latents_json`.
+fn read_analytic_penalties(
     latents_json: &str,
-    descriptors_json: &str,
-) -> PyResult<String> {
-    let latents: serde_json::Value = serde_json::from_str(latents_json)
-        .map_err(|err| py_value_error(format!("invalid latents json: {err}")))?;
-    let descriptors: serde_json::Value = serde_json::from_str(descriptors_json)
-        .map_err(|err| py_value_error(format!("invalid descriptors json: {err}")))?;
-    let registry = build_analytic_penalty_registry_from_json(Some(&latents), Some(&descriptors))
-        .map_err(py_value_error)?;
-    let entries: Vec<serde_json::Value> = registry
-        .penalties
-        .iter()
-        .map(|penalty| {
-            let mut entry = serde_json::Map::new();
-            entry.insert(
-                "kind".to_string(),
-                serde_json::Value::String(penalty.name().to_string()),
-            );
-            entry.insert(
-                "kind_tag".to_string(),
-                serde_json::Value::String(penalty.kind_tag().to_string()),
-            );
-            serde_json::Value::Object(entry)
-        })
-        .collect();
-    serde_json::to_string(&serde_json::Value::Array(entries)).map_err(|err| {
-        py_value_error(format!(
-            "failed to serialize analytic penalty registry json: {err}"
-        ))
-    })
+    penalties_json: &str,
+) -> Result<AnalyticPenaltyRegistry, String> {
+    let parse = |json: &str| serde_json::from_str(json).map_err(|error| error.to_string());
+    build_analytic_penalty_registry_from_json(
+        Some(&parse(latents_json)?),
+        Some(&parse(penalties_json)?),
+    )
+}
+
+/// How many independent sections a sheaf consistency penalty leaves free: the dimension of
+/// its null space.
+#[pyfunction]
+fn sheaf_harmonic_modes(latents_json: &str, penalties_json: &str) -> PyResult<usize> {
+    let registry =
+        read_analytic_penalties(latents_json, penalties_json).map_err(py_value_error)?;
+    match registry.penalties.as_slice() {
+        [AnalyticPenaltyKind::SheafConsistency(penalty)] => {
+            penalty.harmonic_modes().map_err(py_value_error)
+        }
+        _ => Err(py_value_error("expected one sheaf consistency penalty".to_string())),
+    }
 }
 
 /// Smooth threshold activation value and exact gradients.
@@ -1025,12 +1011,8 @@ fn analytic_penalty_value_grad<'py>(
     Py<PyArray1<f64>>,
     Option<Py<PyArray2<f64>>>,
 )> {
-    let latents: serde_json::Value = serde_json::from_str(latents_json)
-        .map_err(|err| py_value_error(format!("invalid latents json: {err}")))?;
-    let penalties: serde_json::Value = serde_json::from_str(penalties_json)
-        .map_err(|err| py_value_error(format!("invalid penalties json: {err}")))?;
-    let mut registry = build_analytic_penalty_registry_from_json(Some(&latents), Some(&penalties))
-        .map_err(py_value_error)?;
+    let mut registry =
+        read_analytic_penalties(latents_json, penalties_json).map_err(py_value_error)?;
 
     let want_jacobian_grad = isometry_jacobian.is_some();
     let target_view = target.as_array();
@@ -1158,11 +1140,7 @@ fn analytic_penalty_hvp_impl(
     isometry_jacobian_second: Option<Array2<f64>>,
     isometry_jacobian_third: Option<Array3<f64>>,
 ) -> Result<Array1<f64>, String> {
-    let latents: serde_json::Value = serde_json::from_str(latents_json)
-        .map_err(|err| format!("invalid latents json: {err}"))?;
-    let penalties: serde_json::Value = serde_json::from_str(penalties_json)
-        .map_err(|err| format!("invalid penalties json: {err}"))?;
-    let mut registry = build_analytic_penalty_registry_from_json(Some(&latents), Some(&penalties))?;
+    let mut registry = read_analytic_penalties(latents_json, penalties_json)?;
 
     let isometry_jacobian_moves = install_isometry_decoder_jets(
         &mut registry,

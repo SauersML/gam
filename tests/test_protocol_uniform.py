@@ -1,18 +1,13 @@
 """Uniform callable-descriptor protocol tests.
 
-Covers the three sibling protocols introduced in :mod:`gamfit._protocol`:
+Covers three protocols:
 
 * :class:`ManifoldDescriptor` — ``exp``, ``log``, ``metric``, ``geodesic``,
   ``dimension`` returning torch tensors with grad through inputs.
 * :class:`BasisDescriptor` — ``evaluate`` (and ``__call__``) returning a
   design matrix.
-* :class:`PenaltyDescriptor` — composition via ``+`` produces a sum
-  composite whose ``value / value_grad / hvp / hessian_diag`` are sums
-  of the parts.
-
-The :class:`Smooth` compose API (``Smooth(latent=..., basis=...,
-penalty=...)``) is also exercised end-to-end, including the eager
-dim-mismatch check.
+* :class:`gamfit.penalties.Penalty` — ``+`` gives a penalty whose ``hvp`` is the sum of the
+  parts.
 """
 
 from __future__ import annotations
@@ -108,11 +103,9 @@ def test_periodic_harmonic_evaluate_width_and_callable_surface() -> None:
 
 def test_penalty_composition_hvp_is_sum_of_parts() -> None:
     pa = gamfit.penalties.ARDPenalty(weight=0.1)
-    pb = gamfit.penalties.OrderedBetaBernoulliPenalty(k_max=3, alpha=1.0, tau=1.0)
-    composite = pa + pb
-    from gamfit._composite_penalty import CompositePenalty
-    assert isinstance(composite, CompositePenalty)
-    assert len(composite) == 2
+    pb = gamfit.penalties.OrderedBetaBernoulliPenalty(alpha=1.0, tau=1.0)
+    composite = sum([pa, pb])
+    assert composite.parts == (pa, pb)
 
     t = torch.randn(4, 3, dtype=torch.float64) * 0.3
     v = torch.randn_like(t)
@@ -120,19 +113,6 @@ def test_penalty_composition_hvp_is_sum_of_parts() -> None:
     hv_b = pb.hvp(t, v)
     hv_c = composite.hvp(t, v)
     assert torch.allclose(hv_c, hv_a + hv_b, atol=1e-10)
-
-
-def test_smooth_compose_circle_periodic_harmonic_evaluate_matches_basis() -> None:
-    sm = gamfit.basis.Smooth(
-        latent=ManifoldCircle(),
-        basis=gamfit.basis.PeriodicHarmonic(harmonics=3),
-        penalty=gamfit.penalties.ARDPenalty(weight=0.1),
-    )
-    theta = torch.linspace(0.0, 2.0 * math.pi, 16, dtype=torch.float64)
-    phi_sm = sm.evaluate(theta)
-    phi_b = sm.basis.evaluate(theta)
-    assert torch.allclose(phi_sm, phi_b, atol=1e-14)
-    assert sm(theta).shape == phi_sm.shape
 
 
 def test_basis_jacobian_evaluates_descriptor_once() -> None:
@@ -151,25 +131,3 @@ def test_basis_jacobian_evaluates_descriptor_once() -> None:
 
     assert basis.evaluate_calls == 1
     assert torch.allclose(jacobian, torch.diag(2.0 * t))
-
-
-def test_smooth_dim_mismatch_raises_eagerly() -> None:
-    # Sphere has dimension=2; PeriodicHarmonic(harmonics=3) has input_dim=1.
-    with pytest.raises(ValueError, match="incompatible|input_dim|dimension"):
-        gamfit.basis.Smooth(
-            latent=ManifoldSphere(intrinsic_dim=2),
-            basis=gamfit.basis.PeriodicHarmonic(harmonics=3),
-        )
-
-
-def test_smooth_to_dict() -> None:
-    sm = gamfit.basis.Smooth(
-        latent=ManifoldCircle(),
-        basis=gamfit.basis.PeriodicHarmonic(harmonics=3),
-        name="phase",
-    )
-    d = sm.to_dict()
-    assert d["kind"] == "composed_smooth"
-    assert d["name"] == "phase"
-    assert d["latent"]["kind"] == "circle"
-    assert d["basis"]["kind"] == "periodic_harmonic"

@@ -127,28 +127,23 @@ def _as_given(value: Any) -> Any:
 
 def jsonable(value: Any) -> Any:
     """``value`` with descriptors, paths and arrays replaced by plain JSON types."""
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (str, int)):
         return value
     if isinstance(value, Path):
         return str(value)
     if hasattr(value, "to_rust_descriptor"):
         return jsonable(value.to_rust_descriptor())
-    if hasattr(value, "_to_rust_payload"):
-        return jsonable(value._to_rust_payload())
     if isinstance(value, Mapping):
         return {str(k): jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [jsonable(v) for v in value]
     import numpy as np
 
-    try:
-        arr = np.asarray(value, dtype=float)
-    except (TypeError, ValueError) as exc:
-        raise TypeError(
-            f"cannot serialize config value of type {type(value).__name__} as JSON"
-        ) from exc
+    arr = np.asarray(value)
+    if arr.dtype.kind not in "biuf":
+        raise TypeError(f"cannot write a {type(value).__name__} as JSON")
     if not np.all(np.isfinite(arr)):
-        raise ValueError("numeric config arrays must contain only finite values")
+        raise ValueError("numbers in a fit request must be finite")
     return arr.tolist()
 
 
@@ -215,29 +210,22 @@ def smooth_documents(smooths: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
 
 def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
     """Analytic penalties as the engine reads them."""
-    from .smooth import Smooth
+    from .penalties import Penalty
 
     if isinstance(penalties, (str, bytes)) or not isinstance(penalties, Sequence):
-        raise TypeError("penalties must be a sequence of analytic penalty wrappers")
+        raise TypeError("penalties must be a list of penalties from gamfit.penalties")
     out: list[dict[str, Any]] = []
     for index, penalty in enumerate(penalties):
-        name = type(penalty).__name__
-        if isinstance(penalty, Smooth):
-            # A smooth describes a formula term, not a latent-block penalty (#315).
+        if isinstance(penalty, Penalty):
+            out.extend(part.to_rust_descriptor() for part in penalty.parts)
+        elif isinstance(penalty, Mapping):
+            out.append(jsonable(penalty))
+        else:
+            # A smooth describes a formula term and has its own argument (#315).
             raise TypeError(
-                f"penalties[{index}] is a {name} smooth descriptor; pass it as "
-                f"smooths={{<symbol>: {name}(...)}}. penalties= takes analytic penalties on "
-                "latent blocks, such as OrthogonalityPenalty or ARDPenalty."
+                f"penalties[{index}] is a {type(penalty).__name__}, not a penalty from "
+                "gamfit.penalties; a smooth goes into smooths={<symbol>: ...}"
             )
-        if not (
-            hasattr(penalty, "to_rust_descriptor")
-            or hasattr(penalty, "_to_rust_payload")
-            or isinstance(penalty, Mapping)
-        ):
-            raise TypeError(
-                f"penalties[{index}] must expose to_rust_descriptor() or be a mapping"
-            )
-        out.append(jsonable(penalty))
     return out
 
 

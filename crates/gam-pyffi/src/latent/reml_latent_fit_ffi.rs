@@ -536,16 +536,9 @@ fn glm_reml_fit_latent<'py>(
     dim_selection_log_precision: Option<PyReadonlyArray1<'py, f64>>,
     analytic_penalties: Option<String>,
 ) -> PyResult<Py<PyDict>> {
-    let analytic_penalties: Option<serde_json::Value> = match analytic_penalties {
-        Some(s) => Some(serde_json::from_str(&s).map_err(serde_json_error_to_pyerr)?),
-        None => None,
-    };
-    let latent_payload = serde_json::json!({"t": {"name": "t", "n": n_obs, "d": latent_dim}});
-    let registry = build_analytic_penalty_registry_from_json(
-        Some(&latent_payload),
-        analytic_penalties.as_ref(),
-    )
-    .map_err(py_value_error)?;
+    let registry =
+        latent_analytic_penalty_registry(n_obs, latent_dim, analytic_penalties.as_deref())
+            .map_err(py_value_error)?;
     let family_name = family.clone();
     let family_normalized = family_name.to_ascii_lowercase().replace('_', "-");
     let aux_family = AuxPriorFamily::from_name(&aux_family).map_err(py_value_error)?;
@@ -602,14 +595,8 @@ fn glm_reml_fit_latent<'py>(
         );
     }
     let family = latent_family_spec(&family, tweedie_p, negbin_theta, beta_phi)?;
-    let analytic_penalties_for_thread = analytic_penalties.clone();
-    let latent_payload_for_thread = latent_payload.clone();
     let (fit, design, _, aux_strength_state) =
         detach_py_result(py, "glm_reml_fit_latent", move || {
-            let registry = build_analytic_penalty_registry_from_json(
-                Some(&latent_payload_for_thread),
-                analytic_penalties_for_thread.as_ref(),
-            )?;
             let effective_weights = latent_scalar_weights_with_fisher(
                 n_obs,
                 weight_values.as_ref().map(|w| w.view()),
@@ -741,7 +728,7 @@ fn latent_analytic_penalty_registry(
         .map(serde_json::from_str::<serde_json::Value>)
         .transpose()
         .map_err(|err| format!("invalid analytic_penalties json: {err}"))?;
-    let latent_payload = serde_json::json!({"t": {"name": "t", "n": n_obs, "d": latent_dim}});
+    let latent_payload = serde_json::json!({"t": {"n": n_obs, "d": latent_dim}});
     build_analytic_penalty_registry_from_json(Some(&latent_payload), descriptors.as_ref())
 }
 
@@ -4312,7 +4299,7 @@ mod latent_analytic_penalty_gradient_tests {
     const N_CENTERS: usize = 5;
     const ARD: &str = r#"{"kind": "ard", "target": "t", "weight": 0.7}"#;
     const SPARSITY: &str =
-        r#"{"kind": "sparsity", "target": "t", "sparsity_kind": "smooth_l1", "weight": 0.4, "eps": 0.01}"#;
+        r#"{"kind": "sparsity", "target": "t", "weight": 0.4, "smoothing_eps": 0.01}"#;
     const SCAD: &str =
         r#"{"kind": "scad_mcp", "target": "t", "variant": "scad", "weight": 0.3, "gamma": 3.7}"#;
 
@@ -4596,7 +4583,7 @@ mod latent_analytic_penalty_gradient_tests {
     fn latent_fits_refuse_penalties_they_cannot_price_2933() {
         let f = fixture();
         let beta_tier = registry(Some(
-            r#"[{"kind": "nested_prefix", "target": "t", "prefix_sizes": [1], "shell_weights": [1.0], "tier": "beta"}]"#,
+            r#"[{"kind": "mechanism_sparsity", "target": "t", "feature_groups": [[0]]}]"#,
         ));
         let isometry = registry(Some(r#"[{"kind": "isometry", "target": "t", "weight": 1.0}]"#));
         let beta_gaussian = gaussian_forward(&f, f.t.view(), &beta_tier);

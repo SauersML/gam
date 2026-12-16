@@ -508,125 +508,11 @@ Everything else lives in a public submodule, imported on first access
 
 ## Penalties and latent-coordinate tools
 
-::: gamfit.penalties.ARDPenalty
+::: gamfit.penalties
     options:
-      show_root_heading: true
+      show_root_heading: false
       heading_level: 3
-
-::: gamfit.penalties.OrderedBetaBernoulliPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.OrthogonalityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.BlockOrthogonalityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SoftmaxAssignmentSparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.TopKActivationPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SmoothThresholdPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.NuclearNormPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.ScadMcpPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.CompositePenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.Penalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.AnalyticPenaltyKind
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.PENALTY_MANIFEST
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.AuxConditionalPriorPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.ParametricAuxConditionalPriorPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.BlockSparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.OrderedBetaBernoulliPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.IsometryPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.IvaeRidgeMeanGauge
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.MechanismSparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.TotalVariationPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SheafConsistencyPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.GatedSAEDecoder
-    options:
-      show_root_heading: true
-      heading_level: 3
+      inherited_members: false
 
 ## Descriptor protocol
 
@@ -636,11 +522,6 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
 
 ::: gamfit.manifolds.ManifoldDescriptor
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.PenaltyDescriptor
     options:
       show_root_heading: true
       heading_level: 3
@@ -1122,17 +1003,7 @@ the extra when matplotlib is missing.
       show_root_heading: true
       heading_level: 3
 
-## Compositional smooth specs
-
-::: gamfit.basis.Smooth
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.SmoothSum
-    options:
-      show_root_heading: true
-      heading_level: 3
+## Smooth specs
 
 ::: gamfit.smooth.Smooth
     options:

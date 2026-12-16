@@ -137,7 +137,7 @@ _DROPPED_BY_THE_JOINT_TANGENT_FIT = {
     "constraints": lambda n: {"s(x)": "monotone_increasing"},
     "penalties": lambda n: [
         gamfit.penalties.AuxConditionalPriorPenalty(
-            lambda_per_row=np.ones((n, 1, 1)), weight=1.0, n_eff=n, target="t"
+            lambda_per_row=np.ones((n, 1, 1)), weight=1.0, target="t"
         )
     ],
     "precision_hyperpriors": lambda n: {"g": (3.0, 0.5)},

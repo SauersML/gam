@@ -1,9 +1,8 @@
 """Differentiable basis and penalty-matrix primitives, plus the basis protocol.
 
 The array functions (``bspline_basis``, ``duchon_basis``, ...) evaluate the
-same Rust basis builders the formula DSL uses. :class:`BasisDescriptor` is the
-protocol the compositional :class:`Smooth` and :class:`PeriodicHarmonic`
-implement.
+same Rust basis builders the formula DSL uses. :class:`PeriodicHarmonic`
+implements the protocol :class:`BasisDescriptor`.
 """
 
 from __future__ import annotations
@@ -25,10 +24,6 @@ from ._protocol import (
 from ._basis_descriptors import (
     PeriodicHarmonic,
 )
-from ._smooth import (
-    Smooth,
-    SmoothSum,
-)
 
 __all__ = [
     "BasisDescriptor",
@@ -39,9 +34,7 @@ __all__ = [
     "matern_basis",
     "periodic_spline_curve_basis",
     "PeriodicHarmonic",
-    "Smooth",
     "smoothness_penalty",
-    "SmoothSum",
     "sphere_basis",
     "sphere_basis_jet",
 ]

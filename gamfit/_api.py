@@ -601,17 +601,8 @@ def fit(
         standard workflow maps the named formula smooth onto the latent
         coordinate matrix and optimizes it jointly with the REML parameters.
     penalties:
-        Analytic penalty wrappers such as :class:`gamfit.penalties.OrthogonalityPenalty`
-        or :class:`gamfit.penalties.ARDPenalty`, targeted at latent block names declared
-        in ``latents``. The Rust-backed public wrappers also
-        include the SAE/assignment family
-        (:class:`gamfit.penalties.SoftmaxAssignmentSparsityPenalty`,
-        :class:`gamfit.penalties.OrderedBetaBernoulliPenalty`,
-        :class:`gamfit.penalties.TopKActivationPenalty`,
-        :class:`gamfit.penalties.SmoothThresholdPenalty`) and newer structured penalties such
-        as :class:`gamfit.penalties.ScadMcpPenalty` and
-        :class:`gamfit.penalties.NuclearNormPenalty`. ``penalties=`` is not for smooth
-        basis descriptors; pass those through ``smooths=``.
+        Penalties on the latent blocks declared in ``latents``, from
+        :mod:`gamfit.penalties`.
     smooths:
         Optional mapping from formula symbol to :class:`gamfit.smooth.Smooth`
         basis descriptor (``Duchon``, ``Matern``, ``MeasureJet``, ``Sphere``,

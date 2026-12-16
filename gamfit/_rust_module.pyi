@@ -19,14 +19,10 @@ from numpy.typing import NDArray
 from . import _rust
 
 class RustModule(Protocol):
-    ARDPenalty: type[_rust.ARDPenalty]
     AtomBirthGate: type[_rust.AtomBirthGate]
     AtomCore: type[_rust.AtomCore]
-    AuxConditionalPriorPenalty: type[_rust.AuxConditionalPriorPenalty]
     BasisError: type[_rust.BasisError]
-    BlockOrthogonalityPenalty: type[_rust.BlockOrthogonalityPenalty]
     BlockSparseDictStream: type[_rust.BlockSparseDictStream]
-    BlockSparsityPenalty: type[_rust.BlockSparsityPenalty]
     CalibratorError: type[_rust.CalibratorError]
     CircleManifold: type[_rust.CircleManifold]
     ColumnNotFoundError: type[_rust.ColumnNotFoundError]
@@ -54,24 +50,17 @@ class RustModule(Protocol):
     InvalidConfigurationError: type[_rust.InvalidConfigurationError]
     InvalidInputError: type[_rust.InvalidInputError]
     InvalidSpecificationError: type[_rust.InvalidSpecificationError]
-    IsometryPenalty: type[_rust.IsometryPenalty]
-    IvaeRidgeMeanGauge: type[_rust.IvaeRidgeMeanGauge]
     LayoutError: type[_rust.LayoutError]
     LinearSystemSolveError: type[_rust.LinearSystemSolveError]
     ManifoldBehaviorCore: type[_rust.ManifoldBehaviorCore]
     ManifoldCrosscoderCore: type[_rust.ManifoldCrosscoderCore]
     ManifoldSAE: type[_rust.ManifoldSAE]
     ManifoldSAESupport: type[_rust.ManifoldSAESupport]
-    MechanismSparsityPenalty: type[_rust.MechanismSparsityPenalty]
     MissingDependencyError: type[_rust.MissingDependencyError]
     ModelOverparameterizedError: type[_rust.ModelOverparameterizedError]
     MonotoneRootError: type[_rust.MonotoneRootError]
     NotFittedError: type[_rust.NotFittedError]
-    NuclearNormPenalty: type[_rust.NuclearNormPenalty]
-    OrderedBetaBernoulliPenalty: type[_rust.OrderedBetaBernoulliPenalty]
-    OrthogonalityPenalty: type[_rust.OrthogonalityPenalty]
     ParameterConstraintError: type[_rust.ParameterConstraintError]
-    ParametricAuxConditionalPriorPenalty: type[_rust.ParametricAuxConditionalPriorPenalty]
     PenaltySpectrumError: type[_rust.PenaltySpectrumError]
     PerfectSeparationError: type[_rust.PerfectSeparationError]
     PirlsConvergenceError: type[_rust.PirlsConvergenceError]
@@ -80,20 +69,13 @@ class RustModule(Protocol):
     ProductManifold: type[_rust.ProductManifold]
     RESPONSE_GEOMETRY_SCHEMA: str
     RemlConvergenceError: type[_rust.RemlConvergenceError]
-    ScadMcpPenalty: type[_rust.ScadMcpPenalty]
     SchemaMismatchError: type[_rust.SchemaMismatchError]
-    SheafConsistencyPenalty: type[_rust.SheafConsistencyPenalty]
-    SmoothThresholdPenalty: type[_rust.SmoothThresholdPenalty]
-    SoftmaxAssignmentSparsityPenalty: type[_rust.SoftmaxAssignmentSparsityPenalty]
     SparseDictStream: type[_rust.SparseDictStream]
-    SparsityPenalty: type[_rust.SparsityPenalty]
     SpdManifold: type[_rust.SpdManifold]
     SphereManifold: type[_rust.SphereManifold]
     StiefelManifold: type[_rust.StiefelManifold]
     Tier0SAE: type[_rust.Tier0SAE]
-    TopKActivationPenalty: type[_rust.TopKActivationPenalty]
     TorusManifold: type[_rust.TorusManifold]
-    TotalVariationPenalty: type[_rust.TotalVariationPenalty]
     _EncodedTable: type[_rust._EncodedTable]
     _EventHistoryModel: type[_rust._EventHistoryModel]
     _EventHistoryPredictor: type[_rust._EventHistoryPredictor]
@@ -151,8 +133,6 @@ class RustModule(Protocol):
     def bspline_basis_derivative(t: NDArray[np.float64], knots: NDArray[np.float64], degree: int = ..., order: int = ..., periodic: bool = ...) -> NDArray[np.float64]: ...
     @staticmethod
     def bspline_shape_constraints(knots: NDArray[np.float64], degree: int, shape: str) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-    @staticmethod
-    def build_analytic_penalty_registry_json(latents_json: str, descriptors_json: str) -> str: ...
     @staticmethod
     def build_info() -> dict[Any, Any]: ...
     @staticmethod
@@ -619,6 +599,8 @@ class RustModule(Protocol):
     def shape_matched_control(data: NDArray[np.float64], kind: str, seed: int = ...) -> NDArray[np.float64]: ...
     @staticmethod
     def shape_matched_control_f32(data: NDArray[np.float32], kind: str, seed: int = ...) -> NDArray[np.float32]: ...
+    @staticmethod
+    def sheaf_harmonic_modes(latents_json: str, penalties_json: str) -> int: ...
     @staticmethod
     def sinkhorn_barycenter_forward(atoms: NDArray[np.float64], weights: NDArray[np.float64], cost: NDArray[np.float64], eps: float) -> NDArray[np.float64]: ...
     @staticmethod

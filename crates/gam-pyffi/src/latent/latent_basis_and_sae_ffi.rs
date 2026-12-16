@@ -806,16 +806,9 @@ fn gaussian_reml_fit_latent<'py>(
     tensor_knot_offsets: Option<Vec<usize>>,
     tensor_degrees: Option<Vec<usize>>,
 ) -> PyResult<Py<PyDict>> {
-    let analytic_penalties: Option<serde_json::Value> = match analytic_penalties {
-        Some(s) => Some(serde_json::from_str(&s).map_err(serde_json_error_to_pyerr)?),
-        None => None,
-    };
-    let latent_payload = serde_json::json!({"t": {"name": "t", "n": n_obs, "d": latent_dim}});
-    let registry = build_analytic_penalty_registry_from_json(
-        Some(&latent_payload),
-        analytic_penalties.as_ref(),
-    )
-    .map_err(py_value_error)?;
+    let registry =
+        latent_analytic_penalty_registry(n_obs, latent_dim, analytic_penalties.as_deref())
+            .map_err(py_value_error)?;
     let family = AuxPriorFamily::from_name(&aux_family).map_err(py_value_error)?;
     let t_values = t.as_array().to_owned();
     let y_values = y.as_array().to_owned();
@@ -873,15 +866,9 @@ fn gaussian_reml_fit_latent<'py>(
             );
         }
     }
-    let analytic_penalties_for_thread = analytic_penalties.clone();
-    let latent_payload_for_thread = latent_payload.clone();
     let t_for_echo = t_values.clone();
     let (fit, _design, aux_strength_state) =
         detach_py_result(py, "gaussian_reml_fit_latent", move || {
-            let registry = build_analytic_penalty_registry_from_json(
-                Some(&latent_payload_for_thread),
-                analytic_penalties_for_thread.as_ref(),
-            )?;
             let effective_weights = latent_scalar_weights_with_fisher(
                 n_obs,
                 weight_values.as_ref().map(|w| w.view()),

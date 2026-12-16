@@ -1,6 +1,6 @@
 """Shared JAX value/gradient custom-VJP marshalling for penalties.
 
-The penalty-wrapper JAX path in :mod:`gamfit._penalty_frames` runs a Rust
+The JAX path of :mod:`gamfit.penalties` runs a Rust
 penalty kernel through :func:`jax.pure_callback`, exposes the scalar value as
 a :class:`jax.custom_vjp` whose backward consults the kernel's analytic
 gradient, and hands back the analytic gradient alongside.

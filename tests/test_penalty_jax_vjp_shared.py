@@ -2,7 +2,7 @@
 
 Issue #417: ``gamfit._penalty_jax_vjp.jax_value_grad_from_rust`` is the
 single marshalling contract behind the penalty-wrapper JAX path
-(``gamfit._penalty_frames.jax_penalty_value_grad``).
+(``gamfit.penalties.Penalty.value_grad``).
 
 Two things are asserted here:
 
@@ -79,14 +79,13 @@ def test_penalty_wrapper_jax_frame_matches_its_numpy_frame() -> None:
     * ``jax.grad`` of the scalar value recovers that analytic gradient
       (the ``custom_vjp`` backward is wired through the shared engine).
     """
-    from gamfit._penalties import MechanismSparsityPenalty
+    from gamfit.penalties import MechanismSparsityPenalty
 
     rng = np.random.default_rng(2417)
     d_latent, p_features = 3, 4
     penalty = MechanismSparsityPenalty(
         feature_groups=[[0, 1], [2, 3]],
         weight=0.7,
-        n_eff=50.0,
         smoothing_eps=1.0e-6,
     )
     w_np = rng.standard_normal((d_latent, p_features))
