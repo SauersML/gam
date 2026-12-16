@@ -45,8 +45,7 @@ pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
     // run.  Do not expose a boolean that cannot alter this behavior: the old
     // `--alo` flag was a silent no-op.
 
-    reject_multinomial_model(&args.model, "diagnose")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "diagnose")?;
     let parsed = parse_formula(&model.formula)?;
     // A spline-scan model (a Standard fit routed through the exact O(n)
     // smoother) keeps no dense design/Gram, and ALO leverage is defined off

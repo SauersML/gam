@@ -25,8 +25,7 @@ fn read_labelled_grid(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), St
 }
 
 pub(crate) fn run_partial_effect(args: PartialEffectArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "partial-effect")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "partial-effect")?;
     let grid = match &args.grid {
         None => PartialDependenceGrid::TrainingRange {
             n_points: args.n_points,

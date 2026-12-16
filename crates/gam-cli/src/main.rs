@@ -24,22 +24,12 @@ pub(crate) use gam::data::{
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
-pub(crate) use gam::inference::formula_dsl::{
-    LinkChoice, LinkMode, ParsedFormula, ParsedTerm,
-    parse_formula,
-    parse_surv_response,
-};
+pub(crate) use gam::inference::formula_dsl::{ParsedFormula, ParsedTerm, parse_formula};
 
 pub(crate) use gam::inference::model::{
-    FittedFamily, FittedModel as SavedModel, FittedModelPayload, PredictModelClass,
+    FittedFamily, FittedModel as SavedModel, PredictModelClass,
     load_survival_time_basis_config_from_model,
 };
-
-pub(crate) use gam::inference::model_payload_builders::{
-    StandardPayloadInputs,
-    apply_request_metadata,
-    assemble_residual_cascade_payload, assemble_spline_scan_payload, assemble_standard_payload,
-    };
 
 pub(crate) use gam_predict::input::{
     build_predict_input_for_model, build_transformation_normal_observed_scores,
@@ -54,6 +44,8 @@ pub(crate) use gam_predict::{
     PredictableModel, UncertaintyCovarianceSource, predict_gam,
     predict_gam_posterior_meanwith_backend, predict_gamwith_uncertainty,
 };
+
+pub(crate) use gam::Model;
 
 pub(crate) use gam::report;
 
@@ -70,7 +62,6 @@ pub(crate) use gam::families::survival::{
     add_survival_time_derivative_guard_offset, build_survival_time_basis, build_survival_time_offsets_for_likelihood,
     center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
     normalize_survival_time_pair,
-    parse_survival_likelihood_mode, parse_survival_time_basis_config,
     require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build, survival_derivative_guard_for_likelihood,
 };
 
@@ -97,9 +88,7 @@ pub(crate) use gam::types::{
 };
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitResult,
-    PreparedSurvivalTimeStack, WorkflowError,
-    drop_zero_weight_rows, fit_from_formula_with_notes, fit_required_columns, formula_columns,
+    FitConfig, PreparedSurvivalTimeStack, WorkflowError, fit_required_columns, formula_columns,
     is_binary_response,
     prepare_survival_time_stack, resolve_offset_column, resolve_weight_column,
 };

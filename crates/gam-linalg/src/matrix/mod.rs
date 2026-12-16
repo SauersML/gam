@@ -15,7 +15,6 @@ use ndarray::{
 };
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -4187,29 +4186,6 @@ pub trait LinearOperator {
         );
         Ok(Some((solution, info)))
     }
-    fn factorize_system(
-        &self,
-        weights: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-    ) -> Result<Box<dyn FactorizedSystem>, String> {
-        let mut system = self.diag_xtw_x(weights)?;
-        if let Some(pen) = penalty {
-            if pen.nrows() != system.nrows() || pen.ncols() != system.ncols() {
-                return Err(format!(
-                    "factorize_system penalty shape mismatch: got {}x{}, expected {}x{}",
-                    pen.nrows(),
-                    pen.ncols(),
-                    system.nrows(),
-                    system.ncols()
-                ));
-            }
-            system += pen;
-        }
-        let factor = crate::utils::StableSolver::new()
-            .factorize(&system)
-            .map_err(|e| format!("factorize_system failed: {e:?}"))?;
-        Ok(Box::new(factor))
-    }
     fn solve_system(
         &self,
         weights: &Array1<f64>,
@@ -4554,29 +4530,6 @@ impl LinearOperator for DesignMatrix {
             }
         }
     }
-
-    fn factorize_system(
-        &self,
-        weights: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-    ) -> Result<Box<dyn FactorizedSystem>, String> {
-        if weights.len() != self.nrows() {
-            return Err(format!(
-                "factorize_system dimension mismatch: weights length {} != nrows {}",
-                weights.len(),
-                self.nrows()
-            ));
-        }
-        match self {
-            Self::Dense(_) => self.factorize_system_dense(weights, penalty),
-            Self::Sparse(matrix) => {
-                let system = assemble_sparseweighted_gram_system(matrix, weights, penalty)?;
-                let factor = crate::sparse_exact::factorize_sparse_spd(&system)
-                    .map_err(|e| format!("factorize_system failed: {e:?}"))?;
-                Ok(Box::new(factor))
-            }
-        }
-    }
 }
 
 impl DenseDesignOperator for DesignMatrix {
@@ -4827,101 +4780,6 @@ impl LinearOperator for EmbeddedColumnBlock<'_> {
             .assign(&local);
         Ok(out)
     }
-}
-
-impl DesignMatrix {
-    fn factorize_system_dense(
-        &self,
-        weights: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-    ) -> Result<Box<dyn FactorizedSystem>, String> {
-        let mut system = self.diag_xtw_x(weights)?;
-        if let Some(pen) = penalty {
-            if pen.nrows() != system.nrows() || pen.ncols() != system.ncols() {
-                return Err(format!(
-                    "factorize_system penalty shape mismatch: got {}x{}, expected {}x{}",
-                    pen.nrows(),
-                    pen.ncols(),
-                    system.nrows(),
-                    system.ncols()
-                ));
-            }
-            system += pen;
-        }
-        let factor = crate::utils::StableSolver::new()
-            .factorize(&system)
-            .map_err(|e| format!("factorize_system failed: {e:?}"))?;
-        Ok(Box::new(factor))
-    }
-}
-
-fn assemble_sparseweighted_gram_system(
-    matrix: &SparseDesignMatrix,
-    weights: &Array1<f64>,
-    penalty: Option<&Array2<f64>>,
-) -> Result<SparseColMat<usize, f64>, String> {
-    certify_signed_weights(
-        "assemble_sparseweighted_gram_system",
-        weights,
-        matrix.nrows(),
-    )?;
-    let csr = matrix
-        .to_csr_arc()
-        .ok_or_else(|| "failed to obtain CSR view in factorize_system".to_string())?;
-    let sym = csr.symbolic();
-    let row_ptr = sym.row_ptr();
-    let col_idx = sym.col_idx();
-    let vals = csr.val();
-    let p = matrix.ncols();
-    let mut upper = BTreeMap::<(usize, usize), f64>::new();
-
-    for i in 0..csr.nrows() {
-        let wi = weights[i];
-        if wi == 0.0 {
-            continue;
-        }
-        let start = row_ptr[i];
-        let end = row_ptr[i + 1];
-        for a_ptr in start..end {
-            let a = col_idx[a_ptr];
-            let xa = vals[a_ptr];
-            for b_ptr in a_ptr..end {
-                let b = col_idx[b_ptr];
-                let xb = vals[b_ptr];
-                let key = if a <= b { (a, b) } else { (b, a) };
-                *upper.entry(key).or_insert(0.0) += wi * xa * xb;
-            }
-        }
-    }
-
-    if let Some(pen) = penalty {
-        if pen.nrows() != p || pen.ncols() != p {
-            return Err(format!(
-                "factorize_system penalty shape mismatch: got {}x{}, expected {}x{}",
-                pen.nrows(),
-                pen.ncols(),
-                p,
-                p
-            ));
-        }
-        for i in 0..p {
-            for j in i..p {
-                let value = pen[[i, j]];
-                if value != 0.0 {
-                    *upper.entry((i, j)).or_insert(0.0) += value;
-                }
-            }
-        }
-    }
-
-    let mut triplets = Vec::with_capacity(upper.len());
-    for ((row, col), value) in upper {
-        if value != 0.0 {
-            triplets.push(Triplet::new(row, col, value));
-        }
-    }
-    SparseColMat::try_new_from_triplets(p, p, &triplets)
-        .map_err(|_| "failed to build sparse penalized system".to_string())
 }
 
 impl DesignMatrix {

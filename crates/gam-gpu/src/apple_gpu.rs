@@ -22,7 +22,7 @@
 //! [`GpuRuntime`]: crate::GpuRuntime
 
 use crate::gpu_error::GpuError;
-use crate::{GpuDecision, GpuEligibility, GpuKernel, GpuPolicy, decide_under, global_policy};
+use crate::{GpuDecision, GpuEligibility, GpuKernel, GpuPolicy, decide_under};
 use std::sync::OnceLock;
 
 /// A Metal device as the probe described it.
@@ -232,18 +232,9 @@ pub const fn metal_compiled() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// The Metal counterpart of [`crate::decide`]: the same stage order
-/// (capability and build, then size, then the device) and the same policy
-/// semantics, consulting the Metal runtime. The CPU is never probed for, and
-/// the device is probed only when the answer still depends on it.
-pub fn decide_metal(
-    kernel: MetalKernel,
-    eligibility: GpuEligibility,
-) -> Result<MetalDecision, GpuError> {
-    decide_metal_under_policy(global_policy(), kernel, eligibility)
-}
-
-/// [`decide_metal`] under an explicit policy.
+/// The Metal counterpart of [`crate::decide_under`]: the same stage order
+/// (capability and build, then size, then the device). The device is probed only
+/// when the answer still depends on it.
 pub fn decide_metal_under_policy(
     policy: GpuPolicy,
     kernel: MetalKernel,

@@ -379,53 +379,6 @@ impl LatentManifold {
         }
     }
 
-    /// Per-axis weights for the Riemannian trust-region metric.
-    ///
-    /// Defaults use `1/scale²`: Circle scale is `2π`, Sphere scale is `π`,
-    /// Interval scale is `hi - lo`, and Euclidean scale is `1`. Product
-    /// manifolds recurse and concatenate; [`Self::ProductWithMetric`] uses
-    /// the caller-supplied weights directly.
-    pub fn metric_weights(&self) -> Vec<f64> {
-        match self {
-            Self::Euclidean => vec![1.0],
-            Self::Circle { period } => {
-                assert!(
-                    period.is_finite() && *period > 0.0,
-                    "LatentManifold::Circle requires a finite positive period; got {period}"
-                );
-                vec![1.0 / (period * period)]
-            }
-            Self::Sphere { dim } => {
-                let w = 1.0 / (std::f64::consts::PI * std::f64::consts::PI);
-                vec![w; *dim]
-            }
-            Self::Interval { lo, hi } => {
-                let scale = hi - lo;
-                assert!(
-                    scale.is_finite() && scale > 0.0,
-                    "LatentManifold::Interval requires finite lo < hi; got lo={lo}, hi={hi}"
-                );
-                vec![1.0 / (scale * scale)]
-            }
-            Self::Product(parts) => {
-                let mut out = Vec::with_capacity(self.ambient_dim(1));
-                for part in parts {
-                    out.extend(part.metric_weights());
-                }
-                out
-            }
-            Self::ProductWithMetric { manifolds, weights } => {
-                let expected: usize = manifolds.iter().map(|part| part.ambient_dim(1)).sum();
-                assert_eq!(
-                    weights.len(),
-                    expected,
-                    "LatentManifold::ProductWithMetric weights length must match ambient dimension"
-                );
-                weights.clone()
-            }
-        }
-    }
-
     /// Per-ambient-axis periodicity: `Some(period)` for an axis that wraps
     /// modulo a finite period (a `Circle` factor, including the longitude of
     /// the lat/lon sphere chart), `None` for a non-periodic axis (Euclidean,
@@ -1203,33 +1156,6 @@ impl LatentCoordValues {
 
     pub fn retraction_registry(&self) -> &LatentRetractionRegistry {
         &self.retraction_registry
-    }
-
-    /// Effective "is all Euclidean" check used by the inner solver:
-    /// returns `true` only when *both* the declared `LatentManifold` and the
-    /// optional override retraction registry are Euclidean. The registry's
-    /// own `is_all_euclidean` answers a strictly narrower question (was an
-    /// explicit non-Euclidean override installed?) and would silently miss
-    /// non-Euclidean manifolds installed via `from_matrix_with_manifold` /
-    /// `with_manifold`, which left the registry at its `all_euclidean`
-    /// default. See `retract_flat_delta` for the matching update path.
-    pub fn effective_is_all_euclidean(&self) -> bool {
-        self.manifold.is_euclidean() && self.retraction_registry.is_all_euclidean()
-    }
-
-    /// Effective per-axis trust-region metric weights. When the manifold is
-    /// non-Euclidean it is the authoritative geometric description (it
-    /// covers `Interval` and `ProductWithMetric`, which the registry's
-    /// `RetractionKind` cannot express), so we read weights from it. When
-    /// the manifold is Euclidean but an explicit override retraction was
-    /// supplied (e.g. via the JSON `retraction:` key) the registry's
-    /// weights win.
-    pub fn effective_metric_weights(&self) -> Vec<f64> {
-        if self.manifold.is_euclidean() {
-            self.retraction_registry.metric_weights(self.latent_dim)
-        } else {
-            self.manifold.metric_weights()
-        }
     }
 
     /// Effective per-axis periodicity (`Some(period)` on wrapped axes). When
