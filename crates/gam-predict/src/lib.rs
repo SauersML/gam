@@ -12,6 +12,7 @@ pub mod partial_effect;
 pub mod posterior_bands;
 pub mod posterior_predict;
 pub mod response_geometry;
+pub mod table;
 pub mod term_diagnostics;
 pub mod topology_selection;
 
@@ -26,6 +27,7 @@ pub use gam_problem::dispersion_cov::se_from_covariance;
 pub use generative::*;
 pub use posterior_bands::*;
 pub use posterior_predict::*;
+pub use table::*;
 
 use crate::binomial_location_scale::BinomialLocationScalePredictor;
 pub(crate) use crate::dispersion_location_scale::DispersionLocationScalePredictor;
@@ -1736,18 +1738,6 @@ pub struct PredictUncertaintyOptions {
     /// terms (frozen nodes/masses/band + fitted per-scale amplitudes) via
     /// `FittedModel::measure_jet_extrapolation_variance`; None elsewhere.
     pub extrapolation_variance: Option<Array1<f64>>,
-    /// Opt-in distribution-free conformal calibration of the response-scale
-    /// interval. When `Some(level)` with `level ∈ (0, 1)`, the model-based
-    /// `mean_lower` / `mean_upper` bounds are REPLACED by a split-conformal /
-    /// conformalized-scale-regression interval `μ̂(x) ± q̂·s(x)` whose finite-
-    /// sample marginal coverage is `≥ level` regardless of model
-    /// misspecification (see [`crate::conformal`]). The multiplier
-    /// `q̂` is calibrated at miscoverage `α = 1 − level` from the model's own
-    /// approximate-leave-one-out held-out residuals. This is applied by
-    /// [`predict_full_uncertainty_conformal`], which is the only path that
-    /// reads this field; `None` (the default) leaves the model-based interval
-    /// untouched. There is no CLI flag — conformal is a library-API opt-in.
-    pub conformal_level: Option<f64>,
     /// Per-row analytic prior weights `w_i` for the WEIGHTED-Gaussian
     /// observation (prediction) interval (#2077). A weighted Gaussian fit has
     /// `Var(y_i) = σ²/w_i`, so the observation band's conditional response
@@ -1772,7 +1762,6 @@ impl Default for PredictUncertaintyOptions {
             covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
             includeobservation_interval: true,
             extrapolation_variance: None,
-            conformal_level: None,
             observation_prior_weights: None,
         }
     }
@@ -3184,128 +3173,6 @@ where
     })
 }
 
-/// A genuinely held-out calibration fold for distribution-free split-conformal
-/// calibration: a [`PredictInput`] over the calibration design (so the model's
-/// own predict engine produces the response mean `μ̂(x_cal)` and the
-/// response-scale SE `s(x_cal)` at exactly those points, identically to the
-/// test path) together with the held-out, labeled response `y_cal`.
-///
-/// The fold is NOT bound to the training rows: it carries its own design and
-/// can be of any size, independent of the training set. Because the fitted
-/// predictor is independent of every calibration point, split-conformal needs
-/// no leave-one-out correction — the nonconformity score is the plain held-out
-/// residual `r_i = y_cal_i − μ̂(x_cal_i)`, normalized by `s(x_cal_i)`. See
-/// `crate::conformal::ConformalCalibrator::from_held_out_fold`.
-pub struct ConformalCalibrationFold<'a> {
-    /// Predict input over the held-out calibration design (design + offset, and
-    /// any noise/auxiliary blocks the model needs).
-    pub input: PredictInput,
-    /// Held-out, labeled calibration response `y_cal` (length = calibration rows).
-    pub y: ArrayView1<'a, f64>,
-}
-
-/// Full-uncertainty prediction with opt-in distribution-free conformal
-/// calibration of the response-scale interval.
-///
-/// This is the real predict-path caller of [`crate::conformal`].
-/// It always runs the model's own [`PredictableModel::predict_full_uncertainty`]
-/// (so the point predictions, η/mean SEs, observation interval, and provenance
-/// are exactly the model-based ones). Then, when `options.conformal_level` is
-/// `Some(level)`, it calibrates a split-conformal multiplier `q̂` from the
-/// genuinely held-out `calibration` fold at miscoverage `α = 1 − level` and
-/// OVERWRITES the response-scale `mean_lower` / `mean_upper` with the conformal
-/// interval `μ̂(x) ± q̂·s(x)`, using the result's own response-scale SE as the
-/// per-point scale `s(x)`. When `conformal_level` is `None` the model-based
-/// interval is returned unchanged.
-///
-/// # Held-out calibration, not in-sample ALO
-///
-/// The `calibration` fold is labeled data NOT used to fit the model, so it is
-/// independent of the fitted predictor and split-conformal needs no
-/// leave-one-out correction. We obtain the calibration scores by running the
-/// model's OWN predict engine on the calibration design — yielding the
-/// response means `μ̂(x_cal)` and response-scale SEs `s(x_cal)` from exactly
-/// the same source used for the test points — and form the plain held-out
-/// residuals `r_i = y_cal_i − μ̂(x_cal_i)` normalized by `s(x_cal_i)`. The
-/// calibration fold therefore carries its OWN design and may be of any size,
-/// fully decoupled from the training rows; nothing here binds the fold to the
-/// training-fit geometry.
-///
-/// The conformal interval carries finite-sample marginal coverage `≥ level`
-/// regardless of model misspecification; see the module docs of
-/// [`crate::conformal`] for the response-scale decision and the
-/// exact order-statistic multiplier.
-pub fn predict_full_uncertainty_conformal<M: PredictableModel + ?Sized>(
-    model: &M,
-    input: &PredictInput,
-    fit: &UnifiedFitResult,
-    family: &LikelihoodSpec,
-    options: &PredictUncertaintyOptions,
-    calibration: &ConformalCalibrationFold<'_>,
-) -> Result<PredictUncertaintyResult, EstimationError> {
-    let mut result = model.predict_full_uncertainty(input, fit, options)?;
-    let Some(level) = options.conformal_level else {
-        return Ok(result);
-    };
-    if !(level.is_finite() && level > 0.0 && level < 1.0) {
-        return Err(EstimationError::InvalidInput(format!(
-            "conformal_level must be in (0,1), got {level}"
-        )));
-    }
-    let alpha = 1.0 - level;
-
-    // Run the model's own predict engine on the held-out calibration fold to
-    // obtain the response mean μ̂(x_cal) and the response-scale SE s(x_cal)
-    // from exactly the source used at test time. Conformal calibration itself
-    // is disabled on this inner call (`conformal_level: None`) so it returns
-    // the plain model-based mean/SE without recursing.
-    let cal_options = PredictUncertaintyOptions {
-        conformal_level: None,
-        includeobservation_interval: false,
-        ..options.clone()
-    };
-    let cal_result = model.predict_full_uncertainty(&calibration.input, fit, &cal_options)?;
-    if cal_result.mean.len() != calibration.y.len() {
-        return Err(EstimationError::InvalidInput(format!(
-            "conformal calibration: predicted {} calibration means but y_cal has length {}",
-            cal_result.mean.len(),
-            calibration.y.len()
-        )));
-    }
-
-    // Split-conformal nonconformity must be scored on the PREDICTION scale, not
-    // the epistemic mean scale. The conformal interval covers a fresh response
-    // `Y`, whose spread is `√(SE(μ̂)² + Var(Y|μ))` — the same predictive SE the
-    // observation band uses. Normalizing by the mean SE alone (which omits the
-    // response-noise term and, for a smooth fit, is far smaller than the noise
-    // SD and varies several-fold across x) injects spurious heteroscedasticity
-    // and under-covers `Y` in the data-dense interior (#1054). For
-    // Royston–Parmar the fresh response is the horizon indicator `1{T > t}`,
-    // so the conditional variance is the Bernoulli `S(t)(1−S(t))` and the
-    // predictive SE is exactly `√(m(1−m))` by the law of total variance —
-    // never the epistemic mean SE, which measures estimation error of `S(t)`,
-    // not outcome spread.
-    let cal_scale = predictive_standard_error(
-        family,
-        &cal_result.mean,
-        &cal_result.mean_standard_error,
-        fit,
-    )?;
-    let test_scale =
-        predictive_standard_error(family, &result.mean, &result.mean_standard_error, fit)?;
-    let calibrator = ConformalCalibrator::from_held_out_fold(
-        calibration.y,
-        cal_result.mean.view(),
-        cal_scale.view(),
-        alpha,
-    )?;
-    let bounds = ResponseBounds::for_family(&family.response);
-    let (lower, upper) = calibrator.calibrated_interval(&result.mean, &test_scale, bounds)?;
-    result.mean_lower = lower;
-    result.mean_upper = upper;
-    Ok(result)
-}
-
 /// Predictive (observation-scale) standard error `√(SE(μ̂)² + E[Var(Y|μ)])` per
 /// row ([`family_predictive_variance`]), the spread of a fresh response the
 /// conformal prediction interval must cover. A missing fitted dispersion is a
@@ -3314,11 +3181,12 @@ pub fn predict_full_uncertainty_conformal<M: PredictableModel + ?Sized>(
 /// horizon indicators the marginal predictive variance is exactly `m(1−m)`,
 /// independently of how an approximate mean SE partitions total variance into
 /// epistemic and conditional components.
-fn predictive_standard_error<S>(
+pub(crate) fn predictive_standard_error<S>(
     family: &LikelihoodSpec,
     mean: &Array1<f64>,
     mean_standard_error: &Array1<f64>,
     source: &S,
+    prior_weights: Option<&Array1<f64>>,
 ) -> Result<Array1<f64>, EstimationError>
 where
     S: UncertaintyCovarianceSource + ?Sized,
@@ -3361,7 +3229,7 @@ where
         Some(&complement),
         &mean_variance,
         source,
-        None,
+        prior_weights,
     )?
     .ok_or_else(|| {
         EstimationError::InvalidInput(format!(
@@ -3463,7 +3331,7 @@ mod tests {
         let gaussian = gam_spec::LikelihoodSpec::gaussian_identity();
         let output = predict_gamwith_uncertainty(x.view(), beta.view(), offset.view(), gaussian.clone(), &covariance, &options).unwrap();
         assert!(output.observation_lower.is_none() && output.observation_upper.is_none());
-        let error = predictive_standard_error(&gaussian, &array![0.0], &array![0.1], &covariance).expect_err("raw covariance has no Gaussian residual scale");
+        let error = predictive_standard_error(&gaussian, &array![0.0], &array![0.1], &covariance, None).expect_err("raw covariance has no Gaussian residual scale");
         assert!(error.to_string().contains("requires fitted observation-scale dispersion"), "{error}");
     }
 
@@ -5519,7 +5387,7 @@ mod tests {
         // still Bernoulli(m), so its scale remains sqrt(m(1-m)); it must not
         // silently become the oversized epistemic SE.
         let mean_se = array![0.5, 0.8, 0.4];
-        let scale = predictive_standard_error(&family, &mean, &mean_se, &fit)
+        let scale = predictive_standard_error(&family, &mean, &mean_se, &fit, None)
             .expect("Royston-Parmar has an analytic Bernoulli predictive scale");
         for i in 0..mean.len() {
             let expected = (mean[i] * (1.0 - mean[i])).sqrt();
@@ -5538,6 +5406,7 @@ mod tests {
             &array![2.0],
             &array![0.1],
             &Array2::eye(1),
+            None,
         )
         .expect_err("missing Gamma dispersion must not fall back to the mean SE");
         assert!(
@@ -6033,9 +5902,6 @@ mod test_support;
 
 #[cfg(test)]
 mod conformal_coverage_quality_tests;
-
-#[cfg(test)]
-mod conformal_held_out_calibration_fold_size_mismatch_tests;
 
 #[cfg(test)]
 mod large_scale_reml_stress_tests;

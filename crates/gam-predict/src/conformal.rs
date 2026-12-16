@@ -42,52 +42,12 @@
 //! interpolation between order statistics would void the finite-sample coverage
 //! proof.
 //!
-//! # Where the calibration lives, and how it is wired
+//! # Response scale
 //!
-//! Conformal calibration is a *post-fit* operation: a single scalar `q̂` is
-//! derived once and then applied per prediction, from a held-out fold:
-//!
-//! * **Held-out fold (the predict-path default).** When the calibration data
-//!   were NOT used to fit the model — a genuinely held-out, labeled fold — the
-//!   fitted predictor is already independent of every calibration point, so no
-//!   leave-one-out correction is needed. The score is the plain held-out
-//!   residual `r_i = y_cal_i − μ̂(x_cal_i)` normalized by the effective scale
-//!   derived from the model's predict-time response-scale SE `s(x_cal_i)`.
-//!   This is
-//!   `ConformalCalibrator::from_held_out_fold`, driven by
-//!   `gam_predict::predict_full_uncertainty_conformal` over a
-//!   `gam_predict::ConformalCalibrationFold`. The fold carries
-//!   its own design and may be of ANY size, fully decoupled from the training
-//!   rows.
-//!
-//! The predict path consumes `q̂` through the opt-in
-//! `conformal_level` field on
-//! `gam_predict::PredictUncertaintyOptions`, which calls
-//! `ConformalCalibrator::calibrated_interval` to replace the model-based
-//! response-scale bounds with the conformal ones.
-//!
-//! # Response scale vs. link scale
-//!
-//! The interval the caller consumes is on the *response* scale
-//! (`μ̂ ± q̂·s_eff`), and the held-out split-conformal coverage guarantee is a
-//! statement about `Y` on the response scale. We therefore build the
-//! calibration scores on the response scale:
-//!
-//!   r_i = y_i − g⁻¹(η̃_i)
-//!
-//! where `η̃_i` is the leave-one-out linear predictor and `g⁻¹` the family
-//! inverse link, and the per-point scale is the response-scale SE
-//! `s_i = |dμ/dη|·se_bayes_i`. At predict time the matching raw scale `s(x)` is
-//! the response-scale standard error the predict engine already produces
-//! (`mean_standard_error`), passed through the same effective-scale map.
-//! Calibration and prediction thus draw their scale from the *same* source and
-//! transform it identically, which is exactly what conformalized scale
-//! regression requires. For Gaussian-identity the response scale is exact; for
-//! the monotone links gam fits (logit/probit/cloglog/log) the response map is
-//! monotone so the symmetric `±q̂·s_eff(x)` interval is well defined, and it is
-//! finally clamped to the family support — keeping the held-out split guarantee
-//! about `Y` directly rather than relying on a delta-method linearization that
-//! the coverage proof does not need.
+//! The guarantee is about `Y`, so the scores are residuals `y_i − μ̂(x_i)` on the response scale of
+//! rows the fit never saw, divided by the standard deviation of a fresh response there
+//! (`crate::conformal_routes::split_conformal_prediction`). Calibration and prediction read both from
+//! the same prediction function. The fold carries its own design and may be of any size.
 
 use crate::interval_policy::ResponseBounds;
 use gam_math::quantile::order_statistic;
@@ -195,9 +155,7 @@ pub struct ConformalCalibrator {
 }
 
 impl ConformalCalibrator {
-    /// Build a calibrator directly from held-out residuals and per-point
-    /// raw scales. This is the pure core both
-    /// `ConformalCalibrator::from_held_out_fold` and the e2e tests route through.
+    /// The calibrator of held-out residuals and their raw scales.
     pub(crate) fn from_residuals_and_scales(
         residuals: ArrayView1<'_, f64>,
         scales: ArrayView1<'_, f64>,
@@ -208,32 +166,10 @@ impl ConformalCalibrator {
         Ok(Self { q_hat })
     }
 
-    /// Build a calibrator from a genuinely held-out calibration fold.
-    ///
-    /// This is the correct split-conformal path when the calibration data were
-    /// NOT used to fit the model: a held-out fold needs no leave-one-out
-    /// correction, because the fitted predictor is already independent of every
-    /// calibration point. The honest nonconformity score is the *plain*
-    /// held-out residual on the response scale,
-    ///
-    ///   r_i = y_cal_i − μ̂(x_cal_i),
-    ///
-    /// normalized (for conformalized scale regression) by the effective scale
-    /// derived from the model's own predict-time response-scale standard error
-    /// `s_i = s(x_cal_i)` — the SAME scale source and transform applied at test
-    /// time by
-    /// `Self::calibrated_interval`. With those scores the exact
-    /// order-statistic multiplier `q̂` gives finite-sample marginal coverage
-    /// `P(Y ∈ μ̂(x) ± q̂·s_eff(x)) ≥ 1 − α` (Vovk et al.; Romano, Patterson &
-    /// Candès 2019), provided the calibration and test points are exchangeable
-    /// — which they are for an i.i.d. held-out fold.
-    ///
-    /// `mu_cal` and `scale_cal` are the model's predict-time response mean and
-    /// response-scale SE at the calibration design points (produced by exactly
-    /// the same predict engine used for the test points), and `y_cal` is the
-    /// held-out response. No fit geometry, no ALO, and no binding of the fold
-    /// to the training rows is involved — so a calibration fold of any size is
-    /// accepted.
+    /// The calibrator of a held-out labeled fold: its responses, and the model's mean and raw scale at
+    /// its rows. The fitted predictor is independent of the fold, so the plain residuals need no
+    /// leave-one-out correction and the exact order statistic gives finite-sample marginal coverage
+    /// for exchangeable calibration and test points (Vovk et al.; Romano, Patterson & Candès 2019).
     pub(crate) fn from_held_out_fold(
         y_cal: ArrayView1<'_, f64>,
         mu_cal: ArrayView1<'_, f64>,

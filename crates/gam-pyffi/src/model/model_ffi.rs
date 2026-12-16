@@ -71,6 +71,18 @@ struct PyPredictOptions {
     observation_interval: Option<bool>,
 }
 
+impl PyPredictOptions {
+    /// The options as the library's one-value-per-row prediction reads them.
+    fn for_table(&self) -> Result<gam_predict::PredictOptions<'static>, String> {
+        Ok(gam_predict::PredictOptions {
+            level: self.interval,
+            covariance_mode: parse_covariance_mode(self.covariance_mode.as_deref())?,
+            observation_interval: self.observation_interval.unwrap_or(false),
+            ..Default::default()
+        })
+    }
+}
+
 /// Validated, typed fitted model retained by the Python `Model` shell.
 ///
 /// Persistence remains byte-based, but every accessor shares this immutable
@@ -230,51 +242,6 @@ struct SchemaIssue {
 struct SchemaCheckPayload {
     ok: bool,
     issues: Vec<SchemaIssue>,
-}
-
-#[derive(Serialize)]
-struct PredictionPayload {
-    columns: BTreeMap<String, Vec<f64>>,
-    /// Predictive-class discriminator (e.g. "standard", "transformation-normal",
-    /// "bernoulli marginal-slope"). The Python `shape_predict_response` dispatcher
-    /// reads this to pick the right shaper, exactly as the survival payload's
-    /// `model_class` does. Standard models historically omitted it, which broke
-    /// `Model.predict()` with `KeyError: 'model_class'` once the defensive
-    /// `parsed.get(...)` fallback was removed from the post-shim shaper (#866/#867).
-    model_class: String,
-    /// Response-scale point column of this class (`PredictModelClass::point_column`).
-    point_column: &'static str,
-    /// Point-payload shape of this model (`FittedModel::prediction_point_shape`);
-    /// the Python shaper branches on it instead of the class label.
-    point_shape: &'static str,
-    /// Ordered point columns of a multi-curve point (`expectile_curves`: one
-    /// column per expectile level, in increasing level order). Omitted for
-    /// single-column points, which `point_column` names.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    point_columns: Option<Vec<String>>,
-    /// Inverse-link family kind tag (`identity`, `logit`, `probit`, `log`, ...).
-    family: String,
-    /// Provenance of the returned prediction interval (#942). Present only on
-    /// the conformal routes, which name the full-conformal or split-conformal
-    /// construction they ran. `None` (omitted) for point-only and model-based
-    /// predictions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    interval_method: Option<String>,
-    /// Exact covariance definition used for model-based interval uncertainty.
-    /// Omitted for point-only and conformal predictions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    covariance_source: Option<String>,
-    /// Exact covariance definition used to integrate a posterior-mean POINT
-    /// prediction (#2296) — conditional by definition on curved links, and a
-    /// separate fact from the band's `covariance_source`. Omitted when the
-    /// point is a plug-in that consulted no coefficient covariance.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    point_covariance_source: Option<String>,
-    /// What a posterior-mean POINT is conditional on when the fit withheld its
-    /// covariance (gam#2985): `PointCovarianceProvenance::explain`. Omitted when
-    /// the point integrates the fit's own covariance.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    point_covariance_note: Option<String>,
 }
 
 /// Typed wire payload for NUTS posterior draws.
@@ -1757,9 +1724,10 @@ fn predict_table(
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let model = Arc::clone(&model.model);
+    let predicting = Arc::clone(&model);
     detach_predict_result(py, "predict_table", move || {
         predict_encoded_table_configured_impl(
-            &model,
+            &predicting,
             dataset,
             interval,
             covariance_mode,
@@ -1767,7 +1735,7 @@ fn predict_table(
             time_grid,
         )
     })?
-    .into_py(py)
+    .into_py(py, &model)
 }
 
 #[pyfunction]
@@ -1997,16 +1965,17 @@ fn predict_table_conformal(
         .map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let calibration_dataset = calibration_rows.dataset.clone();
-    let payload = detach_py_result(py, "predict_table_conformal", move || {
+    let predicting = Arc::clone(&model);
+    let prediction = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
-            &model,
+            &predicting,
             dataset,
             calibration_dataset,
             conformal_level,
             options_json.as_deref(),
         )
     })?;
-    prediction_payload_into_py(py, payload)
+    prediction_into_py(py, &model, prediction)
 }
 
 #[pyfunction]
@@ -3882,38 +3851,6 @@ fn torch_smooth_dispatch_key(spec_kind: &str) -> PyResult<String> {
         .map(|entry| entry.as_str().to_string())
         .map_err(PyValueError::new_err)
 }
-
-const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
-    // Estimand-explicit schema (#2785): the plug-in pair, the posterior
-    // estimand, then its uncertainty columns, in the order the docs list them.
-    "linear_predictor_plugin",
-    "mean_plugin",
-    "posterior_mean",
-    "linear_predictor_standard_error",
-    "posterior_mean_standard_error",
-    "posterior_mean_lower",
-    "posterior_mean_upper",
-    // Class-specific schema retained by the transformation-normal and
-    // Bernoulli marginal-slope classes.
-    "linear_predictor",
-    "mean",
-    "std_error",
-    "mean_lower",
-    "mean_upper",
-    // The marginal-slope posterior mean's derivative in its score column, on
-    // the probability and the probit scale.
-    "mean_score_derivative",
-    "probit_score_derivative",
-    // Response-scale observation (prediction) interval, emitted only when
-    // `observation_interval=True` and the family supports it; ordered after
-    // the credible mean interval so the standard schema stays stable when off.
-    "observation_lower",
-    "observation_upper",
-    // Issue #365: location-scale / GAMLSS families emit the fitted per-row
-    // distribution scale (e.g. Gaussian σ) so the learned `noise_formula`
-    // function is retrievable from Python; ordered after the mean columns.
-    "noise_scale",
-];
 
 /// The formula response selection races, `response ~ s(<predictors>, type=AUTO)`, and its
 /// number of predictors: every column of the table the fit described by `config_json` does
@@ -6309,8 +6246,7 @@ fn gaussian_reml_fit_positions_batched_backward<'py>(
 #[cfg(test)]
 mod prediction_payload_tests {
     use super::{
-        PredictionPayload, SurvivalPredictionJsonPayload, SurvivalPredictionPayload,
-        parse_covariance_mode,
+        SurvivalPredictionJsonPayload, SurvivalPredictionPayload, parse_covariance_mode,
     };
     use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions};
     use std::collections::BTreeMap;
@@ -6333,68 +6269,6 @@ mod prediction_payload_tests {
         assert!(
             parse_covariance_mode(Some("required")).is_err(),
             "the removed compatibility spelling must not remain as a dead mode"
-        );
-    }
-
-    #[test]
-    fn model_based_prediction_payload_exposes_exact_covariance_source() {
-        let payload = PredictionPayload {
-            columns: BTreeMap::from([("mean".to_string(), vec![1.0])]),
-            model_class: "standard".to_string(),
-            point_column: "posterior_mean",
-            point_shape: "estimand_explicit",
-            point_columns: None,
-            family: "identity".to_string(),
-            interval_method: None,
-            covariance_source: Some("smoothing-corrected".to_string()),
-            point_covariance_source: Some("conditional".to_string()),
-            point_covariance_note: None,
-        };
-
-        let value = serde_json::to_value(payload).expect("serialize prediction payload");
-        assert_eq!(
-            value
-                .get("covariance_source")
-                .and_then(|item| item.as_str()),
-            Some("smoothing-corrected")
-        );
-        assert!(
-            value.get("point_covariance_note").is_none(),
-            "a point on the fit's own covariance carries no note"
-        );
-    }
-
-    /// gam#2985: a withheld fit's posterior-mean point reaches Python with the
-    /// typed provenance note beside its covariance source.
-    #[test]
-    fn a_withheld_fit_prediction_payload_carries_its_point_note_2985() {
-        let declined = gam::estimate::CovarianceDeclined::
-            BmsGeneratedRegressorResidualRepairChannelUnavailable {
-                unavailable_channel: "the pin's missing channel".to_string(),
-            };
-        let note =
-            gam_predict::PointCovarianceProvenance::ConditionalOnFittedLatentLaw { declined }.explain();
-        let payload = PredictionPayload {
-            columns: BTreeMap::from([("posterior_mean".to_string(), vec![0.4])]),
-            model_class: "bernoulli marginal-slope".to_string(),
-            point_column: "posterior_mean",
-            point_shape: "estimand_explicit",
-            point_columns: None,
-            family: "probit".to_string(),
-            interval_method: None,
-            covariance_source: None,
-            point_covariance_source: Some("conditional".to_string()),
-            point_covariance_note: Some(note.clone()),
-        };
-        let value = serde_json::to_value(payload).expect("serialize prediction payload");
-        assert_eq!(
-            value.get("point_covariance_note").and_then(|item| item.as_str()),
-            Some(note.as_str())
-        );
-        assert!(
-            note.contains("conditional on the fitted latent law")
-                && note.contains("the pin's missing channel"),
-            "{note}"
         );
     }
 

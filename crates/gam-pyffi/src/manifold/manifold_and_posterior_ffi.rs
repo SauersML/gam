@@ -2585,47 +2585,6 @@ mod batch_tests {
     }
 
     #[test]
-    fn ordered_prediction_columns_places_noise_scale_after_mean_columns() {
-        // Issue #365 (secondary defect): the fitted location-scale `noise_scale`
-        // must be a first-class prediction column reachable from Python and
-        // ordered with the other model outputs, not appended arbitrarily after
-        // user/id columns. A location-scale prediction emits the standard mean
-        // columns plus `noise_scale`; the ordered schema must interleave it
-        // right after `mean_upper` (the last preferred mean column) and keep any
-        // non-preferred extras behind the preferred block.
-        let columns: BTreeMap<String, Vec<f64>> = [
-            ("mean_upper", 2.0),
-            ("noise_scale", 0.7),
-            ("linear_predictor", 1.0),
-            ("row_id", 42.0),
-            ("mean", 1.1),
-            ("std_error", 0.2),
-            ("mean_lower", 0.1),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), vec![value]))
-        .collect();
-        let ordered: Vec<String> = ordered_prediction_column_entries(columns)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        assert_eq!(
-            ordered,
-            [
-                "linear_predictor",
-                "mean",
-                "std_error",
-                "mean_lower",
-                "mean_upper",
-                "noise_scale",
-                "row_id",
-            ],
-            "noise_scale must be ordered immediately after the mean columns and \
-             before non-preferred extras"
-        );
-    }
-
-    #[test]
     fn gaussian_reml_batched_matches_single_fit_on_ragged_offsets() {
         let x = array![
             [1.0, 0.0],

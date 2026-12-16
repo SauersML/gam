@@ -1,0 +1,460 @@
+//! A saved model's prediction on a table: the function behind `gam predict` and gamfit's
+//! `Model.predict` for every model class but survival, whose surfaces are
+//! [`gam_models::survival::predict`]'s.
+//!
+//! Rows are predicted in chunks whose size depends on the coefficient count alone, so the memory
+//! beyond the table and the published columns does not grow with the number of rows.
+
+use crate::interval_policy::{PredictionRequest, resolve_prediction_request};
+use crate::{
+    FittedModelPredictExt, InferenceCovarianceMode, IntervalReference, PointCovarianceProvenance,
+    PredictableModel, joint_expectile_curves,
+};
+use gam_data::EncodedDataset;
+use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
+use gam_models::inference::model::{FittedModel, PredictModelClass};
+use gam_models::inference::predict_input::build_predict_input_for_model;
+use gam_models::survival::construction::SurvivalLikelihoodMode;
+use gam_models::survival::predict::{
+    require_saved_survival_likelihood_mode, saved_fit_result,
+};
+use gam_solve::model_types::UnifiedFitResult;
+use ndarray::{Array1, s};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use std::collections::HashMap;
+use std::ops::Range;
+
+/// What to publish beside the posterior-mean point, and where the offsets come from.
+#[derive(Clone, Debug, Default)]
+pub struct PredictOptions<'a> {
+    /// Coverage of the bands; `None` publishes points only.
+    pub level: Option<f64>,
+    /// `None` is the definition the fit publishes. A named one is a requirement, refused when the
+    /// fit cannot supply it.
+    pub covariance_mode: Option<InferenceCovarianceMode>,
+    /// Also publish the band of a fresh response, at `level`.
+    pub observation_interval: bool,
+    /// Columns read in place of the model's saved offset columns.
+    pub offset_column: Option<&'a str>,
+    pub noise_offset_column: Option<&'a str>,
+}
+
+/// Named columns, one value per row in publication order, and the covariance behind them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prediction {
+    pub columns: Vec<(String, Vec<f64>)>,
+    /// `None` for a point that consults no covariance.
+    pub point_covariance: Option<InferenceCovarianceMode>,
+    pub uncertainty_covariance: Option<InferenceCovarianceMode>,
+    /// What the posterior-mean point is conditional on when the fit withheld its covariance
+    /// (gam#2985).
+    pub point_note: Option<String>,
+    /// How a band that is not the posterior's was built.
+    pub interval_method: Option<String>,
+}
+
+impl Prediction {
+    pub fn column(&self, name: &str) -> Option<&[f64]> {
+        self.columns
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, values)| values.as_slice())
+    }
+
+    /// Appends the rows of `next`, which publishes the same columns.
+    fn extend(&mut self, next: Prediction) -> Result<(), String> {
+        let names = |part: &Prediction| -> Vec<String> {
+            part.columns.iter().map(|(name, _)| name.clone()).collect()
+        };
+        if names(self) != names(&next) {
+            return Err(format!(
+                "internal error: two row chunks of one prediction publish {:?} and {:?}",
+                names(self),
+                names(&next)
+            ));
+        }
+        for ((_, values), (_, more)) in self.columns.iter_mut().zip(next.columns) {
+            values.extend(more);
+        }
+        Ok(())
+    }
+}
+
+/// The mean and noise offsets of a table's rows, each from its named column or zero.
+pub fn resolve_prediction_offsets(
+    model: &FittedModel,
+    table: &EncodedDataset,
+    col_map: &HashMap<String, usize>,
+    offset_column: Option<&str>,
+    noise_offset_column: Option<&str>,
+) -> Result<(Array1<f64>, Array1<f64>), String> {
+    let class = model.predict_model_class();
+    let second_predictor = match class {
+        PredictModelClass::Standard | PredictModelClass::TransformationNormal => false,
+        PredictModelClass::GaussianLocationScale
+        | PredictModelClass::BinomialLocationScale
+        | PredictModelClass::DispersionLocationScale
+        | PredictModelClass::BernoulliMarginalSlope => true,
+        PredictModelClass::Survival => matches!(
+            require_saved_survival_likelihood_mode(model)?,
+            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
+        ),
+    };
+    if noise_offset_column.is_some() && !second_predictor {
+        return Err(format!(
+            "a noise offset needs a model with a second predictor (location-scale or \
+             marginal-slope); this is a {} model without one",
+            class.name()
+        ));
+    }
+    Ok((
+        resolve_offset_column(table, col_map, offset_column)?,
+        resolve_offset_column(table, col_map, noise_offset_column)?,
+    ))
+}
+
+/// Predicts every row of `table`, encoded against the model's schema.
+///
+/// The model class names its columns: the plug-in pair and the posterior mean, the fitted
+/// response-side scale and expectile curves of the classes that have them, then the posterior
+/// standard errors, the posterior band and the observation band that `options` asks for.
+pub fn predict_table(
+    model: &FittedModel,
+    table: &EncodedDataset,
+    options: &PredictOptions<'_>,
+) -> Result<Prediction, String> {
+    if let Some(level) = options.level
+        && !(level > 0.0 && level < 1.0)
+    {
+        return Err(format!("a coverage level lies in (0, 1), got {level}"));
+    }
+    if options.observation_interval && options.level.is_none() {
+        return Err(
+            "an observation band is published at the posterior band's level: ask for both"
+                .to_string(),
+        );
+    }
+    if model.predict_model_class() == PredictModelClass::Survival {
+        return Err("a survival model predicts surfaces, not one value per row".to_string());
+    }
+    let col_map = table.column_map();
+    // A prior-weighted fit's fresh response has variance `φ/wᵢ`, so its band needs the row's own
+    // weight (gam#2077).
+    let weights = model
+        .weight_column
+        .as_deref()
+        .filter(|_| options.observation_interval)
+        .map(|column| resolve_weight_column(table, &col_map, Some(column)))
+        .transpose()?;
+    let feature = |name: &str| {
+        col_map
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("prediction data is missing the model's feature column '{name}'"))
+    };
+    let rows = table.values.nrows();
+    if (model.spline_scan.is_some() || model.residual_cascade.is_some())
+        && options.offset_column.or(options.noise_offset_column).is_some()
+    {
+        return Err("an exact smoother is fitted without an offset and predicts without one".to_string());
+    }
+    if let Some((name, fit)) = model.saved_spline_scan().map_err(String::from)? {
+        let column = table.values.column(feature(name)?);
+        return exact_smoother_prediction(
+            rows,
+            |row| fit.predict(column[row]).map_err(|error| error.to_string()),
+            fit.residual_degrees_of_freedom(),
+            fit.sigma2,
+            weights.as_ref(),
+            options,
+        );
+    }
+    if let Some((names, fit)) = model.saved_residual_cascade().map_err(String::from)? {
+        let columns = names
+            .iter()
+            .map(|name| feature(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        return exact_smoother_prediction(
+            rows,
+            |row| {
+                let point: Vec<f64> = columns.iter().map(|&j| table.values[[row, j]]).collect();
+                fit.predict(&point).map_err(|error| error.to_string())
+            },
+            fit.residual_degrees_of_freedom(),
+            fit.sigma2,
+            weights.as_ref(),
+            options,
+        );
+    }
+
+    let offset_column = options.offset_column.or(model.offset_column.as_deref());
+    let noise_offset_column = options
+        .noise_offset_column
+        .or(model.noise_offset_column.as_deref());
+    let (offset, noise_offset) =
+        resolve_prediction_offsets(model, table, &col_map, offset_column, noise_offset_column)?;
+    let predictor = model.predictor().map_err(|reason| {
+        format!(
+            "the saved {} model could not construct a predictor: {reason}",
+            model.predict_model_class().name()
+        )
+    })?;
+    let fit = saved_fit_result(model)?;
+    let pass = RowPass {
+        model,
+        predictor: &*predictor,
+        covariance_mode: options
+            .covariance_mode
+            .unwrap_or_else(|| fit.published_covariance_mode()),
+        fit,
+        table,
+        col_map: &col_map,
+        offset: &offset,
+        noise_offset: &noise_offset,
+        noise_offset_supplied: noise_offset_column.is_some(),
+        weights: weights.as_ref(),
+        level: options.level,
+        observation_interval: options.observation_interval,
+    };
+    let chunk = chunk_rows(fit.beta.len());
+    let starts: Vec<usize> = (0..rows.max(1)).step_by(chunk).collect();
+    let parts = starts
+        .into_par_iter()
+        .map(|start| {
+            let end = (start + chunk).min(rows);
+            pass.predict(start..end).map_err(|error| {
+                if rows > chunk {
+                    format!("{error} (rows are counted from row {start} of the table)")
+                } else {
+                    error
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut parts = parts.into_iter();
+    let mut whole = parts.next().unwrap_or_default();
+    for (_, values) in &mut whole.columns {
+        values.reserve_exact(rows - values.len());
+    }
+    for part in parts {
+        whole.extend(part)?;
+    }
+    Ok(whole)
+}
+
+/// Rows per chunk: as many as the library's working-memory target holds, and at least one per
+/// coefficient, so that the covariance factorization each chunk repeats stays below the cost of its
+/// rows' variances.
+pub(crate) fn chunk_rows(coefficients: usize) -> usize {
+    let width = coefficients.max(1);
+    gam_runtime::resource::rows_for_target_bytes(
+        gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes,
+        width,
+    )
+    .max(width)
+}
+
+/// One prediction's model, inputs and request, shared by its row chunks.
+struct RowPass<'a> {
+    model: &'a FittedModel,
+    predictor: &'a dyn PredictableModel,
+    fit: &'a UnifiedFitResult,
+    covariance_mode: InferenceCovarianceMode,
+    table: &'a EncodedDataset,
+    col_map: &'a HashMap<String, usize>,
+    offset: &'a Array1<f64>,
+    noise_offset: &'a Array1<f64>,
+    noise_offset_supplied: bool,
+    weights: Option<&'a Array1<f64>>,
+    level: Option<f64>,
+    observation_interval: bool,
+}
+
+impl RowPass<'_> {
+    fn predict(&self, rows: Range<usize>) -> Result<Prediction, String> {
+        let data = self.table.values.slice(s![rows.clone(), ..]);
+        let of_rows = |values: &Array1<f64>| values.slice(s![rows.clone()]).to_owned();
+        let input = build_predict_input_for_model(
+            self.model,
+            data,
+            self.col_map,
+            self.model.training_headers.as_ref(),
+            &of_rows(self.offset),
+            &of_rows(self.noise_offset),
+            self.noise_offset_supplied,
+        )?;
+        // The measure-jet terms' off-support ignorance is priced on the raw rows: the design input is
+        // clipped to the training ranges, which would freeze the distance at the hull.
+        let extrapolation_variance = match self.level {
+            Some(_) => self
+                .model
+                .measure_jet_extrapolation_variance(data, self.col_map)
+                .map_err(String::from)?,
+            None => None,
+        };
+        let resolved = resolve_prediction_request(
+            self.predictor,
+            &input,
+            self.fit,
+            self.model.prediction_uses_posterior_mean(),
+            &PredictionRequest {
+                interval: self.level,
+                covariance_mode: self.covariance_mode,
+                observation_interval: self.observation_interval,
+                observation_prior_weights: self.weights.map(of_rows),
+                extrapolation_variance,
+            },
+        )
+        .map_err(|error| format!("prediction failed: {error}"))?;
+        let class = self.model.predict_model_class();
+        if self.observation_interval && resolved.observation_lower.is_none() {
+            return Err(format!(
+                "a {} model has no conditional response variance to form an observation band from",
+                class.name()
+            ));
+        }
+        let posterior_mean = resolved
+            .posterior_mean
+            .ok_or("prediction did not produce its posterior mean")?;
+        let explicit = class.publishes_estimand_explicit_schema();
+        let named = |explicit_name: &str, class_name: &str| {
+            if explicit { explicit_name } else { class_name }.to_string()
+        };
+        let noise_scale = self
+            .predictor
+            .predict_noise_scale(&input)
+            .map_err(|error| format!("noise-scale prediction failed: {error}"))?;
+        let curves = joint_expectile_curves(self.model, self.predictor, &input, &posterior_mean)
+            .map_err(|error| format!("expectile curve prediction failed: {error}"))?;
+        let (mean_derivative, probit_derivative) = resolved
+            .score_derivative
+            .map_or((None, None), |derivative| {
+                (Some(derivative.mean), Some(derivative.probit))
+            });
+        let columns = [
+            (
+                named("linear_predictor_plugin", "linear_predictor"),
+                Some(resolved.linear_predictor_plugin),
+            ),
+            ("mean_plugin".to_string(), Some(resolved.mean_plugin)),
+            (class.point_column().to_string(), Some(posterior_mean)),
+            ("noise_scale".to_string(), noise_scale),
+        ]
+        .into_iter()
+        .chain(
+            curves
+                .into_iter()
+                .flatten()
+                .map(|(name, curve)| (name, Some(curve))),
+        )
+        .chain([
+            ("mean_score_derivative".to_string(), mean_derivative),
+            ("probit_score_derivative".to_string(), probit_derivative),
+            (
+                named("linear_predictor_standard_error", "eta_std_error"),
+                resolved.linear_predictor_standard_error,
+            ),
+            (
+                named("posterior_mean_standard_error", "std_error"),
+                resolved.posterior_mean_standard_error,
+            ),
+            (
+                named("posterior_mean_lower", "mean_lower"),
+                resolved.posterior_mean_lower,
+            ),
+            (
+                named("posterior_mean_upper", "mean_upper"),
+                resolved.posterior_mean_upper,
+            ),
+            ("observation_lower".to_string(), resolved.observation_lower),
+            ("observation_upper".to_string(), resolved.observation_upper),
+        ])
+        .filter_map(|(name, values)| Some((name, values?.to_vec())))
+        .collect();
+        Ok(Prediction {
+            columns,
+            point_covariance: resolved.point_covariance_source,
+            uncertainty_covariance: resolved.uncertainty_covariance_source,
+            point_note: resolved
+                .point_covariance_provenance
+                .as_ref()
+                .map(PointCovarianceProvenance::explain),
+            interval_method: None,
+        })
+    }
+}
+
+/// Predicts from a smoother that carries its exact Gaussian posterior under an identity link:
+/// `moments(row)` is the posterior mean and variance of the smooth at the row. `σ̂²` is profiled, so
+/// both bands are Student-t on the restricted degrees of freedom, and a fresh response adds `σ̂²/wᵢ`.
+fn exact_smoother_prediction(
+    rows: usize,
+    moments: impl Fn(usize) -> Result<(f64, f64), String> + Sync,
+    degrees_of_freedom: f64,
+    sigma2: f64,
+    weights: Option<&Array1<f64>>,
+    options: &PredictOptions<'_>,
+) -> Result<Prediction, String> {
+    if options.level.is_some()
+        && options.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected)
+    {
+        return Err(
+            "an exact smoother's posterior variance is conditional on its profiled smoothing \
+             parameter, and no smoothing-corrected one exists for it (gam#2296): ask for the \
+             conditional covariance"
+                .to_string(),
+        );
+    }
+    let (mean, variance): (Vec<f64>, Vec<f64>) = (0..rows)
+        .into_par_iter()
+        .map(|row| {
+            let (mean, variance) =
+                moments(row).map_err(|error| format!("prediction failed at row {row}: {error}"))?;
+            Ok((mean, variance.max(0.0)))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .into_iter()
+        .unzip();
+    let mut columns = Vec::new();
+    if let Some(level) = options.level {
+        let multiplier = IntervalReference::StudentT { degrees_of_freedom }
+            .central_multiplier(level)
+            .map_err(|error| error.to_string())?;
+        let end = |side: f64, noise: &dyn Fn(usize) -> f64| -> Vec<f64> {
+            (0..rows)
+                .map(|row| mean[row] + side * multiplier * (variance[row] + noise(row)).sqrt())
+                .collect()
+        };
+        let none = |_: usize| 0.0;
+        let standard_error: Vec<f64> = variance.iter().map(|v| v.sqrt()).collect();
+        columns.extend([
+            ("linear_predictor_standard_error", standard_error.clone()),
+            ("posterior_mean_standard_error", standard_error),
+            ("posterior_mean_lower", end(-1.0, &none)),
+            ("posterior_mean_upper", end(1.0, &none)),
+        ]);
+        if options.observation_interval {
+            let noise = |row: usize| sigma2 / weights.map_or(1.0, |weights| weights[row]);
+            columns.extend([
+                ("observation_lower", end(-1.0, &noise)),
+                ("observation_upper", end(1.0, &noise)),
+            ]);
+        }
+    }
+    let points = [
+        ("linear_predictor_plugin", mean.clone()),
+        ("mean_plugin", mean.clone()),
+        ("posterior_mean", mean),
+    ];
+    Ok(Prediction {
+        columns: points
+            .into_iter()
+            .chain(columns)
+            .map(|(name, values)| (name.to_string(), values))
+            .collect(),
+        point_covariance: None,
+        uncertainty_covariance: options.level.map(|_| InferenceCovarianceMode::Conditional),
+        point_note: None,
+        interval_method: None,
+    })
+}

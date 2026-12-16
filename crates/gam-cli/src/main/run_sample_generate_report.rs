@@ -208,10 +208,10 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
             let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
             wtr.write_record(&[
                 coeff_name(j),
-                format!("{pm:.8}"),
-                format!("{:.8}", nuts.posterior_std[j]),
-                format!("{lo:.8}"),
-                format!("{hi:.8}"),
+                csv_float(pm),
+                csv_float(nuts.posterior_std[j]),
+                csv_float(lo),
+                csv_float(hi),
             ])
             .map_err(|e| format!("failed to write summary row: {e}"))?;
         }
@@ -227,27 +227,36 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     reject_multinomial_model(&args.model, "generate")?;
     let model = SavedModel::load_from_path(&args.model)?;
 
-    let ds = load_datasetwith_model_schema(&args.data, &model)?;
+    // A weighted fit draws each row at its own weight, so the weight column is an input here.
+    let weight_column = model.payload().weight_column.clone();
+    let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
     require_dataset_rows("generate", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
-    let training_headers = model.training_headers.as_ref();
+    let prior_weights = weight_column
+        .as_deref()
+        .map(|column| resolve_weight_column(&ds, &col_map, Some(column)))
+        .transpose()?;
     let (saved_offset_column, saved_noise_offset_column) = saved_offset_columns(&model);
-    let (generate_offset, generate_noise_offset) = resolve_predict_offsets(
+    let (generate_offset, generate_noise_offset) = resolve_prediction_offsets(
         &model,
         &ds,
         &col_map,
         saved_offset_column,
         saved_noise_offset_column,
     )?;
-    let spec = run_generate_unified(
+    let spec = gam_predict::generative_spec_for_saved_model(
         &model,
-        ds.values.view(),
-        &col_map,
-        training_headers,
-        &generate_offset,
-        &generate_noise_offset,
-        saved_noise_offset_column.is_some(),
-    )?;
+        gam_predict::SavedGenerativeInput {
+            data: ds.values.view(),
+            col_map: &col_map,
+            training_headers: model.training_headers.as_ref(),
+            offset: &generate_offset,
+            offset_noise: &generate_noise_offset,
+            noise_offset_supplied: saved_noise_offset_column.is_some(),
+            prior_weights: prior_weights.as_ref(),
+        },
+    )
+    .map_err(|error| error.to_string())?;
 
     let seed = args.seed.unwrap_or(42);
     let out = args
@@ -285,7 +294,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
                         .write_record([
                             draw.to_string(),
                             row.to_string(),
-                            format!("{:.17}", chunk[[local_draw, row]]),
+                            csv_float(chunk[[local_draw, row]]),
                         ])
                         .map_err(|error| {
                             gam::estimate::EstimationError::InvalidInput(format!(
@@ -312,54 +321,6 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
         args.n_draws
     );
     Ok(())
-}
-
-/// Thin CLI adapter over the canonical saved-model generative capability.
-///
-/// A weighted saved model must recover its requested-row weight values from
-/// the persisted column name. `None` is passed only for a genuinely unweighted
-/// fit; a missing named column is an error, never a unit-weight substitution.
-pub(crate) fn run_generate_unified(
-    model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    offset: &Array1<f64>,
-    offset_noise: &Array1<f64>,
-    noise_offset_supplied: bool,
-) -> Result<gam::generative::GenerativeSpec, String> {
-    let prior_weights = match model.payload().weight_column.as_deref() {
-        Some(column) => {
-            let index = *col_map.get(column).ok_or_else(|| {
-                format!(
-                    "generate requires saved row-weight column {column:?}; unit-weight \
-                     substitution would change the fitted observation law"
-                )
-            })?;
-            if index >= data.ncols() {
-                return Err(format!(
-                    "generate row-weight column {column:?} resolves to {index}, outside the \
-                     {}-column input",
-                    data.ncols(),
-                ));
-            }
-            Some(data.column(index).to_owned())
-        }
-        None => None,
-    };
-    gam_predict::generative_spec_for_saved_model(
-        model,
-        gam_predict::SavedGenerativeInput {
-            data,
-            col_map,
-            training_headers,
-            offset,
-            offset_noise,
-            noise_offset_supplied,
-            prior_weights: prior_weights.as_ref(),
-        },
-    )
-    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
@@ -475,7 +436,7 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                 let predictor = model.predictor().map_err(|reason| {
                     format!("prediction for report diagnostics failed: {reason}")
                 })?;
-                let (report_offset, report_noise_offset) = resolve_predict_offsets(
+                let (report_offset, report_noise_offset) = resolve_prediction_offsets(
                     &model,
                     &ds,
                     &col_map,

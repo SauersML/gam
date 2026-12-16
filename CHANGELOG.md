@@ -1,5 +1,23 @@
 ## Unreleased
 
+- **`gam predict` and `Model.predict` are one function** (`gam_predict::predict_table`), so they
+  return the same columns in the same order. It predicts in parallel row chunks, and its memory beyond
+  the table and the answer does not grow with the number of rows. What changes:
+  - Transformation-normal and Bernoulli marginal-slope tables name their columns `linear_predictor`,
+    `mean_plugin`, `mean`, `eta_std_error`, `std_error`, `mean_lower` and `mean_upper` in the CLI too.
+    The CLI's own `eta`, `event_prob`, `failure_prob`, `survival_prob` and `risk_score` are gone.
+  - Residual-cascade models predict from Python. The CLI writes the observation band of the exact
+    smoothers, and that band reads the row's prior weight.
+  - An observation band of a prior-weighted fit refuses a table without the weight column. Python used
+    weight 1 for every row.
+  - `gam predict --conformal` writes `conformal_lower_closed` and `conformal_upper_closed`, and no
+    longer fails on a set that is unbounded or empty.
+
+- **A split-conformal band is centred on the point it is published with.** Under a curved link it was
+  built around the plug-in mean while the table reported the posterior mean. Its scale now reads each
+  row's prior weight, and it also applies to the exact smoothers. A full-conformal set outside the
+  training range is built on the same clipped covariates as its point.
+
 - **Full-conformal sets of Poisson fits end, and binomial fits with several strengths certify.** A
   Poisson set was always `[0, inf)`: each candidate count re-selects the smoothing strengths, and
   nothing ordered the scores of counts fitted at different strengths. The strengths are now selected

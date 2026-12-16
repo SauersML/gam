@@ -1,9 +1,5 @@
 use super::*;
 
-pub(crate) const SURVIVAL_ROW_PARALLEL_THRESHOLD: usize = 256;
-
-pub(crate) const SURVIVAL_ROW_PARALLEL_CHUNK: usize = 64;
-
 /// Relative slack tolerating round-off when checking a represented
 /// nonnegativity / linear-inequality constraint (`value < -tol·max(1, |scale|)`
 /// rejects). A coefficient or slack that is negative only by this much is

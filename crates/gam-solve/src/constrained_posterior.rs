@@ -1376,18 +1376,6 @@ impl ConstrainedPosteriorJointRule {
         ORTHANT_MOMENT_REPLICATES
     }
 
-    /// Nodes per replicate at a certified consumer's first pass: a starting point,
-    /// not a budget.
-    pub fn initial_points(&self) -> usize {
-        ORTHANT_MOMENT_INITIAL_POINTS
-    }
-
-    /// Nodes over all replicates past which a certified consumer refuses rather
-    /// than keep doubling, as the module's own moments do.
-    pub fn maximum_points(&self) -> usize {
-        ORTHANT_MOMENT_MAXIMUM_POINTS
-    }
-
     /// The relative accuracy the law's constraint-normal moments are certified to.
     /// A functional integrated against this law resolves nothing finer than the law
     /// itself, so this is the accuracy a consumer's own certificate states.

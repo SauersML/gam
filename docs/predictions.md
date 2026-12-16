@@ -187,7 +187,9 @@ full = model.predict(
 ```
 
 With `calibration` it is the split-conformal band `mu_hat(x) ± q_hat · s(x)`
-calibrated from a held-out labeled fold. It carries finite-sample marginal
+calibrated from a held-out labeled fold: `mu_hat` is the posterior mean the table
+reports and `s` the standard deviation of a fresh response, which reads each
+row's own weight when the fit was weighted. It carries finite-sample marginal
 coverage `≥ conformal_level` regardless of model misspecification, and applies
 to any standard GAM family.
 

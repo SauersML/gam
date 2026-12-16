@@ -1,17 +1,5 @@
 use super::*;
 
-pub(crate) fn pretty_predict_model_class(class: PredictModelClass) -> &'static str {
-    match class {
-        PredictModelClass::Standard => "standard",
-        PredictModelClass::GaussianLocationScale => "gaussian location-scale",
-        PredictModelClass::BinomialLocationScale => "binomial location-scale",
-        PredictModelClass::DispersionLocationScale => "dispersion location-scale",
-        PredictModelClass::BernoulliMarginalSlope => "bernoulli marginal-slope",
-        PredictModelClass::TransformationNormal => "transformation-normal",
-        PredictModelClass::Survival => "survival",
-    }
-}
-
 pub(crate) fn saved_offset_columns(model: &SavedModel) -> (Option<&str>, Option<&str>) {
     (
         model.offset_column.as_deref(),
@@ -57,7 +45,7 @@ pub(crate) fn resolve_saved_alo_response_col(
 /// Resolve `(mean_offset, noise_offset)` for the report path.
 ///
 /// Centralises the lookup of the saved offset/noise-offset column names and
-/// delegates to [`resolve_predict_offsets`] so the report's Gaussian R²,
+/// delegates to [`resolve_prediction_offsets`] so the report's Gaussian R²,
 /// residuals, binary calibration, QQ plot, and ALO can never silently drop
 /// the offset. Use at every site in the report path that previously hardcoded
 /// `Array1::<f64>::zeros(...)` as the offset.
@@ -67,7 +55,7 @@ pub(crate) fn report_offset_for(
     col_map: &HashMap<String, usize>,
 ) -> Result<(Array1<f64>, Array1<f64>), String> {
     let (saved_offset_column, saved_noise_offset_column) = saved_offset_columns(model);
-    resolve_predict_offsets(
+    resolve_prediction_offsets(
         model,
         data,
         col_map,
@@ -948,337 +936,6 @@ pub(crate) fn build_saved_alo_predict_input(
     }))
 }
 
-pub(crate) fn resolve_predict_offsets(
-    model: &SavedModel,
-    data: &Dataset,
-    col_map: &HashMap<String, usize>,
-    offset_column: Option<&str>,
-    noise_offset_column: Option<&str>,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
-    let supports_noise_offset = match model.predict_model_class() {
-        PredictModelClass::Standard => false,
-        PredictModelClass::GaussianLocationScale => true,
-        PredictModelClass::BinomialLocationScale => true,
-        PredictModelClass::DispersionLocationScale => true,
-        PredictModelClass::BernoulliMarginalSlope => true,
-        PredictModelClass::TransformationNormal => false,
-        PredictModelClass::Survival => {
-            let saved_likelihood_mode = require_saved_survival_likelihood_mode(model)?;
-            matches!(
-                saved_likelihood_mode,
-                SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
-            )
-        }
-    };
-    if noise_offset_column.is_some() && !supports_noise_offset {
-        return Err(match model.predict_model_class() {
-            PredictModelClass::Standard => {
-                "--noise-offset-column is not supported for standard prediction".to_string()
-            }
-            PredictModelClass::TransformationNormal => {
-                "--noise-offset-column is not supported for transformation-normal prediction"
-                    .to_string()
-            }
-            PredictModelClass::Survival => {
-                "--noise-offset-column is supported only for survival location-scale or marginal-slope"
-                    .to_string()
-            }
-            _ => "internal error: unsupported noise-offset configuration".to_string(),
-        });
-    }
-    let offset = resolve_offset_column(data, col_map, offset_column)?;
-    let noise_offset = if supports_noise_offset {
-        resolve_offset_column(data, col_map, noise_offset_column)?
-    } else {
-        Array1::zeros(data.values.nrows())
-    };
-    Ok((offset, noise_offset))
-}
-
-/// Prediction + CSV output path for models that expose `PredictableModel`.
-///
-/// Handles the three prediction modes (simple, posterior-mean, uncertainty) and
-/// writes the appropriate CSV format for the model class.
-pub(crate) fn run_predict_unified(
-    args: &PredictArgs,
-    model: &SavedModel,
-    pred_input: &PredictInput,
-    predictor: &dyn PredictableModel,
-    extrapolation_variance: Option<Array1<f64>>,
-    observation_prior_weights: Option<Array1<f64>>,
-) -> Result<(), String> {
-    let fit_for_predict = fit_result_from_saved_model_for_prediction(model)?;
-    let model_class = model.predict_model_class();
-    // Binomial standard/SAS/BetaLogistic/Mixture/LatentCLogLog links and any
-    // link/baseline-time wiggle have a curved inverse link, so the default
-    // point prediction must be the posterior mean rather than the plug-in.
-    // The predicate is owned by `FittedModel` so the CLI and the Python FFI
-    // path share one definition (SPEC: posterior mean is always the default).
-    let nonlinear = model.prediction_uses_posterior_mean();
-    // The model class owns whether this is an estimand-explicit mean model.
-    // Ask that model for its separate response-side scale once; classes without
-    // one return `None`, exactly as the Python prediction surface does.
-    let noise_scale = if model_class.publishes_estimand_explicit_schema() {
-        predictor
-            .predict_noise_scale(pred_input)
-            .map_err(|e| format!("predict_noise_scale failed: {e}"))?
-    } else {
-        None
-    };
-
-    // --- Compute prediction ---
-    // Result-owned covariance provenance (#2296): each arm records what the
-    // evaluator reports it actually used, never the CLI request.
-    // The `(interval × curved link)` decision table is owned by
-    // `gam_predict::interval_policy::resolve_prediction_request` and shared with
-    // the Python FFI. This function used to carry its own copy of the four arms,
-    // with comments claiming to "mirror the Python FFI arm" — and the two copies
-    // had in fact diverged (issue #2470).
-    let request = gam_predict::interval_policy::PredictionRequest {
-        interval: args.uncertainty.then_some(args.level),
-        covariance_mode: resolved_covariance_mode(args, model),
-        // `--observation-interval` asks for the same response-scale observation
-        // (prediction) band `predict(observation_interval=True)` returns from
-        // Python, priced from each row's own prior weight when the fit was
-        // weighted (#2077); `run_predict` resolved those weights from the
-        // prediction table.
-        observation_interval: args.observation_interval,
-        observation_prior_weights,
-        // V∞ §5: the measure-jet terms' priced off-support ignorance, which
-        // `run_predict_model` prices over the raw rows.
-        extrapolation_variance,
-    };
-    let columns = gam_predict::interval_policy::resolve_prediction_request(
-        predictor,
-        pred_input,
-        &fit_for_predict,
-        nonlinear,
-        &request,
-    )
-    .map_err(|e| format!("prediction failed: {e}"))?;
-    let (
-        linear_predictor_plugin,
-        mean_plugin,
-        posterior_mean,
-        linear_predictor_standard_error,
-        posterior_mean_standard_error,
-        posterior_mean_lower,
-        posterior_mean_upper,
-        observation_lower,
-        observation_upper,
-        point_covariance,
-        uncertainty_covariance,
-        point_provenance,
-        score_derivative,
-    ) = (
-        columns.linear_predictor_plugin,
-        columns.mean_plugin,
-        columns.posterior_mean,
-        columns.linear_predictor_standard_error,
-        columns.posterior_mean_standard_error,
-        columns.posterior_mean_lower,
-        columns.posterior_mean_upper,
-        columns.observation_lower,
-        columns.observation_upper,
-        columns.point_covariance_source,
-        columns.uncertainty_covariance_source,
-        columns.point_covariance_provenance,
-        columns.score_derivative,
-    );
-    let specialised_point = posterior_mean
-        .as_ref()
-        .ok_or_else(|| "posterior-mean prediction did not produce a posterior mean".to_string())?;
-    // A requested observation band is published or refused, never silently
-    // dropped: a family with no conditional response variance returns none.
-    let observation_band = match (observation_lower.as_ref(), observation_upper.as_ref()) {
-        (Some(lower), Some(upper)) => Some((lower.view(), upper.view())),
-        (None, None) if !args.observation_interval => None,
-        _ => {
-            return Err(format!(
-                "--observation-interval: {} prediction published no observation (prediction) band",
-                pretty_predict_model_class(model_class)
-            ));
-        }
-    };
-
-    // --- Write CSV output ---
-
-    match model_class {
-        class if class.publishes_estimand_explicit_schema() => {
-            // `resolve_prediction_request` keeps `posterior_mean=Some(mean_plugin)`
-            // for an effectively linear response because those two estimands are
-            // numerically equal. The posterior column is published beside the
-            // plug-in pair in every case: the posterior mean is the one point
-            // estimand a prediction surface reports, and the plug-in pair is
-            // carried by name, not selected by a mode.
-            let published_posterior_mean = posterior_mean.as_ref().map(|values| values.view());
-            // A joint expectile fit publishes its level curves `E[μ] + c_k·E[σ]`.
-            let expectile_curves = gam_predict::joint_expectile_curves(
-                model,
-                predictor,
-                pred_input,
-                specialised_point,
-            )
-            .map_err(|e| format!("expectile curve prediction failed: {e}"))?
-            .unwrap_or_default();
-            write_estimand_explicit_prediction_csv(
-                &args.out,
-                linear_predictor_plugin.view(),
-                mean_plugin.view(),
-                published_posterior_mean,
-                noise_scale.as_ref().map(|values| values.view()),
-                &expectile_curves,
-                linear_predictor_standard_error.as_ref().map(|a| a.view()),
-                posterior_mean_standard_error.as_ref().map(|a| a.view()),
-                posterior_mean_lower.as_ref().map(|a| a.view()),
-                posterior_mean_upper.as_ref().map(|a| a.view()),
-                observation_band,
-            )?;
-        }
-        PredictModelClass::BernoulliMarginalSlope => {
-            // This class is dispatched everywhere else in this file -- the
-            // model-class label, the noise-offset support table -- and was
-            // falling through to the generic `eta,mean` writer, so a
-            // marginal-slope prediction shipped the wrong schema (#2619).
-            //
-            // Its mean is an EVENT probability:
-            // `BernoulliMarginalSlopePredictor::likelihood_family()` is
-            // `binomial_probit()` and `mean_from_eta` is `eta.mapv(normal_cdf)`,
-            // so `mean = Phi(eta) = P(Y = 1)`. `write_survival_binary_prediction_csv`
-            // is the writer for exactly that case -- it takes `event_prob`
-            // directly and derives `survival_prob = 1 - p`, `failure_prob` and
-            // `risk_score = eta` itself.
-            //
-            // NOT the plain survival writer: that one takes a SURVIVAL
-            // probability, so it would need `1 - mean` with the intervals
-            // FLIPPED, and it drops the `mean` column that
-            // `saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization`
-            // reads back through `csv_mean_at`. The binary schema keeps `mean`
-            // and adds the derived probabilities, which is what both callers
-            // need.
-            write_marginal_slope_prediction_csv(
-                &args.out,
-                linear_predictor_plugin.view(),
-                mean_plugin.view(),
-                specialised_point.view(),
-                score_derivative.as_ref(),
-                ResponseBand::from_parts(
-                    posterior_mean_standard_error.as_ref().map(|a| a.view()),
-                    posterior_mean_lower.as_ref().map(|a| a.view()),
-                    posterior_mean_upper.as_ref().map(|a| a.view()),
-                )?,
-                observation_band,
-            )?;
-        }
-        _ => {
-            write_prediction_csv(
-                &args.out,
-                linear_predictor_plugin.view(),
-                specialised_point.view(),
-                ResponseBand::from_parts(
-                    posterior_mean_standard_error.as_ref().map(|a| a.view()),
-                    posterior_mean_lower.as_ref().map(|a| a.view()),
-                    posterior_mean_upper.as_ref().map(|a| a.view()),
-                )?,
-                observation_band,
-            )?;
-        }
-    }
-
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        specialised_point.len(),
-        covariance_provenance_note(point_covariance, uncertainty_covariance)
-    );
-    if let Some(line) = point_covariance_provenance_line(point_provenance.as_ref()) {
-        cli_out!("{line}");
-    }
-    Ok(())
-}
-
-pub(crate) fn run_predict_model(
-    args: &PredictArgs,
-    model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    predict_offset: &Array1<f64>,
-    predict_noise_offset: &Array1<f64>,
-    noise_offset_supplied: bool,
-    observation_prior_weights: Option<Array1<f64>>,
-) -> Result<(), String> {
-    // Survival, spline-scan and residual-cascade prediction do not run the
-    // shared `resolve_prediction_request` and publish no observation band.
-    let dedicated_path = if model.predict_model_class() == PredictModelClass::Survival {
-        Some("survival")
-    } else if model.spline_scan.is_some() {
-        Some("spline-scan")
-    } else if model.residual_cascade.is_some() {
-        Some("residual-cascade")
-    } else {
-        None
-    };
-    if let Some(path) = dedicated_path.filter(|_| args.observation_interval) {
-        return Err(format!(
-            "--observation-interval is not available for {path} models: their prediction path \
-             publishes no observation (prediction) band"
-        ));
-    }
-    if model.predict_model_class() == PredictModelClass::Survival {
-        return run_predict_survival(
-            args,
-            model,
-            data,
-            col_map,
-            training_headers,
-            predict_offset,
-            predict_noise_offset,
-        );
-    }
-    if model.spline_scan.is_some() {
-        return run_predict_spline_scan(args, model, data, col_map);
-    }
-    if model.residual_cascade.is_some() {
-        return run_predict_residual_cascade(args, model, data, col_map);
-    }
-
-    let predictor = model.predictor().map_err(|reason| {
-        format!(
-            "{} prediction requires a predictor, but the saved model could not construct one: {reason}",
-            pretty_predict_model_class(model.predict_model_class())
-        )
-    })?;
-    let pred_input = build_predict_input_for_model(
-        model,
-        data,
-        col_map,
-        training_headers,
-        predict_offset,
-        predict_noise_offset,
-        noise_offset_supplied,
-    )?;
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows.
-    // `build_predict_input_for_model` clips the design input to the training
-    // ranges, which would freeze the distance signal at the hull. Only an
-    // interval consumes it.
-    let extrapolation_variance = if args.uncertainty {
-        model
-            .measure_jet_extrapolation_variance(data, col_map)
-            .map_err(String::from)?
-    } else {
-        None
-    };
-    run_predict_unified(
-        args,
-        model,
-        &pred_input,
-        &*predictor,
-        extrapolation_variance,
-        observation_prior_weights,
-    )
-}
-
 pub(crate) fn validate_level(level: f64) -> Result<(), String> {
     if !(level.is_finite() && level > 0.0 && level < 1.0) {
         return Err(format!("--level must be in (0,1), got {level}"));
@@ -1286,296 +943,44 @@ pub(crate) fn validate_level(level: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// Predict for a spline-scan saved model (#1030/#1034): replay the exact
-/// Gaussian bridge at each query abscissa — no design matrix, O(log m) per
-/// row. The link is identity so η == mean; SEs and intervals come from the
-/// exact smoothing-spline posterior variance of the mean.
-pub(crate) fn run_predict_spline_scan(
+/// `gam predict --conformal`: the full-conformal set on `--training-data`, or the split-conformal band
+/// calibrated on `--calibration`, at coverage `--level`.
+fn predict_conformal(
     args: &PredictArgs,
     model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<(), String> {
-    let (column, fit) = model
-        .saved_spline_scan()
-        .map_err(String::from)?
-        .ok_or_else(|| "internal error: spline-scan predict on a dense model".to_string())?;
-    let col = *col_map.get(column).ok_or_else(|| {
-        format!("prediction data is missing the model's feature column '{column}'")
-    })?;
-    if args.uncertainty && args.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected)
-    {
-        return Err(format!(
-            "{} uncertainty carries only the conditional-on-\u{3bb}\u{302} posterior \
-             variance; a smoothing-corrected (Vp) band is not persisted for this \
-             model class, and substituting the conditional band under a corrected \
-             request would silently under-report uncertainty (#2296). Pass \
-             --covariance-mode conditional to accept conditional intervals.",
-            "exact spline-scan"
-        ));
-    }
-    let n = data.nrows();
-    let mut mean = Array1::<f64>::zeros(n);
-    let mut se = Array1::<f64>::zeros(n);
-    for (i, &x) in data.column(col).iter().enumerate() {
-        let (m, v) = fit
-            .predict(x)
-            .map_err(|e| format!("spline-scan predict failed at row {i}: {e}"))?;
-        mean[i] = m;
-        se[i] = v.max(0.0).sqrt();
-    }
-    let (se_opt, mean_lo, mean_hi) = if args.uncertainty {
-        // `σ̂²` is profiled from the training data, so the pivot is Student-t
-        // on the fit's restricted degrees of freedom, not normal.
-        let z = gam_predict::IntervalReference::StudentT {
-            degrees_of_freedom: fit.residual_degrees_of_freedom(),
-        }
-        .central_multiplier(args.level)
-        .map_err(|error| error.to_string())?;
-        let lo = Array1::from_iter(mean.iter().zip(se.iter()).map(|(m, s)| m - z * s));
-        let hi = Array1::from_iter(mean.iter().zip(se.iter()).map(|(m, s)| m + z * s));
-        (Some(se.clone()), Some(lo), Some(hi))
-    } else {
-        (None, None, None)
+    table: &Dataset,
+    extras: &[String],
+    options: &PredictOptions<'_>,
+) -> Result<Prediction, String> {
+    let labeled = |flag: &str, path: &Path| {
+        let response =
+            gam::terms::inference::formula_dsl::formula_response_column(&model.payload().formula)
+                .ok_or_else(|| {
+                    format!("{flag}: could not resolve the response column from the saved formula")
+                })?;
+        let columns = [extras, &[response]].concat();
+        let rows = load_datasetwith_model_schema_extra(path, model, &columns)?;
+        require_dataset_rows(&format!("predict {flag}"), path, rows.values.nrows())?;
+        Ok::<_, String>(rows)
     };
-    write_estimand_explicit_prediction_csv(
-        &args.out,
-        mean.view(),
-        mean.view(),
-        Some(mean.view()),
-        None,
-        &[],
-        // Identity link: η and the response share one posterior SD.
-        se_opt.as_ref().map(|a| a.view()),
-        se_opt.as_ref().map(|a| a.view()),
-        mean_lo.as_ref().map(|a| a.view()),
-        mean_hi.as_ref().map(|a| a.view()),
-        None,
-    )?;
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        mean.len(),
-        covariance_provenance_note(
-            None,
-            args.uncertainty
-                .then_some(InferenceCovarianceMode::Conditional),
-        )
-    );
-    Ok(())
-}
-
-/// Predict for a residual-cascade saved model (#1032): replay the exact
-/// multilevel Wendland posterior at each query point. The cascade lives over
-/// `d ∈ {2,3}` scattered coordinates with a Gaussian-identity likelihood, so
-/// η == mean; the mean reads `basis_row_scaled · coeff` (the nested ε-net bump
-/// hierarchy, O(log m) lookups per level), and the posterior variance of the
-/// mean replays through the persisted factored precision `predict_chol` — no
-/// training design matrix is retained or rebuilt.
-pub(crate) fn run_predict_residual_cascade(
-    args: &PredictArgs,
-    model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<(), String> {
-    let (columns, fit) = model
-        .saved_residual_cascade()
-        .map_err(String::from)?
-        .ok_or_else(|| "internal error: residual-cascade predict on a dense model".to_string())?;
-    let cols: Vec<usize> = columns
-        .iter()
-        .map(|name| {
-            col_map.get(name).copied().ok_or_else(|| {
-                format!("prediction data is missing the model's feature column '{name}'")
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    if args.uncertainty && args.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected)
-    {
-        return Err(
-            "residual-cascade uncertainty carries only the conditional-on-\u{3bb}\u{302} \
-             posterior variance; a smoothing-corrected (Vp) band is not persisted for \
-             this model class, and substituting the conditional band under a corrected \
-             request would silently under-report uncertainty (#2296). Pass \
-             --covariance-mode conditional to accept conditional intervals."
+    match (args.training_data.as_deref(), args.calibration.as_deref()) {
+        (None, None) => Err(
+            "predict --conformal needs its labeled rows: pass --training-data <the table the \
+             model was fit on> for the exact full-conformal set, or --calibration <a held-out \
+             labeled table> for the split-conformal band"
                 .to_string(),
-        );
-    }
-    let n = data.nrows();
-    let mut mean = Array1::<f64>::zeros(n);
-    let mut se = Array1::<f64>::zeros(n);
-    let mut point = vec![0.0_f64; cols.len()];
-    for i in 0..n {
-        for (slot, &c) in point.iter_mut().zip(cols.iter()) {
-            *slot = data[(i, c)];
-        }
-        let (m, v) = fit
-            .predict(&point)
-            .map_err(|e| format!("residual-cascade predict failed at row {i}: {e}"))?;
-        mean[i] = m;
-        se[i] = v.max(0.0).sqrt();
-    }
-    let (se_opt, mean_lo, mean_hi) = if args.uncertainty {
-        // `σ̂²` is profiled from the training data, so the pivot is Student-t
-        // on the fit's restricted degrees of freedom, not normal.
-        let z = gam_predict::IntervalReference::StudentT {
-            degrees_of_freedom: fit.residual_degrees_of_freedom(),
-        }
-        .central_multiplier(args.level)
-        .map_err(|error| error.to_string())?;
-        let lo = Array1::from_iter(mean.iter().zip(se.iter()).map(|(m, s)| m - z * s));
-        let hi = Array1::from_iter(mean.iter().zip(se.iter()).map(|(m, s)| m + z * s));
-        (Some(se.clone()), Some(lo), Some(hi))
-    } else {
-        (None, None, None)
-    };
-    write_estimand_explicit_prediction_csv(
-        &args.out,
-        mean.view(),
-        mean.view(),
-        Some(mean.view()),
-        None,
-        &[],
-        // Identity link: η and the response share one posterior SD.
-        se_opt.as_ref().map(|a| a.view()),
-        se_opt.as_ref().map(|a| a.view()),
-        mean_lo.as_ref().map(|a| a.view()),
-        mean_hi.as_ref().map(|a| a.view()),
-        None,
-    )?;
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        mean.len(),
-        covariance_provenance_note(
-            None,
-            args.uncertainty
-                .then_some(InferenceCovarianceMode::Conditional),
-        )
-    );
-    Ok(())
-}
-
-/// `gam predict --conformal`: with `--training-data` the exact full-conformal
-/// set, or with `--calibration` the split-conformal band, at coverage `--level`, built by
-/// `gam_predict::conformal_routes` for a standard model.
-fn run_predict_conformal(
-    args: &PredictArgs,
-    model: &SavedModel,
-    ds: &Dataset,
-    col_map: &HashMap<String, usize>,
-    predict_offset: &Array1<f64>,
-    predict_noise_offset: &Array1<f64>,
-    effective_offset_column: Option<&str>,
-    effective_noise_offset_column: Option<&str>,
-) -> Result<(), String> {
-    let response_column = |flag: &str| {
-        gam::terms::inference::formula_dsl::formula_response_column(&model.payload().formula)
-            .ok_or_else(|| {
-                format!("{flag}: could not resolve the response column from the saved formula")
-            })
-    };
-    let columns = match (args.training_data.as_ref(), args.calibration.as_ref()) {
-        (None, None) => {
-            return Err(
-                "predict --conformal needs its labeled rows: pass --training-data <the table the \
-                 model was fit on> for the exact full-conformal set, or --calibration <a held-out \
-                 labeled table> for the split-conformal band"
-                    .to_string(),
-            );
-        }
+        ),
         (Some(_), Some(_)) => {
-            return Err("--training-data and --calibration are mutually exclusive".to_string());
+            Err("--training-data and --calibration are mutually exclusive".to_string())
         }
-        (Some(training_path), None) => {
-            let mut extras = vec![response_column("--training-data")?];
-            extras.extend(effective_offset_column.map(str::to_string));
-            let training = load_datasetwith_model_schema_extra(training_path, model, &extras)?;
-            require_dataset_rows("predict --training-data", training_path, training.values.nrows())?;
-            let training_col_map = training.column_map();
-            let (training_offset, _) = resolve_predict_offsets(
-                model,
-                &training,
-                &training_col_map,
-                effective_offset_column,
-                None,
-            )?;
-            gam_predict::conformal_routes::full_conformal_prediction_columns(
-                model,
-                &gam_predict::conformal_routes::DesignRows {
-                    data: ds.values.view(),
-                    col_map,
-                    offset: predict_offset,
-                },
-                &gam_predict::conformal_routes::DesignRows {
-                    data: training.values.view(),
-                    col_map: &training_col_map,
-                    offset: &training_offset,
-                },
-                args.level,
-            )
-            .map_err(|err| err.to_string())?
+        (Some(path), None) => {
+            full_conformal_prediction(model, table, &labeled("--training-data", path)?, options)
+                .map_err(|error| error.to_string())
         }
-        (None, Some(calibration_path)) => {
-            let response = response_column("--calibration")?;
-            let mut extras = vec![response];
-            extras.extend(
-                [effective_offset_column, effective_noise_offset_column]
-                    .into_iter()
-                    .flatten()
-                    .map(str::to_string),
-            );
-            let calibration = load_datasetwith_model_schema_extra(calibration_path, model, &extras)?;
-            require_dataset_rows("predict --calibration", calibration_path, calibration.values.nrows())?;
-            let calibration_col_map = calibration.column_map();
-            let (calibration_offset, calibration_noise_offset) = resolve_predict_offsets(
-                model,
-                &calibration,
-                &calibration_col_map,
-                effective_offset_column,
-                effective_noise_offset_column,
-            )?;
-            gam_predict::conformal_routes::split_conformal_prediction_columns(
-                model,
-                &gam_predict::conformal_routes::ConformalRows {
-                    data: ds.values.view(),
-                    col_map,
-                    offset: predict_offset,
-                    noise_offset: predict_noise_offset,
-                },
-                &gam_predict::conformal_routes::ConformalRows {
-                    data: calibration.values.view(),
-                    col_map: &calibration_col_map,
-                    offset: &calibration_offset,
-                    noise_offset: &calibration_noise_offset,
-                },
-                args.level,
-                args.covariance_mode,
-                false,
-            )?
+        (None, Some(path)) => {
+            split_conformal_prediction(model, table, &labeled("--calibration", path)?, options)
         }
-    };
-    let ordered: Vec<(&str, &[f64])> = [
-        "linear_predictor_plugin",
-        "mean_plugin",
-        "posterior_mean",
-        "posterior_mean_standard_error",
-        "posterior_mean_lower",
-        "posterior_mean_upper",
-        "conformal_set_components",
-        "conformal_certificate",
-    ]
-    .into_iter()
-    .filter_map(|name| columns.get(name).map(|values| (name, values.as_slice())))
-    .collect();
-    write_prediction_csv_unified(&args.out, &ordered)?;
-    cli_out!(
-        "wrote conformal predictions: {} (rows={}, level={})",
-        args.out.display(),
-        ds.values.nrows(),
-        args.level
-    );
-    Ok(())
+    }
 }
 
 pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
@@ -1610,94 +1015,80 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
         }
         return run_predict_multinomial(&args).map_err(CliError::from);
     }
-    let phase_start = std::time::Instant::now();
     let model = SavedModel::load_from_path(&args.model)?;
-    log::debug!(
-        "[PHASE] predict load-model done elapsed={:.3}s",
-        phase_start.elapsed().as_secs_f64()
-    );
-    // A `--offset-column` / `--noise-offset-column` override at predict time may
-    // name a column other than the model's saved offset; keep it (resolved by
-    // name below) in addition to the model's referenced columns.
-    let (effective_offset_column, effective_noise_offset_column) =
-        effective_predict_offset_columns(&model, &args);
-    // A prior-weighted fit's observation law is `Var(y_i) = σ̂²/w_i` (#2077): the
-    // band for a new row is priced from that row's own weight, so the weight
-    // column is a required prediction column exactly when the band is asked for.
-    let observation_weight_column = if args.observation_interval {
-        model.weight_column.as_deref()
-    } else {
-        None
-    };
-    let prediction_extras: Vec<String> = [
-        effective_offset_column,
-        effective_noise_offset_column,
-        observation_weight_column,
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::to_string)
-    .collect();
-    let ds = load_datasetwith_model_schema_extra(&args.new_data, &model, &prediction_extras)?;
-    require_dataset_rows("predict", &args.new_data, ds.values.nrows())?;
-    log::debug!(
-        "[PHASE] predict load-data done elapsed={:.3}s n={}",
-        phase_start.elapsed().as_secs_f64(),
-        ds.values.nrows()
-    );
-    let id_values = args
-        .id_column
-        .as_ref()
-        .map(|id_column| {
-            load_prediction_id_values(&args.new_data, id_column, ds.values.nrows())
-                .map(|values| (id_column.clone(), values))
-        })
-        .transpose()?;
-    let col_map = ds.column_map();
-    let training_headers = model.training_headers.as_ref();
-    let (predict_offset, predict_noise_offset) = resolve_predict_offsets(
-        &model,
-        &ds,
-        &col_map,
-        effective_offset_column,
-        effective_noise_offset_column,
-    )?;
-    let observation_prior_weights = observation_weight_column
-        .map(|column| resolve_weight_column(&ds, &col_map, Some(column)))
-        .transpose()
-        .map_err(|error| {
-            format!("failed to resolve the observation band's prior weights: {error}")
-        })?;
-    let result = if args.conformal {
-        run_predict_conformal(
-            &args,
+    let survival = model.predict_model_class() == PredictModelClass::Survival;
+    if survival && args.observation_interval {
+        return Err("--observation-interval is not available for survival models: a survival \
+                    prediction is a probability, with no response band beside it"
+            .to_string()
+            .into());
+    }
+    let (offset_column, noise_offset_column) = effective_predict_offset_columns(&model, &args);
+    // A fresh response of a prior-weighted fit has variance `σ̂²/w` (#2077), so the bands that cover
+    // one read the row's own weight.
+    let weight_column = model
+        .weight_column
+        .as_deref()
+        .filter(|_| args.observation_interval || args.calibration.is_some());
+    let extras: Vec<String> = [offset_column, noise_offset_column, weight_column]
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .collect();
+    let ds = load_datasetwith_model_schema_extra(&args.new_data, &model, &extras)?;
+    let rows = ds.values.nrows();
+    require_dataset_rows("predict", &args.new_data, rows)?;
+    let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
+    if survival && !args.conformal {
+        let col_map = ds.column_map();
+        let (offset, noise_offset) = resolve_prediction_offsets(
             &model,
             &ds,
             &col_map,
-            &predict_offset,
-            &predict_noise_offset,
-            effective_offset_column,
-            effective_noise_offset_column,
-        )
-    } else {
-        run_predict_model(
+            offset_column,
+            noise_offset_column,
+        )?;
+        return run_predict_survival(
             &args,
             &model,
             ds.values.view(),
             &col_map,
-            training_headers,
-            &predict_offset,
-            &predict_noise_offset,
-            effective_noise_offset_column.is_some(),
-            observation_prior_weights,
+            ids.as_ref(),
+            &offset,
+            &noise_offset,
         )
-    };
-    if result.is_ok() {
-        if let Some((id_column, values)) = id_values.as_ref() {
-            prepend_id_column_to_prediction_csv(&args.out, id_column, values)?;
-        }
+        .map_err(CliError::from);
     }
-    result.map_err(CliError::from)
+    let options = PredictOptions {
+        level: (args.uncertainty || args.conformal).then_some(args.level),
+        covariance_mode: args.covariance_mode,
+        observation_interval: args.observation_interval,
+        offset_column: args.offset_column.as_deref(),
+        noise_offset_column: args.noise_offset_column.as_deref(),
+    };
+    let prediction = if args.conformal {
+        predict_conformal(&args, &model, &ds, &extras, &options)?
+    } else {
+        predict_table(&model, &ds, &options)?
+    };
+    // A conformal set may be unbounded or empty.
+    if prediction.interval_method.is_some() {
+        write_columns_csv(&args.out, ids.as_ref(), &prediction.columns)?;
+    } else {
+        write_prediction_csv(&args.out, ids.as_ref(), &prediction.columns)?;
+    }
+    cli_out!(
+        "wrote predictions: {} (rows={rows}){}",
+        args.out.display(),
+        covariance_provenance_note(
+            prediction.point_covariance,
+            prediction.uncertainty_covariance
+        )
+    );
+    for note in prediction.interval_method.iter().chain(&prediction.point_note) {
+        cli_out!("note: {note}");
+    }
+    Ok(())
 }
 
 /// Evaluate the labelled-data CTM score used as a generated regressor by a
@@ -1709,7 +1100,7 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
     if model.predict_model_class() != PredictModelClass::TransformationNormal {
         return Err(format!(
             "gam transformation-score requires a transformation-normal model; got {}",
-            pretty_predict_model_class(model.predict_model_class())
+            model.predict_model_class().name()
         )
         .into());
     }
@@ -1739,14 +1130,11 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
         &args.labelled_data,
         dataset.values.nrows(),
     )?;
-    let id_values = args
-        .id_column
-        .as_ref()
-        .map(|id_column| {
-            load_prediction_id_values(&args.labelled_data, id_column, dataset.values.nrows())
-                .map(|values| (id_column.clone(), values))
-        })
-        .transpose()?;
+    let ids = IdColumn::read(
+        &args.labelled_data,
+        args.id_column.as_deref(),
+        dataset.values.nrows(),
+    )?;
     let col_map = dataset.column_map();
     let response_index = resolve_role_col(&col_map, response_column, "observed response")?;
     let response = dataset.values.column(response_index).to_owned();
@@ -1759,11 +1147,7 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
         &response,
         &offset,
     )?;
-    let score_values = scores.to_vec();
-    write_prediction_csv_unified(&args.out, &[("score", &score_values)])?;
-    if let Some((id_column, values)) = id_values.as_ref() {
-        prepend_id_column_to_prediction_csv(&args.out, id_column, values)?;
-    }
+    write_prediction_csv(&args.out, ids.as_ref(), &[("score", scores.to_vec())])?;
     cli_out!(
         "wrote transformation scores: {} (rows={})",
         args.out.display(),
@@ -1784,14 +1168,11 @@ pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
         .collect::<Vec<_>>();
     let dataset = load_datasetwith_model_schema_columns(&args.data, &model, &columns)?;
     require_dataset_rows("latent-residual", &args.data, dataset.values.nrows())?;
-    let id_values = args
-        .id_column
-        .as_ref()
-        .map(|id_column| {
-            load_prediction_id_values(&args.data, id_column, dataset.values.nrows())
-                .map(|values| (id_column.clone(), values))
-        })
-        .transpose()?;
+    let ids = IdColumn::read(
+        &args.data,
+        args.id_column.as_deref(),
+        dataset.values.nrows(),
+    )?;
     let residual = model
         .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
         .map_err(|error| error.to_string())?
@@ -1801,11 +1182,7 @@ pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
              consumed none"
                 .to_string()
         })?;
-    let residual_values = residual.to_vec();
-    write_prediction_csv_unified(&args.out, &[("residual", &residual_values)])?;
-    if let Some((id_column, values)) = id_values.as_ref() {
-        prepend_id_column_to_prediction_csv(&args.out, id_column, values)?;
-    }
+    write_prediction_csv(&args.out, ids.as_ref(), &[("residual", residual.to_vec())])?;
     cli_out!(
         "wrote latent conditional residuals: {} (rows={})",
         args.out.display(),
@@ -1980,14 +1357,7 @@ pub(crate) enum SavedLatentWindowKind {
 }
 
 impl SavedLatentWindowKind {
-    fn family_label(self) -> &'static str {
-        match self {
-            SavedLatentWindowKind::Survival => "saved latent survival",
-            SavedLatentWindowKind::EventProbability => "saved latent binary",
-        }
-    }
-
-    fn covariance_label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             SavedLatentWindowKind::Survival => "saved latent survival",
             SavedLatentWindowKind::EventProbability => "saved latent binary",
@@ -2004,6 +1374,7 @@ impl SavedLatentWindowKind {
     fn write_predictions(
         self,
         path: &Path,
+        ids: Option<&IdColumn>,
         eta: ArrayView1<'_, f64>,
         mean_plugin: ArrayView1<'_, f64>,
         mean: ArrayView1<'_, f64>,
@@ -2013,10 +1384,10 @@ impl SavedLatentWindowKind {
             // The window integrates the response over the local posterior of
             // `(η, q_entry, q_exit)`; no single η SD describes that band.
             SavedLatentWindowKind::Survival => {
-                write_survival_prediction_csv(path, eta, mean_plugin, mean, None, band)
+                write_survival_prediction_csv(path, ids, eta, mean_plugin, mean, None, band)
             }
             SavedLatentWindowKind::EventProbability => {
-                write_survival_binary_prediction_csv(path, eta, mean_plugin, mean, band, None)
+                write_survival_binary_prediction_csv(path, ids, eta, mean_plugin, mean, band)
             }
         }
     }
@@ -2137,13 +1508,13 @@ pub(crate) fn saved_latent_window_local_covariances(
     let mean_range = block_range_by_role(fit, BlockRole::Mean).ok_or_else(|| {
         format!(
             "{} model is missing its mean block",
-            kind.covariance_label()
+            kind.label()
         )
     })?;
     let time_range = block_range_by_role(fit, BlockRole::Time).ok_or_else(|| {
         format!(
             "{} model is missing its time block",
-            kind.covariance_label()
+            kind.label()
         )
     })?;
     rowwise_local_covariances(backend, cov_design.nrows(), 3, |rows| {
@@ -2169,7 +1540,7 @@ pub(crate) fn saved_latent_window_local_covariances(
     .map_err(|e| {
         format!(
             "{} covariance application failed: {e}",
-            kind.covariance_label()
+            kind.label()
         )
     })
 }
@@ -2186,14 +1557,14 @@ pub(crate) fn prepare_saved_latent_window_prediction(
     let beta_block = fit.block_by_role(BlockRole::Mean).ok_or_else(|| {
         format!(
             "{} model is missing its mean coefficient block",
-            kind.family_label()
+            kind.label()
         )
     })?;
     let beta = beta_block.beta.clone();
     if beta.len() != cov_design.ncols() {
         return Err(format!(
             "{} model/design mismatch: beta has {} coefficients but design has {} columns",
-            kind.family_label(),
+            kind.label(),
             beta.len(),
             cov_design.ncols()
         ));
@@ -2202,13 +1573,13 @@ pub(crate) fn prepare_saved_latent_window_prediction(
     if beta_time.is_empty() {
         return Err(format!(
             "{} model is missing its time coefficient block",
-            kind.family_label()
+            kind.label()
         ));
     }
     if beta_time.len() != prepared.time_design_exit.ncols() {
         return Err(format!(
             "{} time/design mismatch: beta_time has {} coefficients but rebuilt time design has {} columns",
-            kind.family_label(),
+            kind.label(),
             beta_time.len(),
             prepared.time_design_exit.ncols()
         ));
@@ -2226,9 +1597,10 @@ pub(crate) fn prepare_saved_latent_window_prediction(
     })
 }
 
-pub(crate) fn run_predict_saved_latent_window_impl(
+fn write_latent_window_predictions(
     args: &PredictArgs,
     model: &SavedModel,
+    ids: Option<&IdColumn>,
     cov_design: &DesignMatrix,
     prepared: &PreparedSurvivalTimeStack,
     primary_offset: &Array1<f64>,
@@ -2264,7 +1636,7 @@ pub(crate) fn run_predict_saved_latent_window_impl(
         if backend.nrows() != state.fit.beta.len() {
             return Err(format!(
                 "{} covariance/backend mismatch: got dimension {}, expected {}",
-                kind.covariance_label(),
+                kind.label(),
                 backend.nrows(),
                 state.fit.beta.len()
             ));
@@ -2308,9 +1680,6 @@ pub(crate) fn run_predict_saved_latent_window_impl(
         } else {
             None
         };
-        if args.uncertainty {
-            validate_level(args.level)?;
-        }
         for i in 0..n {
             let row_mu = [state.eta[i], state.q_entry[i], state.q_exit[i]];
             let row_cov = [
@@ -2378,6 +1747,7 @@ pub(crate) fn run_predict_saved_latent_window_impl(
 
     kind.write_predictions(
         &args.out,
+        ids,
         state.eta.view(),
         plugin_mean.view(),
         mean.view(),
@@ -2404,40 +1774,6 @@ pub(crate) fn run_predict_saved_latent_window_impl(
     Ok(())
 }
 
-pub(crate) fn run_predict_saved_latent_survival(
-    args: &PredictArgs,
-    model: &SavedModel,
-    cov_design: &DesignMatrix,
-    prepared: &PreparedSurvivalTimeStack,
-    primary_offset: &Array1<f64>,
-) -> Result<(), String> {
-    run_predict_saved_latent_window_impl(
-        args,
-        model,
-        cov_design,
-        prepared,
-        primary_offset,
-        SavedLatentWindowKind::Survival,
-    )
-}
-
-pub(crate) fn run_predict_saved_latent_binary(
-    args: &PredictArgs,
-    model: &SavedModel,
-    cov_design: &DesignMatrix,
-    prepared: &PreparedSurvivalTimeStack,
-    primary_offset: &Array1<f64>,
-) -> Result<(), String> {
-    run_predict_saved_latent_window_impl(
-        args,
-        model,
-        cov_design,
-        prepared,
-        primary_offset,
-        SavedLatentWindowKind::EventProbability,
-    )
-}
-
 /// Latent survival and latent binary models predict event-window probabilities from their own
 /// kernel, not a survival curve.
 fn run_predict_saved_latent(
@@ -2446,7 +1782,7 @@ fn run_predict_saved_latent(
     mode: SurvivalLikelihoodMode,
     data: ndarray::ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
+    ids: Option<&IdColumn>,
     primary_offset: &Array1<f64>,
 ) -> Result<(), String> {
     let (_, loading) = fixed_hazard_multiplier_from_saved_family(&model.family_state)?;
@@ -2459,7 +1795,7 @@ fn run_predict_saved_latent(
     let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
     let termspec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
-        training_headers,
+        model.training_headers.as_ref(),
         col_map,
         "resolved_termspec",
     )?;
@@ -2518,11 +1854,12 @@ fn run_predict_saved_latent(
         None,
         Some(loading),
     )?;
-    if mode == SurvivalLikelihoodMode::LatentBinary {
-        run_predict_saved_latent_binary(args, model, &design.design, &prepared, &offset)
+    let kind = if mode == SurvivalLikelihoodMode::LatentBinary {
+        SavedLatentWindowKind::EventProbability
     } else {
-        run_predict_saved_latent_survival(args, model, &design.design, &prepared, &offset)
-    }
+        SavedLatentWindowKind::Survival
+    };
+    write_latent_window_predictions(args, model, ids, &design.design, &prepared, &offset, kind)
 }
 
 /// The library's survival prediction at each row's own exit time, written as CSV: the posterior
@@ -2533,22 +1870,11 @@ pub(crate) fn run_predict_survival(
     model: &SavedModel,
     data: ndarray::ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
+    ids: Option<&IdColumn>,
     primary_offset: &Array1<f64>,
     noise_offset: &Array1<f64>,
 ) -> Result<(), String> {
     let mode = require_saved_survival_likelihood_mode(model)?;
-    if args.noise_offset_column.is_some()
-        && !matches!(
-            mode,
-            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
-        )
-    {
-        return Err(
-            "--noise-offset-column is supported only for survival location-scale or marginal-slope"
-                .to_string(),
-        );
-    }
     if matches!(
         mode,
         SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
@@ -2559,7 +1885,7 @@ pub(crate) fn run_predict_survival(
             mode,
             data,
             col_map,
-            training_headers,
+            ids,
             primary_offset,
         );
     }
@@ -2568,7 +1894,7 @@ pub(crate) fn run_predict_survival(
         model,
         data,
         col_map,
-        training_headers,
+        training_headers: model.training_headers.as_ref(),
         primary_offset,
         noise_offset,
         time_grid: None,
@@ -2576,7 +1902,6 @@ pub(crate) fn run_predict_survival(
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let result = if args.uncertainty {
-        validate_level(args.level)?;
         predict_survival_with_band(request, covariance_mode, args.level)
     } else {
         predict_survival(request, covariance_mode)
@@ -2593,6 +1918,7 @@ pub(crate) fn run_predict_survival(
             .map(|surface| surface.as_ref().map(own_exit));
     write_survival_prediction_csv(
         &args.out,
+        ids,
         result.linear_predictor.view(),
         survival_plugin.view(),
         mean.view(),

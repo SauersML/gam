@@ -51,8 +51,10 @@ pub(crate) use gam::matrix::DesignMatrix;
 
 pub(crate) use gam_predict::{
     FittedModelPredictExt, InferenceCovarianceMode, PredictInput, PredictUncertaintyOptions,
-    PredictableModel, UncertaintyCovarianceSource, predict_gam,
+    PredictOptions, PredictableModel, Prediction, UncertaintyCovarianceSource,
+    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_gam,
     predict_gam_posterior_meanwith_backend, predict_gamwith_uncertainty,
+    predict_table, resolve_prediction_offsets,
 };
 
 pub(crate) use gam::report;

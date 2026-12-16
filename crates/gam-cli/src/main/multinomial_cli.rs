@@ -111,38 +111,6 @@ pub(crate) fn run_fit_multinomial(
     formula_text: &str,
     fit_config: &FitConfig,
 ) -> Result<(), String> {
-    // Refusals of settings the softmax family cannot use. They read the resolved
-    // configuration, so a `--request` document meets the same refusals as the flags.
-    // The softmax link is fixed and the fit runs
-    // a single joint softmax likelihood, so the location-scale / marginal-slope
-    // / link-deviation controls have no meaning here; reject rather than
-    // silently ignore.
-    if fit_config.noise_formula.is_some() {
-        return Err("--predict-noise is not supported for --family multinomial".to_string());
-    }
-    if fit_config.slope_formula.is_some() || fit_config.z_column.is_some() {
-        return Err(
-            "--slope-formula/--z-column is not supported for --family multinomial".to_string(),
-        );
-    }
-    if fit_config.transformation_normal {
-        return Err("--transformation-normal conflicts with --family multinomial".to_string());
-    }
-    if fit_config.firth {
-        return Err(
-            "--firth is not accepted for --family multinomial: the Firth/Jeffreys separation \
-             stabilizer is armed automatically when the fit detects complete separation"
-                .to_string(),
-        );
-    }
-    if fit_config.frailty != gam::families::survival::lognormal_kernel::FrailtySpec::None {
-        return Err("frailty options are not supported for --family multinomial".to_string());
-    }
-    // Case weights (`--weights-column` → `fit_config.weight_column`) are
-    // honored by the shared driver; offsets, every link spelling and the other
-    // config fields the softmax family cannot consume are rejected with a typed
-    // error inside `fit_penalized_multinomial_formula`, shared with the Python
-    // surface.
     let Some(out) = args.out.as_ref() else {
         return Err(
             "fit requires --out; refusing to run a training job that writes no model".to_string(),
@@ -204,14 +172,7 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
     let ds = load_fit_dataset_with_roles(&args.new_data, &requested_columns, &parsed, false)?;
     require_dataset_rows("predict", &args.new_data, ds.values.nrows())?;
 
-    let id_values = args
-        .id_column
-        .as_ref()
-        .map(|id_column| {
-            load_prediction_id_values(&args.new_data, id_column, ds.values.nrows())
-                .map(|values| (id_column.clone(), values))
-        })
-        .transpose()?;
+    let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;
 
     let (probs, prob_se) = if args.uncertainty {
         // #2296: multinomial fits persist only the conditional joint-Laplace
@@ -241,10 +202,13 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
         (probs, None)
     };
 
-    write_multinomial_prediction_csv(&args.out, &saved.class_levels, &probs, prob_se.as_deref())?;
-    if let Some((id_column, values)) = id_values.as_ref() {
-        prepend_id_column_to_prediction_csv(&args.out, id_column, values)?;
-    }
+    write_multinomial_prediction_csv(
+        &args.out,
+        ids.as_ref(),
+        &saved.class_levels,
+        &probs,
+        prob_se.as_deref(),
+    )?;
     cli_out!(
         "wrote predictions: {} (rows={}, classes={}){}",
         args.out.display(),
@@ -261,46 +225,38 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
 
 fn write_multinomial_prediction_csv(
     path: &Path,
+    ids: Option<&IdColumn>,
     class_levels: &[String],
     probs: &Array2<f64>,
     prob_se: Option<&[Result<Array1<f64>, MultinomialSpreadDecline>]>,
-) -> Result<(), String> {
-    let mut wtr = WriterBuilder::new()
-        .has_headers(true)
-        .from_path(path)
-        .map_err(|e| format!("failed to create output csv '{}': {e}", path.display()))?;
-    let mut headers: Vec<String> = class_levels
-        .iter()
-        .map(|level| format!("prob_{level}"))
-        .collect();
+) -> CliResult<()> {
+    let named = |prefix: &str| -> Vec<String> {
+        class_levels
+            .iter()
+            .map(|level| format!("{prefix}{level}"))
+            .collect()
+    };
+    let mut header = named("prob_");
     if prob_se.is_some() {
-        headers.extend(class_levels.iter().map(|level| format!("prob_se_{level}")));
-        headers.push("prob_se_decline".to_string());
+        header.extend(named("prob_se_"));
+        header.push("prob_se_decline".to_string());
     }
-    wtr.write_record(&headers)
-        .map_err(|e| format!("failed to write csv header: {e}"))?;
-    for i in 0..probs.nrows() {
-        let mut row: Vec<String> = (0..probs.ncols())
-            .map(|j| csv_float(probs[[i, j]]))
-            .collect();
-        if let Some(se) = prob_se {
-            match &se[i] {
-                Ok(values) => {
-                    row.extend(values.iter().map(|&value| csv_float(value)));
-                    row.push(String::new());
-                }
-                Err(decline) => {
-                    row.extend(std::iter::repeat_n(String::new(), probs.ncols()));
-                    row.push(decline.to_string());
-                }
+    let header: Vec<&str> = header.iter().map(String::as_str).collect();
+    write_csv_table(path, ids, &header, probs.nrows(), |row| {
+        let mut cells: Vec<String> = probs.row(row).iter().map(|&p| csv_float(p)).collect();
+        match prob_se.map(|se| &se[row]) {
+            None => {}
+            Some(Ok(values)) => {
+                cells.extend(values.iter().map(|&value| csv_float(value)));
+                cells.push(String::new());
+            }
+            Some(Err(decline)) => {
+                cells.extend(std::iter::repeat_n(String::new(), probs.ncols()));
+                cells.push(decline.to_string());
             }
         }
-        wtr.write_record(&row)
-            .map_err(|e| format!("failed to write csv row {i}: {e}"))?;
-    }
-    wtr.flush()
-        .map_err(|e| format!("failed to flush csv writer: {e}"))?;
-    Ok(())
+        cells
+    })
 }
 
 #[cfg(test)]
@@ -324,7 +280,7 @@ mod tests {
             }),
             Ok(ndarray::array![0.02, 0.02]),
         ];
-        write_multinomial_prediction_csv(&path, &class_levels, &probs, Some(prob_se.as_slice()))
+        write_multinomial_prediction_csv(&path, None, &class_levels, &probs, Some(prob_se.as_slice()))
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();

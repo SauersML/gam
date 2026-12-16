@@ -6,16 +6,16 @@ use super::{
     SurvivalLikelihoodMode, build_survival_time_basis,
     compact_fit_result_for_batch,
     covariance_from_model,
-    fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
+    fit_required_columns, formula_columns, IdColumn, load_datasetwith_model_schema_extra, parse_formula,
     parse_surv_response, parse_survival_time_basis_config, predict_gam,
-    prepend_id_column_to_prediction_csv,
     validate_cli_firth_configuration, validate_fit_args_preflight,
-    write_estimand_explicit_prediction_csv, write_prediction_csv,
+    write_prediction_csv,
     write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
 };
 use super::{
-    Cli, Command, FitArgs, InferenceCovarianceMode, PredictArgs, SampleArgs, log_level_for_verbosity,
-    run_fit, run_partial_effect, run_predict, run_sample, write_model_json,
+    Cli, Command, FitArgs, GenerateArgs, InferenceCovarianceMode, PredictArgs, SampleArgs,
+    log_level_for_verbosity, run_fit, run_generate, run_partial_effect, run_predict, run_sample,
+    write_model_json,
 };
 use crate::config_resolve::{
     SurvivalInverseLinkInput, parse_survival_inverse_link as parse_config_survival_inverse_link,
@@ -2055,7 +2055,7 @@ fn cli_request_document_firth_is_refused_for_multinomial() {
         .expect_err("multinomial must refuse Firth")
         .to_string();
     assert!(
-        from_flags.contains("--firth is not accepted for --family multinomial"),
+        from_flags.contains("manual firth is not accepted for the multinomial family"),
         "unexpected refusal from flags: {from_flags}"
     );
 
@@ -2073,7 +2073,7 @@ fn cli_request_document_firth_is_refused_for_multinomial() {
         .expect_err("multinomial must refuse a request document's Firth setting")
         .to_string();
     assert!(
-        from_request.contains("--firth is not accepted for --family multinomial"),
+        from_request.contains("manual firth is not accepted for the multinomial family"),
         "a --request document's firth must meet the multinomial refusal: {from_request}"
     );
 }
@@ -5413,7 +5413,7 @@ fn survival_prediction_csv_includes_explicit_semantics_columns() {
 
     let eta: Array1<f64> = array![0.5, -0.25];
     let surv = eta.mapv(|v| (-v.exp()).exp().clamp(0.0, 1.0));
-    write_survival_prediction_csv(&path, eta.view(), surv.view(), surv.view(), None, None)
+    write_survival_prediction_csv(&path, None, eta.view(), surv.view(), surv.view(), None, None)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival prediction csv", e));
 
     let text =
@@ -5438,7 +5438,7 @@ fn survival_binary_prediction_csv_includes_explicit_semantics_columns() {
 
     let eta: Array1<f64> = array![0.5, -0.25];
     let event = array![0.7, 0.2];
-    write_survival_binary_prediction_csv(&path, eta.view(), event.view(), event.view(), None, None)
+    write_survival_binary_prediction_csv(&path, None, eta.view(), event.view(), event.view(), None)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival binary prediction csv", e));
 
     let text =
@@ -5472,6 +5472,7 @@ fn survival_prediction_csv_publishes_eta_and_survival_standard_errors_by_name() 
     let upper = array![0.9, 0.8];
     write_survival_prediction_csv(
         &path,
+        None,
         eta.view(),
         surv.view(),
         surv.view(),
@@ -5502,6 +5503,7 @@ fn survival_prediction_csv_publishes_eta_and_survival_standard_errors_by_name() 
     // survival band alone.
     write_survival_prediction_csv(
         &path,
+        None,
         eta.view(),
         surv.view(),
         surv.view(),
@@ -5560,9 +5562,7 @@ fn prediction_band_refuses_partial_parts_as_an_internal_error() {
 
 #[test]
 fn survival_binary_prediction_csv_publishes_the_event_probability_band() {
-    // The binary writer (latent-window event probability and Bernoulli
-    // marginal slope) carries the band on `mean`: its posterior SD under
-    // `std_error`, beside the bounds.
+    // The band is on `mean`: its posterior SD under `std_error`, beside the bounds.
     let mut path = std::env::temp_dir();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5577,6 +5577,7 @@ fn survival_binary_prediction_csv_publishes_the_event_probability_band() {
     let upper = array![0.875, 0.375];
     write_survival_binary_prediction_csv(
         &path,
+        None,
         eta.view(),
         event.view(),
         event.view(),
@@ -5585,7 +5586,6 @@ fn survival_binary_prediction_csv_publishes_the_event_probability_band() {
             lower: lower.view(),
             upper: upper.view(),
         }),
-        None,
     )
     .unwrap_or_else(|e| {
         panic!(
@@ -5609,29 +5609,22 @@ fn survival_binary_prediction_csv_publishes_the_event_probability_band() {
 }
 
 #[test]
-fn prediction_csv_can_prepend_id_column() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_prediction_id_passthrough_{ts}.csv"));
-
-    let eta = array![0.5, -0.25];
-    let mean = array![0.62, 0.44];
-    write_prediction_csv(&path, eta.view(), mean.view(), None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write prediction csv", e));
-    prepend_id_column_to_prediction_csv(&path, "person_id", &["p1".to_string(), "p2".to_string()])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "prepend id column", e));
-
-    let text = fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
-    let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("person_id,eta,mean"));
-    assert_eq!(lines.next(), Some("p1,0.5,0.62"));
-    assert_eq!(lines.next(), Some("p2,-0.25,0.44"));
-
-    remove_temp_file(&path);
+fn prediction_csv_leads_with_the_id_column() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("predictions.csv");
+    let ids = |name: &str| IdColumn {
+        name: name.to_string(),
+        values: vec!["p1".to_string(), "p2".to_string()],
+    };
+    let columns = [("eta", vec![0.5, -0.25]), ("mean", vec![0.62, 0.44])];
+    write_prediction_csv(&path, Some(&ids("person_id")), &columns).expect("write predictions");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read predictions"),
+        "person_id,eta,mean\np1,0.5,0.62\np2,-0.25,0.44\n"
+    );
+    let refused = write_prediction_csv(&path, Some(&ids("mean")), &columns)
+        .expect_err("an id column may not shadow a prediction");
+    assert!(refused.to_string().contains("already contains id column 'mean'"), "{refused}");
 }
 
 #[test]
@@ -5639,165 +5632,136 @@ fn prediction_id_column_echoes_the_written_ids() {
     // Every cell here parses as a number, so the numeric loader typed the
     // column Continuous and printed `00123` as `123`, the int64 key 2^53+1 as
     // 2^53, and refused `NA`. The IDs must come back exactly as written.
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_prediction_id_verbatim_{ts}.csv"));
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("ids.csv");
     fs::write(&path, "id,x\n00123,0.5\n9007199254740993,1.5\nNA,2.0\n1.10,2.5\n")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write id csv", e));
-
-    let ids = load_prediction_id_values(&path, "id", 4)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load id column", e));
-    assert_eq!(ids, vec!["00123", "9007199254740993", "NA", "1.10"]);
-    let err = load_prediction_id_values(&path, "id", 3)
-        .expect_err("an id column whose length differs from the predictions is refused");
+        .expect("write id csv");
+    let ids = IdColumn::read(&path, Some("id"), 4)
+        .expect("load id column")
+        .expect("an id column was named");
+    assert_eq!(ids.values, ["00123", "9007199254740993", "NA", "1.10"]);
+    let err = IdColumn::read(&path, Some("id"), 3)
+        .err()
+        .expect("an id column whose length differs from the predictions is refused");
     assert!(err.contains("row count 4"), "unexpected error: {err}");
-
-    remove_temp_file(&path);
 }
 
-#[test]
-fn location_scale_prediction_csv_uses_estimand_explicit_schema() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_gaussian_loc_scale_pred_schema_{ts}.csv"));
-
-    let eta = array![0.5, -0.25];
-    let mean = eta.clone();
-    let sigma = array![0.3, 0.7];
-    write_estimand_explicit_prediction_csv(
-        &path,
-        eta.view(),
-        mean.view(),
-        Some(mean.view()),
-        Some(sigma.view()),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write location-scale prediction csv", e
-        )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "linear_predictor_plugin,mean_plugin,posterior_mean,noise_scale",
-        "location-scale output must use the model-owned estimand-explicit schema"
-    );
-
-    remove_temp_file(&path);
+/// A fit weighted by `w` on `rows` rows of `x`, `z` and `y`, whose noise has standard deviation
+/// `0.3/√w`, and the table it was fit on.
+fn weighted_fit(dir: &std::path::Path, formula: &str, rows: usize) -> (SavedModel, Dataset) {
+    let table = dir.join("weighted.csv");
+    let saved = dir.join("weighted.json");
+    let mut rng = StdRng::seed_from_u64(3560);
+    let mut csv = String::from("x,z,y,w\n");
+    for i in 0..rows {
+        let x = i as f64 / rows as f64;
+        let z = (7.0 * i as f64 / rows as f64).fract();
+        let w = if i % 2 == 0 { 1.0 } else { 100.0 };
+        let noise: f64 = StandardNormal.sample(&mut rng);
+        let y = 1.0 + x + (6.0 * x).sin() + 0.3 * noise / f64::sqrt(w);
+        csv.push_str(&format!("{x},{z},{y},{w}\n"));
+    }
+    fs::write(&table, csv).expect("write the weighted table");
+    let mut args = location_scale_fit_args(table.clone(), saved.clone(), formula, "1");
+    args.predict_noise = None;
+    args.weights_column = Some("w".to_string());
+    run_fit(args).expect("weighted Gaussian fit");
+    let model = SavedModel::load_from_path(&saved).expect("load the weighted model");
+    let extras = ["y", "w"].map(str::to_string);
+    let data =
+        load_datasetwith_model_schema_extra(&table, &model, &extras).expect("load the table");
+    (model, data)
 }
 
+/// Prediction runs in row chunks. A row's columns are the same wherever it stands in the table, its
+/// own weight included.
 #[test]
-fn location_scale_map_prediction_omits_the_posterior_estimand() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_gaussian_loc_scale_pred_bounds_{ts}.csv"));
-
-    let eta = array![1.0];
-    let mean = array![1.0];
-    let sigma = array![0.4];
-    write_estimand_explicit_prediction_csv(
-        &path,
-        eta.view(),
-        mean.view(),
-        None,
-        Some(sigma.view()),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write location-scale MAP prediction csv", e
-        )
+fn a_predicted_row_does_not_depend_on_its_chunk() {
+    let dir = tempdir().expect("tempdir");
+    let (model, small) = weighted_fit(dir.path(), "y ~ x + s(z)", 120);
+    let width = model.fit_result.as_ref().expect("fit").beta.len();
+    let rows = gam_runtime::resource::rows_for_target_bytes(
+        gam::ResourcePolicy::default_library().row_chunk_target_bytes,
+        width,
+    ) + 77;
+    let mut tiled = small.clone();
+    tiled.values = ndarray::Array2::from_shape_fn((rows, small.values.ncols()), |(row, column)| {
+        small.values[[row % small.values.nrows(), column]]
     });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
+    let options = gam_predict::PredictOptions {
+        level: Some(0.9),
+        observation_interval: true,
+        ..Default::default()
+    };
+    let expected = gam_predict::predict_table(&model, &small, &options).expect("small table");
+    let found = gam_predict::predict_table(&model, &tiled, &options).expect("chunked table");
+    let names: Vec<&str> = found.columns.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
-        header, "linear_predictor_plugin,mean_plugin,noise_scale",
-        "MAP output must not relabel the plug-in mean as a posterior estimand"
+        names,
+        [
+            "linear_predictor_plugin",
+            "mean_plugin",
+            "posterior_mean",
+            "linear_predictor_standard_error",
+            "posterior_mean_standard_error",
+            "posterior_mean_lower",
+            "posterior_mean_upper",
+            "observation_lower",
+            "observation_upper",
+        ]
     );
-
-    remove_temp_file(&path);
+    assert_eq!(found.uncertainty_covariance, expected.uncertainty_covariance);
+    for ((name, values), (_, reference)) in found.columns.iter().zip(&expected.columns) {
+        assert_eq!(values.len(), rows, "{name}");
+        for (row, value) in values.iter().enumerate() {
+            let wanted = reference[row % reference.len()];
+            assert!(
+                (value - wanted).abs() <= 1e-10 * wanted.abs().max(1.0),
+                "{name}[{row}] is {value}, and {wanted} in the small table"
+            );
+        }
+    }
 }
 
+/// Both a dense fit and an exact scan calibrate a split-conformal band around the point they publish,
+/// scaled by each row's own weight.
 #[test]
-fn location_scale_prediction_csv_names_posterior_uncertainty_explicitly() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_gaussian_loc_scale_pred_se_{ts}.csv"));
-
-    let eta = array![1.0];
-    let mean = array![1.0];
-    let sigma = array![0.4];
-    let eta_std_error = array![0.25];
-    let std_error = array![0.3];
-    let mean_lower = array![0.2];
-    let mean_upper = array![1.8];
-    write_estimand_explicit_prediction_csv(
-        &path,
-        eta.view(),
-        mean.view(),
-        Some(mean.view()),
-        Some(sigma.view()),
-        &[],
-        Some(eta_std_error.view()),
-        Some(std_error.view()),
-        Some(mean_lower.view()),
-        Some(mean_upper.view()),
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write location-scale prediction csv with posterior uncertainty", e
+fn a_split_conformal_band_prices_each_rows_weight() {
+    let dir = tempdir().expect("tempdir");
+    for (formula, scan) in [
+        ("y ~ x + s(z)", false),
+        ("y ~ s(x, degree=3, penalty_order=2, double_penalty=false)", true),
+    ] {
+        let (model, table) = weighted_fit(dir.path(), formula, 400);
+        assert_eq!(model.spline_scan.is_some(), scan, "{formula}");
+        let options = gam_predict::PredictOptions {
+            level: Some(0.9),
+            ..Default::default()
+        };
+        let band = gam_predict::conformal_routes::split_conformal_prediction(
+            &model, &table, &table, &options,
         )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let mut lines = text.lines();
-    assert_eq!(
-        lines.next(),
-        Some(
-            "linear_predictor_plugin,mean_plugin,posterior_mean,noise_scale,linear_predictor_standard_error,posterior_mean_standard_error,posterior_mean_lower,posterior_mean_upper"
-        ),
-        "location-scale uncertainty output must name the posterior estimand"
-    );
-    assert_eq!(
-        lines.next(),
-        Some(
-            "1.0,1.0,1.0,0.4,0.25,0.3,0.2,1.8"
-        )
-    );
-
-    remove_temp_file(&path);
+        .expect("split-conformal band");
+        let point = gam_predict::predict_table(&model, &table, &options).expect("point");
+        let column = |name: &str| band.column(name).expect("a published column").to_vec();
+        assert_eq!(point.column("posterior_mean"), band.column("posterior_mean"));
+        let (mean, lower, upper) = (
+            column("posterior_mean"),
+            column("posterior_mean_lower"),
+            column("posterior_mean_upper"),
+        );
+        // Neighbours differ in weight by 100 and hardly in the standard error of the mean.
+        for row in (0..400).step_by(2) {
+            let [light, heavy] = [row, row + 1].map(|row| upper[row] - lower[row]);
+            assert!(light > 3.0 * heavy, "{formula} row {row}: {light} against {heavy}");
+            assert!((upper[row] + lower[row] - 2.0 * mean[row]).abs() < 1e-9);
+        }
+        let y = table.values.column(table.column_map()["y"]);
+        let covered = (0..400)
+            .filter(|&row| lower[row] <= y[row] && y[row] <= upper[row])
+            .count();
+        assert!(covered >= 360, "{formula}: {covered} of the 400 calibration rows are covered");
+    }
 }
 
 #[test]
@@ -5823,14 +5787,17 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
     let data = ndarray::Array2::<f64>::zeros((2, 0));
     let headers = vec![];
     let col_map = HashMap::new();
-    let spec = super::run_generate_unified(
+    let spec = gam_predict::generative_spec_for_saved_model(
         &model,
-        data.view(),
-        &col_map,
-        Some(&headers),
-        &Array1::zeros(data.nrows()),
-        &Array1::zeros(data.nrows()),
-        false,
+        gam_predict::SavedGenerativeInput {
+            data: data.view(),
+            col_map: &col_map,
+            training_headers: Some(&headers),
+            offset: &Array1::zeros(data.nrows()),
+            offset_noise: &Array1::zeros(data.nrows()),
+            noise_offset_supplied: false,
+            prior_weights: None,
+        },
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "generate gaussian location-scale", e));
     assert_eq!(spec.mean.to_vec(), vec![-3.0, -3.0]);
@@ -5840,6 +5807,54 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
         }
         _ => panic!("expected Gaussian noise model"),
     }
+}
+
+/// `gam generate` on a weighted Gaussian fit draws row `i` with variance `σ²/wᵢ`, read from the saved
+/// weight column of the new data.
+#[test]
+fn generate_reads_the_weight_column_of_a_weighted_fit() {
+    let dir = tempdir().expect("tempdir");
+    let train = dir.path().join("train.csv");
+    let model = dir.path().join("model.json");
+    let out = dir.path().join("draws.csv");
+    let mut csv = String::from("x,y,w\n");
+    for i in 0..60 {
+        let x = i as f64 / 60.0;
+        let wobble = [0.3, -0.5, 0.2, 0.4, -0.4][i % 5];
+        let w = if i % 2 == 0 { 1.0 } else { 100.0 };
+        csv.push_str(&format!("{x},{},{w}\n", 1.0 + x + wobble / f64::sqrt(w)));
+    }
+    fs::write(&train, csv).expect("write the weighted training table");
+    let mut args = location_scale_fit_args(train.clone(), model.clone(), "y ~ x", "1");
+    args.predict_noise = None;
+    args.weights_column = Some("w".to_string());
+    run_fit(args).expect("weighted Gaussian fit");
+    let draws = 400;
+    run_generate(GenerateArgs {
+        model,
+        data: train,
+        n_draws: draws,
+        seed: Some(7),
+        out: Some(out.clone()),
+    })
+    .expect("a weighted model generates from a table with its weight column");
+    let mut values = vec![Vec::new(); 2];
+    for record in csv::Reader::from_path(&out).expect("read draws").records() {
+        let record = record.expect("draw record");
+        let row: usize = record[1].parse().expect("row");
+        if row < 2 {
+            values[row].push(record[2].parse::<f64>().expect("value"));
+        }
+    }
+    let [light, heavy] = [0, 1].map(|row: usize| {
+        let mean = values[row].iter().sum::<f64>() / draws as f64;
+        (values[row].iter().map(|v| (v - mean).powi(2)).sum::<f64>() / draws as f64).sqrt()
+    });
+    // Each standard deviation has a relative standard error of `1/√(2·400)`.
+    assert!(
+        (light / heavy / 10.0 - 1.0).abs() < 0.2,
+        "a weight of 100 divides the standard deviation by 10: {light} against {heavy}"
+    );
 }
 
 #[test]
@@ -8321,14 +8336,17 @@ fn binomial_location_scale_wiggle_uses_unified_generate_path() {
     let data = ndarray::Array2::<f64>::zeros((2, 0));
     let headers = vec![];
     let col_map = HashMap::new();
-    let spec = super::run_generate_unified(
+    let spec = gam_predict::generative_spec_for_saved_model(
         &model,
-        data.view(),
-        &col_map,
-        Some(&headers),
-        &Array1::zeros(data.nrows()),
-        &Array1::zeros(data.nrows()),
-        false,
+        gam_predict::SavedGenerativeInput {
+            data: data.view(),
+            col_map: &col_map,
+            training_headers: Some(&headers),
+            offset: &Array1::zeros(data.nrows()),
+            offset_noise: &Array1::zeros(data.nrows()),
+            noise_offset_supplied: false,
+            prior_weights: None,
+        },
     )
     .unwrap_or_else(|e| {
         panic!(
