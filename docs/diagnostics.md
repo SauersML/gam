@@ -6,7 +6,7 @@ A fitted `Model` exposes five inspection methods:
 | --- | --- | --- |
 | `summary()` | `Summary` | Formula, family/link name, model class, deviance, REML/LAML score (in the `reml_score` field), per-coefficient table, smoothing parameters (`lambdas`), group metadata, and deployment extensions. |
 | `diagnose(data)` | `Diagnostics` | Observed values, predicted columns, residuals, and aggregate metrics for point-payload models (the point column is the one the model's class publishes: `posterior_mean`, or `mean` for the transformation-normal and Bernoulli marginal-slope classes). |
-| `check(data)` | `SchemaCheck` | Schema validation result with structured issues. |
+| `check(data)` | `SchemaCheck` | What `predict(data)` would refuse, column by column. |
 | `plot(data, x=, kind=)` | `matplotlib.axes.Axes` | Prediction / residual / observed-vs-predicted plot. |
 | `report(path=None)` | `str` | Self-contained HTML report (string, or written path). |
 
@@ -15,7 +15,7 @@ criterion, which is a different statement from "not recorded". A Gaussian
 fit whose fitted mean reproduces the response to floating-point resolution
 has `sigma_hat = 0`, so its restricted likelihood is unbounded and every
 score derived from it — the comparable REML/LAML headline, `Summary.aic_corrected`,
-`Model.evidence_ratio_vs`, `gamfit.compare_models` — is undefined rather than
+`gamfit.compare_models` — is undefined rather than
 large. `Summary.reml_score_unavailable` then carries the explanation, and
 those ranking surfaces raise it instead of ranking a stand-in value. Compare
 such a model on predictive accuracy, or refit on data whose response is not
@@ -23,10 +23,6 @@ an exact function of the design.
 
 `gamfit.validate_formula(...)` validates a formula and data against the
 parser and schema without fitting.
-
-`gamfit.inference.glm_full_conformal` is a low-level building block rather than
-a `Model` method; see the [API reference](api-reference.md) for its signature.
-(`debiased_functional`, by contrast, is a `Model` method.)
 
 ## summary()
 
@@ -41,24 +37,21 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 
 s = model.summary()
 print(s)                       # text repr; HTML in notebooks
-s["formula"]
-s["family_name"]
-s["model_class"]
-s["deviance"]
-s["reml_score"]
-s["scale"]                     # dispersion phi-hat (Gaussian sigma^2)
-s["convergence"]               # certificate incl. outer/inner iteration counts
-s["coefficients"]              # list of dicts (per-term records)
-s.coefficients                 # same list via property
-s.to_dict()                    # full payload as a dict
+s.formula
+s.family_name
+s.model_class
+s.deviance
+s.reml_score
+s.scale                        # dispersion phi-hat (Gaussian sigma^2)
+s.convergence                  # certificate incl. outer/inner iteration counts
+s.coefficients                 # list of dicts (per-term records)
 s.coefficients_frame()         # pandas.DataFrame; requires pandas
 ```
 
-`Summary` supports `__getitem__` and `get(key, default)` like a dict.
+`Summary` is a dataclass, so `dataclasses.asdict(s)` returns every field.
 
 `model.smoothing_parameters()` returns a `{penalty_index: lambda}` dict of
-the fitted smoothing/precision parameters by penalty index (via a dedicated
-FFI call), the same values surfaced under `summary()["lambdas"]`.
+the fitted smoothing/precision parameters, the values of `summary().lambdas`.
 
 ### Fit notes, warnings, and solver logs
 
@@ -229,7 +222,7 @@ that combination produces a confidently significant false association. Read
 ## diagnose()
 
 ```text
-diag = model.diagnose(data, *, y=None, interval=0.95)
+diag = model.diagnose(data, *, interval=0.95)
 ```
 
 `diagnose` calls `predict` on the feature columns of `data` with the
@@ -239,7 +232,6 @@ response.
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `data` | required | Table-like input that includes the response column. |
-| `y` | `None` | Response column name. Defaults to `model.response_name`. Required when the formula does not name a single response (e.g. survival `Surv(...)` formulas). |
 | `interval` | `0.95` | Coverage probability forwarded to `predict`. Set `None` to skip interval columns. |
 
 Returns a frozen `Diagnostics` dataclass:
@@ -250,14 +242,13 @@ Returns a frozen `Diagnostics` dataclass:
 | `response_name` | `str` | Resolved response column. |
 | `observed` | `list[float]` | Observed values. |
 | `residuals` | `list[float]` | `observed - predicted[point_column]`. |
-| `predicted` | `dict[str, list[float]]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
+| `predicted` | `dict[str, ndarray]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
 | `point_column` | `str` | Name of the response-scale point series in `predicted`: `"posterior_mean"` for standard and location-scale fits, `"mean"` for the transformation-normal and Bernoulli marginal-slope classes. |
-| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. |
-| `interval_lower`, `interval_upper` | `list[float] \| None` | Aliases for the `f"{point_column}_lower"` / `f"{point_column}_upper"` columns. |
+| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. For a binomial model whose observed responses are all 0 or 1: `n_obs`, `auc`, `pr_auc`, `brier`, `logloss`, `nagelkerke_r2`, `ece`. |
 
-`diagnose` raises `ValueError` when the response column cannot be
-inferred or is missing from `data`. The point column it reads is the one
-the model's class publishes through `predict(..., return_type="dict")`.
+`diagnose` raises `SchemaMismatchError` when the response column is missing
+from `data`, and refuses a survival model: score that with
+`SurvivalPrediction.concordance`.
 
 ## check()
 
@@ -278,13 +269,14 @@ if check.ok:
 else:
     for issue in check.issues:
         print(issue.kind, issue.column, issue.message)
-    check.raise_for_error()       # raises ValueError
+    check.raise_for_error()       # raises SchemaMismatchError
 ```
 
-`SchemaCheck.ok` is `True` when no issues were reported.
-`bool(check)` returns `check.ok`. `SchemaIssue` has three fields:
-`kind`, `column`, `message`; typical kinds include `missing_column`
-and `schema_error`.
+`SchemaCheck.ok` is `True` when there are no issues, and so is `bool(check)`.
+Each `SchemaIssue` has a `kind`, a `column` and a `message`. The kinds are
+`missing_column`, `non_finite`, `missing_level`, `unseen_level` and
+`schema_mismatch`, a column of another type than in the training table.
+The response is not read, so it may be absent or unknown.
 
 ## validate_formula()
 
@@ -304,7 +296,10 @@ v.family_name
 v.response_column
 ```
 
-Returns a `FormulaValidation` dataclass and does no fitting. It takes the
+Returns a `FormulaValidation` dataclass and does no fitting. `formula` has the
+columns that a `.` term stands for, and `n_rows` leaves out rows of weight zero.
+A formula or a table that `gamfit.fit` would refuse before it starts raises the
+same error here. It takes the
 options of `gamfit.fit` with the same meaning, except those that act outside
 the fit request: `warm_start_from`, `fisher_rao_w` and the `response_*` group.
 
@@ -386,7 +381,7 @@ model.model_class               # str, e.g. "standard", "survival marginal-slope
 model.is_survival               # bool
 model.is_marginal_slope         # bool
 model.is_transformation_normal  # bool
-model.response_name             # str | None (None for Surv(...) or non-simple lhs formulas)
+model.response_name             # str | None (None for Surv(...))
 model.training_table_kind       # "pandas" | "polars" | "pyarrow" | "numpy" | "mapping" | "records" | "rows" | "unknown"
 model.group_metadata            # dict | None, persisted per-group metadata
 model.deployment_extensions     # tuple of dicts, no-refit group extensions
@@ -403,6 +398,6 @@ These are read-only properties.
 | `diagnose()` raises about the response column | Pass `y="column_name"` explicitly. |
 | `check()` reports `missing_column` | The prediction data is missing a required feature. |
 | `predict` raises `SchemaMismatchError` | Run `check()` first to identify the offending column. |
-| `predict` raises `PredictionError` | Prediction failed for a non-schema reason; inspect the exception and confirm the fitted model class and prediction mode are supported. |
+| `predict` raises another `DataError` | A cell cannot be predicted from (the message names it), or the model cannot give what was asked for. |
 
 See [exceptions.md](exceptions.md) for the full exception hierarchy.

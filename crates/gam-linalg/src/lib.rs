@@ -30,7 +30,6 @@ pub mod decompose;
 pub mod dense;
 mod error;
 pub mod faer_ndarray;
-pub mod gaussian_weighted_ridge_backward;
 pub mod gpu_hook;
 pub mod gram_schmidt;
 pub mod lanczos;

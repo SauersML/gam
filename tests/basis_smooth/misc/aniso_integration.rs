@@ -86,7 +86,7 @@ fn aniso_matern_recovers_signal_axis() {
     };
 
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x.to_owned()),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -115,7 +115,6 @@ fn aniso_matern_recovers_signal_axis() {
         kappa_options,
         wiggle: None,
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .expect("anisotropic Matérn fit should converge");
 

@@ -145,16 +145,6 @@ pub(crate) const TERM_FUNCTIONS: &[RemovedSpelling] = &[
     ("mkappa", "curv"),
 ];
 
-/// `smooths[...]` descriptor `kind=` values.
-pub(crate) const DESCRIPTOR_KINDS: &[RemovedSpelling] = &[
-    ("curvature", "curv"),
-    ("constant_curvature", "curv"),
-    ("mkappa", "curv"),
-    ("measurejet", "mjs"),
-    ("measure_jet", "mjs"),
-    ("web", "mjs"),
-];
-
 /// Option keys of the parametric term functions (`linear()`, `bounded()`).
 pub(crate) const TERM_OPTION_KEYS: &[RemovedSpelling] =
     &[("lower", "min"), ("upper", "max"), ("pull", "prior")];
@@ -246,7 +236,6 @@ mod tests {
             SMOOTH_OPTION_KEYS,
             SPHERE_METHODS,
             TERM_FUNCTIONS,
-            DESCRIPTOR_KINDS,
             TERM_OPTION_KEYS,
             BOUNDED_PRIORS,
         ] {

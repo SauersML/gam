@@ -25,8 +25,8 @@
 //!
 //! ## What this module does
 //!
-//! When a [`gam_terms::latent::LatentCoordValues`] block is
-//! registered with the design, each inner Gauss–Newton iteration must
+//! When every row has a latent point of its own, each inner Gauss–Newton
+//! iteration must
 //! solve the same normal equations that bundle adjustment solves:
 //! per-3D-point blocks are our per-row latent coordinates `t_i`, and
 //! per-camera shared parameters are our decoder coefficients `β`.
@@ -69,8 +69,7 @@
 //! **In scope.** The arrow-Schur elimination of `H_tt` *for the inner
 //! Gauss–Newton step*. The block-diagonality of `H_tt` is the property
 //! that makes per-row elimination cheap; this is correct as long as
-//! penalty contributions to `H_tt` are themselves row-block-diagonal
-//! (true for [`gam_terms::analytic_penalties::ARDPenalty`], which is diagonal).
+//! penalty contributions to `H_tt` are themselves row-block-diagonal.
 //!
 //! **Out of scope (do not confuse).** The REML *outer-loop* gradient of
 //! `log|H|` with respect to `t` carries a shared `Schur⁻¹` factor; only

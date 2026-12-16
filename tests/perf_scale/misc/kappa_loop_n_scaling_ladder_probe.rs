@@ -182,7 +182,7 @@ fn rung(n: usize) -> Result<String, String> {
         rel_tol: 1e-5,
     };
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -195,7 +195,6 @@ fn rung(n: usize) -> Result<String, String> {
         kappa_options,
         wiggle: None,
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .map_err(|e| format!("{e:?}"))?;
     match result {

@@ -19,6 +19,7 @@ The fix records one descriptive label per penalty component in the saved model
 from __future__ import annotations
 
 import importlib
+import json
 from typing import Any
 
 pytest: Any = importlib.import_module("pytest")
@@ -99,12 +100,12 @@ def test_summary_renders_every_lambda_no_truncation() -> None:
     )
     m = gamfit.fit(df, "y ~ s(x) + s(z)", family="multinomial")
 
-    meta = m._metadata
-    per_block = list(meta.get("lambdas_per_block", []))
-    assert per_block, "smooth multinomial fit must expose per-class λ blocks"
+    saved = json.loads(m.dumps())["model"]
+    per_block = saved["lambdas_per_block"]
+    assert len(per_block) == 3
     # The double penalty must produce more λ per block than smooth terms,
     # otherwise this test would not exercise the truncation path it guards.
-    n_terms = len(list(meta.get("smooth_term_labels", [])))
+    n_terms = len(saved["smooth_term_spans"])
     assert n_terms == 2
     assert all(b > n_terms for b in per_block), per_block
 

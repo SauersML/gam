@@ -1,7 +1,7 @@
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_linalg::faer_ndarray::{FaerArrayView, array2_to_matmut, matmul_parallelism};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2, concatenate};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, flatten, from_flat, identity,
@@ -57,11 +57,12 @@ impl StiefelManifold {
         Ok(Self { k, n })
     }
 
-    /// The `n × k` matrix a flat vector stores, as a view (no copy).
-    fn frame<'a>(&self, v: ArrayView1<'a, f64>, what: &'static str) -> GeometryResult<ArrayView2<'a, f64>> {
+    /// The `n × k` matrix a flat vector stores: a view of it, or a copy when its entries are
+    /// not next to each other, as in a column of a matrix.
+    fn frame<'a>(&self, v: &'a ArrayView1<'_, f64>, what: &'static str) -> GeometryResult<CowArray<'a, f64, Ix2>> {
         check_len(what, v.len(), self.n * self.k)?;
-        v.into_shape_with_order((self.n, self.k))
-            .map_err(|_| GeometryError::InvalidPoint("Stiefel: a flat frame is not contiguous"))
+        v.to_shape((self.n, self.k))
+            .map_err(|_| GeometryError::InvalidPoint("Stiefel: a flat frame has another size"))
     }
 
     /// For `k == 1` the Stiefel manifold `St(n, 1)` is exactly the unit sphere
@@ -158,25 +159,6 @@ impl RiemannianManifold for StiefelManifold {
         stiefel_canonical_log(&y, &y_target, self.n, self.k)
     }
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.parallel_transport(point_along, vec);
-        }
-        check_len("Stiefel transported vector", vec.len(), self.ambient_dim())?;
-        // Parallel transport along a Stiefel geodesic under the canonical
-        // connection has no elementary closed form for k > 1, and endpoint
-        // tangent projection is *not* parallel transport (it does not preserve
-        // the canonical inner product and can annihilate nonzero vectors).
-        // Refuse rather than return a mathematically false value.
-        Err(GeometryError::Unsupported(
-            "Stiefel parallel_transport: no closed-form transport for k > 1",
-        ))
-    }
-
     /// Gram matrix of the **canonical metric**
     /// `⟨Δ₁, Δ₂⟩ = tr(Δ₁ᵀ(I − ½YYᵀ)Δ₂)`, expressed in the flattened ambient
     /// basis so that `vec(Δ₁)ᵀ G vec(Δ₂)` reproduces this inner
@@ -236,38 +218,10 @@ impl RiemannianManifold for StiefelManifold {
         if let Some(sphere) = self.as_sphere() {
             return sphere.metric_product(point, tangent);
         }
-        let y = self.frame(point, "Stiefel metric point")?;
-        let delta = self.frame(tangent, "Stiefel metric tangent")?;
+        let y = self.frame(&point, "Stiefel metric point")?;
+        let delta = self.frame(&tangent, "Stiefel metric tangent")?;
+        let (y, delta) = (y.view(), delta.view());
         Ok(flatten(&minus_y_times(delta, y, product(y.t(), delta).view(), 0.5)))
-    }
-
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.sectional_curvature(point, tangent_pair);
-        }
-        check_len("Stiefel curvature point", point.len(), self.ambient_dim())?;
-        check_len(
-            "Stiefel curvature tangent u",
-            tangent_pair.0.len(),
-            self.ambient_dim(),
-        )?;
-        check_len(
-            "Stiefel curvature tangent v",
-            tangent_pair.1.len(),
-            self.ambient_dim(),
-        )?;
-        // The canonical-metric Stiefel sectional curvature for k > 1 is a
-        // nontrivial expression in the horizontal/vertical components of the
-        // tangent pair; returning 0.0 (flat) is simply wrong (St(n, 1) is the
-        // curvature-+1 sphere, handled above). Until the full curvature tensor
-        // is wired up, refuse rather than report a false flat value.
-        Err(GeometryError::Unsupported(
-            "Stiefel sectional_curvature: no closed-form value for k > 1",
-        ))
     }
 
     fn project_tangent(
@@ -275,8 +229,9 @@ impl RiemannianManifold for StiefelManifold {
         point: ArrayView1<'_, f64>,
         vec: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel projection point")?;
-        let z = self.frame(vec, "Stiefel projection vector")?;
+        let y = self.frame(&point, "Stiefel projection point")?;
+        let z = self.frame(&vec, "Stiefel projection vector")?;
+        let (y, z) = (y.view(), z.view());
         // Tangent projection Z − Y·sym(YᵀZ).
         Ok(flatten(&minus_y_times(z, y, sym(&product(y.t(), z)).view(), 1.0)))
     }
@@ -308,8 +263,9 @@ impl RiemannianManifold for StiefelManifold {
         if let Some(sphere) = self.as_sphere() {
             return sphere.riemannian_gradient(point, euclidean_grad);
         }
-        let y = self.frame(point, "Stiefel gradient point")?;
-        let e = self.frame(euclidean_grad, "Stiefel gradient")?;
+        let y = self.frame(&point, "Stiefel gradient point")?;
+        let e = self.frame(&euclidean_grad, "Stiefel gradient")?;
+        let (y, e) = (y.view(), e.view());
         // grad = E − Y (Eᵀ Y).
         Ok(flatten(&minus_y_times(e, y, product(e.t(), y).view(), 1.0)))
     }
@@ -326,9 +282,9 @@ impl RiemannianManifold for StiefelManifold {
         point: ArrayView1<'_, f64>,
         tangent_vec: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel point")?;
-        let delta_flat = self.project_tangent(point, tangent_vec)?;
-        let delta = self.frame(delta_flat.view(), "Stiefel tangent")?;
+        let y = self.frame(&point, "Stiefel point")?;
+        let delta = from_flat(self.project_tangent(point, tangent_vec)?.view(), self.n, self.k)?;
+        let (y, delta) = (y.view(), delta.view());
         let p_hat_delta = minus_y_times(delta, y, product(y.t(), delta).view(), 0.5);
         let negated = -&p_hat_delta;
         let u = concatenate(Axis(1), &[p_hat_delta.view(), y]).map_err(|_| GeometryError::InvalidPoint("Stiefel retraction: shapes"))?;
@@ -362,10 +318,11 @@ impl RiemannianManifold for StiefelManifold {
         euclidean_hessian_product: ArrayView1<'_, f64>,
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel Hessian point")?;
-        let g = self.frame(euclidean_grad, "Stiefel Hessian gradient")?;
-        let h = self.frame(euclidean_hessian_product, "Stiefel Hessian product")?;
-        let delta = self.frame(tangent, "Stiefel Hessian tangent")?;
+        let y = self.frame(&point, "Stiefel Hessian point")?;
+        let g = self.frame(&euclidean_grad, "Stiefel Hessian gradient")?;
+        let h = self.frame(&euclidean_hessian_product, "Stiefel Hessian product")?;
+        let delta = self.frame(&tangent, "Stiefel Hessian tangent")?;
+        let (y, g, delta) = (y.view(), g.view(), delta.view());
         let ytg = product(y.t(), g);
         let s = &ytg + &ytg.t();
         let mut b = h.to_owned();
@@ -789,8 +746,8 @@ mod tangent_basis_tests {
 #[cfg(test)]
 mod stiefel_tests {
     use super::StiefelManifold;
-    use crate::manifold::{GeometryError, RiemannianManifold, from_flat};
-    use ndarray::{Array1, Array2};
+    use crate::manifold::{RiemannianManifold, from_flat};
+    use ndarray::Array1;
 
     #[test]
     fn constructor_rejects_invalid_args() {
@@ -963,29 +920,6 @@ mod stiefel_tests {
             (d_norm - r_norm).abs() < 1e-9,
             "geodesic distance not preserved: ‖Δ‖={d_norm:.6}, ‖Δ̂‖={r_norm:.6}"
         );
-    }
-
-    #[test]
-    fn parallel_transport_k_gt_1_returns_unsupported() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let path = Array2::from_shape_vec((1, 6), vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
-        let v = Array1::from(vec![0.0_f64, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        match st.parallel_transport(path.view(), v.view()) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported for k>1, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_k_gt_1_returns_unsupported() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let u = Array1::from(vec![0.0_f64, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        let v = Array1::from(vec![0.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        match st.sectional_curvature(y.view(), (u.view(), v.view())) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported for k>1, got {other:?}"),
-        }
     }
 
     #[test]

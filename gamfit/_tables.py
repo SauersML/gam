@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import importlib
-import math
 import sys
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
+
+from .errors import DataError, FormulaError
 
 if TYPE_CHECKING:
     from ._rust import _EncodedTable
@@ -33,50 +35,53 @@ class PredictionResult(dict[str, Any]):
             ) from exc
 
 
-# Mirror of gam-data's `CATEGORICAL_CELL_SENTINEL`: a rendered row of an encoded
-# table prefixes each categorical cell with it, so a level whose label parses as
-# a number ("0", "1") keeps its categorical source intent when the row is
-# re-read by the string-row entry points (#1317). A leading NUL never appears in
-# a numeric literal and is stripped before any level matching.
-CATEGORICAL_CELL_SENTINEL = "\x00"
+def array_headers(width: int) -> list[str]:
+    """The names of the columns of a table without names."""
+    return [f"x{index}" for index in range(width)]
 
 
 def normalize_table(
     data: Any,
     *,
     columns: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
-    positional_headers: Sequence[str] | None = None,
-) -> tuple[list[str], _EncodedTable, str]:
-    """The table as ``(headers, encoded rows, container kind)``.
+    positional_headers: Callable[[int], Sequence[str]] = array_headers,
+) -> tuple[_EncodedTable, str]:
+    """The table as ``(encoded rows, container kind)``.
 
     ``columns`` names what the request reads, or finds it from the headers. No other
     column is encoded, so it may hold anything. The engine reports a name the table
     lacks. A request that reads no column gets the first one, which counts the rows.
+    ``positional_headers`` names the given number of columns of an array or a list of rows.
     """
     views, kind = _table_column_views(data, positional_headers)
     if not views:
-        from ._exceptions import DataError
-        raise DataError("column '<table>' has no columns")
+        raise DataError("the table has no columns")
     if columns is not None:
-        wanted = columns(list(views)) if callable(columns) else columns
+        wanted = set(columns(list(views)) if callable(columns) else columns)
         names = [name for name in views if name in wanted] or list(views)[:1]
         views = {name: views[name] for name in names}
         if kind in _ARROW_TABLE_KINDS:
             data = data.select(names)
     headers = list(views)
-    reject_duplicate_column_names(headers, kind)
     if len(views[headers[0]]) == 0:
-        from ._exceptions import DataError
-        raise DataError("column '<table>' has no observations")
+        raise DataError("the table has no rows")
 
     from ._binding import rust_module
 
     if kind in _ARROW_TABLE_KINDS:
-        return headers, rust_module().encoded_table_from_arrow(headers, data), kind
+        return rust_module().encoded_table_from_arrow(headers, data), kind
     native = rust_module().encoded_table_from_columns(
-        headers, [_column_payload(name, view) for name, view in views.items()]
+        [(name, _column_payload(name, view)) for name, view in views.items()]
     )
-    return headers, native, kind
+    return native, kind
+
+
+def model_table(model: Any, data: Any) -> tuple[_EncodedTable, str]:
+    """:func:`normalize_table` for a fitted model of the engine: of a named table only the columns
+    of the training table, and an array in the order that the predictors had there."""
+    return normalize_table(
+        data, columns=model.training_headers, positional_headers=model.positional_headers
+    )
 
 
 # Table kinds whose frames export the Arrow C stream themselves (Polars natively,
@@ -129,30 +134,28 @@ def _column_payload(name: str, values: Any) -> Any:
 
 def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
     if dtype.kind not in _NUMERIC_DTYPE_KINDS + _CELL_DTYPE_KINDS:
-        from ._exceptions import DataError
-
         raise DataError(
-            f"unsupported column dtype {dtype} for column '{name}'; "
-            "columns must hold numbers, strings or categories"
+            f"column '{name}' has the dtype {dtype}, which a formula cannot read; convert it to "
+            "numbers (a date to days since a start date) or strings, or drop it from the data"
         )
 
 
 def _table_column_views(
-    data: Any, positional_headers: Sequence[str] | None = None
+    data: Any, positional_headers: Callable[[int], Sequence[str]] = array_headers
 ) -> tuple[dict[str, Any], str]:
     """Return zero-copy/lazy column views for the primary Rust table boundary."""
     kind = detect_table_kind(data)
     if kind == "pandas":
         names = [str(column) for column in data.columns]
-        reject_duplicate_column_names(names, kind)
+        reject_duplicate_column_names(names)
         return {name: data.iloc[:, index] for index, name in enumerate(names)}, kind
     if kind == "polars":
         names = [str(column) for column in data.columns]
-        reject_duplicate_column_names(names, kind)
+        reject_duplicate_column_names(names)
         return {name: data[name] for name in names}, kind
     if kind == "pyarrow":
         names = [str(name) for name in data.column_names]
-        reject_duplicate_column_names(names, kind)
+        reject_duplicate_column_names(names)
         return {name: data.column(index) for index, name in enumerate(names)}, kind
     if kind == "numpy":
         import numpy as np
@@ -161,23 +164,15 @@ def _table_column_views(
         if values.ndim == 1:
             values = values[:, None]
         if values.ndim != 2:
-            raise ValueError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
-        names = (
-            [f"x{index}" for index in range(values.shape[1])]
-            if positional_headers is None
-            else list(positional_headers)
-        )
-        if len(names) != values.shape[1]:
-            raise ValueError(
-                f"numpy input has {values.shape[1]} columns but {len(names)} names"
-            )
-        return {name: values[:, index] for index, name in enumerate(names)}, kind
+            raise DataError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
+        headers = positional_headers(values.shape[1])
+        return {name: values[:, index] for index, name in enumerate(headers)}, kind
     if isinstance(data, Mapping):
         columns: dict[str, Any] = {}
         for key, value in data.items():
             name = str(key)
             if name in columns:
-                raise ValueError(
+                raise DataError(
                     f"key collision: original key {key!r} normalizes to {name!r}, "
                     "which is already used"
                 )
@@ -187,14 +182,15 @@ def _table_column_views(
     if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
         rows_like = list(data)
         if not rows_like:
-            raise ValueError("table data cannot be empty")
+            raise DataError("table data cannot be empty")
         if isinstance(rows_like[0], Mapping):
             return record_table_columns(cast("list[Mapping[str, Any]]", rows_like)), "records"
         if isinstance(rows_like[0], Sequence) and not isinstance(
             rows_like[0],
             (str, bytes, bytearray),
         ):
-            return sequence_table_columns(cast("Sequence[Sequence[Any]]", rows_like)), "rows"
+            by_position = sequence_table_columns(cast("Sequence[Sequence[Any]]", rows_like))
+            return dict(zip(positional_headers(len(by_position)), by_position)), "rows"
     raise TypeError(
         "unsupported table input; use pandas, pyarrow, numpy, a mapping, a list of records, or a 2D row sequence"
     )
@@ -227,7 +223,7 @@ def _not_a_vector_error(name: str, values: Any) -> TypeError:
 
 
 def _column_ndim_error(name: str, values: Any) -> Exception:
-    from ._exceptions import SchemaMismatchError
+    from .errors import SchemaMismatchError
 
     shape = getattr(values, "shape", None)
     return SchemaMismatchError(
@@ -242,6 +238,16 @@ def table_columns(data: Any) -> tuple[dict[str, list[Any]], str]:
     return {name: vector_values(name, view) for name, view in views.items()}, kind
 
 
+def identifiers(data: Any, column: str | None) -> list[Any] | None:
+    """The cells of ``column`` as the caller holds them, so that a result joins their table."""
+    if column is None:
+        return None
+    views, _kind = _table_column_views(data)
+    if column not in views:
+        raise FormulaError(f"id_column {column!r} is not a column of the data")
+    return vector_values(column, views[column])
+
+
 def restore_output_table(
     columns: dict[str, list[Any]],
     *,
@@ -252,7 +258,7 @@ def restore_output_table(
     target = requested or preferred_output_kind(input_kind, training_kind)
     if target not in SUPPORTED_OUTPUT_KINDS:
         allowed = ", ".join(sorted(SUPPORTED_OUTPUT_KINDS))
-        raise ValueError(
+        raise FormulaError(
             f"unsupported return_type '{target}'; use one of: {allowed}"
         )
     if target == "dict":
@@ -319,50 +325,27 @@ def record_table_columns(rows: list[Mapping[str, Any]]) -> dict[str, list[Any]]:
     for row_idx, row in enumerate(rows):
         for original_key, header in key_map.items():
             if original_key not in row:
-                raise ValueError(f"row {row_idx + 1} is missing key {original_key!r} (normalized to '{header}')")
+                raise DataError(f"row {row_idx + 1} is missing key {original_key!r} (normalized to '{header}')")
             columns[header].append(row[original_key])
     return columns
 
 
-def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> dict[str, list[Any]]:
+def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> list[list[Any]]:
     width = len(rows[0])
     if width == 0:
-        raise ValueError("row sequences must have at least one column")
+        raise DataError("row sequences must have at least one column")
     for index, row in enumerate(rows):
         if len(row) != width:
-            raise ValueError(
+            raise DataError(
                 f"row {index + 1} has width {len(row)} but expected {width}"
             )
-    headers = [f"x{index}" for index in range(width)]
-    columns: dict[str, list[Any]] = {header: [] for header in headers}
-    for row in rows:
-        for index, value in enumerate(row):
-            columns[headers[index]].append(value)
-    return columns
+    return [list(column) for column in zip(*rows)]
 
 
-def numpy_table_width(array: Any) -> int:
-    """Column count of a 1-D (one column) or 2-D NumPy input."""
-    import numpy as np
-
-    shape = np.shape(array)
-    if len(shape) == 1:
-        return 1
-    if len(shape) != 2:
-        raise ValueError(f"numpy input must be 1D or 2D, got {len(shape)} dimensions")
-    return int(shape[1])
-
-
-def reject_duplicate_column_names(names: Sequence[str], kind: str) -> None:
-    seen: dict[str, int] = {}
-    duplicates: list[str] = []
-    for name in names:
-        seen[name] = seen.get(name, 0) + 1
-        if seen[name] == 2:
-            duplicates.append(name)
-    if duplicates:
-        from ._exceptions import DataError
-        raise DataError(f"column {duplicates[0]!r} has a duplicate name")
+def reject_duplicate_column_names(names: Sequence[str]) -> None:
+    for name, count in Counter(names).items():
+        if count > 1:
+            raise DataError(f"column {name!r} has a duplicate name")
 
 
 def validate_column_lengths(columns: Mapping[str, Sequence[Any]]) -> None:
@@ -374,7 +357,7 @@ def validate_column_lengths(columns: Mapping[str, Sequence[Any]]) -> None:
     expected = len(first_values)
     for name, values in items:
         if len(values) != expected:
-            from ._exceptions import SchemaMismatchError
+            from .errors import SchemaMismatchError
 
             raise SchemaMismatchError(
                 f"column {name!r} has {len(values)} rows but column "
@@ -391,26 +374,11 @@ def collect_record_headers(rows: list[Mapping[str, Any]]) -> tuple[list[str], di
             if key not in key_map:
                 key_str = str(key)
                 if key_str in seen_str:
-                    raise ValueError(f"key collision: original key {key!r} normalizes to {key_str!r}, which is already used")
+                    raise DataError(f"key collision: original key {key!r} normalizes to {key_str!r}, which is already used")
                 seen_str.add(key_str)
                 headers.append(key_str)
                 key_map[key] = key_str
     return headers, key_map
-
-
-def coerce_numeric_vector(values: Sequence[Any], *, label: str) -> list[float]:
-    numeric: list[float] = []
-    for index, value in enumerate(values):
-        try:
-            numeric_value = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"{label} contains a non-numeric value at position {index + 1}: {value!r}"
-            ) from exc
-        if not math.isfinite(numeric_value):
-            raise ValueError(f"{label} contains non-finite value at position {index + 1}")
-        numeric.append(numeric_value)
-    return numeric
 
 
 def table_column_names(data: Any) -> list[str] | None:
@@ -460,7 +428,7 @@ def with_columns(data: Any, extra: Mapping[str, Any]) -> Any:
     rows = table_row_count(data)
     for name, values in extra.items():
         if len(values) != rows:
-            raise ValueError(
+            raise DataError(
                 f"column '{name}' has {len(values)} rows but the table has {rows}"
             )
     kind = detect_table_kind(data)
@@ -488,19 +456,6 @@ def with_columns(data: Any, extra: Mapping[str, Any]) -> Any:
         return out
     columns, _kind = _table_column_views(data)
     return {**columns, **extra}
-
-
-def drop_columns(data: Any, names: Sequence[str]) -> Any:
-    """Return ``data`` without the named columns, keeping its table library."""
-    kind = detect_table_kind(data)
-    if kind == "pandas":
-        return data.drop(columns=[label for label in data.columns if str(label) in names])
-    if kind == "polars":
-        return data.drop([label for label in data.columns if label in names])
-    if kind == "pyarrow":
-        return data.drop_columns([label for label in data.column_names if label in names])
-    columns, _kind = _table_column_views(data)
-    return {name: values for name, values in columns.items() if name not in names}
 
 
 def vector_values(name: str, values: Any) -> list[Any]:

@@ -14,20 +14,22 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from ._binding import rust_module
+from .errors import FormulaError
 from ._frame import call
 
 __all__ = [
     "Circle",
-    "CylinderManifold",
     "Euclidean",
     "Grassmann",
     "Manifold",
     "Poincare",
+    "Product",
     "Spd",
     "Sphere",
     "Stiefel",
@@ -38,7 +40,7 @@ __all__ = [
 def _shape(array: Any) -> tuple[int, ...]:
     shape = tuple(array.shape) if hasattr(array, "shape") else np.shape(array)
     if len(shape) not in (1, 2):
-        raise ValueError(f"expected one point (d,) or one point per row (n, d), not {shape}")
+        raise FormulaError(f"expected one point (d,) or one point per row (n, d), not {shape}")
     return shape
 
 
@@ -59,58 +61,56 @@ def _on_rows(
     return call(run, *arrays, shape=shape, vjp=vjp)
 
 
+@lru_cache(maxsize=32)
+def _manifold(description: str) -> Any:
+    return rust_module()._Manifold(description)
+
+
 class Manifold:
-    """What every manifold can do. ``m(p, v)`` is ``m.exp(p, v)``."""
+    """What every manifold can do."""
 
     def __init__(self, **description: Any) -> None:
-        #: The engine's description of the manifold.
-        self.json = description
-        document = json.dumps(description)
+        self._description = description
+        engine = self._engine()
         #: The dimension of the manifold.
-        self.dimension: int = rust_module().manifold_dimension(document)
+        self.dimension: int = engine.dimension
         #: The length of a point.
-        self.ambient_dim: int = rust_module().manifold_ambient_dimension(document)
+        self.ambient_dim: int = engine.ambient_dimension
+
+    def _engine(self) -> Any:
+        return _manifold(json.dumps(self._description))
 
     def __repr__(self) -> str:
-        fields = ", ".join(f"{key}={value!r}" for key, value in self.json.items() if key != "kind")
-        return f"{type(self).__name__}({fields})"
-
-    def __call__(self, p: Any, v: Any) -> Any:
-        return self.exp(p, v)
+        fields = (f"{key}={value!r}" for key, value in self._description.items() if key != "kind")
+        return f"{type(self).__name__}({', '.join(fields)})"
 
     def exp(self, p: Any, v: Any) -> Any:
         """The end of the geodesic that starts at ``p`` with the velocity ``v``."""
-        rust, document = rust_module(), json.dumps(self.json)
+        engine = self._engine()
 
         def vjp(cotangent: Any, p: Any, v: Any) -> Any:
-            return _on_rows(
-                lambda cotangent, p, v: rust.manifold_exp_map_vjp(document, p, v, cotangent),
-                cotangent, p, v, shape=[_shape(p), _shape(v)],
-            )
+            return _on_rows(engine.exp_vjp, p, v, cotangent, shape=[_shape(p), _shape(v)])
 
-        return _on_rows(
-            lambda p, v: rust.manifold_exp_map(document, p, v), p, v, shape=_shape(p), vjp=vjp
-        )
+        return _on_rows(engine.exp, p, v, shape=_shape(p), vjp=vjp)
 
     def log(self, p: Any, q: Any) -> Any:
         """The velocity ``v`` with ``exp(p, v) == q``."""
-        rust, document = rust_module(), json.dumps(self.json)
-        return _on_rows(
-            lambda p, q: rust.manifold_log_map(document, p, q), p, q, shape=_shape(p)
-        )
+        return _on_rows(self._engine().log, p, q, shape=_shape(p))
+
+    def distance(self, p: Any, q: Any) -> Any:
+        """The length of the geodesic from ``p`` to ``q``."""
+        return _on_rows(self._engine().distance, p, q, shape=_shape(p)[:-1])
 
     def metric(self, p: Any) -> Any:
         """The metric tensor at each point, on the coordinates of a point."""
-        rust, document = rust_module(), json.dumps(self.json)
-        shape = _shape(p)
-        return _on_rows(
-            lambda p: np.stack([rust.manifold_metric_tensor(document, point) for point in p]),
-            p, shape=(*shape, shape[-1]),
-        )
+        return _on_rows(self._engine().metric, p, shape=(*_shape(p), self.ambient_dim))
 
     def geodesic(self, p: Any, q: Any, t: Any) -> Any:
-        """The point on the way from ``p`` (``t = 0``) to ``q`` (``t = 1``)."""
-        return self.exp(p, t * self.log(p, q))
+        """The point on the way from ``p`` (``t = 0``) to ``q`` (``t = 1``).
+
+        ``t`` is one number, or an array with one number per row of ``p``.
+        """
+        return self.exp(p, (t[:, None] if np.ndim(t) else t) * self.log(p, q))
 
 
 class Euclidean(Manifold):
@@ -139,15 +139,7 @@ class Torus(Manifold):
     """The flat torus: ``dim`` angles."""
 
     def __init__(self, dim: int = 2) -> None:
-        super().__init__(kind="torus", d=dim)
-
-
-class CylinderManifold(Manifold):
-    """A circle times ``R^k``: one angle, then ``open_dim`` coordinates."""
-
-    def __init__(self, open_dim: int = 1) -> None:
-        line = [{"kind": "euclidean", "dim": open_dim}] if open_dim else []
-        super().__init__(kind="product", parts=[{"kind": "circle"}, *line])
+        super().__init__(kind="torus", dim=dim)
 
 
 class Grassmann(Manifold):
@@ -173,37 +165,19 @@ class Spd(Manifold):
 
 
 class Poincare(Manifold):
-    """Hyperbolic space as the open unit ball of ``R^d``, with a negative ``curvature``."""
+    """Hyperbolic space as an open ball in ``R^d``, of the radius ``(-curvature) ** -0.5``."""
 
     def __init__(self, dim: int = 2, curvature: float = -1.0) -> None:
-        if dim < 1:
-            raise ValueError(f"dim must be at least 1, not {dim}")
-        if not -np.inf < curvature < 0.0:
-            raise ValueError(f"curvature must be negative, not {curvature}")
-        self.json = {"dim": dim, "curvature": curvature}
-        self.curvature = curvature
-        self.dimension = self.ambient_dim = dim
+        super().__init__(kind="poincare", dim=dim, curvature=curvature)
 
-    def _map(self, name: str, *arrays: Any, shape: tuple[int, ...]) -> Any:
-        function = getattr(rust_module(), f"poincare_{name}_batch")
-        return _on_rows(
-            lambda *rows: function(*rows, self.dimension, self.curvature), *arrays, shape=shape
-        )
 
-    def exp(self, p: Any, v: Any) -> Any:
-        return self._map("exp_map", p, v, shape=_shape(p))
+class Product(Manifold):
+    """The points that hold one point of each part, one after the other. A cylinder is
+    ``Product(Circle(), Euclidean())``."""
 
-    def log(self, p: Any, q: Any) -> Any:
-        return self._map("log_map", p, q, shape=_shape(p))
+    def __init__(self, *parts: Manifold) -> None:
+        super().__init__(kind="product", parts=[part._description for part in parts])
+        self.parts = parts
 
-    def metric(self, p: Any) -> Any:
-        shape = _shape(p)
-        return self._map("metric_tensor", p, shape=(*shape, shape[-1]))
-
-    def distance(self, a: Any, b: Any) -> Any:
-        """The length of the geodesic from ``a`` to ``b``."""
-        return self._map("distance", a, b, shape=_shape(a)[:-1])
-
-    def project(self, p: Any) -> Any:
-        """``p``, moved just inside the ball if it is not there yet."""
-        return self._map("project_into_ball", p, shape=_shape(p))
+    def __repr__(self) -> str:
+        return f"Product({', '.join(map(repr, self.parts))})"

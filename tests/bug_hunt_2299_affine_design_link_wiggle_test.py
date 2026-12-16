@@ -10,7 +10,7 @@ mean--wiggle cross-covariance to remain available to external contrasts.
 
 The fit holds the index of ``B`` fixed, so ``eta`` is linear in ``beta`` in both
 frames and ``matrix`` is also ``d eta / d beta``, the operator that pairs with
-the shipped covariances (``eta_gradient`` is the same array).
+the shipped covariances.
 
 The DESIGN-MATRIX CONTRACT (frame name, offset/matrix/coefficient shapes, the
 ``offset + matrix @ coefficients == linear_predictor`` identity, the frozen
@@ -64,9 +64,6 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
     affine = model.design_matrix(data)
     assert isinstance(affine, gamfit.results.AffineDesign)
     assert affine.coefficient_frame == expected_frame
-    assert affine.coefficient_start == 0
-    assert affine.coefficient_stop == affine.coefficients.shape[0]
-    assert affine.coefficient_slice == slice(0, affine.coefficients.shape[0])
     assert affine.offset.ndim == 1
     assert affine.matrix.ndim == 2
     assert affine.coefficients.ndim == 1
@@ -89,13 +86,7 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
         )
         assert np.all(np.isfinite(covariance))
 
-    assert affine.eta_gradient is affine.matrix
-    eta_variance = np.einsum(
-        "ij,jk,ik->i",
-        affine.eta_gradient,
-        conditional,
-        affine.eta_gradient,
-    )
+    eta_variance = np.einsum("ij,jk,ik->i", affine.matrix, conditional, affine.matrix)
     assert np.all(np.isfinite(eta_variance))
     assert float(np.min(eta_variance)) >= -1e-12
 
@@ -234,21 +225,20 @@ def test_link_wiggle_affine_design_offset_separation() -> None:
     np.testing.assert_allclose(affine.offset, offset, rtol=0.0, atol=0.0)
 
 
-def test_design_matrix_array_returns_the_same_typed_affine_contract() -> None:
+def test_an_array_has_the_same_affine_design_as_its_table() -> None:
     rng = np.random.default_rng(23)
     x = rng.normal(size=(96, 2))
     y = 0.4 + 0.8 * x[:, 0] - 0.3 * x[:, 1] + rng.normal(0.0, 0.05, 96)
-    model = gamfit.fit_array(x, y, formula="y ~ x0 + x1", family="gaussian")
+    model = gamfit.fit(np.column_stack([x, y]), "x2 ~ x0 + x1", family="gaussian")
 
-    affine = model.design_matrix_array(x)
-    assert isinstance(affine, gamfit.results.AffineDesign)
+    affine = model.design_matrix(x)
     assert affine.coefficient_frame == "full"
-    reconstructed = affine.offset + affine.matrix @ affine.coefficients
-    expected = _linear_predictor(
-        model,
-        {"x0": x[:, 0], "x1": x[:, 1], "y": y},
+    np.testing.assert_allclose(
+        affine.offset + affine.matrix @ affine.coefficients,
+        _linear_predictor(model, {"x0": x[:, 0], "x1": x[:, 1], "x2": y}),
+        rtol=2e-12,
+        atol=2e-12,
     )
-    np.testing.assert_allclose(reconstructed, expected, rtol=2e-12, atol=2e-12)
 
 
 # ---------------------------------------------------------------------------

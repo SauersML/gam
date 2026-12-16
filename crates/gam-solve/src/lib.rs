@@ -16,7 +16,6 @@ pub mod gpu;
 pub mod gpu_kernels;
 pub mod inference;
 pub mod inner_status;
-pub mod latent_cache;
 pub mod loop_guard;
 pub mod mixture_link;
 pub mod model_types;
@@ -38,13 +37,12 @@ pub(crate) use gam_problem::bail_invalid_estim;
 pub mod row_measure;
 pub mod row_sampling_measure;
 pub mod seeding;
+pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub mod soft_line_marginal;
 pub mod spline_scan;
 pub(crate) mod startup_stats;
-pub mod topology_formula;
 pub mod topology_selector;
-pub mod topology_stack_gaussian;
 pub mod warm_start_artifact;
 pub mod warm_start_transfer;
 
@@ -60,13 +58,11 @@ pub use topology_selector::{
     MixtureRungFit, MixtureRungResult, PredictiveCandidateKind, PredictiveRaceCandidate,
     PredictiveRaceVerdict, RingOfClustersRungFit, RingOfClustersRungResult, STACKING_CV_FOLDS,
     STACKING_CV_SEED, TopologyAutoFitEvidence, TopologyAutoRankedFit, TopologyAutoSelector,
-    TopologyAutoSelectorResult, TopologyCandidateEvidence, TopologyCandidateFailure,
-    TopologyCandidateFailureStage, TopologyCandidateOutcome, TopologyCandidateRanked,
-    TopologyCandidateSelectionResult, TopologyRaceParallelCandidate, TopologySelectionScoreKind,
-    TopologySelectionScoreScale, adjudicate_predictive_race,
+    TopologyAutoSelectorResult, TopologyCandidateFailureStage, TopologyRaceParallelCandidate,
+    adjudicate_predictive_race,
     deterministic_cv_folds_seeded, fit_free_cluster_rung,
     fit_ring_of_clusters_rung, run_topology_race_parallel,
-    select_topology_candidate_lifecycle, select_topology_with_fit, tk_normalized_score,
+    select_topology_with_fit, tk_normalized_score,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.

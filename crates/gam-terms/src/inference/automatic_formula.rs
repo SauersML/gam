@@ -70,6 +70,7 @@ pub enum AutomaticColumnTerm {
 }
 
 impl AutomaticColumnTerm {
+    /// The term on the column that `column` references.
     fn term_text(&self, column: &str) -> Option<String> {
         match self {
             Self::Smooth => Some(format!("s({column})")),

@@ -170,7 +170,7 @@ fn fit_at_with(
     let (x, y) = gam::test_support::synthetic::geo_disease_columns(N_ROWS, SEED);
     let n = y.len();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(Array1::ones(n)),
         offset: std::sync::Arc::new(Array1::zeros(n)),
@@ -189,7 +189,6 @@ fn fit_at_with(
         kappa_options,
         wiggle: None,
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }));
     match result {
         Ok(FitResult::Standard(fit)) => Ok(fit),

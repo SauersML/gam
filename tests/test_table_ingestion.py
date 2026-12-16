@@ -20,7 +20,7 @@ import polars as pl
 import pytest
 
 import gamfit
-from gamfit._tables import CATEGORICAL_CELL_SENTINEL, normalize_table
+from gamfit._tables import normalize_table
 
 # Makes `import pyarrow` fail the way it does when pyarrow is not installed.
 _BLOCK_PYARROW = textwrap.dedent(
@@ -46,9 +46,9 @@ def _frame_columns(n: int = 120) -> dict[str, list]:
     return {"x": x.tolist(), "site": site.tolist(), "y": y.tolist()}
 
 
-def _rendered(data) -> tuple[list[str], list[list[str]]]:
-    headers, rows, _ = normalize_table(data)
-    return headers, [list(rows[index]) for index in range(len(rows))]
+def _cells(data) -> dict[str, list]:
+    rows, _ = normalize_table(data)
+    return dict(zip(rows.headers, map(list, zip(*rows))))
 
 
 def test_pandas_frame_fits_and_predicts_without_pyarrow() -> None:
@@ -91,9 +91,7 @@ def test_pandas_categorical_keeps_declared_levels_even_when_numeric() -> None:
             "y": [1.0, 2.0, 3.0, 4.0],
         }
     )
-    headers, rows = _rendered(frame)
-    g = [row[headers.index("g")] for row in rows]
-    assert g == [CATEGORICAL_CELL_SENTINEL + level for level in ("10", "2", "10", "2")]
+    assert _cells(frame)["g"] == ["10", "2", "10", "2"]
 
 
 def test_pandas_string_object_and_nullable_columns_match_their_dict_form() -> None:
@@ -111,7 +109,7 @@ def test_pandas_string_object_and_nullable_columns_match_their_dict_form() -> No
         "n": [1, 0, 1],
         "b": [True, False, True],
     }
-    assert _rendered(frame) == _rendered(as_dict)
+    assert _cells(frame) == _cells(as_dict)
 
 
 def test_pandas_missing_cells_are_preserved_until_a_term_consumes_them() -> None:
@@ -145,8 +143,7 @@ def test_polars_frame_with_string_categorical_and_enum_columns_fits() -> None:
 
 def test_polars_numeric_string_labels_stay_categorical() -> None:
     frame = pl.DataFrame({"g": ["0", "1", "2"], "y": [1.0, 2.0, 3.0]})
-    headers, rows = _rendered(frame)
-    assert all(row[headers.index("g")].startswith(CATEGORICAL_CELL_SENTINEL) for row in rows)
+    assert _cells(frame) == {"g": ["0", "1", "2"], "y": [1.0, 2.0, 3.0]}
 
 
 @pytest.mark.parametrize(
@@ -188,7 +185,7 @@ def test_unsupported_values_raise_data_error_naming_column_and_row(
     ids=["numpy-ns", "numpy-day", "numpy-timedelta", "numpy-complex", "pandas-datetime", "pandas-timedelta"],
 )
 def test_a_declared_dtype_that_is_not_numbers_or_labels_is_a_data_error(table) -> None:
-    with pytest.raises(gamfit.errors.DataError, match="unsupported column dtype .* for column 'g'"):
+    with pytest.raises(gamfit.errors.DataError, match="column 'g' has the dtype .* convert it"):
         normalize_table(table)
 
 
@@ -209,15 +206,14 @@ def test_a_whitespace_label_is_the_same_data_error_from_every_library(table) -> 
 
 def test_padded_labels_are_the_same_levels_from_every_library() -> None:
     labels = [" a", "b ", " a "]
-    expected = _rendered({"g": labels})
-    assert expected[1] == [[CATEGORICAL_CELL_SENTINEL + level] for level in ("a", "b", "a")]
     for table in (
+        {"g": labels},
         pd.DataFrame({"g": labels}),
         pd.DataFrame({"g": pd.Categorical(labels)}),
         pl.DataFrame({"g": labels}),
         pl.DataFrame({"g": labels}).with_columns(pl.col("g").cast(pl.Categorical)),
     ):
-        assert _rendered(table) == expected, type(table)
+        assert _cells(table) == {"g": ["a", "b", "a"]}, type(table)
 
 
 def test_unsupported_arrow_column_type_is_a_data_error() -> None:

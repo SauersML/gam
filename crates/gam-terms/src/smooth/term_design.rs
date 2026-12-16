@@ -975,7 +975,6 @@ fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Arr
             ..
         } => constraint_transform.clone(),
         BasisMetadata::Pca { .. }
-        | BasisMetadata::SphereHarmonics { .. }
         | BasisMetadata::FactorSmooth { .. } => None,
     }
 }
@@ -1980,9 +1979,7 @@ pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Arr
         | BasisMetadata::Sphere { constraint_transform: chart, .. }
         | BasisMetadata::ConstantCurvature { constraint_transform: chart, .. }
         | BasisMetadata::MeasureJet { constraint_transform: chart, .. } => Some(chart),
-        BasisMetadata::SphereHarmonics { .. }
-        | BasisMetadata::FactorSmooth { .. }
-        | BasisMetadata::Pca { .. } => None,
+        BasisMetadata::FactorSmooth { .. } | BasisMetadata::Pca { .. } => None,
     }
 }
 

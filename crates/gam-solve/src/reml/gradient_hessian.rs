@@ -4351,9 +4351,6 @@ impl<'a> RemlState<'a> {
             glm_first_step_gram: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
             persistent_warm_start_key: RwLock::new(None),
-            persistent_latent_values_fingerprint: None,
-            persistent_latent_values_cache: RwLock::new(PersistentLatentValuesCache::default()),
-            analytic_penalty_registry_fingerprint: 0,
             persistent_warm_start_loaded: AtomicBool::new(false),
             persistent_warm_start_store_suppression: AtomicUsize::new(0),
             persistent_warm_start_store: std::sync::OnceLock::new(),
@@ -4574,26 +4571,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned") = None;
         self.persistent_warm_start_loaded
             .store(false, Ordering::Relaxed);
-    }
-
-    pub(in crate::estimate) fn set_analytic_penalty_registry_fingerprint(
-        &mut self,
-        fingerprint: u64,
-    ) {
-        if self.analytic_penalty_registry_fingerprint == fingerprint {
-            return;
-        }
-        self.analytic_penalty_registry_fingerprint = fingerprint;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_persistent_latent_values_fingerprint(&mut self, fingerprint: u64) {
-        self.persistent_latent_values_fingerprint = Some(fingerprint);
     }
 
     /// Creates a sanitized cache key from rho values.
@@ -5573,8 +5550,6 @@ impl<'a> RemlState<'a> {
             return None;
         }
         hash_canonical_penalties(&mut hasher, self.canonical_penalties.as_ref());
-        // Analytic penalties alter the realized fit even when X and canonical S match.
-        hasher.write_u64(self.analytic_penalty_registry_fingerprint);
         hasher.write_usize(self.nullspace_dims.len());
         for &dim in &self.nullspace_dims {
             hasher.write_usize(dim);
@@ -5600,40 +5575,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned")
             .replace(key.clone());
         Some(key)
-    }
-
-    pub(crate) fn persistent_latent_values_cache_key(&self) -> Option<String> {
-        let latent_fingerprint = self.persistent_latent_values_fingerprint?;
-        self.persistent_warm_start_cache_key()
-            .map(|key| format!("persistent-latent-values-v2:{key}:{latent_fingerprint:016x}"))
-    }
-
-    pub(crate) fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let key = self.persistent_latent_values_cache_key()?;
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .lookup(&key, n_obs, latent_dim)
-    }
-
-    pub(crate) fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(key) = self.persistent_latent_values_cache_key() else {
-            return;
-        };
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .insert(key, values.clone());
     }
 
     pub(crate) fn load_persistent_warm_start_once(&self) {
@@ -7369,24 +7310,23 @@ impl<'a> RemlState<'a> {
             //
             // This relaxes nothing. The retry solves the SAME inner problem
             // with the SAME configuration and the SAME convergence tolerance;
-            // only the initializer changes, and a point that fails both ways
-            // keeps its original verdict. It costs one extra inner solve on
-            // exactly the path that today returns a wrong +inf. The
-            // first-Fisher-step Gram is deliberately not carried into the retry: the flat variant
-            // is admissible only when a warm start supplied its frozen working
-            // weight.
-            let warm_started_non_minimum = warm_start_ref.is_some()
-                && match &result {
-                    Ok((res, _)) => {
-                        !matches!(
-                            res.status,
-                            pirls::PirlsStatus::Converged
-                                | pirls::PirlsStatus::StalledAtValidMinimum
-                        )
-                    }
-                    Err(_) => false,
-                };
-            if warm_started_non_minimum {
+            // only the initializer changes, and a point that stops short both
+            // ways keeps its original verdict. An error gives way to the cold
+            // solve's answer: a predicted start outside the link's domain fails
+            // before the first step, which says nothing about this rho. The
+            // first-Fisher-step Gram is deliberately not carried into the
+            // retry: the flat variant is admissible only when a warm start
+            // supplied its frozen working weight.
+            let reached_minimum = |solve: &Result<(pirls::PirlsResult, _), EstimationError>| {
+                matches!(
+                    solve,
+                    Ok((res, _)) if matches!(
+                        res.status,
+                        pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
+                    )
+                )
+            };
+            if warm_start_ref.is_some() && !reached_minimum(&result) {
                 let problem_cold = pirls::PirlsProblem {
                     x: &self.x,
                     offset: self.offset.view(),
@@ -7411,18 +7351,10 @@ impl<'a> RemlState<'a> {
                     false,
                     cost_only_gaussian_rows.as_ref(),
                 );
-                let cold_reached_minimum = matches!(
-                    &cold,
-                    Ok((res, _)) if matches!(
-                        res.status,
-                        pirls::PirlsStatus::Converged
-                            | pirls::PirlsStatus::StalledAtValidMinimum
-                    )
-                );
-                if cold_reached_minimum {
+                if result.is_err() || reached_minimum(&cold) {
                     log::debug!(
-                        "[PIRLS] the warm-started inner solve did not reach a valid minimum \
-                         and the cold retry did; taking the cold solve (#2519)"
+                        "[PIRLS] the warm-started inner solve did not reach a valid minimum; \
+                         taking the cold solve (#2519)"
                     );
                     cold
                 } else {

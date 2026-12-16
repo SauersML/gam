@@ -5,7 +5,7 @@ unreachable from the ``gamfit`` Python API:
 
 1. Conformal prediction intervals (``Model.predict(interval="conformal", calibration=...)``).
 2. Predict covariance mode + observation intervals (``covariance_mode=`` /
-   ``observation_interval=`` on ``Model.predict`` / ``Model.predict_array``).
+   ``observation_interval=`` on ``Model.predict``).
 3. Wood per-smooth p-values in the model summary
    (``Summary.smooth_terms`` / ``Summary.smooth_terms_frame``).
 
@@ -116,6 +116,19 @@ def test_predict_conformal_requires_response_column_in_calibration() -> None:
 # --------------------------------------------------------------------------- #
 # Exposure 2: covariance mode + observation interval
 # --------------------------------------------------------------------------- #
+def test_a_calibration_table_needs_no_weights() -> None:
+    data = _smooth_training_frame(seed=3)
+    model = gamfit.fit({**data, "w": [1.0, 2.0] * 100}, "y ~ s(x)", weights="w")
+    held = _smooth_training_frame(seed=4)
+    plain, weighted = (
+        model.predict({"x": [1.0, 2.0]}, interval="conformal", calibration=table, return_type="dict")
+        for table in (held, {**held, "w": [3.0] * 200})
+    )
+    assert plain.keys() == weighted.keys()
+    for name in plain:
+        np.testing.assert_array_equal(plain[name], weighted[name])
+
+
 def test_predict_covariance_mode_is_reachable() -> None:
     """All three covariance modes are accepted and yield positive SEs."""
     data = _smooth_training_frame(seed=21, n=160)
@@ -193,8 +206,6 @@ def test_summary_exposes_smooth_terms_significance_table() -> None:
     assert p < 0.05
     assert float(sx["chi_sq"]) > 0.0
 
-    # Subscript access and the frame accessor both round-trip the same table.
-    assert summary["smooth_terms"] == terms
     frame = summary.smooth_terms_frame()
     assert len(frame) == len(terms)
     assert "edf" in frame.columns

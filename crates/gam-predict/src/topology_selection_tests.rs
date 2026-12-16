@@ -1,15 +1,11 @@
 //! #2899 P10 — the topology race fits every candidate and ranks the evidence each fitted
 //! model publishes, in one Rust owner.
 
-use crate::topology_selection::{
-    TopologyCandidate, TopologyCandidateSource, TopologySelectionRequest, auto_topology_formula,
-    select_topology,
-};
+use crate::topology_selection::{TopologySelection, auto_topology_formula, select_topology};
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::saved_summary::saved_model_summary;
-use gam_solve::topology_formula::CandidateTopology;
-use gam_solve::{TopologySelectionScoreKind, TopologySelectionScoreScale};
+use serde_json::json;
 
 /// A periodic signal in an angle on `[0, 2π)` with a small deterministic residual.
 fn angle_dataset(n: usize) -> EncodedDataset {
@@ -24,23 +20,15 @@ fn angle_dataset(n: usize) -> EncodedDataset {
     encode_recordswith_inferred_schema(headers, records).expect("encode the angle dataset")
 }
 
-fn circle() -> CandidateTopology {
-    CandidateTopology::PeriodicSplineCurve {
-        n_knots: 12,
-        degree: 3,
-        penalty_order: 2,
-        double_penalty: None,
-    }
-}
+const FORMULA: &str = "y ~ s(theta, bs=auto, period=6.283185307179586)";
 
-fn sphere() -> CandidateTopology {
-    CandidateTopology::Sphere {
-        n_centers: 20,
-        penalty_order: 2,
-        kernel: "sobolev".to_string(),
-        radians: false,
-        double_penalty: None,
-    }
+fn race(
+    dataset: &EncodedDataset,
+    formula: &str,
+    candidates: serde_json::Value,
+) -> Result<TopologySelection, String> {
+    let candidates = serde_json::from_value(candidates).expect("the candidates");
+    select_topology(dataset, formula, candidates, None)
 }
 
 #[test]
@@ -48,7 +36,7 @@ fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     let dataset = angle_dataset(8);
     let config = FitConfig::default();
     let formula = auto_topology_formula(&dataset, "y", &config).expect("formula");
-    assert_eq!(formula, "y ~ s(theta, type=AUTO)");
+    assert_eq!(formula, "y ~ s(theta, bs=auto)");
     assert!(auto_topology_formula(&dataset, "missing", &config).is_err());
     let weighted = FitConfig {
         weight_column: Some("theta".to_string()),
@@ -56,85 +44,65 @@ fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     };
     let error = auto_topology_formula(&dataset, "y", &weighted).expect_err("no column is left");
     assert!(error.contains("at least one column to smooth"), "{error}");
+
+    let headers = ["y value", "theta", "x, 2"].map(str::to_string).to_vec();
+    let records = ["1", "2", "3"]
+        .map(|cell| csv::StringRecord::from(vec![cell, cell, cell]))
+        .to_vec();
+    let quoted = encode_recordswith_inferred_schema(headers, records).expect("encode");
+    let formula = auto_topology_formula(&quoted, "y value", &config).expect("formula");
+    assert_eq!(formula, "`y value` ~ s(theta, `x, 2`, bs=auto)");
 }
 
-/// Every ranked candidate's evidence is read off its own fitted model's summary, and a
-/// candidate that cannot take the predictors' dimension is a failed outcome when the
-/// caller named it and not a candidate at all in a default portfolio.
+/// Every ranked candidate's score is the comparable one of its own model's summary. A
+/// candidate that cannot take the term's columns failed when the caller named it, and is
+/// no candidate at all by default.
 #[test]
-fn candidates_rank_on_their_own_summaries_and_misfits_follow_the_source() {
+fn candidates_rank_on_their_own_summaries() {
     let dataset = angle_dataset(60);
-    let run = |source| {
-        select_topology(
-            &dataset,
-            TopologySelectionRequest {
-                formula: "y ~ s(theta, type=AUTO)",
-                candidates: vec![
-                    TopologyCandidate { name: "circle".to_string(), topology: circle() },
-                    TopologyCandidate {
-                        name: "circle_coarse".to_string(),
-                        topology: CandidateTopology::PeriodicSplineCurve {
-                            n_knots: 6,
-                            degree: 3,
-                            penalty_order: 2,
-                            double_penalty: None,
-                        },
-                    },
-                    TopologyCandidate { name: "sphere".to_string(), topology: sphere() },
-                ],
-                source,
-                latent: None,
-                score_kind: TopologySelectionScoreKind::Reml,
-                score_scale: TopologySelectionScoreScale::Raw,
-                config_json: None,
-            },
-        )
-        .expect("the race runs")
-    };
-
-    let explicit = run(TopologyCandidateSource::Explicit);
-    assert_eq!(explicit.result.ranked.len(), 2);
-    assert_eq!(explicit.result.failed.len(), 1);
-    assert_eq!(explicit.result.failed[0].name, "sphere");
-    assert_eq!(explicit.result.failed[0].stage.as_str(), "assembly");
-    for row in &explicit.result.ranked {
-        let (_, model) = explicit
-            .fits
-            .iter()
-            .find(|(name, _)| name == &row.name)
-            .expect("every ranked candidate returns its model");
-        let summary = saved_model_summary(model).expect("summary");
-        assert_eq!(Some(row.raw_reml), summary.raw_reml_score);
-        assert_eq!(row.score, row.raw_reml, "raw scale ranks the raw criterion");
-        assert_eq!(Some(row.effective_dim), summary.edf_total);
-        assert_eq!(row.basis_size, summary.coefficients.len());
-        assert_eq!(row.n_obs, 60);
+    let coarse = json!({"BSpline": {"knots": 6, "period": std::f64::consts::TAU}});
+    let named = json!([["circle", "circle"], ["coarse", coarse], ["ball", "sphere"]]);
+    let found = race(&dataset, FORMULA, named).expect("the race runs");
+    assert_eq!(found.ranked.len(), 2);
+    assert_eq!(found.failures.len(), 1);
+    assert_eq!(found.failures[0].name, "ball");
+    assert_eq!(found.failures[0].stage.as_str(), "assembly");
+    for row in &found.ranked {
+        let summary = saved_model_summary(&row.model).expect("summary");
+        assert_eq!(Some(row.score), summary.reml_score);
     }
-    assert!(explicit.result.ranked[0].score <= explicit.result.ranked[1].score);
-    assert_eq!(explicit.result.winner_index, Some(0));
+    assert!(found.ranked[0].score <= found.ranked[1].score);
 
-    let defaults = run(TopologyCandidateSource::Defaults);
-    assert!(defaults.result.failed.is_empty(), "{:?}", defaults.result.failed);
-    assert_eq!(defaults.result.ranked.len(), 2);
+    let defaults = race(&dataset, FORMULA, json!(null)).expect("the race runs");
+    let ranked = defaults.ranked.iter().map(|row| row.name.as_str());
+    let failed = defaults.failures.iter().map(|row| row.name.as_str());
+    let raced: std::collections::BTreeSet<&str> = ranked.chain(failed).collect();
+    assert_eq!(raced, ["circle", "euclidean"].into());
+}
+
+/// A smoothing spline fitted by the scan publishes a criterion without the null-space term that
+/// makes scores comparable, so it does not rank beside a model that has one.
+#[test]
+fn a_model_without_a_comparable_score_does_not_rank() {
+    let formula = "y ~ s(theta, bs=auto, double_penalty=false)";
+    let candidates = json!([["circle", "circle"], ["scan", {"BSpline": {}}]]);
+    let found = race(&angle_dataset(60), formula, candidates).expect("the race runs");
+    assert_eq!(found.ranked.len(), 1);
+    assert_eq!(found.ranked[0].name, "circle");
+    assert_eq!(found.failures[0].name, "scan");
+    assert_eq!(found.failures[0].stage.as_str(), "evidence");
 }
 
 #[test]
-fn duplicate_names_and_a_lone_candidate_are_refused() {
+fn a_race_without_two_named_entries_or_a_term_to_fill_is_refused() {
     let dataset = angle_dataset(12);
-    let request = |candidates| TopologySelectionRequest {
-        formula: "y ~ s(theta, type=AUTO)",
-        candidates,
-        source: TopologyCandidateSource::Explicit,
-        latent: None,
-        score_kind: TopologySelectionScoreKind::Reml,
-        score_scale: TopologySelectionScoreScale::Raw,
-        config_json: None,
-    };
-    let duplicate = vec![
-        TopologyCandidate { name: "circle".to_string(), topology: circle() },
-        TopologyCandidate { name: "circle".to_string(), topology: circle() },
-    ];
-    assert!(select_topology(&dataset, request(duplicate)).is_err());
-    let lone = vec![TopologyCandidate { name: "circle".to_string(), topology: circle() }];
-    assert!(select_topology(&dataset, request(lone)).is_err());
+    for (candidates, reason) in [
+        (json!([["a", "circle"], ["a", "euclidean"]]), "have the name \"a\""),
+        (json!([["circle", "circle"]]), "at least two"),
+        (json!([]), "at least two"),
+    ] {
+        let error = race(&dataset, FORMULA, candidates).err().expect(reason);
+        assert!(error.contains(reason), "{error}");
+    }
+    assert!(race(&dataset, "y ~ s(theta)", json!(null)).is_err());
 }

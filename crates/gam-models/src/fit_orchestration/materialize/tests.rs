@@ -4873,26 +4873,21 @@ fn survival_marginal_slope_and_latent_refusals_raise_their_category_2937() {
     }
 }
 
-/// PKG-10: one predicate names the multinomial-logit family for the CLI, the
-/// Python `fit_table` entry and the latent fitters, and the scalar resolver
-/// refuses exactly those names.
+/// The table fits route by the predicate, and the scalar resolver refuses what they route away.
 #[test]
-fn multinomial_family_names_are_one_predicate() {
-    for name in [
-        "multinomial",
-        "Multinomial_Logit",
-        "categorical",
-        "categorical-logit",
-        "SOFTMAX",
-    ] {
+fn the_multinomial_family_has_one_name() {
+    for name in ["multinomial", "Multinomial"] {
         assert!(is_multinomial_family_name(name), "{name}");
-        assert!(
-            scalar_family_from_name(name, FamilyNuisanceOverrides::default()).is_err(),
-            "{name}"
-        );
+        let error = scalar_family_from_name(name, FamilyNuisanceOverrides::default())
+            .expect_err("no scalar likelihood");
+        assert!(error.to_string().contains("vector-response"), "{error}");
     }
-    for name in ["binomial", "gaussian", "poisson", "ordinal", "auto"] {
+    for name in ["softmax", "categorical", "multinomial-logit"] {
         assert!(!is_multinomial_family_name(name), "{name}");
+        let error = scalar_family_from_name(name, FamilyNuisanceOverrides::default())
+            .expect_err("no family of this name");
+        let error = error.to_string();
+        assert!(error.contains("unknown family") && error.contains("multinomial;"), "{error}");
     }
 }
 

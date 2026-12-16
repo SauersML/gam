@@ -12,11 +12,10 @@ use crate::interval_reference::IntervalReference;
 use gam_data::{ColumnKindTag, DataSchema};
 use gam_terms::smooth::{TermCollectionSpec, frozen_term_collection_layout};
 use ndarray::{Array2, ArrayView1, ArrayView2, s};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct DifferenceSmoothRequest {
     pub view: String,
     pub group: Option<String>,
@@ -28,7 +27,9 @@ pub struct DifferenceSmoothRequest {
     pub seed: Option<u64>,
     pub marginalise_random: bool,
     pub group_means: bool,
-    pub template: Option<BTreeMap<String, String>>,
+    /// Where the other columns are held, as the model codes them. A column without a value is
+    /// held at its first level, at zero, or in the middle of its training range.
+    pub template: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -62,10 +63,11 @@ pub struct DifferenceSmoothInputs<'a> {
     pub reference: IntervalReference,
 }
 
+/// `build_design` makes the model's design from rows in the order and coding of `inputs.schema`.
 pub fn difference_smooth_report(
     inputs: DifferenceSmoothInputs<'_>,
     request: DifferenceSmoothRequest,
-    mut build_design: impl FnMut(&[String], &[Vec<String>]) -> Result<Array2<f64>, String>,
+    mut build_design: impl FnMut(Array2<f64>) -> Result<Array2<f64>, String>,
 ) -> Result<Vec<DifferenceSmoothRow>, String> {
     let level = request.level.unwrap_or(effects::DEFAULT_BAND_LEVEL);
     if !(0.0 < level && level < 1.0) {
@@ -82,21 +84,11 @@ pub fn difference_smooth_report(
         ));
     }
 
-    let headers: Vec<String> = inputs
-        .schema
-        .columns
-        .iter()
-        .map(|column| column.name.clone())
-        .collect();
-    let view_idx = headers
-        .iter()
-        .position(|name| name == &request.view)
-        .ok_or_else(|| {
-            format!(
-                "view column {:?} not found in model schema: {:?}",
-                request.view, headers
-            )
-        })?;
+    let names = || inputs.schema.columns.iter().map(|column| &column.name).collect::<Vec<_>>();
+    let position = |name: &str| inputs.schema.columns.iter().position(|column| column.name == name);
+    let view_idx = position(&request.view).ok_or_else(|| {
+        format!("view column {:?} not found in model schema: {:?}", request.view, names())
+    })?;
     let group = match request.group {
         Some(group) => group,
         None => inputs
@@ -110,45 +102,36 @@ pub fn difference_smooth_report(
                     .to_string()
             })?,
     };
-    let group_column = inputs
-        .schema
-        .columns
-        .iter()
-        .find(|column| column.name == group)
-        .ok_or_else(|| format!("group column {group:?} not found in model schema: {headers:?}"))?;
-    if group_column.levels.len() < 2 {
+    let group_idx = position(&group)
+        .ok_or_else(|| format!("group column {group:?} not found in model schema: {:?}", names()))?;
+    let levels = &inputs.schema.columns[group_idx].levels;
+    if levels.len() < 2 {
         return Err(format!(
             "group column {group:?} must have at least two saved levels"
         ));
     }
-    let pairs = request.pairs.unwrap_or_else(|| {
-        let mut pairs = Vec::new();
-        for left in 0..group_column.levels.len() {
-            for right in (left + 1)..group_column.levels.len() {
-                pairs.push((
-                    group_column.levels[left].clone(),
-                    group_column.levels[right].clone(),
-                ));
-            }
-        }
-        pairs
-    });
+    let code = |level: &String| {
+        levels.iter().position(|saved| saved == level).ok_or_else(|| {
+            format!("difference_smooth level {level:?} is not saved for group {group:?}")
+        })
+    };
+    let pairs: Vec<(usize, usize)> = match &request.pairs {
+        Some(pairs) => pairs
+            .iter()
+            .map(|(left, right)| Ok((code(left)?, code(right)?)))
+            .collect::<Result<_, String>>()?,
+        None => (0..levels.len())
+            .flat_map(|left| (left + 1..levels.len()).map(move |right| (left, right)))
+            .collect(),
+    };
     if pairs.is_empty() {
         return Err("difference_smooth requires at least one level pair".to_string());
     }
-    for (level_1, level_2) in &pairs {
-        if level_1 == level_2 {
-            return Err(format!(
-                "difference_smooth pair levels must differ; got {level_1:?} twice"
-            ));
-        }
-        for level in [level_1, level_2] {
-            if !group_column.levels.contains(level) {
-                return Err(format!(
-                    "difference_smooth level {level:?} is not saved for group {group:?}"
-                ));
-            }
-        }
+    if let Some((level, _)) = pairs.iter().find(|(left, right)| left == right) {
+        return Err(format!(
+            "difference_smooth pair levels must differ; got {:?} twice",
+            levels[*level]
+        ));
     }
 
     let (lo, hi) = inputs.training_feature_ranges[view_idx];
@@ -162,11 +145,19 @@ pub fn difference_smooth_report(
     let grid: Vec<f64> = (0..request.n)
         .map(|index| lo + step * index as f64)
         .collect();
-    let template = complete_template(
-        request.template.unwrap_or_default(),
-        inputs.schema,
-        inputs.training_feature_ranges,
-    )?;
+    let template =
+        complete_template(&request.template, inputs.schema, inputs.training_feature_ranges)?;
+    let rows = |level: usize| {
+        Array2::from_shape_fn((grid.len(), template.len()), |(row, column)| {
+            if column == view_idx {
+                grid[row]
+            } else if column == group_idx {
+                level as f64
+            } else {
+                template[column]
+            }
+        })
+    };
     // Which columns each random effect owns is read from the engine's layout
     // of the fitted spec, never re-derived: a model without a global intercept
     // column (`0 + …`, an anchored B-spline) starts every block one column
@@ -212,10 +203,8 @@ pub fn difference_smooth_report(
     let mut output = Vec::with_capacity(pairs.len() * grid.len());
 
     for (level_1, level_2) in pairs {
-        let rows_left = contrast_rows(&headers, &template, &request.view, &group, &level_1, &grid);
-        let rows_right = contrast_rows(&headers, &template, &request.view, &group, &level_2, &grid);
-        let left = build_design(&headers, &rows_left)?;
-        let right = build_design(&headers, &rows_right)?;
+        let left = build_design(rows(level_1))?;
+        let right = build_design(rows(level_2))?;
         if left.raw_dim() != right.raw_dim() {
             return Err(format!(
                 "difference_smooth candidate designs disagree in shape: {:?} vs {:?}",
@@ -255,8 +244,8 @@ pub fn difference_smooth_report(
             output.push(DifferenceSmoothRow {
                 view_value: BTreeMap::from([(request.view.clone(), x)]),
                 group: group.clone(),
-                level_1: level_1.clone(),
-                level_2: level_2.clone(),
+                level_1: levels[level_1].clone(),
+                level_2: levels[level_2].clone(),
                 diff: report.center[index],
                 se: report.se[index],
                 lower: report.lower[index],
@@ -272,61 +261,29 @@ pub fn difference_smooth_report(
     Ok(output)
 }
 
+/// One value per column of `schema`: that of `template`, or its first level, zero, or the middle
+/// of its training range.
 fn complete_template(
-    mut template: BTreeMap<String, String>,
+    template: &BTreeMap<String, f64>,
     schema: &DataSchema,
     ranges: &[(f64, f64)],
-) -> Result<BTreeMap<String, String>, String> {
-    for (index, column) in schema.columns.iter().enumerate() {
-        if template.contains_key(&column.name) {
-            continue;
-        }
-        let value = match column.kind {
-            ColumnKindTag::Categorical => column.levels.first().cloned().ok_or_else(|| {
-                format!("categorical column {:?} has no saved levels", column.name)
-            })?,
-            ColumnKindTag::Binary => "0".to_string(),
-            ColumnKindTag::Continuous => {
-                let (lo, hi) = ranges[index];
-                if !(lo.is_finite() && hi.is_finite()) {
-                    return Err(format!(
-                        "training range for {:?} must be finite",
-                        column.name
-                    ));
-                }
-                (0.5 * (lo + hi)).to_string()
+) -> Result<Vec<f64>, String> {
+    schema
+        .columns
+        .iter()
+        .zip(ranges)
+        .map(|(column, &(lo, hi))| match (template.get(&column.name), column.kind) {
+            (Some(&value), _) => Ok(value),
+            (None, ColumnKindTag::Categorical) if column.levels.is_empty() => {
+                Err(format!("categorical column {:?} has no saved levels", column.name))
             }
-        };
-        template.insert(column.name.clone(), value);
-    }
-    Ok(template)
-}
-
-fn contrast_rows(
-    headers: &[String],
-    template: &BTreeMap<String, String>,
-    view: &str,
-    group: &str,
-    level: &str,
-    grid: &[f64],
-) -> Vec<Vec<String>> {
-    grid.iter()
-        .map(|x| {
-            headers
-                .iter()
-                .map(|header| {
-                    if header == view {
-                        x.to_string()
-                    } else if header == group {
-                        level.to_string()
-                    } else {
-                        template
-                            .get(header)
-                            .expect("complete template must contain every header")
-                            .clone()
-                    }
-                })
-                .collect()
+            (None, ColumnKindTag::Categorical | ColumnKindTag::Binary) => Ok(0.0),
+            (None, ColumnKindTag::Continuous) if lo.is_finite() && hi.is_finite() => {
+                Ok(0.5 * (lo + hi))
+            }
+            (None, ColumnKindTag::Continuous) => {
+                Err(format!("training range for {:?} must be finite", column.name))
+            }
         })
         .collect()
 }
@@ -390,28 +347,12 @@ mod tests {
         RandomEffectTermSpec::of_factor(name, feature_col, true).with_levels(&(0..levels).map(|code| code as f64).collect::<Vec<_>>())
     }
 
-    /// The candidate-row design callback a front end supplies, realized by the
-    /// engine's own prediction builder so the columns are the real layout's.
-    fn engine_design<'a>(
-        schema: &'a DataSchema,
-        spec: &'a TermCollectionSpec,
-    ) -> impl FnMut(&[String], &[Vec<String>]) -> Result<Array2<f64>, String> + 'a {
-        move |headers, rows| {
-            assert_eq!(headers.len(), schema.columns.len());
-            let data = Array2::from_shape_fn((rows.len(), headers.len()), |(row, column)| {
-                let cell = &rows[row][column];
-                let saved = &schema.columns[column];
-                match saved.kind {
-                    ColumnKindTag::Categorical => saved
-                        .levels
-                        .iter()
-                        .position(|level| level == cell)
-                        .expect("a saved level")
-                        as f64,
-                    _ => cell.parse::<f64>().expect("a numeric cell"),
-                }
-            });
-            gam_terms::smooth::build_term_collection_prediction_design(data.view(), spec)
+    /// The engine's own prediction builder, so the columns are the real layout's.
+    fn engine_design(
+        spec: &TermCollectionSpec,
+    ) -> impl FnMut(Array2<f64>) -> Result<Array2<f64>, String> {
+        move |rows| {
+            gam_terms::smooth::build_term_collection_prediction_design(rows.view(), spec)
                 .map(|design| design.design.to_dense())
                 .map_err(|error| error.to_string())
         }
@@ -433,7 +374,7 @@ mod tests {
             seed: None,
             marginalise_random,
             group_means,
-            template: None,
+            template: BTreeMap::new(),
         }
     }
 
@@ -456,7 +397,7 @@ mod tests {
                 reference: IntervalReference::Normal,
             },
             request,
-            engine_design(schema, spec),
+            engine_design(spec),
         )
         .expect("difference report")
     }
@@ -552,5 +493,28 @@ mod tests {
                 assert!((a.se - b.se).abs() < 1.0e-12, "{} vs {}", a.se, b.se);
             }
         }
+    }
+
+    #[test]
+    fn a_template_fills_only_the_columns_without_a_value() {
+        let numeric = |name: &str, kind| SchemaColumn {
+            name: name.to_string(),
+            kind,
+            levels: Vec::new(),
+        };
+        let schema = DataSchema {
+            columns: vec![
+                numeric("x", ColumnKindTag::Continuous),
+                numeric("treated", ColumnKindTag::Binary),
+                categorical("g", &["A", "B"]),
+            ],
+        };
+        let ranges = [(2.0, 6.0), (0.0, 1.0), (0.0, 1.0)];
+        let given = BTreeMap::from([("treated".to_string(), 1.0), ("g".to_string(), 1.0)]);
+        let complete = |template: &BTreeMap<String, f64>| {
+            complete_template(template, &schema, &ranges).expect("template")
+        };
+        assert_eq!(complete(&given), [4.0, 1.0, 1.0]);
+        assert_eq!(complete(&BTreeMap::new()), [4.0, 0.0, 0.0]);
     }
 }

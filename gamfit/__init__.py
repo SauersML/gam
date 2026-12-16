@@ -13,14 +13,12 @@ attribute access:
 
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
-- ``gamfit.plot`` -- matplotlib plotting (optional ``gamfit[plot]`` extra)
-- ``gamfit.smooth`` / ``gamfit.basis`` / ``gamfit.penalties`` -- term
-  specifications, raw basis builders, and analytic penalties
+- ``gamfit.smooth`` -- smooth terms and their bases
 - ``gamfit.reml`` -- array-level REML / ridge primitives
-- ``gamfit.topology`` / ``gamfit.manifolds`` / ``gamfit.geometry`` -- latent
-  topologies, topology selection, and manifold descriptors
-- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.diagnostics``,
-  ``gamfit.kernels``, ``gamfit.cuda``, ``gamfit.sklearn``
+- ``gamfit.topology`` -- choice between topologies
+- ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
+- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
+  ``gamfit.sklearn``
 
 Quick start::
 
@@ -46,9 +44,7 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from ._api import (
     CtnStage1,
     build_info,
-    explain_error,
     fit,
-    fit_array,
     load,
     loads,
     validate_formula,
@@ -56,7 +52,8 @@ from ._api import (
 from ._compare import compare_models
 from ._event_history import EventHistoryModel, fit_event_history
 from ._joint_events import JointEventModel, fit_joint_event_model, load_joint_event_model
-from ._model import Model, MultinomialModel, competing_risks_cif
+from ._model import Model, competing_risks_cif
+from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
 
 __all__ = [
@@ -70,9 +67,7 @@ __all__ = [
     "build_info",
     "compare_models",
     "competing_risks_cif",
-    "explain_error",
     "fit",
-    "fit_array",
     "fit_event_history",
     "fit_joint_event_model",
     "load",
@@ -83,19 +78,13 @@ __all__ = [
 
 # Public submodules, imported on first attribute access so that ``import gamfit``
 # stays cheap. They are not in ``__all__``: ``from gamfit import *`` must not
-# import scikit-learn or matplotlib.
+# import scikit-learn.
 _SUBMODULES = frozenset(
     {
-        "basis",
         "cuda",
-        "diagnostics",
         "errors",
-        "geometry",
         "inference",
-        "kernels",
         "manifolds",
-        "penalties",
-        "plot",
         "reml",
         "response_geometry",
         "results",
@@ -109,16 +98,10 @@ _SUBMODULES = frozenset(
 if _TYPE_CHECKING:
     __version__: str
     from . import (
-        basis,
         cuda,
-        diagnostics,
         errors,
-        geometry,
         inference,
-        kernels,
         manifolds,
-        penalties,
-        plot,
         reml,
         response_geometry,
         results,
@@ -140,7 +123,7 @@ def __getattr__(name: str) -> _ModuleType | str:
         # ``importlib.metadata`` is the largest single cost of ``import gamfit``
         # after numpy, and a fit never needs it.
         # A gamfit that is not an installed distribution has no version to
-        # report, so the lookup raises instead of inventing one (gam#3157).
+        # report, so the lookup raises instead of inventing one.
         from importlib import metadata
 
         version = metadata.version("gamfit")

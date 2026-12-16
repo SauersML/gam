@@ -17,7 +17,7 @@ def main() -> None:
         family="gaussian",
     )
     summary = model.summary()
-    print(f"{summary['family_name']} B-spline fit: deviance={summary['deviance']:.3f}")
+    print(f"{summary.family_name} B-spline fit: deviance={summary.deviance:.3f}")
 
 
 if __name__ == "__main__":

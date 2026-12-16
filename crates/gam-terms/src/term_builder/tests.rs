@@ -819,7 +819,6 @@ fn every_default_basis_is_contained_in_its_next_level() {
         for term in [
             "s(x)",
             "s(x, bs=tps)",
-            "duchon(x)",
             "cyclic(x)",
             "s(x, by=g)",
             "s(x, g, bs=fs)",
@@ -1933,7 +1932,7 @@ fn by_level_radial_univariate_floor_sizes_from_the_smallest_level_3179() {
     let floor = |rows| pilot_univariate_spline_basis_dim(ds.values.column(1), rows);
     assert!(floor(few + many) > floor(few), "the data tell the two floors apart");
     let by_level = start(&ds, "y ~ s(x, by=g, bs=duchon)");
-    assert!(by_level.is_some(), "the loop grows a default duchon(x)");
+    assert!(by_level.is_some(), "a default duchon(x) has a size of its own");
     assert_eq!(by_level, start(&line(few), "y ~ s(x, bs=duchon)"));
 }
 
@@ -2749,7 +2748,7 @@ const PREDICTED_TERMS: [&str; 48] = [
     "duchon(x, centers=12, periodic=true, period=1)",
     "duchon(x, z, centers=12, length_scale=0.4)",
     "matern(x)",
-    "tps(x)",
+    "s(x, bs=tps)",
     "s(x, bc=clamped)",
     "s(x, bc_left=anchored)",
     "s(x, identifiability=none)",
@@ -2860,9 +2859,9 @@ fn a_smooth_moved_by_a_search_is_centred_where_it_moved_to() {
     }
 }
 
-/// `te(x, z)` and the curves of the groups are fitted beside `matern(x)`, so they are kept
-/// orthogonal to its columns. When a search moves its length scale, its new columns count: with
-/// the correction for the old ones the model holds part of the curve twice.
+/// `te(x, z)` is fitted beside `matern(x)`, so it is kept orthogonal to its columns. When a search
+/// moves its length scale, its new columns count: with the correction for the old ones the model
+/// holds part of the curve twice. The random curves of the groups give up nothing.
 #[test]
 fn a_moved_smooth_takes_along_the_smooths_that_gave_up_columns_to_it() {
     use crate::smooth as sm;
@@ -2881,7 +2880,7 @@ fn a_moved_smooth_takes_along_the_smooths_that_gave_up_columns_to_it() {
             chart.as_ref().is_some_and(|chart| chart.owner_terms.contains(&owner))
         })
         .collect();
-    assert_eq!(dependents.len(), 2, "both give up columns to `matern(x)`");
+    assert_eq!(dependents.len(), 1, "only `te(x, z)` gives up columns to `matern(x)`");
     let overlap = |design: &sm::TermCollectionDesign, index: usize| {
         let columns = design.smooth.term_designs[owner].to_dense();
         let term = &design.smooth.term_designs[index];

@@ -153,9 +153,7 @@ impl Fingerprinter {
     }
 
     // ------------------------------------------------------------------
-    // Untagged write_* API — drop-in replacement for the formerly-separate
-    // `StableHasher` (warm-start) and `CacheDigestBuilder` (latent_cache)
-    // hashers. Callers that use this API are responsible for their own
+    // Untagged write_* API. Callers that use this API are responsible for their own
     // type-disambiguation (typically by writing a leading namespace string
     // via `write_str`); the `absorb_*` family above prepends per-call tags
     // and is the safer choice for new code. Callers that use the untagged API
@@ -164,10 +162,6 @@ impl Fingerprinter {
 
     pub fn write_bytes(&mut self, data: &[u8]) {
         self.h.update(data);
-    }
-
-    pub fn write_u8(&mut self, value: u8) {
-        self.h.update([value]);
     }
 
     pub fn write_bool(&mut self, value: bool) {
@@ -197,9 +191,7 @@ impl Fingerprinter {
 
     /// Absorb a length-prefixed `f64` slice using the per-element
     /// [`Fingerprinter::write_f64`] contract (so `-0.0` is normalized to
-    /// `+0.0`). Canonical home for the byte-identical `len`-then-each-`f64`
-    /// hashing that previously lived as module-local `hash_f64_slice` /
-    /// `hash_vector` copies in `solver/latent_cache`. Uses a bulk byte path
+    /// `+0.0`). Uses a bulk byte path
     /// only when it can emit exactly the same bytes as the element-wise
     /// normalizing protocol, i.e. when no element is `-0.0` (a NaN hashes its
     /// own bits on both paths).
@@ -233,8 +225,7 @@ impl Fingerprinter {
     }
 
     /// Absorb a 1D `f64` array as `len` followed by every element via
-    /// [`Fingerprinter::write_f64`]. Canonical home for the byte-identical
-    /// `hash_vector` copy that previously lived in `solver/latent_cache`.
+    /// [`Fingerprinter::write_f64`].
     pub fn write_f64_array1(&mut self, values: &ndarray::Array1<f64>) {
         self.write_usize(values.len());
         if let Some(slice) = values.as_slice() {
@@ -245,10 +236,7 @@ impl Fingerprinter {
     }
 
     /// Absorb a 2D `f64` array as `(nrows, ncols)` followed by every element in
-    /// iteration order, each via [`Fingerprinter::write_f64`]. Canonical home
-    /// for the byte-identical heuristic that previously lived as module-local
-    /// `write_array2_fingerprint` (`solver/arrow_schur`) and `hash_matrix`
-    /// (`solver/latent_cache`) copies.
+    /// iteration order, each via [`Fingerprinter::write_f64`].
     pub fn write_f64_array2(&mut self, values: &ndarray::Array2<f64>) {
         self.write_usize(values.nrows());
         self.write_usize(values.ncols());

@@ -2,7 +2,6 @@ use super::*;
 
 mod columns;
 mod family;
-mod latent;
 mod location_scale;
 mod marginal_slope;
 mod secondary;
@@ -18,7 +17,7 @@ pub use columns::{
     resolve_fit_weight_column, resolve_offset_column,
     resolve_weight_column,
 };
-pub(crate) use columns::{no_positive_weight_error, resolve_continuous_column};
+pub(crate) use columns::{check_smooths, no_positive_weight_error, resolve_continuous_column};
 pub(crate) use family::code_two_level_label_response;
 pub use family::{
     FamilyNuisanceOverrides, is_multinomial_family_name, resolve_family, response_column_kind,
@@ -42,7 +41,6 @@ pub(crate) use validation::{
     requests_bernoulli_marginal_slope,
 };
 
-use latent::*;
 use secondary::*;
 use validation::*;
 

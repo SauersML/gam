@@ -1,8 +1,9 @@
 #![cfg(test)]
 
 use super::{
-    ParsedFormula, ParsedTerm, column_reference, formula_response_column, parse_formula,
-    parse_formula_dsl, parse_function_call, parse_linkwiggle_formulaspec, parsed_term_column_names,
+    ParsedFormula, ParsedTerm, column_reference, formula_response_column, formula_text,
+    formula_with_response, parse_formula, parse_formula_dsl, parse_function_call,
+    parse_linkwiggle_formulaspec, parse_matching_auxiliary_formula, parsed_term_column_names,
     parsed_terms_reference_column, unquote_column, validate_marginal_slope_z_alias_exclusion,
     validate_marginal_slope_z_column_exclusion,
 };
@@ -425,6 +426,20 @@ fn a_column_reference_parses_back_to_its_name() {
     assert_eq!(column_reference("x.1").unwrap(), "x.1");
     assert!(column_reference("").is_err());
     assert!(column_reference("a`b").is_err());
+}
+
+#[test]
+fn a_formula_keeps_its_response_when_it_is_written_again() {
+    for response in ["y", "body mass", "a ~ b", "Surv(`t 0`, `t 1`, event)"] {
+        let text = formula_text(response, "s(x)").expect("a formula");
+        assert_eq!(parse_formula(&text).expect("parses").response, response);
+        let (_, noise) = parse_matching_auxiliary_formula("1", response, "noise_formula")
+            .expect("an auxiliary formula");
+        assert_eq!(noise.response, response);
+    }
+    for formula in ["`a ~ b` ~ s(x)", "y ~ s(x)", "s(x)"] {
+        assert_eq!(formula_with_response(formula, "my y").expect("a formula"), "`my y` ~ s(x)");
+    }
 }
 
 #[test]

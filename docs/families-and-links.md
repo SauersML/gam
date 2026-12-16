@@ -60,7 +60,7 @@ The `family=` kwarg accepts `"gaussian"`, `"binomial"` (aliases
 `"beta"`, `"gamma"`, `"inverse-gaussian"`, `"tweedie"`, `"student-t"` (see
 [Student-t](#student-t)), `"royston-parmar"`,
 `"expectile"` (see [Expectile regression](#expectile-regression)), and
-`"multinomial"` / `"softmax"`. Omitting
+`"multinomial"`. Omitting
 `family=` triggers auto-detection. Survival, transformation-normal,
 and Bernoulli marginal-slope families are selected via `Surv(...)` or
 dedicated fit options (Python: `transformation_normal=True`,
@@ -316,14 +316,13 @@ print(model.student_t_sigma, model.student_t_nu)
 
 ### Multinomial
 
-Use `family="multinomial"` (aliases `"multinomial-logit"`,
-`"categorical"`, `"categorical-logit"`, `"softmax"`) for a vector
-softmax model. The Python API returns a `MultinomialModel`; scalar
-`Model.predict` details do not apply to that class.
+Use `family="multinomial"` for a response with more than two classes. The
+Python API returns a `MultinomialModel`; scalar `Model.predict` details do not
+apply to that class.
 
 `gamfit.fit(..., family="multinomial")` dispatches to the dedicated
-multinomial formula path. `gamfit.validate_formula(...)` uses the scalar
-materialization preflight, so it is not a multinomial validator.
+multinomial formula path, and `gamfit.validate_formula(...)` checks a formula
+for it too.
 
 ### Expectile regression
 

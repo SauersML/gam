@@ -49,7 +49,6 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod riemannian_retraction;
 pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
@@ -72,7 +71,6 @@ pub mod test_support;
 pub mod topology_certificates;
 pub mod types;
 
-pub use riemannian_retraction::LatentRetractionRegistry;
 pub use row_measure::RowSubsampleMask;
 
 pub use basis_error::{BasisError, CovariateSpan};

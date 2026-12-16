@@ -198,7 +198,7 @@ test = pd.DataFrame({"x": [0.5, 2.0, 3.5]})
 model = gamfit.fit(
     train,
     "composition ~ s(x)",          # LHS is a label; RHS is reused per coord
-    response_geometry="simplex",   # or "alr"
+    response_geometry="simplex",
     response_columns=["sand", "silt", "clay"],
 )
 pred = model.predict(test)         # columns: sand, silt, clay
@@ -219,7 +219,7 @@ test = pd.DataFrame({"x": [0.5, 1.5, 2.5]})
 model = gamfit.fit(
     train,
     "direction ~ s(x)",
-    response_geometry="spherical",
+    response_geometry="sphere",
     response_columns=["nx", "ny", "nz"],
 )
 pred = model.predict(test)         # columns: nx, ny, nz
@@ -350,7 +350,8 @@ df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c), "event": (t <= c).ast
 test_df = df.head(5)
 
 pred = gamfit.fit(df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20, 50, 100])
+times = [1, 5, 10, 20, 50, 100]
+pd.DataFrame(pred.survival_at(times), columns=times).to_csv("surv.csv")
 ```
 
 ## Calibrated marginal-slope pipeline
@@ -487,7 +488,7 @@ train = {"treatment": treatment, "age": age,
 model = gamfit.fit(train, "case ~ treatment + s(age)", family="binomial")
 
 posterior = model.sample(train, seed=42)
-beta_t = posterior["beta_1"]              # (n_draws,)
+beta_t = posterior["treatment"]           # (n_draws,)
 or_draws = np.exp(beta_t)
 print(f"OR = {or_draws.mean():.2f} "
       f"(95% CI {np.quantile(or_draws, 0.025):.2f}–"
@@ -623,7 +624,7 @@ Focused demos live under `examples/`:
 | --- | --- |
 | Topology | `topology_selection_demo.py` |
 | Streaming / scale | `streaming_bspline_demo.py`, `streaming_matern_demo.py`, `streaming_arrow_schur_k100k_demo.py` |
-| Response geometry / topology | `sphere_optimization_demo.py`, `product_torus_demo.py`, `grassmann_subspace_demo.py`, `spd_metric_learning_demo.py` |
+| Response geometry / topology | `sphere_optimization_demo.py`, `spd_metric_learning_demo.py` |
 
 Performance-oriented Rust examples live under `examples/perf/`.
 

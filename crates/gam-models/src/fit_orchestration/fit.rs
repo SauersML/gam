@@ -127,26 +127,22 @@ fn resolved_wiggle_inverse_link(
 
 type StandardBaseFit = crate::fit_orchestration::drivers::FittedTermCollectionWithSpec;
 
-/// Run the base standard fit, with or without latent coordinates.
+/// Run the base standard fit.
 ///
 /// `realized_design` is the design already realized from `request.spec`,
-/// `request.data` and `options.resource_policy`, when a caller holds one. A fit
-/// with latent coordinates realizes its own.
+/// `request.data` and `options.resource_policy`, when a caller holds one.
 fn fit_standard_base(
     request: &StandardFitRequest<'_>,
     mut realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
     let mut options = request.options.clone();
     if !request.penalty_block_gamma_priors.is_empty() {
-        let without_priors = if request.wiggle.is_some() {
-            Some("a flexible link")
-        } else {
-            request.latent_coord.as_ref().map(|_| "latent coordinates")
-        };
-        if let Some(part) = without_priors {
-            return Err(gam_solve::estimate::EstimationError::InvalidInput(format!(
-                "precision_hyperpriors is not supported with {part}, whose fit does not read them"
-            )));
+        if request.wiggle.is_some() {
+            return Err(gam_solve::estimate::EstimationError::InvalidInput(
+                "precision_hyperpriors is not supported with a flexible link, whose fit does \
+                 not read them"
+                    .to_string(),
+            ));
         }
         // The labels of the priors name the penalties of the design.
         let design = match realized_design {
@@ -164,33 +160,17 @@ fn fit_standard_base(
             )?;
         realized_design = Some(design);
     }
-    let y = request.y.as_ref().clone();
-    let weights = request.weights.as_ref().clone();
-    let offset = request.offset.as_ref().clone();
-    let family = request.family.clone();
-    match &request.latent_coord {
-        Some(latent_coord) => fit_term_collectionwith_latent_coord_optimization(
-            request.data.view(),
-            y,
-            weights,
-            offset,
-            &request.spec,
-            latent_coord,
-            family,
-            &options,
-        ),
-        None => fit_term_collectionwith_spatial_length_scale_optimization_on_design(
-            request.data.view(),
-            y,
-            weights,
-            offset,
-            &request.spec,
-            family,
-            &options,
-            &request.kappa_options,
-            realized_design,
-        ),
-    }
+    fit_term_collectionwith_spatial_length_scale_optimization_on_design(
+        request.data.view(),
+        request.y.as_ref().clone(),
+        request.weights.as_ref().clone(),
+        request.offset.as_ref().clone(),
+        &request.spec,
+        request.family.clone(),
+        &options,
+        &request.kappa_options,
+        realized_design,
+    )
 }
 
 fn rescale_covariance_coordinates(covariance: &mut Array2<f64>, factors: &[f64]) {
@@ -542,7 +522,7 @@ pub(crate) fn fit_standard_model_on_design(
     // spacing) and the response screen. Which one a model got depended on which
     // branch of the dispatch below it happened to take — the screen ran inside
     // `fit_term_collectionwith_spatial_length_scale_optimization`, so a
-    // collection carrying a latent coordinate was resolved by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
+    // collection fitted elsewhere was resolved by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
     // cannot move a span, so that is not a tuning difference between branches;
     // it is a different model. One sentinel gets one resolver, and it runs where
     // every branch passes.

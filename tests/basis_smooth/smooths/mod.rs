@@ -1,6 +1,5 @@
 mod basis_anisotropic_axis_derivative_independence;
 mod basis_duchon_anisotropic_dominant_axis_factorization;
-mod basis_duchon_mixed_periodicity_auto_matches_manual;
 mod basis_log_kappa_derivative_boundary_behavior;
 mod basis_matern_log_kappa_penalty_derivative_fd;
 mod basis_workspace_and_nonworkspace_match;

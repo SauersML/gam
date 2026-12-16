@@ -68,7 +68,7 @@ pub(crate) fn materialize_location_scale<'a>(
         col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     let log_sigmaspec = build_termspec_with_geometry_and_overrides(
@@ -77,7 +77,7 @@ pub(crate) fn materialize_location_scale<'a>(
         col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
 

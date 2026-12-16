@@ -9,25 +9,19 @@ pub(crate) struct AdaptivePlan<'a> {
     pub(crate) observations: ArrayView1<'a, f64>,
 }
 
-/// Canonical termspec lowering path: formula DSL builds the initial
-/// `SmoothBasisSpec`, then any `gamfit.fit(..., smooths={...})` Python
-/// override registry entry whose `feature_cols` match the term's column set
-/// replaces the spec's kind-specific tunables in place (explicit center
-/// coordinate matrices, knot vectors, kernel hyperparameters). When all
-/// descriptor fields default to the same values the DSL would auto-pick, the
-/// override is a no-op and the spec is bit-identical to the formula-only
-/// path. Callers that don't have overrides simply pass `smooth_overrides =
-/// None`.
+/// Builds the terms of one formula with the settings that `smooths` has for them.
 pub(crate) fn build_termspec_with_geometry_and_overrides(
     terms: &[ParsedTerm],
     data: &Dataset,
     col_map: &HashMap<String, usize>,
     inference_notes: &mut FitNotes,
     scale_dimensions: bool,
-    smooth_overrides: Option<&JsonValue>,
+    smooths: &[SmoothOverride],
     adaptive_resolution: Option<AdaptivePlan<'_>>,
 ) -> Result<TermCollectionSpec, WorkflowError> {
-    let mut spec = build_termspec(terms, data, col_map, inference_notes)?;
+    let terms = gam_terms::smooth_descriptor::apply(terms, smooths)
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+    let mut spec = build_termspec(&terms, data, col_map, inference_notes)?;
     if scale_dimensions {
         enable_scale_dimensions(&mut spec);
     }
@@ -36,19 +30,9 @@ pub(crate) fn build_termspec_with_geometry_and_overrides(
     // that loop grows at `gam_terms::smooth::starting_resolution`. Every other
     // route keeps the provisioned formula default, adequate without growth
     // (#3149). Per-term evidence-backed refinements return through this same
-    // materializer. Explicit sizes carry no adaptive provenance, and Python
-    // overrides apply afterward, so both remain authoritative.
+    // materializer. Explicit sizes carry no adaptive provenance, so they stay as given.
     if let Some(plan) = adaptive_resolution {
         apply_adaptive_resolution_plan(&mut spec, data, plan)?;
-    }
-    if let Some(overrides) = smooth_overrides {
-        gam_terms::smooth_overrides::apply_smooth_overrides(
-            &mut spec,
-            overrides,
-            data,
-            inference_notes,
-        )
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     }
     Ok(spec)
 }
@@ -65,8 +49,7 @@ pub(crate) fn build_termspec_with_geometry_and_overrides(
 /// refinement does not nest is never grown, so it keeps its provisioned
 /// default; started at the pilot, it would stay there (#3149). The pilot is
 /// also the root every refinement is nested over, so it is written with the
-/// target. Python `smooths={...}` overrides are applied by the caller AFTER
-/// this, so they override the refined value unconditionally.
+/// target.
 fn apply_adaptive_resolution_plan(
     spec: &mut TermCollectionSpec,
     data: &Dataset,

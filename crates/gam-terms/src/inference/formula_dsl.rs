@@ -469,16 +469,16 @@ fn product_columns(product: &str, raw: &str) -> Result<Vec<String>, String> {
 
 /// `name(column, ..., option=value, ...)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FunctionCall {
-    name: String,
+pub(crate) struct FunctionCall {
+    pub name: String,
     /// The positional arguments as written.
-    args: Vec<String>,
+    pub args: Vec<String>,
     /// The named arguments: keys in lower case, values without their quotes.
-    options: BTreeMap<String, String>,
+    pub options: BTreeMap<String, String>,
 }
 
 /// `None` when `text` is not a single function call.
-fn parse_function_call(text: &str) -> Result<Option<FunctionCall>, String> {
+pub(crate) fn parse_function_call(text: &str) -> Result<Option<FunctionCall>, String> {
     let Some(call) = FormulaParser::parse(Rule::top_function_call, text)
         .ok()
         .and_then(|mut parsed| parsed.next())
@@ -1260,10 +1260,16 @@ pub fn formula_response_column(formula: &str) -> Option<String> {
 /// [`crate::inference::automatic_formula::expand_automatic_formula`].
 pub const AUTOMATIC_REST_TERM: &str = ".";
 
+/// `formula` for the response `response`, in place of its own if it has one.
+pub fn formula_with_response(formula: &str, response: &str) -> Result<String, String> {
+    let terms = tilde_position(formula)?.map_or(formula, |tilde| &formula[tilde + 1..]);
+    formula_text(response, terms.trim())
+}
+
 /// `response ~ terms`, for a response given as [`ParsedFormula::response`]: a
 /// column's plain name, quoted here where it needs to be, or a call such as
 /// `Surv(...)`.
-pub fn formula_with_response(response: &str, terms: &str) -> Result<String, FormulaDslError> {
+pub fn formula_text(response: &str, terms: &str) -> Result<String, String> {
     let response = match parse_function_call(response)? {
         Some(_) => response.to_string(),
         None => column_reference(response)?,
@@ -1284,7 +1290,7 @@ pub fn parse_matching_auxiliary_formula(
             "{flag_name} expects only the terms after '~', not a full 'response ~ terms' formula; use {flag_name} 's(x)' instead of {flag_name} 'y ~ s(x)' (or pass '1' for an intercept-only noise model)"
         )));
     }
-    let parsed_formula = parse_formula(&formula_with_response(response, rhs)?)?;
+    let parsed_formula = parse_formula(&formula_text(response, rhs)?)?;
     Ok((rhs.to_string(), parsed_formula))
 }
 

@@ -766,7 +766,7 @@ pub(crate) fn build_bspline_basis_1d_realizing(
 ///
 /// Mirrors the dense-penalty tail of the other dense bases (design + penalty
 /// formed, then identifiability congruence → double-penalty nullspace rebuild →
-/// filter), but with the cr design ([`CubicRegressionBasis::design`]) and cr
+/// filter), but with the cr design ([`CubicRegressionBasis::partials`]) and cr
 /// roughness penalty ([`CubicRegressionBasis::penalty`], null space `{const,
 /// linear}`, dim 2) instead of the B-spline design + derivative penalty, and
 /// emits [`BasisMetadata::CubicRegression1D`]. The stored
@@ -803,7 +803,7 @@ pub(crate) fn build_cubic_regression_basis_1d(
     }
 
     let cr = CubicRegressionBasis::new(knots.clone())?;
-    let raw_design = cr.design(data);
+    let raw_design = cr.partials(data, 0);
     let penalties_raw = if realize_penalties {
         let s_bend_raw = cr.penalty();
 
@@ -2788,7 +2788,7 @@ pub(crate) fn cubic_regression_function_gram(
     let cr = CubicRegressionBasis::new(knots.clone())?;
     // A cubic-by-cubic product has degree six on each span, exactly integrated
     // by four Gauss–Legendre points.
-    piecewise_polynomial_function_gram(&knots.to_vec(), 4, &mut |pts| Ok(cr.design(pts)))
+    piecewise_polynomial_function_gram(&knots.to_vec(), 4, &mut |pts| Ok(cr.partials(pts, 0)))
 }
 
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.

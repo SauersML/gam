@@ -171,16 +171,6 @@ fn freeze_smooth_basis_from_metadata(
             };
         }
         (
-            SmoothBasisSpec::Sphere { spec: s, .. },
-            BasisMetadata::SphereHarmonics {
-                max_degree,
-                radians,
-            },
-        ) => {
-            s.max_degree = Some(*max_degree);
-            s.radians = *radians;
-        }
-        (
             SmoothBasisSpec::ConstantCurvature { spec: s, .. },
             BasisMetadata::ConstantCurvature {
                 centers,

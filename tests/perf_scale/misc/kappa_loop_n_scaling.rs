@@ -182,7 +182,7 @@ fn run_fit(n: usize, kappa_enabled: bool, aniso: bool) -> Result<FitTiming, Stri
 
     let t0 = Instant::now();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -195,7 +195,6 @@ fn run_fit(n: usize, kappa_enabled: bool, aniso: bool) -> Result<FitTiming, Stri
         kappa_options,
         wiggle: None,
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .map_err(|e| format!("{e:?}"))?;
     let dt = t0.elapsed().as_secs_f64();

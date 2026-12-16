@@ -95,7 +95,7 @@ refuses it, since a constant scale there is not a free parameter (#3879). The
 fitted precision channel enters only where the unit deviance depends on
 it — per-row `θ̂ᵢ` for the negative binomial, per-row `φ̂ᵢ` for beta — and
 not at all for the Gaussian (weighted residual sum of squares), gamma, or
-Tweedie forms. `summary().extras["log_likelihood"]` is the fully
+Tweedie forms. `summary().log_likelihood` is the fully
 normalized log-likelihood (`log_likelihood_normalization == "UserProvided"`),
 so `-2 * log_likelihood` and `deviance` differ by the saturated
 log-likelihood and the constants, exactly as they do for a standard fit.

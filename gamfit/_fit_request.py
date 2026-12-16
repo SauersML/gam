@@ -2,25 +2,23 @@
 
 :class:`FitOptions` declares the options once. :func:`fit_request` turns them
 into the JSON-ready document the Rust side parses (``FitRequestConfigDocument``
-in ``crates/gam-models``), which owns every default and every refusal that
+in ``crates/gam-models/src/fit_request.rs``), which owns every default and every refusal that
 depends on more than one option.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import Any, TypedDict
 
 from ._binding import rust_module
-from ._calibrated_slope import normalize_ctn_stage1
+from ._calibrated_slope import CtnStage1
+from .errors import FormulaError
 from ._model import Model
 from ._tables import normalize_table
-
-if TYPE_CHECKING:
-    from ._calibrated_slope import CtnStage1
 
 
 class ScalarFitOptions(TypedDict, total=False):
@@ -31,7 +29,7 @@ class ScalarFitOptions(TypedDict, total=False):
     offset: str | None
     weights: str | None
     transformation_normal: bool | None
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None
+    transformation_normal_stage1: Model | CtnStage1 | None
     survival_likelihood: str | None
     survival_time_anchor: float | None
     baseline_target: str | None
@@ -52,8 +50,6 @@ class ScalarFitOptions(TypedDict, total=False):
     noise_offset: str | None
     flexible_link: bool | None
     precision_hyperpriors: Any | None
-    latents: Mapping[str, Any] | None
-    penalties: Sequence[Any] | None
     smooths: Mapping[Any, Any] | None
     config: Mapping[str, Any] | None
 
@@ -64,20 +60,12 @@ class FitOptions(ScalarFitOptions, total=False):
     family: str
 
 
-# The options whose name in the document is not the option's own.
-_DOCUMENT_NAMES = {
-    "latents": "latent_coordinates",
-    "penalties": "analytic_penalties",
-    "smooths": "smooth_descriptors",
-}
 # The :func:`gamfit.fit` arguments that act outside the document.
 OUTSIDE_THE_REQUEST = (
     "warm_start_from",
     "fisher_rao_w",
     "response_geometry",
     "response_columns",
-    "response_coordinates",
-    "response_reference",
 )
 
 
@@ -99,21 +87,26 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
         if name == "transformation_normal_stage1":
             if isinstance(value, Model):
                 document["frozen_ctn"] = value.dumps().decode("utf-8")
+            elif isinstance(value, CtnStage1):
+                document["ctn_stage1"] = jsonable(value)
             else:
-                document["ctn_stage1"] = normalize_ctn_stage1(value).native_document()
+                raise TypeError(
+                    f"{name} takes a gamfit.CtnStage1 or a fitted Model, not a "
+                    f"{type(value).__name__}"
+                )
             continue
-        document[_DOCUMENT_NAMES.get(name, name)] = _ENCODERS.get(name, _as_given)(value)
+        document[name] = _ENCODERS.get(name, jsonable)(value)
     for name, value in (options.get("config") or {}).items():
         keyword = _KEYWORD_FOR.get(name)
         if keyword is not None:
-            raise ValueError(
+            raise FormulaError(
                 f"config[{name!r}] duplicates the {keyword}= keyword; pass the keyword instead"
             )
         document[name] = jsonable(value)
     return document
 
 
-def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, Any, str]:
+def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, str]:
     """The training table of one request, holding only the columns the fit reads."""
     return normalize_table(
         data,
@@ -121,8 +114,12 @@ def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any,
     )
 
 
-def _as_given(value: Any) -> Any:
-    return value
+def _column(option: str, name: Any) -> str:
+    if isinstance(name, str):
+        return name
+    raise TypeError(
+        f"{option} takes the name of a column of the table, not a {type(name).__name__}"
+    )
 
 
 def jsonable(value: Any) -> Any:
@@ -143,103 +140,47 @@ def jsonable(value: Any) -> Any:
     if arr.dtype.kind not in "biuf":
         raise TypeError(f"cannot write a {type(value).__name__} as JSON")
     if not np.all(np.isfinite(arr)):
-        raise ValueError("numbers in a fit request must be finite")
+        raise FormulaError("numbers in a fit request must be finite")
     return arr.tolist()
 
 
-def _expectile_levels(value: float | Sequence[float]) -> float | list[float]:
+def _expectile_levels(value: Any) -> float | list[float]:
     # One level, or a strictly increasing sequence fitted jointly.
-    return value if isinstance(value, (int, float)) else [float(tau) for tau in value]
+    import numpy as np
+
+    levels: float | list[float] = np.asarray(value, dtype=float).tolist()
+    return levels
 
 
-def _latent_documents(latents: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for name, latent in latents.items():
-        raw = {
-            "name": getattr(latent, "name", None) or str(name),
-            "n": int(latent.n),
-            "d": int(latent.d),
-            "init": jsonable(getattr(latent, "init", "pca")),
-            "manifold": jsonable(getattr(latent, "manifold", "auto")),
-            "retraction": jsonable(getattr(latent, "retraction", "euclidean")),
-            "aux_prior": jsonable(getattr(latent, "aux_prior", None)),
-            "dim_selection": bool(getattr(latent, "dim_selection", False)),
-        }
-        out[str(name)] = {k: v for k, v in raw.items() if v is not None}
-    return out
+def smooth_documents(smooths: Mapping[Any, Any]) -> list[dict[str, Any]]:
+    """``smooths={columns: smooth}`` as the engine reads it.
 
-
-def smooth_documents(smooths: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
-    """``smooths={symbol: descriptor}`` as the engine reads it.
-
-    A key is one column name (``"x"``) or a tuple of them (``("lat", "lon")``),
-    sent as one comma-joined string.
+    A key is one column name or a tuple of them.
     """
     from .smooth import Smooth
 
     if not isinstance(smooths, Mapping):
-        raise TypeError("smooths must be a mapping of formula symbol -> Smooth descriptor")
-    out: dict[str, dict[str, Any]] = {}
-    for raw_key, descriptor in smooths.items():
-        if isinstance(raw_key, (tuple, list)):
-            key = ",".join(str(v).strip() for v in raw_key)
-        else:
-            key = str(raw_key).strip()
-        if not key:
-            raise ValueError("smooths keys must be non-empty symbols")
-        if not isinstance(descriptor, Smooth):
+        raise TypeError("smooths must map the columns of a term to a smooth from gamfit.smooth")
+    out = []
+    for key, smooth in smooths.items():
+        if not isinstance(smooth, Smooth):
             raise TypeError(
-                f"smooths[{key!r}] must be a gamfit.smooth.Smooth descriptor "
-                "(Duchon, Matern, MeasureJet, Sphere, BSpline, TensorBSpline, Pca, "
-                f"PeriodicSplineCurve or Categorical), got {type(descriptor).__name__}"
+                f"smooths[{key!r}] is a {type(smooth).__name__}, not a smooth from gamfit.smooth"
             )
-        by = getattr(descriptor, "by", None)
-        if by is not None and not isinstance(by, str):
-            # A fit names its gating variable by column. Per-row arrays belong to
-            # the array functions in gamfit.basis, which have no table to name.
-            raise ValueError(
-                f"smooths[{key!r}]: by= must be the name of a table column, e.g. "
-                f"Duchon(..., by='g'); got {type(by).__name__}. Per-row by arrays are "
-                "supported only by the array functions in gamfit.basis."
-            )
-        document = dict(descriptor.to_rust_descriptor())
-        document.setdefault("vars", [v.strip() for v in key.split(",")])
-        out[key] = document
+        columns = [key] if isinstance(key, str) else list(key)
+        out.append({"columns": columns, "smooth": jsonable(smooth)})
     return out
 
 
-def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
-    """Analytic penalties as the engine reads them."""
-    from .penalties import Penalty
-
-    if isinstance(penalties, (str, bytes)) or not isinstance(penalties, Sequence):
-        raise TypeError("penalties must be a list of penalties from gamfit.penalties")
-    out: list[dict[str, Any]] = []
-    for index, penalty in enumerate(penalties):
-        if isinstance(penalty, Penalty):
-            out.extend(part.to_rust_descriptor() for part in penalty.parts)
-        elif isinstance(penalty, Mapping):
-            out.append(jsonable(penalty))
-        else:
-            # A smooth describes a formula term and has its own argument (#315).
-            raise TypeError(
-                f"penalties[{index}] is a {type(penalty).__name__}, not a penalty from "
-                "gamfit.penalties; a smooth goes into smooths={<symbol>: ...}"
-            )
-    return out
-
-
-_ENCODERS = {
+_ENCODERS: dict[str, Callable[[Any], Any]] = {
+    **{name: partial(_column, name) for name in ("offset", "weights", "noise_offset", "z_column")},
     "expectile_tau": _expectile_levels,
     "residual_columns": lambda names: [str(name) for name in names],
-    "latents": _latent_documents,
-    "penalties": penalty_documents,
     "smooths": smooth_documents,
 }
 # Every document field that has its own keyword, by the name `config` would use.
 _KEYWORD_FOR = {
     **{name: name for name in FitOptions.__annotations__ if name != "config"},
-    **{field: name for name, field in _DOCUMENT_NAMES.items()},
     **{name: name for name in OUTSIDE_THE_REQUEST},
     "ctn_stage1": "transformation_normal_stage1",
     "frozen_ctn": "transformation_normal_stage1",

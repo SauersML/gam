@@ -99,13 +99,8 @@ pub fn smooth_psd_clamp_slope(x: f64) -> f64 {
 
 /// SplitMix64: deterministic 64-bit hash / streaming RNG step.
 ///
-/// Canonical home for the implementation that previously lived as eight
-/// module-local copies (gpu/kernels/hutchpp, terms/analytic_penalties,
-/// solver/evidence, solver/reml/unified, inference/sample, inference/hmc,
-/// families/cubic_cell_kernel, families/marginal_slope_shared). All call
-/// sites used identical constants; this is the streaming form. For the
-/// pure-hash flavour (single `u64 -> u64` with no externally retained
-/// state) use [`splitmix64_hash`].
+/// This is the streaming form. For the pure hash (one `u64 -> u64`, with no state kept
+/// outside) use [`splitmix64_hash`].
 #[inline]
 pub const fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1485,20 +1480,6 @@ pub fn rank_certified_psd_pseudoinverse(
         rank,
         pseudoinverse,
     })
-}
-
-/// Solve a symmetric dense block system `H x = rhs` (single right-hand side)
-/// via the Cholesky-with-fallback factorization, returning the solution vector.
-/// `context` labels errors; `assembly` declares how `hessian` was built.
-pub fn solve_dense_block_system(
-    hessian: &Array2<f64>,
-    assembly: SymmetricAssembly,
-    rhs: &Array1<f64>,
-    context: &str,
-) -> Result<Array1<f64>, String> {
-    certified_symmetric_solve(hessian, assembly, rhs, context)
-        .map(CertifiedSymmetricSolution::into_solution)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

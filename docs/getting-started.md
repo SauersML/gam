@@ -45,9 +45,7 @@ print(gamfit.build_info())
 ```
 
 `build_info()` returns a dict. `available: True` means the Rust
-extension loaded. On `available: False`, inspect the `reason` field;
-`gamfit.explain_error(exc)` gives hints for exceptions raised by
-Rust-backed calls.
+extension loaded. On `available: False`, inspect the `reason` field.
 
 ## First model
 
@@ -152,7 +150,7 @@ Gaussian response, the scale `φ̂`, the REML/LAML score, the
 log-likelihood, conditional and corrected AIC, and the optimizer's
 convergence certificate. Every number is also a typed field
 (`summary.deviance_explained`, `summary.parametric_terms`,
-`summary.smooth_terms`, ...), and `summary.to_dict()` returns them all. A
+`summary.smooth_terms`, ...). A
 quantity that does not exist for a fit is `None` with its reason beside
 it: `reml_score` is `None` on an exactly-interpolating fit, whose
 restricted likelihood is unbounded — see [diagnostics.md](diagnostics.md).

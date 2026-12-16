@@ -27,7 +27,7 @@ model.predict(
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `data` | required | Table-like input matching the training schema. |
+| `data` | required | Table-like input with the predictor columns of the training table. The response may be absent or unknown. |
 | `interval` | `None` | Single uncertainty knob. `None` returns point predictions only; a float in `(0, 1)` (e.g. `0.95`) requests the full uncertainty decomposition at that pointwise coverage. `"conformal"` requests a distribution-free conformal band: with `training_data` the exact full-conformal set for an eligible Gaussian-identity fit, or with `calibration` the split-conformal band. On standard GLMs and the location-scale families this populates `linear_predictor_standard_error` (the posterior SD of η), `posterior_mean_standard_error` (the posterior SD of the response, `√Var[g⁻¹(η)]` from the same η integral as `posterior_mean`, never the delta method), and `posterior_mean_lower` / `posterior_mean_upper` (the inverse link of the η credible quantiles); the transformation-normal and Bernoulli marginal-slope classes retain their class-specific `std_error` / `mean_lower` / `mean_upper` names. On single-event survival models it populates `survival_lower`, `survival_upper`, `survival_se` and `eta_se`. On competing-risks survival it populates SE/lower/upper arrays for every cause-specific hazard, survival, cumulative hazard, CIF, overall survival, and eta surface. |
 | `conformal_level` | `0.9` | Marginal coverage for `interval="conformal"`. Ignored for numeric Wald intervals. |
 | `calibration` | `None` | Held-out labeled calibration table for the split-conformal band; `interval="conformal"` only. It must include the response column. |
@@ -35,7 +35,7 @@ model.predict(
 | `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Competing-risks predictions expose the resolved source as `covariance_source`; current cause-specific fits provide the full joint conditional covariance, so callers must request `"conditional"` until the fitter produces a smoothing correction. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
 | `observation_interval` | `False` | When `True` and `interval` is numeric, adds response-scale prediction interval columns for families with an observation variance. |
 | `return_type` | `None` | One of `"dict"`, `"numpy"`, `"pandas"`, `"polars"`, `"pyarrow"` for table-shaped outputs. Defaults to the input table kind, falling back to the training table kind. |
-| `id_column` | `None` | Name of a column in `data` whose stringified values are carried through into table outputs and `SurvivalPrediction`. |
+| `id_column` | `None` | Name of a column in `data` that comes first in table outputs, with its values as they are. A `SurvivalPrediction` has them in `row_ids`. |
 
 When the table target is `"dict"` (either explicitly or because no input /
 training table kind determines a richer container), the returned object is a
@@ -74,8 +74,7 @@ under a generic `linear_predictor` / `mean` pair (#2785).
 For all point-payload classes, passing `return_type=`, `id_column=`, or
 numeric `interval=` switches output to a table. Transformation-normal
 uses `"z"` as the value column; bernoulli marginal-slope uses `"mean"`
-for probabilities. Passing `id_column=` adds that stringified id column
-first.
+for probabilities. Passing `id_column=` adds that column first.
 
 ## Wald intervals
 
@@ -216,31 +215,28 @@ It may be any size and is independent of the training set. `covariance_mode`,
 `observation_interval`, `return_type`, and `id_column` behave as in
 `predict`.
 
-## Predicting from a numeric array
+## Predicting from a NumPy array
 
-For models fitted via `gamfit.fit_array(...)` (positional columns
-`x0, x1, ..., x{p-1}`), predict directly from a numeric feature matrix:
+A 2-D NumPy array has no column names. A model fitted on an array reads its
+columns as `x0, x1, ...`:
 
 ```python
 import numpy as np
 import gamfit
 
 rng = np.random.default_rng(0)
-X_train = rng.uniform(0, 1, (300, 2))
-y = np.sin(6 * X_train[:, 0]) + X_train[:, 1] ** 2 + rng.normal(0, 0.2, 300)
+X = rng.uniform(0, 1, (300, 2))
+y = np.sin(6 * X[:, 0]) + X[:, 1] ** 2 + rng.normal(0, 0.2, 300)
 X_test = rng.uniform(0, 1, (20, 2))
 
-model = gamfit.fit_array(X_train, y, "y ~ s(x0) + s(x1)")
-y_hat = model.predict_array(X_test)                    # 1-D ndarray of point predictions
-table = model.predict_array(X_test, interval=0.95)     # adds posterior-mean uncertainty columns
+model = gamfit.fit(np.column_stack([X, y]), "x2 ~ s(x0) + s(x1)")
+y_hat = model.predict(X_test)                    # 1-D array of point predictions
+table = model.predict(X_test, interval=0.95)     # structured array, one field per column
 ```
 
-`predict_array` accepts `interval`, `covariance_mode`, and
-`observation_interval` (same semantics as `predict`); it does not take
-`return_type` or `id_column`. It is rejected for models fitted from a named
-table — call `predict` with a `dict` / DataFrame there so columns match by
-name. The companion `model.design_matrix_array(X)` returns the same typed
-[`AffineDesign`](#fitted-affine-design) contract as `design_matrix`.
+A model fitted on a named table takes the columns of an array as its predictors,
+in the order of the training table, and refuses an array of another width.
+`design_matrix` and the other methods that take rows read arrays the same way.
 
 ## Carrying an identifier column
 
@@ -264,8 +260,8 @@ preds = model.predict(
 #          "mean_plugin": [...], "posterior_mean": [...]}
 ```
 
-The id column is not used by the model. Values are copied through after
-the same string conversion used for table normalization.
+The id column is not used by the model, and its values come back as they
+are: integers, dates and strings join the table they came from.
 
 ## SurvivalPrediction
 
@@ -310,7 +306,7 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 | `survival_lower`, `survival_upper` | `numpy.ndarray \| None` | Central posterior interval of `S(t)` at the coverage given by `interval=`. |
 | `survival_se`, `eta_se` | `numpy.ndarray \| None` | Posterior standard deviation of `S(t)` and of the linear predictor. Set with `interval=`. |
 | `covariance_source` | `str \| None` | The covariance behind the interval: `"conditional"` or `"smoothing-corrected"`. |
-| `id_column`, `row_ids` | `str \| None`, `Sequence[str] \| None` | Set when `id_column=` was passed to `predict`. |
+| `id_column`, `row_ids` | `str \| None`, `Sequence \| None` | Set when `id_column=` was passed to `predict`. |
 
 ### Methods
 
@@ -325,63 +321,8 @@ pred.survival_se_at(times)         # SE of S(t), or None without interval=
 `times` is a number or any array of numbers. `S(t)` is 1 for `t <= 0` and 0 at
 infinity; NaN and an empty input are refused.
 
-### Chunked iteration
-
-To work through a large result without holding the full matrix, iterate over
-its tiles:
-
-```python
-import numpy as np
-import pandas as pd
-import gamfit
-
-rng = np.random.default_rng(0)
-n = 400
-age, bmi = rng.uniform(40, 75, n), rng.normal(27, 4, n)
-t = rng.exponential(1 / np.exp(-3 + 0.04 * (age - 55) + 0.05 * (bmi - 27)))
-c = rng.exponential(20, n)
-train_df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c) + 0.1,
-                         "event": (t < c).astype(float), "age": age, "bmi": bmi})
-test_df = train_df.head(20)
-blocks = []
-process = blocks.append
-
-pred = gamfit.fit(train_df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-for row_slice, time_slice, block in pred.survival_at_chunks(
-    times=[1, 5, 10, 20, 50, 100],
-    people_chunk=50_000,
-    time_grid_chunk=64,
-):
-    process(block)  # shape (len(row_slice), len(time_slice))
-```
-
-`hazard_at_chunks` and `cumulative_hazard_at_chunks` are equivalent
-generators for the matching surfaces.
-
-### Stream to CSV
-
-```python
-import numpy as np
-import pandas as pd
-import gamfit
-
-rng = np.random.default_rng(0)
-n = 400
-age, bmi = rng.uniform(40, 75, n), rng.normal(27, 4, n)
-t = rng.exponential(1 / np.exp(-3 + 0.04 * (age - 55) + 0.05 * (bmi - 27)))
-c = rng.exponential(20, n)
-train_df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c) + 0.1,
-                         "event": (t < c).astype(float), "age": age, "bmi": bmi})
-test_df = train_df.head(20)
-
-pred = gamfit.fit(train_df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20])
-```
-
-Writes one row per `(prediction_row, time)` pair. Columns are
-`row, time, survival` when no id column is set, or
-`row, <id_column>, time, survival` when `id_column=` was passed to
-`predict`. The destination is truncated if it exists.
+The curves are plain arrays:
+`pd.DataFrame(pred.survival_at(times), columns=times).to_csv(path)` writes them.
 
 ### Survival uncertainty
 
@@ -492,9 +433,8 @@ disease_cif = cif.cif[0]              # (n_rows, 4)
 joint_survival = cif.overall_survival # (n_rows, 4)
 ```
 
-`cif.cif` is an endpoint-ordered sequence of `(n_rows, n_times)` arrays.
-Endpoint names are taken from the mapping keys, or supplied via
-`endpoint_names=` when passing a sequence.
+`cif.cif` has shape `(n_endpoints, n_rows, n_times)`, in the order of
+`cif.endpoint_names`, the keys of the mapping.
 
 ## Fitted affine design
 
@@ -516,16 +456,13 @@ affine = model.design_matrix(test_df)
 fitted_eta = affine.offset + affine.matrix @ affine.coefficients
 ```
 
-The object has ten explicit fields:
+The object has seven fields:
 
 - `offset`: one value per row;
 - `matrix`: the materialised design in the named coefficient frame. It is also
   `d eta / d coefficients`, the operator to use with the covariances below;
-- `eta_gradient`: the same array object as `matrix`;
 - `coefficients`: the exact fitted vector multiplied by `matrix`;
 - `coefficient_frame`: `"full"` or `"link_wiggle_joint"`;
-- `coefficient_start` / `coefficient_stop`: the represented half-open slice in
-  that frame (`coefficient_slice` exposes the corresponding Python `slice`).
 - `covariance_conditional`: conditional Bayesian coefficient covariance `Vb`,
   or `None` when the fit did not produce it;
 - `covariance_smoothing_corrected`: smoothing-parameter-corrected Bayesian

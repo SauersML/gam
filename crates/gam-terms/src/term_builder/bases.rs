@@ -106,6 +106,9 @@ pub(crate) fn build_smooth_basis(
 ) -> Result<SmoothBasisSpec, String> {
     crate::removed_spellings::reject_removed_smooth_spellings("s", options)?;
     let smooth = Smooth { kind, vars, cols, options, ds, default_size };
+    if let Some(centers) = options.get("centers").filter(|raw| option_list(raw).is_some()) {
+        return smooth.with_centers_at(parse_number_rows("centers", centers)?, notes);
+    }
     let basis = smooth_basis_name(kind, cols.len(), options);
     smooth.refuse_constant_coordinates(basis == "sphere")?;
     match basis.as_str() {
@@ -122,6 +125,11 @@ pub(crate) fn build_smooth_basis(
         "matern" => smooth.matern(),
         "duchon" => smooth.duchon(),
         "pca" => smooth.pca(),
+        "auto" => Err(TermBuilderError::incompatible_config(
+            "bs=auto is the term that select_topology fills with each candidate; a fit needs a \
+             smooth type",
+        )
+        .to_string()),
         other => Err(TermBuilderError::unsupported_feature(format!(
             "unsupported smooth type '{other}'; bs= takes ps, cr, cyclic, tps, matern, duchon, \
              sphere, curv, mjs, pca, fs, sz or re"
@@ -658,6 +666,49 @@ impl Smooth<'_> {
         .to_string())
     }
 
+    /// The smooth with these centers. It is the one with as many centers of its own, which
+    /// they then replace.
+    fn with_centers_at(
+        &self,
+        centers: Array2<f64>,
+        notes: &mut dyn FitNoteSink,
+    ) -> Result<SmoothBasisSpec, String> {
+        if centers.ncols() != self.dim() {
+            return Err(TermBuilderError::invalid_option(format!(
+                "centers= has {} coordinates per center, but the smooth of {} has {}",
+                centers.ncols(),
+                self.names(),
+                self.dim()
+            ))
+            .to_string());
+        }
+        let mut counted = self.options.clone();
+        counted.insert("centers".to_string(), centers.nrows().to_string());
+        let Smooth { kind, vars, cols, ds, default_size, .. } = *self;
+        let mut basis = build_smooth_basis(kind, vars, cols, &counted, ds, default_size, notes)?;
+        let strategy = match &mut basis {
+            SmoothBasisSpec::ThinPlate { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::ConstantCurvature { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::MeasureJet { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Matern { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Sphere { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Duchon { spec, .. } => match &mut spec.center_strategy {
+                CenterStrategy::DuchonSpectral { knots, .. } => knots.as_mut(),
+                strategy => strategy,
+            },
+            // The other smooths have refused `centers=` by now.
+            _ => {
+                return Err(TermBuilderError::invalid_option(format!(
+                    "the smooth of {} has no centers",
+                    self.names()
+                ))
+                .to_string());
+            }
+        };
+        *strategy = CenterStrategy::UserProvided(centers);
+        Ok(basis)
+    }
+
     /// The generic number of centers of a smooth of this many variables.
     fn default_centers(&self) -> usize {
         default_num_centers(self.default_size.rows, self.dim())
@@ -904,7 +955,10 @@ impl Smooth<'_> {
             self.default_centers(),
             self.univariate_floor(),
         );
-        let nu = parse_matern_nu(options.get("nu").map_or("5/2", String::as_str))?;
+        let nu = match options.get("nu") {
+            Some(nu) => parse_matern_nu(nu)?,
+            None => DEFAULT_MATERN_NU,
+        };
         if matches!(nu, MaternNu::Half) && self.dim() >= 2 {
             return Err(TermBuilderError::unsupported_feature(format!(
                 "matern() with nu=1/2 is not supported for d>=2 (got {} variables): the Laplacian \

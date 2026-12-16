@@ -1,24 +1,19 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MULTINOMIAL_MODEL_CLASS, MultinomialFitRequest, MultinomialModelEnvelope,
-    MultinomialSavedModel, MultinomialSpreadDecline, fit_penalized_multinomial_formula,
+    MultinomialFitRequest, MultinomialSavedModel, MultinomialSpreadDecline,
+    SAVED_MULTINOMIAL_KIND, fit_penalized_multinomial_formula,
     predict_multinomial_formula, predict_multinomial_formula_with_se,
 };
+use gam_problem::saved_model::{saved_model_header, write_saved_model};
 
-/// Peek a model file's JSON discriminator to detect a persisted multinomial
-/// envelope before committing to a full `SavedModel` deserialize. Returns
-/// `false` for a standard `SavedModel` file (no matching discriminator) and for
-/// an unreadable / non-JSON file — in the latter case the caller's own
-/// `SavedModel::load_from_path` surfaces the real error.
+/// Whether the file at `path` holds a multinomial model, read from the header of the document. A
+/// file that cannot be read answers `false`: the caller's own load reports the error.
 pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    value.get("model_class").and_then(|v| v.as_str()) == Some(MULTINOMIAL_MODEL_CLASS)
+    std::fs::read(path).is_ok_and(|bytes| {
+        saved_model_header(&bytes)
+            .is_ok_and(|header| header.kind.as_deref() == Some(SAVED_MULTINOMIAL_KIND))
+    })
 }
 
 /// Reject a multinomial model at the entry of a post-fit command that has no
@@ -39,26 +34,13 @@ pub(crate) fn reject_multinomial_model(path: &Path, command: &str) -> Result<(),
 fn load_multinomial_model(path: &Path) -> Result<MultinomialSavedModel, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed to read multinomial model '{}': {e}", path.display()))?;
-    let envelope = MultinomialModelEnvelope::from_json_bytes(&bytes).map_err(|e| {
-        format!(
-            "failed to parse multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
-    Ok(envelope.saved)
+    MultinomialSavedModel::from_saved_bytes(&bytes)
+        .map_err(|e| format!("failed to parse multinomial model '{}': {e}", path.display()))
 }
 
-fn write_multinomial_model(path: &Path, saved: MultinomialSavedModel) -> Result<(), String> {
-    let bytes = MultinomialModelEnvelope::new(saved)
-        .map_err(|e| e.to_string())?
-        .to_json_bytes()
-        .map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| {
-        format!(
-            "failed to write multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
+fn write_multinomial_model(path: &Path, saved: &MultinomialSavedModel) -> Result<(), String> {
+    let bytes = saved.to_saved_bytes().map_err(|e| e.to_string())?;
+    write_saved_model(path, &bytes).map_err(|e| e.to_string())?;
     cli_out!("saved model: {}", path.display());
     Ok(())
 }
@@ -157,7 +139,7 @@ pub(crate) fn run_fit_multinomial(
     // along in the projected dataset for the driver to resolve it by name.
     requested_columns.extend(fit_config.weight_column.iter().cloned());
     // Force the categorical response to a factor encoding. An untyped CSV cannot
-    // carry the typed-frame categorical sentinel the Python path uses, so this
+    // declare a column's type as a data frame does, so this
     // is exactly the `response_is_categorical` role the dataset loader already
     // plumbs (`load_fit_dataset_with_roles`).
     let ds = load_fit_dataset_with_roles(&args.data, &requested_columns, parsed, true)?;
@@ -177,7 +159,7 @@ pub(crate) fn run_fit_multinomial(
     );
 
     print_multinomial_fit_summary(&saved);
-    write_multinomial_model(out, saved)
+    write_multinomial_model(out, &saved)
 }
 
 /// Predict per-class softmax probabilities for a persisted multinomial model.

@@ -69,9 +69,9 @@ pub fn canonical_standard_fit_options(
         // (`skip_rho_posterior_inference: false`).
         skip_rho_posterior_inference: true,
         // The count for the loops that still take one: the negative-binomial
-        // alternation, the expectile LAWS iterations, the bounded-effect
-        // custom-family search and the latent-coordinate joint search. Each
-        // refuses with a typed error when it runs out without its certificate.
+        // alternation, the expectile LAWS iterations and the bounded-effect
+        // custom-family search. Each refuses with a typed error when it runs out
+        // without its certificate.
         // The standard REML/LAML search takes no count (#2817).
         max_iter: 200,
         // Outer REML/LAML smoothing-selection tolerance. `1e-10` (effective
@@ -1862,7 +1862,6 @@ fn exact_gaussian_boundary(
         || !request.spec.random_effect_terms.is_empty()
         || request.options.linear_constraints.is_some()
         || request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.penalty_block_gamma_priors.is_empty()
         || request.spec.linear_terms.iter().any(|term| {
             !matches!(
@@ -2988,13 +2987,12 @@ fn fit_materialized_once_with_notes(
     // is a refcount bump too).
     let standard_covariate_frame = match &mat.request {
         FitRequest::Standard(request) => Some(BasisAdequacyInputs {
-            frame: request.data.clone(),
+            frame: request.data,
             y: request.y.clone(),
             prior_weights: request.weights.clone(),
             canonical_family: crate::fit_orchestration::drivers::basis_adequacy_canonical_family(
                 &request.family,
                 request.wiggle.is_some(),
-                request.latent_coord.is_some(),
             ),
         }),
         _ => None,
@@ -3095,7 +3093,7 @@ fn fit_materialized_once_with_notes(
 /// What [`attach_basis_adequacy`] needs from the standard request, kept across
 /// the `fit_model` move.
 struct BasisAdequacyInputs<'a> {
-    frame: StandardFitData<'a>,
+    frame: ArrayView2<'a, f64>,
     y: std::sync::Arc<ndarray::Array1<f64>>,
     prior_weights: std::sync::Arc<ndarray::Array1<f64>>,
     canonical_family: Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily>,
@@ -3544,7 +3542,6 @@ fn fit_expectile_laws(
         kappa_options,
         wiggle,
         penalty_block_gamma_priors,
-        latent_coord,
     } = base_request;
     // The materializer already resolved the inner family to Gaussian-identity
     // from `gaussian_config`; assert it so a future materializer change that
@@ -3559,11 +3556,9 @@ fn fit_expectile_laws(
         });
     }
 
-    if wiggle.is_some() || latent_coord.is_some() {
+    if wiggle.is_some() {
         return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support flexible-link wiggle or latent \
-                     coordinates"
-                .to_string(),
+            reason: "expectile regression does not support flexible-link wiggle".to_string(),
         });
     }
 
@@ -3618,7 +3613,6 @@ fn fit_expectile_laws(
             kappa_options: kappa_options.clone(),
             wiggle: None,
             penalty_block_gamma_priors: penalty_block_gamma_priors.clone(),
-            latent_coord: None,
         };
         let result = fit_standard_model(request).map_err(WorkflowError::from)?;
         // Training-scale fitted mean μ = X·β (identity link, zero-checked
@@ -4017,8 +4011,8 @@ fn publish_expectile_sandwich_covariance(
 /// Returns `Some` only when ALL of the following hold; everything else falls
 /// through to the dense path:
 /// - family is Gaussian + identity link;
-/// - no link wiggle, no latent coordinates, no penalty hyperpriors, no
-///   linear/box constraints, no Firth, no externally injected null-space dims;
+/// - no link wiggle, no penalty hyperpriors, no linear/box constraints, no Firth,
+///   no externally injected null-space dims;
 /// - the term collection is exactly one smooth term — no linear terms, no
 ///   random effects, no by-variables / factor interactions;
 /// - that smooth is a plain 1-D B-spline whose penalty order is compatible
@@ -4060,7 +4054,6 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
         return None;
     }
     if request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.penalty_block_gamma_priors.is_empty()
     {
         return None;
@@ -4265,7 +4258,6 @@ pub fn residual_cascade_structural_signature(
         return None;
     }
     if request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.penalty_block_gamma_priors.is_empty()
     {
         return None;
@@ -4416,16 +4408,11 @@ pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> boo
         == Some("transformation-normal")
 }
 
-/// Refuse `firth=true` on a route whose fit reads no Firth setting.
-///
-/// Only the standard route passes `config.firth` to the solver; the survival,
-/// transformation-normal and location-scale fits run with Firth off. The CLI
-/// refused `--firth` on those routes itself, so `gamfit.fit(..., firth=True)`
-/// and a Rust caller got a fit without Firth instead of the refusal.
-fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
+/// Refuse `firth`, which only the standard fit reads.
+fn refuse_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
     if config.firth {
         return Err(WorkflowError::InvalidConfig {
-            reason: format!("firth is not supported for {model}; that fit reads no Firth setting"),
+            reason: format!("firth is not supported for {model}; that fit does not read it"),
         });
     }
     Ok(())
@@ -4472,6 +4459,7 @@ fn materialize_impl<'a>(
     let config = &config;
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
+    check_smooths(&parsed, config)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
     let col_map = data.column_map();
     let family_transformation_normal =
@@ -4498,7 +4486,7 @@ fn materialize_impl<'a>(
                 conflict: TransformationNormalConflict::SurvIntervalResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_firth(effective_config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
         // `log[S(L) − S(R)]` interval contribution. Route the left boundary `L`
@@ -4523,7 +4511,7 @@ fn materialize_impl<'a>(
                 conflict: TransformationNormalConflict::SurvResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_firth(effective_config, "survival models")?;
         if !effective_config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
                 reason: "residual_columns is a Bernoulli marginal-slope block (gam#2924); the \
@@ -4576,7 +4564,7 @@ fn materialize_impl<'a>(
                     conflict: TransformationNormalConflict::NoiseFormula,
                 });
             }
-            refuse_unread_firth(effective_config, "the transformation-normal family")?;
+            refuse_firth(effective_config, "the transformation-normal family")?;
             // The transformation-normal fit has its own likelihood and reads no
             // other family, so `transformation_normal=true` beside another family
             // is a conflict, not a family to drop.
@@ -4592,9 +4580,10 @@ fn materialize_impl<'a>(
             }
             materialize_transformation_normal(&parsed, data, &col_map, effective_config)
         } else if requests_bernoulli_marginal_slope(effective_config) {
+            refuse_firth(effective_config, "marginal-slope fits")?;
             materialize_bernoulli_marginal_slope(&parsed, data, &col_map, effective_config)
         } else if effective_config.noise_formula.is_some() {
-            refuse_unread_firth(effective_config, "noise_formula location-scale fits")?;
+            refuse_firth(effective_config, "noise_formula location-scale fits")?;
             materialize_location_scale(&parsed, data, &col_map, effective_config)
         } else {
             materialize_standard(&parsed, data, &col_map, effective_config)

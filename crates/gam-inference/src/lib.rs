@@ -2,7 +2,6 @@ pub use gam_data as data;
 pub use gam_solve::inference::alo;
 pub mod certificate_impls;
 pub mod certificates;
-pub mod coefficient_layout;
 pub mod debiased_functional;
 pub use gam_problem::diagnostics;
 pub use gam_problem::dispersion_cov;
@@ -19,8 +18,8 @@ pub mod gpu_polya_gamma;
 pub mod polya_gamma;
 pub mod posterior;
 pub use gam_models::inference::{
-    ctn, full_conformal, full_conformal_glm, generative, model, model_extension,
-    model_payload_builders, predict_io,
+    ctn, formula_validation, full_conformal, full_conformal_glm, generative, model,
+    model_extension, model_payload_builders, predict_io,
 };
 pub use gam_terms::inference::formula_dsl;
 pub mod probability;
@@ -33,4 +32,6 @@ pub mod row_metric;
 pub mod sample;
 pub mod shared_precision;
 pub mod skovgaard;
+pub mod term_reports;
+pub mod training_request;
 pub mod truncated_gaussian;

@@ -39,7 +39,7 @@ def _two_groups(family: str, n: int, seed: int, difference: bool) -> dict[str, A
     return {"x": x, "g": g, "y": y}
 
 
-def _rows(model: Any, *, level: float = 0.95, simultaneous: bool = True) -> list[dict[str, Any]]:
+def _rows(model: Any, *, level: float = 0.95, simultaneous: bool = True) -> dict[str, list[Any]]:
     return model.difference_smooth(
         view="x",
         group="g",
@@ -47,12 +47,11 @@ def _rows(model: Any, *, level: float = 0.95, simultaneous: bool = True) -> list
         n=GRID,
         level=level,
         simultaneous=simultaneous,
-        return_type="list",
     )
 
 
-def _column(rows: list[dict[str, Any]], key: str) -> np.ndarray:
-    return np.array([row[key] for row in rows], dtype=float)
+def _column(rows: dict[str, list[Any]], key: str) -> np.ndarray:
+    return np.array(rows[key], dtype=float)
 
 
 @pytest.mark.parametrize(
@@ -80,8 +79,8 @@ def test_band_is_priced_from_the_published_covariance(
     published = np.asarray(design_b.covariance_conditional if corrected is None else corrected)
 
     expected_kind = "conditional" if corrected is None else "smoothing-corrected"
-    assert {row["covariance_kind"] for row in rows} == {expected_kind}
-    assert {row["covariance_corrected"] for row in rows} == {corrected is not None}
+    assert set(rows["covariance_kind"]) == {expected_kind}
+    assert set(rows["covariance_corrected"]) == {corrected is not None}
     contrast = np.asarray(design_b.matrix) - np.asarray(design_a.matrix)
     expected_se = np.sqrt(np.einsum("ij,jk,ik->i", contrast, published, contrast))
     np.testing.assert_allclose(_column(rows, "se"), expected_se, rtol=1e-9, atol=1e-12)

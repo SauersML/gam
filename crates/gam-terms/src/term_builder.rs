@@ -40,6 +40,9 @@ pub(crate) const DEFAULT_BSPLINE_DEGREE: usize = 3;
 /// The derivative a roughness penalty takes when the formula gives none.
 pub(crate) const DEFAULT_PENALTY_ORDER: usize = 2;
 
+/// The smoothness of a Matérn smooth without a `nu=`.
+pub(crate) const DEFAULT_MATERN_NU: MaternNu = MaternNu::FiveHalves;
+
 // ---------------------------------------------------------------------------
 // Typed errors
 // ---------------------------------------------------------------------------
@@ -2235,7 +2238,7 @@ fn quantile_bspline_knotspec(
 
 /// The smoothness of a Matern kernel, as a fraction or a decimal: one of the
 /// half-integers with a closed-form kernel, all of which `f64` represents exactly.
-fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
+pub(crate) fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
     let number = |text: &str| text.trim().parse::<f64>();
     let value = match raw.split_once('/') {
         Some((numerator, denominator)) => {

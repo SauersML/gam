@@ -208,7 +208,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         .collect::<Vec<_>>();
     // Force `group(g)` / `factor(g)` grouping columns to a factor
     // encoding even when their labels are numeric. An untyped CSV cannot carry
-    // the typed-frame categorical sentinel the Python path uses, so without this
+    // a column's type as a data frame does, so without this
     // a numeric-coded grouping column would be demoted to a single continuous
     // ramp — a strictly lower-capacity design than `gamfit.fit` builds for the
     // same data. Bare `+ x` and `s(x)` stay value-inferred, so a continuous

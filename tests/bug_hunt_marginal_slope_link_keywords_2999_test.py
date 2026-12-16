@@ -52,7 +52,7 @@ def _predictions(model) -> np.ndarray:
 
 @pytest.mark.parametrize("link", ["logit", "cloglog", "sas", "cauchit", "flexible(logit)"])
 def test_a_non_probit_link_keyword_is_refused_by_name(link: str) -> None:
-    with pytest.raises(gamfit.errors.InvalidConfigurationError, match=re.escape(f"the link argument names '{link}'")):
+    with pytest.raises(gamfit.errors.FormulaError, match=re.escape(f"the link argument names '{link}'")):
         _fit("y ~ s(x, k=5)", link=link)
 
 
@@ -66,7 +66,8 @@ def test_a_flexible_link_keyword_fits_the_formula_linkwiggle(extra: dict) -> Non
     keyword = _fit("y ~ s(x, k=5)", **extra)
     formula = _fit("y ~ s(x, k=5) + linkwiggle()")
     plain = _fit("y ~ s(x, k=5)")
-    assert keyword._coefficient_state() == formula._coefficient_state()
+    assert np.array_equal(keyword.coefficients, formula.coefficients)
+    assert np.array_equal(keyword.summary().covariance, formula.summary().covariance)
     assert np.array_equal(_predictions(keyword), _predictions(formula))
     assert not np.array_equal(_predictions(keyword), _predictions(plain)), (
         "the flexible link must change the fit, not be dropped"
@@ -84,7 +85,7 @@ def test_survival_marginal_slope_refuses_a_non_probit_link_keyword() -> None:
         "bmi": rng.normal(0.0, 1.0, n),
         "prs_z": rng.normal(0.0, 1.0, n),
     }
-    with pytest.raises(gamfit.errors.InvalidConfigurationError, match=re.escape("the link argument names 'logit'")):
+    with pytest.raises(gamfit.errors.FormulaError, match=re.escape("the link argument names 'logit'")):
         gamfit.fit(
             data,
             "Surv(entry, exit, event) ~ bmi",

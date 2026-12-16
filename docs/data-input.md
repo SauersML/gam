@@ -1,8 +1,7 @@
 # Data input formats
 
 `gamfit.fit()` and `Model.predict()` accept several rectangular Python
-inputs. The Python layer normalises the input to `(headers, rows)`
-before crossing the Rust FFI boundary.
+inputs. Each column crosses to the engine once, as numbers or as labels.
 
 ## Supported input types
 
@@ -128,11 +127,11 @@ table["posterior_mean_lower"]
 model.predict(test_df, return_type="pandas")
 ```
 
-A positional NumPy array passed to `predict` for a model fitted on a named
-table binds to the model's predictor columns in training-table order when its
-width equals their count; any other width raises
+A NumPy array or a list of rows passed to `predict` has no column names. A model
+fitted on a named table binds it to its predictor columns in training-table order
+when its width equals their count; any other width raises
 `gamfit.errors.SchemaMismatchError` naming the expected columns. A model fitted
-on an array keeps reading its columns as `x0`, `x1`, ….
+on an array or a list of rows reads the columns as `x0`, `x1`, ….
 
 ## Array-returning model classes
 
@@ -192,4 +191,4 @@ preds = model.predict(
 # preds = {"patient_id": ["P001", "P002"], "linear_predictor": [...], "mean": [...]}
 ```
 
-The id column is excluded from the model and may hold numbers or strings.
+The id column is not part of the model and comes back as it is.

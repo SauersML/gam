@@ -1,6 +1,6 @@
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
-use gam::terms::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, OneDimensionalBoundary, PeriodicBSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
+use gam::terms::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, OneDimensionalBoundary, PeriodicBSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_derivative_nd};
 use gam::terms::smooth::{
     SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec, build_term_collection_design,
 };
@@ -12,11 +12,12 @@ fn periodic_derivative_dense(
     spec: &PeriodicBSplineBasisSpec,
 ) -> Array2<f64> {
     let t = u.to_owned().insert_axis(Axis(1));
-    periodic_bspline_first_derivative_nd(
+    periodic_bspline_derivative_nd(
         t.view(),
         (spec.origin, spec.origin + spec.period),
         spec.degree,
         spec.num_basis,
+        1,
     )
     .unwrap()
     .index_axis(Axis(2), 0)

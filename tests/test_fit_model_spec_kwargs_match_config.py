@@ -8,8 +8,7 @@ to use. This test pins three properties:
 
 1. Each dedicated keyword sets its request key, and unset keywords emit no key.
 2. Every ``config`` spelling of a keyword is refused, including the Rust request
-   names of ``latents`` / ``penalties`` / ``smooths`` / ``transformation_normal_stage1``
-   and the response-geometry keywords.
+   names of ``transformation_normal_stage1`` and the response-geometry keywords.
 3. A ``config`` key with no dedicated keyword passes through unchanged.
 """
 
@@ -57,9 +56,7 @@ def test_expectile_level_sequence_rides_the_request_as_a_list() -> None:
         ("family", "family"),
         ("offset", "offset"),
         ("weights", "weights"),
-        ("latent_coordinates", "latents"),
-        ("analytic_penalties", "penalties"),
-        ("smooth_descriptors", "smooths"),
+        ("smooths", "smooths"),
         ("ctn_stage1", "transformation_normal_stage1"),
         ("response_geometry", "response_geometry"),
     ],
@@ -84,16 +81,18 @@ def test_fit_lists_every_request_option_once() -> None:
     assert sorted(keywords) == sorted([*FitOptions.__annotations__, *OUTSIDE_THE_REQUEST])
 
 
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda **options: gamfit.validate_formula({"x": [0.0], "y": [0.0]}, "y ~ x", **options),
-        lambda **options: gamfit.fit_array([[0.0]], [0.0], "y ~ x0", **options),
-    ],
-)
-def test_an_unknown_option_is_refused_by_name(call: typing.Any) -> None:
+def test_the_score_recipe_takes_folds_from_one_place() -> None:
+    data = {"y": [0.0, 1.0] * 4, "z": [0.1 * i for i in range(8)], "fold": [0, 1] * 4}
+    recipe = gamfit.CtnStage1("z", "1", fold_column="fold", folds=2)
+    with pytest.raises(ValueError, match="folds and seed .* fold_column"):
+        gamfit.fit(data, "y ~ 1", slope_formula="1", transformation_normal_stage1=recipe)
+    with pytest.raises(TypeError, match=r"takes a gamfit\.CtnStage1 or a fitted Model, not a dict"):
+        _payload(transformation_normal_stage1={"response": "z", "covariates": "1"})
+
+
+def test_an_unknown_option_is_refused_by_name() -> None:
     with pytest.raises(TypeError, match=r"unexpected keyword argument 'wieghts'"):
-        call(wieghts="w")
+        gamfit.validate_formula({"x": [0.0], "y": [0.0]}, "y ~ x", wieghts="w")
 
 
 def test_fit_takes_no_on_disk_warm_start_root() -> None:

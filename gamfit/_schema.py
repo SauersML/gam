@@ -2,110 +2,46 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
-from typing import Any
+
+from .errors import SchemaMismatchError
 
 
 @dataclass(frozen=True, slots=True)
 class SchemaIssue:
-    """A single schema-validation problem detected against the training schema.
+    """One reason why a model cannot predict from a table.
 
-    Key fields:
-
-    - ``kind``: short tag describing the issue category (e.g. ``"missing"``,
-      ``"type_mismatch"``).
-    - ``message``: human-readable explanation.
-    - ``column``: name of the offending column, when applicable.
-
-    Examples
-    --------
-    >>> SchemaIssue(kind="missing", message="column 'age' is missing", column="age")
-    SchemaIssue(kind='missing', message="column 'age' is missing", column='age')
+    ``kind`` is ``"missing_column"``, ``"non_finite"``, ``"missing_level"``, ``"unseen_level"``
+    or ``"schema_mismatch"``: the column holds another type than in the training table.
+    ``message`` says it in words, with the first row that has the problem.
     """
 
     kind: str
     message: str
-    column: str | None = None
+    column: str
 
 
 @dataclass(frozen=True, slots=True)
 class SchemaCheck:
-    """Result of comparing serving data against a fitted model's training schema.
+    """What :meth:`Model.check` found. It is true when nothing keeps the model from predicting.
 
-    Returned by :meth:`Model.check`. Truthy when the check passes
-    (``ok=True`` with no issues); rendered as an HTML table in notebooks.
-
-    Key fields:
-
-    - ``ok``: ``True`` when the data matches the training schema.
-    - ``issues``: tuple of :class:`SchemaIssue` records describing each
-      detected problem (empty when ``ok`` is ``True``).
-
-    Examples
-    --------
-    >>> check = model.check(serving_df)
+    >>> check = model.check(rows)
     >>> if not check:
     ...     check.raise_for_error()
     """
 
-    ok: bool
     issues: tuple[SchemaIssue, ...]
 
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "SchemaCheck":
-        """Build a :class:`SchemaCheck` from a raw payload dictionary.
-
-        Parameters
-        ----------
-        payload : dict
-            Mapping with keys ``ok`` (bool) and ``issues`` (list of dicts with
-            ``kind``, ``message``, and optional ``column``).
-
-        Returns
-        -------
-        SchemaCheck
-            Parsed schema-check result.
-
-        Examples
-        --------
-        >>> SchemaCheck.from_dict({"ok": True, "issues": []}).ok
-        True
-        """
-        issues = tuple(
-            SchemaIssue(
-                kind=str(entry.get("kind", "issue")),
-                message=str(entry.get("message", "")),
-                column=None if entry.get("column") is None else str(entry.get("column")),
-            )
-            for entry in payload.get("issues", [])
-        )
-        return cls(ok=bool(payload.get("ok", not issues)), issues=issues)
+    @property
+    def ok(self) -> bool:
+        return not self.issues
 
     def __bool__(self) -> bool:
         return self.ok
 
-    def __repr__(self) -> str:
-        return f"SchemaCheck(ok={self.ok}, issues={len(self.issues)})"
-
     def raise_for_error(self) -> None:
-        """Raise :class:`ValueError` if the schema check failed.
-
-        Concatenates every issue message into a single ``ValueError``. A no-op
-        when :attr:`ok` is ``True``.
-
-        Raises
-        ------
-        ValueError
-            If at least one :class:`SchemaIssue` is recorded.
-
-        Examples
-        --------
-        >>> check = model.check(serving_df)
-        >>> check.raise_for_error()  # raises ValueError on mismatch
-        """
-        if self.ok:
-            return
-        messages = "; ".join(issue.message for issue in self.issues)
-        raise ValueError(messages)
+        """Raise a :class:`~gamfit.errors.SchemaMismatchError` with every message, if any."""
+        if self.issues:
+            raise SchemaMismatchError("; ".join(issue.message for issue in self.issues))
 
     def _repr_html_(self) -> str:
         if not self.issues:
@@ -116,7 +52,7 @@ class SchemaCheck:
         rows = "".join(
             "<tr>"
             f"<td>{escape(issue.kind)}</td>"
-            f"<td>{escape(issue.column or '')}</td>"
+            f"<td>{escape(issue.column)}</td>"
             f"<td>{escape(issue.message)}</td>"
             "</tr>"
             for issue in self.issues

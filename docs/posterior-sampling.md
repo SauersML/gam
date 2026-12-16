@@ -116,9 +116,8 @@ is bit-for-bit identical to the allocating call for the same data, draw count,
 and seed. Both forms are useful for simulation, posterior-predictive checks,
 and calibration probes.
 
-Multinomial models expose the categorical analogue, `posterior_predict`, which
-draws replicate class labels with the probabilities `predict` returns. You can
-feed them into your own posterior-predictive check:
+A multinomial model has `sample_replicates` too. It draws class labels with the
+probabilities that `predict` returns, for your own posterior-predictive check:
 
 ```python
 import numpy as np
@@ -130,7 +129,7 @@ site = np.array(["A", "B", "C"])[np.digitize(x + rng.normal(0, 1, 300), [-1, 1])
 train_df = {"x": x, "site": site}
 
 model = gamfit.fit(train_df, "site ~ s(x)", family="multinomial")
-reps = model.posterior_predict(train_df, n_draws=200, seed=42)
+reps = model.sample_replicates(train_df, n_draws=200, seed=42)
 # shape: (200, n_rows); object array of class labels
 ```
 
@@ -172,7 +171,7 @@ The exposed `method` string is stamped by the sampler that produced the
 draws (`PosteriorSampler` in `gam-inference`), never derived from the
 model class, so it is always one of:
 
-| `method` | Sampler | `is_exact` |
+| `method` | Sampler | `exact` |
 | --- | --- | --- |
 | `"nuts"` | No-U-Turn HMC on the exact posterior | `True` |
 | `"polya-gamma"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior | `True` |
@@ -180,10 +179,10 @@ model class, so it is always one of:
 | `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, and the transformation-normal rejection draws | `False` |
 | `"truncated-laplace"` | Reflective HMC on the inequality-truncated Gaussian approximation (shape-constrained standard fits); `rhat` / `ess` are measured | `False` |
 
-`is_exact` therefore means "the draws target the model's exact posterior
+`exact` therefore means "the draws target the model's exact posterior
 rather than a Gaussian approximation of it". A Gaussian-identity standard
 GLM is sampled by the closed-form Laplace path and reports
-`method == "laplace"`, `is_exact == False`.
+`method == "laplace"`, `exact == False`.
 
 ## SamplingConfig
 
@@ -198,8 +197,7 @@ Fields:
 | `seed` | `int` |
 
 `n_warmup` is the warmup the run spent per chain (`0` for independent
-draws), and `n_chains` is always `2`. `posterior.config.to_dict()` returns
-the same fields as a plain dict.
+draws), and `n_chains` is always `2`.
 
 ## PosteriorSamples
 
@@ -210,20 +208,19 @@ Frozen dataclass holding the draws and convergence diagnostics.
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `samples` | `numpy.ndarray` | `(n_draws, n_coeffs)` row-major float64 matrix. |
-| `coefficient_names` | `tuple[str, ...]` | Currently emitted as `("beta_0", "beta_1", ...)`. |
+| `coefficient_names` | `tuple[str, ...]` | `Intercept`, `x` for a linear term, `g[a]` for the level `a` of a group, `s(x)[0]`, `s(x)[1]`, ... for a smooth. The coefficients of `summary()` have the same names. |
 | `mean`, `std` | `numpy.ndarray` | Per-coefficient posterior mean and standard deviation. |
 | `rhat` | `float` | Maximum split-Rhat. `1.0` exactly for Laplace draws. |
 | `ess` | `float` | Minimum effective sample size across coefficients. For Laplace draws this is `2 * samples`. |
 | `converged` | `bool` | Sampler convergence flag. Laplace draws set this to `True`; NUTS and Gibbs paths require `rhat < 1.1` and `ess > 100`. |
 | `method` | `str` | `"nuts"`, `"polya-gamma"`, `"polya-gamma-jeffreys"`, `"laplace"`, or `"truncated-laplace"` — the sampler that ran (table above). |
 | `acceptance_rate` | `float \| None` | Fraction of Metropolis proposals accepted over the kept draws, for a sampler with an accept/reject step (`"polya-gamma-jeffreys"`); `None` otherwise. |
-| `exact` | `bool` | Whether `method` targets the exact posterior; the value behind `is_exact`. |
+| `exact` | `bool` | Whether `method` targets the exact posterior (table above). |
 | `covariance_source` | `str` | `"smoothing-corrected"` (standard-GLM NUTS / Pólya-Gamma draws transported onto `V_c`, and Laplace draws from the published `Vp`) or `"conditional"` (the other MCMC routes, and any fit without a smoothing correction). Same vocabulary as `predict()`. |
 | `model_class` | `str` | Saved-model predictive class. |
-| `family_kind` | `str` | Inverse-link tag (`"identity"`, `"logit"`, `"probit"`, `"cloglog"`, `"log"`, ...). |
 | `config` | `SamplingConfig` | Echo of the sampler configuration. |
 
-Properties: `n_draws`, `n_coeffs`, `shape`, `is_exact` (the `exact` flag).
+Properties: `n_draws`, `n_coeffs`, `shape`.
 
 ### Indexing
 
@@ -238,10 +235,10 @@ test_df = {"x": np.linspace(0.5, 9.5, 20)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
-posterior["beta_1"]                    # (n_draws,)
+posterior["s(x)[0]"]                   # (n_draws,)
 posterior[0]                           # (n_coeffs,)
 posterior[:100]                        # (100, n_coeffs)
-posterior[posterior["beta_0"] > 0]     # boolean mask over draws
+posterior[posterior["Intercept"] > 0]  # boolean mask over draws
 ```
 
 A string key raises `KeyError` if it does not match `coefficient_names`.
@@ -260,8 +257,7 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
 ci = posterior.interval(level=0.95)        # (n_coeffs, 2)
-summary = posterior.summary(level=0.95)    # Summary object
-print(summary)                             # text repr; HTML in notebooks
+print(posterior.summary(level=0.95))       # mean, std, lower, upper; requires pandas
 ```
 
 `interval` and `summary` reject `level` outside `(0, 1)`.
@@ -350,7 +346,7 @@ test_df = {"x": np.linspace(0.5, 9.5, 20)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
-fig = posterior.plot_trace(coefficients=["beta_0", "beta_1"], max_panels=4)
+fig = posterior.plot_trace(coefficients=["Intercept", "s(x)[0]"], max_panels=4)
 ```
 
 Each row has two panels: the trace (draws vs iteration index) on the
@@ -409,7 +405,7 @@ train_df = {"x": x, "y": (rng.uniform(size=400) < 1 / (1 + np.exp(-0.8 * x))).as
 model = gamfit.fit(train_df, "y ~ x", family="binomial")
 posterior = model.sample(train_df, samples=200, seed=42)
 
-beta_contrast = posterior["beta_1"]
+beta_contrast = posterior["x"]
 or_draws = np.exp(beta_contrast)
 or_mean = or_draws.mean()
 or_lo, or_hi = np.quantile(or_draws, [0.025, 0.975])

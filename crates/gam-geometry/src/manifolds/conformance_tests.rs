@@ -127,8 +127,8 @@ const TRIALS: usize = 40;
 fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
     use ManifoldSpec::*;
     vec![
-        ("Euclidean(3)", Euclidean(3)),
-        ("Euclidean(0)", Euclidean(0)),
+        ("Euclidean(3)", Euclidean { dim: 3 }),
+        ("Euclidean(0)", Euclidean { dim: 0 }),
         ("Circle", Circle),
         ("Sphere(0)", Sphere { intrinsic_dim: 0 }),
         ("Sphere(1)", Sphere { intrinsic_dim: 1 }),
@@ -151,11 +151,13 @@ fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
         ("Spd(2)", Spd { n: 2 }),
         ("Spd(3)", Spd { n: 3 }),
         ("Spd(5)", Spd { n: 5 }),
-        ("Product[]", Product(vec![])),
-        ("Product[Circle,E2]", Product(vec![Circle, Euclidean(2)])),
+        ("Hyperbolic(1)", Poincare { dim: 1, curvature: -1.0 }),
+        ("Hyperbolic(3)", Poincare { dim: 3, curvature: -0.4 }),
+        ("Product[]", Product { parts: vec![] }),
+        ("Product[Circle,E2]", Product { parts: vec![Circle, Euclidean { dim: 2 }] }),
         (
             "Product[S2,Spd2]",
-            Product(vec![Sphere { intrinsic_dim: 2 }, Spd { n: 2 }]),
+            Product { parts: vec![Sphere { intrinsic_dim: 2 }, Spd { n: 2 }] },
         ),
     ]
 }
@@ -168,21 +170,28 @@ fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
 /// future manifold from inheriting the trait's flat defaults unnoticed.
 fn variant_name(spec: &ManifoldSpec) -> &'static str {
     match spec {
-        ManifoldSpec::Euclidean(_) => "Euclidean",
+        ManifoldSpec::Euclidean { .. } => "Euclidean",
         ManifoldSpec::Circle => "Circle",
         ManifoldSpec::Sphere { .. } => "Sphere",
         ManifoldSpec::Torus { .. } => "Torus",
         ManifoldSpec::Grassmann { .. } => "Grassmann",
         ManifoldSpec::Stiefel { .. } => "Stiefel",
         ManifoldSpec::Spd { .. } => "Spd",
-        ManifoldSpec::Product(_) => "Product",
+        ManifoldSpec::Poincare { .. } => "Poincare",
+        ManifoldSpec::Product { .. } => "Product",
     }
 }
 
 /// Draw a point of `spec`, in the ambient coordinates its manifold expects.
 fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
     match spec {
-        ManifoldSpec::Euclidean(dim) => rng.gaussian_vec(*dim),
+        ManifoldSpec::Euclidean { dim } => rng.gaussian_vec(*dim),
+        ManifoldSpec::Poincare { dim, curvature } => {
+            let v = rng.gaussian_vec(*dim);
+            let radius = 0.7 * rng.uniform() / (-curvature).sqrt();
+            let scale = radius / norm(v.view());
+            v * scale
+        }
         ManifoldSpec::Circle => Array1::from(vec![rng.angle()]),
         ManifoldSpec::Sphere { intrinsic_dim } => {
             let v = rng.gaussian_vec(intrinsic_dim + 1);
@@ -204,7 +213,7 @@ fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
             }
             flatten(&p)
         }
-        ManifoldSpec::Product(parts) => {
+        ManifoldSpec::Product { parts } => {
             let mut out: Vec<f64> = Vec::new();
             for part in parts {
                 out.extend(random_point(part, rng).iter().copied());
@@ -219,8 +228,11 @@ fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
 /// for SPD). Flat manifolds have no constraint, so they are exactly `0`.
 fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
     match spec {
-        ManifoldSpec::Euclidean(_) | ManifoldSpec::Circle | ManifoldSpec::Torus { .. } => 0.0,
+        ManifoldSpec::Euclidean { .. } | ManifoldSpec::Circle | ManifoldSpec::Torus { .. } => 0.0,
         ManifoldSpec::Sphere { .. } => (norm(x.view()) - 1.0).abs(),
+        ManifoldSpec::Poincare { curvature, .. } => {
+            f64::from(x.dot(x) * -curvature >= 1.0)
+        }
         ManifoldSpec::Grassmann { k, n } | ManifoldSpec::Stiefel { k, n } => {
             let y = from_flat(x.view(), *n, *k).expect("frame shape");
             let gram = y.t().dot(&y);
@@ -248,7 +260,7 @@ fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
             }
             worst
         }
-        ManifoldSpec::Product(parts) => {
+        ManifoldSpec::Product { parts } => {
             let mut offset = 0usize;
             let mut worst = 0.0_f64;
             for part in parts {
@@ -360,16 +372,6 @@ fn sup_diff_2d(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// `true` when a manifold declines an operation it documents as having no
-/// closed form — Stiefel parallel transport and sectional curvature for
-/// `k > 1`, Christoffel symbols without a local chart.
-///
-/// Only `Unsupported` counts. A `Singular` or `NonConvergence` from a routine
-/// that claims to support the operation is a failure, not a skip.
-fn is_declared_unsupported<T>(result: &GeometryResult<T>) -> bool {
-    matches!(result, Err(GeometryError::Unsupported(_)))
-}
-
 /// `true` when a manifold refuses a *pair* of points because the operation is
 /// genuinely undefined for them, not because it is unimplemented.
 ///
@@ -415,6 +417,7 @@ fn inventory_covers_every_manifold_spec_variant() {
         "Grassmann",
         "Stiefel",
         "Spd",
+        "Poincare",
         "Product",
     ] {
         assert!(
@@ -693,7 +696,7 @@ fn metric_product_rounding_band(
                 .mapv(f64::abs);
             flatten(&w.dot(&u).dot(&w)) * (2.0 * accumulation_growth(n * n + 1))
         }
-        ManifoldSpec::Product(parts) => {
+        ManifoldSpec::Product { parts } => {
             let mut out: Vec<f64> = Vec::with_capacity(v.len());
             let mut offset = 0usize;
             for part in parts {
@@ -709,12 +712,13 @@ fn metric_product_rounding_band(
             }
             Array1::from(out)
         }
-        ManifoldSpec::Euclidean(_)
+        ManifoldSpec::Euclidean { .. }
         | ManifoldSpec::Circle
         | ManifoldSpec::Sphere { .. }
         | ManifoldSpec::Torus { .. }
         | ManifoldSpec::Grassmann { .. }
-        | ManifoldSpec::Stiefel { .. } => Array1::zeros(v.len()),
+        | ManifoldSpec::Stiefel { .. }
+        | ManifoldSpec::Poincare { .. } => Array1::zeros(v.len()),
     }
 }
 
@@ -868,121 +872,6 @@ fn geodesics_have_constant_speed_and_symmetric_distance() {
 }
 
 #[test]
-fn parallel_transport_is_an_isometry_where_it_is_supported() {
-    let mut verified = 0usize;
-    let mut declined = 0usize;
-    for (label, spec) in inventory() {
-        let manifold = spec.build().expect("build");
-        let ambient = manifold.ambient_dim();
-        if manifold.dim() < 2 {
-            continue;
-        }
-        let mut rng = Rng::new(SEED);
-        for trial in 0..TRIALS {
-            let p = random_point(&spec, &mut rng);
-            let q = random_point(&spec, &mut rng);
-            let u1 = sample_tangent(manifold.as_ref(), p.view(), &mut rng);
-            let u2 = sample_tangent(manifold.as_ref(), p.view(), &mut rng);
-
-            let mut path = Array2::<f64>::zeros((2, ambient));
-            path.row_mut(0).assign(&p);
-            path.row_mut(1).assign(&q);
-
-            let t1 = manifold.parallel_transport(path.view(), u1.view());
-            if is_declared_unsupported(&t1) {
-                declined += 1;
-                continue;
-            }
-            let t1 = match t1 {
-                Ok(t) => t,
-                // Antipodal endpoints make transport genuinely path-dependent;
-                // the sphere reports that as `Singular` rather than guessing.
-                Err(GeometryError::Singular(_)) => continue,
-                Err(e) => panic!("{label} trial {trial}: parallel_transport failed: {e}"),
-            };
-            let t2 = match manifold.parallel_transport(path.view(), u2.view()) {
-                Ok(t) => t,
-                Err(GeometryError::Singular(_)) => continue,
-                Err(e) => panic!("{label} trial {trial}: parallel_transport failed: {e}"),
-            };
-
-            let landed = manifold
-                .project_tangent(q.view(), t1.view())
-                .expect("project the transported vector at q");
-            assert!(
-                sup_diff(&landed, &t1) <= 1.0e-8,
-                "{label} trial {trial}: transported vector is not tangent at q (sup {:.3e})",
-                sup_diff(&landed, &t1)
-            );
-
-            let gp = manifold.metric_tensor(p.view()).expect("metric at p");
-            let gq = manifold.metric_tensor(q.view()).expect("metric at q");
-            let before = u1.view().dot(&gp.dot(&u2));
-            let after = t1.view().dot(&gq.dot(&t2));
-            assert!(
-                (before - after).abs() <= 1.0e-8 * before.abs().max(1.0),
-                "{label} trial {trial}: transport changed the inner product \
-                 ({before} -> {after})"
-            );
-            verified += 1;
-        }
-    }
-    assert!(
-        verified > 0,
-        "parallel transport was declined everywhere ({declined} declines) — \
-         the isometry property was never evaluated"
-    );
-}
-
-#[test]
-fn sectional_curvature_is_symmetric_and_scale_invariant() {
-    // K depends only on the 2-plane the pair spans, so it is symmetric in its
-    // arguments and invariant to rescaling either one. On a manifold of
-    // dimension < 2 there is no 2-plane and the quantity is undefined — the
-    // implementations report that rather than returning a misleading `0.0`.
-    let mut verified = 0usize;
-    for (label, spec) in inventory() {
-        let manifold = spec.build().expect("build");
-        if manifold.dim() < 2 {
-            continue;
-        }
-        let mut rng = Rng::new(SEED);
-        for trial in 0..TRIALS {
-            let p = random_point(&spec, &mut rng);
-            let u = sample_tangent(manifold.as_ref(), p.view(), &mut rng);
-            let v = sample_tangent(manifold.as_ref(), p.view(), &mut rng);
-
-            let forward = manifold.sectional_curvature(p.view(), (u.view(), v.view()));
-            if is_declared_unsupported(&forward) {
-                continue;
-            }
-            let forward = forward.expect("K(u,v)");
-            let swapped = manifold
-                .sectional_curvature(p.view(), (v.view(), u.view()))
-                .expect("K(v,u)");
-            assert!(
-                (forward - swapped).abs() <= 1.0e-9 * forward.abs().max(1.0),
-                "{label} trial {trial}: K(u,v) = {forward} but K(v,u) = {swapped}"
-            );
-
-            let (su, sv) = (&u * 3.7, &v * 0.21);
-            let rescaled = manifold
-                .sectional_curvature(p.view(), (su.view(), sv.view()))
-                .expect("K(au,bv)");
-            assert!(
-                (forward - rescaled).abs() <= 1.0e-9 * forward.abs().max(1.0),
-                "{label} trial {trial}: K is not scale-invariant ({forward} -> {rescaled})"
-            );
-            verified += 1;
-        }
-    }
-    assert!(
-        verified > 0,
-        "sectional curvature was never actually evaluated"
-    );
-}
-
-#[test]
 fn exp_map_vjp_matches_central_finite_differences() {
     // The trait's default VJP is the identity pair, which is exact only when
     // `exp_p(v) = p + v`. A curved manifold that inherits it returns a gradient
@@ -1133,15 +1022,10 @@ fn a_gradient_step_descends_at_the_riemannian_gradient_norm() {
     // retracts from — the membership test only asks that the result land on the
     // manifold, which a retraction that moves in the wrong direction would also
     // satisfy. And the check is sharp in a way the standalone Riesz test is not:
-    // it consumes the gradient THROUGH `riemannian_gradient_step`, so a metric
-    // raise and a retraction that are each defensible alone but inconsistent
-    // with one another still fails. That composition is the actual production
-    // path (issue #955), and a merely-projected differential — correct only for
-    // the embedded metric — gives the wrong slope on SPD and Stiefel.
-    //
-    // `−e` supplies the opposite arm of the central difference, since
-    // `riemannian_gradient_step` refuses a non-positive learning rate and
-    // `grad` is linear in the differential.
+    // a metric raise and a retraction that are each defensible alone but
+    // inconsistent with one another still fail. The trust region composes them
+    // like this (issue #955), and a merely-projected differential — correct only
+    // for the embedded metric — gives the wrong slope on SPD and Stiefel.
     //
     // The learning rate is chosen so the ambient DISPLACEMENT is `TRAVEL`,
     // not so the rate itself is fixed. Central-difference truncation is
@@ -1163,7 +1047,6 @@ fn a_gradient_step_descends_at_the_riemannian_gradient_norm() {
         for trial in 0..TRIALS {
             let p = random_point(&spec, &mut rng);
             let differential = rng.gaussian_vec(ambient);
-            let negated = &differential * -1.0;
 
             let gradient = manifold
                 .riemannian_gradient(p.view(), differential.view())
@@ -1179,12 +1062,9 @@ fn a_gradient_step_descends_at_the_riemannian_gradient_norm() {
             }
             let rate = TRAVEL / ambient_norm;
 
-            let downhill = manifold
-                .riemannian_gradient_step(p.view(), differential.view(), rate)
-                .expect("gradient step");
-            let uphill = manifold
-                .riemannian_gradient_step(p.view(), negated.view(), rate)
-                .expect("reverse gradient step");
+            let step = &gradient * rate;
+            let downhill = manifold.retract(p.view(), (-&step).view()).expect("gradient step");
+            let uphill = manifold.retract(p.view(), step.view()).expect("reverse gradient step");
 
             // Circle and Torus wrap their coordinates, so a step across the ±π
             // seam is a jump in the ambient chart even though it is a

@@ -24,7 +24,6 @@ import pandas as pd
 import pytest
 
 import gamfit
-from gamfit.smooth import shape_constraint_text
 
 TOL = 1e-6
 
@@ -161,16 +160,3 @@ def test_unsatisfiable_or_ill_formed_shapes_are_refused_by_name(
     with pytest.raises(Exception) as excinfo:
         gamfit.fit(df, formula)
     assert needle in str(excinfo.value), str(excinfo.value)
-
-
-def test_python_shape_values_render_in_the_formula_grammar() -> None:
-    assert shape_constraint_text(None) == "none"
-    assert shape_constraint_text("convex") == "convex"
-    assert (
-        shape_constraint_text(["monotone_increasing", None])
-        == "[monotone_increasing, none]"
-    )
-    assert (
-        shape_constraint_text([["monotone_increasing", "concave"], "none"])
-        == "[[monotone_increasing, concave], none]"
-    )

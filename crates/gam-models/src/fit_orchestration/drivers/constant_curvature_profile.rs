@@ -981,13 +981,12 @@ fn solve_constant_curvature_kappa_profile(
         &format!("constant-curvature likelihood profile term {term_idx}"),
     )?;
     if !result.converged() {
-        crate::bail_invalid_estim!(
-            "constant-curvature likelihood-profile κ optimization did not converge for term {} after {} iterations (negative_log_evidence={:.6e}, final_grad_norm={})",
-            term_idx,
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "constant-curvature likelihood profile of term {term_idx} stopped after {} iterations (negative_log_evidence={:.6e}, final_grad_norm={})",
             result.iterations,
             result.final_value,
             result.final_grad_norm_report(),
-        );
+        )));
     }
     let kappa_hat = result.rho[0];
     // Read ℓ̂ off the SAME profile object the solve just used, so the reported
@@ -1065,7 +1064,7 @@ mod kappa_recovery_1464_tests {
     use super::*;
     use crate::fit_orchestration::request::StandardFitRequest;
     use crate::fit_orchestration::{FitConfig, FitRequest, materialize};
-    use gam_geometry::manifolds::ConstantCurvature;
+    use gam_geometry::{ConstantCurvature, RiemannianManifold};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rand_distr::{Distribution, Normal, Uniform};

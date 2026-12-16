@@ -1,5 +1,200 @@
 ## Unreleased
 
+- **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
+  Python layer no longer has formulas, defaults or checks of its own, and what was there in two
+  versions is there once. This breaks code that used the parts below.
+  - **Smooths.** `smooths={"x": BSpline(knots=10)}` now writes the options of the formula's term, so
+    it means what the formula means. Settings left at `None` keep the term's defaults, and an
+    option in both places is refused. `by=`, `shape=` and `double_penalty=` are only in the
+    formula. `BSpline(period=, origin=)` replaces `periodic=`, `PeriodicSplineCurve` and the
+    knot grid of a closed spline; `Sphere(degree=)` replaces `kernel="harmonic"`; `centers=` takes
+    a number or an array, so `n_centers=` is gone; `Duchon(periods=, power=)` replaces
+    `periodic_per_axis=`. `Categorical`, `Matern(aniso_log_scales=)` and the lazy options of `Pca`
+    are gone; `factor(g)`, `scale_dimensions=True` and `pca(..., lazy_path=)` are the ways to
+    have them.
+  - **Bases.** Every smooth has `evaluate`, `jacobian`, `hessian` and `penalty()`, on NumPy, torch
+    and JAX arrays, and both libraries can differentiate them. They replace `gamfit.basis`.
+    Knots, centers and the origin of a circle must be given: only a fit places them on data.
+  - **Topology.** `select_topology(data, formula, candidates)` fills a term `s(..., bs=auto)`.
+    Candidates are `"euclidean"`, `"circle"`, `"sphere"`, `"torus"` and `"cylinder"`, or a mapping
+    from names to those or to smooths. The constructors in `gamfit.topology` and
+    `TopologyAutoSelector` are gone. The result holds `ranked` models, `winner` and `failures`.
+    Candidates rank on `Summary.reml_score`, the one score that compares models with different
+    unpenalized directions. The default was the raw criterion, which does not. `score=` and
+    `score_scale=` are gone, and so are `warnings` and what a `RankedTopology` repeated from its
+    model's summary.
+    `stack_topologies` is gone: it scored held-out rows of every family as Gaussian, with a
+    standard deviation read back from the prediction band. `compare_models` ranks fitted models by
+    their corrected AIC.
+  - **REML on arrays.** `gamfit.reml` has one function per problem, on anything that NumPy reads as
+    numbers. The `state` of a fit gives its gradient: `fit["state"].backward(grad_fitted=...)`. The
+    `*_backward`, `*_positions` and `*_latent` functions are gone.
+  - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
+    Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
+    refuses all of them now.
+  - **Diagnostics.** `diagnose` and `plot` take no `y=`: they read the response of the model. For a
+    binomial model of proportions `diagnose` reported classification scores, with every response
+    above one half as a positive case; it reports the regression scores now. A binomial response of
+    labels, such as `"yes"` and `"no"`, was refused although the fit reads it; it is scored now.
+    `plot_terms` without matplotlib names the extra to install, as `plot` does.
+  - **Tables without names.** Every model reads an array or a list of rows by what it was fitted
+    from: such a table gives `x0`, `x1`, …, and a named one gives its predictors in their order.
+    The names `x0`, `x1`, … won before whenever a named table had columns called so, and columns
+    were swapped without a word.
+  - **Refused now.** `debiased_functional("point", x1=row)` was evaluated at `x1`; `labels` of a
+    `SharedPrecisionGroup` for a model that is not there were ignored; `term_blocks` gave a
+    transformation-normal model the ranges of a model with one coefficient per basis function; and
+    `compare_models` took such a model for a Gaussian one and ranked the two together.
+  - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
+    `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
+    held in memory, and are gone. `concordance(horizon=)` and `risk_score_at` are gone too:
+    `concordance(times, events, risk_score=pred.cumulative_hazard_at(t))` does the same.
+  - **Score recipes.** `transformation_normal_stage1=` takes a `CtnStage1` or a fitted model, and no
+    mapping. `folds` and `seed` were ignored beside `fold_column`; the pair is refused now.
+  - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
+    `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
+    differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and
+    `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
+  - **Families.** The model of a categorical response has the one name `"multinomial"`. The
+    spellings `"softmax"`, `"categorical"`, `"categorical-logit"` and `"multinomial-logit"` are gone.
+  - **Latent coordinates.** `fit(latents=, penalties=)`, `LatentCoord`, `gamfit.penalties` and
+    `gamfit.reml.gaussian_reml_optimize_latent` are gone. The criterion of such a fit has no
+    minimum: every row has a point of its own, so the points can follow the response until the
+    residual, and with it the estimated scale, is zero. With 60 rows of `tanh(t)` plus noise and
+    the true precision of the prior, the criterion with the prior is 21 at the true points and
+    −745 next to the response. A search that stopped somewhere on the way returned that place as
+    the fit.
+  - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
+    `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
+    `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as
+    `RemlConvergenceError` and `PredictInputError`: `error.variant` names the engine error, also
+    those that had no class of their own, and `error.category` the kind of a failed fit. The
+    attributes `error_category`, `causes` and `fields` are gone; what `fields` held is in plain
+    attributes. `explain_error` is gone, since the messages say more than it did. A check in the
+    Python layer raises the same classes.
+  - **Summaries.** `Summary.edf_rank_bound` is gone: it listed the engine's internal states. A smooth
+    whose effective degrees of freedom could not be bounded says so in its row of `smooth_terms`.
+  - Fixed: `validate_formula` refused the `.` term and `family="multinomial"` or described
+    another model than the fit's for them and for `family="expectile"`, counted rows of weight
+    zero, and called every refusal an error in the formula. It builds the request of the fit
+    now and raises the fit's errors. `n_columns` is gone: it was `len(columns)`.
+  - Fixed: `y ~ .` refused a table with a column such as `flipper (mm)`, and a response such as
+    `` `body mass` `` worked in no fit with `.`, `noise_formula`, `slope_formula` or `ctn_stage1`,
+    nor as `GAMRegressor().fit(df, "body mass")`. Names are quoted now wherever the library
+    writes a formula.
+  - Fixed: the `family_name` of a Weibull, location-scale, marginal-slope, latent or
+    competing-risks survival model was "Royston Parmar", and that of a transformation-normal
+    model "Gaussian Identity". They have names of their own, the same before the fit and after it.
+  - Fixed: `predict`, `check`, `sample_replicates` and the other methods on new rows refused a
+    row whose response is missing, though they do not read it. `gam predict` never did.
+  - Fixed: `id_column=` turned identifiers into text, an integer 101 into "101.0", so predictions
+    could not be joined to the table, and integers above 2^53 changed. They come back as they are.
+  - Fixed: `sample` could not draw from a survival model, since it lost the event column.
+  - Fixed: `check` refused a missing label of a `group(g)`, which `predict` takes. It lists what
+    `predict` refuses in each column now. `SchemaIssue.kind` says `missing_level`, `unseen_level`
+    or `schema_mismatch` where it said `schema_error`; `SchemaCheck.from_dict` is gone.
+  - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
+    conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
+    error in the formula.
+  - Fixed: `smooth_significance`, `curvature`, `basis_check` and `debiased_functional` read the
+    columns of the training data by position, so a table with the columns in another order than in
+    the fit gave wrong results without a word. They go by name now. A point or an average of
+    `debiased_functional` left out the model's offset. An input that its target does not use, such
+    as `weights=` for a point, is refused.
+  - **Responses on a manifold.** The names are `sphere`, `simplex`, `spd`, `grassmann(k=)`,
+    `stiefel(k=)`, `poincare` and `constant_curvature(curvature=)`; `spherical`, `clr` and `alr` are gone, and
+    so are `response_coordinates=` and `response_reference=`, which let the answer depend on an
+    arbitrary choice of reference part. `fisher_rao_w=` takes matrices; a number per row is
+    `weights=`. The summary has `penalties` and `sigma2` in place of `shared_fit`, and
+    `gamfit.response_geometry` keeps `clr` and the two means, and has `estimate_curvature`.
+  - `gamfit.kernels`, the Sinkhorn barycenter, is gone: nothing in gam uses one.
+  - **One way for each thing.** `fit`, `predict` and every other method that takes rows take a
+    NumPy array, so `fit_array`, `predict_array` and `design_matrix_array` are gone. A method other
+    than `predict` used to name the columns of an array `x0, x1, ...` also for a model of a named
+    table. `gamfit.compare_models` has the evidence ratio of each model, so `evidence_ratio_vs` is
+    gone; `Model.plot` and `PosteriorSamples.plot_trace` are what `gamfit.plot` called. Class
+    probabilities get an interval with `interval=0.95`, as other predictions do, in place of
+    `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
+    `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `smooth_significance` gives every smooth the same keys. A smooth with `shape=` has
+    `unavailable_reason="shape_constrained"` in place of the keys `p_value_unavailable` and
+    `explanation`. Both this test and `curvature` are in the Rust library now
+    (`gam::inference::term_reports`).
+  - `curvature` has the verdict `"undetermined"` when the interval contains zero. It said `"flat"`,
+    also for an interval too wide to tell anything.
+  - Posterior draws have `exact` only, no `is_exact`, and no `family_kind`.
+  - Coefficients have names: `Intercept`, `x`, `g[a]`, `s(x)[0]`. The coefficients of `summary()`
+    carry them, posterior draws use them in place of `beta_0`, `beta_1`, and so does `gam sample`.
+  - `Model.term_blocks` gave the terms of a survival model the first coefficients of the fit,
+    which belong to its time basis, and left out the slope formula of a marginal-slope model.
+    Each block has a `predictor` now, and the intercept is called `Intercept`, as in the summary.
+  - `Summary` has its fields as attributes only: `summary["deviance"]`, `get`, `to_dict` and
+    `extras` are gone, and `dataclasses.asdict(summary)` gives a dict. `gam summary --json`
+    writes every field, `null` or an empty list where it left the field out before, and the
+    covariance as a list of rows in `covariance`, not in `covariance_n` and `covariance_flat`.
+  - `difference_smooth` returns a table of the kind the model was fitted on, or of any
+    `return_type` that `predict` knows. It gave pandas for all of them but `"list"`, which is gone.
+  - `competing_risks_cif` takes a mapping from names to predictions only; the sequence with
+    `endpoint_names=` is gone.
+  - `summary()` of posterior draws is a `pandas.DataFrame` with the mean, the standard deviation
+    and the interval of each coefficient. Everything else that it held is on the draws.
+  - A multinomial model draws new classes with `sample_replicates`, as other models draw new
+    responses; it was `posterior_predict`. Its `predict(..., interval=)` says in `declined` why
+    a row has no interval, which was only NaN before, and names its covariance in
+    `covariance_source`. `n_iter_` is gone; the summary has the number.
+  - Multinomial models are saved in the same document as every other model, and files from
+    before have to be fitted again. `gam fit` writes them so that a save that fails keeps the
+    old file. The other commands of `gam` read which kind a saved model is from the start of
+    the file, where they used to parse the whole model once before they loaded it.
+  - A fitted model holds its saved bytes once, not twice. `compare_models` takes models only;
+    `gamfit.loads` opens bytes. `build_info()` has no `supported_model_classes`, a list that
+    lacked classes, and no `crate`, `engine_crate`, `python_module` and `abi3`.
+  - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
+    `SharedPrecisionGroup` objects only. `glm_full_conformal`,
+    `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a
+    penalty and a linear predictor by hand. A model has all of them:
+    `predict(..., interval="conformal", training_data=...)` and `smooth_significance(...)`.
+  - `gamfit.diagnostics` is gone. It examined fits of latent-factor decoders, which are not in this
+    package any more.
+  - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
+    `survival_interval_at`, and no `failure_at`: that is `1 - survival_at(...)`.
+  - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
+    counted the columns of the response instead of the directions it can move in, so `sigma2` was
+    too small by a third for directions in space; covariance matrices were compared entry by entry,
+    so a change of units changed the model; predictions of a `poincare` response stopped at a
+    distance of 12.2 from the base point without a word; and responses without noise could end in
+    "Cholesky factorization failed". `reml_score` counts the weights and `fisher_rao_w` as the
+    likelihood does.
+  - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
+    the Python class; the settings of a smooth with a factor `by=` reached only its first level;
+    `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was
+    refused with a `noise_formula` unless both formulas had the term; a race ignored `period` in
+    its term and took 2π for a torus or a cylinder; and `Duchon.evaluate` had another coefficient
+    order than its own penalty.
+
+- **The curvature of a response space is estimated by a function, and rightly.**
+  `response_geometry="constant_curvature"` estimated it inside the fit and read the curve that
+  the responses follow as noise: in 60 simulated fits each, true curvatures of -2, 0 and 2.5 all
+  gave a median estimate near -20, no 95% interval held the truth, and flatness was always
+  rejected. With `y ~ 1` too, a positive curvature came out far too low for responses that spread
+  over much of the sphere: 1.06 for 2.5, held by 1 interval of 20. A fit now asks for the
+  curvature, as in `constant_curvature(curvature=-1)`; before, a given one was silently replaced
+  by the estimate. `gamfit.response_geometry.estimate_curvature` estimates it from responses that
+  scatter around one point. It has no upper bound on the curvature, integrates the unknown center
+  out of the likelihood, counts `weights`, and refuses responses that reach around the sphere or
+  to the end of hyperbolic space.
+  In 20 simulated settings of 4,000 samples each (20 to 240 responses in 1 to 3 dimensions,
+  curvatures -2, 0 and 2.5) the 95% interval held the truth in 93.9% to 98.9% of the samples that
+  it answered. The lowest is 20 responses at 2.5. The highest is 20 widely spread responses at -2,
+  where it refused 2,282 of the 4,000; it refused 537 and 316 in two other settings at -2, and at
+  most 171 in the rest.
+
+- **An array is read in the order of the training table also when the columns there are named
+  `x0`, `x1`, ….** `Model.predict` read an array without names as `x0`, `x1`, … whenever these
+  names covered the predictors. A model of a table with the columns `x1, x0, y` got the two
+  swapped, and one of `x1, y` took the second column of an array for `x1`, both without a word.
+  A list of rows is now bound in the same way as an array.
+
 - **A population effect beside random curves has the right standard error.** In
   `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
   was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors,
@@ -202,7 +397,10 @@
   let that index move with the mean coefficients, and so did posterior draws. The standard
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
-  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+  not affected. The predictor of these fits is linear in its coefficients too, so
+  `AffineDesign.matrix` is always its gradient: `eta_gradient` is gone, and with it
+  `coefficient_start`, `coefficient_stop` and `coefficient_slice`, which always covered all
+  coefficients.
 
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the

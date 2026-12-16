@@ -53,33 +53,24 @@ use crate::transformation_normal::{
 
 use crate::wiggle::{WiggleBlockConfig, WigglePenaltyMetadata};
 
-use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam_data::ColumnKindTag;
 
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
 
 use gam_terms::smooth::{
-    LinearTermSpec, SpatialLengthScaleOptimizationOptions, StandardLatentCoordConfig, TermCollectionDesign,
+    LinearTermSpec, SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
     TermCollectionSpec,
 };
 
 use crate::fit_orchestration::drivers::{
     SpatialLengthScaleOptimizationTiming,
-    fit_term_collectionwith_latent_coord_optimization,
     fit_term_collectionwith_spatial_length_scale_optimization_on_design,
     freeze_term_collection_from_design,
 };
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).
 use gam_terms::smooth::build_term_collection_design;
 
-use gam_problem::LatentRetractionRegistry;
-
-use gam_problem::riemannian_retraction::{ProductRetraction, RetractionKind};
-
 use crate::survival::PenaltyBlock;
-
-use gam_terms::latent::{
-    AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode, LatentManifold,
-};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
@@ -127,17 +118,11 @@ use gam_terms::inference::formula_dsl::{
     validate_marginal_slope_z_column_exclusion,
 };
 
+pub use gam_terms::smooth_descriptor::SmoothOverride;
 pub use gam_terms::{FitNoteSink, FitNotes};
 use gam_terms::term_builder::{
     build_termspec, column_map_with_alias, enable_scale_dimensions, resolve_role_col,
 };
-
-/// Shared analytic-penalty descriptor parser. Both this in-process workflow
-/// pipeline and the Python FFI (`gam-pyffi`) build their analytic-penalty
-/// registries through [`descriptors::build_analytic_penalty_registry_from_descriptors`],
-/// so the descriptor schema, defaults, shape checks, and error messages are
-/// identical for every caller.
-pub mod descriptors;
 
 mod deviation;
 pub mod drivers;

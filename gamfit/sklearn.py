@@ -7,7 +7,7 @@ import numpy as np
 from scipy.sparse import issparse
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.exceptions import NotFittedError as SklearnNotFittedError
-from sklearn.utils.multiclass import check_classification_targets, type_of_target
+from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     check_array,
     check_consistent_length,
@@ -16,17 +16,16 @@ from sklearn.utils.validation import (
 
 from ._binding import rust_module
 if TYPE_CHECKING:
-    # The stub declares the class; `_exceptions` binds it from the loaded
+    # The stub declares the class; `errors` binds it from the loaded
     # extension module, which mypy reads as a variable and so not as a base.
     from ._rust import NotFittedError
 else:
-    from ._exceptions import NotFittedError
+    from .errors import NotFittedError
 from ._api import fit as fit_model
-from ._api import is_multinomial_family
-from ._model import Model, MultinomialModel
+from ._model import Model
+from ._multinomial import MultinomialModel
 from ._tables import (
     _table_column_views,
-    drop_columns,
     table_column_names,
     table_row_count,
     with_columns,
@@ -127,11 +126,7 @@ class _BaseGAMEstimator(BaseEstimator):
         external_target = y is not None and target_column is None
         fit_formula, feature_names, target_name, weight_column = (
             rust_module().sklearn_fit_metadata(
-                columns,
-                self.formula,
-                target_column,
-                external_target,
-                sample_weight is not None,
+                columns, self.formula, target_column, external_target
             )
         )
         if external_target:
@@ -143,7 +138,7 @@ class _BaseGAMEstimator(BaseEstimator):
             target = column_or_1d(_table_column_views(table)[0][target_name])
             self._response_column = target_name
         weights = None
-        if weight_column is not None:
+        if sample_weight is not None:
             weights = np.asarray(sample_weight, dtype=np.float64)
             if weights.shape != (table_row_count(table),):
                 raise ValueError(
@@ -153,14 +148,14 @@ class _BaseGAMEstimator(BaseEstimator):
             check_consistent_length(target, weights)
         encoded, family = self._prepare_target(target, weights)
         extra: dict[str, Any] = {target_name: encoded}
-        if weight_column is not None:
+        if weights is not None:
             extra[weight_column] = weights
         self.model_ = fit_model(
             with_columns(table, extra),
             fit_formula,
             family=family,
             offset=self.offset,
-            weights=weight_column,
+            weights=None if weights is None else weight_column,
             config=self.config,
         )
         # The fitted formula, with an automatic `.` expanded by the engine.
@@ -187,15 +182,14 @@ class _BaseGAMEstimator(BaseEstimator):
         """Validate ``X`` against the fitted features and bind it for prediction.
 
         Named inputs must carry exactly the fitted feature names in the fitted
-        order; the fit-time response column, when ``X`` carried it at fit, is
-        dropped first because it is never needed to predict. Unnamed inputs
+        order; the fit-time response column, when ``X`` carried it at fit, may
+        be there or not, because a prediction does not read it. Unnamed inputs
         must have ``n_features_in_`` columns and bind positionally.
         """
         _require_fitted(self)
         estimator = type(self).__name__
         names = _input_column_names(X)
         if names is not None and self._response_column in names:
-            X = drop_columns(X, [self._response_column])
             names = [name for name in names if name != self._response_column]
         fitted = getattr(self, "feature_names_in_", None)
         if names is not None and fitted is not None:
@@ -238,8 +232,7 @@ class _BaseGAMEstimator(BaseEstimator):
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "report() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a report() method"
+                "report() needs a model with one response; this one is multinomial"
             )
         return self.model_.report(path)
 
@@ -247,8 +240,7 @@ class _BaseGAMEstimator(BaseEstimator):
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "check() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a check() method"
+                "check() needs a model with one response; this one is multinomial"
             )
         return self.model_.check(X)
 
@@ -417,9 +409,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         tags = super().__sklearn_tags__()  # type: ignore[misc]
         # Any family other than "auto" and the multinomial names a binary
         # likelihood, which refuses a third class.
-        tags.classifier_tags.multi_class = self.family == "auto" or is_multinomial_family(
-            self.family
-        )
+        tags.classifier_tags.multi_class = self.family in ("auto", "multinomial")
         return tags
 
     def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "GAMClassifier":
@@ -454,7 +444,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         return self
 
     def _is_multinomial(self, n_classes: int) -> bool:
-        return n_classes > 2 or is_multinomial_family(self.family)
+        return n_classes > 2 or self.family == "multinomial"
 
     def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         check_classification_targets(y)
@@ -472,7 +462,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
             # Positive class is the second sorted label, matching the
             # convention used by sklearn's LabelEncoder and LogisticRegression.
             return (class_index == 1).astype(np.float64), self.family
-        if self.family != "auto" and not is_multinomial_family(self.family):
+        if self.family not in ("auto", "multinomial"):
             raise ValueError(
                 "Only binary classification is supported by "
                 f"GAMClassifier(family={self.family!r}); y has {classes.size} classes. "
