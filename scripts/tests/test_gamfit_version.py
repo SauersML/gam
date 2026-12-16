@@ -166,19 +166,24 @@ class DeriveTests(unittest.TestCase):
 
 
 class ReleaseLineTests(unittest.TestCase):
-    def test_the_release_line_is_the_first_version_line_as_build_rs_reads_it(self):
+    def test_the_release_line_is_the_first_version_line(self):
         text = b'[build-system]\nrequires = ["maturin"]\n\n[project]\nname = "gamfit"\nversion = "2.3.5"\n'
         self.assertEqual(gamfit_version.declared_version(text), "2.3.5")
         self.assertEqual(gamfit_version.declared_version(text + b'[tool.x]\nversion = "9.9.9"\n'), "2.3.5")
         self.assertIsNone(gamfit_version.declared_version(b'[project]\nname = "gamfit"\n'))
 
     def test_the_repository_release_line_is_the_one_gam_pyffi_carries(self):
-        # build.rs holds crates/gam-pyffi/Cargo.toml's first version line to pyproject.toml's, and maturin
-        # gives the dynamic [project] version from that Cargo.toml.
+        # maturin gives the dynamic [project] version from gam-pyffi's Cargo.toml.
         project = gamfit_version.declared_version((ROOT / "pyproject.toml").read_bytes())
         pyffi = gamfit_version.declared_version((ROOT / "crates/gam-pyffi/Cargo.toml").read_bytes())
         self.assertIsNotNone(project)
         self.assertEqual(project, pyffi)
+        import tomllib
+
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        gamfit = next(package for package in lock["package"] if package["name"] == "gamfit")
+        self.assertEqual(gamfit["source"], {"editable": "."})
+        self.assertNotIn("version", gamfit)
 
     def test_the_repository_builds_through_this_backend_and_ships_it_in_the_sdist(self):
         import tomllib
@@ -373,7 +378,7 @@ class StampInstalledTests(unittest.TestCase):
 class FakeMaturin:
     """maturin's PEP 517 hooks as the backend sees them: artifacts named by the unstamped version.
 
-    maturin takes that version from gam-pyffi's Cargo.toml, which build.rs holds to the release line, so
+    maturin takes that version from gam-pyffi's Cargo.toml, which the test above holds to the release line, so
     the fake reads the release line of the tree it builds (the working directory, as under PEP 517).
     ``during_build`` runs inside a build hook, to change the tree while maturin works.
     """

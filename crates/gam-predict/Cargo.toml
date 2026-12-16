@@ -39,5 +39,5 @@ csv = "1.4.0"
 gam-test-support = { path = "../gam-test-support" }
 rand_distr = "0.6.0"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

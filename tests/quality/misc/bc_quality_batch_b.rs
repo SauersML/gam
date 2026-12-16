@@ -18,7 +18,7 @@ fn make_data(n: usize, f: impl Fn(f64) -> f64, sigma: f64, seed: u64) -> gam::da
     let u = Uniform::new(0.0_f64, 1.0).expect("uniform");
     let noise = Normal::new(0.0, sigma).expect("normal");
     let mut x: Vec<f64> = (0..n).map(|_| u.sample(&mut rng)).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    x.sort_by(|a, b| a.total_cmp(b));
     let y: Vec<f64> = x.iter().map(|&t| f(t) + noise.sample(&mut rng)).collect();
     let headers = ["x", "y"].into_iter().map(String::from).collect();
     let rows: Vec<StringRecord> = x

@@ -47,7 +47,7 @@ fn cylinder_data() -> Array2<f64> {
             -0.45, 0.12, 0.33,
         ],
     )
-    .unwrap()
+    .expect("one value per entry")
 }
 
 /// Number of monomials of total degree `< m` over `n_axes` non-periodic axes.

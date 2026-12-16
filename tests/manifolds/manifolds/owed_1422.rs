@@ -158,7 +158,7 @@ fn cylinder_data() -> Array2<f64> {
             -0.45,
         ],
     )
-    .unwrap()
+    .expect("one value per entry")
 }
 
 /// Torus: both axes periodic (periods 1 and 1).
@@ -170,7 +170,7 @@ fn torus_data() -> Array2<f64> {
             0.97, 0.63,
         ],
     )
-    .unwrap()
+    .expect("one value per entry")
 }
 
 fn mixed_periodicity_spec(data: &Array2<f64>, periodic: Vec<Option<f64>>) -> DuchonBasisSpec {

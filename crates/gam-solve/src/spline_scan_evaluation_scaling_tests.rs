@@ -150,10 +150,6 @@ fn search_evaluations(n: usize, order: usize) -> SearchCost {
         "n={n} order={order}: the certified search refused: {}",
         outcome.as_ref().err().map(ToString::to_string).unwrap_or_default()
     );
-    // The assertion above IS the refusal report (199202e195), and `build.rs`
-    // bans `panic!(` and `unreachable!(`, so the result is read through the
-    // `Option` the assertion has already decided. The `map_or` defaults are on a
-    // branch the assertion cannot leave open.
     // The assertion above has already decided `outcome` is `Ok`; the match reads it as an
     // `Option` without a `.ok()` that would read as a discarded error.
     let searched = match outcome.as_ref() {

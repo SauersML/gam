@@ -132,7 +132,7 @@ fn sym_eigvals(mat: &Array2<f64>) -> Vec<f64> {
         }
     }
     let mut ev: Vec<f64> = (0..m).map(|i| a[[i, i]]).collect();
-    ev.sort_by(|x, y| y.partial_cmp(x).unwrap());
+    ev.sort_by(|x, y| y.total_cmp(x));
     ev
 }
 
@@ -164,7 +164,7 @@ fn principal_angles(y: &Array2<f64>, z: &Array2<f64>) -> Vec<f64> {
     let mut angles: Vec<f64> = (0..K)
         .map(|i| sin2[i].sqrt().atan2(cos2[i].sqrt()))
         .collect();
-    angles.sort_by(|a, b| a.partial_cmp(b).unwrap()); // ascending, matches geomstats side
+    angles.sort_by(|a, b| a.total_cmp(b)); // ascending, matches geomstats side
     angles
 }
 

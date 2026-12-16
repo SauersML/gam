@@ -20,8 +20,7 @@ const SPECULATIVE_ATTEMPTS: usize = 3;
 fn simulated_objective(bt: usize, work: Duration) -> f64 {
     // Parking the thread is the right proxy: the joint line-search bench is
     // measuring scheduling latency through a thread pool, not CPU
-    // throughput. Allowed here because this file lives under `bench/`
-    // which the build.rs lint scanner treats as test scope.
+    // throughput.
     std::thread::sleep(work);
     if bt >= ACCEPT_BT { 0.0 } else { 2.0 }
 }
