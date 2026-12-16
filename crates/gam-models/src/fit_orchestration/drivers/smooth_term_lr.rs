@@ -1,11 +1,6 @@
 // The #1063 per-term smooth significance test: a genuine likelihood-ratio
 // statistic from a constrained refit, its Lawley Bartlett correction, and the
 // reference distribution it is scored against (#2672).
-//
-// Split out of `spatial_optimization.rs` under the #780 line-count gate. It is
-// `include!`d into `drivers/mod.rs` alongside the driver it came from, so it
-// keeps the same flat namespace and the same import surface — nothing here
-// changed except which file it lives in.
 
 /// Provenance tag for the smooth-term significance correction (#1063): which
 /// statistic the reported p-value is built from.
@@ -20,7 +15,7 @@ pub enum SmoothLrCorrection {
     LawleyLrFixedLambda,
     /// No second-order correction was applied — either the family has no
     /// closed-form Lawley cumulant jets or the null refit did not converge — so
-    /// the uncorrected `χ²_d` of the raw LR statistic stands.
+    /// the raw LR statistic is scored as it is.
     None,
 }
 
@@ -54,56 +49,23 @@ pub enum SmoothLrReferenceSource {
     /// both traces of powers of one block). The reference is then the
     /// two-moment match `g·χ²_ν`.
     ///
-    /// It is EXACT at both ends of the shrinkage range and wrong in between,
-    /// which is worth stating precisely because the ends are where the intuition
-    /// goes. An unpenalized term has `w ≡ 1` and the match is the textbook
-    /// `χ²_q`; a term REML has shrunk to its null space has one weight of order
-    /// one over a tail of dust — measured on a null-true `k = 12` fit, `w =
-    /// (0.322, 5.9e-7, 7.1e-8, …)` — and a single distinct weight is a scaled
-    /// chi-square exactly. The gap opens at moderate shrinkage, where several
-    /// weights are comparable and unequal: on `f_j = 1/(1 + λγ_j)` for a
-    /// second-difference penalty at `λ = 0.01`, `k = 20`, the size delivered at
-    /// a nominal `α` is `1.02×` at `0.05`, `1.11×` at `0.01`, `1.31×` at `10⁻³`
-    /// and `1.61×` at `10⁻⁴` — one-signed, anti-conservative, and worse the
-    /// deeper the tail.
-    ///
-    /// It is a surrogate for the lane above, not a different claim about the
-    /// statistic.
+    /// Exact for an unpenalized term and for one shrunk to its null space. At
+    /// moderate shrinkage it is anti-conservative, and more so deeper in the tail.
     SpectralMomentMatch,
     /// Neither the spectrum nor its moments were recoverable, so the reference
     /// falls back to the classical unit-weight shape
     /// `χ²_{max(edf, null_dim, 1)}` — every retained direction counted as if it
-    /// were unpenalized. It is the only reference recoverable from a scalar
-    /// EDF, and it is conservative for the same reason the whole pre-#2672
-    /// assembly was: unit weights over-state the statistic's spread.
+    /// were unpenalized, which overstates the statistic's spread and so is
+    /// conservative.
     UnitWeightFallback,
 }
 
 /// The null law of `W(λ̂)` when `λ̂` is CHOSEN by the outer criterion rather than
 /// given — the reference the whole-term LR statistic actually needs (#2672).
 ///
-/// # The defect this exists for
-///
-/// [`SmoothLrReferenceDf`]'s spectrum is the exact null law of `W` *at a fixed*
-/// `λ`. `λ̂` is not fixed: REML picks it from a continuum, on the same data that
-/// produced `W`. Measured on a Gaussian null with `σ` known — so no Lawley term
-/// is in play and the reference is the only thing being tested — the two move
-/// together (`corr(W, Σw) = 0.94–0.96`) but not by enough, and the conditional
-/// reference over-rejects:
-///
-/// ```text
-///                    α = .20    .10     .05     .01
-///   conditional      .2060   .1320   .0840   .0180     n = 30,  k = 12
-///                    .2160   .1100   .0580   .0140     n = 100, k = 12
-///                    .1850   .1025   .0650   .0150     n = 200, k = 12
-/// ```
-///
-/// It is not a mean problem, and it must not be fixed as one: on those same runs
-/// `E[W]/E[Σw] ≈ 2.4–2.5`, and dividing `W` by that ratio takes the size at
-/// `α = 0.05` from `.087` to `.0000`. The reference is not mean-matched to `W`
-/// and is not supposed to be.
-///
-/// # The replay, and why it needs no refit
+/// [`SmoothLrReferenceDf`]'s spectrum is the null law of `W` at a fixed `λ`. REML
+/// picks `λ̂` from the data that produced `W`, and scoring against the fixed-`λ`
+/// law over-rejects. The replay needs no refit.
 ///
 /// Diagonalize the term's fitted penalty `S_jj` against the Schur-complemented
 /// information `Ĩ_jj` — the pair is symmetric-definite, so a single basis
@@ -125,21 +87,6 @@ pub enum SmoothLrReferenceSource {
 /// no response and no refit. `t = 1` reproduces the conditional law, which is
 /// what makes this a strict generalization rather than a different reference.
 ///
-/// # What it buys, measured
-///
-/// Same runs, same replicates, `20 000` draws per fit:
-///
-/// ```text
-///                    α = .20    .10     .05     .01
-///   selection-aware  .1940   .1160   .0560   .0120     n = 30,  k = 12
-///                    .2020   .0840   .0440   .0080     n = 100, k = 12
-///                    .1775   .0925   .0425   .0075     n = 200, k = 12
-/// ```
-///
-/// Closer to nominal at every level in every cell — twelve of twelve — and the
-/// `α = 0.05` column goes from a mean of `.069` to `.047` against a per-cell
-/// Monte-Carlo standard error of `.0097`.
-///
 /// # The Monte-Carlo error is removed where it would matter
 ///
 /// The replay is a simulation, so its tail is an estimate. The conditional tail
@@ -155,31 +102,19 @@ pub enum SmoothLrReferenceSource {
 /// where `w_sel` is the observation under the replay's own selection (see
 /// `Self::observed`; `w_sel = w` when no score was supplied).
 ///
-/// a textbook control variate. The bracket is a difference of two indicators
-/// that agree on most draws, so its variance is a fraction of either term's, and
-/// the standard error of the pair is measured per query and published in the
-/// report's own accuracy bound rather than assumed.
+/// The two indicators agree on most draws, so the difference has a small variance;
+/// its standard error is measured per query and reported in the accuracy bound.
 #[derive(Clone)]
 pub struct SmoothLrSelectionReplay {
     /// `ν_k = eig(Ĩ_jj⁻¹ S_jj(λ̂))`, the term's generalized penalty spectrum at
     /// the fitted scale, ascending. `t = 1` is the fit.
-    ///
-    /// It is published on EVERY lane. The multi-scale lane used to leave it
-    /// empty — its draws select points whose basis moves with `t`, so it has no
-    /// single diagonalizing spectrum to report *per selected point* — but the
-    /// FITTED point always has one, it is the object the whole replay is built
-    /// on, and a consumer asking what was replayed is asking about that. An
-    /// empty vector there was an accident of which lane ran, not a statement
-    /// about the term.
     pub generalized: Vec<f64>,
     /// `W(λ̂(u))` over the draws, IN DRAW ORDER.
     selection_sample: Vec<f64>,
     /// `W(1)` over the SAME draws, in the same order — the control variate.
     ///
-    /// The order is the pairing, and the pairing is the whole point: sorting
-    /// either sample would leave the two counts correct and destroy the paired
-    /// difference whose variance is what makes this a control variate rather
-    /// than two independent estimates.
+    /// Sorting either sample would destroy the pairing that makes the difference
+    /// precise.
     conditional_sample: Vec<f64>,
     /// On a PROFILED-scale replay, each draw's weight-one residual `χ²_h`, in
     /// draw order: the same variate drove that draw's selection (through the
@@ -194,27 +129,12 @@ pub struct SmoothLrSelectionReplay {
     /// score run through the same selection, read at the selected `t` and at
     /// `t = 1`. `None` when the caller supplied no score.
     ///
-    /// # Why the observed statistic has to be scored by the replay's rule
-    ///
-    /// The sample above is `W(λ̂(u))` under the REPLAY's selection — the
-    /// certified global minimum of its criterion over the window. The observed
-    /// `W` is the statistic at the FIT's `λ̂`, which the outer REML search chose
-    /// on the real surface. Comparing the two is only a p-value when they are
-    /// the same functional of the data, and for a null term they are not: on a
-    /// flat surface the fit stops at an interior `λ̂` with `W ≈ 1e-5`, while the
-    /// replay's rule sends the same data to the wall with `W ≈ 1e-9`. Every
-    /// draw that rails then sits BELOW the observed value, and the p-value is
-    /// the non-railing fraction on almost every such replicate — a mass near
-    /// `0.5` on the Gaussian cells and a conservative one near `1` on the
-    /// binomial and Poisson ones.
-    ///
-    /// Scoring the observation by the replay's own rule makes the comparison
-    /// one functional against its own law. The quadratic model the replay runs
-    /// is `W_q(t; z) = Σ z²(1 − f(t)²)`, and the observed `W` is that model's
-    /// value at `t = 1` to first order, so the observed statistic under the
-    /// replay's selection is `W · W_q(t*; z)/W_q(1; z)`: the fit's own exact
-    /// `W`, carried to the replay's selected point by the quadratic model's own
-    /// ratio. At `t* = 1` the ratio is one and nothing moves.
+    /// The draws are read at the global minimum of the replay's criterion, while the
+    /// observed `W` is read where the outer search stopped. On the flat surface of a
+    /// null term those are different points, so the comparison would not be a
+    /// p-value. The observation is therefore moved to the replay's selected point by
+    /// the quadratic model's ratio, `W · W_q(t*; z)/W_q(1; z)` with
+    /// `W_q(t; z) = Σ z²(1 − f(t)²)`.
     ///
     /// On a profiled replay the observation is selected by the profiled
     /// criterion too, over its OWN residual deviance ([`ObservedDraw`]), so
@@ -271,27 +191,14 @@ impl PartialEq for SmoothLrSelectionReplay {
 
 /// Draws used to generate the selection replay.
 ///
-/// The replay's only error is the Monte-Carlo error of the control-variate
-/// DIFFERENCE, not of a tail — the tail itself is inverted exactly. That
-/// difference is a mean of indicators that agree on all but the draws whose
-/// selected `t` moves them across the threshold, so its standard error is a
-/// fraction of `√(p(1−p)/N)`. At this budget that raw bound is `3.4e-3` at
-/// `p = 0.05`, and the measured control-variate standard error on the fixtures
-/// is between one and two orders below it. It is measured and published per
-/// query rather than assumed, so a caller never has to take this number on
-/// trust — and the cost is one certified 1-D global search per draw on the
-/// common-scale lane.
+/// The tail itself is inverted exactly, so only the control-variate difference
+/// carries Monte-Carlo error, and that is measured and published per query.
 const SMOOTH_LR_SELECTION_DRAWS: usize = 4096;
 
 /// Draws for the multi-scale replay.
 ///
-/// Fewer than the one-dimensional path's, and the reason is arithmetic rather
-/// than a different accuracy target: a common-scale draw is ONE certified 1-D
-/// search over a criterion diagonalized once per term, and a multi-scale draw is
-/// a sweep of them, each over an [`AxisSlice`] whose diagonalizing basis has to
-/// be re-derived at the draw's current point. The standard error it leaves is
-/// measured and published per query — a coarser replay that says how coarse it
-/// is beats a finer one nobody can afford to run.
+/// Fewer than on the common-scale lane because each draw is a sweep of certified
+/// searches over [`AxisSlice`]s, not one. The error is measured and published.
 const SMOOTH_LR_MULTISCALE_DRAWS: usize = 2048;
 
 /// The term's penalty geometry in the basis the replay's criterion lives in:
@@ -306,38 +213,11 @@ const SMOOTH_LR_MULTISCALE_DRAWS: usize = 2048;
 /// T(t) = Σ_i t_i λ̂_i · Wᵀ S_i W,   e = eig T(t),
 /// ```
 ///
-/// and the bracket is its whole Occam half — the only term that stops the
-/// selection running to `t → 0`. The first summand of the bracket is benign: a
-/// mode `e` carries `log(1 + e)`, so an error of `ε‖T‖` in a mode near zero
-/// costs `ε‖T‖`. The SECOND is not, and this repo has already written down why,
-/// in `penalty_logdet.rs`'s `SpectrumScale` (#2644):
-///
-/// > `S_λ = Σ_k λ_k S_k` is a SUM OF SQUARES, so forming it squares the
-/// > conditioning of the objects it is built from … Every backward-stable
-/// > factorization of the ASSEMBLED matrix therefore prices `log|S_λ|₊` to
-/// > `O(ε·κ(S_λ))`, while the same quantity taken from the stacked scaled ROOTS
-/// > costs `O(ε·√κ(S_λ))`. The outer smoothing search routinely drives
-/// > `κ(S_λ)` past `1e14` (one λ at its ceiling beside a null-space shrinkage λ
-/// > near zero is enough) …
-///
-/// The parenthesis is this fixture. A default `s(z)` is a DOUBLE-penalty smooth
-/// (wiggliness plus a null-space ridge), and a null-true smooth is exactly the
-/// fit that rails the first λ up and the second down. Measured on a whitened
-/// `q = 9` pair at the separations the box allows, the assembled route against
-/// the root route:
-///
-/// ```text
-/// ρ̂ = (0, 0)      offset  20.564 vs  20.564     error   0.000
-/// ρ̂ = (12, −12)   offset  29.813 vs  29.813     error   0.000
-/// ρ̂ = (18, −24)   offset  19.189 vs  53.811     error −34.623
-/// ρ̂ = (29, −29)   offset   8.103 vs  63.811     error −55.709
-/// ```
-///
-/// and the error is not a perturbation of the selection, it REPLACES it: the
-/// dropped modes are the ones carrying `−ln t_i`, i.e. the coercivity that makes
-/// the criterion blow up as `t_i → 0`, so their loss makes the criterion
-/// monotone in `ln t_i` and the replay picks a wall. That is the same mechanism
-/// `from_components` documents under #1237, reached from the replay's side.
+/// and the bracket is all that stops the selection running to `t → 0`. Forming
+/// `T` prices `log|T|₊` to `O(ε·κ(T))`, and `κ(T)` passes `1e14` on a null-true
+/// double-penalty smooth, which rails one λ up and the other down. The modes lost
+/// there are the ones that keep the criterion coercive, so the replay would pick a
+/// wall. The stacked scaled roots cost `O(ε·√κ(T))` (#2644, #1237).
 ///
 /// So the geometry is carried as `R_i` with `R_iᵀ R_i = Wᵀ S_i W` for the
 /// term's λ-FREE components, plus their `ρ̂_i` and the structural rank of their
@@ -348,12 +228,9 @@ const SMOOTH_LR_MULTISCALE_DRAWS: usize = 2048;
 /// # Why the rank has to be structural
 ///
 /// `log|T|₊` is a sum over `range(T)`, and `range(T)` does not depend on `t`
-/// (every `t_i > 0`). Deciding membership by `e_j > 0` — which is what both
-/// replay lanes did — asks a floating-point comparison to separate a structural
-/// zero from a mode `1e18` below the largest one, and it answers at random:
-/// a noise-negative mode silently drops a `log(1 + 1/e) ≈ 24` contribution, and
-/// a noise-positive one invents `log(1 + 1e16) ≈ 37`. The rank is taken once,
-/// from the λ-free stacked roots, where the spectrum is well scaled.
+/// (every `t_i > 0`). Testing `e_j > 0` would ask rounding to separate a structural
+/// zero from a mode `1e18` below the largest, so the rank is taken once, from the
+/// λ-free stacked roots.
 struct SelectionGeometry {
     /// `R_i`, `rank_i × q`, with `R_iᵀR_i = Wᵀ S_i W` for the term's λ-free
     /// penalty component `i`. Rows are `√σ · uᵀ` over that COMPONENT's own
@@ -963,12 +840,8 @@ fn ascending(mut values: Vec<f64>) -> Vec<f64> {
 
 /// Why a term's reference carries no selection replay, when it carries none.
 ///
-/// A missing replay is not neutral — it is the difference between pricing `λ̂`
-/// as CHOSEN and pricing it as given, which this issue measured at
-/// `size@.05 = 0.0962` against nominal `0.05`. So the reference says which step
-/// declined and why, rather than publishing a `None` a reader has to attribute
-/// by elimination. Every one of these is a statement about the FIT, not about
-/// the arithmetic: a term with nothing to select legitimately has no replay.
+/// Some reasons mean nothing was selected and the fixed-`λ` law applies; the others
+/// are refusals ([`Self::is_refusal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothLrSelectionDecline {
     /// No penalty component reached the driver for this term: it is unpenalized,
@@ -1035,11 +908,8 @@ impl SmoothLrSelectionDecline {
     /// (`NoPenaltyComponents`), a block the penalty absorbed whole
     /// (`NoInformation`), or a `ρ̂` railed against both walls of its box
     /// (`WindowClosed`). There the conditional law IS the selection law. Every
-    /// other decline is a step that failed while `λ̂` WAS chosen, and scoring the
-    /// statistic against the conditional law then prices `λ̂` as given — the
-    /// anti-conservative reference the replay exists to correct (`.1817` at
-    /// nominal `.10` on the Gaussian `n = 200` null). Those are refused rather
-    /// than published under the conditional tail.
+    /// other decline is a step that failed while `λ̂` was chosen, and the fixed-`λ`
+    /// law would be anti-conservative there, so no p-value is published.
     pub fn is_refusal(self) -> bool {
         match self {
             SmoothLrSelectionDecline::NoPenaltyComponents
@@ -2978,11 +2848,8 @@ pub struct SmoothLrReferenceDf {
     pub mean: f64,
     /// Second spectral moment `Σ_j w_j² = tr((2F_jj − F_jj²)²)`, i.e. `Var(W)/2`.
     pub second_moment: f64,
-    /// Shape of the two-moment SUMMARY `ν = mean²/second_moment`. It is what the
-    /// reference used to be, and it is still what the reference is on the
-    /// [`SmoothLrReferenceSource::SpectralMomentMatch`] and
-    /// [`SmoothLrReferenceSource::UnitWeightFallback`] lanes; on the exact lane
-    /// it is a published descriptor of the spectrum's shape and is not consulted.
+    /// Shape of the two-moment summary, `ν = mean²/second_moment`. It is the
+    /// reference on the two lanes without a spectrum and a descriptor elsewhere.
     pub chi_square_df: f64,
     /// Scale of that summary, `g = second_moment/mean`. Same status as
     /// [`Self::chi_square_df`].
@@ -2992,13 +2859,8 @@ pub struct SmoothLrReferenceDf {
     /// two relative residuals between `(Σw, Σw²)` read off `[H⁻¹]_jj S_jj` and
     /// `(tr A, tr A²)` read off the influence block, `A = 2F_jj − F_jj²`.
     ///
-    /// The two are the same object by an algebraic identity that depends on the
-    /// penalty being block-diagonal by term AND on `Vb`, `F` and `S` being
-    /// published in one coefficient basis. Neither is checkable by inspection,
-    /// and both have been wrong here before (`#2672`'s similarity-map drop, its
-    /// internal-basis first-order correction, and its block-local
-    /// `coeff_range`). So the driver measures the identity on every fit that can
-    /// support it and publishes the number rather than assuming it.
+    /// They agree when the penalty is block-diagonal by term and `Vb`, `F` and `S`
+    /// share one coefficient basis, so the residual checks that on every fit.
     ///
     /// `None` when only one route was available — which is a statement about the
     /// fit, not a failure.
@@ -3017,10 +2879,8 @@ pub struct SmoothLrReferenceDf {
     /// The λ̂-selection replay, or the NAMED reason there is none (#2672).
     ///
     /// A decline means the conditional law IS the selection law here — nothing
-    /// was selected — and the tail is read from [`Self::weights`] alone. It is
-    /// an enum rather than an `Option` because a missing replay is a statement
-    /// about the fit, and a reader who does not have to look at which statement
-    /// will not.
+    /// was selected — or that the reference was refused; see
+    /// [`SmoothLrSelectionDecline::is_refusal`].
     pub selection: SmoothLrSelection,
     /// The ESTIMATED-SCALE channel, present exactly when the fit profiled its
     /// own Gaussian dispersion out of a residual sum of squares (#2672).
@@ -3048,15 +2908,9 @@ pub struct SmoothLrReferenceDf {
 ///   Q = (D_0 − D_f)/σ²,   V = D_f/σ²,   B = n·ln(ν_f/ν_0) + (ν_0 − ν_f).
 /// ```
 ///
-/// `Q` is what [`SmoothLrReferenceDf::weights`] is the null spectrum OF, and
-/// the known-scale reference scores it directly. The shipped reference
-/// therefore answers the question "how extreme is `Q`" when the question asked
-/// was "how extreme is `n·ln(1 + Q/V) + B`" — and `V` is a random variable of
-/// the same data, with mean `ν` and spread `√(2ν)`. Both the mean shift
-/// `ν/(ν−2)` and the extra spread push the test anti-conservative, and both are
-/// `O(1/ν)`: invisible at `n = 1000`, worth `0.03` in size at `n = 30`. It is
-/// the same reason mgcv's smooth-term p-values take an `F` reference when the
-/// scale is estimated and a `χ²` when it is known.
+/// [`SmoothLrReferenceDf::weights`] is the null spectrum of `Q`. `V` varies with
+/// mean `ν` and spread `√(2ν)`; ignoring that is anti-conservative at `O(1/ν)`,
+/// which is why an estimated scale takes an `F` reference and not a `χ²`.
 ///
 /// # Inverting it costs nothing, because the map is monotone
 ///
@@ -3067,11 +2921,7 @@ pub struct SmoothLrReferenceDf {
 /// ```
 ///
 /// a linear combination of independent chi-squares with a NEGATIVE weight,
-/// evaluated at zero — which is exactly
-/// [`gam_math::probability::signed_weighted_chi_square_sf`]. There
-/// is no expansion, no `κ`-convention to pick, and no separate `F`-family
-/// approximation: `n` and `ν` appear where the log-likelihood actually put
-/// them.
+/// evaluated at zero by [`gam_math::probability::signed_weighted_chi_square_sf`].
 ///
 /// # Where the residual law comes from
 ///
@@ -3106,9 +2956,6 @@ pub struct SmoothLrReferenceDf {
 ///
 /// # What is approximated, stated plainly
 ///
-/// Three things, all inherited rather than introduced, and none of them the
-/// `O(1/ν)` term this channel exists to remove.
-///
 /// * `Q`'s spectrum is the reference's own claim, unchanged.
 /// * `Q` and `V` are taken INDEPENDENT — exact for the unpenalized linear model
 ///   by Cochran, approximate under penalization, and the same independence
@@ -3125,9 +2972,6 @@ pub struct SmoothLrProfiledScale {
     pub observations: f64,
     /// `B = n·ln(ν_f/ν_0) + (ν_0 − ν_f)`, the part of `W` that is a function of
     /// the two fits' residual degrees of freedom and of nothing random.
-    ///
-    /// It is NOT negligible and it is not the same sign as the rest: on the
-    /// `n = 30` Gaussian cells it runs `−0.13` to `−0.61`.
     pub deterministic_offset: f64,
     /// `p_i²` over the whole model's `min(n, p)` smallest penalty shares — the
     /// non-trivial half of the residual quadratic form's spectrum.
@@ -3201,12 +3045,6 @@ impl SmoothLrReferenceDf {
     /// The statistic's OWN null law, as a list of `λ_j·χ²_{h_j}` terms: the
     /// exact spectrum where the fit supplied one, and the two-moment summary
     /// `(g, ν)` where it did not.
-    ///
-    /// The two lanes are one object here rather than two branches because the
-    /// summary is not an approximation of a different shape — it is the same
-    /// linear combination with one term. Reading it this way is what lets the
-    /// profiled-scale route below apply on every lane instead of only on the
-    /// lane that reached the spectrum.
     fn null_law_terms(&self) -> Vec<gam_math::probability::WeightedChiSquareTerm> {
         use gam_math::probability::WeightedChiSquareTerm;
         if self.weights.is_empty() {
@@ -3485,13 +3323,10 @@ pub struct SmoothTermLrInference {
     /// Wood's `edf1 = 2·tr(F_bb) − tr(F_bb²)` exactly (see
     /// [`SmoothLrReferenceDf`] for why that is a derivation and not a citation).
     /// This is the `d` the Lawley Bartlett factor `c = 1 + Δε/d` is denominated
-    /// in. It is **not** a chi-square degrees of freedom — the reference the
-    /// p-values are read from is [`Self::ref_df_provenance`]'s
-    /// `chi_square_df`/`scale` pair, which coincides with `ref_df` only when the
-    /// tested block is unpenalized.
+    /// in, not the degrees of freedom of a chi-square; the p-values are read from
+    /// [`Self::ref_df_provenance`].
     pub ref_df: f64,
-    /// The reference distribution itself: both spectral moments of the null law,
-    /// the `(ν, g)` pair resolved from them, and which lane supplied it (#2672).
+    /// The reference distribution itself, and which lane supplied it (#2672).
     pub ref_df_provenance: SmoothLrReferenceDf,
     /// The fixed-λ Lawley LR Bartlett factor `c = 1 + Δε(ρ̂)/d` — the scale the
     /// corrected reference applies to every spectral weight,
@@ -3501,13 +3336,10 @@ pub struct SmoothTermLrInference {
     pub bartlett_factor: f64,
     /// Corrected statistic `W* = W/c`.
     pub statistic_corrected: f64,
-    /// Uncorrected tail probability `P(χ²_ν > W/g)` under the null law's own
-    /// two-moment reference.
+    /// Tail probability of `W` under the reference.
     pub p_value_uncorrected: f64,
-    /// Corrected tail probability `P(χ²_ν > W*/g)`; equals the uncorrected value
-    /// when no correction was applied. Scoring `W*` against the reference `L` is
-    /// scoring `W` against `c·L`, so the correction composes without a second
-    /// convention.
+    /// Tail probability of `W*` under the reference; equals the uncorrected value
+    /// when no correction was applied.
     pub p_value_corrected: f64,
     /// Whether the second-order correction is **material** (#939 deliverable 4):
     /// the per-test diagnostic "is `n` too small for first-order inference
@@ -3523,11 +3355,8 @@ pub struct SmoothTermLrInference {
     /// fixed-`λ` law alone would report, before the λ̂-selection replay moves it
     /// (#2672).
     ///
-    /// Published so the correction is visible rather than folded in:
-    /// `p_value_corrected − p_value_conditional` is exactly what treating `λ̂` as
-    /// chosen rather than given is worth on this fit, and it is the quantity a
-    /// reader should be shown if they are going to be asked to accept it. Equal
-    /// to `p_value_corrected` when no selection was possible.
+    /// `p_value_corrected − p_value_conditional` is what treating `λ̂` as chosen is
+    /// worth on this fit. Equal to `p_value_corrected` when nothing was selected.
     pub p_value_conditional: f64,
     /// Certified absolute accuracy of the two published p-values — the larger of
     /// the two bounds [`SmoothLrReferenceDf::tail_probability_with_bound`]
@@ -3551,22 +3380,17 @@ pub struct SmoothTermLrInference {
 pub const SMOOTH_LR_MATERIAL_THRESHOLD: f64 = 0.10;
 
 /// The end-to-end per-term likelihood-ratio significance report for every
-/// penalized (shape-unconstrained) smooth term in a fitted model, magically
-/// Bartlett-corrected when the family carries closed-form Lawley cumulant jets
-/// (#1063, follow-up to #939).
+/// penalized (shape-unconstrained) smooth term in a fitted model, Bartlett-corrected
+/// when the family carries closed-form Lawley cumulant jets (#1063).
 ///
 /// # Why an LR statistic (not the summary Wald)
 ///
 /// The summary table's `wood_smooth_test` is Wood's rank-truncated **Wald**
-/// statistic `T = β̂'Σ̂⁻β̂`. Lawley's ε corrects the **likelihood-ratio**
-/// statistic, and under penalization the Wald form is already a weighted χ²
-/// whose second-order mean is *not* `d + Δε` — dividing `T` by the LR factor
-/// would correct the wrong statistic. The principled route (#1063 Option 1) is
-/// to compute a real per-term LR statistic by a constrained refit and correct
-/// *that*:
+/// statistic, while Lawley's ε corrects the **likelihood-ratio** statistic, so the
+/// corrected quantity is computed by a constrained refit:
 ///
 /// ```text
-/// W = 2(ℓ_full − ℓ_null),   W* = W / c,   c = 1 + Δε/d,   p = P(χ²_d > W*).
+/// W = 2(ℓ_full − ℓ_null),   W* = W / c,   c = 1 + Δε/d,   d = E[W|λ].
 /// ```
 ///
 /// # Method
@@ -3581,21 +3405,16 @@ pub const SMOOTH_LR_MATERIAL_THRESHOLD: f64 = 0.10;
 ///    `λ` for the reduced model would make `W` the difference of two REML
 ///    optima, which at a null-railed term is the outer search's tolerance and
 ///    not a likelihood ratio. `W = 2(ℓ_full − ℓ_null)`.
-/// 3. The reference d.f. `d` is the Wood truncation `tr(F)²/tr(F²)` on the
-///    term's influence block (the same `ref_df` the summary Wald row reports),
-///    floored at `max(edf, null_dim, 1)`: this LR test drops the whole term, so
-///    `d` is at least the dimension the term spans when present (its null-space
-///    dimension, never below 1). The non-symmetric `tr(F²)` can collapse toward
-///    0 at a shrunk-to-null fit and violate that bound — see the inline note at
-///    the `ref_df` binding.
+/// 3. Score `W` against its own null law ([`SmoothLrReferenceDf`]), replayed over the
+///    `λ̂` the fit could have chosen ([`SmoothLrSelectionReplay`]).
 /// 4. When the family has closed-form cumulant jets, evaluate Lawley's ε at the
 ///    **null** linear predictor (an expectation evaluated at the null fit), fold
 ///    the full λ-scaled penalty `S_λ` into the information, and Bartlett-correct
 ///    `W` with [`gam_terms::inference::lawley::lawley_lr_bartlett_factor`]. The
 ///    null annihilates the tested block's penalty (`S_λ β₀ = 0` on that block),
 ///    so the penalized Lawley expansion applies verbatim.
-/// 5. Otherwise (no closed-form jets) the uncorrected `χ²_d` stands with
-///    provenance `none` — never weakened.
+/// 5. Without closed-form jets the uncorrected statistic stands, with provenance
+///    `none`.
 ///
 /// # Output
 ///
