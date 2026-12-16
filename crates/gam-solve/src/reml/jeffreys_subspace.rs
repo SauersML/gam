@@ -1014,41 +1014,11 @@ impl JeffreysSubspace {
     }
 }
 
-/// Build `Z_J` for a block: the FULL identifiable coefficient span of the
-/// (post-rank-deficiency-removal) reduced block design — the entire reduced
-/// coefficient space, `Z_J = I_p`.
+/// An orthonormal basis of `ker(S)`, the directions that no penalty reaches (gam#2612).
+/// `aggregate_penalty` is the positive semidefinite sum `S`; a zero one gives `I_p`.
 ///
-/// PRINCIPLE (why this is the right span, not `ker(S)`). The Jeffreys penalty
-/// `Φ = ½ log|I_r(β)|` is SELF-LIMITING: its score is `O(1)` against the data's
-/// `O(n)` Fisher information. So on a data-identified direction (penalized OR
-/// not) its only effect is the `O(1/n)` Firth bias-reduction correction — it
-/// does not bias a genuine smooth fit. It bites ONLY where `I(β)` is
-/// near-singular, i.e. a separating direction, supplying the missing
-/// `O(1)`-bounding curvature there regardless of whether that direction lives in
-/// `ker(S)` (an unpenalized nullspace direction) or `range(S)` (a penalized
-/// spline direction). Scoping `Z_J` to `ker(S)` only — the previous behavior —
-/// could not reach a near-separation on a penalized spline direction, which is
-/// the residual BMS-probit pathology. Using the full identifiable span makes the
-/// inner objective coercive with a finite unique minimizer on EVERY direction,
-/// without any design surgery and with the optimizer untouched.
-///
-/// `aggregate_penalty` is `p x p` and PSD (`sum_k S_k`); it is used only to
-/// validate squareness and pick up `p`. Rank-softness, if any, is absorbed by
-/// the reduced-Fisher Cholesky in [`joint_jeffreys_term`] (which simply omits the
-/// `Φ` value contribution for a not-yet-SPD trial point while the step machinery
-/// still bounds the coefficient).
-/// (gam#2612) The body computes what the type says: an orthonormal basis of
-/// `ker(S_aggregate)`. Passing the ZERO operator therefore returns `I_p`, which
-/// is what every current caller does and why this is behaviour-preserving —
-/// `build_joint_jeffreys_subspace` hands it a zero matrix and gets the full span
-/// back, bit for bit. What changes is that a caller who has a real aggregate can
-/// now ask for the directions it does not reach, instead of the function
-/// discarding the argument.
-///
-/// A PSD Gram's numerical null space is its eigenvectors at (relative) zero;
-/// `100·p·ε·λ_max` is the classification, the same relative rule the penalty-rank
-/// measurements use — an eigenvalue at or below it is zero at the precision the
-/// aggregate's own assembly carries.
+/// An eigenvalue at or below `100·p·ε·λ_max` counts as zero. The penalty-rank measurements
+/// use the same rule.
 pub fn jeffreys_subspace_from_penalty(
     aggregate_penalty: ArrayView2<'_, f64>,
 ) -> Result<JeffreysSubspace, String> {
@@ -1065,10 +1035,7 @@ pub fn jeffreys_subspace_from_penalty(
             columns: Array2::zeros((0, 0)),
         });
     }
-    // The zero operator is the overwhelmingly common argument and its kernel is
-    // the whole space; answering it directly keeps the identity EXACT (no
-    // eigensolver rotation of an arbitrary basis) so the historical callers are
-    // byte-identical rather than merely equivalent.
+    // An eigensolver would return an arbitrary rotation of the identity.
     if aggregate_penalty.iter().all(|value| *value == 0.0) {
         return Ok(JeffreysSubspace {
             columns: Array2::eye(p),
