@@ -267,7 +267,14 @@ def test_interval_censoring(quality: Quality) -> None:
         return Split(pd.DataFrame({"left": left, "right": right, "event": event, "unit": 0.0}), grid)
 
     splits = replicates(simulate, 3, seed=13)
-    options = {"survival_likelihood": "latent", "baseline_target": "weibull", "frailty_kind": "hazard-multiplier", "hazard_loading": "full"}
+    # Without covariates the data cannot tell the frailty's spread from the baseline's shape, so it is given.
+    options = {
+        "survival_likelihood": "latent",
+        "baseline_target": "weibull",
+        "frailty_kind": "hazard-multiplier",
+        "hazard_loading": "full",
+        "frailty_sd": 0.6,
+    }
     gam = [rmse(curves(fit(s, "SurvInterval(left, right, event) ~ 1", **options), grid, times), truth) for s in splits]
     body = r_times(times) + """
   high <- ifelse(train$event == 1, train$right, NA)

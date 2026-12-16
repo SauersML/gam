@@ -376,7 +376,7 @@ covariance under-covers badly in the tails (about 0.66 for a nominal-95% band
 at `tau = 0.95` where the noise is largest); the sandwich brings that to about
 0.87 there and to 0.91–0.975 over the whole range for `tau` in
 {0.05, 0.5, 0.9, 0.95} (the calibration gate is
-`tests/quality/misc/quality_expectile_band_coverage_heteroscedastic.rs`).
+`tests/quality/engine/expectile_bands.rs`).
 
 `model.family_name` and the summary header report the estimator, e.g.
 `Expectile(tau=0.9)`, not the Gaussian working family used internally.

@@ -108,45 +108,6 @@ fail-fast = false
 failure-output = "immediate-final"
 success-output = "never"
 
-# The #1082 acceptance population retains the original issue's 360-second
-# per-test limit. Run serially so competing test processes do not contaminate
-# the wall-clock measurement; the individual fit may still use its Rayon pool.
-[profile.issue-1082]
-default-filter = 'test(/quality_vs_(inla_tensor_product_spde|mgcv_poisson_badhealth_doctor_visits|mgcv_tensor_te_2d_(negbin|gaussian|poisson)|mgcv_torus_tensor_cc_cc|mgcv_nottem_cyclic|pygam_pspline|pygam_poisson_2d_shape|vgam_multinomial_smooth_by_factor|scoringrules_pit_gaussian_location_scale|mgcv_confidence_interval_gaussian_(coverage_90|logistic_link)|mgcv_gaulss_tensor|lifelines_competing_risks_cif|lifelines_cox_like_marginal|synthetic_frailty_hazard_multiplier_likelihood|vgam_beta_logistic_link_parameterization)::/) or test(/(perf_1082_outer_loop_repro|owed_1082_reml)::/) or binary(quality_multinomial_penguins_2612)'
-slow-timeout = { period = "60s", terminate-after = 6 }
-test-threads = 1
-fail-fast = false
-status-level = "pass"
-final-status-level = "all"
-success-output = "final"
-failure-output = "immediate-final"
-
-[profile.issue-1082.junit]
-path = "issue-1082.xml"
-
-# #1082: the two high-frequency 2D tensor recovery probes
-# (`hifreq_tensor_k8`/`hifreq_tensor_k10` in the `quality` binary) fit a
-# `te(theta, h, bc=['periodic','natural'], k=2k+4)` of coefficient dimension
-# p = kb² ≈ 400 (k8) / 576 (k10), and take long enough that the default 600s
-# SIGKILL would end them BEFORE their assertion runs — turning designed coverage
-# into an opaque "TERMINATING". Rather than `#[ignore]` them (which drops the
-# coverage), give ONLY these two a generous per-test budget. The `quality` binary
-# is sharded into 8 nextest partitions in CI (#1393), so the two heavy tests
-# spread across shards and each shard's summed wall-clock stays under the
-# per-partition cap. Every other test keeps the default 300s/600s budget.
-#
-# THIS NOTE USED TO CALL THE COST IRREDUCIBLE and attribute it to the dense
-# O(p³) Cholesky of `XᵀWX + S_λ`. `hifreq_tensor_stress`'s own note refutes both
-# halves with measurements — k10 ran 86× k8 for p rising 1.44×, ~29× above any
-# cube law, with ~98% of the wall clock outside every instrumented outer
-# evaluation. The budget below exists because these probes are SLOW, which is
-# measured; not because the cost is irreducible, which is not. That attribution
-# lives with the measurements in `tests/quality/misc/fit_quality_stress.rs` and
-# must not be re-stated here, where it cannot be checked against them.
-[[profile.default.overrides]]
-filter = 'test(/hifreq_tensor_k(8|10)/)'
-slow-timeout = { period = "600s", terminate-after = 4 }
-
 # The gam#2923 declared-law acceptance probes each run two full survival
 # marginal-slope fits, one of them on the anchored frame, whose row program
 # solves a root per row and location channel on a 41- to 65-node law and
@@ -200,8 +161,7 @@ slow-timeout = { period = "600s", terminate-after = 3 }
 # Two survival integration probes carry a per-test wall-clock that exceeds the
 # default 600s SIGKILL by construction, so at the default budget nextest kills
 # them BEFORE their assertion runs — turning a designed verdict into an opaque
-# "TERMINATING [>600s]" with no coverage. Same remedy as the hifreq probes
-# above: rather than `#[ignore]` them (which drops the coverage), give ONLY
+# "TERMINATING [>600s]" with no coverage. Rather than `#[ignore]` them (which drops the coverage), give ONLY
 # these two a generous budget so the run completes and ASSERTS them.
 #
 #   `competing_risks_cif_is_invariant_to_cause_label_permutation_1593` is a
