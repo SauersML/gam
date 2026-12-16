@@ -136,12 +136,9 @@ impl SurvivalMarginalSlopeFamily {
                 for row in range {
                     let q_geom = self.row_dynamic_q_gradient(row, block_states)?;
                     let (row_nll, f_pi) = if flex_active {
-                        self.compute_row_flex_primary_gradient_exact(
-                            row,
-                            block_states,
-                            &q_geom,
-                            &primary,
-                        )?
+                        let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                        let row = self.flex_row_derivatives::<1>(row, block_states, &primary, q)?;
+                        (row.value(), row.gradient())
                     } else {
                         let (nll, grad, _) =
                             self.compute_row_primary_gradient_hessian_uncached(row, block_states)?;
@@ -581,12 +578,9 @@ impl SurvivalMarginalSlopeFamily {
                 let mut acc = Array2::<f64>::zeros((p_total, p_total));
                 for row in range {
                     let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let (_, f_pi, h_pi) = self.compute_row_flex_primary_gradient_hessian_exact(
-                        row,
-                        block_states,
-                        &q_geom,
-                        &primary,
-                    )?;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<3>(row, block_states, &primary, q)?;
+                    let (f_pi, h_pi) = (row_nll.gradient(), row_nll.hessian());
                     let u_d = self.row_primary_direction_from_flat_dynamic_with_q_geometry(
                         row,
                         block_states,
@@ -594,8 +588,7 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_beta_flat,
                     )?;
-                    let t_ud =
-                        self.row_flex_primary_third_contracted_exact(row, block_states, &u_d)?;
+                    let t_ud = row_nll.third(&u_d);
                     let h_ud = h_pi.dot(&u_d);
 
                     self.accumulate_dynamic_q_joint_row(
@@ -665,14 +658,9 @@ impl SurvivalMarginalSlopeFamily {
                 for row in range {
                     // Direction-independent per-row geometry, built once.
                     let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let (_, f_pi, h_pi) = self.compute_row_flex_primary_gradient_hessian_exact(
-                        row,
-                        block_states,
-                        &q_geom,
-                        &primary,
-                    )?;
-                    let base =
-                        self.build_row_flex_third_base_with_states(row, block_states, &primary)?;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<3>(row, block_states, &primary, q)?;
+                    let (f_pi, h_pi) = (row_nll.gradient(), row_nll.hessian());
                     for axis_idx in 0..p_total {
                         let mut axis = Array1::<f64>::zeros(p_total);
                         axis[axis_idx] = 1.0;
@@ -683,7 +671,7 @@ impl SurvivalMarginalSlopeFamily {
                             &q_geom,
                             &axis,
                         )?;
-                        let t_ud = self.row_flex_third_contract_from_base(&base, &u_d)?;
+                        let t_ud = row_nll.third(&u_d);
                         let h_ud = h_pi.dot(&u_d);
                         self.accumulate_dynamic_q_joint_row(
                             row,
@@ -794,15 +782,12 @@ impl SurvivalMarginalSlopeFamily {
                 let mut acc = Array2::<f64>::zeros((p_total, p_total));
                 for row in range {
                     let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let (f_pi, h_pi, ud, ue, t_d, t_e, q_de, flex_base) = if let Some(primary) =
+                    let (f_pi, h_pi, ud, ue, t_d, t_e, q_de, flex_row) = if let Some(primary) =
                         flex_primary.as_ref()
                     {
-                        let (_, f_pi, h_pi) = self.compute_row_flex_primary_gradient_hessian_exact(
-                            row,
-                            block_states,
-                            &q_geom,
-                            primary,
-                        )?;
+                        let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                        let row_nll = self.flex_row_derivatives::<4>(row, block_states, primary, q)?;
+                        let (f_pi, h_pi) = (row_nll.gradient(), row_nll.hessian());
                         let ud = self.row_primary_direction_from_flat_dynamic_with_q_geometry(
                             row,
                             block_states,
@@ -817,18 +802,9 @@ impl SurvivalMarginalSlopeFamily {
                             &q_geom,
                             d_v,
                         )?;
-                        // One direction-independent row base serves every contraction of
-                        // this row; a repeated direction reuses its third contraction.
-                        let base =
-                            self.build_row_flex_third_base_with_states(row, block_states, primary)?;
-                        let t_d = self.row_flex_third_contract_from_base(&base, &ud)?;
-                        let t_e = if ue == ud {
-                            t_d.clone()
-                        } else {
-                            self.row_flex_third_contract_from_base(&base, &ue)?
-                        };
-                        let q_de = self.row_flex_fourth_contract_from_base(&base, &ud, &ue)?;
-                        (f_pi, h_pi, ud, ue, t_d, t_e, q_de, Some(base))
+                        let (t_d, t_e) = (row_nll.third(&ud), row_nll.third(&ue));
+                        let q_de = row_nll.fourth(&ud, &ue);
+                        (f_pi, h_pi, ud, ue, t_d, t_e, q_de, Some(row_nll))
                     } else {
                         let (_, f_pi, h_pi) =
                             self.compute_row_primary_gradient_hessian_uncached(row, block_states)?;
@@ -992,8 +968,8 @@ impl SurvivalMarginalSlopeFamily {
                     };
 
                     // Ψ = Q[ud,ue] + T[due_d]
-                    let t_due = if let Some(base) = flex_base.as_ref() {
-                        self.row_flex_third_contract_from_base(base, &due_d)?
+                    let t_due = if let Some(row_nll) = flex_row.as_ref() {
+                        row_nll.third(&due_d)
                     } else {
                         self.row_primary_third_contracted(row, block_states, due_d.view())?
                     };
@@ -1586,14 +1562,9 @@ impl SurvivalMarginalSlopeFamily {
                 let mut acc = Array2::<f64>::zeros((p_total, p_total));
                 for row in range {
                     let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let h_pi = self
-                        .compute_row_flex_primary_gradient_hessian_exact(
-                            row,
-                            block_states,
-                            &q_geom,
-                            &primary,
-                        )?
-                        .2;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<3>(row, block_states, &primary, q)?;
+                    let h_pi = row_nll.hessian();
                     let u_d = self.row_primary_direction_from_flat_dynamic_with_q_geometry(
                         row,
                         block_states,
@@ -1601,8 +1572,7 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_beta_flat,
                     )?;
-                    let t_ud =
-                        self.row_flex_primary_third_contracted_exact(row, block_states, &u_d)?;
+                    let t_ud = row_nll.third(&u_d);
                     let h_ud = h_pi.dot(&u_d);
                     self.accumulate_directional_joint_hessian_row(
                         row,
@@ -1634,10 +1604,10 @@ impl SurvivalMarginalSlopeFamily {
     /// geometry (`q`-geometry, primary Hessian, intercept solves, cached
     /// partitions, exact base timepoints) — a `p`-fold redundant cost that is
     /// the #979 flex marginal-slope hot path. This variant builds that geometry
-    /// once per row (`FlexThirdRowBase` + the primary Hessian) and contracts it
+    /// once per row (its expansion in the primaries) and contracts it
     /// against each axis, so only the per-axis directional pieces are repeated.
     /// Each output matrix routes through the same per-row assemblers as the
-    /// corresponding single-axis call (`row_flex_third_contract_from_base` +
+    /// corresponding single-axis call (`FlexRowDerivatives::third` +
     /// `accumulate_directional_joint_hessian_row`), so it equals that call up to
     /// the cross-row rayon reduction order.
     pub(crate) fn exact_newton_joint_hessian_directional_derivative_flex_no_wiggle_all_axes(
@@ -1656,16 +1626,9 @@ impl SurvivalMarginalSlopeFamily {
                 for row in range {
                     // Direction-independent per-row geometry, built once.
                     let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-                    let h_pi = self
-                        .compute_row_flex_primary_gradient_hessian_exact(
-                            row,
-                            block_states,
-                            &q_geom,
-                            &primary,
-                        )?
-                        .2;
-                    let base =
-                        self.build_row_flex_third_base_with_states(row, block_states, &primary)?;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<3>(row, block_states, &primary, q)?;
+                    let h_pi = row_nll.hessian();
                     // Per-axis: only the primary-direction pullback, the third
                     // contraction against it, and the row accumulation are repeated.
                     for axis_idx in 0..p_total {
@@ -1678,7 +1641,7 @@ impl SurvivalMarginalSlopeFamily {
                             &q_geom,
                             &axis,
                         )?;
-                        let t_ud = self.row_flex_third_contract_from_base(&base, &u_d)?;
+                        let t_ud = row_nll.third(&u_d);
                         let h_ud = h_pi.dot(&u_d);
                         self.accumulate_directional_joint_hessian_row(
                             row,
@@ -1744,9 +1707,10 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_v,
                     )?;
-                    let base = self.build_row_flex_fifth_base_with_states(row, block_states, &primary)?;
-                    let fifth =
-                        self.row_flex_fifth_contract_all_primary_axes_from_base(&base, &u_pi, &v_pi)?;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let fifth = self
+                        .flex_row_derivatives::<5>(row, block_states, &primary, q)?
+                        .fifth(&u_pi, &v_pi);
                     for axis_idx in 0..p_total {
                         let mut axis = Array1::<f64>::zeros(p_total);
                         axis[axis_idx] = 1.0;
@@ -1822,11 +1786,10 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_v,
                     )?;
-                    let q_de =
-                        self.row_flex_primary_fourth_contracted_exact(row, block_states, &ud, &ue)?;
-                    let t_d =
-                        self.row_flex_primary_third_contracted_exact(row, block_states, &ud)?;
-                    let gamma = t_d.dot(&ue);
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<4>(row, block_states, &primary, q)?;
+                    let q_de = row_nll.fourth(&ud, &ue);
+                    let gamma = row_nll.third(&ud).dot(&ue);
                     // Hessian-only: accumulate q-core + identity block Hessian
                     self.accumulate_directional_joint_hessian_row(
                         row,
@@ -1882,14 +1845,14 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_u,
                     )?;
-                    let base =
-                        self.build_row_flex_third_base_with_states(row, block_states, &primary)?;
-                    let t_d = self.row_flex_third_contract_from_base(&base, &ud)?;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<4>(row, block_states, &primary, q)?;
+                    let t_d = row_nll.third(&ud);
                     let mut fourth = Vec::with_capacity(primary.total);
                     for primary_axis in 0..primary.total {
                         let mut unit = Array1::<f64>::zeros(primary.total);
                         unit[primary_axis] = 1.0;
-                        fourth.push(self.row_flex_fourth_contract_from_base(&base, &ud, &unit)?);
+                        fourth.push(row_nll.fourth(&ud, &unit));
                     }
                     for axis_idx in 0..p_total {
                         let mut axis = Array1::<f64>::zeros(p_total);

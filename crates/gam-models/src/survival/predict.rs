@@ -4933,8 +4933,7 @@ fn marginal_slope_cell(
 /// and its complete time tangent
 /// `eta_t = (∂eta/∂q) q_t + (∂eta/∂b) b_t`. In rigid mode both partials have
 /// closed forms; empirical and flexible latent laws carry their exact implicit
-/// calibration pull-backs. This mirrors `compute_survival_timepoint_exact` in
-/// `survival_marginal_slope.rs`.
+/// calibration pull-backs.
 fn evaluate_marginal_slope_cell(
     ctx: &MarginalSlopePredictContext,
     cell: &MarginalSlopeCell,

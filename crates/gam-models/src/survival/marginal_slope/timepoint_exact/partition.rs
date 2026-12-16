@@ -66,6 +66,7 @@ impl SurvivalMarginalSlopeFamily {
         Ok(CachedPartitionCells::Gaussian(cells))
     }
 
+    /// The partition the family-direction program reads.
     pub(crate) fn build_cached_partition(
         &self,
         row: usize,
@@ -82,7 +83,7 @@ impl SurvivalMarginalSlopeFamily {
             b,
             beta_h,
             beta_w,
-            super::flex_jet::FLEX_ORDER_FOUR_MOMENT_DEGREE,
+            super::flex_jet::moment_degree(super::flex_jet::FAMILY_DIRECTION_ORDER),
         )
     }
 

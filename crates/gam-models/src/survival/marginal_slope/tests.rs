@@ -5,6 +5,7 @@
 // test scope in-file makes that a claim the compiler enforces.
 #![cfg(test)]
 
+use super::timepoint_exact::flex_jet::FlexRowPoint;
 use super::*;
 use crate::custom_family::{CustomFamily, ExactOuterDerivativeOrder};
 use approx::assert_relative_eq;
@@ -479,7 +480,7 @@ fn make_closed_form_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -1077,7 +1078,7 @@ fn test_family(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -1643,7 +1644,7 @@ fn exact_flex_row_matches_rigid_closed_form_without_deviations() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -1998,7 +1999,7 @@ fn oracle_rigid_family(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -2334,7 +2335,7 @@ fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2484,7 +2485,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         // ZERO deviation coefficients: the flex calculus runs in full, but the
         // primary NLL reduces to the rigid closed form so the rigid Tower4 is the
@@ -2684,7 +2685,7 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let primary = flex_primary_slices(&family);
     let p = primary.total;
@@ -3038,10 +3039,8 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     // gam#1454 regression: the BASE intercept Hessian must match an independent
     // gradient-FD witness at [g, w0] BEFORE the directional third is even asked
     // — the owner's decisive localizer (a base mismatch means the directional
-    // third merely inherits it). The base f_aa/f_au moving-boundary a-axis flux
-    // (first_full.rs `moving_density_boundary_flux_a`) closes this; if it
-    // regresses, this fires pointing at the base Hessian rather than the
-    // directional chain.
+    // third merely inherits it). If the moving edges' share of it regresses, this
+    // fires pointing at the base Hessian rather than the directional chain.
     {
         let want = witness_h_gw;
         let got = prod_hess[[gi, wi0]];
@@ -3129,7 +3128,7 @@ fn link_flex_family_supports_second_order_exact_outer_path() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_blockspec(1),
@@ -3186,7 +3185,7 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = |slope: &Array1<f64>| {
         vec![
@@ -3263,7 +3262,7 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3339,7 +3338,7 @@ fn censored_rows_still_reject_invalid_time_derivative() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3413,7 +3412,7 @@ fn exact_newton_evaluation_propagates_invalid_rows() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3488,7 +3487,7 @@ fn time_constraints_use_exact_derivative_guard_rows() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3577,7 +3576,7 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3653,7 +3652,7 @@ fn time_block_max_feasible_step_uses_synthesized_qd1_rows() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.4, 7.0],
@@ -3720,7 +3719,7 @@ fn coupled_qd1_guard_limits_time_step_before_post_update_projection() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.6, 0.6],
@@ -3800,7 +3799,7 @@ fn timewiggle_tail_step_is_clipped_before_it_can_flip_derivative() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.0, 0.5],
@@ -3869,7 +3868,7 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3951,7 +3950,7 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -4037,7 +4036,7 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -4118,7 +4117,7 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![
         ParameterBlockState {
@@ -4202,7 +4201,7 @@ fn mixed_blockwise_exact_newton_preserves_sparse_block_hessians() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -4542,7 +4541,7 @@ fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -4685,7 +4684,7 @@ fn make_flex_baseline_psi_test_fixture() -> (
         time_wiggle_degree: Some(degree),
         time_wiggle_ncols: wiggle_width,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
 
     let mut beta_time = Array1::zeros(time_width);
@@ -5653,7 +5652,7 @@ fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -5885,12 +5884,10 @@ fn flex_no_wiggle_beta_hessian_directional_derivatives_match_finite_difference_9
     });
 }
 
-/// gam#2893: the build-once flex third contraction reads the absorbed-influence offset
-/// `o_infl[row] = Z̃_infl[row,:]·γ` exactly as the single-direction route does. The base used to
-/// drop it and contract every directional timepoint at `o_infl = 0`, so with an influence absorber
-/// the build-once Jeffreys sweeps computed a different contraction from the per-axis one.
+/// The absorbed influence shifts a row's index, so the third contraction along its own primary is the
+/// Hessian's derivative in the offset `o_infl[row] = Z̃_infl[row,:]·γ` (gam#2893).
 #[test]
-fn survival_flex_third_contraction_from_base_reads_influence_offset_2893() {
+fn survival_flex_third_contraction_reads_the_influence_offset_2893() {
     let n = 40usize;
     let mut family = make_flex_no_wiggle_test_family(n);
     family.influence_absorber = Some(Array2::from_shape_fn((n, 2), |(i, j)| {
@@ -5903,34 +5900,33 @@ fn survival_flex_third_contraction_from_base_reads_influence_offset_2893() {
     });
     assert!(family.effective_flex_active(&states).unwrap());
     let primary = flex_primary_slices(&family);
-    let direction =
-        Array1::from_shape_fn(primary.total, |i| ((i * 5 + 2) % 7) as f64 / 7.0 - 0.4);
-    let mut max_offset = 0.0_f64;
+    let mut along = Array1::<f64>::zeros(primary.total);
+    along[primary.infl.expect("the influence primary")] = 1.0;
     for row in [0usize, 7, 19, 33] {
-        let offset = family
-            .influence_index_offset(row, &states)
-            .expect("influence offset");
-        max_offset = max_offset.max(offset.abs());
+        let q = family.row_dynamic_q_values(row, &states).expect("row q");
+        let offset = family.influence_index_offset(row, &states).expect("influence offset");
+        assert!(offset != 0.0, "row {row} must carry an influence offset");
+        let hessian = |step: f64| {
+            let point = FlexRowPoint {
+                q: [q.q0, q.q1, q.qd1],
+                slope: states[2].eta[row],
+                beta_h: family.flex_score_beta(&states).unwrap(),
+                beta_w: family.flex_link_beta(&states).unwrap(),
+                o_infl: offset + step,
+            };
+            family.flex_row_derivatives_at::<2>(row, &primary, &point).expect("row").hessian()
+        };
         let exact = family
-            .row_flex_primary_third_contracted_exact(row, &states, &direction)
-            .expect("exact third contraction");
-        let base = family
-            .build_row_flex_third_base_with_states(row, &states, &primary)
-            .expect("third-order base");
-        let from_base = family
-            .row_flex_third_contract_from_base(&base, &direction)
-            .expect("build-once third contraction");
-        let rel = rel_diff_array2_survival(&from_base, &exact);
-        assert!(
-            rel < 1e-12,
-            "row {row} (o_infl={offset:.3e}): build-once third contraction diverged from the \
-             exact route, rel {rel:e}"
-        );
+            .row_flex_primary_third_contracted_exact(row, &states, &along)
+            .expect("third contraction");
+        let step = 1e-5;
+        let numeric = (hessian(step) - hessian(-step)) / (2.0 * step);
+        let scale = exact.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        assert!(scale > 1e-6, "row {row}: the contraction must not vanish on this fixture");
+        for (a, b) in exact.iter().zip(&numeric) {
+            assert!((a - b).abs() <= 1e-7 * scale, "row {row}: {a} {b} of {scale}");
+        }
     }
-    assert!(
-        max_offset > 0.0,
-        "the fixture must carry a nonzero influence offset"
-    );
 }
 
 /// Block states of the flex no-wiggle fixture at a flat β (marginal, slope, score warp),
@@ -6060,12 +6056,11 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
                 row, &states, &slices, &q_geom, &direction,
             )
             .expect("primary image of the direction");
-        let base = family
-            .build_row_flex_fifth_base_with_states(row, &states, &primary)
-            .expect("fifth-order row base");
+        let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
         let axes = family
-            .row_flex_fifth_contract_all_primary_axes_from_base(&base, &u, &v)
-            .expect("fifth contraction");
+            .flex_row_derivatives::<5>(row, &states, &primary, q)
+            .expect("fifth-order row")
+            .fifth(&u, &v);
         let mut analytic = Array2::<f64>::zeros((primary.total, primary.total));
         for (axis, &weight) in w.iter().enumerate() {
             analytic.scaled_add(weight, &axes[axis]);
@@ -6375,7 +6370,7 @@ fn flex_contraction_fixture_family(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
@@ -6465,8 +6460,8 @@ fn perturb_flex_ghw_block_states(
 }
 
 /// #932-2 / #1454: the production fourth contraction
-/// `D_u D_v H = row_flex_primary_fourth_contracted_exact` is the single-source
-/// jet path (`flex_jet` `flex_timepoint_inputs_generic` at `Jet4`). It is checked
+/// `D_u D_v H = row_flex_primary_fourth_contracted_exact` reads the row's order-four
+/// expansion. It is checked
 /// here against an INDEPENDENT scalar finite difference of the production THIRD
 /// contraction `D_u H = row_flex_primary_third_contracted_exact` along the second
 /// direction `v` (g/h/w axes), re-solving the moving-boundary intercept exactly at
@@ -6601,7 +6596,7 @@ fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMargin
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -6826,7 +6821,7 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         let sd = score_runtime.basis_dim();
         let ld = link_runtime.basis_dim();
@@ -8658,7 +8653,7 @@ fn make_timewiggle_test_family(
         time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
         time_wiggle_ncols: TIMEWIGGLE_TEST_NCOLS,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -9393,7 +9388,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: cache,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         }
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
@@ -9770,7 +9765,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));

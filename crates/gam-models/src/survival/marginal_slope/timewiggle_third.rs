@@ -22,6 +22,7 @@
 
 use super::information_third::static_row_fifth;
 use super::information_third_dynamic::{contract_fifth_all_primary_axes, dynamic_row_fifth};
+use super::timepoint_exact::flex_jet::FlexRowDerivatives;
 use super::*;
 
 /// z-block positions of the entry index, the exit index and the raw derivative index; the
@@ -664,10 +665,10 @@ impl ZetaRowCalculus<'_> {
 }
 
 /// A row's ℓ contractions along primary directions from the family's own row program: the FLEX
-/// program through its direction-independent base, or the rigid program at its resolved primary
+/// program's expansion in the primaries, or the rigid program at its resolved primary
 /// point, each built once per row.
 enum ZetaRowProgram<'a> {
-    Flex(FlexThirdRowBase),
+    Flex(FlexRowDerivatives),
     Rigid(RigidRowPoint<'a>),
 }
 
@@ -983,18 +984,13 @@ impl SurvivalMarginalSlopeFamily {
         let k0 = zeta_row.geometry.q_matrices(zero, 0);
         let (gradient, hessian, program) = if self.flex_active() {
             let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-            let (_, gradient, hessian) = self.compute_row_flex_primary_gradient_hessian_exact(
-                row,
-                block_states,
-                &q_geom,
-                &frame.primary,
-            )?;
-            let base = if fifth_order {
-                self.build_row_flex_fifth_base_with_states(row, block_states, &frame.primary)?
+            let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+            let row_nll = if fifth_order {
+                self.flex_row_derivatives::<5>(row, block_states, &frame.primary, q)?
             } else {
-                self.build_row_flex_third_base_with_states(row, block_states, &frame.primary)?
+                self.flex_row_derivatives::<4>(row, block_states, &frame.primary, q)?
             };
-            (gradient, hessian, ZetaRowProgram::Flex(base))
+            (row_nll.gradient(), row_nll.hessian(), ZetaRowProgram::Flex(row_nll))
         } else {
             let point = self.rigid_row_point(block_states, row, fifth_order)?;
             let (gradient, hessian) = self.rigid_row_point_gradient_hessian(&point)?;
@@ -2180,15 +2176,9 @@ impl SurvivalMarginalSlopeFamily {
         let k0 = zeta_row.geometry.q_matrices(zero, 0);
         let (gradient, hessian, program) = if flex {
             let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
-            let (_, gradient, hessian) = self.compute_row_flex_primary_gradient_hessian_exact(
-                row,
-                block_states,
-                &q_geom,
-                &frame.primary,
-            )?;
-            let base =
-                self.build_row_flex_third_base_with_states(row, block_states, &frame.primary)?;
-            (gradient, hessian, ZetaRowProgram::Flex(base))
+            let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+            let row_nll = self.flex_row_derivatives::<4>(row, block_states, &frame.primary, q)?;
+            (row_nll.gradient(), row_nll.hessian(), ZetaRowProgram::Flex(row_nll))
         } else {
             let point = self.rigid_row_point(block_states, row, false)?;
             let (gradient, hessian) = self.rigid_row_point_gradient_hessian(&point)?;
@@ -2259,7 +2249,7 @@ impl SurvivalMarginalSlopeFamily {
         dir: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
         match program {
-            ZetaRowProgram::Flex(base) => self.row_flex_third_contract_from_base(base, dir),
+            ZetaRowProgram::Flex(row_nll) => Ok(row_nll.third(dir)),
             ZetaRowProgram::Rigid(point) => in_slope_frame!(self, P, Frame, {
                 let primaries = rigid_frame_point::<P>(&point.primaries)?;
                 Ok(primary_square_array(Self::rigid_third_contracted_at::<P, Frame>(
@@ -2280,9 +2270,7 @@ impl SurvivalMarginalSlopeFamily {
         v: &Array1<f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
         match program {
-            ZetaRowProgram::Flex(base) => {
-                self.row_flex_fifth_contract_all_primary_axes_from_base(base, u, v)
-            }
+            ZetaRowProgram::Flex(row_nll) => Ok(row_nll.fifth(u, v)),
             ZetaRowProgram::Rigid(point) => match &point.fifth {
                 Some(RigidRowFifth::Static(fifth)) => contract_fifth_all_primary_axes(fifth, u, v),
                 Some(RigidRowFifth::Dynamic(fifth)) => contract_fifth_all_primary_axes(fifth, u, v),
@@ -2303,7 +2291,7 @@ impl SurvivalMarginalSlopeFamily {
         v: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
         match program {
-            ZetaRowProgram::Flex(base) => self.row_flex_fourth_contract_from_base(base, u, v),
+            ZetaRowProgram::Flex(row_nll) => Ok(row_nll.fourth(u, v)),
             ZetaRowProgram::Rigid(point) => in_slope_frame!(self, P, Frame, {
                 let primaries = rigid_frame_point::<P>(&point.primaries)?;
                 Ok(primary_square_array(Self::rigid_fourth_contracted_at::<P, Frame>(

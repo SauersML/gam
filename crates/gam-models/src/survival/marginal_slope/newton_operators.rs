@@ -175,14 +175,9 @@ impl SurvivalMarginalSlopeFamily {
                 for idx in range {
                     let row = row_iter[idx];
                     self.row_dynamic_q_geometry_into(row, block_states, &mut q_geom)?;
-                    let h_pi = self
-                        .compute_row_flex_primary_gradient_hessian_exact(
-                            row,
-                            block_states,
-                            &q_geom,
-                            &primary,
-                        )?
-                        .2;
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<3>(row, block_states, &primary, q)?;
+                    let h_pi = row_nll.hessian();
                     let u_d = self.row_primary_direction_from_flat_dynamic_with_q_geometry(
                         row,
                         block_states,
@@ -190,8 +185,7 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_beta_flat,
                     )?;
-                    let mut t_ud =
-                        self.row_flex_primary_third_contracted_exact(row, block_states, &u_d)?;
+                    let mut t_ud = row_nll.third(&u_d);
                     let mut h_ud = h_pi.dot(&u_d);
                     let w = row_weights[row];
                     if w != 1.0 {
@@ -262,11 +256,10 @@ impl SurvivalMarginalSlopeFamily {
                         &q_geom,
                         d_v,
                     )?;
-                    let mut q_de =
-                        self.row_flex_primary_fourth_contracted_exact(row, block_states, &ud, &ue)?;
-                    let t_d =
-                        self.row_flex_primary_third_contracted_exact(row, block_states, &ud)?;
-                    let mut gamma = t_d.dot(&ue);
+                    let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                    let row_nll = self.flex_row_derivatives::<4>(row, block_states, &primary, q)?;
+                    let mut q_de = row_nll.fourth(&ud, &ue);
+                    let mut gamma = row_nll.third(&ud).dot(&ue);
                     let w = row_weights[row];
                     if w != 1.0 {
                         gamma.mapv_inplace(|v| v * w);
