@@ -69,7 +69,7 @@ use gam_models::inference::model::{
 use gam_problem::{BlockRole, EstimationError};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorGeometry, ConstrainedProjectionLaw, constrained_posterior_correction,
+    ConstrainedPosteriorGeometry, ConstrainedProjectionLaw,
 };
 use gam_solve::mixture_link::{
     InverseLinkJet, beta_logistic_inverse_link_jetwith_param_partials,
@@ -469,13 +469,11 @@ pub fn smoothing_corrected_factorized_backend<'a>(
             .transpose()?;
         let shift = slope.map(|slope| active_factor.dot(&active_factor.t().dot(&slope)));
         backend.with_smoothing_correction(active_factor, |ambient| match posterior.zip(shift) {
-            Some((posterior, shift)) => constrained_posterior_correction(
-                ambient
-                    .apply_ambient_active(&posterior.constraints.a.t().to_owned())?
-                    .view(),
-                &(posterior.unconstrained_center()? + &shift),
-                &posterior.constraints,
-            ),
+            Some((posterior, shift)) => {
+                let normals =
+                    ambient.apply_ambient_active(&posterior.constraints.a.t().to_owned())?;
+                Ok(posterior.under(normals.view(), &shift)?.correction()?.cloned())
+            }
             None => Ok(None),
         })
     })
@@ -3530,7 +3528,7 @@ mod tests {
             .and_then(|geometry| geometry.constrained_posterior.as_ref())
             .expect("constrained geometry")
             .smoothing_corrected(&array![[1.0]], &smoothing_correction, &array![0.0])
-            .and_then(|(ambient, law)| law.truncated_covariance(&ambient))
+            .and_then(|(ambient, law)| law.covariance(&ambient))
             .expect("the corrected law's covariance");
         fit.log_lambdas = array![0.0];
         fit.lambdas = array![1.0];

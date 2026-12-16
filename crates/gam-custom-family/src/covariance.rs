@@ -840,7 +840,7 @@ pub fn smoothing_correction(
         Some(posterior) => posterior
             .slope_at_mode(precision, 1.0)
             .and_then(|slope| posterior.smoothing_corrected(ambient, &first_order, &slope))
-            .and_then(|(ambient, law)| law.truncated_covariance(&ambient)),
+            .and_then(|(ambient, law)| law.covariance(&ambient)),
         None => Ok(ambient + &first_order),
     };
     Ok(truncated

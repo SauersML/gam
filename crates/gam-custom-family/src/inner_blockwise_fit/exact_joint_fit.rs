@@ -1128,22 +1128,38 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     if -trial_log_likelihood + trial_penalty.value > objective + early_exit_slack {
                         break 'trial Refusal::Objective;
                     }
-                    let evaluation = load_joint_gradient_evaluation(
+                    let curvature = load_joint_gradient_evaluation(
                         family,
                         specs,
                         options,
                         &trial,
                         use_workspace,
                         trial_workspace.take(),
-                    )?;
-                    let source = joint_hessian_source_at(
-                        family,
-                        specs,
-                        &trial,
-                        &ranges,
-                        evaluation.3.as_ref(),
-                        evaluation.2.as_ref(),
-                    )?;
+                    )
+                    .and_then(|evaluation| {
+                        let source = joint_hessian_source_at(
+                            family,
+                            specs,
+                            &trial,
+                            &ranges,
+                            evaluation.3.as_ref(),
+                            evaluation.2.as_ref(),
+                        )?;
+                        Ok((evaluation, source))
+                    });
+                    let (evaluation, source) = match curvature {
+                        Ok(curvature) => curvature,
+                        // The step is not taken yet: a point without a curvature is refused as
+                        // one without a likelihood is.
+                        Err(error)
+                            if error.is_trial_point_infeasible()
+                                || matches!(error, CustomFamilyError::NumericalFailure { .. }) =>
+                        {
+                            log::debug!("[joint-newton] cycle={cycle} trial refused: {error}");
+                            break 'trial Refusal::Likelihood;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     match acting_information(family, &trial, specs, basis, &source, shares_hessian) {
                         Ok(information) => trial_information = information,
                         Err(_) => break 'trial Refusal::Likelihood,

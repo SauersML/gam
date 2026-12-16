@@ -887,41 +887,51 @@ impl ConstrainedPosteriorGeometry {
         })
     }
 
-    /// This posterior with the uncertainty of the smoothing parameters added: its ambient
-    /// covariance `Σ + C`, `C = J·V_ρ·Jᵀ`, and the law truncated to the same constraints there.
-    /// A constraint too far away to matter leaves the correction of an unconstrained fit.
+    /// This posterior with the uncertainty `C = J·V_ρ·Jᵀ` of the smoothing parameters added to the
+    /// covariance `Σ` of its Gaussian. `normals` is `(Σ + C)·Aᵀ`, and `shift` is `C·g` with `g` the
+    /// slope of the log density at the mode ([`Self::slope_at_mode`]). A constraint too far away to
+    /// matter leaves the correction of an unconstrained fit.
     ///
     /// To first order the joint log density at the mode is
-    /// `gᵀb − ½·bᵀΣ⁻¹b + bᵀΣ⁻¹J·δ − ½·δᵀ(V_ρ⁻¹ + JᵀΣ⁻¹J)·δ` in `b = β − β̂` and `δ = ρ − ρ̂`, with
-    /// `g` the `slope` at the mode. Integrating `δ` out keeps that slope and widens the Gaussian,
-    /// so its centre moves with it, to `ĉ + C·g`. Keeping `ĉ` would flatten the density at the
-    /// mode and leave the law too wide beside an active constraint.
+    /// `gᵀb − ½·bᵀΣ⁻¹b + bᵀΣ⁻¹J·δ − ½·δᵀ(V_ρ⁻¹ + JᵀΣ⁻¹J)·δ` in `b = β − β̂` and `δ = ρ − ρ̂`.
+    /// Integrating `δ` out keeps the slope and widens the Gaussian, so its centre moves with it, to
+    /// `ĉ + C·g`. Keeping `ĉ` would flatten the density at the mode and leave the law too wide
+    /// beside an active constraint.
     ///
-    /// The truncation is rebuilt at `Σ + C`, with its own lift and orthant moments, because a
-    /// lift derived from another covariance is not a projector for this one (#2705).
+    /// The truncation is taken again, because a lift derived from another covariance is not a
+    /// projector for this one (#2705).
+    pub fn under(
+        &self,
+        normals: ArrayView2<'_, f64>,
+        shift: &Array1<f64>,
+    ) -> Result<Self, String> {
+        let center = self.unconstrained_center()? + shift;
+        let correction = constrained_posterior_correction(normals, &center, &self.constraints)?;
+        Ok(Self {
+            unconstrained_center: Some(center),
+            correction,
+            ..self.clone()
+        })
+    }
+
+    /// [`Self::under`] for covariances held as matrices, and the covariance `Σ + C` it is under.
     pub fn smoothing_corrected(
         &self,
         conditional: &Array2<f64>,
         correction: &Array2<f64>,
         slope: &Array1<f64>,
     ) -> Result<(Array2<f64>, Self), String> {
-        let center = self.unconstrained_center()? + &correction.dot(slope);
         let mut ambient = conditional + correction;
         gam_linalg::matrix::symmetrize_in_place(&mut ambient);
-        let truncation =
-            constrained_posterior_correction_from_covariance(&ambient, &center, &self.constraints)?;
-        let law = Self::with_moments(
-            self.constraints.clone(),
-            self.mode.clone(),
-            center,
-            truncation,
-        );
+        let normals = ambient.dot(&self.constraints.a.t());
+        let law = self.under(normals.view(), &correction.dot(slope))?;
         Ok((ambient, law))
     }
 
-    /// The covariance of this law, whose ambient covariance is `ambient`, as a sum of Grams, whose
-    /// diagonal cannot cancel below zero on a coordinate the constraints pin (#2705).
-    pub fn truncated_covariance(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+    /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
+    /// Grams, so the variance of a coordinate the constraints pin is a sum of squares and not a
+    /// cancellation (#2705).
+    pub fn covariance(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
         match self.correction()? {
             Some(correction) => correction.truncated_covariance_psd(ambient, &self.constraints),
             None => Ok(ambient.clone()),

@@ -4058,7 +4058,7 @@ where
             // `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`: `m` solves against the factor instead
             // of a `p × p` product.
             if let Some(factor) = smoothing_correction_factor.take() {
-                let truncation = match constrained_posterior
+                let law = match constrained_posterior
                     .as_ref()
                     .filter(|geometry| geometry.decline().is_none())
                 {
@@ -4071,16 +4071,15 @@ where
                         )?;
                         let ambient_times_normals =
                             qs.dot(&solved) * cov_scale + factor.dot(&factor.t().dot(&normals));
-                        geometry.unconstrained_center().and_then(|center| {
-                            crate::constrained_posterior::constrained_posterior_correction(
-                                ambient_times_normals.view(),
-                                &(center + &factor.dot(&factor.t().dot(&slope_at_mode()))),
-                                &geometry.constraints,
-                            )
-                        })
+                        let shift = factor.dot(&factor.t().dot(&slope_at_mode()));
+                        geometry.under(ambient_times_normals.view(), &shift).map(Some)
                     }
                     None => Ok(None),
                 };
+                let truncation = law
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(|law| law.as_ref().map_or(Ok(None), |law| law.correction()));
                 match truncation {
                     Ok(truncation) => {
                         let standard_errors = crate::estimate::penalty::factorized_standard_errors(
@@ -4088,7 +4087,7 @@ where
                             &inverse_diagonal,
                             cov_scale,
                             Some(&factor),
-                            truncation.as_ref(),
+                            truncation,
                             false,
                         )?;
                         smoothing_correction_factorized =
@@ -4163,7 +4162,7 @@ where
                 {
                     Some(geometry) => geometry
                         .smoothing_corrected(conditional, corr, &slope_at_mode())
-                        .and_then(|(ambient, law)| law.truncated_covariance(&ambient)),
+                        .and_then(|(ambient, law)| law.covariance(&ambient)),
                     None => {
                         let mut ambient = conditional + corr;
                         gam_linalg::matrix::symmetrize_in_place(&mut ambient);
