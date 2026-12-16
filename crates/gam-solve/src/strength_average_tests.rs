@@ -91,7 +91,8 @@ impl Example {
 
     fn law(&self, strengths: &Array1<f64>, average: &StrengthAverage) -> (Array1<f64>, Array2<f64>) {
         let (beta, inverse, ..) = self.at(strengths);
-        let change = average.directions.dot(&average.spread).dot(&average.directions.t());
+        let spread = &average.between + &Array2::from_diag(&average.change());
+        let change = average.directions.dot(&spread).dot(&average.directions.t());
         (beta + &average.shift, inverse * average.noise + change)
     }
 }
@@ -144,13 +145,6 @@ fn the_average_is_the_integral_over_refits() {
         for ((actual, want), variance) in averaged.iter().zip(&mean).zip(covariance.diag()) {
             assert!((actual - want).abs() <= 1e-3 * variance.sqrt(), "{averaged} against {mean}");
         }
-        let gap = 1e-5;
-        let change = (refit(strengths[index].ln() + gap).0 - refit(strengths[index].ln() - gap).0) / (2.0 * gap);
-        assert!(
-            (&average.slope - &change).iter().all(|gap| gap.abs() <= 1e-7),
-            "{} against {change}",
-            average.slope
-        );
     }
 }
 
@@ -184,6 +178,100 @@ fn the_units_of_an_unpenalized_column_do_not_matter() {
         example.law(&strengths, &average).1.slice(s![1.., 1..]).to_owned()
     });
     assert_close(&scaled, &plain, 1e-6);
+}
+
+/// One strength alone gets its average in every entry, narrowed directions and widened ones, and the
+/// distance of its mean from the mode on top.
+#[test]
+fn one_strength_gets_its_average() {
+    let mut example = Example::new();
+    example.penalties.truncate(1);
+    let noise = NoiseVariance::Known(0.4);
+    let mut narrowed = 0;
+    for strength in [1e-3, 0.3, 20.0, 1e9] {
+        let strengths = array![strength];
+        let mut hessian = example.gram.clone();
+        hessian.slice_mut(s![1.., 1..]).scaled_add(strength, &example.penalties[0].local);
+        let mut inverse = Array2::<f64>::eye(4);
+        hessian
+            .cholesky(Side::Lower)
+            .expect("a positive definite Hessian")
+            .solve_mat_in_place(&mut inverse);
+        let average = example.average(&strengths, 0, noise);
+        narrowed += average.change().iter().filter(|&&change| change < 0.0).count();
+        let images = hessian.dot(&average.directions);
+        for ((row, column), image) in images.slice(s![1.., ..]).indexed_iter() {
+            let gap = (image - average.images[[row, column]]).abs();
+            assert!(gap <= 1e-9 * images.column(column).mapv(f64::abs).sum(), "{images}");
+        }
+        let spread = &average.between + &Array2::from_diag(&average.change());
+        let shift = average.shift.view().insert_axis(Axis(1));
+        let law = &inverse * average.noise
+            + average.directions.dot(&spread).dot(&average.directions.t())
+            + shift.dot(&shift.t());
+        let correction = QuadraticFit {
+            gram: &example.gram,
+            response: &example.response,
+            penalties: &example.penalties,
+            strengths: &strengths,
+            noise,
+        }
+        .smoothing_correction(&inverse, &array![[0.5]])
+        .expect("a correction");
+        assert_close(&(inverse * 0.4 + correction), &law, 1e-8);
+    }
+    assert!(narrowed > 0, "no strength narrowed a direction");
+}
+
+/// Six equal penalties on two directions, and the response pulls along the first alone. Each average
+/// leaves about two thirds of the second one's variance, so the lost parts add up to twice what is
+/// there.
+#[test]
+fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
+    let gram = Array2::<f64>::eye(2) * 4.0;
+    let response = array![32_f64.sqrt(), 0.0];
+    let penalties = vec![penalty(Array2::eye(2), 0, 2); 6];
+    let strengths = Array1::from_elem(6, 4.0 / 18.0);
+    let fit = QuadraticFit {
+        gram: &gram,
+        response: &response,
+        penalties: &penalties,
+        strengths: &strengths,
+        noise: NoiseVariance::Known(1.0),
+    };
+    let inverse = Array2::<f64>::eye(2) * (3.0 / 16.0);
+    let mut added = inverse.clone();
+    for index in 0..6 {
+        let average = fit.averaged_over(index).expect("no failure").expect("an average");
+        let spread = &average.between + &Array2::from_diag(&average.change());
+        added += &average.directions.dot(&spread).dot(&average.directions.t());
+    }
+    assert!(added[[1, 1]] < 0.0, "a plain sum is positive too: {added}");
+    let correction = fit.smoothing_correction(&inverse, &Array2::eye(6)).expect("a correction");
+    let covariance = inverse + correction;
+    let (variances, _) = covariance.eigh(Side::Lower).expect("a symmetric matrix");
+    assert!(variances[0] > 0.01, "{covariance}");
+}
+
+/// Two parameters that the data hardly tell apart have a huge covariance along their trade. Their
+/// averages replace all of it. The part between them, kept beside the averages, made variances
+/// negative.
+#[test]
+fn the_covariance_of_averaged_parameters_does_not_matter() {
+    let example = Example::new();
+    let strengths = array![1.5, 0.6];
+    let inverse = example.at(&strengths).1;
+    let fit = QuadraticFit {
+        gram: &example.gram,
+        response: &example.response,
+        penalties: &example.penalties,
+        strengths: &strengths,
+        noise: NoiseVariance::Known(0.4),
+    };
+    let trade = array![[1e4, -9999.0], [-9999.0, 1e4]];
+    let [without, with] = [Array2::zeros((2, 2)), trade]
+        .map(|rho_covariance| fit.smoothing_correction(&inverse, &rho_covariance).expect("a correction"));
+    assert_eq!(without, with);
 }
 
 /// A penalty that restrains nothing keeps its place among the strengths and changes nothing.
@@ -253,22 +341,4 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
         let want = 0.7 * slope[row] * slope[column];
         assert!((actual - want).abs() <= 1e-8, "{correction} against the slope {slope}");
     }
-}
-
-/// Two parameters that move together and one at its limit. The covariance is the inverse of
-/// `[[2, 1], [1, 3]]`, so each of the two keeps `1/H_kk` when the other is held.
-#[test]
-fn a_parameter_keeps_the_variance_it_has_with_the_others_held() {
-    let own = own_variances(&array![[0.6, -0.2, 0.0], [-0.2, 0.4, 0.0], [0.0, 0.0, 0.0]])
-        .expect("a spectrum");
-    assert!((own[0] - 1.0 / 2.0).abs() < 1e-14, "{own}");
-    assert!((own[1] - 1.0 / 3.0).abs() < 1e-14, "{own}");
-    assert_eq!(own[2], 0.0);
-}
-
-/// Only the sum of the two is known to vary, so neither has a part of its own.
-#[test]
-fn a_parameter_held_in_part_has_no_variance_of_its_own() {
-    let own = own_variances(&array![[1.0, 1.0], [1.0, 1.0]]).expect("a spectrum");
-    assert_eq!(own, array![0.0, 0.0]);
 }

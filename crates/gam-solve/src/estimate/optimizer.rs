@@ -4143,9 +4143,8 @@ where
             ));
         }
 
-        // Vp = Vb + C, both terms on the SAME dispersion (variance) scale. `C` is `J·V_ρ·Jᵀ` with
-        // each parameter's own part exchanged for the average over it (`crate::strength_average`),
-        // which carries the same units.
+        // Vp = Vb + C, both terms on the SAME dispersion (variance) scale. `C` averages over each
+        // smoothing parameter (`crate::strength_average`), or is `J·V_ρ·Jᵀ`, which has the same units.
         //
         // The smoothing correction is built from the coefficient sensitivities
         // J = dβ̂/dρ = −H⁻¹(λ_k S_k β̂), which are linear in β̂, and from

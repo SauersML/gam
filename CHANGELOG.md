@@ -553,6 +553,7 @@
   and of a single-cause survival fit is now averaged over each smoothing parameter by an integral
   along one line, without a refit. Beforehand every number of degrees of freedom of the term is
   equally likely. The curve stays where it was, and its distance from the average counts as variance.
+  With several smoothing parameters each is averaged with the others at their best values.
   An interval can also become narrower, where the chosen parameter smooths less than most of those
   the data allow, so a corrected standard error can lie below the conditional one. For a response
   that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
