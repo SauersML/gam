@@ -3332,14 +3332,7 @@ fn refuse_a_falling_tail(
 ) -> Result<(), EstimationError> {
     match super::flat_tail::walk_tails(obj, config, context, result, None)? {
         FlatTail::Settled => Ok(()),
-        FlatTail::Minimum => {
-            // The probes left the objective elsewhere, and a certificate is measured from
-            // the terminal state's own baseline.
-            if terminal_state_is_reset(obj, config) {
-                obj.reset();
-            }
-            own_certified_point_again(obj, config, context, result)
-        }
+        FlatTail::Minimum => own_certified_point_again(obj, config, context, result),
         FlatTail::Falls { rho, value } => {
             let reason = format!(
                 "the point sits on a level tail, and the criterion is {:.6e} lower further \
@@ -3362,12 +3355,21 @@ fn refuse_a_falling_tail(
 /// Evaluate the certified point again after probes elsewhere, and record that evaluation as
 /// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
 /// and fit assembly compares it with the certified point bit by bit (#2155).
+///
+/// The certificate was judged on the first evaluation, so it stands only when this one gives
+/// the same value to rounding. Where the terminal state is a reset one, both start from that
+/// baseline: an inner solve that started from the last probe's coefficients would end
+/// elsewhere within its tolerance. Any other change means that the criterion depends on what
+/// was evaluated before.
 fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<(), EstimationError> {
+    if terminal_state_is_reset(obj, config) {
+        obj.reset();
+    }
     let restored = obj
         .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
         .map_err(|err| {
@@ -3376,6 +3378,26 @@ fn own_certified_point_again(
                  elsewhere: {err}"
             ))
         })?;
+    let bound = outer_value_agreement_bound(result.final_value, restored.cost);
+    let change = (restored.cost - result.final_value).abs();
+    log::debug!(
+        "[CERTIFICATE] {context}: evaluated the certified point again, value changed by \
+         {change:.3e} (bound {bound:.3e})"
+    );
+    if change.is_nan() || change > bound {
+        let reason = format!(
+            "the certified point does not reproduce its value after probing elsewhere: \
+             certified {:.16e}, now {:.16e}, roundoff bound {bound:.3e}",
+            result.final_value, restored.cost,
+        );
+        return Err(outer_nonconvergence_error(
+            context,
+            &reason,
+            result,
+            result.final_grad_norm,
+            StationarityStandard::NoComparison,
+        ));
+    }
     let bounds = outer_model_domain_bounds_template(config, result.rho.len());
     let projected = project_gradient_vector(
         &result.rho,
