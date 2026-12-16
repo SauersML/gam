@@ -408,7 +408,8 @@ pub(crate) fn build_matern_operator_penalty_candidates(
         &ops.d0,
         &ops.d1,
         &ops.d2,
-        ops.third_order_gram.as_ref(),
+        ops.d3.as_ref(),
+        ops.decay,
         &matern_spec,
     )
 }
@@ -1702,9 +1703,6 @@ pub fn auto_streaming_chunk_size_for_dense(n_rows: usize, n_basis_cols: usize) -
 
 #[cfg(test)]
 mod sphere_wahba_kernels_are_distinct_tests;
-
-#[cfg(test)]
-mod spherical_wahba_spectrum_tests;
 
 #[cfg(test)]
 mod wahba_kernel_spectral_truth_tests;

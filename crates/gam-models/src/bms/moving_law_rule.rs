@@ -120,9 +120,7 @@ pub struct MovingLawArmScore {
     /// residual `ζ` for the location-scale Gaussian arm; `None` for an arm that
     /// anchors on an estimated law. An arm whose screen fails is scored and
     /// recorded, but it is not a candidate: it would anchor on a law the data
-    /// reject. `None` in a payload written before the screen was recorded, whose
-    /// rule took every arm as a candidate.
-    #[serde(default)]
+    /// reject.
     pub adequacy: Option<LatentNormalAdequacy>,
 }
 
@@ -1518,33 +1516,6 @@ mod tests {
         );
     }
 
-    /// An arm score saved before the screen was recorded loads with none, and reads
-    /// as admissible, the rule it was chosen by; a current one round-trips with its
-    /// screen.
-    #[test]
-    fn an_arm_score_saved_before_its_screen_loads_as_admissible_2926() {
-        let score = MovingLawArmScore {
-            arm: MovingLawArm::LocationScaleGaussian,
-            loss: 0.65,
-            difference: 4.7e-6,
-            row_se: 8.0e-6,
-            fold_se: 7.9e-6,
-            adequacy: Some(screen(false)),
-        };
-        let text = serde_json::to_string(&score).expect("serialize");
-        let reloaded: MovingLawArmScore = serde_json::from_str(&text).expect("round-trip");
-        assert_eq!(reloaded, score);
-        assert!(!reloaded.admissible());
-        let mut older: serde_json::Value = serde_json::to_value(&score).expect("serialize");
-        older
-            .as_object_mut()
-            .expect("a score is an object")
-            .remove("adequacy")
-            .expect("the screen is written");
-        let loaded: MovingLawArmScore = serde_json::from_value(older).expect("an older score");
-        assert!(loaded.adequacy.is_none() && loaded.admissible());
-    }
-
     /// With fold means that carry no shared error the rule reads the row-level
     /// standard error: it takes the simplest arm within one of the lowest loss,
     /// and a more complex arm only once every simpler one is more than one behind.
@@ -1942,9 +1913,8 @@ mod tests {
     }
 
     /// A record that names why it carries no certificate round-trips through the
-    /// saved model, a model saved before the field existed loads without it, the
-    /// save-time check admits it, and `require_certified` refuses it with its
-    /// reason, never taking the reason in place of the certificate.
+    /// saved model, the save-time check admits it, and `require_certified` refuses
+    /// it with its reason, never taking the reason in place of the certificate.
     #[test]
     fn an_uncertified_moving_law_round_trips_and_certification_refuses_it_2926() {
         // Any stated reason: the record, not the reason, is under test.
@@ -1981,12 +1951,8 @@ mod tests {
             certificate: None,
             uncertified: None,
         };
-        let mut old: serde_json::Value = serde_json::to_value(&provisional).expect("serialize");
-        old.as_object_mut().expect("an object").remove("uncertified");
-        let loaded: LatentLawConsumed = serde_json::from_value(old).expect("an old record loads");
-        assert_eq!(loaded, provisional);
         assert!(
-            loaded.require_recorded("save").is_err(),
+            provisional.require_recorded("save").is_err(),
             "a provisional record with no reason is never saved"
         );
     }

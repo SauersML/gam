@@ -46,8 +46,6 @@ use ndarray::{Array1, Array2};
 /// its construction sites name it unchanged.
 #[derive(Clone, Debug)]
 pub struct LaplaceTrustworthiness {
-    /// Per-direction standardized skewness `γ_r`.
-    pub directional_skewness: Array1<f64>,
     /// Indices of the directions whose skewness exceeds the auto-derived
     /// validity threshold (the curvature-heavy, non-Gaussian block).
     pub untrustworthy_directions: Vec<usize>,
@@ -318,7 +316,6 @@ pub fn laplace_trustworthiness_from_skewness(
         }
     }
     LaplaceTrustworthiness {
-        directional_skewness: directional_skewness.clone(),
         untrustworthy_directions,
         threshold,
         max_abs_skewness,
@@ -971,7 +968,6 @@ mod tests {
     #[test]
     fn fallback_required_true_when_directions_nonempty() {
         let lt = LaplaceTrustworthiness {
-            directional_skewness: array![1.0_f64],
             untrustworthy_directions: vec![0],
             threshold: 0.5,
             max_abs_skewness: 1.0,
@@ -982,7 +978,6 @@ mod tests {
     #[test]
     fn fallback_required_false_when_directions_empty() {
         let lt = LaplaceTrustworthiness {
-            directional_skewness: array![0.1_f64],
             untrustworthy_directions: vec![],
             threshold: 0.5,
             max_abs_skewness: 0.1,

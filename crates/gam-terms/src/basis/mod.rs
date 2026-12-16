@@ -30,11 +30,13 @@ mod polylog;
 // ---- Core types, evaluation, planning, and the (ψ) derivative engine ----
 mod bspline_build;
 mod bspline_eval;
+mod bspline_rows;
 mod center_selection;
-pub mod closed_form_operator;
 mod cubic_regression;
+mod curve_penalties;
 mod derivative_penalty;
 pub(crate) mod duchon_kernel_math;
+mod duchon_pair_kernel;
 mod duchon_psi_derivatives;
 mod duchon_radial_profile;
 mod duchon_thinplate;
@@ -55,21 +57,11 @@ mod streaming_design;
 mod types;
 mod workspace_cache;
 
-/// Closed-form scalar building blocks for Riesz, Matérn, and isotropic
-/// hybrid Duchon kernels.
-///
-/// Fourier convention: f̂(ω) = ∫ e^{-iω·x} f(x) dx,
-/// f(x) = (2π)^{-d} ∫ e^{iω·x} f̂(ω) dω.
-///
-/// Riesz kernel:  R_j^d(r) = F^{-1}{|ρ|^{-2j}}(r).
-/// Matérn block:  M_ℓ^d(r; κ) = F^{-1}{(|ρ|² + κ²)^{-ℓ}}(r).
-pub mod closed_form_penalty;
-
 pub mod radial_profile;
 
 // ---- Flat re-exports: preserve the external `basis::X` path surface ----
 
-pub use internal::{generate_full_knot_vector, quantile_knot_support};
+pub use internal::{generate_full_knot_vector, quantile_knot_support, quantile_knots};
 
 pub use constant_curvature_smooth::{
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, ConstantCurvatureKernelPsiJets,
@@ -95,7 +87,8 @@ pub use measure_jet_smooth::{
     MeasureJetIdentifiability, MeasureJetRangeBracket, affine_function_nullspace_form,
     build_measure_jet_basis, build_measure_jet_basis_psi_derivatives, measure_jet_affine_head_lift,
     measure_jet_band,
-    measure_jet_energy_form, measure_jet_ln_range_window, measure_jet_multiscale_mode,
+    measure_jet_energy_form, measure_jet_function_weights, measure_jet_ln_range_window,
+    measure_jet_multiscale_mode,
     measure_jet_quadrature_nodes, measure_jet_range_bracket,
     measure_jet_range_feasibility_ceiling, measure_jet_support_curve,
     realized_measure_jet_length_scale,
@@ -107,21 +100,20 @@ pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
 };
 
-pub(crate) use cyclic::{
-    create_cyclic_bspline_basis_dense, cyclic_knot_anchor, cyclic_uniform_knot_vector,
-    wrap_to_period,
-};
+pub(crate) use cyclic::{cyclic_uniform_knot_vector, wrap_to_period};
 
 // Concern modules: flatten each onto `basis::` so external paths are unchanged.
 pub use bspline_build::*;
 pub use bspline_eval::*;
+pub(crate) use bspline_rows::{BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK};
 pub use center_selection::*;
-pub use closed_form_operator::ClosedFormPenaltyOperator;
 pub use cubic_regression::CubicRegressionBasis;
-pub(crate) use cubic_regression::select_cr_knots;
+pub(crate) use cubic_regression::{natural_cubic_chart, select_cr_knots};
+pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
 pub use derivative_penalty::*;
 pub use duchon_kernel_math::*;
 pub(crate) use duchon_radial_profile::*;
+pub(crate) use duchon_pair_kernel::DuchonPairKernel;
 pub use duchon_psi_derivatives::*;
 pub use duchon_thinplate::*;
 pub use fixed::FixedBasis;
@@ -162,5 +154,3 @@ mod zz_aniso_psi_rotation_2760_tests;
 mod zz_duchon_axis_psi_2735_tests;
 #[cfg(test)]
 mod zz_duchon_chart_psi_979_tests;
-#[cfg(test)]
-mod zz_exterior_boundary_slopes_tests;

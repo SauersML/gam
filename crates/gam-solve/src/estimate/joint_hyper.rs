@@ -334,9 +334,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             config.link_kind.mixture_state().cloned(),
             config.link_kind.sas_state().copied(),
         );
-        if let Some(store) = opts.persistent_warm_start_store.clone() {
-            reml_state.attach_persistent_warm_start_store(store);
-        }
 
         Ok(Self {
             conditioning,
@@ -395,13 +392,9 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// construction design, before any trial point has moved the surface.
     /// `reset_surface` keeps the freeze, and later calls return without solving.
     ///
-    /// The joint evaluator attaches persistent warm-start storage at
-    /// construction time, so the fixed-design precondition ("anchor before the
-    /// disk layer exists") is no longer available here. Suspend that layer for
-    /// the canonical `rho = 0` solve instead. The shared anchor clears every
-    /// in-memory predictor and adaptive signal before solving, which makes the
-    /// resulting nuisance a function of the data, the model spec and the
-    /// construction design alone.
+    /// The shared anchor clears every in-memory predictor and adaptive signal
+    /// before solving, which makes the resulting nuisance a function of the data,
+    /// the model spec and the construction design alone.
     fn anchor_fit_nuisance(
         &self,
         external_hyper_count: usize,
@@ -414,15 +407,13 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
         let k = self.reml_state.canonical_penalties.len();
 
-        self.reml_state.without_persistent_warm_start_store(|| {
-            super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
-                &self.reml_state,
-                &resolved_likelihood_scale,
-                k,
-                None,
-                external_hyper_count,
-            )
-        })
+        super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
+            &self.reml_state,
+            &resolved_likelihood_scale,
+            k,
+            None,
+            external_hyper_count,
+        )
     }
 
     /// Stage (or clear) the frozen-weight GLM first-Fisher-step Gram for the

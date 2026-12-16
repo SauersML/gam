@@ -1,3 +1,2 @@
-mod gpu_pirls_gating;
 mod gpu_runtime_global_init_is_deterministic_and_idempotent;
 mod gpu_spectral_leverage_diagonal_matches_cpu;

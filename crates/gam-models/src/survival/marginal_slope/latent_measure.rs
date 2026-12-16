@@ -77,8 +77,7 @@ pub(crate) struct SurvivalLatentScoreCalibration {
     pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     /// The (normalised, pre-calibration) latent scores the gate was handed.
     pub(crate) raw_scores: Array2<f64>,
-    /// The conditioning span `a(C)` the conditional branch used, when it was
-    /// built. `None` when the CTN Stage-1 absorber suppressed it.
+    /// The conditioning span `a(C)`; `None` under a declared law, whose fit runs no gate.
     pub(crate) conditioning: Option<std::sync::Arc<Array2<f64>>>,
 }
 
@@ -147,17 +146,6 @@ pub(crate) fn anchored_kernel_unavailable_reason(
             );
         }
     }
-    if spec
-        .score_influence_jacobian
-        .as_ref()
-        .is_some_and(|jacobian| jacobian.ncols() > 0)
-    {
-        return Some(
-            "a declared latent law is not yet supported together with a CTN Stage-1 \
-             influence absorber: the absorber shifts the de-nested index through the \
-             closed-form frame's trailing primary",
-        );
-    }
     if !matches!(
         spec.slope_template,
         SurvivalCovariateTermBlockTemplate::Static
@@ -197,16 +185,6 @@ pub(crate) fn resolve_survival_latent_score_calibration(
     marginal_design: &TermCollectionDesign,
     data: ArrayView2<'_, f64>,
 ) -> Result<SurvivalLatentScoreCalibration, String> {
-    // #461 seam, mirrored from BMS: when a CTN Stage-1 influence absorber is
-    // active the conditional leakage is already absorbed by the absorber's own
-    // orthogonalisation, and replacing z here would perturb the widened-marginal
-    // predict seam. Neither the span test nor a local law is then engaged; the
-    // pooled checks still are, because they are about the marginal law of z and
-    // the absorber says nothing about that.
-    let absorber_active = spec
-        .score_influence_jacobian
-        .as_ref()
-        .is_some_and(|jacobian| jacobian.ncols() > 0);
     // gam#2923/gam#2926: a declared finite law, the pooled empirical law and the
     // location-scale law are finite laws the anchored frame carries, and the
     // default is one only where the score's law departs from the Gaussian law.
@@ -258,7 +236,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
     let context_cols =
         estimated_latent_law::marginal_formula_context_columns(&spec.marginalspec, data.ncols())?;
     let context_features = data.select(ndarray::Axis(1), &context_cols);
-    let local_context = (!absorber_active && !context_cols.is_empty()).then(|| {
+    let local_context = (!context_cols.is_empty()).then(|| {
         estimated_latent_law::LocalLawContext {
             features: context_features.view(),
             feature_cols: context_cols.clone(),
@@ -268,7 +246,6 @@ pub(crate) fn resolve_survival_latent_score_calibration(
         &spec.z,
         &spec.weights,
         &spec.latent_z_policy,
-        absorber_active,
         &marginal_design.design,
         local_context.as_ref(),
         support,
@@ -291,15 +268,15 @@ pub(crate) fn resolve_survival_latent_score_calibration(
         moving_law: resolved.moving_law,
         primary_build: resolved.primary_build,
         raw_scores: resolved.raw_scores,
-        conditioning: resolved.conditioning,
+        conditioning: Some(resolved.conditioning),
     })
 }
 
 /// The gate itself, over exactly the things it reads.
 ///
 /// Split out from the spec-shaped entry point above so it is directly
-/// exercisable: the decision is about `z`, the weights, the policy, the
-/// absorber flag, the marginal design and the context covariates, and nothing
+/// exercisable: the decision is about `z`, the weights, the policy, the marginal
+/// design and the context covariates, and nothing
 /// else about a survival term spec bears on it.
 pub(crate) struct ResolvedLatentScoreCalibration {
     pub(crate) per_score: Vec<LatentMeasureCalibration>,
@@ -310,25 +287,22 @@ pub(crate) struct ResolvedLatentScoreCalibration {
     pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     pub(crate) raw_scores: Array2<f64>,
     pub(crate) calibrated_scores: Array2<f64>,
-    pub(crate) conditioning: Option<std::sync::Arc<Array2<f64>>>,
+    /// The span `a(C)` the scores were conditioned on.
+    pub(crate) conditioning: std::sync::Arc<Array2<f64>>,
 }
 
 pub(crate) fn resolve_latent_score_calibration_from_parts(
     scores: &Array2<f64>,
     weights: &Array1<f64>,
     policy: &LatentZPolicy,
-    absorber_active: bool,
     marginal_design: &DesignMatrix,
     local_context: Option<&estimated_latent_law::LocalLawContext<'_>>,
     support: EmpiricalLatentMeasureSupport,
 ) -> Result<ResolvedLatentScoreCalibration, String> {
     let k = scores.ncols();
     let raw_scores = scores.clone();
-    let conditioning = if absorber_active {
-        None
-    } else {
-        Some(marginal_design.try_to_dense_arc("survival marginal-slope conditional latent-z gate")?)
-    };
+    let conditioning =
+        marginal_design.try_to_dense_arc("survival marginal-slope conditional latent-z gate")?;
 
     let mut calibrations = Vec::with_capacity(k);
     let mut measures = Vec::with_capacity(k);
@@ -344,7 +318,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             &raw,
             weights,
             policy,
-            conditioning.as_ref().map(|design| design.view()),
+            Some(conditioning.view()),
             local_context,
             support,
             "survival-marginal-slope",
@@ -379,15 +353,8 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
         let calibrated = match &decision.calibration {
             LatentMeasureCalibration::None => raw,
             LatentMeasureCalibration::ConditionalLocationScale(cal) => {
-                // The conditional branch is only reachable when the gate had a
-                // conditioning block to fire on, so it is present here.
-                let a_block = conditioning.as_ref().ok_or_else(|| {
-                    "survival marginal-slope conditional latent calibration requires the \
-                     marginal conditioning block"
-                        .to_string()
-                })?;
                 FittedLatentScoreMap::conditional_only(cal)
-                    .calibrate(raw.view(), Some(a_block.view()))?
+                    .calibrate(raw.view(), Some(conditioning.view()))?
             }
         };
         if !matches!(decision.calibration, LatentMeasureCalibration::None) {
@@ -407,12 +374,12 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
         certificate_laws.push(decision.certificate_law);
     }
     if let Some(evidence) = joint_evidence {
-        let (Some(span), Some(context), LatentMeasureSpec::Auto { grid_size }) =
-            (conditioning.as_ref(), local_context, policy.latent_measure)
+        let (Some(context), LatentMeasureSpec::Auto { grid_size }) =
+            (local_context, policy.latent_measure)
         else {
             return Err(
-                "survival marginal-slope: a score's law was found to move without the span, the \
-                 context or the default policy it is estimated under"
+                "survival marginal-slope: a score's law was found to move without the context or \
+                 the default policy it is estimated under"
                     .to_string(),
             );
         };
@@ -424,7 +391,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             &calibrations,
             finite,
             weights,
-            span.view(),
+            &conditioning,
             context.features,
             grid_size,
             policy,
@@ -512,21 +479,16 @@ fn route_multi_score_latent_laws(
 /// score the likelihood integrates over, so running this on the raw axis would
 /// model a different object than the one `c(a)` has to correct for.
 ///
-/// Returns the pooled field when there is no conditioning block (the #461
-/// absorber suppressed it — there is then no span to condition on and the
-/// pooled matrix is the only defined answer), and when the pair-wise Rao gate
-/// does not fire.
+/// Returns the pooled field when there is no conditioning block, and when the
+/// pair-wise Rao gate does not fire.
 pub(crate) fn resolve_score_covariance_field(
     scores: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
     conditioning: Option<ArrayView2<'_, f64>>,
 ) -> Result<ScoreCovarianceField, String> {
-    let pooled = marginal_slope_covariance_from_scores(scores, &weights.to_owned())?;
-    let Some(conditioning) = conditioning else {
-        return Ok(ScoreCovarianceField::pooled(pooled));
-    };
-    match crate::bms::ConditionalScoreCovariance::fit(scores, weights, conditioning)? {
-        Some(model) => {
+    let (pooled, model) = fit_score_covariance(scores, weights, conditioning)?;
+    match (model, conditioning) {
+        (Some(model), Some(conditioning)) => {
             log::debug!(
                 "[survival-marginal-slope] conditional score covariance ENGAGED on K={} scores: \
                  pair Rao p-values {:?}",
@@ -535,8 +497,23 @@ pub(crate) fn resolve_score_covariance_field(
             );
             ScoreCovarianceField::conditional(pooled, model, conditioning)
         }
-        None => Ok(ScoreCovarianceField::pooled(pooled)),
+        _ => Ok(ScoreCovarianceField::pooled(pooled)),
     }
+}
+
+/// The pooled `Σ̄` of the scores, and the conditional model where the pair gate fires:
+/// what [`resolve_score_covariance_field`] forms every row's `Σ(a)` from.
+pub(crate) fn fit_score_covariance(
+    scores: ArrayView2<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+    conditioning: Option<ArrayView2<'_, f64>>,
+) -> Result<(MarginalSlopeCovariance, Option<crate::bms::ConditionalScoreCovariance>), String> {
+    let pooled = marginal_slope_covariance_from_scores(scores, &weights.to_owned())?;
+    let model = match conditioning {
+        Some(span) => crate::bms::ConditionalScoreCovariance::fit(scores, weights, span)?,
+        None => None,
+    };
+    Ok((pooled, model))
 }
 
 fn calibration_label(calibration: &LatentMeasureCalibration) -> &'static str {
@@ -635,7 +612,6 @@ mod tests {
             &z,
             &weights,
             &policy(location_scale()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -682,10 +658,6 @@ mod tests {
         // differentiates the FIRST stage and therefore needs the axis that stage
         // regressed — not the one the fit consumed.
         assert_eq!(resolved.raw_scores, z, "the raw score must survive the gate");
-        assert!(
-            resolved.conditioning.is_some(),
-            "the conditional branch must retain the block it conditioned on"
-        );
     }
 
     /// The gate must NOT fire on a score that is already conditionally standard
@@ -703,7 +675,6 @@ mod tests {
             &clean,
             &weights,
             &policy(location_scale()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -726,7 +697,6 @@ mod tests {
             &clean,
             &weights,
             &policy(LatentMeasureSpec::auto_default()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -761,7 +731,6 @@ mod tests {
             &z,
             &weights,
             &policy(LatentMeasureSpec::auto_default()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -777,7 +746,6 @@ mod tests {
             &z,
             &weights,
             &policy(LatentMeasureSpec::auto_default()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::StandardNormalOnly,
@@ -807,7 +775,6 @@ mod tests {
             &clean,
             &weights,
             &policy(LatentMeasureSpec::auto_default()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::StandardNormalOnly,
@@ -884,9 +851,8 @@ mod tests {
     }
 
     /// A constant conditional covariance leaves the pooled object in place, and
-    /// so does a suppressed conditioning block: with no span to condition on the
-    /// pooled matrix is the only defined answer, which is the #461 absorber
-    /// seam one level up.
+    /// so does a missing conditioning block: with no span to condition on the
+    /// pooled matrix is the only defined answer.
     #[test]
     fn the_fit_keeps_the_pooled_field_without_a_trigger_or_a_span() {
         let n = 8_000;
@@ -920,61 +886,6 @@ mod tests {
         assert_eq!(suppressed.pooled_covariance().to_dense(), expected);
     }
 
-    /// The #461 absorber seam: with a CTN Stage-1 influence absorber active the
-    /// conditional leakage is already absorbed, and replacing z would perturb the
-    /// widened-marginal predict seam. Neither the span test nor a calibration may
-    /// then engage, even on a score that would otherwise move on the span.
-    #[test]
-    fn survival_gate_does_not_condition_behind_an_active_influence_absorber() {
-        let n = 4000;
-        let (z, weights, design, _) = shifted_fixture(n, 0.6);
-        let resolved = resolve_latent_score_calibration_from_parts(
-            &z,
-            &weights,
-            &policy(LatentMeasureSpec::auto_default()),
-            true,
-            &design,
-            None,
-            EmpiricalLatentMeasureSupport::Available,
-        )
-        .expect("gate");
-        assert!(
-            matches!(resolved.per_score[0], LatentMeasureCalibration::None),
-            "no calibration may be fitted behind an active absorber"
-        );
-        let LatentLawConsumed::EstimatedGaussianAdequate { evidence, .. } =
-            &resolved.per_score_consumed[0]
-        else {
-            panic!(
-                "behind an absorber the default has no span to test, and this score is marginally \
-                 N(0, 1), so the closed form by evidence; got {:?}",
-                resolved.per_score_consumed[0]
-            )
-        };
-        assert!(
-            evidence.mean_p_value.is_none(),
-            "the span test must not run behind an absorber"
-        );
-        assert!(
-            resolved.conditioning.is_none(),
-            "no conditioning block may be built when the branch is suppressed"
-        );
-        // The declared location-scale law needs the span, and says so.
-        let error = match resolve_latent_score_calibration_from_parts(
-            &z,
-            &weights,
-            &policy(location_scale()),
-            true,
-            &design,
-            None,
-            EmpiricalLatentMeasureSupport::Available,
-        ) {
-            Ok(_) => panic!("the declared location-scale law must refuse behind an absorber"),
-            Err(error) => error,
-        };
-        assert!(error.contains("no span is available"), "got {error}");
-    }
-
     /// Every latent-score column is gated, not just the primary one: with `K > 1`
     /// the leakage is a SUM of per-coordinate conditional shifts, so a gate that
     /// only looked at column 0 would leave the rest of it in `q`.
@@ -999,7 +910,6 @@ mod tests {
             &two,
             &weights,
             &policy(location_scale()),
-            false,
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -1056,7 +966,6 @@ mod tests {
             &moving,
             &weights,
             &policy(LatentMeasureSpec::auto_default()),
-            false,
             &design,
             Some(&context),
             EmpiricalLatentMeasureSupport::Available,
@@ -1097,7 +1006,6 @@ mod tests {
             &departing,
             &weights,
             &policy(LatentMeasureSpec::auto_default()),
-            false,
             &design,
             Some(&context),
             EmpiricalLatentMeasureSupport::Available,

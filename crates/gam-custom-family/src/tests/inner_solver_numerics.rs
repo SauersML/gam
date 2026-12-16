@@ -979,10 +979,7 @@ pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() 
         early_exit_threshold: None,
         outer_score_subsample: None,
         auto_outer_subsample: false,
-        cache_session: None,
         warm_start: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         joint_penalties: None,
     };
     let per_block_log_lambdas = vec![array![10.0_f64.ln()]];
@@ -6038,9 +6035,8 @@ pub(crate) fn joint_objective_roundoff_slack_accepts_large_scale_wobble() {
 }
 
 #[test]
-pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
+pub(crate) fn joint_objective_floor_only_accepts_unresolvable_model_steps() {
     let old_objective = 1.218942e5_f64;
-    let objective_tol = 1e-6 * (1.0 + old_objective.abs());
     let actual_reduction = -3.783e-10;
     let predicted_reduction = 9.481e-15;
     let trial_objective = old_objective - actual_reduction;
@@ -6050,7 +6046,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             trial_objective,
             actual_reduction,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "the repeated large-scale roundoff wobble should terminate immediately"
@@ -6062,7 +6057,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             old_objective + 2.0,
             -2.0,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "real objective increases must still be rejected"
@@ -6072,11 +6066,16 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             old_objective,
             trial_objective,
             actual_reduction,
-            10.0 * objective_tol,
-            objective_tol,
+            1e-8,
             0.0,
         ),
-        "non-negligible predicted progress must not be hidden by the floor exit"
+        "predicted progress the objective resolves must not be hidden by the floor exit"
+    );
+    // A latent-binary fit repeated this cycle more than 800 times: the promise is
+    // below the inner tolerance but above what the settlement accepts.
+    assert!(
+        !joint_objective_floor_reached(13.0, 13.0 + 3.304e-13, -3.304e-13, 4.838e-13, 0.0),
+        "a promise above the objective's resolution is a step to take"
     );
     // A positive-but-noise-level `actual_reduction` must NOT trigger the
     // floor (asymmetric guard). At rank-deficient optima the outer-gradient
@@ -6093,7 +6092,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             positive_noise_trial,
             positive_noise_actual,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "positive-noise reductions must NOT trigger the floor; symmetric exit breaks rank-deficient FD identity"

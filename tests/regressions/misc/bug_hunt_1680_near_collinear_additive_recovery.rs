@@ -34,47 +34,22 @@
 //! still pin the #1680 recovery, now under a default that is no longer capped.
 //! This is the same defect class as the thin-plate over-sizing in #1074, and it
 //! is mechanistically adjacent to the double-penalty null-space pathologies
-//! (#1266 / #1371) and the additive term-order non-invariance
-//! (`bug_hunt_additive_smooth_fit_depends_on_term_order`).
+//! (#1266 / #1371) and the additive term-order non-invariance (#1593).
 //!
 //! The test fits the 4-smooth additive model on a small training sample, predicts
 //! on a large independent test sample, and asserts the truth-RMSE is within a
 //! generous multiple of the noise floor — i.e. the fit actually recovers the
 //! signal rather than smearing it across the over-rich bases.
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 — no Python, no external RNG crate.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    /// Uniform on (-2, 2), matching the issue repro's `rng.uniform(-2, 2, n)`.
-    fn unif_pm2(&mut self) -> f64 {
-        -2.0 + 4.0 * self.unit()
-    }
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit().max(1.0e-12), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+use gam::test_support::rng::TestRng;
 
 /// Additive truth from the issue: `sin(1.5 x1) + 0.25 x4²`. `x2`, `x3` carry no
 /// signal; they are ~0.985 collinear with `x1`.
@@ -90,15 +65,15 @@ type RowPoint = (f64, f64, f64, f64, f64);
 /// Generate the issue's design: `x1, x4 ~ U(-2,2)`; `x2 = ρ x1 + sqrt(1-ρ²) U`,
 /// likewise `x3`. Returns `(EncodedDataset, per-row (x1, x2, x3, x4, truth))`.
 fn gen_data(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let comp = (1.0 - RHO * RHO).sqrt();
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     let mut pts = Vec::with_capacity(n);
     for _ in 0..n {
-        let x1 = rng.unif_pm2();
-        let x2 = RHO * x1 + comp * rng.unif_pm2();
-        let x3 = RHO * x1 + comp * rng.unif_pm2();
-        let x4 = rng.unif_pm2();
+        let x1 = 4.0 * rng.unit() - 2.0;
+        let x2 = RHO * x1 + comp * (4.0 * rng.unit() - 2.0);
+        let x3 = RHO * x1 + comp * (4.0 * rng.unit() - 2.0);
+        let x4 = 4.0 * rng.unit() - 2.0;
         let t = truth(x1, x4);
         let y = t + 0.3 * rng.normal();
         rows.push(StringRecord::from(vec![
@@ -123,14 +98,7 @@ fn gen_data(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
 /// Fit the 4-smooth additive Gaussian model and return predicted means at `pts`.
 fn fit_and_predict(data: &gam::data::EncodedDataset, pts: &[RowPoint]) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) = fit_from_formula(
-        "y ~ smooth(x1)+smooth(x2)+smooth(x3)+smooth(x4)",
-        data,
-        &cfg,
-    )
-    .expect("standard additive GAM fit") else {
-        panic!("expected a standard Gaussian GAM fit");
-    };
+    let fit = fit_standard("y ~ s(x1)+s(x2)+s(x3)+s(x4)", data, &cfg);
 
     let idx = |name: &str| {
         data.headers
@@ -176,7 +144,7 @@ fn near_collinear_is_basis_richness_not_collinearity() {
     const SEEDS: [u64; 4] = [0, 1, 2, 3];
     // Same generous threshold as the small-n test: 2× mgcv, far below broken.
     const MAX_MEAN_RMSE: f64 = 0.18;
-    let formula = "y ~ smooth(x1)+smooth(x2)+smooth(x3)+smooth(x4)";
+    let formula = "y ~ s(x1)+s(x2)+s(x3)+s(x4)";
 
     let collinear_test = gen_data(600, 99).1;
     let mut collinear_sum = 0.0;
@@ -212,14 +180,14 @@ fn near_collinear_is_basis_richness_not_collinearity() {
 /// Same truth as `gen_data` but `x2`, `x3` are independent `U(-2,2)` — no
 /// collinearity. Used as the discriminating control.
 fn gen_indep(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     let mut pts = Vec::with_capacity(n);
     for _ in 0..n {
-        let x1 = rng.unif_pm2();
-        let x2 = rng.unif_pm2();
-        let x3 = rng.unif_pm2();
-        let x4 = rng.unif_pm2();
+        let x1 = 4.0 * rng.unit() - 2.0;
+        let x2 = 4.0 * rng.unit() - 2.0;
+        let x3 = 4.0 * rng.unit() - 2.0;
+        let x4 = 4.0 * rng.unit() - 2.0;
         let t = truth(x1, x4);
         let y = t + 0.3 * rng.normal();
         rows.push(StringRecord::from(vec![
@@ -248,11 +216,7 @@ fn fit_and_predict_formula(
     pts: &[RowPoint],
 ) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) =
-        fit_from_formula(formula, data, &cfg).expect("standard additive GAM fit")
-    else {
-        panic!("expected a standard Gaussian GAM fit");
-    };
+    let fit = fit_standard(formula, data, &cfg);
     let idx = |name: &str| {
         data.headers
             .iter()

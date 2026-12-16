@@ -234,20 +234,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     // coefficients nonlinearly, and the refused certificates measure
     // `λ_min(H_lik)` down to −1.6e8.
 
-    fn persistent_warm_start_fingerprint(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Option<String> {
-        if !parameter_block_specs_match_rows(specs, self.n)
-            || !options.inner_tol.is_finite()
-            || options.inner_tol <= 0.0
-        {
-            return None;
-        }
-        self.likelihood_fingerprint().ok()
-    }
-
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }
@@ -734,16 +720,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             Some(snapshot) => snapshot.contract(weight),
             None => Ok(None),
         }
-    }
-
-    /// See [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]:
-    /// available whenever the rigid (non-per-z, non-flex, non-timewiggle)
-    /// path is taken; every other configuration returns `Ok(None)` from that
-    /// method and callers fall back correctly (no pairwise fallback for
-    /// those configurations, matching the documented cost tradeoff in
-    /// `gam-custom-family/src/jeffreys.rs`).
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
     }
 
     /// The completion drifts ask for the contraction once per outer coordinate and once per

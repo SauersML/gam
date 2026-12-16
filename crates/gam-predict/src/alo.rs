@@ -1121,7 +1121,19 @@ fn compute_saved_multicoordinate_core(
     )?;
     let score_covariances = scores.iter().map(score_outer_product).collect::<Vec<_>>();
     // Many row programs round the two halves of a Hessian on their own; the solver wants one.
-    observed_hessians.iter_mut().for_each(symmetrize_in_place);
+    // Halves that agree in fewer than half of their digits come from a wrong program.
+    for (row, hessian) in observed_hessians.iter_mut().enumerate() {
+        let halves = hessian.iter().zip(hessian.t());
+        let gap = halves.fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+        let largest = hessian.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+        if gap > f64::EPSILON.sqrt() * largest {
+            return Err(EstimationError::InvalidInput(format!(
+                "the two halves of the Hessian of row {row} differ by {gap:e}, where its largest \
+                 entry is {largest:e}"
+            )));
+        }
+        symmetrize_in_place(hessian);
+    }
     let diagnostics = compute_multiblock_alo(&MultiBlockAloInput {
         n_obs: scores.len(),
         n_coordinates: coordinate_names.len(),
@@ -2712,8 +2724,7 @@ fn compute_saved_marginal_slope_survival_alo(
     })?;
     let expected_blocks = 3
         + usize::from(runtime.score_warp.is_some())
-        + usize::from(runtime.link_deviation.is_some())
-        + usize::from(payload.influence_absorber_width.is_some());
+        + usize::from(runtime.link_deviation.is_some());
     if fit.blocks.len() != expected_blocks {
         return Err(invalid(format!(
             "saved survival marginal-slope ALO expects {expected_blocks} coefficient blocks, got {}",
@@ -2744,11 +2755,6 @@ fn compute_saved_marginal_slope_survival_alo(
         beta
     });
     let link_deviation_beta = runtime.link_deviation.as_ref().map(|_| {
-        let beta = &fit.blocks[cursor].beta;
-        cursor += 1;
-        beta
-    });
-    let influence_beta = payload.influence_absorber_width.map(|_| {
         let beta = &fit.blocks[cursor].beta;
         cursor += 1;
         beta
@@ -2806,26 +2812,6 @@ fn compute_saved_marginal_slope_survival_alo(
         )));
     }
     let score_variance = saved_score_covariance[0][0];
-    let influence_design = match payload.influence_absorber_design.as_ref() {
-        None => None,
-        Some(rows) => {
-            let width = payload.influence_absorber_width.ok_or_else(|| {
-                invalid("saved survival marginal-slope ALO influence design has no persisted width")
-            })?;
-            if rows.len() != n || rows.iter().any(|row| row.len() != width) {
-                return Err(invalid(format!(
-                    "saved survival marginal-slope ALO influence design is not {n}x{width}"
-                )));
-            }
-            Some(
-                Array2::from_shape_vec(
-                    (n, width),
-                    rows.iter().flat_map(|row| row.iter().copied()).collect(),
-                )
-                .map_err(|error| invalid(format!("saved influence design shape: {error}")))?,
-            )
-        }
-    };
     let gaussian_frailty_sd = match payload.family_state.frailty() {
         Some(gam_models::survival::lognormal_kernel::FrailtySpec::None) => None,
         Some(gam_models::survival::lognormal_kernel::FrailtySpec::GaussianShift {
@@ -2875,10 +2861,8 @@ fn compute_saved_marginal_slope_survival_alo(
             slope_beta,
             score_warp_beta,
             link_deviation_beta,
-            influence_beta,
             score_warp_runtime: runtime.score_warp.as_ref(),
             link_deviation_runtime: runtime.link_deviation.as_ref(),
-            influence_design: influence_design.as_ref(),
             gaussian_frailty_sd,
             latent_measure: payload.latent_measure.as_ref(),
             local_law_conditioning: input.local_law_conditioning.as_ref(),
@@ -2906,12 +2890,7 @@ fn compute_saved_marginal_slope_survival_alo(
                 1 => "marginal",
                 2 => "slope",
                 _ if runtime.score_warp.is_some() && block == 3 => "score-warp",
-                _ if runtime.link_deviation.is_some()
-                    && block == 3 + usize::from(runtime.score_warp.is_some()) =>
-                {
-                    "link-deviation"
-                }
-                _ => "influence-absorber",
+                _ => "link-deviation",
             };
             (0..width)
                 .map(move |coefficient| format!("{label}[{coefficient}]"))
@@ -3056,11 +3035,12 @@ mod tests {
         assert_eq!(active_designs[0].to_dense(), expected);
     }
 
-    /// One unit in the last place between the halves once refused the whole model.
+    /// One unit in the last place between the halves once refused the whole model. A larger gap
+    /// is no rounding.
     #[test]
     fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
         let (gauge, precision) = (Gauge::identity(&[1, 1]), Array2::eye(2));
-        for lower in [0.1, 0.1_f64.next_up()] {
+        let leverage_with = |lower: f64| {
             let hessian = Array2::from_shape_vec((2, 2), vec![0.3, 0.1, lower, 0.2]);
             let found = compute_saved_multicoordinate_core(
                 PredictModelClass::BernoulliMarginalSlope,
@@ -3071,11 +3051,16 @@ mod tests {
                 vec![hessian.expect("a row Hessian")],
                 vec![Array1::from_vec(vec![0.2, -0.1])],
                 vec![Array1::zeros(2)],
-            )
-            .expect("the shortcut");
+            );
+            found.map(|found| found.diagnostics.leverage[0])
+        };
+        for lower in [0.1, 0.1_f64.next_up()] {
             // The precision is the identity, so the leverage is the trace of the Hessian.
-            assert!((found.diagnostics.leverage[0] - 0.5).abs() < 1e-15);
+            let leverage = leverage_with(lower).expect("the shortcut");
+            assert!((leverage - 0.5).abs() < 1e-15);
         }
+        let error = leverage_with(0.1 + 1e-6).expect_err("another second derivative");
+        assert!(error.to_string().contains("halves of the Hessian of row 0"), "{error}");
     }
 
     #[test]

@@ -220,7 +220,6 @@ mod tests {
             }),
             firth_bias_reduction: None,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         };
         optimize_external_designwith_heuristic_log_lambdas(
             y.view(),

@@ -27,11 +27,9 @@
 //! band `edf ≤ Σw ≤ 2·edf`, and both must publish p-values that are the ones
 //! their own reference produces.
 
+use crate::common::config;
 use gam::smooth::smooth_term_lr_inference_forspec;
-use gam::{
-    FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, init_parallelism,
-    materialize,
-};
+use gam::{FitRequest, FitResult, encode_recordswith_inferred_schema, init_parallelism, materialize};
 
 use csv::StringRecord;
 use rand::RngExt;
@@ -78,11 +76,7 @@ fn dataset(n: usize, seed: u64, amplitude: f64) -> gam::data::EncodedDataset {
 /// loop (pilot basis, grown on measurement) and so fits a different basis;
 /// the accounting identity only holds within one fit.
 fn fit_edf_total(formula: &str, data: &gam::data::EncodedDataset) -> f64 {
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let mat = materialize(formula, data, &cfg).expect("materialize");
+    let mat = materialize(formula, data, &config("poisson")).expect("materialize");
     let FitResult::Standard(std_fit) =
         gam::fit_model(mat.request).unwrap_or_else(|e| panic!("fit {formula}: {e}"))
     else {
@@ -96,11 +90,7 @@ fn fit_edf_total(formula: &str, data: &gam::data::EncodedDataset) -> f64 {
 
 /// The `s(z)` LR report for one formula on one dataset.
 fn report(formula: &str, data: &gam::data::EncodedDataset) -> gam::smooth::SmoothTermLrInference {
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let mat = materialize(formula, data, &cfg).expect("materialize");
+    let mat = materialize(formula, data, &config("poisson")).expect("materialize");
     let FitRequest::Standard(req) = mat.request else {
         panic!("expected a standard fit request for {formula}");
     };

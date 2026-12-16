@@ -8,8 +8,7 @@ use super::materialize::{
     governed_dense_operator_to_dense_by_chunks, merge_operator_materialization_policies,
 };
 use super::sparse_factor::SparseFactor;
-use super::symmetric::SymmetricMatrix;
-use super::weights::{FiniteSignedWeightsView, PsdWeightsView};
+use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_runtime::resource::{Governed, MaterializationPolicy, MatrixMaterializationError};
@@ -424,17 +423,6 @@ pub trait LinearOperator {
         weights: FiniteSignedWeightsView<'_>,
     ) -> Result<Array2<f64>, String> {
         self.diag_xtw_x(&weights.view().to_owned())
-    }
-
-    /// PSD-precondition Gram: `XᵀWX` with `w ≥ 0` discharged at the
-    /// `PsdWeightsView` constructor. Returns a typed `SymmetricMatrix` so
-    /// downstream consumers can route through PSD-only solvers (Cholesky).
-    /// Default impl wraps the signed path's `Array2` in `SymmetricMatrix::Dense`.
-    fn xt_diag_x_psd_op(&self, weights: PsdWeightsView<'_>) -> Result<SymmetricMatrix, String> {
-        FiniteSignedWeightsView::try_new(weights.view())
-            .map_err(|reason| format!("LinearOperator::xt_diag_x_psd_op: {reason}"))?;
-        let xtwx = self.diag_xtw_x(&weights.view().to_owned())?;
-        Ok(SymmetricMatrix::Dense(xtwx))
     }
 
     fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {

@@ -329,7 +329,7 @@ pub fn full_conformal_prediction_columns(
 /// Split-conformal prediction columns.
 ///
 /// Runs the model-based full-uncertainty predictor on `test` (honouring
-/// `covariance_mode` and `observation_interval`), then replaces the
+/// `covariance_mode`), then replaces the
 /// response-scale `posterior_mean_lower` / `posterior_mean_upper` with the
 /// split-conformal interval `μ̂(x) ± q̂·s(x)` calibrated at `conformal_level`
 /// from the held-out labeled `calibration` fold. The fold carries its own design,
@@ -341,7 +341,6 @@ pub fn split_conformal_prediction_columns(
     calibration: &ConformalRows<'_>,
     conformal_level: f64,
     covariance_mode: Option<InferenceCovarianceMode>,
-    observation_interval: bool,
 ) -> Result<BTreeMap<String, Vec<f64>>, String> {
     if !(conformal_level.is_finite() && conformal_level > 0.0 && conformal_level < 1.0) {
         return Err(format!(
@@ -370,7 +369,7 @@ pub fn split_conformal_prediction_columns(
     let uncertainty_options = PredictUncertaintyOptions {
         confidence_level: conformal_level,
         covariance_mode,
-        includeobservation_interval: observation_interval,
+        includeobservation_interval: false,
         conformal_level: Some(conformal_level),
         extrapolation_variance: model.extrapolation_variance(test.data, test.col_map)?,
         ..PredictUncertaintyOptions::default()
@@ -464,11 +463,5 @@ pub fn split_conformal_prediction_columns(
         "posterior_mean_upper".to_string(),
         prediction.mean_upper.to_vec(),
     );
-    if let (Some(obs_lower), Some(obs_upper)) =
-        (prediction.observation_lower, prediction.observation_upper)
-    {
-        columns.insert("observation_lower".to_string(), obs_lower.to_vec());
-        columns.insert("observation_upper".to_string(), obs_upper.to_vec());
-    }
     Ok(columns)
 }

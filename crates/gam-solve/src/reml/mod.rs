@@ -1522,9 +1522,19 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
         let before = solves();
+        let optimum = crate::rho_optimizer::OuterResult::new(
+            rho.clone(),
+            0.0,
+            0,
+            true,
+            crate::rho_optimizer::OuterPlan {
+                solver: crate::rho_optimizer::Solver::Arc,
+                hessian_source: crate::rho_optimizer::HessianSource::Analytic,
+            },
+        );
         assert!(
             !state
-                .decide_block_correction_admission(&rho, None)
+                .decide_block_correction_admission(&rho, &optimum)
                 .expect("decision"),
             "the correction never applies to a Gaussian-identity fit"
         );
@@ -6114,7 +6124,7 @@ impl RemlArena {
 /// 1246493). A search therefore prices the Laplace criterion, decides once at
 /// its certified optimum, and either declines there or latches and continues
 /// the corrected search from that optimum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlockCorrectionDecision {
     /// Decided at the first evaluation whose verdict engages (a fixed-ρ caller).
     AtFirstEngagedEvaluation,
@@ -6123,10 +6133,27 @@ pub(crate) enum BlockCorrectionDecision {
     DeferredToOptimum,
     /// The next evaluation, at the search's certified optimum, decides.
     DecidingAtOptimum,
-    /// The verdict declined at the certified optimum: zero for the fit.
+    /// The skewness did not engage at the certified optimum: zero for the fit.
     DeclinedAtOptimum,
+    /// The correction moves the curve negligibly from the certified optimum: no
+    /// evaluation carries it, and the published criterion adds it once.
+    NegligibleAtOptimum(NegligibleBlockCorrection),
     /// Admitted at the certified optimum and latched.
     AdmittedAtOptimum,
+}
+
+/// A block correction at the Laplace optimum of a search that did not have to
+/// follow it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NegligibleBlockCorrection {
+    /// `−Δ_b`, which the corrected criterion adds there.
+    pub(crate) cost: f64,
+    /// `δρᵀ V_ρρ δρ` for the first-order shift `δρ` of the optimum. Added to the
+    /// `λ̂²` the search left, it is at least how far the corrected criterion
+    /// falls to its own minimum: `½(x + y)² ≤ x² + y²`.
+    pub(crate) decrease_left: f64,
+    /// The certified error of the quadrature behind `cost`.
+    pub(crate) error: f64,
 }
 
 /// The #784 block quadrature latched beside the admission (#2623): whether the
@@ -6518,24 +6545,6 @@ pub(crate) struct RemlState<'a> {
     /// joint pressure skips caching (the streamed path remains available).
     pub(crate) flat_glm_first_step_gram:
         RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
-    /// Stable disk-cache key for the current realized REML surface. Computed
-    /// lazily because it hashes the row-chunked design and data vectors.
-    pub(crate) persistent_warm_start_key: RwLock<Option<String>>,
-    /// Ensures the process attempts at most one disk restore per surface.
-    pub(crate) persistent_warm_start_loaded: AtomicBool,
-    /// Scoped counter disabling all disk persistence from canonical anchors and
-    /// cost-only posterior/probe evaluations. In-memory warm starts still
-    /// update; loads, writes, and eviction sweeps are suppressed together so a
-    /// probe cannot inherit cache history or mutate it.
-    pub(crate) persistent_warm_start_store_suppression: AtomicUsize,
-    /// Caller-configured cross-process warm-start capability.
-    ///
-    /// Empty by default: in-memory warm starts remain on, while no ambient
-    /// filesystem root is discovered. The estimate constructor attaches the
-    /// explicit capability at most once after nuisance anchoring; clones of the
-    /// capability share its lazy/opened store.
-    pub(crate) persistent_warm_start_store:
-        std::sync::OnceLock<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// #1033: memoized fit-invariant O(n) response/weight scalars.
     ///
     /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),

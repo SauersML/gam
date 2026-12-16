@@ -3526,25 +3526,25 @@ fn fit_bounded_term_collection_with_design(
                 "bounded coefficient covariance cannot produce standard errors: {err}"
             ))
         })?;
-    // #2903: with lambda selected, `fit_custom_family` minted the first-order
-    // correction `C = A·V_ρ·Aᵀ`, `A = V_cond·U`, `U[:, k] = λ_k S_k θ̂`, on the latent
-    // coefficients from the certified outer rho-Hessian. The user coefficients are
-    // `M·b(θ)`, so `∂β_user/∂ρ = M·J·∂θ̂/∂ρ` and C reaches user scale through the
-    // conditional covariance's own congruence. It carries no dispersion factor,
-    // because `∂θ̂/∂ρ` has none. A fit that selects no lambda has `Vp = Vb`
-    // exactly; a penalized fit whose correction was refused keeps the typed absence.
-    let smoothing_corrected = match (
-        fit.smoothing_correction(),
-        fit.smoothing_correction_method(),
-    ) {
-        (Some(latent_correction), Some(method)) => Some((
-            bounded_latent_bilinear_to_user(latent_correction, &jac_diag, &conditioning)?,
-            method,
-        )),
-        _ => None,
+    // #2903: with lambda selected, `fit_custom_family` minted the correction `C` on the
+    // latent coefficients from the certified outer rho-Hessian, and the first-order one
+    // beside it. The user coefficients are `M·b(θ)`, so both reach user scale through the
+    // conditional covariance's own congruence. They carry no dispersion factor: the latent
+    // fit ran at the dispersion. A fit that selects no lambda has `Vp = Vb` exactly; a
+    // penalized fit whose correction was refused keeps the typed absence.
+    let to_user = |latent: Option<&Array2<f64>>| {
+        latent
+            .map(|latent| bounded_latent_bilinear_to_user(latent, &jac_diag, &conditioning))
+            .transpose()
     };
-    let covariance_corrected = match (smoothing_corrected.as_ref(), beta_covariance.as_ref()) {
-        (Some((correction, _)), Some(v_cond)) => Some(v_cond + correction),
+    let smoothing_correction = to_user(fit.smoothing_correction())?;
+    let smoothing_correction_first_order = to_user(
+        fit.inference
+            .as_ref()
+            .and_then(|inference| inference.smoothing_correction_first_order.as_ref()),
+    )?;
+    let covariance_corrected = match (smoothing_correction.as_ref(), beta_covariance.as_ref()) {
+        (Some(correction), Some(v_cond)) => Some(v_cond + correction),
         (None, Some(v_cond)) if fit_penalties.is_empty() => Some(v_cond.clone()),
         _ => None,
     };
@@ -3585,13 +3585,9 @@ fn fit_bounded_term_collection_with_design(
                 penalty_block_trace,
                 edf_rank_bound: Vec::new(),
                 edf_total,
-                smoothing_correction: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
-                smoothing_correction_first_order: None,
+                smoothing_correction,
+                smoothing_correction_method: fit.smoothing_correction_method(),
+                smoothing_correction_first_order,
                 smoothing_correction_absence,
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
@@ -3632,7 +3628,6 @@ fn fit_bounded_term_collection_with_design(
                 reml_score: fit_objective,
                 stable_penalty_term: penalty_term,
                 penalized_objective: fit_objective,
-                used_device: false,
                 outer_iterations: fit.outer_iterations,
                 // Sealed result ⇒ outer convergence was certified at assembly.
                 outer_converged: true,
@@ -4008,7 +4003,6 @@ fn external_opts_for_design(
         linear_constraints: design.linear_constraints.clone(),
         firth_bias_reduction: Some(options.firth_bias_reduction),
         rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
     }
 }
 
@@ -4539,7 +4533,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             .design_first
             .iter_mut()
             .chain(aniso_result.design_second_diag.iter_mut())
-            .chain(aniso_result.design_second_cross.iter_mut())
         {
             if matrix.nrows() > 0 {
                 projector
@@ -4604,17 +4597,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                     continue;
                 }
                 cd.push((b, Array2::<f64>::zeros((0, 0))));
-            }
-            cd
-        } else if !aniso_result.design_second_cross.is_empty() {
-            let mut cd = Vec::new();
-            for (cross_idx, &(pa, pb)) in aniso_result.design_second_cross_pairs.iter().enumerate()
-            {
-                if pa == a {
-                    cd.push((pb, aniso_result.design_second_cross[cross_idx].clone()));
-                } else if pb == a {
-                    cd.push((pa, aniso_result.design_second_cross[cross_idx].clone()));
-                }
             }
             cd
         } else {

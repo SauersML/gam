@@ -834,7 +834,6 @@ pub(crate) fn grade_inner_mode_fold(
                 softest_direction,
                 third_derivative: None,
                 cubic_correction: None,
-                quartic_correction: QuarticShare::NotPriced,
                 completion: None,
             });
         }
@@ -847,7 +846,6 @@ pub(crate) fn grade_inner_mode_fold(
         softest_direction,
         third_derivative: Some(third),
         cubic_correction: Some(5.0 * third * third / (24.0 * sigma.powi(3))),
-        quartic_correction: QuarticShare::NotPriced,
         completion: Some(completion),
     })
 }

@@ -45,7 +45,7 @@ use crate::survival::location_scale::{
     residual_distribution_from_inverse_link,
 };
 use crate::transformation_normal::{TransformationNormalFamily, TransformationNormalFitResult};
-use crate::wiggle::{WigglePenaltyMetadata, canonical_wiggle_function_penalties};
+use crate::wiggle::{CentredWarp, WigglePenaltyMetadata};
 use gam_data::{DataSchema, EncodedDataset};
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::types::{
@@ -230,15 +230,11 @@ impl RealizedRawPenaltyTopology {
         // fitting and saved-model replay. This is not a guessed coefficient
         // ridge: these are the exact final-function penalties named by the
         // fitted topology, in the fitted LinkWiggle raw coefficient frame.
-        let canonical = canonical_wiggle_function_penalties(
-            knots,
-            degree,
-            &metadata.derivative_orders,
-            metadata.double_penalty,
-        )
-        .map_err(|reason| {
-            format!("failed to realize standard link-wiggle penalty topology: {reason}")
-        })?;
+        let canonical = CentredWarp::new(knots, degree)
+            .and_then(|warp| warp.penalties(&metadata.derivative_orders, metadata.double_penalty))
+            .map_err(|reason| {
+                format!("failed to realize standard link-wiggle penalty topology: {reason}")
+            })?;
         if canonical.metadata != *metadata {
             return Err(format!(
                 "standard link-wiggle penalty topology {:?} disagrees with the canonical topology {:?} rebuilt from the fitted knots and derivative orders",
@@ -458,7 +454,6 @@ pub fn assemble_standard_payload(
         wiggle_knots,
         wiggle_degree,
         wiggle_penalty_metadata,
-        wiggle_saved_index_shift,
         ..
     } = result;
     fit.fitted_link = saved_link_state;
@@ -533,7 +528,6 @@ pub fn assemble_standard_payload(
     payload.linkwiggle_knots = wiggle_knots.map(|knots| knots.to_vec());
     payload.linkwiggle_degree = wiggle_degree;
     payload.linkwiggle_penalty_metadata = wiggle_penalty_metadata;
-    payload.link_wiggle_index_shift = wiggle_saved_index_shift;
     payload.set_training_feature_metadata(dataset.headers.clone(), dataset.feature_ranges());
     payload.resolved_termspec = Some(resolved_termspec);
     payload.basis_adequacy = basis_adequacy;
@@ -557,19 +551,6 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub resolved_marginalspec: TermCollectionSpec,
     pub resolved_slopespec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
-    /// Number of *raw* marginal design columns `p_m` (= the term-collection
-    /// marginal design's `ncols()` BEFORE any #461 influence-absorber widening).
-    ///
-    /// When the Stage-1 influence absorber is active (A2), the fitted marginal
-    /// block carries the widened coefficient `[β_m; γ]` (length `p_m + p₁`) and
-    /// the joint covariance is dimensioned over the widened block. The absorbed
-    /// influence columns `Z̃_infl` are a TRAINING-only leakage absorber that does
-    /// not exist at predict rows, so the persisted model must drop `γ` and the
-    /// marginalized-out covariance sub-block to stay self-consistent against the
-    /// raw `p_m` marginal design at predict. The assembler uses this to truncate
-    /// the fit result once (shared CLI + FFI). With no absorber it equals the
-    /// fitted block width and the truncation is a no-op.
-    pub p_marginal: usize,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
     pub latent_z_normalization: SavedLatentZNormalization,
@@ -583,167 +564,6 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     /// The residual genetic repair geometry (gam#2924) when the fit carried a
     /// residual block; its coefficients are block 2 of `fit_result`.
     pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
-}
-
-/// Drop the #461 training-only influence-absorber coefficients `γ` from a fitted
-/// Bernoulli marginal-slope result so the persisted model is self-consistent
-/// against the raw `p_m`-column marginal design at predict.
-///
-/// When the A2 influence absorber is active the marginal block (block 0) is the
-/// widened `[β_m; γ]` (length `p_m + p₁`, with `γ` the contiguous trailing `p₁`
-/// columns — see bms `widen_marginal_dense_with_influence`) and the joint
-/// conditional covariance is dimensioned over the widened joint coefficient
-/// vector. The absorbed columns `Z̃_infl` exist only at training rows; predict
-/// reconstructs the marginal index from the raw `p_m` design and the
-/// orthogonalized `β̂_m` is a property of the training fit. So this:
-///
-///  * slices `blocks[0].beta` and `block_states[0].beta` to their first `p_m`
-///    entries (the flat `beta` is recomputed from the blocks by
-///    `try_from_parts`),
-///  * **marginalizes** `γ` out of the joint Gaussian by dropping the `γ`
-///    rows/cols from the conditional covariance — taking the corresponding
-///    SUB-BLOCK of `Σ` is the exact marginal of a joint Gaussian (no
-///    re-inversion), so the kept `[β_m | β_slope | …]` covariance is the
-///    correct predictive uncertainty accounting for the fitted absorber,
-///  * drops the persisted joint penalized-Hessian geometry: it is a precision
-///    over the *widened* joint coefficient vector, so a sub-block would be the
-///    wrong marginalization, and the only predict path that consumes it is the
-///    covariance-fallback that re-inverts `H` — which post-truncation would have
-///    the wrong dimension anyway. With the dense (already-marginalized) `Σ`
-///    matching the predict dimension, that fallback is never taken, so dropping
-///    the geometry removes a stale, wrong-dimension path rather than a used one.
-///
-/// Block-level `edf` / `lambdas` are left untouched: they are fitted scalars
-/// that legitimately reflect the full model (the absorber consumed real dof at
-/// fit time) and are persisted as-is. With no absorber (`block0.len() == p_m`)
-/// this is a no-op clone.
-fn truncate_marginal_slope_influence_absorber(
-    fit_result: UnifiedFitResult,
-    p_marginal: usize,
-) -> Result<UnifiedFitResult, String> {
-    let Some(block0) = fit_result.blocks.first() else {
-        return Err("marginal-slope fit result has no coefficient blocks".to_string());
-    };
-    let widened_len = block0.beta.len();
-    if widened_len <= p_marginal {
-        // No influence absorber installed (or already raw width): nothing to drop.
-        return Ok(fit_result);
-    }
-    let p_influence = widened_len - p_marginal;
-
-    // The input fit's existence is its convergence proof (sealed
-    // `FitConvergenceEvidence`); carry the certified inner status into the
-    // narrowed reassembly, which revalidates the preserved artifacts.
-    let pirls_status = fit_result.convergence_evidence().inner_status();
-    let training_sample_size = fit_result.training_sample_size();
-    let training_response_fingerprint = fit_result.training_response_fingerprint();
-    // Read through the accessors before destructuring: the criterion pair is
-    // private so that no consumer can substitute a number for an absent one,
-    // and a narrowing reassembly must carry the absence forward unchanged.
-    let reml_score = fit_result.reml_score();
-    let penalized_objective = fit_result.penalized_objective();
-    let UnifiedFitResult {
-        mut blocks,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        stable_penalty_term,
-        used_device,
-        outer_iterations,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        geometry: _,
-        mut block_states,
-        beta: _,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-        outer_cost_evals,
-        inner_pirls_solves,
-        ..
-    } = fit_result;
-
-    // Slice block 0's coefficients (and matching block-state) to the raw p_m,
-    // dropping the trailing γ absorber columns.
-    blocks[0].beta = blocks[0].beta.slice(ndarray::s![..p_marginal]).to_owned();
-    if let Some(state0) = block_states.first_mut() {
-        state0.beta = state0.beta.slice(ndarray::s![..p_marginal]).to_owned();
-    }
-
-    // Marginalize γ out of the joint conditional covariance: keep every index
-    // except the contiguous γ block [p_marginal, p_marginal + p_influence).
-    let drop_gamma_block = |cov: Option<Array2<f64>>| -> Option<Array2<f64>> {
-        cov.map(|cov| {
-            let total = cov.nrows();
-            let kept: Vec<usize> = (0..p_marginal)
-                .chain((p_marginal + p_influence)..total)
-                .collect();
-            let mut out = Array2::<f64>::zeros((kept.len(), kept.len()));
-            for (ri, &r) in kept.iter().enumerate() {
-                for (ci, &c) in kept.iter().enumerate() {
-                    out[[ri, ci]] = cov[[r, c]];
-                }
-            }
-            out
-        })
-    };
-    let covariance_conditional = drop_gamma_block(covariance_conditional);
-    let covariance_corrected = drop_gamma_block(covariance_corrected);
-
-    UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-        blocks,
-        training_sample_size,
-        training_response_fingerprint,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        reml_score,
-        stable_penalty_term,
-        penalized_objective,
-        // Preserve the GPU-execution flag across the absorber-column
-        // truncation: dropping the trailing γ columns does not change which
-        // device ran the solve.
-        used_device,
-        outer_iterations,
-        outer_converged: true,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        // Drop the widened-joint penalized Hessian: see the doc comment.
-        geometry: None,
-        block_states,
-        pirls_status,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-    })
-    // The truncation does not change how much outer work the fit did, so
-    // carry the whole-fit counters over from the widened solve.
-    .map(|mut narrowed| {
-        narrowed.outer_cost_evals = outer_cost_evals;
-        narrowed.inner_pirls_solves = inner_pirls_solves;
-        narrowed
-    })
-    .map_err(|e| {
-        format!("marginal-slope influence-absorber truncation produced an invalid fit result: {e}")
-    })
 }
 
 /// Assemble the canonical residual-cascade payload (#1032).
@@ -795,7 +615,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         resolved_marginalspec,
         resolved_slopespec,
         fit_result,
-        p_marginal,
         baseline_marginal,
         baseline_slope,
         latent_z_normalization,
@@ -808,11 +627,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         frailty,
         residual_repair,
     } = inputs;
-
-    // #461 predict seam: drop the training-only influence-absorber γ (and
-    // marginalize it out of the covariance) so the persisted model matches the
-    // raw p_m marginal design at predict. No-op when the absorber is inactive.
-    let fit_result = truncate_marginal_slope_influence_absorber(fit_result, p_marginal)?;
 
     let marginal_likelihood_spec =
         inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?;
@@ -1078,12 +892,6 @@ pub struct SurvivalMarginalSlopeInputs<'a> {
     pub timewiggle: Option<SurvivalTimewiggle>,
     pub score_warp_runtime: Option<&'a DeviationRuntime>,
     pub link_dev_runtime: Option<&'a DeviationRuntime>,
-    /// Width `p₁` of the absorbed Stage-1 influence block (#461) when the fit
-    /// hosted a dedicated additive absorber. Predict drops the absorber's `γ`;
-    /// this is persisted only so the predictor accounts for the extra trailing
-    /// block in the saved block count.
-    pub influence_absorber_width: Option<usize>,
-    pub influence_absorber_design: Option<&'a Array2<f64>>,
     pub score_covariance: &'a Array2<f64>,
 }
 
@@ -1188,10 +996,6 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.link_deviation_runtime = inputs
         .link_dev_runtime
         .map(serialize_anchored_deviation_runtime);
-    payload.influence_absorber_width = inputs.influence_absorber_width;
-    payload.influence_absorber_design = inputs
-        .influence_absorber_design
-        .map(|design| design.rows().into_iter().map(|row| row.to_vec()).collect());
     payload.survival_marginal_slope_score_covariance = Some(
         inputs
             .score_covariance
@@ -1716,6 +1520,7 @@ fn fit_expanded_formula_to_payload(
         FitRequest::SurvivalMarginalSlope(ms_request) => {
             let frailty = ms_request.spec.frailty.clone();
             let fit_result = fit_model(FitRequest::SurvivalMarginalSlope(ms_request))?;
+            inference_notes.advisories.extend(fit_result.advisories());
             let ms_result = match fit_result {
                 FitResult::SurvivalMarginalSlope(result) => result,
                 _ => {
@@ -1972,7 +1777,6 @@ fn payload_for_bernoulli_marginal_slope(
             resolved_marginalspec: frozen_marginal,
             resolved_slopespec: frozen_slope,
             fit_result: ms_result.fit.clone(),
-            p_marginal: ms_result.marginal_design.design.ncols(),
             baseline_marginal: ms_result.baseline_marginal,
             baseline_slope: ms_result.baseline_slope,
             latent_z_normalization: SavedLatentZNormalization {
@@ -2240,8 +2044,6 @@ fn payload_for_survival_marginal_slope(
             timewiggle,
             score_warp_runtime: ms_result.score_warp_runtime.as_ref(),
             link_dev_runtime: ms_result.link_dev_runtime.as_ref(),
-            influence_absorber_width: ms_result.influence_absorber_width,
-            influence_absorber_design: ms_result.influence_absorber_design.as_ref(),
             score_covariance: ms_result.persistable_score_covariance()?,
         },
         SavedModelSourceMetadata {
@@ -3401,7 +3203,6 @@ mod survival_payload_decline_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

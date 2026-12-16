@@ -4,7 +4,7 @@
 //! Evidence here is the **negative** log evidence, so lower wins.
 
 use faer::Side;
-use gam_runtime::warm_start::{Fingerprint, Fingerprinter};
+use gam_runtime::fingerprint::Fingerprinter;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +64,7 @@ impl StackingCertificate {
 pub struct StackingCheckpoint {
     pub weights: Array1<f64>,
     pub completed_iterations: usize,
-    density_fingerprint: Fingerprint,
+    density_fingerprint: String,
 }
 
 /// Typed stacking failure. In particular, exhaustion carries both its
@@ -309,7 +309,9 @@ fn solve_stacking_weights_impl(
             ),
         });
     }
-    let density_fingerprint = evidence_matrix_fingerprint("stacking-log-density-v1", log_density);
+    let mut fingerprint = Fingerprinter::new();
+    fingerprint.write_f64_array2(log_density);
+    let density_fingerprint = fingerprint.finish_hex();
     let problem = StackingProblem::from_log_density(log_density)?;
     let k = problem.scaled_density.ncols();
     let (mut weights, completed_before) = if let Some(checkpoint) = checkpoint {
@@ -350,7 +352,7 @@ fn solve_stacking_weights_impl(
         let checkpoint = StackingCheckpoint {
             weights: weights.clone(),
             completed_iterations,
-            density_fingerprint,
+            density_fingerprint: density_fingerprint.clone(),
         };
         let (gradient, certificate, objective) =
             problem.evaluate(weights.view()).map_err(|message| {
@@ -566,19 +568,6 @@ fn stacking_vertex_step(
         }
         step = next_step;
     }
-}
-
-fn evidence_matrix_fingerprint(namespace: &str, values: ArrayView2<'_, f64>) -> Fingerprint {
-    let mut hasher = Fingerprinter::new();
-    hasher.write_str(namespace);
-    hasher.write_usize(values.nrows());
-    hasher.write_usize(values.ncols());
-    // Hash logical row-major iteration order rather than the backing storage,
-    // so an equivalent strided view resumes the same mathematical problem.
-    for &value in values {
-        hasher.write_f64(value);
-    }
-    hasher.finalize()
 }
 
 /// Criterion `compare_models` ranks on. It is the one ranking estimand; the

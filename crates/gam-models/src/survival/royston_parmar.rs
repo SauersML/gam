@@ -2,7 +2,7 @@ use crate::survival::{
     PenaltyBlocks, SurvivalBaselineOffsets, SurvivalMonotonicityPenalty, SurvivalSpec,
     SurvivalTimeCovarInputs, WorkingModelSurvival,
 };
-use ndarray::{Array2, ArrayView1, ArrayView2};
+use ndarray::{Array2, ArrayView1};
 use std::sync::Arc;
 
 /// Per-row inputs for a Royston–Parmar survival model whose log-cumulative-hazard
@@ -11,8 +11,7 @@ use std::sync::Arc;
 /// (column-wise concatenation per row).  `age_entry/age_exit` carry the
 /// delayed-entry/exit interval; `event_target` is the binary primary-event
 /// indicator and `event_competing` the competing-cause indicator.  The
-/// `monotonicity_constraint_*` views describe the linear constraint
-/// `A·β + offset ≥ 0` enforcing dη/da ≥ 0; the `*_offset_*` views carry the
+/// `*_offset_*` views carry the
 /// fixed (non-coefficient) addends to η at entry, η at exit, and dη/da at
 /// exit.  The views are zero-copy borrows of caller-owned storage. The time
 /// designs are moved in and the covariate design is shared, so the working model
@@ -27,8 +26,6 @@ pub struct RoystonParmarSharedTimeCovariateInputs<'a> {
     pub time_exit: Array2<f64>,
     pub time_derivative: Array2<f64>,
     pub covariates: Arc<Array2<f64>>,
-    pub monotonicity_constraint_rows: Option<ArrayView2<'a, f64>>,
-    pub monotonicity_constraint_offsets: Option<ArrayView1<'a, f64>>,
     pub eta_offset_entry: Option<ArrayView1<'a, f64>>,
     pub eta_offset_exit: Option<ArrayView1<'a, f64>>,
     pub derivative_offset_exit: Option<ArrayView1<'a, f64>>,
@@ -82,8 +79,6 @@ pub fn working_model_from_time_covariateshared(
             time_exit: inputs.time_exit,
             time_derivative: inputs.time_derivative,
             covariates: inputs.covariates,
-            monotonicity_constraint_rows: inputs.monotonicity_constraint_rows,
-            monotonicity_constraint_offsets: inputs.monotonicity_constraint_offsets,
         },
         offsets,
         penalties,

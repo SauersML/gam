@@ -45,7 +45,7 @@ pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
     // run.  Do not expose a boolean that cannot alter this behavior: the old
     // `--alo` flag was a silent no-op.
 
-    reject_multinomial_model(&args.model, "diagnose")?;
+    refuse_multi_output_model(&args.model, "diagnose")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let parsed = parse_formula(&model.formula)?;
     // In a residual-cascade model (#1032) the scattered low-d smooth is routed through the multilevel Wendland

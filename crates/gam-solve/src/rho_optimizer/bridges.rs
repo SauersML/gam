@@ -1568,10 +1568,6 @@ pub(crate) fn inner_solve_converged(feedback: Option<&InnerProgressFeedback>) ->
     }
 }
 
-#[cfg(test)]
-#[path = "value_gradient_refusal_2982_tests.rs"]
-mod value_gradient_refusal_2982_tests;
-
 pub(crate) struct OuterSecondOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
@@ -2393,13 +2389,14 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
                 let err = into_line_search_value_probe_error("outer eval failed", err);
                 log_refusal(&err);
                 if err.is_recoverable() && self.cost_stall.is_some() {
-                    self.accepted_trials.stage_refusal(x.clone());
+                    self.accepted_trials.stage_refusal(x.clone(), err.message());
                 }
                 return Err(err);
             }
         };
         if !eval.cost.is_finite() && self.cost_stall.is_some() {
-            self.accepted_trials.stage_refusal(x.clone());
+            let reason = "the criterion is not finite there";
+            self.accepted_trials.stage_refusal(x.clone(), reason);
         }
         let eval = finite_outer_eval_or_error("outer eval failed", self.layout, eval)
             .inspect_err(|err| log_refusal(err))?;
@@ -2726,6 +2723,9 @@ pub(crate) struct AcceptedStepLedger {
     /// The model decrease of each trial the objective refused, as `opt` reported
     /// it through [`opt::OptimizerObserver::on_trial_refused`] (#3018).
     refused: Mutex<Vec<f64>>,
+    /// The refusals since the last accepted step. Unlike the two queues above it is not
+    /// drained, so the runner can read it once the solver has returned.
+    since_accepted: Mutex<Option<RefusedTrials>>,
 }
 
 impl AcceptedStepLedger {
@@ -2733,6 +2733,21 @@ impl AcceptedStepLedger {
         if let Ok(mut steps) = self.steps.lock() {
             steps.push(step);
         }
+        if let Ok(mut refused) = self.since_accepted.lock() {
+            *refused = None;
+        }
+    }
+
+    /// Keep what the objective said about the trial it just refused.
+    pub(crate) fn note_refusal(&self, reason: &str) {
+        if let Ok(mut refused) = self.since_accepted.lock() {
+            let count = refused.as_ref().map_or(0, |before| before.count) + 1;
+            *refused = Some(RefusedTrials { count, last_reason: reason.to_string() });
+        }
+    }
+
+    pub(crate) fn refused_since_accepted(&self) -> Option<RefusedTrials> {
+        self.since_accepted.lock().ok()?.clone()
     }
 
     /// Take everything queued so far, oldest first.
@@ -2899,8 +2914,9 @@ impl<S> AcceptedTrialGate<S> {
     }
 
     /// Hold the point of a trial the objective just refused, until `opt` reports
-    /// the decrease its step's model predicted (#3018).
-    pub(crate) fn stage_refusal(&mut self, point: Array1<f64>) {
+    /// the decrease its step's model predicted (#3018), and keep the refusal's `reason`.
+    pub(crate) fn stage_refusal(&mut self, point: Array1<f64>, reason: &str) {
+        self.ledger.note_refusal(reason);
         self.pending = Some(PendingTrial::Refused(point));
     }
 
@@ -3197,7 +3213,7 @@ impl OperatorObjective for OuterOperatorBridge<'_> {
                 // the trust region reports it, before the next evaluation
                 // (#3018).
                 if err.is_recoverable() && self.cost_stall.is_some() {
-                    self.accepted_trials.stage_refusal(x.clone());
+                    self.accepted_trials.stage_refusal(x.clone(), err.message());
                 }
                 return Err(err);
             }

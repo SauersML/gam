@@ -30,7 +30,6 @@ pub struct ExternalOptimResult {
     pub deviance: f64,
     /// The quadratic penalty `βᵀSβ` of the published coefficients.
     pub stable_penalty_term: f64,
-    pub used_device: bool,
     pub max_abs_eta: f64,
     pub artifacts: FitArtifacts,
     pub geometry: Option<FitGeometry>,
@@ -86,9 +85,6 @@ pub struct ExternalOptimOptions {
     /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
-    /// Explicit cross-process warm-start capability for this fit. `None` is
-    /// disk-silent; clones share one caller-configured store handle.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
 }
 
 pub(crate) fn resolve_external_family(

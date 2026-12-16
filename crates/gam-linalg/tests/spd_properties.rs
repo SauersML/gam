@@ -1,5 +1,5 @@
 use faer::Side;
-use faer::sparse::{SparseColMat, SymbolicSparseColMat};
+use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::faer_ndarray::{FaerCholesky, fast_ata, strict_symmetric_eigh};
 use gam_linalg::matrix::{FactorizedSystem, SymmetricMatrix};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
@@ -9,29 +9,16 @@ use proptest::prelude::*;
 
 const MAX_DIMENSION: usize = 6;
 
-/// Upper-triangle CSC of a dense symmetric matrix (`r ≤ c`, `|a[r, c]| > 0`, rows
-/// ascending), the storage `sparse_exact`'s SPD routines read. gam-linalg's own
-/// conversion is crate-private, and this integration test cannot dev-depend on
-/// gam-linalg-test-support without compiling gam-linalg twice.
+/// The upper triangle of a symmetric matrix, as the sparse factorizations read it. A dependency on
+/// gam-linalg-test-support, which has the same function, would compile gam-linalg twice.
 fn dense_to_upper_csc(matrix: &Array2<f64>) -> SparseColMat<usize, f64> {
-    let (nrows, ncols) = matrix.dim();
-    let row_limit = nrows.min(ncols);
-    let mut col_ptr = Vec::with_capacity(ncols + 1);
-    let mut row_idx = Vec::new();
-    let mut values = Vec::new();
-    col_ptr.push(0);
-    for col in 0..ncols {
-        for row in 0..(col + 1).min(row_limit) {
-            let value = matrix[[row, col]];
-            if value.abs() > 0.0 {
-                row_idx.push(row);
-                values.push(value);
-            }
-        }
-        col_ptr.push(row_idx.len());
-    }
-    let symbolic = SymbolicSparseColMat::<usize>::new_checked(nrows, ncols, col_ptr, None, row_idx);
-    SparseColMat::<usize, f64>::new(symbolic, values)
+    let entries: Vec<_> = matrix
+        .indexed_iter()
+        .filter(|&((row, column), &value)| row <= column && value != 0.0)
+        .map(|((row, column), &value)| Triplet::new(row, column, value))
+        .collect();
+    SparseColMat::try_new_from_triplets(matrix.nrows(), matrix.ncols(), &entries)
+        .expect("a sparse matrix")
 }
 
 fn spd_case() -> impl Strategy<Value = (Array2<f64>, Array1<f64>)> {
@@ -67,7 +54,7 @@ fn spd_case_assembly(n: usize) -> SymmetricAssembly {
 
 fn condition_number(matrix: &Array2<f64>) -> f64 {
     let (eigenvalues, _) =
-        strict_symmetric_eigh(matrix, spd_case_assembly(matrix.nrows()), Side::Lower).unwrap();
+        strict_symmetric_eigh(matrix, spd_case_assembly(matrix.nrows()), Side::Lower).expect("eigendecomposition");
     let smallest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
     let largest = eigenvalues.iter().copied().fold(0.0, f64::max);
     largest / smallest
@@ -79,14 +66,15 @@ fn infinity_norm(values: &Array1<f64>) -> f64 {
 
 proptest! {
     #[test]
-    fn strict_spd_solve_recovers_x_with_condition_derived_error((matrix, expected) in spd_case()) {
+    fn spd_solves_recover_x_with_condition_derived_error((matrix, expected) in spd_case()) {
         let n = matrix.nrows();
         let rhs = matrix.dot(&expected);
         let factor = SymmetricMatrix::Dense(matrix.clone())
             .factorize(spd_case_assembly(n))
             .unwrap();
-        let actual = factor.solve(&rhs).unwrap();
-        let error = infinity_norm(&(&actual - &expected));
+        let dense = factor.solve(&rhs).unwrap();
+        let factor = factorize_sparse_spd_strict(&dense_to_upper_csc(&matrix)).unwrap();
+        let sparse = solve_sparse_spd(&factor, &rhs).unwrap();
 
         // Standard floating-point analysis gives gamma_k = k*u/(1-k*u) for k
         // rounded operations.  Forming A*x costs at most 2n operations per row;
@@ -98,7 +86,10 @@ proptest! {
         let amplified = condition_number(&matrix) * relative_backward_error;
         prop_assume!(amplified < 1.0);
         let bound = infinity_norm(&expected) * amplified / (1.0 - amplified);
-        prop_assert!(error <= bound, "error {error:e} exceeded derived bound {bound:e}");
+        for (kind, actual) in [("dense", dense), ("sparse", sparse)] {
+            let error = infinity_norm(&(&actual - &expected));
+            prop_assert!(error <= bound, "{kind}: error {error:e} exceeds the bound {bound:e}");
+        }
     }
 
     #[test]
@@ -165,21 +156,6 @@ proptest! {
         prop_assert!(SymmetricMatrix::Dense(matrix.clone()).factorize(assembly).is_err());
         let sparse = dense_to_upper_csc(&matrix);
         prop_assert!(factorize_sparse_spd_strict(&sparse).is_err());
-    }
-
-    #[test]
-    fn sparse_spd_solve_recovers_x_with_condition_derived_error((matrix, expected) in spd_case()) {
-        let n = matrix.nrows();
-        let rhs = matrix.dot(&expected);
-        let sparse = dense_to_upper_csc(&matrix);
-        let factor = factorize_sparse_spd_strict(&sparse).unwrap();
-        let actual = solve_sparse_spd(&factor, &rhs).unwrap();
-        let error = infinity_norm(&(&actual - &expected));
-        let relative_backward_error = accumulation_growth(8 * n);
-        let amplified = condition_number(&matrix) * relative_backward_error;
-        prop_assume!(amplified < 1.0);
-        let bound = infinity_norm(&expected) * amplified / (1.0 - amplified);
-        prop_assert!(error <= bound, "error {error:e} exceeded derived bound {bound:e}");
     }
 
     #[test]

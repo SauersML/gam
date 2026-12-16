@@ -14,13 +14,8 @@ use gam_math::probability::standard_normal_quantile;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::Array2;
-use std::collections::HashMap;
 
 /// Numerical-Recipes 64-bit LCG → deterministic uniforms in [0,1).
 struct Lcg {
@@ -152,35 +147,14 @@ fn fit_heteroscedastic(
     // `h_i = η_t(x_i) + σ(x_i)·Φ⁻¹(1 − S(t_i | x_i))`, and its least-squares slope
     // `ā` on `log t_i` converts the location to log-time units: `μ̃ = η_t/ā` and
     // `log σ̃ = η_σ − log ā`. Centering on the grid removes the additive `b`.
-    let col_map: HashMap<String, usize> = ds
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
-    let zeros = ndarray::Array1::<f64>::zeros(n);
-    let predicted = predict_survival(
-        SurvivalPredictRequest {
-            model: &model,
-            data: ds.values.view(),
-            col_map: &col_map,
-            training_headers: Some(&ds.headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        },
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .expect("gam hetero survival location-scale prediction at the training rows");
+    let predicted = super::predict_at_training_rows(&model, &ds);
     let train_loc = build_term_collection_design(ds.values.view(), &thresholdspec)
-        .unwrap()
+        .expect("design")
         .design
         .apply(&unified.beta_threshold())
         .to_vec();
     let train_lsig = build_term_collection_design(ds.values.view(), &log_sigmaspec)
-        .unwrap()
+        .expect("design")
         .design
         .apply(&unified.beta_log_sigma())
         .to_vec();
@@ -226,8 +200,8 @@ fn fit_heteroscedastic(
     let (rmse_loc, rmse_logsig) = if unified.beta_threshold().iter().all(|v| v.is_finite())
         && unified.beta_log_sigma().iter().all(|v| v.is_finite())
     {
-        let loc_design = build_term_collection_design(grid.view(), &thresholdspec).unwrap();
-        let ls_design = build_term_collection_design(grid.view(), &log_sigmaspec).unwrap();
+        let loc_design = build_term_collection_design(grid.view(), &thresholdspec).expect("design");
+        let ls_design = build_term_collection_design(grid.view(), &log_sigmaspec).expect("design");
         let gam_loc = center(
             &loc_design
                 .design
@@ -351,13 +325,7 @@ fn heteroscedastic_records(
 #[test]
 fn a_saved_model_predicts_the_log_likelihood_it_was_fit_at_2695() {
     use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
-    use gam_models::inference::model::FittedModel;
-    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-    use gam_models::survival::{
-        SurvivalLocationScaleTimeParameterization, SurvivalPredictEstimand, SurvivalPredictRequest,
-        SurvivalPredictionCovarianceMode, predict_survival,
-    };
-    use std::collections::HashMap;
+    use gam_models::survival::SurvivalLocationScaleTimeParameterization;
 
     const ROW_OPERATIONS: usize = 64;
     super::initialize_cpu_fitting();
@@ -401,28 +369,7 @@ fn a_saved_model_predicts_the_log_likelihood_it_was_fit_at_2695() {
             .map(|unified| unified.log_likelihood)
             .expect("#2695: the payload carries its fit's log-likelihood");
         let model = FittedModel::from_payload(payload);
-        let col_map: HashMap<String, usize> = data
-            .headers
-            .iter()
-            .enumerate()
-            .map(|(index, name)| (name.clone(), index))
-            .collect();
-        let zeros = ndarray::Array1::<f64>::zeros(n);
-        let predicted = predict_survival(
-            SurvivalPredictRequest {
-                model: &model,
-                data: data.values.view(),
-                col_map: &col_map,
-                training_headers: Some(&data.headers),
-                primary_offset: &zeros,
-                noise_offset: &zeros,
-                time_grid: None,
-                with_uncertainty: false,
-                estimand: SurvivalPredictEstimand::Plugin,
-            },
-            SurvivalPredictionCovarianceMode::Conditional,
-        )
-        .unwrap_or_else(|error| panic!("#2695 {label}: survival prediction: {error}"));
+        let predicted = super::predict_at_training_rows(&model, &data);
         let (mut reproduced, mut mass) = (0.0_f64, 0.0_f64);
         for (row, &event) in events.iter().enumerate() {
             let log_survival = predicted.survival[[row, 0]].ln();
@@ -543,24 +490,7 @@ fn a_warped_fit_recovers_the_level_of_a_lognormal_truth() {
         fit_formula_to_payload("Surv(entry, exit, event) ~ s(x)".to_string(), &data, &cfg)
             .unwrap_or_else(|error| panic!("survival location-scale fit: {error}"));
     let model = FittedModel::from_payload(payload);
-    let col_map: HashMap<String, usize> =
-        data.headers.iter().cloned().enumerate().map(|(index, name)| (name, index)).collect();
-    let zeros = ndarray::Array1::<f64>::zeros(n);
-    let predicted = predict_survival(
-        SurvivalPredictRequest {
-            model: &model,
-            data: at_median.values.view(),
-            col_map: &col_map,
-            training_headers: Some(&data.headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        },
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .unwrap_or_else(|error| panic!("survival prediction: {error}"));
+    let predicted = super::predict_at_training_rows(&model, &at_median);
     let level = (0..n)
         .map(|row| {
             standard_normal_quantile(1.0 - predicted.survival[[row, 0]])

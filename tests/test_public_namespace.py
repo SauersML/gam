@@ -21,7 +21,7 @@ import gamfit
 TOP_LEVEL = {
     "CtnStage1",
     "EventHistoryModel",
-    "JointEventModel",
+    "EventHistoryPredictor",
     "Model",
     "MultinomialModel",
     "ResponseGeometryModel",
@@ -31,9 +31,7 @@ TOP_LEVEL = {
     "competing_risks_cif",
     "fit",
     "fit_event_history",
-    "fit_joint_event_model",
     "load",
-    "load_joint_event_model",
     "loads",
     "validate_formula",
 }

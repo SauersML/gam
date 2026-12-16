@@ -1,4 +1,4 @@
-//! Regression: a plain `thinplate(x1, x2)` smooth cannot be
+//! Regression: a plain `tps(x1, x2)` smooth cannot be
 //! fit through the formula entry point on ordinary 2-D data.
 //!
 //! `thinplate(...)` is advertised in the README ("radial smooths in arbitrary
@@ -50,12 +50,11 @@
 //! fit must merely *succeed* and produce finite, non-degenerate predictions):
 //! the bug is the hard abort, and when it is fixed this test passes unchanged.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -85,19 +84,10 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
 fn thinplate_formula_fit_succeeds_on_ordinary_2d_data() {
     init_parallelism();
     let data = build_dataset(400, 0.05, 91);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     // This currently returns Err with the radial-collision message described
     // in the module docs. A working thin-plate fit returns Ok.
-    let result = fit_from_formula("y ~ thinplate(x1, x2)", &data, &cfg).unwrap_or_else(|e| {
-        panic!("thinplate(x1, x2) failed to fit ordinary 2-D data (matern/duchon fit it fine): {e}")
-    });
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit for thinplate(x1, x2)");
-    };
+    let fit = fit_standard("y ~ tps(x1, x2)", &data, &config("gaussian"));
 
     // Predict on an interior grid and sanity-check the fit is finite and not
     // collapsed to a constant. A capable thin-plate smooth recovers a plane

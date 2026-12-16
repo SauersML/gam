@@ -25,5 +25,5 @@ serde = { version = "1.0.228", features = ["derive"] }
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 tempfile = "3.27.0"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

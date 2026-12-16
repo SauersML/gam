@@ -226,7 +226,7 @@ pub(crate) fn materialize_survival<'a>(
         });
     }
     let cause_count =
-        crate::survival::cause_count_from_event_codes(event_codes.view()).into_workflow_result()?;
+        crate::survival::cause_count_from_event_codes(event_codes.view()).map_err(|error| error.to_string())?;
     if cause_count > 1
         && !matches!(
             survival_mode,
@@ -955,9 +955,6 @@ pub(crate) fn materialize_survival<'a>(
             timewiggle_block: prepared.timewiggle_block,
             linkwiggle_block: None,
             baseline_chart,
-            cache_session: None,
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: Vec::new(),
         };
         Ok::<_, String>(SurvivalLocationScaleFitRequest {
             data: data.values.view(),
@@ -1026,7 +1023,6 @@ pub(crate) fn materialize_survival<'a>(
                 link_dev: marginal_slope_link_dev.clone(),
                 latent_z_policy: config.marginal_slope_latent_policy(),
                 declared_latent_law: config.declared_latent_law_grid()?,
-                score_influence_jacobian: None,
             },
             options: blockwise_fit_options(config),
             kappa_options: config.spatial_optimization.clone(),
@@ -1258,7 +1254,6 @@ pub(crate) fn materialize_survival<'a>(
                     weibull_seed,
                     penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
                 },
-                persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             })
         }
         SurvivalLikelihoodMode::LocationScale => {
@@ -1344,7 +1339,7 @@ mod survival_only_setting_routing_tests {
             (
                 "time_basis is read only",
                 FitConfig {
-                    time_basis: "bspline".to_string(),
+                    time_basis: "linear".to_string(),
                     ..FitConfig::default()
                 },
             ),

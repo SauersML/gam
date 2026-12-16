@@ -8,8 +8,14 @@
 //! sides from optimizing with their consumer. The nudge and output fold keep
 //! the complete requested computation live in the paired timing harness.
 
+// `#[cfg(test)]` tells clippy that helpers in these modules are test code.
+#[cfg(test)]
 mod binomial_ls_codegen_perf;
+#[cfg(test)]
 mod cause_specific_codegen_perf;
+#[cfg(test)]
 mod gaussian_codegen_perf;
+#[cfg(test)]
 mod rigid_bms_codegen_perf;
+#[cfg(test)]
 mod sls_codegen_perf;

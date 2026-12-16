@@ -1,15 +1,5 @@
 use super::*;
 
-/// Process-wide counter of full `n×k` Duchon kernel-design materializations
-/// performed by [`build_duchon_basis_designwithworkspace`]. Each increment is a
-/// full kernel evaluation over every (data-row, center) pair — the dominant
-/// cold-build cost. It exists so regression tests can pin STRUCTURALLY that the
-/// default `duchon(x, z)` cold build materializes the design ONCE, not twice
-/// (the #1718 redundant second kernel pass); it never affects the numeric
-/// result.
-pub(crate) static DUCHON_DESIGN_BUILD_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 pub(crate) fn duchon_coeff_exponents(p_order: usize, s_order: usize, m_or_n: usize) -> f64 {
     // In the partial fractions
     //   1 / (z^p (z + kappa^2)^s)
@@ -1540,7 +1530,7 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
     spec: &DuchonBasisSpec,
     identifiability_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let length_scale = spec.hybrid_length_scale()?.ok_or_else(|| {
         BasisError::InvalidInput(
             "exact Duchon log-kappa derivatives require hybrid Duchon with length_scale"
@@ -1575,9 +1565,6 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
             zf.nrows()
         );
     }
-    let p_final = identifiability_transform
-        .map(|zf| zf.ncols())
-        .unwrap_or(p_padded);
     // gam#979: the forward design ships `α·K` (see `duchon_kernel_chart`), so
     // the design ψ-derivative is formed under that same chart.
     let chart = duchon_kernel_chart(
@@ -1595,7 +1582,6 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
         data,
         centers,
         spec.aniso_log_scales.as_deref(),
-        p_final,
         Some(z_kernel),
         identifiability_transform.cloned(),
         poly_cols,
@@ -1791,7 +1777,7 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
     operator_collocation_points: Option<ArrayView2<'_, f64>>,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisPsiDerivativeBundle, BasisError> {
-    let design_derivatives = build_duchon_design_psi_derivativeswithworkspace(
+    let design_operator = build_duchon_design_psi_derivativeswithworkspace(
         data,
         centers,
         spec,
@@ -1838,19 +1824,11 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
             expected_derivative_count
         );
     }
-    Ok(BasisPsiDerivativeBundle {
-        first: BasisPsiDerivativeResult {
-            design_derivative: design_derivatives.design_first,
-            penalties_derivative,
-            implicit_operator: None,
-        },
-        second: BasisPsiSecondDerivativeResult {
-            designsecond_derivative: design_derivatives.design_second_diag,
-            penaltiessecond_derivative,
-            implicit_operator: None,
-        },
-        implicit_operator: design_derivatives.implicit_operator,
-    })
+    Ok(BasisPsiDerivativeBundle::operator_backed(
+        design_operator,
+        penalties_derivative,
+        penaltiessecond_derivative,
+    ))
 }
 
 /// The amplitude `α` the forward Duchon basis multiplies into every kernel
@@ -2013,7 +1991,6 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
     spectral_kernel_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
 ) -> Result<DuchonBasisDesign, BasisError> {
-    DUCHON_DESIGN_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let n = data.nrows();
     let d = data.ncols();
     let k = centers.nrows();
@@ -2181,36 +2158,12 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
         .as_ref()
         .filter(|_| hybrid_eval.is_none())
         .and_then(|kind| {
-            if n.saturating_mul(k) < RADIAL_PROFILE_MIN_PAIRS {
-                return None;
-            }
-            let (r_lo, r_hi) = (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let mut lo = f64::INFINITY;
-                    let mut hi = 0.0_f64;
-                    for j in 0..k {
-                        let r = if let Some(scales) = axis_scales.as_deref() {
-                            aniso_distance_rows_with_scales(data, i, centers, j, scales)
-                        } else {
-                            euclidean_distance_rows(data, i, centers, j)
-                        };
-                        if r > 0.0 {
-                            lo = lo.min(r);
-                            hi = hi.max(r);
-                        }
-                    }
-                    (lo, hi)
+            radial_profile::RadialProfile::for_sweep(kind, n.saturating_mul(k), || {
+                radial_profile::par_radius_range(n, k, |i, j| match axis_scales.as_deref() {
+                    Some(scales) => aniso_distance_rows_with_scales(data, i, centers, j, scales),
+                    None => euclidean_distance_rows(data, i, centers, j),
                 })
-                .reduce(
-                    || (f64::INFINITY, 0.0_f64),
-                    |a, b| (a.0.min(b.0), a.1.max(b.1)),
-                );
-            if r_lo.is_finite() && r_hi > r_lo {
-                radial_profile::RadialProfile::build(kind, r_lo, r_hi)
-            } else {
-                None
-            }
+            })
         });
     let mut basis = Array2::<f64>::zeros((n, total_cols));
     // Process rows in chunks to amortize thread-local allocation across many rows.
