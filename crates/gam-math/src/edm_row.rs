@@ -194,6 +194,19 @@ impl RowProgram<1> for EdmScoreProgram<'_> {
     fn eval<S: JetScalar<1>>(&self, row: usize, p: &[S; 1]) -> Result<S, String> {
         let row = &self.0[row];
         let (mu, dmu, variance) = row.mean_and_variance(&p[0]);
+        if row.variance == EdmVariance::Bernoulli {
+            // (y − μ)/(μ(1 − μ)) = y/μ − (1 − y)/(1 − μ). Over `V`, a row at
+            // y = 1 would cancel terms of size (1 − μ)^{−k} in its k-th channel.
+            let side = |weight: f64, probability: S| {
+                if weight == 0.0 {
+                    S::constant(0.0)
+                } else {
+                    dmu.mul(&probability.recip()).scale(weight)
+                }
+            };
+            let complement = mu.neg().with_value(row.one_minus_mu);
+            return Ok(side(row.y, mu).sub(&side(1.0 - row.y, complement)).scale(row.scale));
+        }
         // `y − μ` as a jet; its value channel is the cancellation-free residual.
         let residual = mu.neg().add_constant(row.y).with_value(row.residual());
         Ok(residual.mul(&dmu).mul(&variance.recip()).scale(row.scale))
