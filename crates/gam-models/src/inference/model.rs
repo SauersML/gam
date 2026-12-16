@@ -615,8 +615,6 @@ pub struct FittedModelPayload {
     #[serde(default)]
     pub beta_baseline_timewiggle: Option<Vec<f64>>,
     #[serde(default)]
-    pub beta_baseline_timewiggle_by_cause: Option<Vec<Vec<f64>>>,
-    #[serde(default)]
     pub z_column: Option<String>,
     #[serde(default)]
     pub z_columns: Option<Vec<String>>,
@@ -999,7 +997,6 @@ impl FittedModelPayload {
             baseline_timewiggle_penalty_orders: None,
             baseline_timewiggle_double_penalty: None,
             beta_baseline_timewiggle: None,
-            beta_baseline_timewiggle_by_cause: None,
             z_column: None,
             z_columns: None,
             latent_z_normalization: None,
@@ -2063,12 +2060,6 @@ fn validate_survival_marginal_slope_replay_state(
                 ),
             });
         }
-    }
-    if payload.beta_baseline_timewiggle_by_cause.is_some() {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: "survival marginal-slope saved fit cannot carry cause-specific timewiggle coefficients"
-                .to_string(),
-        });
     }
     Ok(())
 }
@@ -4090,18 +4081,6 @@ impl FittedModel {
         &self,
     ) -> Result<Option<SavedBaselineTimeWiggleRuntime>, FittedModelError> {
         let payload = self.payload();
-        if payload
-            .survival_cause_count
-            .is_some_and(|cause_count| cause_count > 1)
-            && payload.beta_baseline_timewiggle.is_none()
-            && payload.beta_baseline_timewiggle_by_cause.is_some()
-        {
-            return Err(FittedModelError::SchemaMismatch {
-                reason:
-                    "joint cause-specific survival stores baseline-timewiggle coefficients per cause"
-                        .to_string(),
-            });
-        }
         match (
             payload.baseline_timewiggle_knots.as_ref(),
             payload.baseline_timewiggle_degree,
@@ -4138,17 +4117,6 @@ impl FittedModel {
     /// Whether this model has a baseline-time wiggle component with complete metadata.
     #[inline]
     pub fn has_baseline_time_wiggle(&self) -> bool {
-        let payload = self.payload();
-        if payload
-            .survival_cause_count
-            .is_some_and(|cause_count| cause_count > 1)
-        {
-            return payload.baseline_timewiggle_knots.is_some()
-                && payload.baseline_timewiggle_degree.is_some()
-                && payload.baseline_timewiggle_penalty_orders.is_some()
-                && payload.baseline_timewiggle_double_penalty.is_some()
-                && payload.beta_baseline_timewiggle_by_cause.is_some();
-        }
         self.saved_baseline_time_wiggle()
             .map(|runtime| runtime.is_some())
             .unwrap_or(false)
@@ -5692,34 +5660,14 @@ impl FittedModel {
                     .to_string(),
             });
         }
-        let has_any_saved_baseline_time_wiggle = self.baseline_timewiggle_knots.is_some()
-            || self.baseline_timewiggle_degree.is_some()
-            || self.baseline_timewiggle_penalty_orders.is_some()
-            || self.baseline_timewiggle_double_penalty.is_some()
-            || self.beta_baseline_timewiggle.is_some()
-            || self.beta_baseline_timewiggle_by_cause.is_some();
-        let is_joint_cause_specific = self
-            .survival_cause_count
-            .is_some_and(|cause_count| cause_count > 1);
-        if has_any_saved_baseline_time_wiggle {
-            if is_joint_cause_specific {
-                let complete = self.baseline_timewiggle_knots.is_some()
-                    && self.baseline_timewiggle_degree.is_some()
-                    && self.baseline_timewiggle_penalty_orders.is_some()
-                    && self.baseline_timewiggle_double_penalty.is_some()
-                    && self.beta_baseline_timewiggle_by_cause.is_some();
-                if !complete {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: "saved joint cause-specific survival model has incomplete baseline-timewiggle state; expected metadata and per-cause coefficients"
-                            .to_string(),
-                    });
-                }
-            } else if self.saved_baseline_time_wiggle()?.is_none() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "saved model has incomplete baseline-timewiggle state; expected metadata and coefficients"
-                        .to_string(),
-                });
-            }
+        let defines_time_wiggle = is_survival_location_scale
+            || self.survival_likelihood.as_deref() == Some("marginal-slope");
+        if self.saved_baseline_time_wiggle()?.is_some() && !defines_time_wiggle {
+            return Err(FittedModelError::IncompatibleConfig {
+                reason: "saved model carries a timewiggle(...), which only the marginal-slope and \
+                         location-scale survival fits define; refit without it"
+                    .to_string(),
+            });
         }
         if is_survival_location_scale {
             validate_survival_location_scale_saved_fit(self.payload(), saved_link_wiggle.as_ref())?;
@@ -5916,13 +5864,6 @@ impl FittedModel {
         }
         if let Some(v) = self.beta_baseline_timewiggle.as_ref() {
             validate_all_finite("beta_baseline_timewiggle", v.iter().copied()).map_err(corrupt)?;
-        }
-        if let Some(v) = self.beta_baseline_timewiggle_by_cause.as_ref() {
-            validate_all_finite(
-                "beta_baseline_timewiggle_by_cause",
-                v.iter().flatten().copied(),
-            )
-            .map_err(corrupt)?;
         }
         if let Some(v) = self.latent_z_normalization {
             v.validate("latent_z_normalization")?;
@@ -7502,6 +7443,39 @@ mod tests {
             .validate_for_persistence()
             .expect_err("survival model without time-basis metadata should fail validation");
         assert!(err.to_string().contains("missing survival_time_basis"));
+    }
+
+    /// No transformation or Weibull fit has a time wiggle, so nothing reads one
+    /// back: a file that carries it is refused instead of predicted without it.
+    #[test]
+    fn a_saved_transformation_model_with_a_timewiggle_is_refused() {
+        let block = |role, beta| FittedBlock {
+            beta,
+            role,
+            edf: 1.0,
+            lambdas: Array1::zeros(0),
+        };
+        let mut payload = survival_marginal_slope_payload(saved_fit(vec![
+            block(BlockRole::Time, array![0.1]),
+            block(BlockRole::Mean, array![0.2]),
+            block(BlockRole::Scale, array![0.3]),
+        ]));
+        if let FittedFamily::Survival { survival_likelihood, .. } = &mut payload.family_state {
+            *survival_likelihood = Some("transformation".to_string());
+        }
+        payload.survival_likelihood = Some("transformation".to_string());
+        payload.survival_time_basis = Some("ispline".to_string());
+        payload.survival_time_anchor = Some(0.25);
+        payload.baseline_timewiggle_knots = Some(vec![0.0, 0.0, 1.0, 1.0]);
+        payload.baseline_timewiggle_degree = Some(3);
+        payload.baseline_timewiggle_penalty_orders = Some(vec![2]);
+        payload.baseline_timewiggle_double_penalty = Some(false);
+        payload.beta_baseline_timewiggle = Some(vec![0.1]);
+
+        let err = FittedModel::from_payload(payload)
+            .validate_for_persistence()
+            .expect_err("a transformation model has no time wiggle");
+        assert!(err.to_string().contains("carries a timewiggle(...)"), "{err}");
     }
 
     /// #3350: a saved GAM file is the `gam` envelope at exactly

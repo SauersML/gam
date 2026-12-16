@@ -710,29 +710,7 @@ fn constrained_laplace_fallback(
     )
     .map_err(|reason| format!("{rationale}: {reason}"))?;
     match route {
-        LaplaceFallbackRoute::InequalityTruncated => {
-            // `sample_standard_truncated` reads the persisted mode, ambient
-            // centre and `Aβ ≥ b` from the geometry and whitens with the fit's
-            // penalised Hessian. Those agree only while the geometry and the
-            // reported coefficient vector share one coordinate frame. The
-            // survival location-scale finalizer composes a finalization gauge
-            // onto the geometry it forwards, so this is a real precondition on
-            // this path and not a formality — and a gauge that rotates without
-            // changing the dimension would produce draws in the wrong
-            // coordinates while every length check still passed. Assert it.
-            let geometry = fit.geometry.as_ref().ok_or_else(|| {
-                format!("{rationale}: a persisted inequality identity requires a coefficient geometry")
-            })?;
-            if !geometry.coefficient_gauge.is_identity() {
-                return Err(format!(
-                    "{rationale}: the fit carries an inequality-truncated posterior in a gauged \
-                     coefficient frame, and the truncated draw is only defined where that frame \
-                     is the one the reported coefficients live in; sampling here would return \
-                     draws in the wrong coordinates, so it is declined rather than approximated"
-                ));
-            }
-            sample_standard_truncated(&fit, cfg)
-        }
+        LaplaceFallbackRoute::InequalityTruncated => sample_standard_truncated(&fit, cfg),
         LaplaceFallbackRoute::UnconstrainedGaussian => {
             laplace_gaussian_fallback(model, cfg, rationale)
         }
@@ -1822,6 +1800,67 @@ mod tests {
         );
         let saved = lift_active_samples_to_saved(active, &gauge).expect("valid affine sample lift");
         assert_eq!(saved, ndarray::array![[1.5, 3.0, 2.0], [-2.5, 7.0, -4.0]]);
+    }
+
+    /// A Gaussian location-scale fit is solved on the standardized response and saved in the
+    /// response's units. With a link wiggle its posterior is truncated to nonnegative wiggle
+    /// coefficients, and its draws must come out in the saved units: their mean is the
+    /// published posterior mean, within five Monte Carlo standard errors.
+    #[test]
+    fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
+        use gam_models::fit_orchestration::{
+            FitConfig, FitRequest, FitResult, LinkWiggleConfig, fit_model, materialize,
+        };
+        use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(78);
+        let rows = (0..200)
+            .map(|i| {
+                let x = -2.0 + 4.0 * i as f64 / 199.0;
+                let y = 500.0 * (x.tanh() + 0.2 * sample_standard_normal(&mut rng));
+                vec![format!("{y:.17e}"), format!("{x:.17e}")].into()
+            })
+            .collect();
+        let headers = vec!["y".to_string(), "x".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            noise_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let mut request = materialize("y ~ x", &data, &config).expect("materialize").request;
+        let FitRequest::GaussianLocationScale(location_scale) = &mut request else {
+            panic!("a noise formula makes a Gaussian location-scale request");
+        };
+        location_scale.wiggle = Some(LinkWiggleConfig {
+            degree: 3,
+            num_internal_knots: 4,
+            penalty_orders: vec![2],
+            double_penalty: true,
+        });
+        let FitResult::GaussianLocationScale(result) = fit_model(request).expect("fit") else {
+            panic!("a Gaussian location-scale request gives such a fit");
+        };
+        let payload =
+            payload_for_gaussian_location_scale("y ~ x".to_string(), &data, &config, result)
+                .expect("payload");
+        let model = SavedModel::from_payload(payload);
+        let saved = fit_result_from_saved_model_for_prediction(&model).expect("saved fit").beta;
+        let draws = constrained_laplace_fallback(
+            &model,
+            &NutsConfig { n_samples: 2000, seed: 78 },
+            "link-wiggle location-scale draws",
+        )
+        .expect("truncated draws");
+        for (index, &coefficient) in saved.iter().enumerate() {
+            let error = (draws.posterior_mean[index] - coefficient).abs();
+            let bound = 5.0 * draws.posterior_std[index] / draws.ess.sqrt();
+            assert!(
+                error <= bound,
+                "coefficient {index}: draws average {:.6e}, saved {coefficient:.6e}, bound {bound:.2e}",
+                draws.posterior_mean[index]
+            );
+        }
     }
 
     struct ChunkOnlySampleDesign {
