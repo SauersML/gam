@@ -10,7 +10,7 @@ n = 200
 x = rng.uniform(0, 1, n)
 data = pd.DataFrame({"x": x, "y": 2 * x + rng.gamma(2, 0.3, n)})
 
-model = gamfit.fit(data, "y ~ x", transformation_normal=True)
+model = gamfit.fit(data, "y ~ x", family="transformation-normal")
 
 new = pd.DataFrame({"x": [0.25, 0.75]})
 print("mean", model.predict(new))

@@ -84,7 +84,7 @@ bands = model.predict(data, interval=0.95, observation_interval=True)
 | Positive | `family="gamma"`, `"inverse-gaussian"`, `"tweedie"` |
 | Proportions | `family="beta"` |
 | Noise that varies with covariates | `noise_formula=` |
-| The whole conditional distribution | `transformation_normal=True` |
+| The whole conditional distribution | `family="transformation-normal"` |
 | Time to event, with truncation, censoring or competing risks | `Surv(entry, exit, event) ~ ...` |
 | A risk score whose effect varies | `slope_formula=` |
 | Recurrent and repeated events | `gamfit.fit_event_history` |

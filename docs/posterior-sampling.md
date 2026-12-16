@@ -17,7 +17,7 @@ model = gamfit.fit(data, "y ~ x", family="binomial")
 posterior = model.sample(data, seed=1)
 print(posterior)                                   # sampler, draws, R-hat, effective size
 
-ratio = np.exp(posterior["beta_1"])
+ratio = np.exp(posterior.to_numpy()[:, 1])         # draws x coefficients; 1 is the slope
 print("odds ratio", ratio.mean(), np.quantile(ratio, [0.025, 0.975]))
 ```
 

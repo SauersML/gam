@@ -58,12 +58,12 @@ print(prediction.survival_at([1, 5, 10]))
 lower, upper = prediction.survival_interval_at([1, 5, 10])
 ```
 
-`noise_formula` cannot be combined with `slope_formula`, `transformation_normal`
-or `firth`.
+`noise_formula` cannot be combined with `slope_formula`, `firth` or
+`family="transformation-normal"`.
 
 ## When the shape changes too
 
 A location-scale model keeps the family's shape and moves its centre and spread.
 If skewness or tails also change with the covariates, fit the whole distribution
-with `transformation_normal=True`; see
+with `family="transformation-normal"`; see
 [Transformation-normal](families-and-links.md#transformation-normal).

@@ -127,7 +127,7 @@ this example uses 200 rows and a straight line.
 
 ```python
 skewed = pd.DataFrame({"x": x, "y": 2 * x + rng.gamma(2, 0.3, n)}).head(200)
-model = gamfit.fit(skewed, "y ~ x", transformation_normal=True)
+model = gamfit.fit(skewed, "y ~ x", family="transformation-normal")
 print(model.predict(new))
 print(np.quantile(model.sample_replicates(new, 2000), [0.05, 0.5, 0.95], axis=0))   # one column per row of new
 ```
