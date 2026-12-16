@@ -127,8 +127,6 @@ pub struct FamilyMetadata {
     pub parameter_links: &'static [ParameterLink],
 }
 
-pub(crate) const DEFAULT_GAUGE_PRIORITY: u8 = 100;
-
 pub(crate) const LINK_WIGGLE_GAUGE_PRIORITY: u8 = 80;
 
 /// The gauge level at which the frozen, observation-space-residualized warp
@@ -1664,6 +1662,7 @@ impl FrozenIndexMixer {
 #[cfg(test)]
 mod dealiased_warp_gauge_priority_tests {
     use super::*;
+    use crate::parameter_block::DEFAULT_GAUGE_PRIORITY;
 
     /// Two blocks that share a direction, at the geometry
     /// `geo_disease_eas3_matern_k12` refused on: FULL joint rank, nothing to
