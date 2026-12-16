@@ -381,7 +381,7 @@ fn glm_conformal_penalty(
         &penalized,
         scale,
     )?;
-    // v40 (#4103): carry the COMPONENTS beside the sum. `s_lambda` above is
+    // Carry the COMPONENTS (#4103) beside the sum. `s_lambda` above is
     // `Σ_k λ_k S_k` recovered by cancellation from the normal matrix, and the
     // honest map cannot re-select against a sum -- its criterion carries
     // `log|Σ_k e^{ρ_k}S_k|₊`, which a sum has already lost (#2644).
@@ -560,7 +560,6 @@ pub fn assemble_standard_payload(
     payload.basis_adequacy = basis_adequacy;
     payload.offset_column = fit_config.offset_column.clone();
     payload.noise_offset_column = fit_config.noise_offset_column.clone();
-    payload.weight_column = fit_config.weight_column.clone();
     payload.full_conformal = full_conformal;
     Ok(payload)
 }
@@ -1510,24 +1509,15 @@ pub fn assemble_latent_window_payload(
 
 /// Copy the frontend-neutral request metadata onto a freshly assembled payload.
 ///
-/// These three fields are *request* metadata, not fit output: nothing in the
-/// fitted result can reconstruct them, so every save route has to copy them
-/// across by hand, and a route that copies two of the three silently persists a
-/// different model than its sibling front end does for the same canonical
-/// `gam.fit-request` document. `training_table_kind` was exactly that hole: the
-/// shared `fit_formula_to_payload` service (Python FFI) copied it, while every
-/// `gam fit --out` save route in the CLI copied only `group_metadata` and
-/// `inference_notes`, so a request document carrying `"polars"` persisted as
-/// `"polars"` from Python and as the `"unknown"` default from the CLI. This
-/// function is the single owner of that copy so the two cannot drift again;
-/// `frontend_request_metadata_parity_2470` is the executable statement of it.
-/// (#2470)
+/// Nothing in the fitted result can reconstruct these fields, so every save
+/// route of every family copies them here and nowhere else (#2470).
 pub fn apply_request_metadata(
     payload: &mut FittedModelPayload,
     fit_config: &FitConfig,
     notes: FitNotes,
 ) {
     payload.group_metadata = fit_config.group_metadata.clone();
+    payload.weight_column = fit_config.weight_column.clone();
     payload.training_table_kind = fit_config.training_table_kind.clone();
     payload.inference_notes = notes.advisories;
     payload.informational_notes = notes.informational;
@@ -1721,7 +1711,6 @@ fn fit_expanded_formula_to_payload(
                         dataset.headers.clone(),
                         dataset.feature_ranges(),
                     );
-                    scan_payload.weight_column = fit_config.weight_column.clone();
                     apply_request_metadata(&mut scan_payload, fit_config, inference_notes);
                     return Ok(scan_payload);
                 }

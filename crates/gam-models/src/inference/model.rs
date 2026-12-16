@@ -59,8 +59,7 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Exact topology required to replay a saved survival location-scale fit.
-/// This is a required v11 payload field: `None` is explicit for every other
-/// family, while location-scale persistence requires `Some`.
+/// `None` for every other family; location-scale persistence requires `Some`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedSurvivalLocationScaleStructure {
     pub time_parameterization: SurvivalLocationScaleTimeParameterization,
@@ -71,9 +70,7 @@ pub struct SavedSurvivalLocationScaleStructure {
 /// Schema-free saved-model metadata keyed by stable group id.
 ///
 /// The values are JSON rather than a typed enum because group provenance is
-/// supplied by caller-owned catalogs. `FittedModelPayload::group_metadata`
-/// wraps this in `Option` with `#[serde(default)]`, so model files written
-/// before the field existed deserialize as `None`.
+/// supplied by caller-owned catalogs.
 pub type GroupMetadata = BTreeMap<String, GroupMetadataValue>;
 
 /// One group's metadata entry in [`GroupMetadata`].
@@ -263,7 +260,10 @@ impl SavedLatentZNormalization {
     }
 }
 
+/// Everything a saved model holds. Every field is written, `None` as `null`, and
+/// a field this version does not know is refused.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FittedModelPayload {
     /// Frozen CTN replayed on the observed raw score before outcome prediction.
     pub score_transform: Option<Box<FittedModelPayload>>,
@@ -275,10 +275,9 @@ pub struct FittedModelPayload {
     pub family: String,
     /// Statistical criterion that produced the saved response surface.
     ///
-    /// This is a required v12 field. In particular, an expectile fit uses a
-    /// Gaussian-identity inner solver but does not thereby acquire a Gaussian
-    /// observation law. Persisting the estimator separately prevents
-    /// generative consumers from manufacturing one after save/load.
+    /// An expectile fit uses a Gaussian-identity inner solver but does not
+    /// thereby acquire a Gaussian observation law, so the estimator is saved
+    /// beside the family.
     pub estimator: FittedEstimator,
     /// Human-readable advisories produced while materializing this model —
     /// e.g. an mgcv-style "k was reduced to the data support" note when a
@@ -287,23 +286,17 @@ pub struct FittedModelPayload {
     /// are surfaced to CLI users via `print_inference_summary`; persisting them
     /// here lets the Python (gamfit) interface surface the SAME advisories as
     /// warnings / `model.notes` instead of silently dropping them at the FFI
-    /// boundary (#1543). `#[serde(default)]` keeps older payloads (which had no
-    /// such field) deserializing cleanly as "no notes".
-    #[serde(default)]
+    /// boundary (#1543).
     pub inference_notes: Vec<String>,
     /// Defaults the engine chose on the user's behalf while building the
     /// model — the internal-knot count of a default B-spline, per-margin
     /// tensor sizes, how an interaction was wired. Part of the fit's record
     /// (`model.notes`, the summary) but, unlike [`Self::inference_notes`],
-    /// not an advisory: front ends do not warn about them. `#[serde(default)]`
-    /// keeps payloads written before the split loading as "none".
-    #[serde(default)]
+    /// not an advisory: front ends do not warn about them.
     pub informational_notes: Vec<String>,
     /// Scalar terms the training rows could not identify and materialization
     /// removed before the fit, each with the formula it came from and the residual
-    /// norm and rank tolerance that decided it (#2627). `#[serde(default)]` keeps
-    /// payloads written before this field existed loading as "none removed".
-    #[serde(default)]
+    /// norm and rank tolerance that decided it (#2627).
     pub unidentified_scalar_terms: Vec<crate::fit_orchestration::UnidentifiedScalarTerm>,
     /// Per-smooth basis-adequacy evidence measured at fit time (#2774): for each
     /// smooth term, the residual lack-of-fit verdict against a higher-resolution
@@ -316,77 +309,51 @@ pub struct FittedModelPayload {
     /// carries none of those. `Model.basis_check(data)` recomputes it from the
     /// training rows; this field is what `summary()` can report with no data at
     /// all, which is the difference between a user seeing the warning and not.
-    ///
-    /// `#[serde(default)]` keeps payloads written before this field existed
-    /// deserializing as "not measured" — which is exactly what they are.
-    #[serde(default)]
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
-    #[serde(default)]
     pub used_device: bool,
-    #[serde(default)]
     pub fit_result: Option<UnifiedFitResult>,
     /// Exact O(n) spline-scan fit representation (#1030/#1034): the
     /// state-space smoothing-spline posterior of a single 1-D Gaussian
     /// smooth. When `Some`, this standard Gaussian model's predictions
     /// replay the Gaussian bridge from this state and the model carries no
     /// dense `fit_result` (the representations are mutually exclusive —
-    /// enforced by `validate_for_persistence`). `#[serde(default)]` so older
-    /// payloads read as: not a scan model.
-    #[serde(default)]
+    /// enforced by `validate_for_persistence`).
     pub spline_scan: Option<SavedSplineScan>,
     /// O(n log n) multiresolution residual-cascade fit (#1032): the persisted
     /// multilevel Wendland-frame state for a single scattered 2–3D Gaussian
     /// smooth past the dense-kernel cliff. When `Some`, predictions replay the
     /// cascade posterior; mutually exclusive with `spline_scan`/`fit_result`.
-    /// `#[serde(default)]` keeps forward-compatibility with older payloads.
-    #[serde(default)]
     pub residual_cascade: Option<SavedResidualCascade>,
-    #[serde(default)]
     pub data_schema: Option<DataSchema>,
     pub link: Option<InverseLink>,
-    #[serde(default)]
     pub formula_noise: Option<String>,
-    #[serde(default)]
     pub slope_formula: Option<String>,
-    #[serde(default)]
     pub offset_column: Option<String>,
-    #[serde(default)]
     pub noise_offset_column: Option<String>,
     /// Name of the analytic prior-weights column used at fit time (`weights=`),
     /// persisted so replicate/generative sampling can re-resolve the per-row
     /// weights and draw heteroskedastic Gaussian observation noise
     /// `sigma_i = sigma_hat / sqrt(w_i)` (#2025). `None` for an unweighted fit.
-    #[serde(default)]
     pub weight_column: Option<String>,
-    #[serde(default)]
     pub noise_projection: Option<Vec<Vec<f64>>>,
-    #[serde(default)]
     pub noise_center: Option<Vec<f64>>,
-    #[serde(default)]
     pub noise_scale: Option<Vec<f64>>,
-    #[serde(default)]
     pub noise_non_intercept_start: Option<usize>,
     /// The squared SVD cutoff a saved `noise_projection` was fitted with, by the
     /// transform-fitting route #3015 retired. Persisted so a saved model's replay
     /// reads exactly what it wrote.
-    #[serde(default)]
     pub noise_projection_ridge_alpha: Option<f64>,
-    #[serde(default)]
     pub gaussian_response_scale: Option<f64>,
     /// Gaussian location-scale σ floor `b` of σ = b + exp(η) in standardized response
     /// units (`sigma_link::gaussian_resolution_sigma_floor`); the raw-unit floor is
     /// `gaussian_response_scale · gaussian_sigma_floor`. Required for that family.
-    #[serde(default)]
     pub gaussian_sigma_floor: Option<f64>,
-    #[serde(default)]
     pub linkwiggle_knots: Option<Vec<f64>>,
-    #[serde(default)]
     pub linkwiggle_degree: Option<usize>,
     /// Exact fit-time I-spline function-penalty semantics and ordered block
     /// topology for a standard link-wiggle. Required for posterior sampling;
     /// the sampler rebuilds these blocks through the canonical function-space
     /// constructor and rejects any topology or lambda-count mismatch.
-    #[serde(default)]
     pub linkwiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     /// Frozen-index mean-coordinate shift `s` for the standard binomial-mean
     /// link-warp predict runtime (#2141). Predict evaluates the warp basis at
@@ -394,103 +361,70 @@ pub struct FittedModelPayload {
     /// at the de-aliased base predictor `X·β_saved` — reproducing the fitted `q`
     /// (and thus the fitted deviance) at predict time. `None` for models whose
     /// warp path never de-aliased (location-scale / dynamic-basis), where the
-    /// base predictor already is the warp index (back-compatible serde default).
-    #[serde(default)]
+    /// base predictor already is the warp index.
     pub link_wiggle_index_shift: Option<Vec<f64>>,
-    #[serde(default)]
     pub baseline_timewiggle_knots: Option<Vec<f64>>,
-    #[serde(default)]
     pub baseline_timewiggle_degree: Option<usize>,
-    #[serde(default)]
     pub baseline_timewiggle_penalty_orders: Option<Vec<usize>>,
-    #[serde(default)]
     pub baseline_timewiggle_double_penalty: Option<bool>,
-    #[serde(default)]
     pub beta_baseline_timewiggle: Option<Vec<f64>>,
-    #[serde(default)]
     pub beta_baseline_timewiggle_by_cause: Option<Vec<Vec<f64>>>,
-    #[serde(default)]
     pub z_column: Option<String>,
-    #[serde(default)]
     pub z_columns: Option<Vec<String>>,
-    #[serde(default)]
     pub latent_z_normalization: Option<SavedLatentZNormalization>,
-    #[serde(default)]
     pub latent_measure: Option<LatentMeasureKind>,
     /// The declared atoms of a survival marginal-slope fit anchored on the
     /// certified compression of its declared law (gam#2928). `latent_measure`
     /// is then the compressed law prediction replays, and this the law it was
-    /// certified against. `None` (and absent from the file) for a law anchored
-    /// as declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// certified against. `None` for a law anchored as declared.
     pub declared_latent_law: Option<crate::bms::EmpiricalZGrid>,
     /// The compression's ledger beside [`Self::declared_latent_law`]
-    /// (gam#2928); `None` and absent from the file otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// (gam#2928); `None` otherwise.
     pub declared_latent_law_compression: Option<SavedDeclaredLawCompression>,
     /// Optional rank-INT calibration for the latent score (BMS family).
     /// When `Some`, the marginal-slope predictor routes the input `z`
     /// through [`LatentZRankIntCalibration::apply_at_predict`] before the
     /// closed-form standard-normal kernel, matching fit-time semantics.
-    /// `#[serde(default)]` so models persisted before this field existed
-    /// continue to deserialize cleanly (interpreted as: no calibration).
-    #[serde(default)]
     pub latent_z_rank_int_calibration: Option<LatentZRankIntCalibration>,
     /// Optional conditional location-scale calibration of the latent score
     /// (#905, BMS family). When `Some`, the marginal-slope predictor replaces
     /// the (normalized) input `z` by `ζ = (z − m(C))/√v(C)` — rebuilding the
     /// conditioning span `a(C)` from the marginal prediction design — before
     /// the closed-form standard-normal kernel, matching fit-time semantics.
-    /// Mutually exclusive with `latent_z_rank_int_calibration`. `#[serde(default)]`
-    /// so pre-existing models deserialize cleanly (interpreted as: no
-    /// conditional calibration).
-    #[serde(default)]
+    /// Mutually exclusive with `latent_z_rank_int_calibration`.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
     /// The residual genetic repair block (gam#2924, Bernoulli marginal-slope):
     /// column names, the pooled joint `(z, r)` covariance, the conditional
     /// model when the pairwise gate escalated, and the centring p-values. The
-    /// coefficients are block 2 of the unified fit. `#[serde(default)]` so
-    /// models saved before the block existed load as "no residual block".
-    #[serde(default)]
+    /// coefficients are block 2 of the unified fit.
     pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
     /// Which latent law the marginal-slope fit consumed (gam#2926): an estimate,
     /// a declaration, or the Gaussian closed form. The law itself is
-    /// `latent_measure`. `None` for other families and for models saved before
-    /// the field existed, whose law the pre-gam#2926 automatic gate chose.
-    #[serde(default)]
+    /// `latent_measure`. `None` for other families.
     pub latent_law_consumed: Option<LatentLawConsumed>,
-    #[serde(default)]
     pub marginal_baseline: Option<f64>,
-    #[serde(default)]
     pub baseline_slope: Option<f64>,
     /// Resolved follow-up time margin of the survival marginal-slope slope
-    /// block (gam#2765, gam#2767). `None` is the time-constant slope every model
-    /// saved before this existed carries.
+    /// block (gam#2765, gam#2767). `None` is the time-constant slope.
     ///
     /// With a margin present the fitted block's design is `X_cov ⊗ᵣ B(log t)`
     /// while `resolved_slopespec` still names only the covariate factor,
     /// so prediction MUST rebuild the tensor product against these knots. They
     /// are fit-time values, never prediction-time estimates — the same contract
     /// `threshold_time_basis` / `log_sigma_time_basis` hold for location-scale.
-    #[serde(default)]
     pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
-    #[serde(default)]
     pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
-    #[serde(default)]
     pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
     /// Width `p₁` of the survival marginal-slope absorbed Stage-1 influence block
     /// (#461) when present (the dedicated trailing absorber block). Predict drops
     /// its `γ`; this records the column count so the predictor can account for
     /// the extra block and slice `γ` out of the joint covariance.
-    #[serde(default)]
     pub influence_absorber_width: Option<usize>,
     /// Exact residualized training-row design paired with the trailing
-    /// survival marginal-slope influence block. Mandatory in the v11 schema:
-    /// `None` is the explicit no-absorber state, while an absent JSON field is
-    /// rejected rather than interpreted as an old-model fallback.
+    /// survival marginal-slope influence block; `None` without an absorber.
     pub influence_absorber_design: Option<Vec<Vec<f64>>>,
     /// Exact latent-score covariance used by the fitted survival
-    /// marginal-slope preservation map. Mandatory in the current schema.
+    /// marginal-slope preservation map.
     pub survival_marginal_slope_score_covariance: Option<Vec<Vec<f64>>>,
     /// The joint latent law a `K ≥ 2` per-score survival marginal-slope fit
     /// anchored its index on (gam#2929). When present the model's latent object
@@ -498,72 +432,44 @@ pub struct FittedModelPayload {
     /// `resolved_slopespecs` one slope surface per coordinate — and prediction
     /// replays its anchor; `latent_measure` then describes the primary score
     /// alone and no single-score predictor may serve the model.
-    #[serde(default)]
     pub survival_marginal_slope_joint_latent_law:
         Option<crate::survival::marginal_slope::SurvivalJointLatentLaw>,
-    #[serde(default)]
     pub survival_entry: Option<String>,
-    #[serde(default)]
     pub survival_exit: Option<String>,
-    #[serde(default)]
     pub survival_event: Option<String>,
-    #[serde(default)]
     pub survivalspec: Option<String>,
-    #[serde(default)]
     pub survival_cause_count: Option<usize>,
-    #[serde(default)]
     pub survival_endpoint_names: Option<Vec<String>>,
-    #[serde(default)]
     pub survival_baseline_target: Option<String>,
-    #[serde(default)]
     pub survival_baseline_scale: Option<f64>,
-    #[serde(default)]
     pub survival_baseline_shape: Option<f64>,
-    #[serde(default)]
     pub survival_baseline_rate: Option<f64>,
-    #[serde(default)]
     pub survival_baseline_makeham: Option<f64>,
-    #[serde(default)]
     pub survival_time_basis: Option<String>,
-    #[serde(default)]
     pub survival_time_degree: Option<usize>,
-    #[serde(default)]
     pub survival_time_knots: Option<Vec<f64>>,
-    #[serde(default)]
     pub survival_time_keep_cols: Option<Vec<usize>>,
-    #[serde(default)]
     pub survival_time_anchor: Option<f64>,
-    #[serde(default)]
     pub survival_likelihood: Option<String>,
-    /// Exact location-scale topology. This field intentionally has no serde
-    /// default: every v11 artifact must state `null` for non-location-scale
-    /// families or carry the complete structure for location-scale replay.
+    /// Exact location-scale topology; `None` for every other family.
     pub survival_location_scale_structure: Option<SavedSurvivalLocationScaleStructure>,
-    #[serde(default)]
     pub survival_distribution: Option<ResidualDistribution>,
-    #[serde(default)]
     pub training_headers: Option<Vec<String>>,
     /// Container type of the table the model was fitted on, as detected by the
     /// active frontend (`"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`, or
-    /// `"unknown"` outside a typed table frontend). This presentation provenance
-    /// is required in the current schema so save/load cannot silently change an
-    /// ambiguous predict input's output container.
+    /// `"unknown"` outside a typed table frontend): an ambiguous predict input
+    /// is answered in this container.
     pub training_table_kind: String,
     /// Per-column (min, max) of the training input matrix, parallel to
     /// `training_headers`. At predict time, inputs are axis-clipped to these
     /// ranges so that out-of-distribution points evaluate at the nearest face
     /// of the training bounding box rather than extrapolating polynomial
-    /// trends from polyharmonic / spline bases beyond the data envelope. Old
-    /// model JSONs that pre-date this field load with `None`, in which case
-    /// the predict path falls through unchanged (no clipping).
-    #[serde(default)]
+    /// trends from polyharmonic / spline bases beyond the data envelope.
     pub training_feature_ranges: Option<Vec<(f64, f64)>>,
     /// User-supplied per-group metadata, keyed by stable group identifier.
     ///
     /// This is intentionally schema-free JSON so provenance maps can carry
-    /// mixed scalar/list/object values. Missing in older payloads means no
-    /// group metadata was persisted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// mixed scalar/list/object values.
     pub group_metadata: Option<GroupMetadata>,
     /// Deployment-time no-refit group extensions applied after fitting.
     ///
@@ -571,19 +477,13 @@ pub struct FittedModelPayload {
     /// prior used to initialize the inserted coefficient. The active
     /// prediction contract lives in `data_schema` + `resolved_termspec`; this
     /// ledger preserves provenance without requiring a refit.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
     /// The response chart of a transformation-normal model; `None` for every
     /// other family.
-    #[serde(default)]
     pub transformation_chart: Option<CtnResponseChart>,
-    #[serde(default)]
     pub resolved_termspec: Option<TermCollectionSpec>,
-    #[serde(default)]
     pub resolved_termspec_noise: Option<TermCollectionSpec>,
-    #[serde(default)]
     pub resolved_slopespec: Option<TermCollectionSpec>,
-    #[serde(default)]
     pub resolved_slopespecs: Option<Vec<TermCollectionSpec>>,
     /// Frozen penalty `Sλ` for the EXACT Gaussian-identity full-conformal set
     /// (#942 Layer 1 + the frozen-ρ self-diagnostic).
@@ -601,9 +501,6 @@ pub struct FittedModelPayload {
     /// accepts (under the global-ρ grid-Lipschitz assumption). `None` for any
     /// ineligible model, in which case the exact-set predict path errors with a
     /// clear message and the caller uses split conformal or the posterior band.
-    /// Payloads through version 28 stored the training `x` and `y` beside
-    /// `s_lambda` here; only `s_lambda` is read back.
-    #[serde(default)]
     pub full_conformal: Option<crate::inference::full_conformal::ExactFullConformalPenalty>,
 }
 
@@ -617,9 +514,7 @@ pub struct SavedDeploymentExtension {
     pub coefficient_index: usize,
     pub coefficient_mean: f64,
     pub coefficient_variance: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<JsonValue>,
 }
 
@@ -996,18 +891,13 @@ pub fn expectile_display_name(tau: f64) -> String {
 pub enum FittedFamily {
     Standard {
         likelihood: LikelihoodSpec,
-        #[serde(default)]
         link: Option<StandardLink>,
-        #[serde(default)]
         latent_cloglog_state: Option<LatentCLogLogState>,
-        #[serde(default)]
         mixture_state: Option<MixtureLinkState>,
-        #[serde(default)]
         sas_state: Option<SasLinkState>,
     },
     LocationScale {
         likelihood: LikelihoodSpec,
-        #[serde(default)]
         base_link: Option<InverseLink>,
     },
     MarginalSlope {
@@ -1017,9 +907,7 @@ pub enum FittedFamily {
     },
     Survival {
         likelihood: LikelihoodSpec,
-        #[serde(default)]
         survival_likelihood: Option<String>,
-        #[serde(default)]
         survival_distribution: Option<ResidualDistribution>,
         frailty: FrailtySpec,
     },
@@ -1164,12 +1052,10 @@ pub struct SavedCompiledFlexBlock {
     /// `n_row · M` from each cubic-span row (where `n_row` stacks the
     /// per-row parametric anchor values in the order given by
     /// `anchor_components`).
-    #[serde(default)]
     pub anchor_correction: Option<Vec<Vec<f64>>>,
     /// Ordered list of parametric anchor components whose stacked row
     /// values combine into `n_row`. Empty unless
     /// `anchor_correction` is `Some`.
-    #[serde(default)]
     pub anchor_components: Vec<SavedAnchorComponent>,
 }
 
@@ -5595,9 +5481,11 @@ impl FittedModel {
     /// value `g⁻¹(η̂)`. A coefficient mode alone is therefore not a complete
     /// saved model whenever the response map is curved. Persist either the
     /// joint conditional covariance in the saved coefficient frame, or a
-    /// same-frame strictly-SPD penalized precision from which prediction can
-    /// reconstruct it. Anything else is rejected at save/load time rather than
-    /// failing on the first prediction or silently changing the estimand.
+    /// strictly-SPD penalized precision from which prediction can reconstruct
+    /// it: on the saved coefficients, or on the active coordinates `θ` of
+    /// `β = T·θ + a`, whose inverse prediction lifts by `T` (#1561). Anything
+    /// else is rejected at save/load time rather than failing on the first
+    /// prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
         if !self.prediction_uses_posterior_mean() {
             return Ok(());
@@ -5636,26 +5524,32 @@ impl FittedModel {
             return Ok(());
         }
 
-        if fit
-            .geometry
-            .as_ref()
-            .is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
-        {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "curved-link model has no saved/raw-frame covariance and its penalized precision lives in an active gauge; persist the lifted {p}x{p} covariance required for posterior-mean prediction"
-                ),
-            });
-        }
+        let active = match fit.geometry.as_ref().map(|geometry| &geometry.coefficient_gauge) {
+            Some(gauge) => {
+                gauge.validate().map_err(|reason| FittedModelError::PayloadCorrupt {
+                    reason: format!("curved-link model has an invalid coefficient gauge: {reason}"),
+                })?;
+                if gauge.raw_total() != p {
+                    return Err(FittedModelError::SchemaMismatch {
+                        reason: format!(
+                            "curved-link model coefficient gauge lifts to {} coefficients, expected {p}",
+                            gauge.raw_total()
+                        ),
+                    });
+                }
+                gauge.reduced_total()
+            }
+            None => p,
+        };
         let precision = fit.penalized_hessian().ok_or_else(|| FittedModelError::MissingField {
             reason: format!(
                 "curved-link model must persist a {p}x{p} joint conditional covariance or penalized precision to compute the required posterior mean"
             ),
         })?;
-        if precision.dim() != (p, p) {
+        if precision.dim() != (active, active) {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
-                    "curved-link model penalized precision has shape {}x{}, expected {p}x{p} in the saved coefficient frame",
+                    "curved-link model penalized precision has shape {}x{}, expected {active}x{active} on its active coordinates",
                     precision.nrows(),
                     precision.ncols(),
                 ),
@@ -6171,8 +6065,7 @@ mod tests {
     }
 
     /// #2627: a scalar term materialization removed as unidentified is published on
-    /// the saved model with its formula, name and deciding residual, and a payload
-    /// written before the field existed loads with none removed.
+    /// the saved model with its formula, name and deciding residual.
     #[test]
     fn unidentified_scalar_terms_persist_on_the_saved_payload_2627() {
         let mut payload = standard_gaussian_payload();
@@ -6184,21 +6077,11 @@ mod tests {
         }];
         let encoded = serde_json::to_value(&payload).expect("serialize payload");
         let decoded: FittedModelPayload =
-            serde_json::from_value(encoded.clone()).expect("reload payload");
+            serde_json::from_value(encoded).expect("reload payload");
         assert_eq!(
             decoded.unidentified_scalar_terms,
             payload.unidentified_scalar_terms
         );
-
-        let mut legacy = encoded;
-        let removed = legacy
-            .as_object_mut()
-            .expect("the payload serializes as an object")
-            .remove("unidentified_scalar_terms");
-        assert!(removed.is_some(), "the field is serialized under its own name");
-        let legacy: FittedModelPayload =
-            serde_json::from_value(legacy).expect("reload a payload written without the field");
-        assert!(legacy.unidentified_scalar_terms.is_empty());
     }
 
     fn anchored_runtime(basis_dim: usize) -> SavedCompiledFlexBlock {
@@ -6417,7 +6300,7 @@ mod tests {
     }
 
     #[test]
-    fn curved_link_persistence_rejects_active_frame_precision_without_lifted_covariance() {
+    fn curved_link_persistence_takes_a_precision_its_gauge_lifts_to_the_saved_coefficients() {
         let mut fit = saved_fit(vec![FittedBlock {
             beta: array![0.25],
             role: BlockRole::Mean,
@@ -6432,11 +6315,16 @@ mod tests {
             working: None,
         });
 
+        standard_binomial_model(fit.clone())
+            .validate_required_posterior_mean_state()
+            .expect("prediction lifts the inverse of an active-coordinate precision");
+
+        fit.geometry.as_mut().expect("set above").coefficient_gauge =
+            gam_problem::gauge::Gauge::from_block_transforms(&[array![[2.0], [1.0]]]);
         let error = standard_binomial_model(fit)
             .validate_required_posterior_mean_state()
-            .expect_err("active-frame precision cannot be paired with raw prediction rows");
-        assert!(error.to_string().contains("active gauge"));
-        assert!(error.to_string().contains("lifted"));
+            .expect_err("a gauge onto other coefficients cannot serve this model");
+        assert!(error.to_string().contains("lifts to 2 coefficients, expected 1"));
     }
 
     /// gam#3008: a curved-link fit that converged on a constraint boundary and
