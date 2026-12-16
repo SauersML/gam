@@ -1224,7 +1224,7 @@ mod tests {
         // this list.
         for formula in ["y ~ x - z", "y ~ -x", "y ~ (x)", "y ~ x - 2"] {
             let err = parse_formula(formula).expect_err("expected formula parse failure");
-            assert!(err.to_string().contains("unsupported top-level RHS term"));
+            assert!(err.to_string().contains("is neither a column name nor a term"));
         }
     }
 
@@ -3961,8 +3961,14 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
                 });
             }
             _ => {
+                let advice = if name == "offset" {
+                    "an offset is an option of the fit that names a column, not a term"
+                } else {
+                    "a formula computes nothing from a column, so add a transformed column to the \
+                     table first"
+                };
                 return Err(format!(
-                    "unknown term function `{name}` in '{raw}'. Supported: bounded(), linear(), nonnegative(), nonpositive(), smooth()/s(), cyclic(), thinplate()/thin_plate()/tps(), te(), t2(), ti(), fs(), sz(), group(), factor(), sphere()/sos()/spherical(), s2(), matern(), duchon(), mjs(), curv(), pca(), slope(), linkwiggle(), timewiggle(), link(), survmodel()"
+                    "unknown term function `{name}` in '{raw}'; {advice}. Supported: bounded(), linear(), nonnegative(), nonpositive(), smooth()/s(), cyclic(), thinplate()/thin_plate()/tps(), te(), t2(), ti(), fs(), sz(), group(), factor(), sphere()/sos()/spherical(), s2(), matern(), duchon(), mjs(), curv(), pca(), slope(), linkwiggle(), timewiggle(), link(), survmodel()"
                 ));
             }
         }
@@ -3971,7 +3977,10 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
     let ident = raw.trim();
     if !is_column_ref(ident) {
         return Err(FormulaDslError::UnknownIdentifier {
-            reason: format!("unsupported top-level RHS term: {raw}"),
+            reason: format!(
+                "'{raw}' is neither a column name nor a term such as s(x); a formula computes \
+                 nothing from a column, and a name with other characters goes in backticks"
+            ),
         }
         .into());
     }

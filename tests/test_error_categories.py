@@ -200,6 +200,25 @@ def test_an_array_in_place_of_a_column_name_is_named(option):
         gamfit.fit(frame, "y ~ s(x)", **{option: np.ones(len(frame))})
 
 
+@pytest.mark.parametrize(
+    ("term", "message"),
+    [
+        ("offset(x)", "option of the fit"),
+        ("log(x)", "add a transformed column to the table"),
+        ("-x", "'-x' is neither a column name nor a term"),
+        ("s(x, bs=xx)", "'xx'; bs= takes ps, cr"),
+    ],
+)
+def test_a_term_that_does_not_exist_is_refused_with_what_does(term, message):
+    with pytest.raises(gamfit.errors.GamfitError, match=message):
+        gamfit.validate_formula(_categorical_frame(), f"y ~ {term}")
+
+
+def test_a_document_that_is_no_model_is_refused_in_words():
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="names no kind"):
+        gamfit.loads(b'{"a": 1}')
+
+
 def test_loads_says_what_takes_a_path():
     with pytest.raises(TypeError, match="load takes the path"):
         gamfit.loads("model.gam")

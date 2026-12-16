@@ -7564,19 +7564,19 @@ mod tests {
                 (
                     format!("version {version}"),
                     document("gam", version, &payload),
-                    format!("version Some({version})"),
+                    format!("has version {version};"),
                 )
             })
             .collect();
         documents.push((
             "other kind".to_string(),
             document("joint", MODEL_PAYLOAD_VERSION, &payload),
-            "kind Some(\"joint\")".to_string(),
+            "is of kind \"joint\"".to_string(),
         ));
         documents.push((
             "pre-envelope".to_string(),
             serde_json::json!({"model_type": "standard", "payload": payload}).to_string(),
-            "kind None".to_string(),
+            "names no kind".to_string(),
         ));
         for (name, document, named) in documents {
             let error = refused(&document);
