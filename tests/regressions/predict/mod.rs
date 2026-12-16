@@ -1,4 +1,3 @@
 mod ctn_crossfit_shared_response_support_2680;
 mod ctn_transform_tails_2600;
 mod transformation_normal_scores;
-mod gaussian_location_scale_predict_sigma_response_scale_equivariant;

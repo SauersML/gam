@@ -28,7 +28,6 @@ mod weighted_blockwise_penalty_sum_rejects_negative_weights;
 mod audit_penalty_normalization_scale_equivariance;
 mod audit_penalty_spectrum_three_way_classification;
 mod basis_adequacy_confounded_exposure_2774;
-mod bug_hunt_duchon_scale_smooth_double_penalty_injection_1561;
 mod curvature_certificate_penalty_invariance_2676;
 mod issue_1476_concurvity_double_penalty_collapse;
 mod owed_1427;

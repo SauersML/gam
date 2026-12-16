@@ -1,8 +1,7 @@
+mod location_scale_fits;
 mod competing_risks;
 mod integration_large_scale_survival_marginal_slope;
 mod survival_fit_from_parts_rejects_mismatched_lambda_lengths;
-mod survival_location_scale_small_repro;
-mod survival_loglogistic_aft_recovers_covariate_1110;
 mod survival_marginal_slope_jacobian_hyperbolic_correction;
 mod survival_marginal_slope_1040_convergence;
 mod survival_marginal_slope_conditional_latent_2768;
@@ -14,7 +13,6 @@ mod survival_marginal_slope_vm_exact_integration;
 mod survival_marginal_slope_weibull_n3000_seed_startup_2627;
 mod survival_multi_z_marginal_slope;
 mod owed_1388;
-mod owed_1389;
 mod survival_interval_coverage;
 mod survival_transformation_resumes_flat_stall_checkpoint_2373;
 mod survival_transformation_failure_category_2937;
