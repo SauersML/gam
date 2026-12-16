@@ -341,14 +341,9 @@ impl EventHistoryFamily {
 ///
 /// Every Hessian source query, the inner solve's Newton direction included,
 /// returns the block sweep's dense Hessian, which the family caches on the
-/// state: the trait's dense preference, kept because streaming the Newton
-/// direction through `H v` took more inner cycles and more time where it was
-/// measured, on static atoms at p = 17 before they took the Louis sweep
-/// (#2965). A consumer that does not query the preference still streams `H v`
-/// from [`EventHistoryFamily::hessian_vector_product`], `⌈p / TANGENT_WIDTH⌉`
-/// path evaluations a product. The outer log-determinant's Jeffreys pre-check
-/// is one such consumer. Every representation is the negative log-likelihood
-/// Hessian of the same computed value, the engine's convention.
+/// state: at the widths these models have, streaming `H v` costs the inner
+/// solve more cycles than it saves. A consumer that does not query the
+/// preference streams `H v` from [`EventHistoryFamily::hessian_vector_product`].
 pub(super) struct ComputedHessianWorkspace {
     family: EventHistoryFamily,
     states: Vec<ParameterBlockState>,

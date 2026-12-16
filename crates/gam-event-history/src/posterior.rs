@@ -12,13 +12,11 @@
 //! The probabilities are nonlinear in `θ`, so this is not `P(· | data, θ̂)`
 //! and no summary of the posterior stands in for it. Averaging the loading
 //! covariance, averaging the baseline, or evaluating a probability at
-//! averaged coefficients each answer a different question — the contract the
-//! deleted `joint/coefficient_prediction.rs` stated for the joint law, kept
-//! here for the marginal one. So every state the average visits carries its
-//! own reference evolution (a [`RiskSetCentring`] rebuilt at those
-//! coefficients, never the fitted snapshot) and its own history-conditioned
-//! latent law (the filter rerun at them), and only the probabilities those
-//! produce are averaged.
+//! averaged coefficients each answer a different question. So every state the
+//! average visits carries its own reference evolution (a [`RiskSetCentring`]
+//! rebuilt at those coefficients, never the fitted snapshot) and its own
+//! history-conditioned latent law (the filter rerun at them), and only the
+//! probabilities those produce are averaged.
 //!
 //! The controlled approximation is a Gauss-Hermite product rule over the
 //! Gaussian approximation to the posterior, in the coordinates that posterior
@@ -87,10 +85,8 @@ impl ParameterState {
         self.log_rates.iter().map(|r| r.exp()).collect()
     }
 
-    /// The state the fit itself is at: the fit's reported loadings and
-    /// log-rates and the reference snapshot it returned, so a conditional
-    /// prediction built from this is the prediction that was made before this
-    /// module existed, bit for bit.
+    /// The state the fit itself is at: its reported loadings and log-rates and
+    /// the reference snapshot it returned.
     pub(crate) fn fitted(fit: &EventHistoryFit) -> Self {
         let marks = fit.marks();
         Self {

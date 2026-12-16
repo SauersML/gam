@@ -1337,17 +1337,12 @@ pub(crate) fn subject_marginal<S: JetField>(
         // positive and sums to one, so each propagated value is a bounded
         // average of bounded functions wherever the predicted density is.
         //
-        // #3013 slice 2 — which grid the carrier is read on is the same question
-        // slice 1 answered for the marginal, and it has the same answer. The
-        // conditional `p(z_m | z_{m+1}, y_{≤m}) ∝ α_m(z)·f(z'|z)` is what both
-        // routes integrate; only the quadrature points differ. On a slow atom's
-        // early nodes the filtered grid is as wide as the prior, and
-        // `C_m(z) ≈ e^{a z}` read there is an envelope times a degree-`G−1`
-        // polynomial whose truncation is `(a·hull)^G / G!` — which is why the
-        // Louis Hessian stopped converging geometrically in `G` while the
-        // marginal, moved onto its own grid by slice 1, did not. For a `z'` in
-        // node m+1's smoothed region the mass of `α_m(z)·f(z'|z)` sits where
-        // node m's SMOOTHED grid is, so that is where the carrier is read.
+        // The carrier is read on node m's smoothed grid where it has one. The
+        // conditional `p(z_m | z_{m+1}, y_{≤m}) ∝ α_m(z)·f(z'|z)` is the same on
+        // either grid, but on a slow atom's early nodes the filtered grid is as
+        // wide as the prior, and the truncation of `C_m(z) ≈ e^{a z}` there,
+        // `(a·hull)^G / G!`, stops the Hessian from converging in `G`. The mass
+        // for a `z'` in node m+1's smoothed region sits on the smoothed grid.
         //
         // The density the kernel is built from is the filtered one either way:
         // `ln α_m = ln p̂_m + f_m`, with the smooth half read at the source
@@ -1425,9 +1420,8 @@ pub(crate) fn subject_marginal<S: JetField>(
                     },
                 )
             });
-        // The carrier moves from the smoothed grid only where the node has one
-        // AND the carrier is already on it; at the first node without one it
-        // falls back to the filtered chain, which is where it has been all along.
+        // The carrier moves from the smoothed grid where the node has one and
+        // the carrier is on it, and from the filtered grid otherwise.
         let next_smoothed = smoothed_chain.grids[m + 1].as_ref().map(|target| {
             match (smoothed_source.as_ref(), carried_smoothed.as_deref()) {
                 (Some((grid, density)), Some(values)) => propagate(grid, density, values, target),
@@ -1639,10 +1633,7 @@ impl<S> Smoothed<S> {
 /// is never formed as a value. Each point's mass `ln w_i + ln raw_i + ln β_i`
 /// is summed by [`log_sum_exp`] and every point is divided by that total in
 /// the log, which bounds each normalised value by `1/w_i` before anything is
-/// exponentiated. Normalising in the value domain is what forced the old
-/// relative floor on `raw`: there the product overflowed where `β` was large
-/// and underflowed where `raw` was small, and a point cut for either reason
-/// took its mass with it unmeasured.
+/// exponentiated.
 ///
 /// What the log domain cannot repair is a point whose `raw` is the noise the
 /// `operators` interpolating kernels left in the density: `β` there is finite

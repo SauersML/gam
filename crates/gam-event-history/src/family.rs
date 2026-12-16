@@ -152,14 +152,9 @@ pub struct EventHistoryFamily {
 /// profile order, risk masks, coefficients, and numerical evolution travel
 /// together when the snapshot is saved or used for prediction.
 ///
-/// Everything here describes the REFERENCE population — its profiles, the
-/// grid it is run forward on, and the evolution those coefficients give it —
-/// and nothing here describes a training participant. That is what lets a
-/// snapshot be a serving artifact's reference law (gam#2966): a saved
-/// predictor carries the population the baselines are normalised against, not
-/// the people the model was fitted on. The placement of each TRAINING node on
-/// the grid belongs to `ReferenceTables`, which the fit holds and a
-/// prediction never reads.
+/// It describes the reference population only, never a training participant, so
+/// a saved predictor can carry it. The placement of the training nodes on the
+/// grid belongs to `ReferenceTables`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RiskSetCentring {
     pub grid: ReferenceGrid,
@@ -2297,14 +2292,11 @@ pub(crate) fn refinement_shift(
 /// `second`, the next grid to the one after. A move is a norm of `V (g′ − g)`,
 /// so the move to the limit grid is at most the sum of the steps, and were
 /// every step to contract by `q` that sum would be the geometric tail
-/// `d₁ + d₂/(1 − q)`, `q = d₂/d₁`. Each step is read at the edge of its rounding band against
-/// the certificate: `d₁ + b₁`, `d₂ + b₂` and `q = (d₂ + b₂)/(d₁ − b₁)`. The
-/// ratio is read from these two steps only, so the tail is an estimate, not
-/// a bound on the move: it covers the move only while the later steps
-/// contract at least that fast, and they need not (#2986: on seed 11 the later ratios were 0.62 and 0.34 after
-/// 0.059, and the direct move to the grid four halvings finer, 2.19e-4
-/// posterior sd, exceeded the tail, 2.12e-4), so the fit log prints every
-/// step it read.
+/// `d₁ + d₂/(1 − q)`, `q = d₂/d₁`. Each step is read at the edge of its
+/// rounding band against the certificate: `d₁ + b₁`, `d₂ + b₂` and
+/// `q = (d₂ + b₂)/(d₁ − b₁)`. The ratio is read from these two steps only, so
+/// the tail is an estimate, not a bound on the move: later steps can contract
+/// more slowly than the first two.
 /// - `None` when the steps do not contract (`q ≥ 1`): the grid has no tail of
 ///   its own, and `select_reference_grid` charges it its step to the next
 ///   grid and reads that grid's tail.
@@ -2338,9 +2330,7 @@ pub(crate) fn reference_tail(first: Shift, second: Shift) -> Result<Option<f64>,
 /// finer grid plus that grid's move: a grid is certified by its steps, each at
 /// its band's edge, to the finest grid read, plus that grid's tail estimate
 /// ([`reference_tail`]). A grid whose own steps do not contract is therefore
-/// charged its step, not refitted (#2986: seed 4's grid-2 steps 2.40e-4 and
-/// 2.45e-4 posterior sd have no tail, and grid 3's tail 3.21e-4 certifies grid
-/// 2 at 5.61e-4 against 0.05). `step(level)` is the fixed-coefficient move
+/// charged its step, not refitted. `step(level)` is the fixed-coefficient move
 /// from grid `level` to grid `level + 1`, asked once per level, in order from
 /// `refinement`: a finer tail is read only after every coarser one certified
 /// no grid, so the selection reads no step past the one after the grid whose
@@ -3644,11 +3634,6 @@ fn fit_event_history_on_grid(
             break;
         }
         let start = RankStart::of(&fit, Some(atom.clone()));
-        // A candidate fit is a whole solve of the next rank's model, and the
-        // path runs one per step whether or not the evidence accepts it, so a
-        // cohort that judges more candidates pays for them even at the same
-        // final rank. Its cost is reported on the same decomposition the
-        // certified rungs use (#2986).
         let candidate_started = std::time::Instant::now();
         let grown = fit_at_rank(
             cohort,
@@ -3766,33 +3751,9 @@ fn certified_rank(
     Ok(fit)
 }
 
-/// One ladder rung's cost, decomposed (#2986).
-///
-/// Two cohorts of the same size can differ in wall time three ways, and this
-/// line carries all three: a rung's own wall splits into how many outer
-/// iterations it took and what each cost, both below, and how many rungs were
-/// run at all is the number of these lines a fit emits — the refinement ladder
-/// logs one per certified rank and the rank path one per candidate it judges,
-/// accepted or not.
-///
-/// A rung's wall is `outer iterations × the cost of one outer iteration`, and
-/// the cost of one outer iteration is set by the mesh the family evaluates on
-/// and by the latent grid's `G^K`. Reporting the wall alone cannot separate
-/// them, so this reports both factors beside it: how many outer iterations the
-/// search took and what they cost in inner cycles, and the size of what each
-/// evaluation walks — the node count, the longest subject's node count (which
-/// sets the Gauss-Hermite certificate's reach), the certified order and the
-/// certified mesh refinement. The derived seconds per outer iteration is what
-/// "costlier evaluations" means, and it is written out rather than left to the
-/// reader because which of the two factors moved IS the question.
-///
-/// Neither convergence flag is among them, and that is deliberate: a
-/// `UnifiedFitResult` is minted only from a converged optimization, and only
-/// `PirlsStatus::Converged` may mint one, so on every rung that returns a fit
-/// the outer flag is `true` and the inner status is `Converged`. Logging them
-/// would spend a field on a constant. The outer stationarity norm the
-/// certificate holds does vary, and it is what says whether a long search was
-/// a hard surface or a slow one.
+/// One ladder rung's cost for the log: its wall time as outer iterations times
+/// seconds each, and the size of what one evaluation walks (nodes, longest
+/// subject, Gauss-Hermite order, mesh).
 fn rung_cost(
     what: &str,
     rank: usize,
