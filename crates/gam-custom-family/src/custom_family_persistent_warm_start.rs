@@ -572,7 +572,10 @@ pub(crate) fn persistent_block_inner_summary(
     warm_start.cached_inner.as_ref().and_then(|cached| {
         let block_logdet_h = cached.block_logdet_h.filter(|value| value.is_finite())?;
         let block_logdet_s = cached.block_logdet_s.filter(|value| value.is_finite())?;
-        if !cached.log_likelihood.is_finite() || !cached.penalty_value.is_finite() {
+        if !cached.log_likelihood.is_finite()
+            || !cached.penalty_value.is_finite()
+            || cached.objective_state.holds_a_direction()
+        {
             return None;
         }
         let (block_log_lambdas, joint_log_lambdas) = cached.objective_state.to_parts();

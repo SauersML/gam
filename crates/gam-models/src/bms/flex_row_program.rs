@@ -3,7 +3,7 @@
 //! The program freezes the scalar root, the spline-span stacks and the unary
 //! derivative stacks once, then evaluates the row's negative log-likelihood in
 //! any [`RuntimeJetScalar`]. Its cost is dense in the row's primary width:
-//! `super::empirical_flex_row` is the lowering the fit reads, and this
+//! `super::flex_row` is the lowering the fit reads, and this
 //! expression is the reference it is held to.
 
 use super::hessian_paths::PrimarySlices;

@@ -4419,6 +4419,8 @@ mod empirical_measure_2484_tests;
 #[cfg(test)]
 mod factored_link_block_3290_tests;
 #[cfg(test)]
+mod thread_count_sums_tests;
+#[cfg(test)]
 mod first_stage_variance_stage_tests;
 #[cfg(test)]
 mod flex_measure_932_tests;
