@@ -3336,10 +3336,9 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     outcome
 }
 
-/// Refuse a certified point the criterion is lower than somewhere along a smoothing
-/// parameter ([`smoothing_scan`](super::smoothing_scan)), and publish the lower state as the
-/// reseed. A point that stands records which of its smoothing parameters are infinite in
-/// effect.
+/// Refuse a certified point when [`smoothing_scan`](super::smoothing_scan) reads a lower
+/// criterion further along a smoothing parameter, and publish the lower state as the reseed.
+/// A point that stands records which of its smoothing parameters are infinite in effect.
 fn refuse_a_lower_state(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -3351,8 +3350,8 @@ fn refuse_a_lower_state(
         SmoothingScan::Minimum { evaluations: 0, .. } => Ok(certificate),
         SmoothingScan::Minimum { evaluations, at_infinity } => {
             log::debug!(
-                "[CERTIFICATE] {context}: the criterion is nowhere lower along a smoothing \
-                 parameter ({evaluations} evaluations); infinite in effect: {at_infinity:?}"
+                "[CERTIFICATE] {context}: {evaluations} values further along the smoothing \
+                 parameters, none lower; infinite in effect: {at_infinity:?}"
             );
             // The scan left the objective elsewhere, and a certificate is measured from the
             // terminal state's own baseline.
@@ -3385,6 +3384,10 @@ fn refuse_a_lower_state(
 /// Evaluate the certified point again after probes elsewhere, and record that evaluation as
 /// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
 /// and fit assembly compares it with the certified point bit by bit (#2155).
+///
+/// The certificate was judged on the first evaluation, so it stands only when this one gives
+/// the same value to rounding. Anything else means that the criterion depends on what was
+/// evaluated before.
 fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -3399,6 +3402,22 @@ fn own_certified_point_again(
                  elsewhere: {err}"
             ))
         })?;
+    let bound = outer_value_agreement_bound(result.final_value, restored.cost);
+    let change = (restored.cost - result.final_value).abs();
+    if change.is_nan() || change > bound {
+        let reason = format!(
+            "the certified point does not reproduce its value after probing elsewhere: \
+             certified {:.16e}, now {:.16e}, roundoff bound {bound:.3e}",
+            result.final_value, restored.cost,
+        );
+        return Err(outer_nonconvergence_error(
+            context,
+            &reason,
+            result,
+            result.final_grad_norm,
+            StationarityStandard::NoComparison,
+        ));
+    }
     let bounds = outer_model_domain_bounds_template(config, result.rho.len());
     let projected = project_gradient_vector(
         &result.rho,

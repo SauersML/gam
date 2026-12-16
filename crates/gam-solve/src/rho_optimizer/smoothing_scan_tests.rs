@@ -1,10 +1,11 @@
 // Child module of `rho_optimizer::smoothing_scan` (see the `#[path]` declaration there).
 #![cfg(test)]
 
+use super::{OuterObjective, OuterResult, SmoothingScan, scan_smoothing};
 use crate::estimate::EstimationError;
 use crate::rho_optimizer::{
-    CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval,
-    OuterProblem,
+    CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianSource, HessianValue,
+    OuterEval, OuterPlan, OuterProblem, Solver,
 };
 use ndarray::{Array1, Array2, array};
 
@@ -28,14 +29,15 @@ fn minimum(estimate_sq: f64) -> f64 {
     -(estimate_sq - VARIANCE).ln()
 }
 
-/// Search the sum of `contrasts` (`θ̂²` of each) over `rows` observations from `start`, and
-/// return the outcome with the number of evaluations, of the value alone and with
-/// derivatives.
-fn search(
+/// Run `act` on the sum of `contrasts` (`θ̂²` of each) over `rows` observations, with `start`
+/// as the first point, and return its result with the number of evaluations, of the value
+/// alone and with derivatives.
+fn with_criterion<T>(
     contrasts: Vec<f64>,
     rows: usize,
     start: Array1<f64>,
-) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
+    act: impl FnOnce(&OuterProblem, &mut dyn OuterObjective) -> T,
+) -> (T, usize) {
     let dim = contrasts.len();
     let problem = OuterProblem::new(dim)
         .with_gradient(Derivative::Analytic)
@@ -68,8 +70,56 @@ fn search(
         None::<fn(&mut usize)>,
         None::<fn(&mut usize, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
-    let outcome = problem.run_certified(&mut obj, "penalized contrast");
+    let outcome = act(&problem, &mut obj);
     (outcome, obj.state)
+}
+
+fn search(
+    contrasts: Vec<f64>,
+    rows: usize,
+    start: Array1<f64>,
+) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
+    with_criterion(contrasts, rows, start, |problem, obj| {
+        problem.run_certified(obj, "penalized contrast")
+    })
+}
+
+/// A minimum with resolved curvature costs no evaluation. A tail does, on the side it falls
+/// from as on the side it levels off to, and so does any point without a Hessian.
+#[test]
+fn only_a_point_that_shows_no_minimum_is_scanned() {
+    for (rows, start, square, minimal) in [
+        (300, minimum(4.0), 4.0, true),
+        (100_000, minimum(4.0), 4.0, true),
+        (100_000, 28.0, 4.0, false),
+        (300, 21.2, 4.0, false),
+        (100_000, 20.0, 5.0e-4, false),
+    ] {
+        let (value, slope, bend) = contrast(start, square);
+        for measured in [true, false] {
+            let (scan, evaluations) =
+                with_criterion(vec![square], rows, array![start], |problem, obj| {
+                    let plan = OuterPlan {
+                        solver: Solver::Arc,
+                        hessian_source: HessianSource::Analytic,
+                    };
+                    let mut point = OuterResult::new(array![start], value, 0, true, plan);
+                    point.record_measurement_at_rho(value, array![slope]);
+                    point.final_hessian = measured.then(|| array![[bend]]);
+                    scan_smoothing(obj, &problem.config(), &point)
+                });
+            let falls = matches!(
+                scan.expect("the criterion is finite everywhere"),
+                SmoothingScan::Falls { .. }
+            );
+            assert_eq!(falls, !minimal && square > VARIANCE, "from {start}, {rows} rows");
+            assert_eq!(
+                evaluations == 0,
+                minimal && measured,
+                "from {start}, {rows} rows, Hessian {measured}: {evaluations} evaluations"
+            );
+        }
+    }
 }
 
 /// The data contradict the penalty (`θ̂²/s² = 4000`), and the search starts where the penalty
