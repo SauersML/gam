@@ -8,7 +8,8 @@
 //! `S = RᵀR` is the penalty, `d = λ^(−1/2)`, and `d = 0` is the limit. The other strengths stay at
 //! their optimum, and the likelihood is quadratic with Hessian `G` and `XᵀWz = Gβ̂ + ∂ℓ/∂β`, exactly
 //! so for a Gaussian. With `H₀ = G + Σ_{j≠k} λ_j S_j + λ₀S` for any one finite `λ₀`, let
-//! `RH₀⁻¹Rᵀ = UθUᵀ`, `W = H₀⁻¹RᵀU`, `a = 1 − λ₀θ` and `γ = WᵀXᵀWz`. Each direction adds
+//! `RH₀⁻¹Rᵀ = UθUᵀ`, `W = H₀⁻¹RᵀU` and `γ = WᵀXᵀWz`, and let `aθ = θ − λ₀θ²` be the diagonal of
+//! `Wᵀ(G + Σ_{j≠k} λ_j S_j)W`. Each direction adds
 //! `e_i(d) = d²/(θ_i(a_i d² + θ_i))` to the limit:
 //!
 //! - the coefficients are `b(0) + W(e∘γ)`,
@@ -22,15 +23,17 @@
 //!
 //! # The prior
 //! Every number of degrees of freedom that the term can have is equally likely. The density of `d`
-//! is then the slope of those degrees of freedom, and it has no scale to choose.
+//! is then the slope of those degrees of freedom, `Σ 2d·(WᵀGW)_ii/(a_i d² + θ_i)²`, and it has no
+//! scale to choose.
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
+use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LinePoint, average_over_line};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, FaerSvd};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, s};
+use ndarray::{Array1, Array2, Axis, s};
 use std::convert::Infallible;
 
 /// The largest error of an averaged mean, in its standard deviations, and of a variance, relative.
@@ -40,16 +43,10 @@ const RESOLUTION: f64 = 1e-4;
 #[derive(Clone, Copy, Debug)]
 pub enum NoiseVariance {
     Known(f64),
-    /// The penalized deviance over `degrees`, estimated anew at every strength.
-    Profiled { estimate: f64, degrees: f64 },
-}
-
-impl NoiseVariance {
-    pub fn estimate(self) -> f64 {
-        match self {
-            Self::Known(estimate) | Self::Profiled { estimate, .. } => estimate,
-        }
-    }
+    /// `estimate` at the fit, whose penalized deviance is `deviance`, and in proportion to that
+    /// deviance at every other strength. `degrees` of freedom belong to it, and `floor` is the
+    /// scale of its rounding.
+    Profiled { estimate: f64, deviance: f64, degrees: f64, floor: f64 },
 }
 
 /// A fit at its optimum, with a likelihood that is quadratic in the coefficients. `gram` and
@@ -73,30 +70,21 @@ pub struct StrengthAverage {
     pub slope: Array1<f64>,
 }
 
-/// `θ` and `a` of the directions of one penalty.
+/// `θ` and `a` of the directions of one penalty. A direction that nothing else sees has `a = 0`.
 struct Directions {
     held: Array1<f64>,
     free: Array1<f64>,
 }
 
 impl Directions {
-    /// From `θ` at the strength `reference`. `a` below its own rounding is zero.
-    fn new(held: Array1<f64>, reference: f64, terms: usize) -> Self {
-        let free = held.mapv(|held| {
-            let free = 1.0 - reference * held;
-            if free > accumulation_growth(terms) { free } else { 0.0 }
-        });
-        Self { held, free }
-    }
-
     /// `a_i d² + θ_i`.
     fn denominators(&self, squared: f64) -> Array1<f64> {
         &self.free * squared + &self.held
     }
 }
 
-fn trace(penalty: &CanonicalPenalty) -> f64 {
-    penalty.root.iter().map(|entry| entry * entry).sum()
+fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
+    (matrix * matrix).sum_axis(Axis(0))
 }
 
 impl QuadraticFit<'_> {
@@ -106,7 +94,7 @@ impl QuadraticFit<'_> {
         let penalty = &self.penalties[index];
         let block = penalty.col_range.clone();
         let data: f64 = block.clone().map(|column| self.gram[[column, column]]).sum();
-        let reference = data / trace(penalty);
+        let reference = data / penalty.root.iter().map(|entry| entry * entry).sum::<f64>();
         if !(reference.is_finite() && reference > 0.0) {
             return Ok(None);
         }
@@ -133,26 +121,27 @@ impl QuadraticFit<'_> {
         if held.iter().any(|&held| !(held > 0.0)) {
             return Err(format!("a penalized direction has no variance under its penalty: {held}"));
         }
-        let own = Directions::new(held, reference, p);
         let directions = solved.dot(&rotation);
         let pull = directions.t().dot(self.response);
 
-        let mut elsewhere = Array1::<f64>::zeros(pull.len());
-        for (other, penalty) in self.penalties.iter().enumerate().filter(|&(other, _)| other != index) {
-            let part = penalty.root.dot(&directions.slice(s![penalty.col_range.clone(), ..]));
-            elsewhere.scaled_add(self.strengths[other], &(&part * &part).sum_axis(ndarray::Axis(0)));
-        }
-        // How much of a direction's freedom, once it is unpenalized, the data hold.
-        let seen: Array1<f64> = ndarray::Zip::from(&own.held)
-            .and(&own.free)
-            .and(&elsewhere)
-            .map_collect(|&held, &free, &elsewhere| {
-                if free > 0.0 { (1.0 - elsewhere / (held * free)).max(0.0) } else { 0.0 }
-            });
-        let freedom = seen.sum();
-        if !(freedom > 0.0) {
+        // `WᵀGW`, zero where it is only its own rounding.
+        let resolution = accumulation_growth(p) * self.gram.diag().sum();
+        let mut seen = (self.gram.dot(&directions) * &directions).sum_axis(Axis(0));
+        seen.zip_mut_with(&column_squares(&directions), |seen, &size| {
+            if *seen <= resolution * size {
+                *seen = 0.0;
+            }
+        });
+        if !(seen.sum() > 0.0) {
             return Ok(None);
         }
+        let mut free = seen.clone();
+        for (other, penalty) in self.penalties.iter().enumerate().filter(|&(other, _)| other != index) {
+            let part = penalty.root.dot(&directions.slice(s![penalty.col_range.clone(), ..]));
+            free.scaled_add(self.strengths[other], &column_squares(&part));
+        }
+        free /= &held;
+        let own = Directions { held, free };
         let shared = self.shared_directions(index, reference)?;
 
         let excess = |squared: f64| squared / (&own.held * &own.denominators(squared));
@@ -167,23 +156,22 @@ impl QuadraticFit<'_> {
             let explained = explained(&excess);
             let (misfit, noise) = match self.noise {
                 NoiseVariance::Known(noise) => (-explained / (2.0 * noise), noise),
-                NoiseVariance::Profiled { estimate, degrees } => {
-                    let deviance = estimate * degrees + at_fit - explained;
-                    (0.5 * degrees * deviance.ln(), deviance / degrees)
+                NoiseVariance::Profiled { estimate, deviance, degrees, floor } => {
+                    let here = smooth_floor_dp(deviance + at_fit - explained, floor).0;
+                    let there = smooth_floor_dp(deviance, floor).0;
+                    (0.5 * degrees * here.ln(), estimate * here / there)
                 }
             };
             let denominators = own.denominators(squared);
-            let density: f64 = ndarray::Zip::from(&seen)
-                .and(&own.free)
-                .and(&own.held)
-                .and(&denominators)
-                .fold(0.0, |sum, seen, free, held, under| {
-                    sum + seen * free * held * 2.0 * d / (under * under)
-                });
+            let density: f64 = seen
+                .iter()
+                .zip(&denominators)
+                .map(|(seen, under)| 2.0 * d * seen / (under * under))
+                .sum();
             let volume = denominators.mapv(f64::ln).sum()
                 - shared.denominators(squared).mapv(f64::ln).sum();
             LinePoint {
-                cost: misfit + 0.5 * volume - (density / freedom).ln(),
+                cost: misfit + 0.5 * volume - density.ln(),
                 mean: &excess * &pull,
                 variance: excess * noise,
                 carried: noise,
@@ -261,7 +249,11 @@ impl QuadraticFit<'_> {
         let (held, _) = held
             .eigh(Side::Lower)
             .map_err(|error| format!("the shared directions have no spectrum: {error}"))?;
-        Ok(Directions::new(held, reference, span.len()))
+        let free = held.mapv(|held| {
+            let free = 1.0 - reference * held;
+            if free > accumulation_growth(span.len()) { free } else { 0.0 }
+        });
+        Ok(Directions { held, free })
     }
 }
 

@@ -131,7 +131,13 @@ fn the_average_is_the_integral_over_refits() {
         mean /= total;
         let covariance = second / total - Array2::from_shape_fn((4, 4), |(row, column)| mean[row] * mean[column]);
 
-        let noise = NoiseVariance::Profiled { estimate: example.at(&strengths).2 / DEGREES, degrees: DEGREES };
+        let deviance = example.at(&strengths).2;
+        let noise = NoiseVariance::Profiled {
+            estimate: deviance / DEGREES,
+            deviance,
+            degrees: DEGREES,
+            floor: example.energy,
+        };
         let average = example.average(&strengths, index, noise);
         let (averaged, law) = example.law(&strengths, &average);
         assert_close(&law, &covariance, 1e-3);

@@ -3910,32 +3910,19 @@ where
                             .map(crate::estimate::smoothing_correction::smoothing_correction_gram);
                         smoothing_correction_method_first_order = smoothing_correction_method;
                         smoothing_correction = smoothing_correction_first_order.clone();
-                        if let (Some(first_order), Some(rho_covariance), false) = (
-                            smoothing_correction_first_order.as_ref(),
-                            rho_covariance.as_ref(),
-                            zero_covariance_boundary,
-                        ) {
-                            let noise = if cfg.likelihood.spec.is_gaussian_identity()
-                                && profiled_gaussian_standard_deviation.is_some()
-                            {
-                                crate::strength_average::NoiseVariance::Profiled {
-                                    estimate: cov_scale,
-                                    degrees: n - mp,
-                                }
-                            } else {
-                                crate::strength_average::NoiseVariance::Known(cov_scale)
-                            };
+                        if let Some(rho_covariance) =
+                            rho_covariance.as_ref().filter(|_| !zero_covariance_boundary)
+                        {
                             smoothing_correction = Some(
                                 crate::estimate::smoothing_correction::averaged_smoothing_correction(
                                     &reml_state,
                                     &pirls_res,
                                     &lambdas,
-                                    noise,
+                                    cov_scale,
+                                    profiled_gaussian_standard_deviation.map(|_| n - mp),
                                     &penalized_hessian,
                                     inverse,
-                                    first_order,
                                     rho_covariance,
-                                    outer_result.final_hessian.as_ref(),
                                 )?,
                             );
                             smoothing_correction_method = Some(
