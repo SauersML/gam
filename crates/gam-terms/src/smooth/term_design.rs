@@ -2029,7 +2029,7 @@ pub(crate) fn with_replaced_identifiability_transform(
 }
 
 /// Where a basis keeps its chart, for the kinds that have one.
-fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
+pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
     match metadata {
         BasisMetadata::BSpline1D { identifiability_transform: chart, .. }
         | BasisMetadata::CubicRegression1D { identifiability_transform: chart, .. }
