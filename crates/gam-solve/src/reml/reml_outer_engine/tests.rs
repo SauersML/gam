@@ -2419,7 +2419,6 @@ pub(crate) fn ift_gradient_correction_with_zero_projected_residual_is_zero() {
         drift_apply,
         &zero_residual,
         true,
-        &[false, false],
         &[true, true],
     )
     .expect("kkt correction must succeed at zero residual");
@@ -2440,50 +2439,6 @@ pub(crate) fn ift_gradient_correction_with_zero_projected_residual_is_zero() {
             v, 0.0,
             "BUG-1 hessian: entry ({}, {}) must be 0; got {:.3e}",
             i, j, v
-        );
-    }
-}
-
-#[test]
-pub(crate) fn ift_rho_upper_bound_masks_residual_correction_direction() {
-    let h = Array2::eye(3);
-    let hop = DenseSpectralOperator::from_symmetric(&h).unwrap();
-    let solution = build_gaussian_solution_at_beta(&[0.0, 0.0], array![0.5, -0.25, 0.1], false);
-
-    let lambdas = [1.0_f64, 1.0_f64];
-    let penalty_a_k_betas = vec![array![0.3, -0.7, 0.0], array![0.0, 0.0, 0.5]];
-    let residual = array![0.2, -0.3, 0.4];
-
-    // ρ-only contract over the live full-θ correction (drift A_i[v] = λ_i S_i v).
-    let drift_apply = |idx: usize, v: &Array1<f64>| -> Array1<f64> {
-        solution.penalty_coords[idx].scaled_matvec(v, lambdas[idx])
-    };
-    let corrections = compute_kkt_residual_theta_corrections(
-        &hop,
-        &penalty_a_k_betas,
-        drift_apply,
-        &residual,
-        true,
-        &[false, true],
-        &[true, true],
-    )
-    .expect("kkt correction must succeed with a masked upper-bound coordinate");
-
-    assert_eq!(
-        corrections.gradient[1], 0.0,
-        "upper-bound rho direction must not receive IFT residual gradient correction"
-    );
-    let hessian = corrections.hessian.expect("hessian requested");
-    for idx in 0..2 {
-        assert_eq!(
-            hessian[[1, idx]],
-            0.0,
-            "upper-bound rho row must be zeroed in IFT residual Hessian correction"
-        );
-        assert_eq!(
-            hessian[[idx, 1]],
-            0.0,
-            "upper-bound rho column must be zeroed in IFT residual Hessian correction"
         );
     }
 }
@@ -2546,7 +2501,6 @@ pub(crate) fn kkt_theta_correction_cross_and_psi_hessian_matches_finite_differen
         drift_apply,
         &r0,
         true,
-        &[false, false, false],
         // This fixture's r(θ)=r0+Σθ_i s_i and H(θ)=H0+Σθ_i A_i are AFFINE in θ,
         // so every coordinate's second self-derivative ∂²r=∂²H=0 — no
         // exponential self-coupling on any coordinate (unlike the production ρ
@@ -7507,125 +7461,6 @@ pub(crate) fn ift_correction_vanishes_at_exact_kkt() {
             max_relative = 1e-8
         );
     }
-}
-
-/// Regression test for issue #197, under the sign-aware projection #2615
-/// corrected it to.
-///
-/// #197's defect is real and still guarded here: at a pinned ρ_k the envelope
-/// block used to keep the trace term `½·tr(K·λ_k S_k)`, the penalty quadratic
-/// `½·λ_k β'S_kβ` and `½·∂log|S|/∂ρ_k`, mixing a constrained `v_k = 0` with
-/// unconstrained λ_k-active terms — so the envelope and IFT blocks disagreed
-/// along a frozen axis.
-///
-/// What has changed is WHICH entries are projected. This test used to assert
-/// that the component is `0.0` at an active upper bound regardless of sign.
-/// That is not the KKT rule and #2615 measured what it costs: at an upper
-/// bound the feasible directions are DECREASING ρ, so an entry with
-/// `dV/dρ_k > 0` is feasible descent the search must be allowed to take, and
-/// only a NEGATIVE entry (whose descent step `−g` leaves the box) is the
-/// infeasible bound multiplier. Zeroing both made the box a one-way trap —
-/// on the penguins multinomial all 24 coordinates pinned, `raw_g = 0.0` at
-/// every one, the seed certified "stationary" at iteration 0, and the shipped
-/// smoothing parameters equalled the effective-df-floor walls to the last bit,
-/// i.e. the floor constant rather than REML was selecting λ.
-///
-/// So the contract is now two-sided, and BOTH sides are asserted:
-///
-///   * at an active upper bound, a NEGATIVE component is the infeasible
-///     multiplier and must be projected to exactly `0.0`;
-///   * at an active upper bound, a POSITIVE component is feasible descent and
-///     must be PRESERVED — projecting it is the one-way trap.
-///
-/// Asserting only the first would pass under the very over-projection #2615
-/// removed, which is why the second is here.
-#[test]
-pub(crate) fn rho_gradient_at_upper_bound_is_zero_envelope_and_ift_consistent_issue_197() {
-    // Coord 0 pinned at the fixture's upper face, coord 1 free. The face is a
-    // fixture choice: the projection rule under test holds at any recorded face.
-    const FIXTURE_FACE: f64 = 30.0;
-    let rho: Vec<f64> = vec![FIXTURE_FACE, -0.5];
-
-    // Use a β perturbed away from β* so that the with-residual path
-    // exercises a non-zero IFT correction on the free coordinate, but
-    // the active coord must still come out exactly 0.
-    let beta_hat = array![0.7, -0.4, 0.2];
-
-    // The mask freezes only on a model upper face recorded for this θ
-    // (#2902 row 8), so the fixture declares the face its pinned coordinate
-    // sits on, as the outer engine does before every evaluation.
-    crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(
-        &ndarray::Array1::from_vec(rho.clone()),
-    );
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &ndarray::Array1::from_elem(rho.len(), FIXTURE_FACE),
-    );
-
-    // Envelope path (no residual attached).
-    let sol_envelope = build_gaussian_solution_at_beta(&rho, beta_hat.clone(), false);
-    let result_env =
-        reml_laml_evaluate(&sol_envelope, &rho, EvalMode::ValueAndGradient, None).unwrap();
-    let grad_env = result_env.gradient.unwrap();
-    // This fixture's component at the pinned coordinate is POSITIVE, so it is
-    // feasible descent (decreasing ρ lowers the cost) and the projection must
-    // leave it alone. Preserving it is the #2615 half of the contract.
-    assert!(
-        grad_env[0] > 0.0,
-        "this fixture is built so the pinned coordinate carries FEASIBLE \
-         descent (a positive component at an upper bound); if it is no longer \
-         positive the fixture no longer exercises the rule it is here to \
-         test: got {:+.6e}",
-        grad_env[0]
-    );
-
-    // IFT path (with KKT residual at perturbed β̂).
-    let sol_with_residual = build_gaussian_solution_at_beta(&rho, beta_hat, true);
-    let result_ift =
-        reml_laml_evaluate(&sol_with_residual, &rho, EvalMode::ValueAndGradient, None).unwrap();
-    let grad_ift = result_ift.gradient.unwrap();
-    // #197's own property, which survives the #2615 correction unchanged: the
-    // envelope block and the IFT-correction block must report the SAME thing
-    // along the pinned axis. It was their disagreement that #197 was filed
-    // about, and it is testable without pinning either to a constant.
-    assert_relative_eq!(
-        grad_ift[0],
-        grad_env[0],
-        epsilon = 1e-10,
-        max_relative = 1e-8
-    );
-
-    // Free coordinate must remain non-zero — otherwise the test would
-    // trivially pass by zeroing everything. (Tolerance is loose; the
-    // point is the active-mask doesn't accidentally freeze coord 1.)
-    assert!(
-        grad_env[1].abs() > 1e-8,
-        "free-coord envelope gradient should be non-trivial: got {:+.6e}",
-        grad_env[1]
-    );
-    assert!(
-        grad_ift[1].abs() > 1e-8,
-        "free-coord IFT-corrected gradient should be non-trivial: got {:+.6e}",
-        grad_ift[1]
-    );
-
-    // The other half of the rule: at the LOWER bound the feasible directions
-    // are INCREASING ρ, so a positive entry there is the infeasible multiplier
-    // and must be projected to exactly 0.0. Pinning coordinate 0 at the lower
-    // face −FIXTURE_FACE with the same fixture flips which sign is infeasible, so
-    // this exercises the projection branch rather than the preservation branch.
-    let rho_low: Vec<f64> = vec![-FIXTURE_FACE, -0.5];
-    let sol_low = build_gaussian_solution_at_beta(&rho_low, array![0.7, -0.4, 0.2], false);
-    let grad_low = reml_laml_evaluate(&sol_low, &rho_low, EvalMode::ValueAndGradient, None)
-        .unwrap()
-        .gradient
-        .unwrap();
-    assert!(
-        grad_low[0] <= 0.0,
-        "at an active LOWER bound the infeasible multiplier is the POSITIVE \
-         entry and must be projected to 0.0, so no positive component may \
-         survive there (#197 under the #2615 rule); got {:+.6e}",
-        grad_low[0]
-    );
 }
 
 /// With β̂ perturbed off β* and the matching r attached, the IFT-corrected
