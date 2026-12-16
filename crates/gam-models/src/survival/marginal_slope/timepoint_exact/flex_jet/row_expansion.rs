@@ -236,7 +236,8 @@ impl SurvivalMarginalSlopeFamily {
             .into());
         }
         let p = primary.total;
-        let layout = self.taylor_layout.get_or_init(|| TaylorLayout::new(p));
+        let shared = self.taylor_layout.through(ORDER, p)?;
+        let layout: &TaylorLayout = &shared;
         let (weight, event) = (self.weights[row], self.event[row]);
         let entry_weight = self.entry_weight(row);
         // A row that enters at the time origin has no entry factor (gam#2336).
@@ -274,7 +275,7 @@ impl SurvivalMarginalSlopeFamily {
         );
         let constant = weight * event * std::f64::consts::TAU.ln();
         Ok(FlexRowDerivatives::new(
-            &self.taylor_layout,
+            &shared,
             &nll.with_value(nll.value() + constant),
         ))
     }

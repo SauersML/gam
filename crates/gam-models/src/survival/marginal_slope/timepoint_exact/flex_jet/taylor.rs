@@ -5,16 +5,22 @@
 //! by block of equal degree. Products truncate, so the algebra is exact through `ORDER`.
 
 use super::*;
+use gam_runtime::resource::{Governed, MemoryGovernor};
 use std::sync::{Arc, OnceLock};
 
 /// The highest derivative order a flexible row is asked for.
 pub(crate) const MAX_ORDER: usize = 5;
 
+/// The polynomials of full degree a row holds at once: nine monomials in the motions of intercept
+/// and slope, four coefficients of a cell, `F` and `D`, the root, the two indices, `χ`, and two
+/// running sums.
+const ROW_POLYNOMIALS: usize = 21;
+
 /// `1/k!`.
 const INVERSE_FACTORIAL: [f64; MAX_ORDER + 1] =
     [1.0, 1.0, 1.0 / 2.0, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0];
 
-/// The monomials of degree 1 to [`MAX_ORDER`] and the places of their products.
+/// The monomials of degree 1 to the layout's order and the places of their products.
 ///
 /// A monomial of degree `k` is its sorted variable list `v_1 ≤ … ≤ v_k`, and its rank among those
 /// of its degree is `Σ_j C(v_j + j − 1, j)`. The rank does not depend on the number of variables:
@@ -31,22 +37,88 @@ pub(crate) struct TaylorLayout {
     products: [[Vec<u32>; MAX_ORDER - 1]; MAX_ORDER / 2],
 }
 
-/// The layout of one family's rows, made at its first flexible row.
-pub(crate) type SharedTaylorLayout = Arc<OnceLock<TaylorLayout>>;
+/// A layout with the memory its tables hold.
+pub(crate) type GovernedTaylorLayout = Arc<Governed<TaylorLayout>>;
+
+/// The layouts of one family's rows: one for each order, made at the first row of that order. The
+/// tables of the fifth order are many times those of the fourth, and few fits read them.
+#[derive(Default)]
+pub(crate) struct TaylorLayouts([OnceLock<Result<GovernedTaylorLayout, String>>; MAX_ORDER]);
+
+pub(crate) type SharedTaylorLayout = Arc<TaylorLayouts>;
+
+impl TaylorLayouts {
+    /// The layout for the derivatives through `order` in `variables` primaries, or the refusal of
+    /// rows whose derivatives the memory budget does not hold.
+    pub(crate) fn through(
+        &self,
+        order: usize,
+        variables: usize,
+    ) -> Result<GovernedTaylorLayout, String> {
+        self.0[order - 1]
+            .get_or_init(|| TaylorLayout::within(MemoryGovernor::global(), order, variables))
+            .clone()
+    }
+}
 
 impl TaylorLayout {
-    pub(crate) fn new(variables: usize) -> Self {
-        assert!(variables <= usize::from(u8::MAX), "{variables} primaries exceed the layout");
+    fn within(
+        governor: &MemoryGovernor,
+        order: usize,
+        variables: usize,
+    ) -> Result<GovernedTaylorLayout, String> {
+        let refusal = |reason: String| {
+            format!(
+                "the derivatives through order {order} of a flexible survival row with {variables} \
+                 primaries do not fit: {reason}. Fewer internal knots in the score warp or the link \
+                 deviation make them fewer"
+            )
+        };
+        let [tables, row] = Self::bytes(order, variables)
+            .ok_or_else(|| refusal("there are more than the tables can number".to_string()))?;
+        let reserve = |bytes: usize| {
+            governor
+                .try_reserve(bytes, "derivatives of flexible survival rows")
+                .map_err(|error| refusal(error.to_string()))
+        };
+        // The rows of a pass come and go, so their share is given back at once; the tables stay.
+        let pass = row.saturating_mul(rayon::current_num_threads());
+        drop(reserve(pass.saturating_add(tables))?);
+        Ok(Arc::new(reserve(tables)?.bind(Self::new(order, variables))))
+    }
+
+    /// The bytes of the tables through `order` and of one row's polynomials, or `None` where a
+    /// variable or a rank exceeds its type.
+    fn bytes(order: usize, variables: usize) -> Option<[usize; 2]> {
+        u8::try_from(variables).ok()?;
+        let mut counts = vec![1_usize];
+        for k in 1..=order {
+            counts.push(counts[k - 1].checked_mul(variables + k - 1)? / k);
+        }
+        u32::try_from(counts[order]).ok()?;
+        let mut tables = 0_usize;
+        for i in 1..=order {
+            tables = tables.saturating_add(counts[i].saturating_mul(i));
+            for j in i..=order - i {
+                let ranks = counts[i].saturating_mul(counts[j]);
+                tables = tables.saturating_add(ranks.saturating_mul(size_of::<u32>()));
+            }
+        }
+        let row = counts.iter().sum::<usize>().saturating_mul(ROW_POLYNOMIALS * size_of::<f64>());
+        Some([tables, row])
+    }
+
+    fn new(order: usize, variables: usize) -> Self {
         let mut counts = vec![[0; MAX_ORDER + 1]; variables + 1];
         counts[0][0] = 1;
         for m in 1..=variables {
             counts[m][0] = 1;
-            for k in 1..=MAX_ORDER {
+            for k in 1..=order {
                 counts[m][k] = counts[m - 1][k] + counts[m][k - 1];
             }
         }
         let mut factors: [Vec<u8>; MAX_ORDER + 1] = std::array::from_fn(|_| Vec::new());
-        for k in 1..=MAX_ORDER {
+        for k in 1..=order {
             let mut lists = Vec::with_capacity(k * counts[variables][k]);
             for last in 0..variables {
                 for lower in 0..counts[last + 1][k - 1] {
@@ -58,14 +130,15 @@ impl TaylorLayout {
         }
         let mut layout = Self { variables, counts, factors, products: Default::default() };
         layout.products = std::array::from_fn(|i| {
-            std::array::from_fn(|j| layout.product_ranks(i + 1, j + 1))
+            std::array::from_fn(|j| layout.product_ranks(i + 1, j + 1, order))
         });
         layout
     }
 
-    /// The table of [`Self::products`] for the degrees `i` and `j`, empty where it is not read.
-    fn product_ranks(&self, i: usize, j: usize) -> Vec<u32> {
-        if i > j || i + j > MAX_ORDER {
+    /// The table of [`Self::products`] for the degrees `i` and `j`, empty where no polynomial
+    /// through `order` reads it.
+    fn product_ranks(&self, i: usize, j: usize, order: usize) -> Vec<u32> {
+        if i > j || i + j > order {
             return Vec::new();
         }
         let mut ranks = Vec::with_capacity(self.count(i) * self.count(j));
@@ -334,7 +407,7 @@ impl<const ORDER_: usize> FlexJet for Taylor<'_, ORDER_> {
 /// Every partial derivative of one flexible row's negative log-likelihood in its primaries, from
 /// the value to its expansion's order.
 pub(crate) struct FlexRowDerivatives {
-    layout: SharedTaylorLayout,
+    layout: GovernedTaylorLayout,
     primaries: usize,
     /// `tensors[k]` holds the derivatives of order `k`, one per monomial of that degree.
     tensors: Vec<Vec<f64>>,
@@ -342,7 +415,7 @@ pub(crate) struct FlexRowDerivatives {
 
 impl FlexRowDerivatives {
     pub(super) fn new<const ORDER: usize>(
-        layout: &SharedTaylorLayout,
+        layout: &GovernedTaylorLayout,
         row: &Taylor<'_, ORDER>,
     ) -> Self {
         let tensors = std::iter::once(vec![row.value])
@@ -368,14 +441,10 @@ impl FlexRowDerivatives {
         Self { layout: Arc::clone(layout), primaries: row.variables, tensors }
     }
 
-    fn layout(&self) -> &TaylorLayout {
-        self.layout.get().expect("a row's derivatives are made with their layout")
-    }
-
     /// `Σ_c T[…, c]·direction[c]` of a symmetric tensor of order `k`, itself of order `k − 1 ≥ 1`.
     fn contract(&self, k: usize, tensor: &[f64], direction: &[f64]) -> Vec<f64> {
         assert_eq!(direction.len(), self.primaries, "a direction of another length than the row");
-        let layout = self.layout();
+        let layout = &self.layout;
         let mut out = vec![0.0; layout.counts[self.primaries][k - 1]];
         let table = &layout.products[0][k - 2];
         let stride = layout.count(k - 1);
@@ -390,8 +459,8 @@ impl FlexRowDerivatives {
 
     /// The symmetric matrix packed in a tensor of order two.
     fn matrix(&self, packed: &[f64]) -> Array2<f64> {
-        let ranks = &self.layout().products[0][0];
-        let stride = self.layout().count(1);
+        let ranks = &self.layout.products[0][0];
+        let stride = self.layout.count(1);
         Array2::from_shape_fn((self.primaries, self.primaries), |(a, b)| {
             packed[ranks[a * stride + b] as usize]
         })
@@ -452,16 +521,16 @@ mod tests {
     const AT: [f64; 4] = [0.3, -0.2, 0.8, 0.5];
 
     fn expansion<const ORDER: usize>(layout: &SharedTaylorLayout) -> FlexRowDerivatives {
-        let shared = layout.get_or_init(|| TaylorLayout::new(6));
+        let layout = layout.through(ORDER, 6).unwrap();
         let x: Vec<Taylor<'_, ORDER>> =
-            (0..4).map(|i| Taylor::variable(shared, 4, i, AT[i])).collect();
-        FlexRowDerivatives::new(layout, &program(&x))
+            (0..4).map(|i| Taylor::variable(&layout, 4, i, AT[i])).collect();
+        FlexRowDerivatives::new(&layout, &program(&x))
     }
 
     /// The layout counts, ranks and multiplies as the exponents do.
     #[test]
     fn taylor_layout_ranks_are_the_positions_and_products_add_exponents() {
-        let layout = TaylorLayout::new(5);
+        let layout = TaylorLayout::new(MAX_ORDER, 5);
         for degree in 1..=MAX_ORDER {
             let lists: Vec<&[u8]> = layout.factors[degree].chunks_exact(degree).collect();
             assert_eq!(lists.len(), layout.count(degree));
@@ -480,6 +549,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The bytes asked for are those of the tables, and a budget they exceed refuses the rows by
+    /// their number of primaries.
+    #[test]
+    fn taylor_layout_stays_within_its_memory_budget() {
+        for order in 1..=MAX_ORDER {
+            let layout = TaylorLayout::new(order, 7);
+            let factors: usize = layout.factors.iter().map(Vec::len).sum();
+            let ranks: usize = layout.products.iter().flatten().map(Vec::len).sum();
+            let [tables, _] = TaylorLayout::bytes(order, 7).unwrap();
+            assert_eq!(tables, factors + 4 * ranks);
+        }
+        // The largest rank that fits, C(222, 5) − 1, and the first one that does not.
+        assert!(TaylorLayout::bytes(5, 218).is_some());
+        assert!(TaylorLayout::bytes(5, 219).is_none());
+        assert!(TaylorLayout::bytes(1, 256).is_none());
+        let governor = MemoryGovernor::with_budget_bytes(1 << 30);
+        assert!(TaylorLayout::within(&governor, 4, 12).is_ok());
+        let refusal = TaylorLayout::within(&governor, 5, 110).err().unwrap();
+        assert!(refusal.contains("110 primaries"), "{refusal}");
     }
 
     /// Through order three the derivatives are those of the nested jets, an independent algebra.
@@ -512,9 +602,9 @@ mod tests {
         let u = Array1::from(vec![0.6, -1.1, 0.9, 0.2]);
         let v = Array1::from(vec![-0.4, 0.5, 0.7, 1.2]);
         let third = |t: f64| {
-            let shared = layout.get().unwrap();
+            let layout = layout.through(3, 6).unwrap();
             let x: Vec<Taylor<'_, 3>> =
-                (0..4).map(|i| Taylor::variable(shared, 4, i, AT[i] + t * v[i])).collect();
+                (0..4).map(|i| Taylor::variable(&layout, 4, i, AT[i] + t * v[i])).collect();
             FlexRowDerivatives::new(&layout, &program(&x)).third(&u)
         };
         // Five-point central differences, whose error is of fourth order in the step.
@@ -544,7 +634,7 @@ mod tests {
     /// The implicit root satisfies its equation through every degree.
     #[test]
     fn taylor_implicit_root_solves_its_equation() {
-        let layout = TaylorLayout::new(4);
+        let layout = TaylorLayout::new(MAX_ORDER, 4);
         let x: Vec<Taylor<'_, 5>> = (0..4).map(|i| Taylor::variable(&layout, 4, i, 0.0)).collect();
         // F(a, u, v, w) = 1.7·a + a·u − 0.6·a²·v + 0.2·a³ + u·v + 0.5·w + 0.3·a·w.
         let a = &x[0];

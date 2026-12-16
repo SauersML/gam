@@ -1599,6 +1599,10 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
             taylor_layout: Arc::clone(&taylor_layout),
         };
+        if family.flex_active() {
+            // The outer Hessian reads the fourth order, so rows it does not fit in are refused here.
+            family.taylor_layout.through(4, flex_primary_slices(&family).total)?;
+        }
         family.memoize_operator_backed_designs();
         Ok(family)
     };

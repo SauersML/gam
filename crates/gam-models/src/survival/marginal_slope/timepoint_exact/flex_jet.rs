@@ -2223,7 +2223,7 @@ mod moment_engine_tests {
     use crate::cubic_cell_kernel::DenestedCubicCell;
     use crate::marginal_slope_shared::eval_coeff4_at;
     use super::row_expansion::FlexRowPoint;
-    use super::taylor::{Taylor, TaylorLayout};
+    use super::taylor::Taylor;
 
     impl Jet2 {
         /// The primary `axis` at `x`.
@@ -2670,8 +2670,8 @@ mod moment_engine_tests {
             numeric: &[f64],
             left_velocity: f64,
         ) -> [[f64; 5]; 6] {
-            let layout = SharedTaylorLayout::default();
-            let theta = Taylor::<5>::variable(layout.get_or_init(|| TaylorLayout::new(1)), 1, 0, 0.0);
+            let layout = SharedTaylorLayout::default().through(5, 1).expect("layout");
+            let theta = Taylor::<5>::variable(&layout, 1, 0, 0.0);
             let linear = |value: f64, velocity: f64| theta.scale(velocity).with_value(value);
             let moments = base_moment_jets(
                 &std::array::from_fn(|k| linear(fixture.c[k], fixture.dc[k])),
@@ -3434,8 +3434,7 @@ mod moment_engine_tests {
                     .expect("density");
                 [eval_coeff4_at(&observed.coeff, z), eval_coeff4_at(&observed.dc_da, z), density]
             };
-            let layout = SharedTaylorLayout::default();
-            let shared = layout.get_or_init(|| TaylorLayout::new(p));
+            let layout = SharedTaylorLayout::default().through(4, p).expect("layout");
             let (h, w) = (block(&theta, &primary.h), block(&theta, &primary.w));
             let point = FlexRowPoint {
                 q: [0.0, q1, 1.0],
@@ -3446,7 +3445,7 @@ mod moment_engine_tests {
             };
             let expansion = family
                 .flex_timepoint_expansion::<4>(
-                    shared,
+                    &layout,
                     row,
                     &primary,
                     &point,
