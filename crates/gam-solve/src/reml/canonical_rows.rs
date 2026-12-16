@@ -72,8 +72,9 @@ impl Family {
 struct Displaced {
     /// `ψ(η̂+s) − ψ(η̂) − ψ'(η̂)s`.
     remainder: f64,
-    /// The absolute sum of the two terms whose difference that is.
-    terms: f64,
+    /// What the rounding of `remainder` is relative to: the two terms whose
+    /// difference it is, and for the logarithm `|∂remainder/∂(ρE)·ρE|`.
+    magnitude: f64,
     /// `ψ'(η̂+s) − ψ'(η̂)`.
     score: f64,
     /// `ψ''(η̂+s)`.
@@ -101,7 +102,7 @@ impl DisplacedRow for BinomialLogit {
         let (nonlinear, linear) = (ln_1p(moved), mode.tail * s);
         Displaced {
             remainder: mode.scale * (nonlinear - linear),
-            terms: mode.scale * (nonlinear.abs() + linear.abs()),
+            magnitude: mode.scale * (nonlinear.abs() + linear.abs() + moved.abs() * share),
             score: mode.toward * mode.curvature * (exp_m1 * share),
             curvature: mode.curvature * (exp * share * share),
         }
@@ -115,7 +116,7 @@ impl DisplacedRow for PoissonLog {
         let (exp_m1, exp) = exponential(s);
         Displaced {
             remainder: mode.scale * (exp_m1 - s),
-            terms: mode.scale * (exp_m1.abs() + s.abs()),
+            magnitude: mode.scale * (exp_m1.abs() + s.abs()),
             score: mode.curvature * exp_m1,
             curvature: mode.curvature * exp,
         }
@@ -144,8 +145,7 @@ impl<F: DisplacedRow> RowKernel<1, 7, 0, 2> for Band<F> {
         let [s, weight, moved, toward, tail, scale, curvature] = row.inputs;
         let row = F::displaced(s, ModeRow { toward, tail, scale, curvature });
         let linear = weight * s;
-        // A relative error of `ρE` moves the row by it times `wρ|E|/(1 + ρE) ≤ 2|score|`.
-        let magnitude = row.terms + 2.0 * row.score.abs() + 0.5 * (linear * s).abs();
+        let magnitude = row.magnitude + 0.5 * (linear * s).abs();
         let sensitivity = (row.score - linear).abs() + growth * (row.score.abs() + linear.abs());
         ([], [magnitude, sensitivity * moved])
     }
