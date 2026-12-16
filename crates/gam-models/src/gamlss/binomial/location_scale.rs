@@ -741,6 +741,48 @@ impl BinomialLocationScaleFamily {
         Self::joint_matrix(x_t, x_ls, &[tt, tl, ll]).map(Some)
     }
 
+    fn motion_channels<'a>(
+        x_t: &'a Array2<f64>,
+        x_ls: &'a Array2<f64>,
+    ) -> design_motion::Channels<'a, 2> {
+        let pt = x_t.ncols();
+        design_motion::Channels {
+            designs: [x_t, x_ls],
+            ranges: [0..pt, pt..pt + x_ls.ncols()],
+        }
+    }
+
+    /// The rows of `binomial_ls_row` at the current predictors. Only `fourth`
+    /// pays for the fourth derivative of the loss.
+    fn motion_rows(
+        &self,
+        block_states: &[ParameterBlockState],
+        fourth: bool,
+    ) -> Result<impl Fn(usize) -> Result<BinomialLsRow, String> + Sync + '_, String> {
+        let core = binomial_location_scale_core(
+            &self.y,
+            &self.weights,
+            &block_states[Self::BLOCK_T].eta,
+            &block_states[Self::BLOCK_LOG_SIGMA].eta,
+            None,
+            &self.link_kind,
+        )?;
+        Ok(move |i: usize| {
+            Ok(BinomialLsRow {
+                q0: core.q0[i],
+                inv_sigma: core.sigma[i].recip(),
+                loss: core.loss_derivatives(
+                    i,
+                    self.y[i],
+                    self.weights[i],
+                    core.q0[i],
+                    &self.link_kind,
+                    fourth,
+                )?,
+            })
+        })
+    }
+
     pub(crate) fn exact_newton_joint_psi_terms_from_designs(
         &self,
         block_states: &[ParameterBlockState],
@@ -758,102 +800,6 @@ impl BinomialLocationScaleFamily {
                 derivative_blocks.len()
             ) }.into());
         }
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n || eta_ls.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-
-        // Joint fixed-beta psi terms for the coupled 2-block probit model.
-        //
-        // We work over the flattened coefficient vector beta = [beta_t; beta_ls]
-        // and one realized spatial coordinate psi_a. The exact profiled/Laplace
-        // outer calculus needs the family-side explicit objects
-        //
-        //   V_psi^explicit,  g_psi^explicit,  H_psi^explicit,
-        //
-        // all in this flattened coefficient space. These are likelihood-only
-        // objects:
-        //
-        //   D_psi, D_{beta psi}, D_{beta beta psi}
-        //
-        // Generic exact-joint code adds the realized penalty motion
-        //
-        //   0.5 beta^T S_psi beta,  S_psi beta,  S_psi
-        //
-        // when forming V_i, g_i, H_i. Keeping the family hook likelihood-only
-        // is what makes the unified S(theta) outer calculus correct for both
-        // psi-moving designs and psi-moving penalties.
-        //
-        // Model:
-        //   eta_t  = X_t beta_t,
-        //   eta_ls = X_ls beta_ls,
-        //   r      = exp(-eta_ls),
-        //   q      = -eta_t .* r.
-        //
-        // A single realized psi_a may move either block design, so define the
-        // fixed-beta predictor drifts
-        //
-        //   z_t  = X_{t,psi}  beta_t   (zero if psi_a is not a threshold psi)
-        //   z_ls = X_{ls,psi} beta_ls  (zero if psi_a is not a log-sigma psi).
-        //
-        // Then the explicit q-drift is
-        //
-        //   q_psi = -r .* z_t - q .* z_ls.
-        //
-        // Every rowwise object below is a surface of the one declared row
-        // program `binomial_ls_row`, evaluated with the row's q-space
-        // loss derivatives `a = dF/dq, b = d²F/dq², c = d³F/dq³`:
-        //
-        //   r = (r_t, r_ls)          = the score channel,
-        //   h = (h_tt, h_tl, h_ll)   = the Hessian channel,
-        //   d_psi r = h · z,           z = (z_t, z_ls),
-        //   d_psi h = the third contraction along z.
-        //
-        // Hence the exact joint score derivative is
-        //
-        //   g_psi
-        //   = [ X_{t,psi}^T r_t  + X_t^T d_psi r_t,
-        //       X_{ls,psi}^T r_ls + X_ls^T d_psi r_ls ],
-        //
-        // the exact envelope term is
-        //
-        //   V_psi^explicit = r_t^T z_t + r_ls^T z_ls,
-        //
-        // and the full joint explicit Hessian drift is
-        //
-        //   H_tt,psi
-        //   = X_{t,psi}^T diag(h_tt) X_t
-        //     + X_t^T diag(h_tt) X_{t,psi}
-        //     + X_t^T diag(d_psi h_tt) X_t,
-        //
-        //   H_tl,psi
-        //   = X_{t,psi}^T diag(h_tl) X_ls
-        //     + X_t^T diag(h_tl) X_{ls,psi}
-        //     + X_t^T diag(d_psi h_tl) X_ls,
-        //
-        //   H_ll,psi
-        //   = X_{ls,psi}^T diag(h_ll) X_ls
-        //     + X_ls^T diag(h_ll) X_{ls,psi}
-        //     + X_ls^T diag(d_psi h_ll) X_ls.
-        //
-        // Even when only one block moves explicitly, the resulting score and
-        // Hessian objects are joint because q couples eta_t and eta_ls.
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
         let Some(dir_a) = self.exact_newton_joint_psi_direction(
             block_states,
             derivative_blocks,
@@ -865,178 +811,13 @@ impl BinomialLocationScaleFamily {
         else {
             return Ok(None);
         };
-        let (z_t, z_ls) = (&dir_a.z_primary_psi, &dir_a.z_ls_psi);
-
-        // Per-row scalars assembled in parallel. The probit/inverse-link
-        // derivatives are O(n) at large scale and are called O(K) times per
-        // outer REML gradient (K = number of psi coords), so a parallel pass is
-        // worthwhile here.
-        struct PsiTermsRow {
-            pub(crate) r_t: f64,
-            pub(crate) r_ls: f64,
-            pub(crate) dr_t: f64,
-            pub(crate) dr_ls: f64,
-            pub(crate) h_tt: f64,
-            pub(crate) h_tl: f64,
-            pub(crate) h_ll: f64,
-            pub(crate) dh_tt: f64,
-            pub(crate) dh_tl: f64,
-            pub(crate) dh_ll: f64,
-            pub(crate) obj: f64,
-        }
-        let y_p = self.y.as_slice().expect("y must be contiguous");
-        let w_p = self.weights.as_slice().expect("weights must be contiguous");
-        let q0_p = core.q0.as_slice().expect("q0 must be contiguous");
-        let sigma_p = core.sigma.as_slice().expect("sigma must be contiguous");
-        let mu_p = core.mu.as_slice().expect("mu must be contiguous");
-        let dmu_p = core.dmu_dq.as_slice().expect("dmu_dq must be contiguous");
-        let d2mu_p = core
-            .d2mu_dq2
-            .as_slice()
-            .expect("d2mu_dq2 must be contiguous");
-        let d3mu_p = core
-            .d3mu_dq3
-            .as_slice()
-            .expect("d3mu_dq3 must be contiguous");
-        let z_t_p = z_t.as_slice().expect("z_t must be contiguous");
-        let z_ls_p = z_ls.as_slice().expect("z_ls must be contiguous");
-        let link_kind_p = &self.link_kind;
-        let rows: Vec<PsiTermsRow> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let q = q0_p[i];
-                let inv_sigma = sigma_p[i].recip();
-                let (a, b, c) = binomial_neglog_q_derivatives_dispatch(
-                    y_p[i],
-                    w_p[i],
-                    q,
-                    mu_p[i],
-                    dmu_p[i],
-                    d2mu_p[i],
-                    d3mu_p[i],
-                    link_kind_p,
-                );
-                let z = [z_t_p[i], z_ls_p[i]];
-                let (_, score, hessian, []) =
-                    binomial_ls_row_order2(q, inv_sigma, 0.0, a, b);
-                let drift = binomial_ls_row_third_contracted(
-                    q,
-                    inv_sigma,
-                    a,
-                    b,
-                    c,
-                    &z,
-                );
-                PsiTermsRow {
-                    r_t: score[0],
-                    r_ls: score[1],
-                    dr_t: hessian[0][0] * z[0] + hessian[0][1] * z[1],
-                    dr_ls: hessian[1][0] * z[0] + hessian[1][1] * z[1],
-                    h_tt: hessian[0][0],
-                    h_tl: hessian[0][1],
-                    h_ll: hessian[1][1],
-                    dh_tt: drift[0][0],
-                    dh_tl: drift[0][1],
-                    dh_ll: drift[1][1],
-                    obj: score[0] * z[0] + score[1] * z[1],
-                }
-            })
-            .collect();
-        let mut r_t = Array1::<f64>::zeros(n);
-        let mut r_ls = Array1::<f64>::zeros(n);
-        let mut dr_t = Array1::<f64>::zeros(n);
-        let mut dr_ls = Array1::<f64>::zeros(n);
-        let mut h_tt = Array1::<f64>::zeros(n);
-        let mut h_tl = Array1::<f64>::zeros(n);
-        let mut h_ll = Array1::<f64>::zeros(n);
-        let mut dh_tt = Array1::<f64>::zeros(n);
-        let mut dh_tl = Array1::<f64>::zeros(n);
-        let mut dh_ll = Array1::<f64>::zeros(n);
-        let mut objective_psi = 0.0_f64;
-        for (i, row) in rows.into_iter().enumerate() {
-            r_t[i] = row.r_t;
-            r_ls[i] = row.r_ls;
-            dr_t[i] = row.dr_t;
-            dr_ls[i] = row.dr_ls;
-            h_tt[i] = row.h_tt;
-            h_tl[i] = row.h_tl;
-            h_ll[i] = row.h_ll;
-            dh_tt[i] = row.dh_tt;
-            dh_tl[i] = row.dh_tl;
-            dh_ll[i] = row.dh_ll;
-            objective_psi += row.obj;
-        }
-
-        let hessian_psi_operator = build_two_block_custom_family_joint_psi_operator_from_actions(
-            dir_a.x_primary_psi.cloned_first_action(),
-            dir_a.x_ls_psi.cloned_first_action(),
-            0..pt,
-            pt..pt + pls,
-            x_t,
-            x_ls,
-            &h_tt,
-            &h_tl,
-            &h_ll,
-            &dh_tt,
-            &dh_tl,
-            &dh_ll,
-        )?;
-        let x_t_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_ls_map = dir_a.x_ls_psi.as_linear_map_ref();
-        let score_t = x_t_map.transpose_mul(r_t.view()) + fast_atv(x_t, &dr_t);
-        let score_ls = x_ls_map.transpose_mul(r_ls.view()) + fast_atv(x_ls, &dr_ls);
-        let mut score_psi = Array1::<f64>::zeros(total);
-        score_psi.slice_mut(s![0..pt]).assign(&score_t);
-        score_psi.slice_mut(s![pt..pt + pls]).assign(&score_ls);
-        let hessian_psi = if hessian_psi_operator.is_some() {
-            Array2::zeros((0, 0))
-        } else {
-            let h_tt_block = weighted_crossprod_psi_maps(
-                x_t_map,
-                h_tt.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-            ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                h_tt.view(),
-                x_t_map,
-            ).map_err(|error| error.to_string())? + &xt_diag_x_dense(x_t, &dh_tt)?;
-            let h_tl_block = weighted_crossprod_psi_maps(
-                x_t_map,
-                h_tl.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                h_tl.view(),
-                x_ls_map,
-            ).map_err(|error| error.to_string())? + &xt_diag_y_dense(x_t, &dh_tl, x_ls)?;
-            let h_ll_block = weighted_crossprod_psi_maps(
-                x_ls_map,
-                h_ll.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-                h_ll.view(),
-                x_ls_map,
-            ).map_err(|error| error.to_string())? + &xt_diag_x_dense(x_ls, &dh_ll)?;
-
-            let mut hessian_psi = Array2::<f64>::zeros((total, total));
-            hessian_psi.slice_mut(s![0..pt, 0..pt]).assign(&h_tt_block);
-            hessian_psi
-                .slice_mut(s![0..pt, pt..pt + pls])
-                .assign(&h_tl_block);
-            hessian_psi
-                .slice_mut(s![pt..pt + pls, pt..pt + pls])
-                .assign(&h_ll_block);
-            mirror_upper_to_lower(&mut hessian_psi);
-            hessian_psi
-        };
-
-        Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator,
-        }))
+        design_motion::first_order(
+            &Self::motion_channels(x_t, x_ls),
+            dir_a.motion(),
+            None,
+            self.motion_rows(block_states, false)?,
+        )
+        .map(Some)
     }
 
     pub(crate) fn exact_newton_joint_psisecond_order_terms_from_designs(
@@ -1099,455 +880,14 @@ impl BinomialLocationScaleFamily {
             x_t,
             x_ls,
         )?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
+        design_motion::second_order(
+            &Self::motion_channels(x_t, x_ls),
+            dir_i.motion(),
+            dir_j.motion(),
+            second_drifts.motion(x_t, x_ls),
             None,
-            &self.link_kind,
-        )?;
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        let x_t_i_map = dir_i.x_primary_psi.as_linear_map_ref();
-        let x_t_j_map = dir_j.x_primary_psi.as_linear_map_ref();
-        let x_ls_i_map = dir_i.x_ls_psi.as_linear_map_ref();
-        let x_ls_j_map = dir_j.x_ls_psi.as_linear_map_ref();
-        let x_t_ab_map = second_psi_linear_map(
-            second_drifts.x_primary_ab_action.as_ref(),
-            second_drifts.x_primary_ab.as_ref(),
-            n,
-            pt,
-        );
-        let x_ls_ab_map = second_psi_linear_map(
-            second_drifts.x_ls_ab_action.as_ref(),
-            second_drifts.x_ls_ab.as_ref(),
-            n,
-            pls,
-        );
-
-        // Exact fixed-beta psi/psi terms for the coupled non-wiggle probit
-        // family.
-        //
-        // For two realized spatial coordinates psi_a, psi_b define
-        //
-        //   z_t,a  = X_{t,a} beta_t,    z_ls,a  = X_{ls,a} beta_ls,
-        //   z_t,b  = X_{t,b} beta_t,    z_ls,b  = X_{ls,b} beta_ls,
-        //   z_t,ab = X_{t,ab} beta_t,   z_ls,ab = X_{ls,ab} beta_ls.
-        //
-        // On the smooth interior branch, with r = exp(-eta_ls) and q = -eta_t r,
-        //
-        //   q_a  = -r z_t,a - q z_ls,a,
-        //   q_b  = -r z_t,b - q z_ls,b,
-        //   q_ab = -r z_t,ab
-        //          + r(z_t,a z_ls,b + z_t,b z_ls,a)
-        //          + q(z_ls,a z_ls,b - z_ls,ab).
-        //
-        // For scalar row loss derivatives
-        //
-        //   a = dF/dq,  b = d²F/dq²,  c = d³F/dq³,  d = d⁴F/dq⁴,
-        //
-        // the exact fixed-beta psi/psi objects are
-        //
-        //   V_ab = sum [ a q_ab + b q_a q_b ],
-        //
-        //   g_ab = [ X_{t,ab}^T r_t + X_{t,a}^T d_b r_t + X_{t,b}^T d_a r_t + X_t^T d_ab r_t,
-        //            X_{ls,ab}^T r_ls + X_{ls,a}^T d_b r_ls + X_{ls,b}^T d_a r_ls + X_ls^T d_ab r_ls ],
-        //
-        // where every rowwise object is a surface of the one declared row
-        // program `binomial_ls_row`, with `z_a = (z_t,a, z_ls,a)` and
-        // likewise `z_b`, `z_ab`:
-        //
-        //   r = (r_t, r_ls)  = the score channel,
-        //   d_a r            = h · z_a,
-        //   d_ab r           = h · z_ab + T3[z_a] · z_b,
-        //   a q_ab + b q_a q_b = r · z_ab + z_a · h · z_b.
-        //
-        // The exact Hessian psi/psi drift comes from the second derivatives of
-        // the joint Hessian coefficients. In the notation of the unified outer
-        // calculus, these rowwise coefficient drifts are precisely the
-        // likelihood-side pieces of
-        //
-        //   D_{beta beta psi_a psi_b},
-        //
-        // before the generic assembler adds any realized-penalty contribution
-        //
-        //   S_ab = partial_{psi_a psi_b} S(theta).
-        //
-        // So this helper returns likelihood-only
-        //
-        //   D_ab, D_{beta ab}, D_{beta beta ab},
-        //
-        // and the unified exact assembler in custom_family.rs forms
-        //
-        //   V_ab = D_ab + 0.5 beta^T S_ab beta,
-        //   g_ab = D_{beta ab} + S_ab beta,
-        //   H_ab = D_{beta beta ab} + S_ab.
-        //
-        // Once H_ab is known, the outer assembler combines it with the joint
-        // mode responses beta_a, beta_b, beta_ab and the contractions
-        //
-        //   T_a[beta_b], T_b[beta_a], D_beta H[beta_ab], D_beta^2 H[beta_a, beta_b]
-        //
-        // to form
-        //
-        //   ddot H_ab
-        //   = H_ab + T_a[beta_b] + T_b[beta_a]
-        //     + D_beta H[beta_ab] + D_beta^2 H[beta_a, beta_b].
-        //
-        // That is why this helper computes only the fixed-beta psi/psi object:
-        // the total profiled/Laplace Hessian drift is assembled generically in
-        // custom_family.rs after the joint solves.
-        //
-        // Concretely, the rowwise coefficients below are the program's Hessian
-        // channel `h = (h_tt, h_tl, h_ll)`, its third contractions
-        // `d_a h = T3[z_a]`, and
-        //
-        //   d_ab h = T4[z_a, z_b] + T3[z_ab].
-        //
-        // Differentiating X^T diag(h) X twice then gives the explicit joint
-        // psi/psi Hessian blocks.
-        let mut r_t = Array1::<f64>::zeros(n);
-        let mut r_ls = Array1::<f64>::zeros(n);
-        let mut dr_t_i = Array1::<f64>::zeros(n);
-        let mut dr_t_j = Array1::<f64>::zeros(n);
-        let mut dr_ls_i = Array1::<f64>::zeros(n);
-        let mut dr_ls_j = Array1::<f64>::zeros(n);
-        let mut d2r_t = Array1::<f64>::zeros(n);
-        let mut d2r_ls = Array1::<f64>::zeros(n);
-        let mut h_tt = Array1::<f64>::zeros(n);
-        let mut h_tl = Array1::<f64>::zeros(n);
-        let mut h_ll = Array1::<f64>::zeros(n);
-        let mut dh_tt_i = Array1::<f64>::zeros(n);
-        let mut dh_tt_j = Array1::<f64>::zeros(n);
-        let mut dh_tl_i = Array1::<f64>::zeros(n);
-        let mut dh_tl_j = Array1::<f64>::zeros(n);
-        let mut dh_ll_i = Array1::<f64>::zeros(n);
-        let mut dh_ll_j = Array1::<f64>::zeros(n);
-        let mut d2h_tt = Array1::<f64>::zeros(n);
-        let mut d2h_tl = Array1::<f64>::zeros(n);
-        let mut d2h_ll = Array1::<f64>::zeros(n);
-        let mut objective_psi_psi = 0.0;
-        struct PsiSecondRow {
-            pub(crate) r_t: f64,
-            pub(crate) r_ls: f64,
-            pub(crate) dr_t_i: f64,
-            pub(crate) dr_t_j: f64,
-            pub(crate) dr_ls_i: f64,
-            pub(crate) dr_ls_j: f64,
-            pub(crate) d2r_t: f64,
-            pub(crate) d2r_ls: f64,
-            pub(crate) h_tt: f64,
-            pub(crate) h_tl: f64,
-            pub(crate) h_ll: f64,
-            pub(crate) dh_tt_i: f64,
-            pub(crate) dh_tt_j: f64,
-            pub(crate) dh_tl_i: f64,
-            pub(crate) dh_tl_j: f64,
-            pub(crate) dh_ll_i: f64,
-            pub(crate) dh_ll_j: f64,
-            pub(crate) d2h_tt: f64,
-            pub(crate) d2h_tl: f64,
-            pub(crate) d2h_ll: f64,
-            pub(crate) objective: f64,
-        }
-        let y_p = self.y.as_slice().expect("y must be contiguous");
-        let w_p = self.weights.as_slice().expect("weights must be contiguous");
-        let q_p = core.q0.as_slice().expect("q0 must be contiguous");
-        let sigma_p = core.sigma.as_slice().expect("sigma must be contiguous");
-        let mu_p = core.mu.as_slice().expect("mu must be contiguous");
-        let dmu_p = core.dmu_dq.as_slice().expect("dmu_dq must be contiguous");
-        let d2mu_p = core
-            .d2mu_dq2
-            .as_slice()
-            .expect("d2mu_dq2 must be contiguous");
-        let d3mu_p = core
-            .d3mu_dq3
-            .as_slice()
-            .expect("d3mu_dq3 must be contiguous");
-        let z_t_i = dir_i
-            .z_primary_psi
-            .as_slice()
-            .expect("z_t_psi_i must be contiguous");
-        let z_t_j = dir_j
-            .z_primary_psi
-            .as_slice()
-            .expect("z_t_psi_j must be contiguous");
-        let z_ls_i = dir_i
-            .z_ls_psi
-            .as_slice()
-            .expect("z_ls_psi_i must be contiguous");
-        let z_ls_j = dir_j
-            .z_ls_psi
-            .as_slice()
-            .expect("z_ls_psi_j must be contiguous");
-        let z_t_ab = second_drifts
-            .z_primary_ab
-            .as_slice()
-            .expect("z_t_ab must be contiguous");
-        let z_ls_ab = second_drifts
-            .z_ls_ab
-            .as_slice()
-            .expect("z_ls_ab must be contiguous");
-        let link_kind_p = &self.link_kind;
-        let rows: Result<Vec<PsiSecondRow>, String> = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let q = q_p[row];
-                let inv_sigma = sigma_p[row].recip();
-                let (a, b, c) = binomial_neglog_q_derivatives_dispatch(
-                    y_p[row],
-                    w_p[row],
-                    q,
-                    mu_p[row],
-                    dmu_p[row],
-                    d2mu_p[row],
-                    d3mu_p[row],
-                    link_kind_p,
-                );
-                let d = binomial_neglog_q_fourth_derivative_dispatch(
-                    y_p[row],
-                    w_p[row],
-                    q,
-                    mu_p[row],
-                    dmu_p[row],
-                    d2mu_p[row],
-                    d3mu_p[row],
-                    link_kind_p,
-                )?;
-                let z_i = [z_t_i[row], z_ls_i[row]];
-                let z_j = [z_t_j[row], z_ls_j[row]];
-                let z_ab = [z_t_ab[row], z_ls_ab[row]];
-                let (_, score, hessian, []) =
-                    binomial_ls_row_order2(q, inv_sigma, 0.0, a, b);
-                let drift_i = binomial_ls_row_third_contracted(
-                    q,
-                    inv_sigma,
-                    a,
-                    b,
-                    c,
-                    &z_i,
-                );
-                let drift_j = binomial_ls_row_third_contracted(
-                    q,
-                    inv_sigma,
-                    a,
-                    b,
-                    c,
-                    &z_j,
-                );
-                let drift_ab = binomial_ls_row_third_contracted(
-                    q,
-                    inv_sigma,
-                    a,
-                    b,
-                    c,
-                    &z_ab,
-                );
-                let drift_ij = binomial_ls_row_fourth_contracted(
-                    q,
-                    inv_sigma,
-                    a,
-                    b,
-                    c,
-                    d,
-                    &z_i,
-                    &z_j,
-                );
-                let apply = |matrix: &[[f64; 2]; 2], vector: &[f64; 2]| {
-                    [
-                        matrix[0][0] * vector[0] + matrix[0][1] * vector[1],
-                        matrix[1][0] * vector[0] + matrix[1][1] * vector[1],
-                    ]
-                };
-                let dr_i = apply(&hessian, &z_i);
-                let dr_j = apply(&hessian, &z_j);
-                let dr_ab = apply(&hessian, &z_ab);
-                let drift_i_along_j = apply(&drift_i, &z_j);
-                Ok(PsiSecondRow {
-                    r_t: score[0],
-                    r_ls: score[1],
-                    dr_t_i: dr_i[0],
-                    dr_t_j: dr_j[0],
-                    dr_ls_i: dr_i[1],
-                    dr_ls_j: dr_j[1],
-                    d2r_t: dr_ab[0] + drift_i_along_j[0],
-                    d2r_ls: dr_ab[1] + drift_i_along_j[1],
-                    h_tt: hessian[0][0],
-                    h_tl: hessian[0][1],
-                    h_ll: hessian[1][1],
-                    dh_tt_i: drift_i[0][0],
-                    dh_tt_j: drift_j[0][0],
-                    dh_tl_i: drift_i[0][1],
-                    dh_tl_j: drift_j[0][1],
-                    dh_ll_i: drift_i[1][1],
-                    dh_ll_j: drift_j[1][1],
-                    d2h_tt: drift_ij[0][0] + drift_ab[0][0],
-                    d2h_tl: drift_ij[0][1] + drift_ab[0][1],
-                    d2h_ll: drift_ij[1][1] + drift_ab[1][1],
-                    objective: score[0] * z_ab[0]
-                        + score[1] * z_ab[1]
-                        + z_i[0] * dr_j[0]
-                        + z_i[1] * dr_j[1],
-                })
-            })
-            .collect();
-        for (row, vals) in rows?.into_iter().enumerate() {
-            r_t[row] = vals.r_t;
-            r_ls[row] = vals.r_ls;
-            dr_t_i[row] = vals.dr_t_i;
-            dr_t_j[row] = vals.dr_t_j;
-            dr_ls_i[row] = vals.dr_ls_i;
-            dr_ls_j[row] = vals.dr_ls_j;
-            d2r_t[row] = vals.d2r_t;
-            d2r_ls[row] = vals.d2r_ls;
-            h_tt[row] = vals.h_tt;
-            h_tl[row] = vals.h_tl;
-            h_ll[row] = vals.h_ll;
-            dh_tt_i[row] = vals.dh_tt_i;
-            dh_tt_j[row] = vals.dh_tt_j;
-            dh_tl_i[row] = vals.dh_tl_i;
-            dh_tl_j[row] = vals.dh_tl_j;
-            dh_ll_i[row] = vals.dh_ll_i;
-            dh_ll_j[row] = vals.dh_ll_j;
-            d2h_tt[row] = vals.d2h_tt;
-            d2h_tl[row] = vals.d2h_tl;
-            d2h_ll[row] = vals.d2h_ll;
-            objective_psi_psi += vals.objective;
-        }
-        let mut score_psi_psi = Array1::<f64>::zeros(total);
-        score_psi_psi.slice_mut(s![0..pt]).assign(
-            &(x_t_ab_map.transpose_mul(r_t.view())
-                + x_t_i_map.transpose_mul(dr_t_j.view())
-                + x_t_j_map.transpose_mul(dr_t_i.view())
-                + fast_atv(x_t, &d2r_t)),
-        );
-        score_psi_psi.slice_mut(s![pt..pt + pls]).assign(
-            &(x_ls_ab_map.transpose_mul(r_ls.view())
-                + x_ls_i_map.transpose_mul(dr_ls_j.view())
-                + x_ls_j_map.transpose_mul(dr_ls_i.view())
-                + fast_atv(x_ls, &d2r_ls)),
-        );
-
-        let h_tt_block = weighted_crossprod_psi_maps(
-            x_t_ab_map,
-            h_tt.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(x_t_i_map, h_tt.view(), x_t_j_map).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(x_t_j_map, h_tt.view(), x_t_i_map).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                x_t_i_map,
-                dh_tt_j.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                x_t_j_map,
-                dh_tt_i.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                dh_tt_i.view(),
-                x_t_j_map,
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                dh_tt_j.view(),
-                x_t_i_map,
-            ).map_err(|error| error.to_string())?
-            + &xt_diag_x_dense(x_t, &d2h_tt)?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                h_tt.view(),
-                x_t_ab_map,
-            ).map_err(|error| error.to_string())?;
-        let h_tl_block = weighted_crossprod_psi_maps(
-            x_t_ab_map,
-            h_tl.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(x_t_i_map, h_tl.view(), x_ls_j_map).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(x_t_j_map, h_tl.view(), x_ls_i_map).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                x_t_i_map,
-                dh_tl_j.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                x_t_j_map,
-                dh_tl_i.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                dh_tl_i.view(),
-                x_ls_j_map,
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                dh_tl_j.view(),
-                x_ls_i_map,
-            ).map_err(|error| error.to_string())?
-            + &xt_diag_y_dense(x_t, &d2h_tl, x_ls)?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_t),
-                h_tl.view(),
-                x_ls_ab_map,
-            ).map_err(|error| error.to_string())?;
-        let h_ll_block = weighted_crossprod_psi_maps(
-            x_ls_ab_map,
-            h_ll.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(x_ls_i_map, h_ll.view(), x_ls_j_map).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(x_ls_j_map, h_ll.view(), x_ls_i_map).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                x_ls_i_map,
-                dh_ll_j.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                x_ls_j_map,
-                dh_ll_i.view(),
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-                dh_ll_i.view(),
-                x_ls_j_map,
-            ).map_err(|error| error.to_string())?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-                dh_ll_j.view(),
-                x_ls_i_map,
-            ).map_err(|error| error.to_string())?
-            + &xt_diag_x_dense(x_ls, &d2h_ll)?
-            + &weighted_crossprod_psi_maps(
-                CustomFamilyPsiLinearMapRef::Dense(x_ls),
-                h_ll.view(),
-                x_ls_ab_map,
-            ).map_err(|error| error.to_string())?;
-
-        let mut hessian_psi_psi = Array2::<f64>::zeros((total, total));
-        hessian_psi_psi
-            .slice_mut(s![0..pt, 0..pt])
-            .assign(&h_tt_block);
-        hessian_psi_psi
-            .slice_mut(s![0..pt, pt..pt + pls])
-            .assign(&h_tl_block);
-        hessian_psi_psi
-            .slice_mut(s![pt..pt + pls, pt..pt + pls])
-            .assign(&h_ll_block);
-        mirror_upper_to_lower(&mut hessian_psi_psi);
-
-        Ok(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi,
-            score_psi_psi,
-            hessian_psi_psi,
-            hessian_psi_psi_operator: None,
-        })
+            self.motion_rows(block_states, true)?,
+        )
     }
 
     pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_parts(
@@ -1558,152 +898,13 @@ impl BinomialLocationScaleFamily {
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
+        design_motion::hessian_drift(
+            &Self::motion_channels(x_t, x_ls),
+            dir_a.motion(),
+            d_beta_flat,
             None,
-            &self.link_kind,
-        )?;
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleFamily joint psi hessian directional derivative length mismatch: got {}, expected {}",
-                d_beta_flat.len(),
-                total
-            ) }.into());
-        }
-        let xi_t = fast_av(x_t, &d_beta_flat.slice(s![0..pt]));
-        let xi_ls = fast_av(x_ls, &d_beta_flat.slice(s![pt..pt + pls]));
-        let x_t_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_ls_map = dir_a.x_ls_psi.as_linear_map_ref();
-
-        // Mixed contraction T_a[u] = D_beta H_{psi_a}[u].
-        //
-        // In the non-wiggle family the realized design derivatives X_{psi_a}
-        // are fixed with respect to beta, so differentiating the explicit
-        // Hessian drift H_{psi_a} only moves the rowwise coefficient arrays.
-        // This helper therefore returns exactly the likelihood-side mixed drift
-        // required by the unified outer Hessian formula
-        //
-        //   ddot H_{ij}
-        //   = H_{ij}
-        //     + T_i[beta_j]
-        //     + T_j[beta_i]
-        //     + D_beta H[beta_ij]
-        //     + D_beta^2 H[beta_i, beta_j].
-        //
-        // For i = psi_a, the generic assembler supplies beta_j and any
-        // realized-penalty piece S_{psi_a} itself; this family hook contributes
-        // only the exact likelihood-side T_a[beta_j].
-        //
-        // The directional derivatives of the first-order Hessian-drift
-        // coefficients are surfaces of the one declared row program
-        // `binomial_ls_row`: its third contraction along `u`'s
-        // predictor perturbation `xi = (X_t u_t, X_ls u_ls)` moves `h`, and its
-        // fourth contraction along `(xi, z_a)` moves `d_a h`, where
-        // `z_a = (z_t,a, z_ls,a)` is psi_a's realized predictor drift at fixed
-        // beta. Since X_t, X_ls, X_{t,psi_a}, X_{ls,psi_a} are all
-        // beta-independent here, the full matrix contraction is obtained by
-        // replacing the row coefficient arrays in H_{psi_a} by their
-        // directional derivatives.
-        let mut dh_tt_u = Array1::<f64>::zeros(n);
-        let mut dh_tl_u = Array1::<f64>::zeros(n);
-        let mut dh_ll_u = Array1::<f64>::zeros(n);
-        let mut h_tt_u = Array1::<f64>::zeros(n);
-        let mut h_tl_u = Array1::<f64>::zeros(n);
-        let mut h_ll_u = Array1::<f64>::zeros(n);
-        for row in 0..n {
-            let q = core.q0[row];
-            let inv_sigma = core.sigma[row].recip();
-            let (a, b, c) = binomial_neglog_q_derivatives_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            );
-            let d = binomial_neglog_q_fourth_derivative_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            )?;
-            let xi = [xi_t[row], xi_ls[row]];
-            let z_a = [dir_a.z_primary_psi[row], dir_a.z_ls_psi[row]];
-            let hessian_u = binomial_ls_row_third_contracted(
-                q,
-                inv_sigma,
-                a,
-                b,
-                c,
-                &xi,
-            );
-            let drift_u = binomial_ls_row_fourth_contracted(
-                q,
-                inv_sigma,
-                a,
-                b,
-                c,
-                d,
-                &xi,
-                &z_a,
-            );
-            h_tt_u[row] = hessian_u[0][0];
-            h_tl_u[row] = hessian_u[0][1];
-            h_ll_u[row] = hessian_u[1][1];
-            dh_tt_u[row] = drift_u[0][0];
-            dh_tl_u[row] = drift_u[0][1];
-            dh_ll_u[row] = drift_u[1][1];
-        }
-
-        let tt_block = weighted_crossprod_psi_maps(
-            x_t_map,
-            h_tt_u.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-            h_tt_u.view(),
-            x_t_map,
-        ).map_err(|error| error.to_string())? + &xt_diag_x_dense(x_t, &dh_tt_u)?;
-        let tl_block = weighted_crossprod_psi_maps(
-            x_t_map,
-            h_tl_u.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-            h_tl_u.view(),
-            x_ls_map,
-        ).map_err(|error| error.to_string())? + &xt_diag_y_dense(x_t, &dh_tl_u, x_ls)?;
-        let ll_block = weighted_crossprod_psi_maps(
-            x_ls_map,
-            h_ll_u.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            h_ll_u.view(),
-            x_ls_map,
-        ).map_err(|error| error.to_string())? + &xt_diag_x_dense(x_ls, &dh_ll_u)?;
-        let mut out = Array2::<f64>::zeros((total, total));
-        out.slice_mut(s![0..pt, 0..pt]).assign(&tt_block);
-        out.slice_mut(s![0..pt, pt..pt + pls]).assign(&tl_block);
-        out.slice_mut(s![pt..pt + pls, pt..pt + pls])
-            .assign(&ll_block);
-        mirror_upper_to_lower(&mut out);
-        Ok(out)
+            self.motion_rows(block_states, true)?,
+        )
     }
 }
 

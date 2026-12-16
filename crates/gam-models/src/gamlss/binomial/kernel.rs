@@ -16,6 +16,35 @@ pub(crate) struct BinomialLocationScaleCore {
     pub(crate) log_likelihood: f64,
 }
 
+impl BinomialLocationScaleCore {
+    /// Derivatives one to four of row `i`'s loss in the index, at index `q`.
+    /// The fourth is zero unless `fourth` asks for it.
+    pub(crate) fn loss_derivatives(
+        &self,
+        i: usize,
+        y: f64,
+        weight: f64,
+        q: f64,
+        link_kind: &InverseLink,
+        fourth: bool,
+    ) -> Result<[f64; 4], String> {
+        let (mu, d1, d2, d3) = (
+            self.mu[i],
+            self.dmu_dq[i],
+            self.d2mu_dq2[i],
+            self.d3mu_dq3[i],
+        );
+        let (m1, m2, m3) =
+            binomial_neglog_q_derivatives_dispatch(y, weight, q, mu, d1, d2, d3, link_kind);
+        let m4 = if fourth {
+            binomial_neglog_q_fourth_derivative_dispatch(y, weight, q, mu, d1, d2, d3, link_kind)?
+        } else {
+            0.0
+        };
+        Ok([m1, m2, m3, m4])
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct NonWiggleQDerivs {
     pub(crate) q_t: f64,
@@ -761,6 +790,32 @@ pub(crate) fn binomial_ls_row_fourth_contracted(
     )
 }
 
+/// One row of the family with the loss derivatives `[ℓ₁, ℓ₂, ℓ₃, ℓ₄]` in `q`.
+pub(crate) struct BinomialLsRow {
+    pub(crate) q0: f64,
+    pub(crate) inv_sigma: f64,
+    pub(crate) loss: [f64; 4],
+}
+
+impl design_motion::ChannelRow<2> for BinomialLsRow {
+    fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
+        let [m1, m2, _, _] = self.loss;
+        let (_, gradient, hessian, []) =
+            binomial_ls_row_order2(self.q0, self.inv_sigma, 0.0, m1, m2);
+        (gradient, hessian)
+    }
+
+    fn third(&self, z: &[f64; 2]) -> [[f64; 2]; 2] {
+        let [m1, m2, m3, _] = self.loss;
+        binomial_ls_row_third_contracted(self.q0, self.inv_sigma, m1, m2, m3, z)
+    }
+
+    fn fourth(&self, z: &[f64; 2], w: &[f64; 2]) -> [[f64; 2]; 2] {
+        let [m1, m2, m3, m4] = self.loss;
+        binomial_ls_row_fourth_contracted(self.q0, self.inv_sigma, m1, m2, m3, m4, z, w)
+    }
+}
+
 /// Score `∂(−ℓ)/∂(η_t, η_ls)` of one row: the gradient channel of the
 /// `binomial_ls_row` order-2 surface at the row's expansion point.
 #[inline]
@@ -884,26 +939,8 @@ pub(crate) fn binomial_location_scalesecond_directional_coefficients(
         .zip(coeff_ll.par_iter_mut())
         .enumerate()
         .try_for_each(|(i, ((c_tt, c_tl), c_ll))| -> Result<(), String> {
-            let (m1, m2, m3) = binomial_neglog_q_derivatives_dispatch(
-                y[i],
-                weights[i],
-                core.q0[i],
-                core.mu[i],
-                core.dmu_dq[i],
-                core.d2mu_dq2[i],
-                core.d3mu_dq3[i],
-                link_kind,
-            );
-            let m4 = binomial_neglog_q_fourth_derivative_dispatch(
-                y[i],
-                weights[i],
-                core.q0[i],
-                core.mu[i],
-                core.dmu_dq[i],
-                core.d2mu_dq2[i],
-                core.d3mu_dq3[i],
-                link_kind,
-            )?;
+            let [m1, m2, m3, m4] =
+                core.loss_derivatives(i, y[i], weights[i], core.q0[i], link_kind, true)?;
             let fourth = binomial_ls_row_fourth_contracted(
                 core.q0[i],
                 core.sigma[i].recip(),

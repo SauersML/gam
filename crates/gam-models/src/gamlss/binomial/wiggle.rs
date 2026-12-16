@@ -271,30 +271,14 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
     #[inline]
     fn objective_stack(&self, row: usize, derivative_order: usize) -> Result<[f64; 5], String> {
         let q = self.core().q0[row] + self.etaw[row];
-        let (m1, m2, m3) = binomial_neglog_q_derivatives_dispatch(
+        let [m1, m2, m3, m4] = self.core().loss_derivatives(
+            row,
             self.family.y[row],
             self.family.weights[row],
             q,
-            self.core().mu[row],
-            self.core().dmu_dq[row],
-            self.core().d2mu_dq2[row],
-            self.core().d3mu_dq3[row],
             &self.family.link_kind,
-        );
-        let m4 = if derivative_order >= 4 {
-            binomial_neglog_q_fourth_derivative_dispatch(
-                self.family.y[row],
-                self.family.weights[row],
-                q,
-                self.core().mu[row],
-                self.core().dmu_dq[row],
-                self.core().d2mu_dq2[row],
-                self.core().d3mu_dq3[row],
-                &self.family.link_kind,
-            )?
-        } else {
-            0.0
-        };
+            derivative_order >= 4,
+        )?;
         Ok([0.0, m1, m2, m3, m4])
     }
 

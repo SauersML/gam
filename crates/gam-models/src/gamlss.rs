@@ -143,6 +143,8 @@ use validation::{
     validateweights,
 };
 
+mod design_motion;
+
 mod weighted_design_products;
 use weighted_design_products::{
     mirror_upper_to_lower, scaled_outer_add, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
