@@ -3209,12 +3209,6 @@ impl GlmLikelihoodSpec {
 
 
     #[inline]
-    pub fn resolved_gaussian_log_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
-        self.resolved_scale()?.gaussian_log_phi()
-    }
-
-
-    #[inline]
     pub fn link_function(&self) -> LinkFunction {
         self.spec.link_function()
     }
