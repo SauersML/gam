@@ -64,10 +64,13 @@ fn a_thin_plate_spline_gets_a_slope_penalty_for_each_covariate() {
             let penalties = &scaled.design.smooth.terms[0].active_penalties;
             let has = |source| penalties.iter().any(|penalty| penalty.info.source == source);
             assert!(has(PenaltySource::Primary), "{family}: no bending energy");
+            assert!(has(PenaltySource::OperatorMass), "{family}: no penalty on the values");
             assert!((0..2).all(|axis| has(PenaltySource::OperatorRelevance { axis })), "{family}");
             assert!(!has(PenaltySource::OperatorTension), "{family}: a slope is counted twice");
 
             let plain = fit_standard("y ~ tps(x, z)", &data, &config(family));
+            let basis = &plain.resolvedspec.smooth_terms[0].basis;
+            assert!(matches!(basis, SmoothBasisSpec::ThinPlate { .. }), "{family}: {basis:?}");
             for (error, fit) in errors.iter_mut().zip([&scaled, &plain]) {
                 let values = eta_at(fit, 3, &[(0, &at[0]), (1, &at[1])]);
                 let squares = values

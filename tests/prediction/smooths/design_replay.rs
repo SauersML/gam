@@ -43,7 +43,7 @@ fn saved_terms_rebuild_the_design_of_the_fit() {
         ("gaussian", "y ~ s(x, bs='ps', k=10)"),
         ("gaussian", "y ~ s(x, bs='cr', k=10)"),
         ("gaussian", "y ~ s(x, bs='cyclic', k=10)"),
-        ("gaussian", "y ~ s(x, bs='ds', k=10)"),
+        ("gaussian", "y ~ s(x, bs='duchon', k=10)"),
         ("gaussian", "y ~ matern(x)"),
         ("gaussian", "y ~ duchon(x)"),
         ("gaussian", "y ~ te(x, z, k=5)"),

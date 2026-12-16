@@ -55,13 +55,14 @@ fn uniformity(values: &[f64]) -> (f64, f64) {
     (distance, (2.0 * (1..=100).map(term).sum::<f64>()).clamp(0.0, 1.0))
 }
 
-/// Hold the rejection rate at each level to `errors` Monte-Carlo standard errors
-/// and the whole sample to a Kolmogorov–Smirnov test at `level`.
-fn assert_uniform(what: &str, p_values: &[f64], errors: f64, level: f64) {
+/// Hold the rejection rate at each level to three Monte-Carlo standard errors, which
+/// an exact test leaves in 0.3 % of all samples, and the whole sample to a
+/// Kolmogorov–Smirnov test at `level`.
+fn assert_uniform(what: &str, p_values: &[f64], level: f64) {
     let mut failures = Vec::new();
     for alpha in ALPHAS {
         let rate = rejection_rate(p_values, alpha);
-        let band = errors * standard_error(alpha, p_values.len());
+        let band = 3.0 * standard_error(alpha, p_values.len());
         if (rate - alpha).abs() > band {
             failures.push(format!("rejects {rate:.4} at level {alpha}, allowed ± {band:.4}"));
         }
@@ -149,7 +150,7 @@ fn assert_null_smooth_is_uniform(family: &str, index: u64, draw: fn(f64, &mut St
     // A refused fit has no p-value. Many of them would leave a selected sample.
     assert!(20 * refused.len() as u64 <= FITS, "{family}: {} refused, {refused:?}", refused.len());
     let p_values: Vec<f64> = p_values.into_iter().flatten().collect();
-    assert_uniform(family, &p_values, 3.0, 0.001);
+    assert_uniform(family, &p_values, 0.001);
 }
 
 #[test]
@@ -279,8 +280,8 @@ impl GroupCase {
     }
 
     fn assert_uniform(&self) {
-        let p_values = replicate(200, |rep| self.p_value(rep, 0.0));
-        assert_uniform(self.family, &p_values, 2.0, 0.01);
+        let p_values = replicate(600, |rep| self.p_value(rep, 0.0));
+        assert_uniform(self.family, &p_values, 0.001);
     }
 }
 
@@ -360,8 +361,8 @@ impl LinearCase {
     }
 
     fn assert_uniform(&self) {
-        let p_values = replicate(200, |rep| self.p_value(rep, 0.0));
-        assert_uniform(self.family, &p_values, 2.0, 0.01);
+        let p_values = replicate(600, |rep| self.p_value(rep, 0.0));
+        assert_uniform(self.family, &p_values, 0.001);
     }
 }
 
@@ -514,9 +515,9 @@ fn multinomial_p_values(
 }
 
 fn assert_uniform_in_both_tails(what: &str, p_values: &[f64]) {
-    assert_uniform(what, p_values, 3.0, 0.01);
+    assert_uniform(what, p_values, 0.01);
     let flipped: Vec<f64> = p_values.iter().map(|p| 1.0 - p).collect();
-    assert_uniform(&format!("{what}, upper tail"), &flipped, 3.0, 0.01);
+    assert_uniform(&format!("{what}, upper tail"), &flipped, 0.01);
 }
 
 #[test]

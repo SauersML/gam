@@ -38,7 +38,7 @@ fn circle_smooths_recover_the_truth() {
     let pulse: Truth = |t| (-((t[0] - PI) / 0.15).powi(2)).exp();
     let cases: [(&str, Truth); 13] = [
         ("y ~ s(t, periodic=true, period=2*pi)", WAVE),
-        ("y ~ s(t, periodic=true, period=2*pi, k=11, degree=1)", WAVE),
+        ("y ~ s(t, periodic=true, period=2*pi, k=21, degree=1)", WAVE),
         ("y ~ s(t, periodic=true, period=2*pi, k=12, degree=2)", WAVE),
         ("y ~ s(t, periodic=true, period=2*pi, k=13, degree=3)", WAVE),
         ("y ~ s(t, periodic=true, period=2*pi, k=14, degree=4)", WAVE),
@@ -63,9 +63,9 @@ fn circle_smooths_recover_the_truth() {
 #[test]
 fn cylinder_and_torus_smooths_recover_the_truth() {
     let cases: [(&str, Truth); 6] = [
-        ("y ~ te(t, h, period=[2*pi, None], k=5)", TUBE),
-        ("y ~ te(t, h, period=[2*pi, None], origin=[0, None], k=5)", TUBE),
-        ("y ~ s(t, h, periodic=[0], period=[2*pi, None], k=6)", TUBE),
+        ("y ~ te(t, h, period=[2*pi, None], k=8)", TUBE),
+        ("y ~ te(t, h, period=[2*pi, None], origin=[0, None], k=8)", TUBE),
+        ("y ~ s(t, h, periodic=[0], period=[2*pi, None], k=8)", TUBE),
         ("y ~ te(t, h, periodic=[0], period=[2*pi, None], k=6)", |p| p[0].cos() * p[1]),
         ("y ~ te(t, h, periodic=[0], period=[2*pi, None], k=6)", |p| p[0].cos()),
         ("y ~ te(t, h, periodic=[0], period=[2*pi, None], k=6)", |p| 0.5 + 0.4 * p[1]),
@@ -113,7 +113,12 @@ fn circle_smooths_wrap_at_their_period() {
             eta_at(&fit, 2, &[(0, &t)])
         };
         let first = at(0.0);
-        assert!(first.iter().all(|value| value.abs() < 10.0), "{term}: {first:?}");
+        // Without data in a part of the period, the values are only bounded.
+        let limit = if share < 1.0 { 10.0 } else { 0.2 };
+        for (u, value) in grid(9).iter().zip(&first) {
+            let gap = (value - WAVE(&[TAU * u])).abs();
+            assert!(gap < limit, "{term}: {value} at {u} of the period, off by {gap}");
+        }
         for turns in [-2.0, -1.0, 1.0, 2.0] {
             for (value, other) in first.iter().zip(at(turns)) {
                 let gap = (value - other).abs();
@@ -191,8 +196,9 @@ fn cylinder_smooths_recover_a_probability_and_a_rate() {
     let [t, h] = [0, 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
     let mut rng = TestRng::new(1263);
     // Six functions around the cylinder; four would not see the second harmonic.
+    // A constant probability would miss by 0.07, and a constant rate by 2.
     let chance: Truth =
-        |p| logistic(0.55 * p[0].cos() - 0.25 * (2.0 * p[0]).sin() + 0.3 * p[1]);
+        |p| logistic(1.65 * p[0].cos() - 0.75 * (2.0 * p[0]).sin() + 0.9 * p[1]);
     let rate: Truth = |p| (1.5 + 0.4 * p[0].cos() + 0.2 * p[1]).exp();
     let outcomes: Vec<f64> =
         rows.iter().map(|row| f64::from(rng.unit() < chance(row))).collect();

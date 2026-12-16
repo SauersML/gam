@@ -52,7 +52,6 @@ fn sparse_30_points_sin2_recovers_oscillations() {
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
         ("smooth", "s(x)"),
-        ("s_default", "s(x)"),
     ];
 
     let mut violations = Vec::<String>::new();

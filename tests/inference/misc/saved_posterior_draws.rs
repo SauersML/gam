@@ -8,7 +8,7 @@ use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView2, Axis, s};
 
 fn saved(formula: &str, data: &EncodedDataset) -> FittedModel {
     let payload = fit_formula_to_payload(formula.to_string(), data, &FitConfig::default());
@@ -43,7 +43,11 @@ fn draws_do_not_depend_on_the_rows_passed_in() {
     let data = dataset(&[("x1", &x1), ("x2", &x2), ("y", &y)]);
     let model = saved("y ~ x1 + x2", &data);
     let all = draws(&model, &data, data.values.view());
-    assert!(all.std_axis(ndarray::Axis(0), 1.0).iter().all(|&sd| sd > 0.0));
+    let fit = model.fit_result.as_ref().expect("a saved fit");
+    let expected = fit.beta_standard_errors().expect("standard errors");
+    for (sd, expected) in all.std_axis(Axis(0), 1.0).iter().zip(&expected) {
+        assert!((sd / expected - 1.0).abs() < 0.2, "the draws spread {sd}, not {expected}");
+    }
     let few = draws(&model, &data, data.values.slice(s![..6, ..]));
     assert!(all == few, "six rows give other draws than all rows");
 }
@@ -71,6 +75,10 @@ fn draws_respect_coefficient_bounds() {
         let slopes = draws(&model, &data, data.values.view()).column(1).to_owned();
         let outside = slopes.iter().filter(|&&d| d < low - 1e-8 || d > high + 1e-8).count();
         assert_eq!(outside, 0, "{formula}: draws outside the bounds, of {}", slopes.len());
+        // The coefficient is the mean of the posterior inside the bounds.
+        let mean = slopes.sum() / slopes.len() as f64;
+        let ratio = (mean - low) / (reported - low);
+        assert!((ratio - 1.0).abs() < 0.25, "{formula}: the draws have the mean {mean}");
     }
 }
 
