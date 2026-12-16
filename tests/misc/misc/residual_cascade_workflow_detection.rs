@@ -134,6 +134,15 @@ fn non_gaussian_family_fails_structural_predicate() {
     );
 }
 
+/// A chosen basis size is part of the model, and the cascade cannot honour it.
+#[test]
+fn explicit_centers_fail_structural_predicate() {
+    let data = sample_2d(400);
+    assert!(
+        structural_signature("y ~ duchon(x1, x2, centers=50)", &data, &gaussian_config()).is_none()
+    );
+}
+
 #[test]
 fn one_dimensional_smooth_fails_structural_predicate() {
     // d=1 is the spline-scan's domain, not the cascade's (d ∈ {2,3}).

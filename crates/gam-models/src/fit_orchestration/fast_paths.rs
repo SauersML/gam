@@ -210,35 +210,13 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
     Some(SplineScanInputs { x, y, w, order })
 }
 
-/// Derived dense-kernel cliff: the cascade auto-route fires once the dense
-/// radial design the smooth would otherwise build no longer fits the basis
-/// layer's declared materialization budget, so the dense `O(n·K² + K³)` kernel
-/// solve cannot be formed at the resolution the data asks for and the
-/// streaming cascade's `O(n·polylog)` is the only path left. Derived from the
-/// dense sizing rule and a stated budget, NOT a magic `n` constant or a user
-/// flag.
-///
-/// It used to read `default_num_centers(n, d) >= 2000`, i.e. "the center count
-/// has SATURATED at its cap". That cap was one of the seven hand-set constants
-/// #3149 removed, and the rule that replaced it is a resolution RATE with no
-/// saturation point at all — so a saturation test against it is a branch that
-/// can never fire. The fact the cliff always meant is a materialization one:
-/// the dense route holds an `n x K` design of `f64`, and past
-/// [`gam_terms::basis::SPATIAL_CENTER_CENTER_MAX_BYTES`] it cannot hold it.
-/// At `d = 3` that crossover is `n ≈ 1.9e5`, against `n ≈ 5.1e5` under the
-/// deleted cap.
+/// Whether the `n x K` design of an automatically sized radial smooth is past
+/// the basis layer's memory budget, so that the dense fit cannot hold it.
 fn past_dense_kernel_cliff(n: usize, d: usize) -> bool {
-    let centers = gam_terms::basis::default_num_centers(n, d);
-    dense_radial_design_bytes(n, centers) > gam_terms::basis::SPATIAL_CENTER_CENTER_MAX_BYTES
-}
-
-/// Bytes the dense radial route holds for its `n x centers` `f64` design, the
-/// object [`past_dense_kernel_cliff`] prices. Saturating, so a width that
-/// overflows `usize` reads as "does not fit" rather than wrapping to a small
-/// number and reporting that it does.
-fn dense_radial_design_bytes(n: usize, centers: usize) -> usize {
-    n.saturating_mul(centers)
-        .saturating_mul(std::mem::size_of::<f64>())
+    let bytes = n
+        .saturating_mul(gam_terms::basis::default_num_centers(n, d))
+        .saturating_mul(std::mem::size_of::<f64>());
+    bytes > gam_terms::basis::SPATIAL_CENTER_CENTER_MAX_BYTES
 }
 
 /// Map a Duchon/Matérn smoothness order onto the cascade's Sobolev order,
@@ -252,18 +230,6 @@ fn cascade_sobolev_order(requested: f64, d: usize) -> f64 {
     requested.clamp(lo + eps, hi)
 }
 
-/// Whether a radial spec asks for geometry the cascade cannot represent. The
-/// cascade fits in open Euclidean coordinates under one unit per-axis metric,
-/// so a wrapped axis (`period=[…]`) or learned per-axis length scales
-/// (`scale_dims=true`, `FitConfig::scale_dimensions`) would be silently
-/// dropped. Such a term stays on the dense radial path, which honours both.
-fn radial_geometry_leaves_cascade_metric(
-    periodic: Option<&[Option<f64>]>,
-    aniso_log_scales: Option<&[f64]>,
-) -> bool {
-    periodic.is_some_and(|axes| axes.iter().any(Option::is_some)) || aniso_log_scales.is_some()
-}
-
 /// Structural signature of a residual-cascade-eligible request: the scattered
 /// radial smooth's coordinate columns and the Sobolev order it requests
 /// (before the Wendland native-window clamp). Produced by
@@ -274,70 +240,55 @@ pub struct ResidualCascadeSignature {
     pub requested_sobolev_order: f64,
 }
 
-/// Pure structural predicate for the O(n log n) multiresolution
-/// residual-cascade fast path (issue #1032): every eligibility guard of
-/// [`residual_cascade_fast_path`] EXCEPT the dense-kernel size gate. It returns
-/// `Some` only when ALL of the following hold:
-/// - family is Gaussian + identity link (the scattered low-d smooth the
-///   cascade solves);
-/// - none of the exotic-link / constraint / Firth / coefficient-group /
-///   hyperprior machinery is engaged;
-/// - the model is exactly one smooth term — no linear terms, no random
-///   effects, no by-variables;
-/// - that smooth is a scattered radial spatial smooth (`Duchon` or `Matern`)
-///   over `d ∈ {2, 3}` coordinates with no shape constraint, no periodic axis
-///   and no per-axis anisotropy (the cascade's open unit metric represents
-///   neither);
-/// - the offset is identically zero, every weight is finite and positive, and
-///   every coordinate and response value is finite.
+/// Every eligibility rule of [`residual_cascade_fast_path`] except its size gate:
+/// one Gaussian Duchon or Matérn smooth of two or three coordinates that asks for
+/// nothing the cascade would drop. The cascade fits in open coordinates under a
+/// unit metric at its own resolution, so a periodic axis, per-axis length scales
+/// and a chosen `centers=` all stay on the dense path.
 ///
-/// Kept separate from the size gate so each structural guard is observable on
-/// its own at small `n` (issue #3550): below the cliff the full fast path is
-/// `None` for every input, which would mask a mis-firing structural guard.
+/// Separate from the size gate so that each rule can be tested at small `n`
+/// (#3550).
 pub fn residual_cascade_structural_signature(
     request: &StandardFitRequest<'_>,
 ) -> Option<ResidualCascadeSignature> {
     let term = lone_gaussian_smooth(request)?;
-    // Only scattered radial spatial smooths (Duchon / Matérn) over 2–3 axes.
-    // The Duchon spectral power `p + s` and the Matérn order set the requested
-    // Sobolev smoothness; both clamp into the Wendland native window.
-    let (feature_cols, requested_s) = match &term.basis {
+    let (feature_cols, requested_s, centers, periodic, aniso) = match &term.basis {
         gam_terms::smooth::SmoothBasisSpec::Duchon {
             feature_cols, spec, ..
         } => {
-            // Pure-Duchon native order is `p + s` (kernel exponent 2(p+s)−d);
-            // the multilevel frame targets the same continuum smoothness. `p`
-            // is the polynomial nullspace degree, `s` the spectral power.
-            if radial_geometry_leaves_cascade_metric(
-                spec.periodic.as_deref(),
-                spec.aniso_log_scales.as_deref(),
-            ) {
-                return None;
-            }
+            // The native order is `p + s`: the polynomial nullspace degree plus the
+            // spectral power (kernel exponent `2(p+s) − d`).
             let p = match spec.nullspace_order {
                 gam_terms::basis::DuchonNullspaceOrder::Zero => 0.0,
                 gam_terms::basis::DuchonNullspaceOrder::Linear => 1.0,
                 gam_terms::basis::DuchonNullspaceOrder::Degree(k) => k as f64,
             };
-            (feature_cols, spec.power + p)
+            (
+                feature_cols,
+                spec.power + p,
+                &spec.center_strategy,
+                spec.periodic.as_deref(),
+                spec.aniso_log_scales.as_deref(),
+            )
         }
         gam_terms::smooth::SmoothBasisSpec::Matern {
             feature_cols, spec, ..
-        } => {
-            if radial_geometry_leaves_cascade_metric(
-                spec.periodic.as_deref(),
-                spec.aniso_log_scales.as_deref(),
-            ) {
-                return None;
-            }
-            // Matérn smoothness ν sets native Sobolev order ν + d/2; the cascade
-            // frame represents up to (d+3)/2, so the fast path's clamp applies
-            // the ceiling. (d is known just below from feature_cols.)
-            let nu = spec.nu.half_integer_value();
-            (feature_cols, nu + feature_cols.len() as f64 / 2.0)
-        }
+        } => (
+            // Smoothness ν has native order `ν + d/2`.
+            feature_cols,
+            spec.nu.half_integer_value() + feature_cols.len() as f64 / 2.0,
+            &spec.center_strategy,
+            spec.periodic.as_deref(),
+            spec.aniso_log_scales.as_deref(),
+        ),
         _ => return None,
     };
+    if !gam_terms::basis::center_strategy_is_auto(centers)
+        || periodic.is_some_and(|axes| axes.iter().any(Option::is_some))
+        || aniso.is_some()
+    {
+        return None;
+    }
     let d = feature_cols.len();
     if !(2..=3).contains(&d) {
         return None;
@@ -353,29 +304,13 @@ pub fn residual_cascade_structural_signature(
     })
 }
 
-/// Detection seam for the O(n log n) multiresolution residual-cascade fast path
-/// (issue #1032).
+/// The inputs of the O(n log n) multiresolution residual cascade (#1032) when it
+/// fits this request, else `None`.
 ///
-/// This mirrors [`spline_scan_fast_path`] in shape but carries one CRITICAL
-/// difference dictated by the issue: the cascade is **not** the same posterior
-/// as the Duchon/Matérn term it stands in for (a different finite basis — the
-/// multilevel Wendland frame, not the reduced-rank radial kernel). So unlike
-/// the 1-D scan, which silently swaps an identical posterior, this path must
-/// only fire as an explicit alternative estimator on the structural signature
-/// the issue names, never as a transparent replacement. It returns `Some` only
-/// when the request carries the structural signature
-/// ([`residual_cascade_structural_signature`]) AND `n` is past the derived
-/// dense-kernel cliff (`past_dense_kernel_cliff`) — below it the dense radial
-/// path is both exact-posterior and cheap, so there is no reason to change
-/// estimators.
-///
-/// The returned [`ResidualCascadeInputs`] carry a unit per-axis metric, which
-/// is the spec's own radial distance because the structural signature refuses
-/// periodic and anisotropic specs; the quasi-uniformity guard inside
-/// [`gam_solve::residual_cascade::fit_residual_cascade`] (issue caveat 2)
-/// is the no-regression gate that refuses the selected route when a
-/// near-degenerate metric would break the BPX iteration bound. That refusal is
-/// propagated; it never silently changes the estimator.
+/// The cascade is a different estimator from the radial smooth the formula names,
+/// with a multilevel Wendland frame for a basis. It stands in only where the dense
+/// design cannot be held, and the fit says so. A refusal by the cascade itself is
+/// the fit's error.
 pub fn residual_cascade_fast_path(
     request: &StandardFitRequest<'_>,
 ) -> Option<ResidualCascadeInputs> {

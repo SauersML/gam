@@ -313,6 +313,12 @@ fn fit_standard(
             .map_err(spline_scan_failure);
         }
         if let Some(inputs) = cascade {
+            notes.advise(format!(
+                "fitted by the multiresolution residual cascade, a different basis from the \
+                 radial smooth in the formula: the dense design of {} rows does not fit the \
+                 memory budget. Set centers= to fit the radial smooth",
+                inputs.y.len()
+            ));
             let coords: Vec<&[f64]> = inputs.coords.iter().map(Vec::as_slice).collect();
             return gam_solve::residual_cascade::fit_residual_cascade(
                 &coords,
