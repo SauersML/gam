@@ -1,8 +1,8 @@
 //! #2610: the row curvature at a wide frailty scale, against integrals that do not cancel.
 //!
 //! With `a = q + μ` a right-censored row reads `ln K₀(a, σ)`, `K₀ = E[g(a + σZ)]`,
-//! `g(u) = exp(−eᵘ)`. Formed from kernel ratios, its second derivative is a difference of two
-//! terms that agree to about `1/(120σ²)` of their size, and past `log σ ≈ 5.4` only noise is left.
+//! `g(u) = exp(−eᵘ)`. Formed from kernel ratios its derivatives are differences that lose about
+//! `σ` in relative accuracy with each order, up to `σ⁴` in the second derivative by `ln σ`.
 
 use super::*;
 
@@ -50,6 +50,7 @@ fn event_curvature(a: f64, sigma: f64) -> f64 {
 fn row_curvature_holds_at_wide_frailty_scales_2610() {
     const Q_ENTRY: f64 = -0.6;
     const Q_EXIT: f64 = 0.1;
+    const ACCURACY: f64 = 1e-10;
     let quadctx = QuadratureContext::new();
     let mut worst_kernel = 0.0_f64;
     let mut worst_subtraction = 0.0_f64;
@@ -123,12 +124,12 @@ fn row_curvature_holds_at_wide_frailty_scales_2610() {
         worst_subtraction = worst_subtraction.max(subtraction);
     }
     assert!(
-        worst_subtraction > 1.0,
-        "the sweep must reach the scales where the subtraction has no correct digit left; \
-         its worst relative error is {worst_subtraction:.1e}"
+        worst_subtraction > ACCURACY,
+        "the sweep must reach the scales where the kernel ratios are not accurate enough; \
+         their worst relative error is {worst_subtraction:.1e}"
     );
     assert!(
-        worst_kernel < 1e-8,
+        worst_kernel < ACCURACY,
         "#2610: a row curvature is off by {worst_kernel:.1e} of its size"
     );
 }

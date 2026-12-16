@@ -404,8 +404,7 @@ const LOG_SURVIVAL_PANEL_ORDER_NODES: f64 = 8.0;
 /// nodes there; the floor is the measured maximum of that regime.
 const LOG_SURVIVAL_PANEL_MIN_NODES: usize = 65;
 /// Node ceiling. `4.6·T + 70·√σ` reaches this at `σ ≈ 3.3e3`; beyond that the
-/// rule is capped and reports its own conditioning, which is what the
-/// derivative-tower gate reads.
+/// rule is capped.
 const LOG_SURVIVAL_PANEL_MAX_NODES: usize = 4097;
 /// Highest μ-derivative order the panel tower will produce.
 ///
@@ -413,28 +412,6 @@ const LOG_SURVIVAL_PANEL_MAX_NODES: usize = 4097;
 /// shipped consumer with room; the bound exists so the tower is a fixed-size
 /// array rather than a heap allocation on a per-row path.
 pub(crate) const LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER: usize = 8;
-/// Largest tolerated cancellation, as `ln(Σ|terms| / |Σ terms|)`, before the
-/// direct Hermite μ-derivative tower is refused.
-///
-/// The tower is a signed log-sum-exp, so its relative error is
-/// `≈ ε · Σ|terms|/|Σ terms|`; the quadrature therefore MEASURES its own
-/// conditioning and does not have to be gated on a proxy for it.
-///
-/// The value is the solve of `ε · e^cond = 1e-13`, i.e. `ln(1e-13/ε) = 6.1`:
-/// admit the tower exactly while it is at the working floor of everything
-/// around it, so switching bases can never LOSE accuracy relative to the rung
-/// basis it displaces. Verified on `μ ∈ [−20, 12] × σ ∈ [0.002, 60] ×
-/// `j ∈ [1, 4]` against a 60-digit reference: the achieved error tracks
-/// `ε·e^cond` as the model says (`≤ 1.1e-7` below 20, `≤ 1.8e-5` below 25), and
-/// every admitted row lands at `2.9e-11` or better — which is itself the f64
-/// ulp of the largest `ln|·|` on the grid, not a quadrature error.
-///
-/// This replaces a `σ ≥ 8` gate, which asked a chosen constant to stand in for
-/// exactly this quantity. The replacement is a strict superset of it: all 132
-/// grid rows with `σ ≥ 8` are admitted here, plus the moderate-σ / positive-μ
-/// region where the tower is equally well conditioned and the rung basis was
-/// being used only because `σ < 8`.
-const LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION: f64 = 6.1;
 
 impl QuadratureContext {
     pub fn new() -> Self {
@@ -1235,8 +1212,8 @@ const LOG_SURVIVAL_TOWER_PANEL_ORDER: usize = LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORD
 /// Two placements, each a pure function of `(branch, μ, σ)`: the value surface
 /// (`order = 0`) and the tower surface. See [`LOG_SURVIVAL_TOWER_PANEL_ORDER`].
 /// They agree about `S` itself wherever it matters, because the one consumer of
-/// the tower — `log_scaled_a_derivative_tower` — takes entry 0 from the value
-/// route verbatim rather than from the tower panel.
+/// the tower, `log_kernel_bundle`, takes entry 0 from the value route verbatim
+/// rather than from the tower panel.
 #[inline]
 fn log_survival_panel_placement_order(requested_order: usize) -> usize {
     if requested_order == 0 {
@@ -1285,25 +1262,25 @@ fn log_survival_panel(
     LogSurvivalPanel { z_lo, z_hi, nodes }
 }
 
-/// One entry of the log-space survival tower: `ln|·|`, its sign, and the
-/// cancellation the signed log-sum-exp actually suffered.
+/// One entry of the log-space survival tower: `ln|·|`, its sign, and the size of what was
+/// summed to get it.
 ///
-/// `log_cancellation = ln(Σ|terms| / |Σ terms|)` is not diagnostic decoration —
-/// it is the rule's own error bar. A signed log-sum-exp returns a result whose
-/// relative error is `≈ ε · Σ|terms|/|Σ terms|`, so a consumer that needs a
-/// certified derivative reads this instead of guessing a `σ` threshold.
+/// `log_size = ln Σ|terms|` is the entry's error bar: a signed log-sum-exp is off by about
+/// `ε · Σ|terms|`, however small the sum comes out. A consumer with a second route to the same
+/// quantity compares the two sizes instead of guessing a `σ` threshold.
 #[derive(Clone, Copy, Debug)]
 pub struct LogSurvivalSignedValue {
     pub log_abs: f64,
     pub sign: f64,
-    pub log_cancellation: f64,
+    pub log_size: f64,
 }
 
 impl LogSurvivalSignedValue {
+    /// An entry nothing was summed for: zero, with no bound on its error.
     const ZERO: Self = Self {
         log_abs: f64::NEG_INFINITY,
         sign: 0.0,
-        log_cancellation: f64::INFINITY,
+        log_size: f64::INFINITY,
     };
 }
 
@@ -1317,68 +1294,6 @@ pub struct LogSurvivalJet {
     /// Highest order actually filled in.
     pub order: usize,
     pub mode: IntegratedExpectationMode,
-}
-
-impl LogSurvivalJet {
-    /// The scaled μ-derivatives `σ^j ∂_μ^j S`, `j = 1..=order`, or `None` when
-    /// the quadrature's own measured cancellation says they are not accurate
-    /// enough to displace the rung (Touchard) basis.
-    ///
-    /// This asks the quadrature what cancellation it suffered rather than
-    /// asking `σ` to stand in for it. The two derivative bases are
-    /// complementary and both are needed: the direct tower is one integral per
-    /// order and degrades only where that integral cancels (small σ, where
-    /// `σ^j ∂_μ^j S` is genuinely `O(σ^j)` while the summands are `O(1)`); the
-    /// rung basis is an alternating combination of `K_k` and degrades where
-    /// THOSE cancel (large σ, #2610). Before #2714 the split was a `σ ≥ 8`
-    /// constant. It is now the measured conditioning of the thing admitted.
-    ///
-    /// All-or-nothing on purpose: a caller either gets the whole tower on one
-    /// surface or falls back to the rung basis, never a partial mix.
-    pub fn certified_scaled_mu_derivatives(
-        &self,
-        order: usize,
-    ) -> Option<&[LogSurvivalSignedValue]> {
-        let prefix = self.certified_prefix_order(order)?;
-        (prefix == order).then(|| &self.scaled_mu_derivatives[..=order])
-    }
-
-    /// The largest `r ≤ order` for which entries `0..=r` are ALL certified, or
-    /// `None` when even entry 0 is not (#2714).
-    ///
-    /// Certification is a prefix property — every entry is judged on its own
-    /// finiteness, sign and measured cancellation — so "the whole tower up to
-    /// `order`" and "the longest usable tower" are the same test read to two
-    /// different lengths, and asking for the longest is what makes the answer
-    /// independent of how much the caller asked for.
-    ///
-    /// That independence is the point. [`Self::certified_scaled_mu_derivatives`]
-    /// refuses the whole tower when the LAST rung fails, so a consumer that
-    /// needed rungs `0..=1` and asked for `0..=5` was denied a basis that is
-    /// perfectly well conditioned at the rungs it actually reads — and, worse,
-    /// two consumers reading the SAME term list at the same `(μ, σ)` could be
-    /// routed to different bases purely because one of them also wanted a
-    /// Hessian. Handing back the certified prefix moves that decision onto the
-    /// term list, where it belongs.
-    ///
-    /// It does not weaken the "never a partial mix" rule: a tower truncated at
-    /// `r` makes every term list needing a rung above `r` fall back WHOLE to the
-    /// rung basis (see `latent_kernel_evaluate_terms_in_a_basis`, which refuses
-    /// the list rather than the term). What is admitted is still one surface.
-    pub fn certified_prefix_order(&self, order: usize) -> Option<usize> {
-        let order = order.min(self.order);
-        let mut certified = None;
-        for (index, entry) in self.scaled_mu_derivatives[..=order].iter().enumerate() {
-            let usable = entry.log_abs.is_finite()
-                && (index == 0 || entry.sign != 0.0)
-                && entry.log_cancellation <= LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION;
-            if !usable {
-                break;
-            }
-            certified = Some(index);
-        }
-        certified
-    }
 }
 
 /// Streaming signed log-sum-exp that also accumulates `ln Σ|terms|`.
@@ -1417,13 +1332,13 @@ impl SignedLogAccumulator {
 
     #[inline]
     fn finish(self) -> LogSurvivalSignedValue {
-        if self.running_max == f64::NEG_INFINITY || self.signed_sum == 0.0 {
+        if self.running_max == f64::NEG_INFINITY {
             return LogSurvivalSignedValue::ZERO;
         }
         LogSurvivalSignedValue {
             log_abs: self.running_max + self.signed_sum.abs().ln(),
-            sign: self.signed_sum.signum(),
-            log_cancellation: (self.abs_sum / self.signed_sum.abs()).ln().max(0.0),
+            sign: if self.signed_sum == 0.0 { 0.0 } else { self.signed_sum.signum() },
+            log_size: self.running_max + self.abs_sum.ln(),
         }
     }
 }
@@ -1501,7 +1416,7 @@ pub fn log_survival_jet(
         scaled[0] = LogSurvivalSignedValue {
             log_abs: log_survival,
             sign: 1.0,
-            log_cancellation: 0.0,
+            log_size: log_survival,
         };
         return LogSurvivalJet {
             log_survival,
@@ -1548,19 +1463,19 @@ pub fn log_survival_jet(
     scaled[0] = LogSurvivalSignedValue {
         log_abs: log_survival,
         sign: 1.0,
-        log_cancellation: complement[0].log_cancellation,
+        log_size: log_survival,
     };
     // For j ≥ 1, ∂_μ^j S = −∂_μ^j (1−S) exactly, and the complement integrand
     // is the one that stays away from a constant in this regime, so it is the
-    // better-conditioned of the two. Take whichever reports less cancellation;
-    // both are the same quantity to their own accuracy.
+    // better-conditioned of the two. Take whichever summed less; both are the
+    // same quantity to their own accuracy.
     for j in 1..=order {
         let flipped = LogSurvivalSignedValue {
             log_abs: complement[j].log_abs,
             sign: -complement[j].sign,
-            log_cancellation: complement[j].log_cancellation,
+            log_size: complement[j].log_size,
         };
-        if flipped.sign != 0.0 && flipped.log_cancellation < scaled[j].log_cancellation {
+        if flipped.log_size < scaled[j].log_size {
             scaled[j] = flipped;
         }
     }
@@ -5817,10 +5732,13 @@ mod tests {
 mod log_survival_panel_2714_tests {
     use super::{
         LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LOG_SURVIVAL_PANEL_MAX_NODES,
-        LOG_SURVIVAL_PANEL_MIN_NODES, LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION, LogSurvivalBranch,
-        QuadratureContext, log_complement_peak_z, log_survival_jet, log_survival_panel,
-        log_survival_panel_edge,
+        LOG_SURVIVAL_PANEL_MIN_NODES, LogSurvivalBranch, QuadratureContext,
+        log_complement_peak_z, log_survival_jet, log_survival_panel, log_survival_panel_edge,
     };
+
+    /// `ln(Σ|terms| / |Σ terms|)` up to which an entry is at the working floor: the solve of
+    /// `ε · e^cancellation = 1e-13`.
+    const RESOLVED_LOG_CANCELLATION: f64 = 6.1;
 
     /// #2469: the log-survival root brackets stop at their own floating-point
     /// resolution, not after 200 steps.
@@ -6040,8 +5958,8 @@ mod log_survival_panel_2714_tests {
                     let got = jet.scaled_mu_derivatives[order];
                     let want = reference.scaled_mu_derivatives[order];
                     assert_eq!(
-                        (got.log_abs.to_bits(), got.sign.to_bits()),
-                        (want.log_abs.to_bits(), want.sign.to_bits()),
+                        (got.log_abs.to_bits(), got.sign.to_bits(), got.log_size.to_bits()),
+                        (want.log_abs.to_bits(), want.sign.to_bits(), want.log_size.to_bits()),
                         "#2714: sigma^{order} d^{order} S/d mu^{order} at (mu={mu}, \
                          sigma={sigma}) is {:.17e} (sign {}) when {requested} orders \
                          are requested and {:.17e} (sign {}) when \
@@ -6062,57 +5980,6 @@ mod log_survival_panel_2714_tests {
             "#2714: only {compared} tower entries were compared"
         );
         println!("[2714] tower order-independence: {compared} entries bit-identical");
-    }
-
-    /// #2714: certification is a PREFIX, so the basis a consumer is routed to
-    /// does not depend on how many rungs it asked for.
-    ///
-    /// The all-or-nothing form refused the whole tower when its last rung
-    /// cancelled, so a consumer needing rungs `0..=1` and asking for `0..=5` was
-    /// denied a basis that is well conditioned at every rung it reads. The
-    /// prefix form gives it exactly the rungs the quadrature vouches for.
-    #[test]
-    fn log_survival_tower_certification_is_a_prefix_2714() {
-        let ctx = QuadratureContext::new();
-        let mut saw_truncation = false;
-        for &(mu, sigma, ..) in LOG_SURVIVAL_TOWER_REFERENCE {
-            let jet = log_survival_jet(&ctx, mu, sigma, LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER);
-            let Some(prefix) = jet.certified_prefix_order(LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER)
-            else {
-                continue;
-            };
-            // Monotone in the request: asking for less can never certify less.
-            for requested in 0..=LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER {
-                assert_eq!(
-                    jet.certified_prefix_order(requested),
-                    Some(prefix.min(requested)),
-                    "#2714: the certified prefix at (mu={mu}, sigma={sigma}) is \
-                     {prefix} but reading it against a request of {requested} \
-                     disagrees — the prefix must be a property of the tower, \
-                     truncated by the request and not decided by it"
-                );
-                // And it agrees with the all-or-nothing reading exactly where
-                // that reading succeeds, so nothing that used to be admitted
-                // has been silently widened.
-                assert_eq!(
-                    jet.certified_scaled_mu_derivatives(requested).is_some(),
-                    requested <= prefix,
-                    "#2714: the whole-tower and prefix readings disagree at \
-                     (mu={mu}, sigma={sigma}, requested={requested})"
-                );
-            }
-            if prefix < LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER {
-                saw_truncation = true;
-            }
-        }
-        // The whole point is the rows where the prefix is SHORTER than the
-        // request; a table on which every tower certifies to the top says
-        // nothing about the change.
-        assert!(
-            saw_truncation,
-            "#2714: no reference row produced a truncated certified prefix, so \
-             this test did not exercise the behaviour it exists for"
-        );
     }
 
     /// `(mu, sigma, ln|σ^j ∂_μ^j S| for j = 0..=4, sign of each)` — 50-digit
@@ -6167,10 +6034,8 @@ mod log_survival_panel_2714_tests {
     /// log-σ curvature is built out of. A sign flip at order 3 would leave the
     /// FD gate green and turn every latent-survival Hessian upside down.
     ///
-    /// Certification is graded together with accuracy on purpose: the point of
-    /// [`LogSurvivalJet::certified_scaled_mu_derivatives`] is that admitted
-    /// entries are AT the working floor, so "admitted" and "accurate to 1e-13"
-    /// must be the same statement about the same rows.
+    /// A row is graded to `1e-13` where every entry's reported size says it is
+    /// resolved that far; the companion test grades the size itself on all rows.
     #[test]
     fn log_survival_tower_matches_a_high_precision_reference_2714() {
         let ctx = QuadratureContext::new();
@@ -6180,7 +6045,11 @@ mod log_survival_panel_2714_tests {
         let mut refused_rows = 0usize;
         for &(mu, sigma, expected_log, expected_sign) in LOG_SURVIVAL_TOWER_REFERENCE {
             let jet = log_survival_jet(&ctx, mu, sigma, 4);
-            let certified = jet.certified_scaled_mu_derivatives(4).is_some();
+            let certified = jet
+                .scaled_mu_derivatives
+                .iter()
+                .take(5)
+                .all(|entry| entry.log_size - entry.log_abs <= RESOLVED_LOG_CANCELLATION);
             if certified {
                 certified_rows += 1;
             } else {
@@ -6222,10 +6091,8 @@ mod log_survival_panel_2714_tests {
                      sigma={sigma}) is CERTIFIED by its own measured \
                      cancellation ({:.3} nats) and yet lands {error:.3e} from \
                      the reference against a bar of {bar:.3e}. Certification \
-                     means 'this entry is at the working floor'; if it is not, \
-                     the gate that replaced the sigma >= 8 constant is weaker \
-                     than the constant was.",
-                    entry.log_cancellation
+                     means 'this entry is at the working floor'.",
+                    entry.log_size - entry.log_abs
                 );
                 let relative = error / expected_log[order].abs().max(1.0);
                 if relative > worst_certified {
@@ -6252,16 +6119,13 @@ mod log_survival_panel_2714_tests {
     /// #2714: the cancellation the tower reports is an HONEST error bar, not a
     /// label.
     ///
-    /// `certified_scaled_mu_derivatives` replaced a `sigma >= 8` constant with
-    /// a measured quantity, and the whole argument for that replacement is one
+    /// The latent row kernel picks between this tower and the kernel rungs by
+    /// comparing summed sizes, and the whole argument for that choice is one
     /// error model: a signed log-sum-exp returns a result whose relative error
-    /// is `≈ ε · Σ|terms| / |Σ terms|`, i.e. `ε · e^cancellation`. The
-    /// admission bar `6.1` is the solve of `ε · e^cond = 1e-13` — so if the
-    /// model over-promises, the bar is calibrated against a fiction and the
-    /// refusal path is wrong in both directions at once.
+    /// is `≈ ε · Σ|terms| / |Σ terms|`, i.e. `ε · e^cancellation`.
     ///
-    /// This grades the model where it is checkable, INCLUDING at rows the gate
-    /// refuses (which the accuracy test above cannot assert on): the achieved
+    /// This grades the model where it is checkable, INCLUDING at rows the
+    /// accuracy test above does not assert on: the achieved
     /// error must sit under the predicted bar across the whole table, at every
     /// order, with a slack that covers the `√n` accumulation the single-`ε`
     /// model omits.
@@ -6288,14 +6152,15 @@ mod log_survival_panel_2714_tests {
             let jet = log_survival_jet(&ctx, mu, sigma, 4);
             for order in 0..=4 {
                 let entry = jet.scaled_mu_derivatives[order];
-                if !entry.log_cancellation.is_finite() {
+                let cancellation = entry.log_size - entry.log_abs;
+                if !cancellation.is_finite() {
                     continue;
                 }
                 observed_max_cancellation =
-                    observed_max_cancellation.max(entry.log_cancellation);
+                    observed_max_cancellation.max(cancellation);
                 let predicted = ERROR_MODEL_SLACK
                     * f64::EPSILON
-                    * entry.log_cancellation.exp().max(entry.log_abs.abs().max(1.0));
+                    * cancellation.exp().max(entry.log_abs.abs().max(1.0));
                 let error = (entry.log_abs - expected_log[order]).abs();
                 let ratio = error / predicted;
                 if ratio > worst_ratio {
@@ -6306,21 +6171,18 @@ mod log_survival_panel_2714_tests {
                     error <= predicted,
                     "#2714: the tower's own cancellation bar is not honest at \
                      (mu={mu}, sigma={sigma}, j={order}): it reports \
-                     {:.4} nats of cancellation, which the signed-log-sum-exp \
+                     {cancellation:.4} nats of cancellation, which the signed-log-sum-exp \
                      error model prices at {predicted:.3e}, and the achieved \
                      error against the high-precision reference is \
-                     {error:.3e}. The admission bar \
-                     LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION is derived FROM \
-                     that model, so a model that under-predicts makes the bar \
-                     meaningless.",
-                    entry.log_cancellation
+                     {error:.3e}. The latent row kernel chooses its basis by \
+                     that model.",
                 );
             }
         }
         assert!(
-            observed_max_cancellation > LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION,
+            observed_max_cancellation > RESOLVED_LOG_CANCELLATION,
             "#2714: no row of the reference reaches the admission bar \
-             ({LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION} nats), so this test \
+             ({RESOLVED_LOG_CANCELLATION} nats), so this test \
              never grades the model in the regime the bar exists for — worst \
              observed cancellation was {observed_max_cancellation:.3}"
         );

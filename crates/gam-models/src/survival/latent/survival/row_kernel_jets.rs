@@ -933,32 +933,49 @@ fn latent_kernel_evaluate_terms(
         });
     }
     let log_qdot = if needs_qdot { state.qdot.ln() } else { 0.0 };
-    if let Some(sum) = latent_kernel_evaluate_terms_in_a_basis(bundle, state, terms, log_qdot) {
-        return Ok(sum);
-    }
-    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
+    let mut rungs = LatentSignedTerms::new();
     for term in terms {
         if term.coeff == 0.0 {
             continue;
         }
-        log_mags.push(
-            term.coeff.abs().ln()
-                + term.q_exp as f64 * state.q
-                + term.tau_exp as f64 * state.log_sigma_factor
-                + term.qdot_power as f64 * log_qdot
-                + bundle.get(term.k),
-        );
-        signs.push(term.coeff.signum());
+        let log_abs = term.coeff.abs().ln()
+            + term.q_exp as f64 * state.q
+            + term.tau_exp as f64 * state.log_sigma_factor
+            + term.qdot_power as f64 * log_qdot
+            + bundle.get(term.k);
+        // `ln K_k` carries the prefix `kμ + k²σ²/2` and is rounded at its size.
+        let k = term.k as f64;
+        let prefix = k * (state.mu + 0.5 * k * state.sigma * state.sigma);
+        rungs.push(log_abs, term.coeff.signum(), log_abs + prefix.abs().ln_1p());
     }
-    if log_mags.is_empty() {
-        return Ok((f64::NEG_INFINITY, 0.0));
-    }
-    Ok(signed_log_sum_exp(&log_mags, &signs))
+    let sum = latent_kernel_terms_in_a_basis(bundle, state, terms, log_qdot)
+        .filter(|derivatives| derivatives.log_size < rungs.log_size)
+        .unwrap_or(rungs);
+    Ok(signed_log_sum_exp(&sum.log_abs, &sum.signs))
 }
 
-/// The same term list evaluated in the `∂_a^j K_0` basis, or `None` when that
-/// basis is unavailable for this bundle or this term list (#2610).
+/// The summands of one term list in one basis.
+struct LatentSignedTerms {
+    log_abs: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+    signs: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+    /// `ln` of the largest rounding error among the summands, in units of the machine epsilon.
+    log_size: f64,
+}
+
+impl LatentSignedTerms {
+    fn new() -> Self {
+        Self { log_abs: SmallVec::new(), signs: SmallVec::new(), log_size: f64::NEG_INFINITY }
+    }
+
+    fn push(&mut self, log_abs: f64, sign: f64, log_size: f64) {
+        self.log_abs.push(log_abs);
+        self.signs.push(sign);
+        self.log_size = self.log_size.max(log_size);
+    }
+}
+
+/// The same term list in the `∂_a^j K_0` basis, or `None` when that basis is
+/// unavailable for this bundle or this term list (#2610).
 ///
 /// The rung basis and this one are related by an exact integer change of basis,
 /// so this is not an approximation — it is the same sum with the cancellation
@@ -966,20 +983,25 @@ fn latent_kernel_evaluate_terms(
 /// repair. `∂_{log σ} K_0` reaches the rung basis as `σ²(−mK_1 + m²K_2)`, whose
 /// two summands agree to `~1/(120σ²)` of their own size; in this basis the
 /// identical quantity is `σ² ∂_a² K_0`, one entry, because the `∂_a` coefficient
-/// cancels ANALYTICALLY when like powers are collected. Past `log σ ≈ 5.4` that
-/// is the difference between a curvature and its roundoff.
+/// cancels ANALYTICALLY when like powers are collected.
+///
+/// At a small `σ` it is the other way round: `σ^j ∂_a^j K_0` is a sum of `O(1)`
+/// terms that comes out at `O(σ^j)`. So the caller compares what each basis sums.
+/// The size of an entry against its own value does not decide it: an entry that
+/// passes through zero has lost its digits, and still adds next to nothing to
+/// the sum.
 ///
 /// Requires `q_exp == k` on every term. That is not a restriction in practice:
 /// the differentiation rules shift `q_exp` and `k` in lockstep, and every base
 /// term the row expression builds starts on the diagonal, so the whole
 /// derivative tree stays there. A term off the diagonal routes to the rung
 /// basis rather than being handled approximately.
-fn latent_kernel_evaluate_terms_in_a_basis(
+fn latent_kernel_terms_in_a_basis(
     bundle: &LogLognormalKernelBundle,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     log_qdot: f64,
-) -> Option<(f64, f64)> {
+) -> Option<LatentSignedTerms> {
     let tower = bundle.log_scaled_a_derivatives.as_ref()?;
     let mut max_rung = 0usize;
     let mut max_tau_exp = 0usize;
@@ -1021,33 +1043,30 @@ fn latent_kernel_evaluate_terms_in_a_basis(
             }
         }
     }
-    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
+    let mut sum = LatentSignedTerms::new();
     for qdot_power in 0..=max_qdot_power {
         for tau_exp in 0..=max_tau_exp {
             for power in 0..=max_rung {
                 let coefficient =
                     coefficients[(qdot_power * tau_stride + tau_exp) * rung_stride + power];
-                let entry = tower[power];
-                if coefficient == 0.0 || entry.sign == 0.0 {
+                if coefficient == 0.0 {
                     continue;
                 }
+                let entry = tower[power];
                 // `tower` holds `σ^j ∂_a^j K_0`, so the stored `σ^j` is divided
                 // back out alongside the term's own `σ^{tau_exp}`.
-                log_mags.push(
-                    coefficient.abs().ln()
-                        + (tau_exp as f64 - power as f64) * state.log_sigma_factor
-                        + qdot_power as f64 * log_qdot
-                        + entry.log_abs,
+                let log_factor = coefficient.abs().ln()
+                    + (tau_exp as f64 - power as f64) * state.log_sigma_factor
+                    + qdot_power as f64 * log_qdot;
+                sum.push(
+                    log_factor + entry.log_abs,
+                    coefficient.signum() * entry.sign,
+                    log_factor + entry.log_size,
                 );
-                signs.push(coefficient.signum() * entry.sign);
             }
         }
     }
-    if log_mags.is_empty() {
-        return Some((f64::NEG_INFINITY, 0.0));
-    }
-    Some(signed_log_sum_exp(&log_mags, &signs))
+    Some(sum)
 }
 
 #[inline]
@@ -1553,10 +1572,9 @@ fn latent_certified_cumulants<const M: usize>(
 /// term list is constructed.
 ///
 /// Extracted so the value-only lift and the order-two lift cannot drift: the
-/// bundle's `max_k` decides which rungs exist AND (through
-/// `log_scaled_a_derivative_tower`) how long the `∂_a` tower is, so two lifts
-/// that computed it differently would evaluate the same base term list on
-/// different data (#2714).
+/// bundle's `max_k` decides which rungs exist and how long the `∂_a` tower is, so
+/// two lifts that computed it differently would evaluate the same base term list
+/// on different data (#2714).
 fn latent_kernel_sum_max_k<const K: usize>(
     base_terms: &[LatentKernelPrimaryTerm],
     primary_directions: &[LatentKernelPrimaryDirection; K],
