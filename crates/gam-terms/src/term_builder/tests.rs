@@ -778,6 +778,114 @@ fn weighted_rows_start_the_loop_where_their_replication_does() {
     assert_ne!(start(None, n), start(None, n / 2), "the two row counts start apart");
 }
 
+/// The growth loop compares a fit with one on the next level of its basis only if that contains
+/// the basis it has. Where it doesn't, the smooth keeps the small size it started with. Grids are
+/// the hard case, because many points are equally far from the centers chosen so far.
+#[test]
+fn every_default_basis_is_contained_in_its_next_level() {
+    use crate::smooth::{
+        adaptive_refinement_can_nest, adaptive_resolution_support, adaptive_resolution_width,
+        apply_adaptive_resolution, build_term_collection_design,
+        freeze_term_collection_from_design, realized_basis_nests, refined_adaptive_resolution,
+        starting_resolution,
+    };
+    type Points = Vec<(f64, f64)>;
+    let grid = |rows: usize, columns: usize| -> Points {
+        let at = |i: usize, of: usize| i as f64 / (of - 1) as f64;
+        (0..rows * columns).map(|i| (at(i / columns, rows), at(i % columns, columns))).collect()
+    };
+    // Multiples of two irrational numbers fill the square evenly.
+    let scattered: Points = (1..=500)
+        .map(|i| ((i as f64 * 0.754_877_666).fract(), (i as f64 * 0.569_840_291).fract()))
+        .collect();
+    let round = |v: f64| (20.0 * v).round() / 20.0;
+    let rounded: Points = scattered.iter().map(|&(x, z)| (round(x), round(z))).collect();
+    let mut faults = Vec::new();
+    let mut compared = 0;
+    for (places, points) in [
+        ("square grid", grid(22, 22)),
+        ("oblong grid", grid(40, 13)),
+        ("rounded", rounded),
+        ("scattered", scattered),
+    ] {
+        let row = |(i, &(x, z)): (usize, &(f64, f64))| {
+            vec![0.0, x, z, (i % 3) as f64, 160.0 * x - 80.0, 360.0 * z - 180.0]
+        };
+        let ds = mixed_dataset(
+            &[("y", &[]), ("x", &[]), ("z", &[]), ("g", &["a", "b", "c"]), ("lat", &[]), ("lon", &[])],
+            points.iter().enumerate().map(row).collect(),
+        );
+        let data = ds.values.view();
+        for term in [
+            "s(x)",
+            "s(x, bs=tps)",
+            "duchon(x)",
+            "cyclic(x)",
+            "s(x, by=g)",
+            "s(x, g, bs=fs)",
+            "s(x, g, bs=sz)",
+            "te(x, z)",
+            "ti(x, z)",
+            "t2(x, z)",
+            "s(x, z)",
+            "s(x, z, by=g)",
+            "duchon(x, z)",
+            "mjs(x, z)",
+            "curv(x, z)",
+            "sphere(lat, lon)",
+            "sphere(lat, lon, method=harmonic)",
+        ] {
+            let mut spec = build_formula(&format!("y ~ {term}"), &ds);
+            let basis = spec.smooth_terms[0].basis.clone();
+            assert!(adaptive_refinement_can_nest(&basis), "{term} is never grown");
+            let start = starting_resolution(&basis, data, None).expect("a start");
+            let support = adaptive_resolution_support(&basis, data).expect("a support");
+            let mut level = start.clone();
+            let mut smaller: Option<(SmoothBasisSpec, usize, usize)> = None;
+            loop {
+                apply_adaptive_resolution(&mut spec.smooth_terms[0].basis, data, &start, &level)
+                    .unwrap_or_else(|error| panic!("{term} at {level}: {error}"));
+                let built = build_term_collection_design(data, &spec)
+                    .map_err(|error| error.to_string())
+                    .and_then(|design| {
+                        freeze_term_collection_from_design(&spec, &design)
+                            .map(|frozen| (design, frozen))
+                            .map_err(|error| error.to_string())
+                    });
+                let (design, mut frozen) = match built {
+                    Ok(built) => built,
+                    Err(error) => {
+                        faults.push(format!("{term}, {places}, {level}: {error}"));
+                        break;
+                    }
+                };
+                let free = design.smooth.terms[0].wald_unpenalized_dim();
+                let now = (frozen.smooth_terms.swap_remove(0).basis, free, design.penalties.len());
+                if let Some((before, free, penalties)) = &smaller {
+                    compared += 1;
+                    if !(realized_basis_nests(before, &now.0) && (*free, *penalties) == (now.1, now.2)) {
+                        faults.push(format!(
+                            "{term}, {places}, {level}: free {free} and {}, penalties {penalties} and {}, \
+                             contained: {}",
+                            now.1,
+                            now.2,
+                            realized_basis_nests(before, &now.0)
+                        ));
+                    }
+                }
+                smaller = Some(now);
+                let next = refined_adaptive_resolution(&level, &support);
+                if !next.exceeds(&level) || adaptive_resolution_width(&basis, data, &next) > 200 {
+                    break;
+                }
+                level = next;
+            }
+        }
+    }
+    assert!(compared > 60, "only {compared} levels compared");
+    assert!(faults.is_empty(), "{} of {compared}:\n{}", faults.len(), faults.join("\n"));
+}
+
 /// The provisioned open B-spline default: `unique / 4` internal knots, held
 /// between 4 and 8.
 #[test]
