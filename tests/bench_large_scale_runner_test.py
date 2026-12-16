@@ -516,7 +516,7 @@ class LargeScaleRunnerTests(unittest.TestCase):
             _RUNNER.load_or_build_rust_binary = orig_load_bin
             _RUNNER.run_cmd_stream = orig_run_cmd
 
-    def test_survival_formula_rhs_supports_linkwiggle_and_timewiggle(self) -> None:
+    def test_survival_formula_rhs_names_what_a_location_scale_fit_reads(self) -> None:
         spec = _RUNNER.MethodSpec(
             name="surv_variant",
             dataset="survival",
@@ -524,14 +524,13 @@ class LargeScaleRunnerTests(unittest.TestCase):
             family="survival",
             spatial_basis="duchon",
             centers=24,
-            survival_likelihood="transformation",
+            survival_likelihood="location-scale",
             survival_distribution="gaussian",
             mean_linkwiggle_knots=8,
-            timewiggle_knots=8,
         )
         rhs = _RUNNER.rust_survival_formula_rhs(spec)
         self.assertIn("linkwiggle(internal_knots=8)", rhs)
-        self.assertIn("timewiggle(internal_knots=8)", rhs)
+        self.assertIn("survmodel(spec=net, distribution=gaussian)", rhs)
 
     def test_generate_raw_cohort_populates_pc_columns_from_each_row(self) -> None:
         cfg = {

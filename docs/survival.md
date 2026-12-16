@@ -138,8 +138,8 @@ gamfit.fit(df,
 
 ## `timewiggle` for flexible baseline departures
 
-In location-scale and marginal-slope fits, `timewiggle(...)` adds a monotone
-spline offset to a non-linear scalar baseline:
+In marginal-slope fits, `timewiggle(...)` adds a monotone spline offset to a
+non-linear scalar baseline:
 
 ```
 Surv(entry, exit, event) ~ s(bmi) + timewiggle(internal_knots=8)
@@ -151,7 +151,9 @@ It accepts the same options as `linkwiggle(...)`: `internal_knots`,
 
 The other likelihoods refuse it. A `"transformation"` fit already carries a
 penalized monotone spline in log time beside its `baseline_target`, and is
-also the fit to use when a `"weibull"` baseline is too stiff.
+also the fit to use when a `"weibull"` baseline is too stiff. A
+`"location-scale"` fit with a smooth `noise_formula` estimates such a spline as
+its time warp.
 
 ## Left truncation and the baseline time anchor
 

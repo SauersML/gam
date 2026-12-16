@@ -2863,10 +2863,11 @@ fn a_survival_setting_the_fit_does_not_read_is_refused() {
             "time_num_internal_knots would be ignored",
         ),
         (
-            "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
+            "Surv(entry, exit, event) ~ 1 + timewiggle(internal_knots=2)",
             FitConfig {
                 time_degree: 2,
-                ..gompertz(survival("location-scale"))
+                z_column: Some("x".to_string()),
+                ..gompertz(survival("marginal-slope"))
             },
             "time_degree would be ignored",
         ),
@@ -2901,11 +2902,12 @@ fn a_survival_setting_the_fit_does_not_read_is_refused() {
 #[test]
 fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     let data = load_survival_dataset();
-    let request = |likelihood: &str, noise: Option<&str>| {
+    let request = |likelihood: &str, noise: Option<&str>, z: Option<&str>| {
         let config = FitConfig {
             survival_likelihood: Some(likelihood.to_string()),
             baseline_target: "weibull".to_string(),
             noise_formula: noise.map(str::to_string),
+            z_column: z.map(str::to_string),
             ..FitConfig::default()
         };
         materialize(
@@ -2913,21 +2915,24 @@ fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
             &data,
             &config,
         )
-        .map(|model| matches!(model.request, FitRequest::SurvivalLocationScale(_)))
+        .map(|model| matches!(model.request, FitRequest::SurvivalMarginalSlope(_)))
         .map_err(|err| err.to_string())
     };
-    for (likelihood, instead) in [
-        ("transformation", "already carries a penalized monotone spline"),
-        ("weibull", "use survival_likelihood='transformation'"),
+    for (likelihood, noise, instead) in [
+        ("transformation", None, "already carries a penalized monotone spline"),
+        ("weibull", None, "use survival_likelihood='transformation'"),
+        ("location-scale", None, "already is a penalized monotone spline"),
+        ("location-scale", Some("x"), "already is a penalized monotone spline"),
     ] {
-        let err = request(likelihood, None).expect_err("a term the fit cannot read is refused");
+        let err =
+            request(likelihood, noise, None).expect_err("a term the fit does not read is refused");
         assert!(
             err.contains(&format!("not defined for survival_likelihood='{likelihood}'"))
                 && err.contains(instead),
             "{err}"
         );
     }
-    assert_eq!(request("location-scale", Some("1")), Ok(true));
+    assert_eq!(request("marginal-slope", None, Some("z")), Ok(true));
 }
 
 // ---- #430 location-scale wiggle-pilot unification: parity tests ---------

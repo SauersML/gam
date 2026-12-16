@@ -959,9 +959,8 @@ Surv(entry, exit, event) ~ age + timewiggle(internal_knots=8)
 
 Same options as `linkwiggle`. Adds a spline offset to the survival
 time basis so the baseline hazard can deviate from a parametric form.
-Location-scale and marginal-slope survival fits only, with a non-linear
-scalar `baseline_target` such as `weibull`, `gompertz`, or
-`gompertz-makeham`. See
+Marginal-slope survival fits only, with a non-linear scalar
+`baseline_target` such as `weibull`, `gompertz`, or `gompertz-makeham`. See
 [survival.md](survival.md).
 
 ## `survmodel` — survival configuration

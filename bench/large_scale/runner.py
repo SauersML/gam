@@ -557,13 +557,21 @@ def validate_method_spec(spec: MethodSpec) -> None:
             raise RuntimeError(
                 f"survival method '{spec.name}' requires survival_likelihood in {supported}"
             )
-        if (
-            spec.survival_likelihood != "marginal-slope"
-            and spec.survival_distribution not in SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS
-        ):
-            supported = "|".join(sorted(SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS))
+        if spec.survival_likelihood == "location-scale":
+            if spec.survival_distribution not in SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS:
+                supported = "|".join(sorted(SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS))
+                raise RuntimeError(
+                    f"survival method '{spec.name}' requires survival_distribution in {supported}"
+                )
+        elif spec.survival_distribution is not None:
             raise RuntimeError(
-                f"survival method '{spec.name}' requires survival_distribution in {supported}"
+                f"survival method '{spec.name}' must not set survival_distribution; "
+                "only survival_likelihood=location-scale reads it"
+            )
+        if spec.survival_likelihood != "marginal-slope" and spec.timewiggle_knots is not None:
+            raise RuntimeError(
+                f"survival method '{spec.name}' must not set timewiggle_knots; "
+                "only survival_likelihood=marginal-slope reads it"
             )
         if spec.survival_likelihood == "marginal-slope":
             if not spec.marginal_slope:
@@ -581,10 +589,6 @@ def validate_method_spec(spec: MethodSpec) -> None:
             if spec.timewiggle_knots is None:
                 raise RuntimeError(
                     f"survival marginal-slope method '{spec.name}' must set timewiggle_knots"
-                )
-            if spec.survival_distribution is not None:
-                raise RuntimeError(
-                    f"survival marginal-slope method '{spec.name}' must not set survival_distribution"
                 )
         if spec.include_sigma:
             raise RuntimeError(
@@ -2756,11 +2760,6 @@ def rust_survival_formula_rhs(spec: MethodSpec) -> str:
             int(spec.centers or 24),
         )[0].split(" ~ ", 1)[1]
 
-    distribution = spec.survival_distribution
-    if distribution is None:
-        raise RuntimeError(
-            f"survival method '{spec.name}' is missing survival_distribution"
-        )
     pc_count = int(spec.pc_count)
     centers = int(spec.centers or 60)
     pc_term = _large_scale_pc_smooth_term(spec.spatial_basis, pc_count, centers)
@@ -2769,15 +2768,12 @@ def rust_survival_formula_rhs(spec: MethodSpec) -> str:
         "sex",
         "smooth(age_entry_std)",
         pc_term,
-        f"survmodel(spec=net, distribution={distribution})",
     ]
+    if spec.survival_distribution is not None:
+        terms.append(f"survmodel(spec=net, distribution={spec.survival_distribution})")
     if spec.mean_linkwiggle_knots is not None:
         terms.append(
             f"linkwiggle(internal_knots={int(spec.mean_linkwiggle_knots)})"
-        )
-    if spec.timewiggle_knots is not None:
-        terms.append(
-            f"timewiggle(internal_knots={int(spec.timewiggle_knots)})"
         )
     return " + ".join(terms)
 
@@ -2937,7 +2933,6 @@ def run_rust_survival(spec: MethodSpec, train_csv: Path, test_csv: Path, out_dir
             fit_cmd.extend(["--z-column", spec.z_column or PGS_CTN_Z_COLUMN])
             if spec.scale_dimensions:
                 fit_cmd.append("--scale-dimensions")
-        if spec.timewiggle_knots is not None or likelihood_mode == "marginal-slope":
             fit_cmd.extend(["--baseline-target", "gompertz-makeham"])
         fit_cmd.extend([str(train_fit_path), fit_formula])
         t0 = time.perf_counter()

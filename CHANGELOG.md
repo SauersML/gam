@@ -23,12 +23,12 @@
   `baseline_target` other than a Weibull in a Weibull fit; and a time basis in a Weibull fit or
   beside `timewiggle(...)`.
 
-- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
-  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
-  it out. A transformation fit already has a penalized monotone spline in log time beside its
-  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
-  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
-  A saved model of these kinds that carries one is refused when it is loaded.
+- **`timewiggle(...)` is a term of marginal-slope survival fits only.** It never moved a
+  transformation or Weibull fit: the likelihood read zero columns for it, while prediction read
+  the real ones. A saved model of these two kinds that carries one is refused when it is loaded. A
+  transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`, and so has a location-scale fit with a smooth `noise_formula`; a Weibull fit
+  that needs more than a Weibull baseline is `survival_likelihood="transformation"`.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
