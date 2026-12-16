@@ -1,8 +1,6 @@
 pub mod bivariate_normal;
 pub mod categorical;
 mod double_double;
-/// The row kernel of the generic exponential-dispersion family: any variance
-/// function with any inverse link.
 pub mod edm_row;
 pub mod fractional_rank;
 pub mod gaussian_reciprocal;
