@@ -118,7 +118,7 @@ pub(crate) enum Command {
     /// Rank fitted models on their smoothing-corrected AIC and print the
     /// comparison as JSON.
     Compare(CompareArgs),
-    /// Posterior-sample (NUTS where available, Laplace fallback otherwise).
+    /// Posterior-sample (HMC on the exact posterior where available, Laplace otherwise).
     Sample(SampleArgs),
     /// Draw synthetic responses from the fitted model for given covariates.
     Generate(GenerateArgs),

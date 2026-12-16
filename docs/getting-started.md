@@ -200,15 +200,14 @@ print(posterior)
 bands = posterior.predict(test, level=0.95)
 ```
 
-The default for `samples` is derived from the coefficient count. Warmup
-has no fixed length: it ends once the two chains have converged. See
-[posterior-sampling.md](posterior-sampling.md) for both rules.
+Each of the two chains keeps 1000 draws unless `samples=` says otherwise.
+Warmup has no fixed length: it ends once the chains have converged.
 
-NUTS is used for most exact sampling paths; Bernoulli-logit standard
-GLMs use the Polya-Gamma Gibbs path. Gaussian Laplace is used for
-classes without an exact NUTS path (latent, latent-binary, and
-location-scale survival, location-scale GLMs, transformation-normal,
-Bernoulli marginal-slope).
+Gaussian fits draw from their closed-form posterior. Every other
+unconstrained GLM, and a Royston-Parmar or Weibull survival fit, is sampled
+by Hamiltonian Monte Carlo on its exact posterior. The remaining classes
+draw from a Gaussian Laplace approximation. See
+[posterior-sampling.md](posterior-sampling.md).
 
 ## Next
 

@@ -276,7 +276,7 @@ struct PredictionPayload {
     point_covariance_note: Option<String>,
 }
 
-/// Typed wire payload for NUTS posterior draws.
+/// Typed wire payload for posterior draws.
 ///
 /// Bulk numeric fields stay as ndarrays until the PyO3 edge, where they become
 /// NumPy arrays. Only names and scalar diagnostics become ordinary Python
@@ -306,17 +306,13 @@ struct SamplePayload {
     /// response-scale transforms (issue #1133).
     link_spec: String,
     /// The sampler that produced the draws, stamped by that sampler itself
-    /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
-    /// `"polya-gamma-jeffreys"`, `"hmc"`, `"laplace"`, `"truncated-laplace"`, or
-    /// `"conjugate-gaussian"`. Callers use it to badge the posterior or to warn
-    /// when a class has fallen back to the approximate path.
+    /// (`PosteriorSampler::label`): `"hmc"`, `"laplace"`, or `"truncated-laplace"`.
     method: String,
     /// Metropolis acceptance rate of the draws (`PosteriorSampler::acceptance_rate`),
     /// present only for a sampler with an accept/reject step.
     acceptance_rate: Option<f64>,
-    /// Whether `method` targets the model's exact posterior (the MCMC routes and
-    /// the closed-form conjugate Gaussian route) rather than a Gaussian
-    /// approximation of it (every Laplace form).
+    /// Whether `method` targets the model's exact posterior rather than a Gaussian
+    /// approximation of it.
     exact: bool,
     /// Which coefficient covariance the draws describe, in the same
     /// vocabulary `predict()` reports (`"conditional"` or

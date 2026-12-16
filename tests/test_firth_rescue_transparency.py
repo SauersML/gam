@@ -118,12 +118,12 @@ def _jeffreys_quadrature(x: np.ndarray, y: np.ndarray, penalty: np.ndarray):
     return (g0, mass.sum(axis=1)), (g1, mass.sum(axis=0))
 
 
-def test_firth_sample_is_exact_polya_gamma_with_reported_acceptance() -> None:
+def test_firth_sample_matches_the_jeffreys_posterior_with_reported_acceptance() -> None:
     data = _separated()
     model = gamfit.fit(data, "y ~ x", family="binomial", firth=True)
     draws = model.sample(data, samples=4000, seed=7)
 
-    assert draws.method == "polya-gamma-jeffreys"
+    assert draws.method == "hmc"
     assert draws.is_exact
     assert draws.acceptance_rate is not None and 0.0 < draws.acceptance_rate <= 1.0
     assert draws.summary().extras["acceptance_rate"] == draws.acceptance_rate

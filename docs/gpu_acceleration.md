@@ -104,9 +104,9 @@ under `gpu=auto` and is refused at fit entry under `gpu=required`. Both
 decisions probe the device only when the answer depends on it; a model
 outside the declaration or `gpu=off` never creates a CUDA context.
 
-Under `gpu=auto`, the survival row jet and the Pólya-Gamma batch weigh
-their own two executors, measured on the workload in front of them
-(`crates/gam-gpu/src/row_kernel_race.rs`, gam#3024). They no longer borrow
+Under `gpu=auto`, the survival row jet weighs
+its own two executors, measured on the workload in front of it
+(`crates/gam-gpu/src/row_kernel_race.rs`, gam#3024). It no longer borrows
 twice the `X'WX` Gram's measured crossover. The first `auto` call for a
 shape the process has not timed runs the CPU executor once and the device
 executor twice, timing the warm second call. The faster executor is

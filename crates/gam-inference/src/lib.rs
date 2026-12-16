@@ -20,14 +20,10 @@ pub use gam_problem::dispersion_cov;
 pub mod difference_smooth;
 pub mod effects;
 pub mod fisher_rao;
-#[cfg(test)]
-mod glm_posterior_tests;
+pub mod glm_posterior;
 pub use gam_terms::inference::higher_order;
 pub mod hmc_io;
 pub mod interval_reference;
-// `hmc_io` is the post-rename home of the NUTS/HMC engine that integration
-// tests and downstream callers still reach as `inference::hmc`. Keep that path
-// resolvable alongside the crate-root `gam::hmc` alias.
 pub use gam_terms::inference::lawley;
 pub use hmc_io as hmc;
 pub mod model_comparison;
@@ -36,8 +32,6 @@ pub mod partial_dependence;
 // by gam_sae::structure_harvest); re-exported here so `gam::inference::{
 // pg_gate_evidence, pg_moments}` resolves unchanged.
 pub use gam_solve::inference::{pg_gate_evidence, pg_moments};
-pub mod gpu_polya_gamma;
-pub mod polya_gamma;
 pub mod posterior;
 pub use gam_models::inference::{
     ctn, full_conformal, full_conformal_glm, generative, model, model_extension,

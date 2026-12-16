@@ -895,9 +895,8 @@ model.model_class                  # full class string
   pipeline.
 - Set `scale_dimensions=True` when calibrating on a handful of PCs so
   anisotropic length scales are learned per axis.
-- Posterior sampling: Bernoulli marginal-slope and transformation-normal
-  models use the Gaussian Laplace approximation in `Model.sample(...)`;
-  survival marginal-slope uses NUTS over the joint coefficient vector.
+- Posterior sampling: marginal-slope and transformation-normal models use
+  the Gaussian Laplace approximation in `Model.sample(...)`.
   See [posterior-sampling.md](posterior-sampling.md).
 - Predict output: Bernoulli marginal-slope returns a 1-D probability
   array by default. Pass `id_column=` or `return_type="dict"` for a

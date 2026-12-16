@@ -1,7 +1,7 @@
 # gamfit
 
 Formula-based generalized additive models for Python, backed by a Rust
-engine. REML / LAML smoothing, NUTS or Gaussian Laplace posteriors,
+engine. REML / LAML smoothing, HMC or Gaussian Laplace posteriors,
 survival, location-scale, and flexible links in one API.
 
 `gamfit` fits Gaussian, binomial (including Bernoulli marginal-slope),
@@ -9,8 +9,8 @@ Poisson, negative-binomial, Gamma, Beta, Tweedie, and multinomial GLMs
 with smooth terms, random effects,
 bounded/constrained coefficients, location-scale extensions, survival
 likelihoods, and flexible/learnable links. Smoothing parameters are
-selected by REML or LAML. Posterior sampling uses NUTS where supported,
-and a Gaussian Laplace approximation otherwise.
+selected by REML or LAML. Posterior sampling uses HMC on the exact
+posterior of a GLM, and a Gaussian Laplace approximation otherwise.
 
 This site is the Python documentation. The source repository is at
 <https://github.com/SauersML/gam>; the PyPI page is at
@@ -54,7 +54,7 @@ Using a fitted model
 
 - [Predictions](predictions.md) — `predict()`, intervals, `id_column`,
   `return_type`; `SurvivalPrediction` and chunked surface evaluation.
-- [Posterior sampling](posterior-sampling.md) — NUTS, `SamplingConfig`,
+- [Posterior sampling](posterior-sampling.md) — `Model.sample`, `SamplingConfig`,
   `PosteriorSamples`, `PosteriorPredictive`; convergence diagnostics.
 - [Diagnostics, summary, plots, reports](diagnostics.md) — `summary()`,
   `diagnose()`, `check()`, `plot()`, `report()`.

@@ -477,7 +477,10 @@ where
             "rho_posterior_nuts: sampler returned no draws".to_string(),
         ));
     }
-    let mean = result.posterior_mean.clone();
+    let mean = result
+        .samples
+        .mean_axis(ndarray::Axis(0))
+        .expect("the run returned draws");
     let mut covariance = Array2::<f64>::zeros((k, k));
     for row in result.samples.rows() {
         for i in 0..k {
@@ -495,7 +498,7 @@ where
         covariance,
         rhat: result.rhat,
         ess: result.ess,
-        converged: result.converged,
+        converged: crate::hmc_io::mixing_converged(result.rhat, result.ess),
     })
 }
 

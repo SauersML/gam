@@ -2,15 +2,15 @@
 
 `gamfit` fits smoothing parameters by REML / LAML (a point estimate)
 and then draws from the posterior of the coefficients. The sampler
-dispatches among NUTS, Polya-Gamma Gibbs, and a Gaussian Laplace
-approximation based on model class; see
-[Sampler dispatch](#sampler-dispatch) below. The MCMC routes sample the
-exact likelihood at the fitted smoothing parameters; on a standard GLM
-(NUTS and Pólya-Gamma) the draws are then mapped about their mean through
-the linear optimal-transport map `T = Vb^{-1/2}(Vb^{1/2} V_c Vb^{1/2})^{1/2}
-Vb^{-1/2}` that carries the conditional `Vb` onto the published
-smoothing-corrected `V_c` (`T Vb T = V_c`), so the draws integrate the
-smoothing uncertainty for every family while keeping the exact likelihood's
+runs Hamiltonian Monte Carlo on the exact posterior where the model class
+has one and draws from a Gaussian Laplace approximation otherwise; see
+[Sampler dispatch](#sampler-dispatch) below. The exact routes sample the
+likelihood at the fitted smoothing parameters; on a standard GLM the draws
+are then mapped about their mean through the linear optimal-transport map
+`T = Vb^{-1/2}(Vb^{1/2} V_c Vb^{1/2})^{1/2} Vb^{-1/2}` that carries the
+conditional `Vb` onto the published smoothing-corrected `V_c`
+(`T Vb T = V_c`), so the draws integrate the smoothing uncertainty for
+every family while keeping the exact likelihood's
 shape. `V_c` may be wider or narrower than `Vb` in a given direction (the
 sigma-point cubature correction averages the curvature over `ρ`); the map
 reaches it either way. The Laplace route draws from the covariance the
@@ -60,8 +60,7 @@ model.sample(
 
 Every run uses two chains, the fewest from which split R-hat can see chains
 that disagree, so it returns `2 * samples` draws. Warmup has no count: it
-ends when the step size and metric have stabilized and the chains meet the
-convergence targets below.
+ends when the chains meet the convergence targets below.
 
 ## Posterior predictive replicates
 
@@ -141,13 +140,10 @@ The dispatch is in `crates/gam-inference/src/sample.rs::sample_saved_model`:
 | Model class | Sampler |
 | --- | --- |
 | Gaussian-identity standard GLM | Laplace (closed form; see note below) |
-| Standard GLM (binomial probit/cloglog/latent-cloglog, Poisson, Tweedie, negative-binomial, Gamma) | NUTS |
-| Bernoulli-logit standard GLM (no offset, unit weights) | Polya-Gamma Gibbs |
-| Bernoulli-logit standard GLM under the Jeffreys prior (Firth fit; no offset, unit weights) | Polya-Gamma Gibbs with a Jeffreys Metropolis step |
+| Any other standard GLM, with or without the Jeffreys prior of a Firth fit | HMC on the exact posterior |
 | Bounded-coefficient standard GLM | Laplace (latent logit scale) |
-| Standard GLM with beta regression or binomial SAS / beta-logistic / blended links | Not implemented; raises |
-| Standard GLM with link-wiggle | NUTS (joint link-wiggle path) |
-| Survival: Royston-Parmar, Weibull (one cause) | Reflective HMC on the exact posterior |
+| Standard GLM with a shape constraint, coefficient bounds or a link-wiggle | Laplace, truncated to the fitted cone |
+| Survival: Royston-Parmar, Weibull (one cause) | HMC on the exact posterior, reflected at the fitted cone |
 | Survival: latent, latent-binary, location-scale, marginal-slope, competing risks | Laplace, truncated to the fitted cone |
 | Gaussian location-scale | Laplace |
 | Binomial location-scale | Laplace |
@@ -176,10 +172,7 @@ model class, so it is always one of:
 
 | `method` | Sampler | `is_exact` |
 | --- | --- | --- |
-| `"nuts"` | No-U-Turn HMC on the exact posterior | `True` |
-| `"polya-gamma"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior | `True` |
-| `"polya-gamma-jeffreys"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior under the Jeffreys prior `det I(β)^½` (a Firth fit): each Gibbs coefficient draw is an independence proposal accepted with probability `min(1, det I(β')^½ / det I(β)^½)`; `acceptance_rate` is reported | `True` |
-| `"hmc"` | Reflective HMC around the Gaussian approximation with a Metropolis test, on the exact survival posterior; `acceptance_rate` is reported | `True` |
+| `"hmc"` | HMC split around the Gaussian (Laplace) approximation: each step follows the exact arc of that Gaussian and is corrected for the rest of the likelihood, and a Metropolis test makes the draws exact; `acceptance_rate` is reported | `True` |
 | `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, and the transformation-normal rejection draws | `False` |
 | `"truncated-laplace"` | Reflective HMC on the inequality-truncated Gaussian approximation (shape-constrained standard fits); `rhat` / `ess` are measured | `False` |
 
@@ -217,11 +210,11 @@ Frozen dataclass holding the draws and convergence diagnostics.
 | `mean`, `std` | `numpy.ndarray` | Per-coefficient posterior mean and standard deviation. |
 | `rhat` | `float` | Maximum split-Rhat. `1.0` exactly for Laplace draws. |
 | `ess` | `float` | Minimum effective sample size across coefficients. For Laplace draws this is `2 * samples`. |
-| `converged` | `bool` | Sampler convergence flag. Laplace draws set this to `True`; NUTS and Gibbs paths require `rhat < 1.1` and `ess > 100`. |
-| `method` | `str` | `"nuts"`, `"polya-gamma"`, `"polya-gamma-jeffreys"`, `"hmc"`, `"laplace"`, or `"truncated-laplace"` — the sampler that ran (table above). |
-| `acceptance_rate` | `float \| None` | Fraction of Metropolis proposals accepted over the kept draws, for a sampler with an accept/reject step per draw (`"polya-gamma-jeffreys"`, `"hmc"`); `None` otherwise. |
+| `converged` | `bool` | Sampler convergence flag. Laplace draws set this to `True`; HMC requires `rhat < 1.1` and `ess > 100`. |
+| `method` | `str` | `"hmc"`, `"laplace"`, or `"truncated-laplace"` — the sampler that ran (table above). |
+| `acceptance_rate` | `float \| None` | Fraction of Metropolis proposals accepted over the kept draws for `"hmc"`; `None` otherwise. |
 | `exact` | `bool` | Whether `method` targets the exact posterior; the value behind `is_exact`. |
-| `covariance_source` | `str` | `"smoothing-corrected"` (standard-GLM NUTS / Pólya-Gamma draws transported onto `V_c`, and Laplace draws from the published `Vp`) or `"conditional"` (the other MCMC routes, and any fit without a smoothing correction). Same vocabulary as `predict()`. |
+| `covariance_source` | `str` | `"smoothing-corrected"` (standard-GLM HMC draws transported onto `V_c`, and Laplace draws from the published `Vp`) or `"conditional"` (survival and truncated draws, and any fit without a smoothing correction). Same vocabulary as `predict()`. |
 | `model_class` | `str` | Saved-model predictive class. |
 | `family_kind` | `str` | Inverse-link tag (`"identity"`, `"logit"`, `"probit"`, `"cloglog"`, `"log"`, ...). |
 | `config` | `SamplingConfig` | Echo of the sampler configuration. |
@@ -368,19 +361,13 @@ use `Model.predict(...)` for those.
 
 ## Convergence
 
-`rhat < 1.01` is typical for well-mixed NUTS chains; `rhat < 1.1` is
-the split-Rhat threshold used by `converged`. NUTS and Polya-Gamma Gibbs
-paths also require `ess > 100`. The same two targets end warmup. Under the
-Jeffreys prior a coefficient draw changes only when its proposal is
-accepted, so the kept draws hold at most `accepted + chains` distinct
-vectors; when that bound cannot exceed the `ess > 100` target the run ends
-with an error naming the acceptance count rather than returning draws that
-cannot mix. NUTS warms
-up in doubling windows until its step size and metric have stabilized and a
-window meets both targets; Gibbs burns in the same way. When two consecutive
-windows have chains that each mix on their own but disagree with one
-another, the run ends with an error rather than warming up forever. If a run
-looks unhealthy:
+`rhat < 1.01` is typical for well-mixed chains; `rhat < 1.1` is the
+split-Rhat threshold used by `converged`, which also requires `ess > 100`.
+The same two targets end warmup, which runs in doubling windows and picks
+the number of steps per draw from the acceptance it measures. When two
+consecutive windows have chains that each mix on their own but disagree with
+one another, the run ends with an error rather than warming up forever. If a
+run looks unhealthy:
 
 1. Set `seed=` to retry from a different initialisation.
 2. Increase `samples`.

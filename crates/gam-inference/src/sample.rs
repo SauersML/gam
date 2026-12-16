@@ -1,4 +1,4 @@
-//! Library-side orchestration for NUTS posterior sampling from a saved model.
+//! Library-side orchestration for posterior sampling from a saved model.
 //!
 //! The CLI's `gam sample` subcommand and the Python `Model.sample(...)` API
 //! both call into [`sample_saved_model`], which dispatches on the saved
@@ -13,14 +13,15 @@ use std::sync::Arc;
 
 use faer::Side;
 use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate};
-use rand::{RngExt, SeedableRng};
+use rand::SeedableRng;
 
-use super::hmc_io::{
-    GlmFlatInputs, chain_stream_seed, explicit_fit_hessian_for_whitening,
-    run_nuts_sampling_flattened_family, validate_nuts_config,
+use super::hmc_io::{chain_stream_seed, validate_nuts_config};
+use crate::glm_posterior::{
+    GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
 };
 use crate::truncated_gaussian::{
     GaussianReference, LogDensity, sample_reflective_hmc, sample_truncated_gaussian_posterior,
+    standard_normal,
 };
 pub use super::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult, PosteriorSampler};
 use gam_solve::model_types::InferenceCovarianceMode;
@@ -49,8 +50,6 @@ use gam_models::survival::{
     covariate_penalty_blocks,
 };
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
-use gam_problem::types::{LikelihoodSpec, ResponseFamily};
-use gam_runtime::resource::MemoryGovernor;
 use gam_solve::estimate::validate_all_finite;
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::build_term_collection_design;
@@ -140,52 +139,16 @@ fn saved_offset(
     }
 }
 
-/// Refresh the Negative-Binomial overdispersion `theta` on the sampling
-/// likelihood spec from the fit's jointly-estimated `theta_hat` before the NUTS
-/// dispatch reads it (#1463).
-///
-/// The construction seed stored on the family spec (`theta: 1.0`) only seeds the
-/// inner solve. NB carries unit REML scale and records its fitted overdispersion
-/// in `likelihood_scale` (`EstimatedNegBinTheta` / `FixedNegBinTheta`), *not* in
-/// the REML dispersion. The NUTS NB log-likelihood / score
-/// (`src/inference/hmc.rs`) reads `theta` straight off this spec, so leaving the
-/// seed in place over-states `Var(y) = μ + μ²/θ` and inflates every
-/// coefficient's posterior SD ~1.4–1.5× (the HMC sibling of the replicate-path
-/// bug #1124). This mirrors the canonical replicate picker
-/// [`crate::generative::family_noise_parameter`]'s `negbin_theta().or(seed)`:
-/// when the scale records a fitted `theta_hat`, use it; otherwise keep the
-/// existing seed. `theta_fixed` NB carries the user's exact value in both the
-/// spec and the scale metadata, so this refresh is a no-op there. Non-NB
-/// families are left untouched.
-fn refresh_negbin_theta_for_sampling(
-    likelihood: &mut LikelihoodSpec,
-    scale: gam_problem::types::LikelihoodScaleMetadata,
-) {
-    if let ResponseFamily::NegativeBinomial { theta, .. } = &mut likelihood.response {
-        if let Some(theta_hat) = scale.negbin_theta() {
-            *theta = theta_hat;
-        }
-    }
-}
-
-/// Build a `LikelihoodSpec` for a saved model. Saved models already carry the
-/// response distribution and parameterized link state together, so sampling can
-/// dispatch directly on the cloned spec.
-fn likelihood_spec_for_saved_model(model: &SavedModel) -> Result<LikelihoodSpec, String> {
-    Ok(model.likelihood())
-}
-
-/// Run NUTS posterior sampling over a saved model.
+/// Draw from the coefficient posterior of a saved model.
 ///
 /// Dispatches on `model.predict_model_class()`:
 ///
 /// * `Standard`: Gaussian identity models use the exact saved
 ///   `N(mode, φ·H⁻¹)` posterior, where `mode`, `φ`, and `H` all come from the
-///   training fit. Other standard GLMs run NUTS from the saved mode,
-///   smoothing parameters, dispersion, and whitening curvature rather than
-///   refitting/reselecting them on the caller-supplied rows. Link-wiggle
-///   models take a specialised joint-space path that preserves the basis
-///   chain rule.
+///   training fit. Every other standard GLM runs Hamiltonian Monte Carlo on its
+///   exact posterior, split around the saved mode and curvature, at the fitted
+///   smoothing parameters and dispersion ([`crate::glm_posterior`]). A
+///   link-wiggle fit draws its persisted cone-truncated posterior.
 /// * `Survival`: a one-hazard Royston-Parmar or Weibull fit runs reflective HMC
 ///   on its exact posterior, inside the cone its time coefficients were fitted
 ///   on. Every other survival likelihood draws the Laplace posterior.
@@ -201,37 +164,16 @@ pub fn sample_saved_model(
     training_headers: Option<&Vec<String>>,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
-    // Issue #399: degenerate draw/chain counts (`samples=0` / `chains=0`, and
-    // the `samples < 4` counts the split-R-hat engine path cannot handle) must
-    // surface as one typed `InvalidConfig` error before any sampler runs —
-    // identically across *every* model class. Validating here, at the single
-    // public dispatch point, guarantees that the NUTS path, the auto-selected
-    // Pólya-Gamma Gibbs path, and the Laplace-Gaussian fallback all reject the
-    // same inputs the same way (previously the fallback silently accepted them
-    // via `.max(1)` while NUTS errored — a divergent contract on one API).
+    // Every model class refuses the same draw counts, before any sampler runs (#399).
     validate_nuts_config(cfg).map_err(String::from)?;
-    let likelihood = likelihood_spec_for_saved_model(model)?;
     match model.predict_model_class() {
         PredictModelClass::Survival => {
             sample_survival(model, data, col_map, training_headers, cfg)
         }
         PredictModelClass::Standard => {
-            // Most `Standard` GLM families (Gaussian, Poisson, Gamma, Tweedie,
-            // Negative-Binomial, binomial logit/probit/cloglog) have an exact
-            // NUTS implementation and run through `sample_standard`. Beta
-            // regression is the one `Standard` family the engine cannot sample
-            // with NUTS (`hmc_io.rs` returns a hard error for it). Rather than
-            // aborting the whole `sample` command, route it to the same
-            // Laplace-Gaussian fallback every other NUTS-unsupported model
-            // class already uses, so callers still get a usable posterior.
-            if matches!(likelihood.response, ResponseFamily::Beta { .. }) {
-                constrained_laplace_fallback(model, cfg, "beta-regression posterior fallback")
-            } else {
-                sample_standard(model, data, col_map, training_headers, likelihood, cfg)
-            }
+            sample_standard(model, data, col_map, training_headers, cfg)
         }
-        // For classes where the Rust core doesn't yet have an exact NUTS
-        // implementation we fall back to drawing from the Laplace
+        // The remaining classes have no exact sampler and draw from the Laplace
         // (Gaussian) approximation of the posterior around the fitted
         // joint mode, using the saved penalised Hessian. This is the
         // standard "Bayesian credible interval" surface used by mgcv
@@ -285,10 +227,6 @@ pub(crate) fn laplace_gaussian_fallback(
     cfg: &NutsConfig,
     rationale: &'static str,
 ) -> Result<NutsResult, String> {
-    // Defense in depth: this is `pub`, so guard the same degenerate draw
-    // counts the NUTS / PG paths reject (issue #399) rather than papering
-    // over `n_samples == 0` with `.max(1)`, which would silently fabricate
-    // draws the caller never asked for.
     validate_nuts_config(cfg).map_err(String::from)?;
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     let mode = fit.beta.clone();
@@ -384,9 +322,6 @@ pub(crate) fn laplace_gaussian_fallback(
         }
     };
 
-    // `validate_nuts_config` above guarantees `n_samples >= 4`, so the draw
-    // grid is always non-empty and densely filled — no `.max(1)` clamping or
-    // bounds guard is needed.
     let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
     let mut samples = Array2::<f64>::zeros((n_total, p));
     let mut eps = Array1::<f64>::zeros(p);
@@ -400,7 +335,7 @@ pub(crate) fn laplace_gaussian_fallback(
         for draw in 0..cfg.n_samples {
             let k = chain * cfg.n_samples + draw;
             for i in 0..p {
-                eps[i] = sample_standard_normal(&mut rng);
+                eps[i] = standard_normal(&mut rng);
             }
             factor.apply(&eps, &mut delta);
             for i in 0..p {
@@ -503,23 +438,12 @@ impl LaplaceDrawFactor {
     }
 }
 
-#[inline]
-fn sample_standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
-    // Box-Muller transform — sufficient for posterior-mean-style sampling.
-    // The same construction is used by the NUTS warmup; keeping it in
-    // sync avoids two divergent gaussian RNG paths inside the engine.
-    // `random::<f64>()` lies in [0, 1); its complement lies in (0, 1], so `ln u1` is finite.
-    let u1 = 1.0 - rng.random::<f64>();
-    let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StandardPosteriorRoute {
     BoundedLatent,
     InequalityTruncated,
     GaussianClosedForm,
-    UnconstrainedNuts,
+    UnconstrainedExact,
 }
 
 fn standard_posterior_route(
@@ -553,7 +477,7 @@ fn standard_posterior_route(
     if gaussian_identity {
         return Ok(StandardPosteriorRoute::GaussianClosedForm);
     }
-    Ok(StandardPosteriorRoute::UnconstrainedNuts)
+    Ok(StandardPosteriorRoute::UnconstrainedExact)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,7 +486,7 @@ enum LaplaceFallbackRoute {
     UnconstrainedGaussian,
 }
 
-/// Whether a model class with no exact NUTS implementation may draw from the
+/// Whether a model class with no exact sampler may draw from the
 /// UNCONSTRAINED Laplace Gaussian, or must draw from the persisted
 /// inequality-truncated posterior instead (#2536).
 ///
@@ -680,7 +604,6 @@ fn sample_standard(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-    mut likelihood: LikelihoodSpec,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
@@ -715,10 +638,10 @@ fn sample_standard(
         declares_linear_inequality,
         model.has_link_wiggle(),
         constrained_posterior.is_some(),
-        likelihood.is_gaussian_identity(),
+        model.likelihood().is_gaussian_identity(),
     )?;
     // Every route but the closed form draws from the Gaussian working
-    // likelihood's own posterior (its Hessian, or NUTS on its log density).
+    // likelihood's own posterior (its Hessian, or its log density).
     // An expectile fit has no such likelihood: its coefficient uncertainty is
     // the published Newey–Powell sandwich, which only the closed form reads.
     if let gam_models::inference::model::FittedEstimator::Expectile { tau } = model.estimator()
@@ -738,7 +661,7 @@ fn sample_standard(
         StandardPosteriorRoute::GaussianClosedForm => {
             return laplace_gaussian_fallback(model, cfg, "standard gaussian posterior");
         }
-        StandardPosteriorRoute::BoundedLatent | StandardPosteriorRoute::UnconstrainedNuts => {}
+        StandardPosteriorRoute::BoundedLatent | StandardPosteriorRoute::UnconstrainedExact => {}
     }
 
     let parsed = parse_formula(&model.formula)?;
@@ -775,35 +698,23 @@ fn sample_standard(
         return sample_standard_bounded(model, cfg, &bounded_columns);
     }
 
-    // Unconstrained non-Gaussian GLM — exact NUTS over the raw design, under
-    // the SAME prior weights the fit optimized (#2245 finding 16).
+    // Unconstrained non-Gaussian GLM: its exact posterior over the raw design, under
+    // the same prior weights the fit optimized (#2245 finding 16).
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
         .try_to_dense_governed("saved standard model HMC design")
         .map_err(|error| error.to_string())?;
     let p = dense_design_hmc.ncols();
-    // Both current dense sampler routes retain one additional n×p design:
-    // NUTS owns an Arc copy and Pólya-Gamma owns its row-scaled workspace.
-    // Reserve that simultaneous copy now and keep the charge through the call.
-    let sampler_design_copy_reservation = MemoryGovernor::global()
-        .try_reserve_dense_f64(
-            dense_design_hmc.nrows(),
-            dense_design_hmc.ncols(),
-            "saved standard model sampler design copy",
-        )
-        .map_err(|error| error.to_string())?;
-    // Refresh the NB overdispersion `theta` from the fit's jointly-estimated
-    // `theta_hat` before sampling. The construction seed stored on the family
-    // spec (`theta: 1.0`) only seeds the inner solve; the NUTS NB log-likelihood
-    // / score (`src/inference/hmc.rs`) reads `theta` straight off this spec, so
-    // leaving the seed in place over-states `Var(y) = μ + μ²/θ` and inflates
-    // every coefficient's posterior SD (#1463 — the HMC sibling of the
-    // replicate-path bug #1124). `theta_fixed` NB carries the user's exact value
-    // in both the spec and the scale metadata, so this refresh is a no-op there.
-    // Mirrors how the replicate path reads `theta_hat` via the canonical
-    // `family_noise_parameter` helper (`negbin_theta().or(seed)`).
-    refresh_negbin_theta_for_sampling(&mut likelihood, fit.likelihood_scale);
+    // The fit records the parameters it estimated (negative-binomial θ, beta φ,
+    // Student-t σ and ν) on its own family; the model's family holds the fitted link.
+    let mut likelihood = model.likelihood();
+    likelihood.response = fit
+        .likelihood_family
+        .as_ref()
+        .ok_or("standard posterior sampling requires the fitted family; refit")?
+        .response
+        .clone();
     if fit.beta.len() != p {
         return Err(format!(
             "standard sample: saved model has {} coefficients but rebuilt design has {} columns",
@@ -830,36 +741,23 @@ fn sample_standard(
     let offset_vec = design
         .compose_offset(base_offset.view(), "saved standard model sampling")
         .map_err(|error| error.to_string())?;
-    // `η = Xβ` exactly when the composed offset is identically zero, and that
-    // is the premise the Pólya-Gamma Gibbs route checks by `offset.is_none()`.
-    // Handing it a zero vector instead of `None` sent every Bernoulli-logit
-    // fit — offset or not — to NUTS, and the documented Gibbs route was dead
-    // (found by #2778's badge test). A genuinely non-zero offset still routes
-    // to NUTS, which carries it through.
-    let offset = offset_vec
-        .iter()
-        .any(|value| *value != 0.0)
-        .then(|| offset_vec.view());
-
-    let result = run_nuts_sampling_flattened_family(
+    let mut result = sample_glm_posterior(
         likelihood,
-        GlmFlatInputs {
-            x: dense_design_hmc.view(),
+        &GlmFlatInputs {
+            x: &dense_design_hmc,
             y: y.view(),
             weights: weights.view(),
             penalty_matrix: penalty.view(),
             mode: fit.beta.view(),
             hessian: explicit_fit_hessian_for_whitening(&fit, p, "saved standard model")?.view(),
             likelihood_scale: fit.likelihood_scale,
-            dispersion: resolved_fit_dispersion(&fit, "standard saved-model NUTS")?,
+            dispersion: resolved_fit_dispersion(&fit, "saved standard model")?,
             firth_bias_reduction: fit.artifacts.firth_bias_reduction,
-            offset,
+            offset: Some(offset_vec.view()),
         },
         cfg,
     )
-    .map_err(|e| format!("NUTS sampling failed: {e}"));
-    drop(sampler_design_copy_reservation);
-    let mut result = result?;
+    .map_err(|e| format!("posterior sampling failed: {e}"))?;
     recolor_to_smoothing_corrected_covariance(
         &mut result,
         fit.beta_covariance(),
@@ -872,8 +770,8 @@ fn sample_standard(
 /// conditional on `ρ̂`, so `sample()` describes the same smoothing-corrected
 /// posterior `summary()` and `predict(se=True)` publish for every family.
 ///
-/// NUTS / Pólya-Gamma Gibbs target `π(β | ρ̂, y)`, whose Laplace covariance is
-/// the published conditional `Vb`. The published corrected `V_c` integrates
+/// The draws target `π(β | ρ̂, y)`, whose Laplace covariance is the published
+/// conditional `Vb`. The published corrected `V_c` integrates
 /// over `ρ` — first-order `Vb + J V_ρ Jᵀ`, or the sigma-point cubature
 /// `E_ρ[φH⁻¹] + Cov_ρ[β̂(ρ)]`, which can sit below `Vb` in directions where
 /// the curvature grows with `λ`. Every draw is mapped through the linear
@@ -1474,7 +1372,6 @@ fn saved_timewiggle_penalties(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_problem::types::LikelihoodScaleMetadata;
 
     /// Draws whose sample mean is `mean` and whose sample covariance is exactly
     /// `covariance`: standard-normal rows, centred and whitened by their own
@@ -1487,7 +1384,7 @@ mod tests {
     ) -> NutsResult {
         let p = mean.len();
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let raw = Array2::from_shape_fn((n_draws, p), |_| sample_standard_normal(&mut rng));
+        let raw = Array2::from_shape_fn((n_draws, p), |_| standard_normal(&mut rng));
         let raw_mean = raw.mean_axis(ndarray::Axis(0)).expect("draws");
         let centred = &raw - &raw_mean;
         let sample_covariance = centred.t().dot(&centred) / (n_draws as f64 - 1.0);
@@ -1504,7 +1401,7 @@ mod tests {
             ess: n_draws as f64,
             converged: true,
             warmup_transitions: 0,
-            sampler: PosteriorSampler::Nuts,
+            sampler: PosteriorSampler::Laplace,
             covariance: InferenceCovarianceMode::Conditional,
         }
     }
@@ -1637,23 +1534,6 @@ mod tests {
         assert_eq!(saved, ndarray::array![[1.5, 3.0, 2.0], [-2.5, 7.0, -4.0]]);
     }
 
-    /// Non-NB families must be completely unaffected by the NB refresh, even when
-    /// the scale metadata happens to carry an NB theta — the match guards on the
-    /// response family, so Poisson/Gamma/etc. are left untouched.
-    #[test]
-    fn refresh_negbin_theta_leaves_non_nb_families_untouched() {
-        let mut poisson = LikelihoodSpec::poisson_log();
-        let before = poisson.response.clone();
-        refresh_negbin_theta_for_sampling(
-            &mut poisson,
-            LikelihoodScaleMetadata::EstimatedNegBinTheta { theta: 9.0 },
-        );
-        assert_eq!(
-            poisson.response, before,
-            "Poisson response must be untouched by the NB theta refresh"
-        );
-    }
-
     // ---------------------------------------------------------------- #2536
 
     /// The defect: a fit that certified a cone must not be sampled from the
@@ -1730,7 +1610,7 @@ mod tests {
                             LaplaceFallbackRoute::InequalityTruncated,
                             "declares={declares} wiggle={wiggle} persisted={persisted}"
                         ),
-                        (Ok(StandardPosteriorRoute::UnconstrainedNuts), Ok(other)) => assert_eq!(
+                        (Ok(StandardPosteriorRoute::UnconstrainedExact), Ok(other)) => assert_eq!(
                             other,
                             LaplaceFallbackRoute::UnconstrainedGaussian,
                             "the unconstrained state differs only in HOW it draws, not in \

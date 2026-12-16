@@ -1071,7 +1071,7 @@ class Model:
         samples: int | None = None,
         seed: int | None = None,
     ) -> PosteriorSamples:
-        """Draw from the model's posterior with NUTS."""
+        """Draw from the posterior of the model's coefficients."""
         headers, rows, _ = normalize_table(data)
         try:
             ffi = rust_module()

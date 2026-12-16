@@ -236,18 +236,12 @@ pub(crate) fn sample_reflective_hmc<'a>(
     }
 
     let mut steps = 1;
-    let warmup_transitions = burn_in_until_mixed(
-        NUTS_CHAINS,
-        p,
-        "reflective HMC",
-        "transitions",
-        |window| {
-            let transitions = (window.len() / p) as f64;
-            let (acceptance, _) = kernel.run(&mut chains, steps, window)?;
-            steps = cheapest_steps(steps, acceptance / transitions);
-            Ok(())
-        },
-    )?;
+    let warmup_transitions = burn_in_until_mixed(p, |window| {
+        let transitions = (window.len() / p) as f64;
+        let (acceptance, _) = kernel.run(&mut chains, steps, window)?;
+        steps = cheapest_steps(steps, acceptance / transitions);
+        Ok(())
+    })?;
     let mut draws = Array3::<f64>::zeros((NUTS_CHAINS, n_samples, p));
     let (_, accepted) = kernel.run(&mut chains, steps, draws.view_mut())?;
     Ok(HmcDraws {
@@ -665,8 +659,7 @@ fn advance(z: &mut Array1<f64>, v: &mut Array1<f64>, t: f64) {
     }
 }
 
-/// Box–Muller standard-normal draw, matching the engine's other sampler RNG
-/// paths (`sample.rs`, the bounded latent sampler).
+/// Box–Muller standard-normal draw.
 #[inline]
 pub(crate) fn standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
     // `random::<f64>()` lies in [0, 1); its complement lies in (0, 1], so `ln u1` is finite.

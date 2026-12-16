@@ -1337,7 +1337,7 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
 
     let err = err.to_string();
     assert!(
-        err.contains("NUTS n_samples"),
+        err.contains("n_samples must be"),
         "bounded sample dispatch should reach sampler validation, got {err}"
     );
     assert!(

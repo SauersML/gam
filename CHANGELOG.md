@@ -22,9 +22,14 @@
   autocorrelation grows with dimension. The draws are nearly independent at any dimension, and `ess`
   reports what they are worth. `samples=` and `--samples` still set the count.
 
-- **NUTS draws have the right spread again.** Under an adapted metric the sampler ended its
-  trajectories by two turn tests that disagreed, and coordinates wider than the rest were drawn with
-  too much variance. Draws for a given seed change.
+- **One sampler draws every GLM posterior.** NUTS, the Pólya-Gamma Gibbs samplers and the CUDA
+  Pólya-Gamma path are gone. `sample()` runs Hamiltonian Monte Carlo split around the fit's
+  Laplace approximation and corrected by a Metropolis test. On six simulated logit and Poisson fits
+  it gave 1.5 to 6 times the effective draws per second of NUTS and 1.1 to 50 times those of the
+  Gibbs samplers. Every family and link the solver fits is now sampled exactly: beta regression drew
+  from its Laplace approximation, and Student-t, inverse-Gaussian and the learnable binomial links
+  were refused. `method` is `"hmc"` where it was `"nuts"`, `"polya-gamma"` or
+  `"polya-gamma-jeffreys"`, and draws for a given seed change.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's

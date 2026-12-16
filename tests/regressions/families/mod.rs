@@ -33,7 +33,7 @@ mod negative_binomial_generative_noise_ignores_estimated_theta;
 mod negative_binomial_theta_frozen_at_one;
 mod poisson_observation_interval_below_support;
 mod regression_apply_inverse_link_probit_independent_reference;
-mod sample_generative_polya_gamma;
+mod generative_round_trip;
 mod small_n_gaussian_double_penalty_terminates;
 mod solver_links_and_topology;
 mod tweedie_dispersion_frozen_at_one;

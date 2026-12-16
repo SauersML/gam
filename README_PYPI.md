@@ -44,8 +44,8 @@ adaptive regularization with cubics (ARC) on the criterion's exact analytic
 Hessian; a model without an analytic Hessian uses EFS or BFGS instead, never
 a finite-difference Hessian. Every fit returns a convergence certificate; a
 search that ends without one raises `FitConvergenceError`. Posterior
-sampling uses NUTS over the coefficient posterior conditional on the fitted
-smoothing parameters where the family supports it, and a Gaussian Laplace
+sampling runs Hamiltonian Monte Carlo on the exact coefficient posterior of a
+GLM or a parametric-baseline survival fit, and draws from a Gaussian Laplace
 approximation otherwise.
 
 The engine also provides, past fitting and point prediction (see
@@ -53,7 +53,7 @@ The engine also provides, past fitting and point prediction (see
 
 - **Prediction intervals** — Wald and delta-method bands, conformal
   intervals (split, jackknife+, and full conformal), and posterior draws
-  via NUTS or a Laplace approximation, with posterior-predictive checks.
+  via HMC or a Laplace approximation, with posterior-predictive checks.
 - **Model comparison** — per-term Wald and likelihood-ratio tests, and
   ranking on the smoothing-corrected AIC via `compare_models`.
 - **Difference smooths** — covariance-aware contrasts between by-group
