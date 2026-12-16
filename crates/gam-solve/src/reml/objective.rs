@@ -217,9 +217,9 @@ impl<'a> RemlState<'a> {
         // optimizer will reject this step — evaluate it first and return `+∞`
         // without paying for the inner P-IRLS solve or the log-determinant
         // assembly. This is exact, not an approximation: it reproduces the value
-        // the full path would return (`build_prior` projects the identical
-        // configured-prior cost from `ConfiguredRhoPriorAtom`).
-        let prior_cost = self.configured_rho_prior_atom(p).cost();
+        // the full path would return (`build_prior` reads the same
+        // prior evaluation).
+        let prior_cost = self.evaluate_configured_rho_prior(p).cost;
         if !prior_cost.is_finite() {
             log::trace!(
                 "[REML] eval#{} prior short-circuit | prior_cost {:.6e} | rejecting step \
@@ -1437,21 +1437,19 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         mode: super::reml_outer_engine::EvalMode,
     ) -> Option<(f64, Array1<f64>, Option<Array2<f64>>)> {
-        let configured = self.configured_rho_prior_atom(rho);
-        let cost = configured.cost();
+        let crate::rho_prior_eval::RhoPriorEval {
+            cost,
+            gradient,
+            hessian,
+        } = self.evaluate_configured_rho_prior(rho);
         if mode == super::reml_outer_engine::EvalMode::ValueOnly {
             return (cost.abs() > 0.0).then(|| (cost, Array1::zeros(rho.len()), None));
         }
 
-        let gradient = configured.gradient().clone();
-        let hessian = if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
-            configured
-                .hessian()
-                .filter(|hess| hess.iter().any(|&v| v != 0.0))
-                .cloned()
-        } else {
-            None
-        };
+        let hessian = hessian.filter(|hess| {
+            mode == super::reml_outer_engine::EvalMode::ValueGradientHessian
+                && hess.iter().any(|&v| v != 0.0)
+        });
 
         (cost.abs() > 0.0 || gradient.iter().any(|&v| v != 0.0))
             .then_some((cost, gradient, hessian))
@@ -1486,10 +1484,79 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    /// Single assembly point: evaluate an `InnerAssembly`, compute prior, and
-    /// apply TK correction.
-    ///
-    /// All `evaluate_unified*` methods funnel through here.
+    /// Evaluate `assembly` with the ρ-prior and both refinements of the Laplace
+    /// term: the Firth Laplace (Tierney–Kadane) correction and the adaptive
+    /// block-local quadrature of issue #784, which replaces the Laplace summary
+    /// in the curvature directions it does not fit. Every evaluation passes
+    /// through here, so the gradient search, Newton and the EFS fixed point
+    /// optimize one criterion.
+    fn evaluate_corrected(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+        mode: super::reml_outer_engine::EvalMode,
+        assembly: super::assembly::InnerAssembly<'static>,
+    ) -> Result<
+        (
+            super::reml_outer_engine::InnerSolution<'static>,
+            super::reml_outer_engine::RemlLamlResult,
+        ),
+        EstimationError,
+    > {
+        self.validate_tk_ext_coords(mode, &assembly.ext_coords)?;
+        let firth_laplace = self.tierney_kadane_terms(rho, bundle, mode, &assembly.ext_coords)?;
+        let ext_len = assembly.ext_coords.len();
+        // gam#2765: assembling prices the constrained Laplace term, which can refuse this trial
+        // point by its typed verdict exactly as evaluating it can.
+        let mut solution = assembly
+            .build()
+            .map_err(|error| Self::refused_trial_point(error, mode, "assembly"))?;
+        solution.gaussian_weight_log_sum_half = self.gaussian_weight_log_sum_half();
+        solution.dp_floor_scale = self.gaussian_dp_floor_scale();
+        let result = super::assembly::evaluate_solution(
+            &solution,
+            rho.as_slice()
+                .expect("rho is an owned standard-layout 1-D array"),
+            mode,
+            self.build_prior(rho, mode),
+        )
+        .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
+        let result = self.add_correction(result, "Firth Laplace", &firth_laplace)?;
+        let own_value_band = super::block_quadrature_correction::laplace_value_band(
+            &result.criterion_components,
+            result.ift_residual_energy,
+            self.y.len(),
+            solution.beta.len(),
+        );
+        let block = self.block_local_quadrature_correction(
+            rho,
+            bundle,
+            ext_len,
+            mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
+            own_value_band,
+        )?;
+        let mut result = self.add_correction(result, "block quadrature", &block)?;
+        // A latched correction whose `Δ_b` has no closed-form ρ-Hessian: the
+        // spliced criterion declares none rather than the Laplace Hessian
+        // without `∂²Δ_b`. Otherwise `block` carried `∂²(−Δ_b)` in.
+        if self.block_correction_hessian_refusal().is_some() {
+            result.hessian = HessianValue::Unavailable;
+        }
+        crate::estimate::outer_eval_capture::record_outer_criterion_components(
+            result.cost,
+            [
+                result.criterion_components.fixed_beta,
+                result.criterion_components.logdet_h,
+                result.criterion_components.logdet_s,
+                result.criterion_components.kkt,
+            ],
+        );
+        self.store_ift_mode_response_cache_from_result(rho, bundle, &result);
+        Ok((solution, result))
+    }
+
+    /// The criterion at the converged inner mode, with the probes and the
+    /// warm-start polish an outer evaluation publishes.
     pub(crate) fn assemble_and_evaluate(
         &self,
         rho: &Array1<f64>,
@@ -1498,67 +1565,8 @@ impl<'a> RemlState<'a> {
         assembly: super::assembly::InnerAssembly<'static>,
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
         crate::estimate::outer_eval_capture::begin_rho_outer_audit_eval();
-        let prior = self.build_prior(rho, mode);
-        self.validate_tk_ext_coords(mode, &assembly.ext_coords)?;
-        let tk_atom = self.tierney_kadane_terms(rho, bundle, mode, &assembly.ext_coords)?;
-        let assembly_ext_len = assembly.ext_coords.len();
-        // gam#2765: assembling prices the constrained Laplace term, which can refuse this trial
-        // point by its typed verdict exactly as evaluating it can.
-        let mut inner_solution = assembly
-            .build()
-            .map_err(|error| Self::refused_trial_point(error, mode, "assembly"))?;
-        inner_solution.gaussian_weight_log_sum_half = self.gaussian_weight_log_sum_half();
-        inner_solution.dp_floor_scale = self.gaussian_dp_floor_scale();
-        let solution_beta = inner_solution.beta.clone();
-        let result = super::assembly::evaluate_solution(
-            &inner_solution,
-            rho.as_slice()
-                .expect("rho is an owned standard-layout 1-D array"),
-            mode,
-            prior,
-        )
-        .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
-        let result = self.apply_theta_correction_atom_to_result(result, &tk_atom)?;
-        // Adaptive, block-local Laplace-to-sampling fallback (issue #784): where
-        // a curvature direction is too non-Gaussian for the Laplace summary,
-        // splice in the importance-sampled block marginal correction. Reuses
-        // the same value+gradient splicing contract as the TK correction so the
-        // outer REML/LAML stays consistent. A no-op when every direction is
-        // Laplace-trustworthy.
-        let own_value_band = super::block_quadrature_correction::laplace_value_band(
-            &result.criterion_components,
-            result.ift_residual_energy,
-            self.y.len(),
-            solution_beta.len(),
-        );
-        let block_terms = self.block_local_quadrature_correction(
-            rho,
-            bundle,
-            assembly_ext_len,
-            mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
-            own_value_band,
-        )?;
-        let block_atom = super::atoms::ThetaOnlyCorrectionAtom::from_tk_terms(
-            "sampled_block_marginal",
-            block_terms,
-        );
-        let mut result = self.apply_theta_correction_atom_to_result(result, &block_atom)?;
-        // A latched correction whose `Δ_b` has no closed-form ρ-Hessian: the
-        // spliced criterion declares none rather than the Laplace Hessian
-        // without `∂²Δ_b`. Otherwise the atom carried `∂²(−Δ_b)` in.
-        if self.block_correction_hessian_refusal().is_some() {
-            result.hessian = HessianValue::Unavailable;
-        }
-        let components = [
-            result.criterion_components.fixed_beta,
-            result.criterion_components.logdet_h,
-            result.criterion_components.logdet_s,
-            result.criterion_components.kkt,
-        ];
-        crate::estimate::outer_eval_capture::record_outer_criterion_components(
-            result.cost,
-            components,
-        );
+        let (solution, result) = self.evaluate_corrected(rho, bundle, mode, assembly)?;
+        let components = &result.criterion_components;
         // The seed probe's other half: the selected coefficient mode and its
         // analytic mode response, published beside the criterion components.
         // It was once emitted only from the custom-family evaluator, so no
@@ -1573,18 +1581,26 @@ impl<'a> RemlState<'a> {
                 .as_ref()
                 .and_then(|cols| self.mode_response_cols_for_warm_start(bundle, cols));
             crate::estimate::outer_eval_capture::record_outer_selected_mode(
-                solution_beta.clone(),
+                solution.beta.clone(),
                 ext_cols,
             );
         }
-        crate::estimate::outer_eval_capture::record_rho_outer_criterion(result.cost, components);
+        crate::estimate::outer_eval_capture::record_rho_outer_criterion(
+            result.cost,
+            [
+                components.fixed_beta,
+                components.logdet_h,
+                components.logdet_s,
+                components.kkt,
+            ],
+        );
         crate::estimate::outer_eval_capture::record_certificate_criterion(
             crate::estimate::outer_eval_capture::CertificateCriterion {
                 cost: result.cost,
-                fixed_beta: components[0],
-                logdet_h: components[1],
-                logdet_s: components[2],
-                kkt: components[3],
+                fixed_beta: components.fixed_beta,
+                logdet_h: components.logdet_h,
+                logdet_s: components.logdet_s,
+                kkt: components.kkt,
                 inner_residual_energy: result.ift_residual_energy,
             },
         );
@@ -1593,9 +1609,8 @@ impl<'a> RemlState<'a> {
         // ALO augmentation introduced a finite objective jump when leverage
         // crossed its activation threshold, so identical rho points alternated
         // between two costs and no stationary optimum existed (#1867).
-        self.store_ift_mode_response_cache_from_result(rho, bundle, &result);
         if let Some(polish_step) = result.inner_polish_step.as_ref() {
-            self.apply_inner_polish_step_to_warm_start(bundle, &solution_beta, polish_step);
+            self.apply_inner_polish_step_to_warm_start(bundle, &solution.beta, polish_step);
         }
         Ok(result)
     }
@@ -1608,76 +1623,23 @@ impl<'a> RemlState<'a> {
     ) -> Result<gam_problem::EfsEval, EstimationError> {
         use super::reml_outer_engine::{compute_efs_update, compute_hybrid_efs_update};
 
-        let beta = assembly.beta.clone();
         let has_psi = assembly.ext_coords.iter().any(|c| !c.is_penalty_like);
         // Always evaluate cost + gradient: the EFS update uses the
         // universal-form `Δρ = log(1 − 2·g_full / q_eff)` for ρ and τ
-        // coordinates, which folds Tierney–Kadane corrections, smoothing-
-        // parameter priors and Firth bias-reduction
-        // into the multiplicative target through their gradient channel. Without the gradient
+        // coordinates, which folds both Laplace refinements, smoothing-
+        // parameter priors and Firth bias-reduction into the multiplicative
+        // target through their gradient channel. Without the gradient
         // the EFS step targets the wrong stationarity equation whenever
         // any of those terms are active.
-        let eval_mode = super::reml_outer_engine::EvalMode::ValueAndGradient;
-        self.validate_tk_ext_coords(eval_mode, &assembly.ext_coords)?;
-        let tk_atom = self.tierney_kadane_terms(rho, bundle, eval_mode, &assembly.ext_coords)?;
-        let assembly_ext_len = assembly.ext_coords.len();
-        let mut inner_solution = assembly
-            .build()
-            .map_err(|error| Self::refused_trial_point(error, eval_mode, "EFS assembly"))?;
-        inner_solution.gaussian_weight_log_sum_half = self.gaussian_weight_log_sum_half();
-        inner_solution.dp_floor_scale = self.gaussian_dp_floor_scale();
+        let (inner_solution, cost_result) = self.evaluate_corrected(
+            rho,
+            bundle,
+            super::reml_outer_engine::EvalMode::ValueAndGradient,
+            assembly,
+        )?;
         let inner_hessian_scale = super::reml_outer_engine::hessian_factorization_geometric_scale(
             inner_solution.hessian_op.as_ref(),
         );
-
-        let prior = self.build_prior(rho, eval_mode);
-        let cost_result = super::assembly::evaluate_solution(
-            &inner_solution,
-            rho.as_slice()
-                .expect("rho is an owned standard-layout 1-D array"),
-            eval_mode,
-            prior,
-        )
-        .map_err(|error| Self::refused_trial_point(error, eval_mode, "EFS evaluation"))?;
-        let cost_result = self.apply_theta_correction_atom_to_result(cost_result, &tk_atom)?;
-        // Fold the #784 adaptive block-local Laplace-to-sampling correction into
-        // the EFS objective too, so the EFS fixed-point and the BFGS/Newton path
-        // (`assemble_and_evaluate`) optimize the SAME marginal-likelihood
-        // surface. The correction enters through the gradient channel exactly
-        // like TK, which the universal EFS step already folds in. No-op when no
-        // direction is non-Gaussian.
-        let own_value_band = super::block_quadrature_correction::laplace_value_band(
-            &cost_result.criterion_components,
-            cost_result.ift_residual_energy,
-            self.y.len(),
-            beta.len(),
-        );
-        let block_terms = self.block_local_quadrature_correction(
-            rho,
-            bundle,
-            assembly_ext_len,
-            false,
-            own_value_band,
-        )?;
-        let block_atom = super::atoms::ThetaOnlyCorrectionAtom::from_tk_terms(
-            "sampled_block_marginal",
-            block_terms,
-        );
-        let mut cost_result =
-            self.apply_theta_correction_atom_to_result(cost_result, &block_atom)?;
-        if self.block_correction_hessian_refusal().is_some() {
-            cost_result.hessian = HessianValue::Unavailable;
-        }
-        crate::estimate::outer_eval_capture::record_outer_criterion_components(
-            cost_result.cost,
-            [
-                cost_result.criterion_components.fixed_beta,
-                cost_result.criterion_components.logdet_h,
-                cost_result.criterion_components.logdet_s,
-                cost_result.criterion_components.kkt,
-            ],
-        );
-        self.store_ift_mode_response_cache_from_result(rho, bundle, &cost_result);
         let gradient =
             cost_result
                 .gradient
@@ -1710,7 +1672,7 @@ impl<'a> RemlState<'a> {
             gam_problem::EfsEval {
                 cost: cost_result.cost,
                 steps: hybrid.steps,
-                beta: Some(beta),
+                beta: Some(inner_solution.beta),
                 psi_gradient,
                 psi_indices,
                 inner_hessian_scale,
@@ -1729,7 +1691,7 @@ impl<'a> RemlState<'a> {
             gam_problem::EfsEval {
                 cost: cost_result.cost,
                 steps,
-                beta: Some(beta),
+                beta: Some(inner_solution.beta),
                 psi_gradient: None,
                 psi_indices: None,
                 inner_hessian_scale,

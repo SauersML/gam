@@ -1,5 +1,4 @@
 use super::*;
-use crate::estimate::reml::atoms::CriterionAtom;
 
 /// The coefficient columns a penalty coordinate's curvature `S_k = R_kᵀR_k`
 /// acts on: exactly the columns its root `R_k` has a nonzero entry in, because
@@ -198,16 +197,9 @@ pub(crate) fn reml_laml_evaluate(
             .as_ref()
             .map_or(0.0, |kernel| kernel.logdet_correction);
     let log_det_s = solution.penalty_logdet.value;
-    // The penalty-quadratic term `½ β̂ᵀSβ̂` enters the cost ONLY through this
-    // atom (#931): its `value()` carries the production stable-basis scalar
-    // `½ · stable_penalty_term`, the SAME `value()` the full gradient-bearing
-    // `PenaltyQuadAtom` (built downstream for `rho_frozen_d1`) exposes. The cost
-    // can no longer read a raw `solution.penalty_quadratic` that the gradient
-    // atom does not own — value and ρ-derivative are projections of one atom.
-    let penalty_quad_value_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::stable_value_only(
-        0.5 * solution.penalty_quadratic,
-    );
-    let penalty_quad_value = penalty_quad_value_atom.value();
+    // `½ β̂ᵀSβ̂` as the inner solve priced it, in its stable basis: the
+    // original-basis sum of the per-coordinate energies cancels at large λ.
+    let penalty_quad_value = 0.5 * solution.penalty_quadratic;
     let (cost, profiled_scale, dp_cgrad, dp_cgrad2) = match &solution.dispersion {
         DispersionHandling::ProfiledGaussian => {
             // Gaussian REML with profiled scale:
@@ -313,7 +305,7 @@ pub(crate) fn reml_laml_evaluate(
                 // Firth `−½ log|J|`: VALUE here, ρ-DERIVATIVE folded into the
                 // per-coordinate LAML trace (`a_i`) below — paired by
                 // construction through the Jeffreys operator. Tierney-Kadane
-                // is applied by `RemlState::apply_theta_correction_atom_to_result`
+                // is applied by `RemlState::add_correction`
                 // after the unified evaluator returns, so this core evaluator
                 // no longer carries a loose TK value/gradient pair.
                 cost -= solution
@@ -729,28 +721,12 @@ pub(crate) fn reml_laml_evaluate(
     // Keep the dependency-ordered BFGS/line-search loops serial, but use rayon
     // here so each accepted outer iterate evaluates its objective derivatives
     // by farming out the per-coordinate Hessian/gradient work.
-    // The full gradient-bearing penalty atom. It carries the SAME stable-basis
-    // value the cost above consumed, so `value()` and `rho_frozen_d1` are
-    // projections of one object (and any fold over this atom reports the
-    // numerically-sound stable energy, not the original-basis sum).
-    let penalty_quad_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-        &lambdas,
-        &solution.penalty_coords,
-        &solution.beta,
-    )?
-    .with_stable_value(0.5 * solution.penalty_quadratic);
-    let curvature_penalty_quad_atom =
-        crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-            &curvature_lambdas,
-            &solution.penalty_coords,
-            &solution.beta,
-        )?;
-    let rho_penalty_a_k_betas: Vec<Array1<f64>> = penalty_quad_atom.block_penalty_scores().to_vec();
-    // The fixed-β cost rate `a_k` of each ρ coordinate, the scalar the profiled scale moves by.
-    let rho_frozen_cost_rates: Vec<f64> =
-        (0..k).map(|idx| penalty_quad_atom.rho_frozen_d1(idx)).collect();
-    let rho_curvature_a_k_betas: Vec<Array1<f64>> =
-        curvature_penalty_quad_atom.block_penalty_scores().to_vec();
+    let PenaltyEnergies {
+        rho_rates: rho_frozen_cost_rates,
+        scores: rho_penalty_a_k_betas,
+    } = PenaltyEnergies::new(&lambdas, &solution.penalty_coords, &solution.beta)?;
+    let rho_curvature_a_k_betas =
+        PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
     let need_family_corrections = effective_deriv.has_corrections();
     // The constrained Laplace term's gradient reads every coordinate's mode response (gam#2765).
     let need_rho_mode_responses = need_family_corrections
@@ -1251,7 +1227,7 @@ pub(crate) fn reml_laml_evaluate(
             //
             // The β-gradient derivative is λₖSₖ(β̂-μₖ); dotting it with β̂
             // would drop the μₖ'λₖSₖμₖ half of the chain rule.
-            let a_i = penalty_quad_atom.rho_frozen_d1(idx);
+            let a_i = rho_frozen_cost_rates[idx];
 
             let coord = &solution.penalty_coords[idx];
 
@@ -1664,7 +1640,7 @@ pub(crate) fn reml_laml_evaluate(
                 (term.profiled.as_ref(), cone_profiled_dof)
             {
                 let fixed_beta_cost_rate = if coordinate < k {
-                    penalty_quad_atom.rho_frozen_d1(coordinate)
+                    rho_frozen_cost_rates[coordinate]
                 } else {
                     solution.ext_coords[coordinate - k].a
                 };

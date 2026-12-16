@@ -40,7 +40,7 @@ impl<'a> RemlState<'a> {
     /// from the cost, so the returned `value` is `−Δ_b` (likewise the gradient).
     /// The gradient is laid out over the ρ coordinates and zero-extended over
     /// external coordinates to match the unified evaluator's coordinate set in
-    /// `apply_tk_to_result`.
+    /// [`Self::add_correction`].
     ///
     /// A no-op (zeros) is returned for Gaussian-identity fits (Laplace is
     /// exact), when no direction trips the threshold, or when the importance

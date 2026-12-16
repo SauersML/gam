@@ -36,17 +36,14 @@ fn efs_penalty_like_steps(
     let (profiled_scale, dp_cgrad) = efs_profiling(solution)?;
     let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())
         .map_err(|error| format!("EFS rho: {error}"))?;
-    let penalty_quad_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-        &lambdas,
-        &solution.penalty_coords,
-        &solution.beta,
-    )
-    .map_err(|error| format!("EFS penalty-quadratic layout: {error}"))?;
+    let rho_rates = PenaltyEnergies::new(&lambdas, &solution.penalty_coords, &solution.beta)
+        .map_err(|error| format!("EFS penalty energies: {error}"))?
+        .rho_rates;
 
     // ── ρ coordinates: universal-form EFS with the gamma-precision-rate q_eff.
     let rho_step = |idx: usize| -> (usize, Option<f64>) {
         let lambda = lambdas[idx];
-        let a_i = penalty_quad_atom.rho_frozen_d1(idx);
+        let a_i = rho_rates[idx];
         let q_eff = efs_q_eff_with_gamma_rate(
             efs_q_eff(a_i, &solution.dispersion, dp_cgrad, profiled_scale),
             lambda,

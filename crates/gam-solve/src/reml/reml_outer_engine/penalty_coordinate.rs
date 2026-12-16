@@ -758,3 +758,43 @@ impl ProjectedKktResidual {
     }
 
 }
+
+/// The fixed-β penalty terms of the ρ coordinates, each measured from the
+/// coordinate's root-space anchor `c_k` (zero for an ordinary penalty, the
+/// off-face component for one projected onto an active face, gam#4170).
+pub(crate) struct PenaltyEnergies {
+    /// `½ λ_k ‖R_k β − c_k‖²`, which is also its own derivative by `ρ_k = ln λ_k`.
+    pub(crate) rho_rates: Vec<f64>,
+    /// `λ_k R_kᵀ (R_k β − c_k)`, the β-score of each energy.
+    pub(crate) scores: Vec<Array1<f64>>,
+}
+
+impl PenaltyEnergies {
+    pub(crate) fn new(
+        lambdas: &[f64],
+        coords: &[PenaltyCoordinate],
+        beta: &Array1<f64>,
+    ) -> Result<Self, String> {
+        if lambdas.len() != coords.len() {
+            return Err(format!(
+                "{} smoothing weights for {} penalty coordinates",
+                lambdas.len(),
+                coords.len()
+            ));
+        }
+        let mut rho_rates = Vec::with_capacity(coords.len());
+        let mut scores = Vec::with_capacity(coords.len());
+        for (idx, (coord, &lambda)) in coords.iter().zip(lambdas).enumerate() {
+            let rate = 0.5 * lambda * coord.shifted_quadratic(beta, 1.0);
+            let score = coord.apply_shifted_penalty(beta, lambda);
+            if !rate.is_finite() || score.iter().any(|value| !value.is_finite()) {
+                return Err(format!(
+                    "penalty coordinate {idx} at lambda {lambda} has a non-finite energy or score"
+                ));
+            }
+            rho_rates.push(rate);
+            scores.push(score);
+        }
+        Ok(Self { rho_rates, scores })
+    }
+}
