@@ -1999,45 +1999,47 @@ fn spectral_duchon_strategy(ds: &Dataset, formula: &str) -> CenterStrategy {
     spec.center_strategy.clone()
 }
 
-/// The spectral Duchon landmarks are the engine's own space-filling design
-/// (the one every other 4-D Duchon smooth uses), sized by the engine's n^0.4
-/// spatial landmark budget. They used to be a clone of R's Mersenne-Twister
-/// `set.seed(1); sample(...)` over `min(n_unique, 2000)` rows, frozen as
-/// user-provided coordinates.
+/// `k=` keeps that many functions out of twice as many centers, chosen by the engine's own
+/// space-filling design, or out of the centers the formula names.
 #[test]
-fn spectral_duchon_landmarks_are_the_engine_space_filling_design() {
+fn duchon_k_counts_functions_and_centers_counts_what_they_are_built_from() {
     let ds = spectral_duchon_dataset(64);
-    let strategy = spectral_duchon_strategy(&ds, "y ~ duchon(x1, x2, x3, x4, rank=6, order=0)");
-    let CenterStrategy::DuchonSpectral { knots, basis } = &strategy else {
-        panic!("expected spectral center strategy");
-    };
-    assert_eq!(basis.rank(), 6);
-    let budget = default_num_centers(64, 4);
-    assert!(
-        matches!(
-            knots.as_ref(),
-            CenterStrategy::EqualMassCovarRepresentative { num_centers } if *num_centers == budget
-        ),
-        "spectral landmarks must be the {budget}-center 4-D equal-mass design, got {knots:?}"
-    );
+    for (sizes, k, centers) in [("k=6", 6, 12), ("k=6, centers=20", 6, 20), ("k=40", 40, 64)] {
+        let strategy =
+            spectral_duchon_strategy(&ds, &format!("y ~ duchon(x1, x2, x3, x4, {sizes}, order=0)"));
+        let CenterStrategy::DuchonSpectral { knots, basis } = &strategy else {
+            panic!("{sizes}: expected the eigenvector basis, got {strategy:?}");
+        };
+        assert_eq!(basis.rank(), k, "{sizes}");
+        assert!(
+            matches!(
+                knots.as_ref(),
+                CenterStrategy::EqualMassCovarRepresentative { num_centers }
+                    if *num_centers == centers
+            ),
+            "{sizes}: expected the {centers}-center 4-D equal-mass design, got {knots:?}"
+        );
+    }
 }
 
-/// A retained rank above the landmark budget sizes the landmark set to that
-/// rank instead of refusing: the truncation can only keep eigenvectors a
-/// landmark set of at least that size spans.
+/// A learned range or learned axis scales would move the retained functions during the fit, so
+/// there `k=` is the number of centers.
 #[test]
-fn spectral_duchon_landmarks_span_the_requested_rank() {
+fn duchon_k_counts_centers_where_the_kernel_moves() {
     let ds = spectral_duchon_dataset(64);
-    let budget = default_num_centers(64, 4);
-    let rank = budget + 4;
-    let strategy = spectral_duchon_strategy(
-        &ds,
-        &format!("y ~ duchon(x1, x2, x3, x4, rank={rank}, order=0)"),
-    );
-    let CenterStrategy::DuchonSpectral { knots, .. } = &strategy else {
-        panic!("expected spectral center strategy");
-    };
-    assert_eq!(crate::basis::center_strategy_num_centers(knots), Some(rank));
+    for option in ["length_scale=auto", "scale_dims=true"] {
+        let strategy =
+            spectral_duchon_strategy(&ds, &format!("y ~ duchon(x1, x2, k=12, {option})"));
+        assert!(
+            !matches!(strategy, CenterStrategy::DuchonSpectral { .. }),
+            "{option}: {strategy:?}"
+        );
+        assert_eq!(
+            crate::basis::center_strategy_num_centers(&strategy),
+            Some(12),
+            "{option}"
+        );
+    }
 }
 
 /// Repeated coordinate rows never make the spectral landmark budget
@@ -2054,7 +2056,7 @@ fn spectral_duchon_builds_on_data_with_repeated_rows_2623() {
         .collect();
     data[rows - 1] = data[0].clone();
     let ds = continuous_dataset(&["y", "x1", "x2"], data);
-    let parsed = parse_formula("y ~ duchon(x1, x2, rank=8)").expect("parse");
+    let parsed = parse_formula("y ~ duchon(x1, x2, k=8)").expect("parse");
     let col_map = ds.column_map();
     let mut notes = Vec::new();
     let terms = build_termspec(&parsed.terms, &ds, &col_map, &mut notes)
@@ -2969,7 +2971,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             (_, "degree") => &["2", "1"],
             (_, "penalty_order") => &["1", "3"],
             (_, "l" | "l_max" | "l-max" | "lmax" | "max_degree" | "max-degree") => &["2", "1"],
-            (_, "rank") => &["5"],
             (_, "order" | "nullspace_order") => &["3", "0"],
             (_, "p" | "power") => &["1.5"],
             (_, "nu") => &["1.5"],

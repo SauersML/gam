@@ -25,7 +25,7 @@ class DuchonRankMappingTests(unittest.TestCase):
         )
         self.assertEqual(
             formula,
-            "duchon(pc1, pc2, pc3, pc4, rank=6, order=0, power=1.5)",
+            "duchon(pc1, pc2, pc3, pc4, k=6, order=0, power=1.5)",
         )
         self.assertNotIn("centers=", formula)
 

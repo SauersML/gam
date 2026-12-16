@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`duchon(..., k=20)` means the best 20 functions, not 20 centres.** `k` keeps the leading
+  eigenvectors of the kernel on twice as many centres, as mgcv does with its own `k`. With the same
+  number of functions the error on eight waves (500 rows) falls from 0.184 to 0.024. `centers=`
+  still gives one function per centre, and both together choose `k` functions out of that many
+  centres. `rank=` is gone: write `k=`.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

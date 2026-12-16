@@ -643,7 +643,8 @@ zero (recover the null by default; opt into overfitting). Scale-free unless
 | --- | --- | --- |
 | `order` (alias `nullspace_order`) | `1` (Linear, affine null space) | Polynomial nullspace order `p`. Polynomial block has `C(d + p, d)` columns (`p=0` → constant only, `p=1` (Linear) → `d+1` columns, `p=2` → `(d+1)(d+2)/2`). Honoured whether or not `power` is also given. |
 | `power` (alias `p`) | cubic default `s = (d−1)/2` | Riesz fractional smoothness `s`. The default gives `φ(r)=r³` in every dimension; an explicit value (e.g. `power=0` → `r²·log r` thin-plate in even `d`) is honored verbatim. |
-| `centers` (`k`) | auto | Number of centres. |
+| `k` | auto | Number of basis functions. They are the leading eigenvectors of the kernel on twice as many centres, or on `centers` many if both are given. With `length_scale`, `scale_dims=true` or a period, `k` is the number of centres. |
+| `centers` | auto | Number of centres. Without `k`, every centre gets a basis function. |
 | `length_scale` | none (scale-free) | Omitted: the pure polyharmonic kernel (no scale). `length_scale=auto`: the hybrid Duchon-Matérn kernel (κ = 1/length_scale) with κ derived from the data and learned by REML. `length_scale=<number>`: the hybrid kernel with κ pinned exactly as given, in every family (standard, survival, location-scale/GAMLSS, marginal-slope); a pinned number cannot be combined with `scale_dims=true`. |
 | `scale_dims` | `false` | Per-axis **relevance** (ARD by shrinkage): one gradient penalty `Σ(∂f/∂x_a)²` per input axis, each its own REML `λ_a`. REML flattens the surface along axes that don't earn their keep — automatic variable relevance via plain penalties. The kernel metric is held fixed at its knot-geometry init (not separately optimized). |
 | `periodic`, `period`, `period_start`, `period_end` | — | 1-D cyclic Duchon (see below). |

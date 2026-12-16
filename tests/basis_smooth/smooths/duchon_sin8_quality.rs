@@ -252,6 +252,29 @@ fn zz_measure_lambda_gap() {
     }
 }
 
+/// Twenty functions can carry eight waves, but not one on each of twenty centers: `k=` has to
+/// keep the best twenty that a wider set of centers offers.
+#[test]
+fn duchon_k_keeps_the_best_functions_and_not_the_first_centers() {
+    init_parallelism();
+    let data = make_sin_dataset(8.0, 0.10, 500, 11);
+    let x_test: Vec<f64> = (0..400).map(|i| 0.001 + 0.998 * i as f64 / 399.0).collect();
+    let y_truth: Vec<f64> = x_test
+        .iter()
+        .map(|t| (2.0 * std::f64::consts::PI * 8.0 * t).sin())
+        .collect();
+    let error = |size: &str| {
+        let formula = format!("y ~ duchon(x, {size})");
+        let fitted = fit_and_predict_diagnostics(size, &formula, &data, &x_test, &y_truth);
+        rmse(&fitted, &y_truth)
+    };
+    let (functions, centers) = (error("k=20"), error("centers=20"));
+    assert!(
+        functions < 0.5 * centers,
+        "20 functions out of 40 centers: rmse {functions:.4}; one on each of 20 centers: {centers:.4}"
+    );
+}
+
 #[test]
 fn duchon_sin8_max_error_within_budget() {
     init_parallelism();

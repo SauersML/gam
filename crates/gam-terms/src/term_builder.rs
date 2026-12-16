@@ -20,7 +20,7 @@ use crate::basis::{
     auto_spatial_center_strategy, count_unique_coordinate_rows, default_num_centers,
     default_spatial_center_strategy, provisioned_spherical_harmonic_degree,
     SPHERICAL_HARMONIC_MAX_DEGREE, minimal_embedding_order, penalized_resolution_rank,
-    starting_num_centers, thin_plate_penalty_order,
+    refined_num_centers, starting_num_centers, thin_plate_penalty_order,
 };
 use crate::fit_notes::FitNoteSink;
 use crate::inference::formula_dsl::{
@@ -4038,84 +4038,11 @@ pub(crate) fn build_smooth_basis(
                     }
                 }
             };
-            let centers_explicit = has_explicit_countwith_basis_alias(options, "centers");
-            let polynomial_cols = match nullspace_order {
-                DuchonNullspaceOrder::Zero => 1,
-                DuchonNullspaceOrder::Linear => cols.len() + 1,
-                DuchonNullspaceOrder::Degree(degree) => {
-                    crate::basis::duchon_nullspace_dimension(cols.len(), degree)
-                }
-            };
-            // #1867: spline-equivalent floor so a 1-D radial basis is not
-            // dimensioned coarser than the competing `s(x)` on identical data.
-            let univariate_floor = if cols.len() == 1 {
-                univariate_spline_basis_dim(ds.values.column(cols[0]))
-            } else {
-                0
-            };
-            let default_centers = default_duchon_center_count(
-                sizing_rows,
-                cols.len(),
-                polynomial_cols,
-                univariate_floor,
-            );
-            let spectral_rank = option_usize(options, "rank")?;
-            let center_default = match spectral_rank {
-                // The spectral basis keeps the leading `rank` eigenvectors of the
-                // kernel on its landmark set, so the landmarks are sized by the
-                // engine's own n^0.4 spatial landmark budget rather than the
-                // low-rank Duchon default, and never below the retained rank a
-                // landmark set of that size must be able to span.
-                Some(rank) => default_num_centers(sizing_rows, cols.len()).max(rank),
-                None => cap_default_spatial_centers(options, default_centers)?,
-            };
-            let requested_centers =
-                parse_countwith_basis_alias(options, "centers", center_default)?;
-            if requested_centers > ds.values.nrows() {
-                return Err(TermBuilderError::incompatible_config(format!(
-                    "Duchon smooth '{}' requested {requested_centers} centers but only {} rows are available",
-                    vars.join(", "),
-                    ds.values.nrows(),
-                ))
-                .to_string());
-            }
-            if requested_centers <= polynomial_cols {
-                return Err(TermBuilderError::incompatible_config(format!(
-                    "Duchon smooth '{}' requested basis dimension {} but order={:?} in {}D needs {} polynomial null-space columns; choose centers/k > {}",
-                    vars.join(", "),
-                    requested_centers,
-                    nullspace_order,
-                    cols.len(),
-                    polynomial_cols,
-                    polynomial_cols,
-                ))
-                .to_string());
-            }
-            if let Some(rank) = spectral_rank
-                && (rank <= polynomial_cols || rank > requested_centers)
-            {
-                return Err(TermBuilderError::incompatible_config(format!(
-                    "Duchon smooth '{}' spectral rank must satisfy {} < rank <= centers (got rank={rank}, centers={requested_centers})",
-                    vars.join(", "),
-                    polynomial_cols,
-                ))
-                .to_string());
-            }
-            let centers = requested_centers;
             let aniso_log_scales = if option_bool(options, "scale_dims")?.unwrap_or(false) {
                 Some(vec![0.0; cols.len()])
             } else {
                 None
             };
-            // Formula-level `duchon(...)` is the native Duchon reproducing-norm
-            // smoother: the always-on Primary Gram plus the polynomial trend
-            // ridge. Do not silently add collocated mass/tension penalties here.
-            // They add extra REML hyperparameters and an O(k)-support quadrature
-            // build to the default 2-D path, making `duchon(x, z)` materially
-            // slower than the equivalent thin-plate fit without a principled
-            // accuracy gain (gam#1718). Lower-order Hilbert-scale penalties remain
-            // available to callers that construct an explicit DuchonBasisSpec.
-            let operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
             // For a 1-D periodic Duchon with no EXPLICIT period, anchor the wrap
             // to the covariate DATA range rather than letting the basis builder
             // derive it from the (k-subsampled) center span. The center span is a
@@ -4152,15 +4079,89 @@ pub(crate) fn build_smooth_basis(
                 periodic.as_deref(),
                 matches!(boundary, OneDimensionalBoundary::Cyclic { .. }),
             )?;
-            if spectral_rank.is_some() && is_periodic {
-                return Err(TermBuilderError::incompatible_config(
-                    "Duchon spectral rank is defined for the scale-free open-domain kernel, \
-                     not a periodic image expansion"
-                        .to_string(),
-                )
+            let centers_explicit = has_explicit_countwith_basis_alias(options, "centers");
+            let polynomial_cols = match nullspace_order {
+                DuchonNullspaceOrder::Zero => 1,
+                DuchonNullspaceOrder::Linear => cols.len() + 1,
+                DuchonNullspaceOrder::Degree(degree) => {
+                    crate::basis::duchon_nullspace_dimension(cols.len(), degree)
+                }
+            };
+            // #1867: spline-equivalent floor so a 1-D radial basis is not
+            // dimensioned coarser than the competing `s(x)` on identical data.
+            let univariate_floor = if cols.len() == 1 {
+                univariate_spline_basis_dim(ds.values.column(cols[0]))
+            } else {
+                0
+            };
+            let default_centers = default_duchon_center_count(
+                sizing_rows,
+                cols.len(),
+                polynomial_cols,
+                univariate_floor,
+            );
+            // `k=` asks for the best basis of that many functions: the leading eigenvectors
+            // of the kernel on a set of centers one refinement wider, or on `centers=` many.
+            // A learned range or learned axis scales would move the retained space during
+            // the fit, and a periodic kernel has no such chart, so there `k=` is still the
+            // number of centers.
+            let retained = option_usize_any(options, &["k", "knots"])?.filter(|_| {
+                length_scale.is_none() && !is_periodic && aniso_log_scales.is_none()
+            });
+            let requested_centers = match retained {
+                Some(k) => option_usize(options, "centers")?.unwrap_or_else(|| {
+                    refined_num_centers(k)
+                        .min(count_unique_coordinate_rows(ds.values.view(), cols))
+                        .min(sizing_rows)
+                        .max(k)
+                }),
+                None => parse_countwith_basis_alias(
+                    options,
+                    "centers",
+                    cap_default_spatial_centers(options, default_centers)?,
+                )?,
+            };
+            if requested_centers > ds.values.nrows() {
+                return Err(TermBuilderError::incompatible_config(format!(
+                    "Duchon smooth '{}' requested {requested_centers} centers but only {} rows are available",
+                    vars.join(", "),
+                    ds.values.nrows(),
+                ))
                 .to_string());
             }
-            let center_strategy = if spectral_rank.is_some() {
+            if requested_centers <= polynomial_cols {
+                return Err(TermBuilderError::incompatible_config(format!(
+                    "Duchon smooth '{}' requested basis dimension {} but order={:?} in {}D needs {} polynomial null-space columns; choose centers/k > {}",
+                    vars.join(", "),
+                    requested_centers,
+                    nullspace_order,
+                    cols.len(),
+                    polynomial_cols,
+                    polynomial_cols,
+                ))
+                .to_string());
+            }
+            if let Some(k) = retained
+                && (k <= polynomial_cols || k > requested_centers)
+            {
+                return Err(TermBuilderError::incompatible_config(format!(
+                    "Duchon smooth '{}' needs {} < k <= centers (got k={k}, centers={requested_centers})",
+                    vars.join(", "),
+                    polynomial_cols,
+                ))
+                .to_string());
+            }
+            let centers = requested_centers;
+            // Formula-level `duchon(...)` is the native Duchon reproducing-norm
+            // smoother: the always-on Primary Gram plus the polynomial trend
+            // ridge. Do not silently add collocated mass/tension penalties here.
+            // They add extra REML hyperparameters and an O(k)-support quadrature
+            // build to the default 2-D path, making `duchon(x, z)` materially
+            // slower than the equivalent thin-plate fit without a principled
+            // accuracy gain (gam#1718). Lower-order Hilbert-scale penalties remain
+            // available to callers that construct an explicit DuchonBasisSpec.
+            let operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
+            let center_strategy = if retained.is_some() {
                 // The landmarks are the same space-filling design as every other
                 // Duchon smooth, held at the requested count: the joint spatial
                 // planner may not resize a set whose count the retained rank is
@@ -4175,7 +4176,7 @@ pub(crate) fn build_smooth_basis(
             } else {
                 duchon_center_strategy(centers, cols.len(), !centers_explicit)
             };
-            let center_strategy = match spectral_rank {
+            let center_strategy = match retained {
                 Some(rank) => CenterStrategy::DuchonSpectral {
                     knots: Box::new(center_strategy),
                     basis: DuchonSpectralBasis::Fresh { rank },
@@ -5947,7 +5948,6 @@ pub(crate) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
     "centers",
     "k",
     "knots",
-    "rank",
     "power",
     "p",
     "nullspace_order",
