@@ -2816,6 +2816,7 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
+            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: true,
         }
@@ -7663,10 +7664,6 @@ pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
     let sigmoid = |z: f64| 1.0 / (1.0 + (-z).exp());
 
     let eta = x.dot(&beta0);
-    let w: Array1<f64> = eta.mapv(|e| {
-        let m = sigmoid(e);
-        m * (1.0 - m)
-    });
     let c: Array1<f64> = eta.mapv(|e| {
         let m = sigmoid(e);
         m * (1.0 - m) * (1.0 - 2.0 * m)

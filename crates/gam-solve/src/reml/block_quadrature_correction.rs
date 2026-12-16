@@ -198,11 +198,7 @@ impl<'a> RemlState<'a> {
     /// none: its search runs on BFGS curvature and its smoothing-corrected
     /// covariance refuses with this reason.
     pub(crate) fn block_correction_hessian_refusal(&self) -> Option<String> {
-        if self
-            .block_correction_admission
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == 0
-        {
+        if !self.block_correction_latched() {
             return None;
         }
         self.block_correction_axis_orders
@@ -210,6 +206,13 @@ impl<'a> RemlState<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|latch| latch.hessian_refusal.clone())
+    }
+
+    /// Whether this fit's criterion carries the #784 correction.
+    pub(crate) fn block_correction_latched(&self) -> bool {
+        self.block_correction_admission
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
     }
 
     pub(crate) fn block_correction_admission_deferred(&self) -> bool {
