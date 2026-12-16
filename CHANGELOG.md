@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **A survival fit whose rows all enter late no longer needs a single best fit.** The likelihood of
+  such rows has only differences of the cumulative hazard, and it often grows until the baseline
+  stops rising, at a level without limit. gam refused these tables: about half of 240 simulated
+  ones with 12 to 900 rows. The posterior is an ordinary one, and where the search finds no best
+  fit, `survival_likelihood="transformation"` now averages over the baseline's total rise and
+  reports the mean and the covariance of that average. Fits that already worked do not change.
+  Weibull fits and fits of several causes still need a best fit.
+
 - **One kernel for the exact tension and stiffness penalties of a Duchon smooth.** Smooths with a
   length scale use the exact integral where it exists. gam had several routes to it: per-axis
   metrics, smooths without a length scale and an operator form, none of which a fit could reach.
