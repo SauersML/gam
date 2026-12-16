@@ -10,7 +10,7 @@
 //! - `test_support` — thread-local penalized-deviance trace harness.
 
 use super::{
-    ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
+    CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
     PirlsStatus, SoftAcceptProgress, WorkingModel, WorkingModelIterationInfo,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
     add_scaled_diagonal,

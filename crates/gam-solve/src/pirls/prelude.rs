@@ -11,8 +11,8 @@ pub(crate) use crate::estimate::EstimationError;
 pub(crate) use crate::estimate::reml::{FirthDenseOperator, FirthDesignFactor};
 
 pub(crate) use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, FaerLinalgError, FaerSymmetricFactor, array1_to_col_matmut, fast_ab,
-    fast_av, fast_av_into, householder_r,
+    FaerCholesky, FaerEigh, FaerSymmetricFactor, array1_to_col_matmut, fast_ab, fast_av,
+    fast_av_into, householder_r,
 };
 
 pub(crate) use gam_linalg::sparse_exact::{factorize_sparse_spd, solve_sparse_spd};
@@ -38,7 +38,7 @@ pub(crate) use faer::sparse::SparseColMat;
 
 pub(crate) use faer::Side;
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, ShapeBuilder, Zip};
+pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, ShapeBuilder};
 
 pub(crate) use rayon::iter::{
     IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
