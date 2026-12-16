@@ -4138,6 +4138,7 @@ impl<'a> RemlState<'a> {
             prev_warm_start_rho: RwLock::new(None),
             block_correction_admission: AtomicUsize::new(0),
             block_correction_value_band: std::sync::Mutex::new(None),
+            block_corrections: Default::default(),
             block_correction_decision: std::sync::Mutex::new(
                 BlockCorrectionDecision::AtFirstEngagedEvaluation,
             ),
@@ -6764,7 +6765,6 @@ impl<'a> RemlState<'a> {
             criterion_rank_decision: Arc::new(std::sync::OnceLock::new()),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
-            block_local_correction: Default::default(),
         })
     }
 
@@ -6919,7 +6919,6 @@ impl<'a> RemlState<'a> {
                 cell
             },
             penalty_scores_at_mode: std::sync::OnceLock::new(),
-            block_local_correction: Default::default(),
         }))
     }
 
