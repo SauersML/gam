@@ -2955,6 +2955,44 @@ fn build_parametric_constraint_block_for_term(
     Ok(c)
 }
 
+/// `X·T` stored sparse, when so many rows of `X` are empty that the product
+/// stays below the density of a sparse term collection: a smooth gated to one
+/// level of a factor.
+fn row_sparse_product(
+    x: &SparseColMat<usize, f64>,
+    transform: &Array2<f64>,
+) -> Option<DesignMatrix> {
+    let (symbolic, entries) = x.parts();
+    let mut place = vec![usize::MAX; x.nrows()];
+    for &row in symbolic.row_idx() {
+        place[row] = 0;
+    }
+    let mut rows = Vec::new();
+    for (row, place) in place.iter_mut().enumerate() {
+        if *place == 0 {
+            *place = rows.len();
+            rows.push(row);
+        }
+    }
+    if rows.len() as f64 > BLOCK_SPARSE_MAX_DENSITY * x.nrows() as f64 {
+        return None;
+    }
+    let mut occupied = Array2::<f64>::zeros((rows.len(), x.ncols()));
+    for (column, mut values) in occupied.columns_mut().into_iter().enumerate() {
+        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+            values[place[symbolic.row_idx()[entry]]] = entries[entry];
+        }
+    }
+    let product = fast_ab(&occupied, transform);
+    Some(sparse_columns(
+        x.nrows(),
+        product.ncols(),
+        (0..=product.ncols()).map(|column| column * rows.len()).collect(),
+        rows.repeat(product.ncols()),
+        product.t().iter().copied().collect(),
+    ))
+}
+
 pub fn apply_smooth_transform_to_design(
     design_local: DesignMatrix,
     transform: &Array2<f64>,
@@ -2972,6 +3010,9 @@ pub fn apply_smooth_transform_to_design(
             ))
         }
         DesignMatrix::Sparse(inner) => {
+            if let Some(product) = row_sparse_product(&inner, transform) {
+                return Ok(product);
+            }
             // The same lazy `X · T` as the dense arm, over the sparse inner: `apply` is
             // `X (T v)` through the sparse matvec and `diag_xtw_x` is `Tᵀ (XᵀWX) T` from
             // the sparse cross-product, so no n×p dense copy exists. An operator-backed

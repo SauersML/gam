@@ -1782,3 +1782,57 @@ mod declared_joint_unpenalized_dim_tests {
         assert_eq!(declared_joint_unpenalized_dim(0, &[]), 0);
     }
 }
+
+#[cfg(test)]
+mod level_design_tests {
+    use super::*;
+    use crate::smooth::apply_smooth_transform_to_design;
+
+    /// Every per-level design is the row-wise product of the contrast row of the
+    /// row's level with the marginal row, whichever way it is stored, and so is
+    /// its product with a coefficient transform. The level codes include a
+    /// negative zero and a level no curve knows.
+    #[test]
+    fn a_level_design_is_the_row_wise_contrast_product() {
+        let (n, p) = (90, 3);
+        let base = Array2::from_shape_fn((n, p), |(i, j)| ((i * 7 + j * 5) % 11) as f64 - 4.0);
+        for n_levels in [2usize, 12] {
+            let levels: Vec<u64> = (0..n_levels).map(|level| (level as f64).to_bits()).collect();
+            let codes = Array1::from_shape_fn(n, |i| match i % (n_levels + 1) {
+                0 => -0.0,
+                code => code as f64,
+            });
+            let row_levels = level_indices(codes.view(), &levels);
+            let helmert = orthonormal_helmert_contrasts(n_levels);
+            for contrasts in [Array2::eye(n_levels), helmert] {
+                let dense = Array2::from_shape_fn((n, p * contrasts.ncols()), |(i, column)| {
+                    let level = i % (n_levels + 1);
+                    if level == n_levels {
+                        return 0.0;
+                    }
+                    contrasts[[level, column / p]] * base[[i, column % p]]
+                });
+                let design = level_contrast_design(base.view(), &row_levels, contrasts.view());
+                assert_eq!(design.to_dense(), dense);
+                let filled = dense.iter().filter(|value| **value != 0.0).count();
+                if filled as f64 > BLOCK_SPARSE_MAX_DENSITY * dense.len() as f64 {
+                    assert!(design.as_sparse().is_none());
+                }
+            }
+            // One curve, seen at the rows of one level: its transform keeps the
+            // empty rows empty and is stored sparse with them.
+            let one = level_indices(codes.view(), &levels[1..2]);
+            let design = level_contrast_design(base.view(), &one, Array2::eye(1).view());
+            let transform = Array2::from_shape_fn((p, 2), |(i, j)| (i as f64 - 1.0) * (j as f64 + 0.5));
+            let expected = design.to_dense().dot(&transform);
+            let sparse = design.as_sparse().is_some();
+            assert_eq!(sparse, n_levels == 12);
+            let product = apply_smooth_transform_to_design(design, &transform, "level curve")
+                .expect("transform applies");
+            assert_eq!(product.as_sparse().is_some(), sparse);
+            for (got, want) in product.to_dense().iter().zip(&expected) {
+                assert!((got - want).abs() < 1e-12, "{got} against {want}");
+            }
+        }
+    }
+}

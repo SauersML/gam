@@ -1038,6 +1038,65 @@ impl DenseDesignOperator for BandedRowsDesign {
     }
 }
 
+#[cfg(test)]
+mod banded_rows_design_tests {
+    use super::*;
+
+    /// Every product of the operator is the product with the dense `B·T` it
+    /// stands for. The cyclic basis has as many functions as a row has entries,
+    /// so its bands wrap; the operator once had the columns of a cyclic smooth
+    /// rotated against its in-memory design.
+    #[test]
+    fn operator_products_are_those_of_the_dense_design() {
+        let knots = internal::generate_full_knot_vector((0.0, 1.0), 3, 3).unwrap();
+        let bases: [Arc<dyn BandedRows>; 2] = [
+            Arc::new(BsplineRows::new(knots.view(), 3, 0).unwrap().into_owned()),
+            Arc::new(PeriodicBsplineRows::new(0.1, 0.8, 3, 4, 0).unwrap()),
+        ];
+        let n = 2 * ROWS_PER_TASK + 77;
+        let data = Array1::from_shape_fn(n, |i| -0.3 + 1.6 * ((i * 37) % 101) as f64 / 100.0);
+        let weights = Array1::from_shape_fn(n, |i| ((i % 7) as f64) - 1.5);
+        for rows in bases {
+            let k = rows.ncols();
+            let transform = Array2::from_shape_fn((k, k - 1), |(i, j)| {
+                ((i * 5 + j * 3) % 7) as f64 / 7.0 - 0.4
+            });
+            let values = rows.dense(data.view());
+            let raw = BandedRowsDesign::new(data.view(), rows);
+            for (design, dense) in [
+                (raw.clone(), values.clone()),
+                (raw.in_chart(Some(&transform)).unwrap(), values.dot(&transform)),
+            ] {
+                let close = |got: &Array2<f64>, want: &Array2<f64>| {
+                    assert_eq!(got.dim(), want.dim());
+                    for (got, want) in got.iter().zip(want) {
+                        assert!((got - want).abs() <= 1e-9, "{got} against {want}");
+                    }
+                };
+                let column = |values: Array1<f64>| values.insert_axis(Axis(1));
+                let theta = Array1::from_shape_fn(dense.ncols(), |j| 0.3 * j as f64 - 0.5);
+                close(&design.to_dense(), &dense);
+                close(&column(design.apply(&theta)), &column(dense.dot(&theta)));
+                close(
+                    &column(design.apply_transpose(&weights)),
+                    &column(dense.t().dot(&weights)),
+                );
+                let weighted = &dense * &weights.view().insert_axis(Axis(1));
+                close(
+                    &design.diag_xtw_x(&weights).unwrap(),
+                    &dense.t().dot(&weighted),
+                );
+                let window = 1000..1500;
+                close(
+                    &design.try_row_chunk(window.clone()).unwrap(),
+                    &dense.slice(s![window, ..]).to_owned(),
+                );
+                close(&design.into_design_matrix().to_dense(), &dense);
+            }
+        }
+    }
+}
+
 /// Data stored for streaming (on-the-fly) recomputation of radial jet scalars.
 /// Instead of persisting O(n*k*(d+2)) arrays, the operator stores the original
 /// data/centers/eta and recomputes q/t/s per chunk during matvec operations.
