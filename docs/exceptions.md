@@ -39,21 +39,15 @@ If a small, clean dataset still fails, please open an issue with the message.
 
 ## Handling errors in code
 
-Catch the class, not the text. More specific classes exist where a program may
-want to react differently:
+Catch the class, not the text. Two classes name a more specific case:
 
 | Class | Raised when |
 | --- | --- |
 | `ColumnNotFoundError` | A formula names a column that is not in the data. Has `column`, `available` and `similar`. |
 | `SchemaMismatchError` | New data lack a column or have the wrong type. `model.check(new)` lists every problem. |
-| `PredictInputError` | A cell of the new data is missing, infinite or a level never seen. |
-| `PerfectSeparationError` | A covariate predicts a binary outcome perfectly. |
-| `ModelOverparameterizedError` | More coefficients than the rows can determine. |
-| `FitConvergenceError` | The smoothing or coefficient search stopped early. |
 
-`category`, `variant`, `causes` and `fields` on a fit error hold the same
-information as the message in a form a program can read. All classes are in
-`gamfit.errors`.
+`error.category` and `error.variant` say which failure of the engine it was, in a
+form a program can read. They are `None` when Python refused the call before the fit.
 
 `RustExtensionUnavailableError`, an `ImportError`, means the compiled part of
 gamfit did not load. Reinstall with `pip install --force-reinstall gamfit`.

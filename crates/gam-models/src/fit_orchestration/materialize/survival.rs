@@ -477,7 +477,7 @@ pub(crate) fn materialize_survival<'a>(
         termspec_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     let mut unidentified_scalar_terms = Vec::new();
@@ -627,7 +627,7 @@ pub(crate) fn materialize_survival<'a>(
             termspec_col_map,
             &mut inference_notes,
             config.scale_dimensions,
-            config.smooth_overrides.as_ref(),
+            &config.smooths,
             None,
         )?
     } else {
@@ -733,7 +733,7 @@ pub(crate) fn materialize_survival<'a>(
                     &aliased_col_map,
                     &mut inference_notes,
                     config.scale_dimensions,
-                    config.smooth_overrides.as_ref(),
+                    &config.smooths,
                     None,
                 )?;
                 unidentified_scalar_terms.extend(prune_unidentified_linear_terms_for_marginal_slope(

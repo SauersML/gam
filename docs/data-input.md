@@ -19,12 +19,13 @@ pass their tables.
   as `"0"` and `"1"` stay labels.
 - To treat a numeric column as a factor, write `factor(year)` or `group(year)` in
   the formula.
-- Dates, times and complex numbers are refused. Turn them into numbers first.
+- Dates, times and complex numbers are refused in the columns the model uses.
+  Turn them into numbers first.
 
 ## Missing values
 
 `NaN`, infinite, `None` and empty cells are refused in the columns the formula
-uses, with the column and row in the message. Other columns may have gaps.
+uses, with the column and row in the message. Other columns may hold anything.
 gamfit does not impute, so drop or fill those rows first:
 
 ```python
@@ -51,6 +52,9 @@ print(problems.ok)
 for issue in problems.issues:
     print(issue.kind, issue.column, issue.message)
 ```
+
+A NumPy array has no column names. A model that was fitted on a named table reads
+its columns as the predictors, in the order of the training table.
 
 A level never seen in training is an error for `site` and `factor(site)`. For
 `group(site)` it is predicted at the average of the groups.

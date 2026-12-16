@@ -74,7 +74,7 @@ For the evidence for a single term, see [p-values](pvalues.md).
 
 ```python
 summary = model.summary()
-summary["deviance"], summary["scale"], summary["reml_score"]
+summary.deviance, summary.scale, summary.reml_score
 summary.smooth_terms_frame()            # edf and p-value of each smooth
 summary.coefficients_frame()
 summary.notes                           # what gamfit changed or chose for you
@@ -84,7 +84,7 @@ model.smoothing_parameters()
 `reml_score` is `None` when the model reproduces the response exactly, because no
 finite score exists then.
 
-`summary()["convergence"]` describes the optimizer. It says nothing about whether
+`summary().convergence` describes the optimizer. It says nothing about whether
 the family or the formula is right.
 
 ## A report to share
@@ -111,18 +111,8 @@ prints approximate leave-one-out diagnostics.
 
 ```python
 check = gamfit.validate_formula(data, "y ~ s(x) + s(z)")
-print(check["model_class"], check["family_name"])
+print(check.model_class, check.family_name)
 ```
 
-Accepts these parser/materialization keyword arguments from `gamfit.fit`,
-with the same semantics, and does no fitting:
-`family`, `negative_binomial_theta`, `expectile_tau`, `offset`, `weights`,
-`transformation_normal`, `transformation_normal_stage1`,
-`survival_likelihood`, `survival_time_anchor`, `baseline_target`,
-`baseline_scale`, `baseline_shape`, `baseline_rate`, `baseline_makeham`,
-`z_column`, `residual_columns`, `link`, `slope_formula`, `frailty_kind`, `frailty_sd`,
-`hazard_loading`, `scale_dimensions`, `firth`, `noise_formula`,
-`noise_offset`, `flexible_link`, `config`.
-
-It refuses the fit-only objects `constraints`, `latents`, `penalties`, `smooths`,
-`precision_hyperpriors` and `response_geometry`.
+It takes the options of `gamfit.fit`, except `warm_start_from`, `fisher_rao_w` and those
+that start with `response_`.

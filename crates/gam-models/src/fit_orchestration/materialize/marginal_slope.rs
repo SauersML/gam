@@ -230,7 +230,7 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         &aliased_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     let mut unidentified_scalar_terms = prune_unidentified_linear_terms_for_marginal_slope(
@@ -245,7 +245,7 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         &aliased_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     unidentified_scalar_terms.extend(prune_unidentified_linear_terms_for_marginal_slope(

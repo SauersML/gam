@@ -55,7 +55,7 @@ model = gamfit.fit(cohort, "Surv(entry, exit, event) ~ s(age)",
                    survival_likelihood="location-scale", noise_formula="s(age)")
 prediction = model.predict(cohort.head(3), interval=0.95)
 print(prediction.survival_at([1, 5, 10]))
-print(prediction.survival_se_at([1, 5, 10]))
+lower, upper = prediction.survival_interval_at([1, 5, 10])
 ```
 
 `noise_formula` cannot be combined with `slope_formula`, `transformation_normal`

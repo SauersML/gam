@@ -99,8 +99,7 @@ def test_check_reports_nonfinite_covariate_as_an_issue(bad: float) -> None:
     )
 
 
-def test_documented_safe_predict_guard_raises_valueerror_not_gamerror() -> None:
-    """The guard from the module docstring."""
+def test_a_guarded_prediction_raises_the_error_of_the_check() -> None:
     model = _fitted()
 
     def safe_predict(model: Any, data: Any) -> Any:
@@ -109,16 +108,9 @@ def test_documented_safe_predict_guard_raises_valueerror_not_gamerror() -> None:
             check.raise_for_error()
         return model.predict(data)
 
-    # The guard's contract: a bad frame surfaces as the ValueError that
-    # ``raise_for_error()`` documents, never as a raw engine error escaping
-    # from inside ``check()`` itself.
-    with pytest.raises(ValueError) as caught:
+    # ``check()`` itself would raise a plain ``DataError``.
+    with pytest.raises(gamfit.errors.SchemaMismatchError):
         safe_predict(model, _holed(np.nan))
-
-    assert not isinstance(caught.value, gamfit.errors.GamfitError), (
-        "the engine error escaped from inside check(), so the guard never ran: "
-        f"{type(caught.value).__name__}: {caught.value}"
-    )
 
 
 def test_predict_still_rejects_a_nonfinite_modeled_covariate() -> None:

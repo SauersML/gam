@@ -112,9 +112,9 @@ compete; use the cumulative incidence.
 
 ## Uncertainty
 
-`predict(..., interval=0.95)` adds standard errors, such as
-`prediction.survival_se_at(times)` for location-scale models and `cif_se` for
-competing risks. Competing risks need `covariance_mode="conditional"`, because
+With `predict(..., interval=0.95)`, `prediction.survival_interval_at(times)` returns
+the lower and upper limits of the survival curve, and competing risks have the
+standard error `cif_se`. Competing risks need `covariance_mode="conditional"`, because
 they have no correction for smoothing uncertainty yet.
 
 ## Frailty

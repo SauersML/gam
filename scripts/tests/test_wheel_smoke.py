@@ -137,7 +137,6 @@ class WheelContentTests(unittest.TestCase):
     def test_package_sources_marker_and_extension_are_clean(self):
         paths = [
             "gamfit/__init__.py",
-            "gamfit/diagnostics/__init__.py",
             "gamfit/_rust.pyi",
             "gamfit/py.typed",
             "gamfit/_rust.abi3.so",
@@ -160,7 +159,7 @@ class WheelContentTests(unittest.TestCase):
             "gamfit/tests/data/fixture.csv",
             "gamfit/src/lib.rs",
             "gamfit/examples/demo.ipynb",
-            "gamfit/diagnostics/_rust.abi3.so",
+            "gamfit/nested/_rust.abi3.so",
             "gamfit/_other.abi3.so",
             "README.md",
         ]

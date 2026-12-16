@@ -32,7 +32,10 @@ from gamfit._binding import rust_module
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / "bench"
-sys.path.insert(0, str(ROOT))
+# Appended, not prepended: the checkout's `gamfit/` has no compiled extension, so
+# ahead of site-packages it would shadow the installed package here and in every
+# worker process this one starts.
+sys.path.append(str(ROOT))
 from bench.run_suite import (  # noqa: E402
     _formula_rhs_from_terms,
     _mgcv_formula_for_scenario,

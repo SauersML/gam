@@ -9,12 +9,6 @@ row's gradient `∂φ(‖t − c‖)/∂t` has norm `|φ'(r)|`:
   fit proceeds;
 * a kernel with a cone point at the center (Matérn ν = 1/2) has no gradient there,
   and the fit is refused by name when the latent operator is built.
-
-Before, both classes died on "fit_table panicked inside Rust boundary: ...
-DegenerateAtCollision": the collision classifier read the Duchon block's
-opposite-signed ψ-scaling exponent and demanded a finite Hessian scalar where the
-gradient needs only `φ'(0⁺) = 0`, and `LatentCoordDerivativeOp::materialize_local`
-turned the error into a panic.
 """
 
 from __future__ import annotations
@@ -69,3 +63,26 @@ def test_a_cone_point_latent_kernel_is_refused_by_name_not_by_a_panic() -> None:
     with pytest.raises(gamfit.errors.GamfitError, match="cone point") as refusal:
         _fit("y ~ s(t, bs='matern', nu=1/2, centers=12)", 1)
     assert "panicked inside Rust boundary" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("terms", ["s(t) + s(t, by=w)", "s(t, by=w) + s(t)"])
+def test_a_latent_of_two_smooths_is_refused(terms: str) -> None:
+    # The search followed the gradient of the first smooth and moved the points of both.
+    data, theta, _ = _fixture()
+    latent = gamfit.smooth.LatentCoord(
+        n=N, d=1, init=theta[:, None], aux_prior={"u": theta[:, None]}
+    )
+    with pytest.raises(ValueError, match="moves the points of one smooth .* has 2"):
+        gamfit.fit(data.assign(w=1.0 + theta), f"y ~ {terms}", latents={"t": latent})
+
+
+@pytest.mark.parametrize("by", ["w", "g"])
+def test_a_latent_smooth_with_a_by_variable_is_refused(by: str) -> None:
+    # The gradient left out the factor `w`, or came from the curve of the first level alone.
+    data, theta, _ = _fixture()
+    data = data.assign(w=1.0 + theta, g=np.where(theta < 3.0, "a", "b"))
+    latent = gamfit.smooth.LatentCoord(
+        n=N, d=1, init=theta[:, None], aux_prior={"u": theta[:, None]}
+    )
+    with pytest.raises(ValueError, match="cannot have a by= variable"):
+        gamfit.fit(data, f"y ~ s(t, by={by}, bs='duchon')", latents={"t": latent})
