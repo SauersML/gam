@@ -871,14 +871,17 @@ pub fn build_matern_basiswithworkspace(
     spec: &MaternBasisSpec,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
-    build_matern_basis_seeded(data, spec, workspace, AnisoSeedMode::AutoSeedFromGeometry)
+    build_matern_basis_seeded(data, spec, workspace, AnisoSeedMode::AutoSeedFromGeometry, true)
 }
 
+/// The penalties cost O(d²k³) and never touch the design or the metadata: a caller that reads
+/// only those passes `realize_penalties = false` and gets empty penalty lists.
 pub(crate) fn build_matern_basis_seeded(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
     workspace: &mut BasisWorkspace,
     aniso_seed_mode: AnisoSeedMode,
+    realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
     let length_scale = spec.length_scale.resolved().ok_or_else(|| {
         BasisError::InvalidInput(
@@ -1052,7 +1055,11 @@ pub(crate) fn build_matern_basis_seeded(
         input_scale: crate::IsotropicScale::ONE,
         aniso_log_scales: aniso,
     };
-    let penalties = matern_operator_penalty_triplet_from_metadata(&metadata)?;
+    let penalties = if realize_penalties {
+        matern_operator_penalty_triplet_from_metadata(&metadata)?
+    } else {
+        FilteredPenalties { active: Vec::new(), dropped: Vec::new() }
+    };
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
@@ -3089,7 +3096,13 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
     // sized to the FULL center set while the forward penalties are sized to the
     // REDUCED set. Pull the realized centers, transform, and anisotropy from the
     // value build so the two are byte-consistent by construction.
-    let base = build_matern_basiswithworkspace(data, spec, workspace)?;
+    let base = build_matern_basis_seeded(
+        data,
+        spec,
+        workspace,
+        AnisoSeedMode::AutoSeedFromGeometry,
+        false,
+    )?;
     let (base_centers, base_transform, base_aniso, length_scale) = match &base.metadata {
         BasisMetadata::Matern {
             centers,
@@ -3222,6 +3235,7 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
         spec,
         &mut BasisWorkspace::default(),
         AnisoSeedMode::Literal,
+        false,
     )?;
     let (base_centers, z_opt, base_aniso, length_scale) = match &base.metadata {
         BasisMetadata::Matern {

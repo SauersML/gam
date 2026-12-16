@@ -6914,7 +6914,13 @@ pub(crate) fn build_single_local_smooth_term_for(
                 &mut spec_local.center_strategy,
             )?;
             spec_local.length_scale.set_resolved(standardized_length(scale, original_length_scale));
-            let mut result = build_matern_basiswithworkspace(x.view(), &spec_local, workspace)?;
+            let mut result = build_matern_basis_seeded(
+                x.view(),
+                &spec_local,
+                workspace,
+                AnisoSeedMode::AutoSeedFromGeometry,
+                realize_penalties,
+            )?;
             if let BasisMetadata::Matern { input_scale, length_scale, .. } = &mut result.metadata {
                 *input_scale = scale;
                 *length_scale = crate::OriginalUnits::new(original_length_scale);

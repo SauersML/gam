@@ -1,7 +1,7 @@
 //! Latent-coordinate designs and their input-location jets: the forward designs the latent REML outer problem
 //! (`gam_models::latent_outer`) differentiates, moved from gam-pyffi (#2899 F6).
 
-use crate::basis::{bspline_tensor_first_derivative, build_duchon_basis, build_duchon_basis_mixed_periodicity_auto, build_matern_basis, build_periodic_bspline_basis_1d, build_spherical_spline_basis, CenterStrategy, create_duchon_basis_1d_derivative_dense, duchon_effective_nullspace_order, duchon_kernel_constraint_nullspace, duchon_nullspace_order_from_m, duchon_polynomial_first_derivative_nd, duchon_pure_kernel_amplification, duchon_radial_first_derivative_nd, DuchonBasisSpec, evaluate_bspline_basis_scalar, matern_radial_first_derivative_nd, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu, OneDimensionalBoundary, periodic_bspline_first_derivative_nd, PeriodicBSplineBasisSpec, resolve_duchon_orders, SpatialIdentifiability, sphere_first_derivative_nd, SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability, SplineScratch};
+use crate::basis::{bspline_tensor_first_derivative, build_duchon_basis, build_duchon_basis_mixed_periodicity_auto, build_matern_basis_seeded, AnisoSeedMode, BasisWorkspace, build_periodic_bspline_basis_1d, build_spherical_spline_basis, CenterStrategy, create_duchon_basis_1d_derivative_dense, duchon_effective_nullspace_order, duchon_kernel_constraint_nullspace, duchon_nullspace_order_from_m, duchon_polynomial_first_derivative_nd, duchon_pure_kernel_amplification, duchon_radial_first_derivative_nd, DuchonBasisSpec, evaluate_bspline_basis_scalar, matern_radial_first_derivative_nd, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu, OneDimensionalBoundary, periodic_bspline_first_derivative_nd, PeriodicBSplineBasisSpec, resolve_duchon_orders, SpatialIdentifiability, sphere_first_derivative_nd, SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability, SplineScratch};
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
 
 pub fn latent_basis_kind(value: &str) -> Result<&'static str, String> {
@@ -681,8 +681,14 @@ pub fn build_latent_forward_design(
                 aniso_log_scales: None,
                 periodic: None,
             };
-            let built = build_matern_basis(t_mat.view(), &spec)
-                .map_err(|err| format!("failed to evaluate Matérn latent basis: {err}"))?;
+            let built = build_matern_basis_seeded(
+                t_mat.view(),
+                &spec,
+                &mut BasisWorkspace::default(),
+                AnisoSeedMode::Literal,
+                false,
+            )
+            .map_err(|err| format!("failed to evaluate Matérn latent basis: {err}"))?;
             let design = built
                 .design
                 .try_to_dense_by_chunks("latent_matern_design")

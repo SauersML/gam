@@ -322,13 +322,13 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
         },
         input_scale: None,
     };
-    for (basis, product, taken) in [
-        (&line, vec![0], Some(&x)),
-        (&line, vec![0, 1], None),
-        (&line, vec![1, 0], None),
-        (&surface, vec![0], Some(&x)),
-        (&surface, vec![0, 1], Some(&xz)),
-        (&surface, vec![1, 0], Some(&xz)),
+    for (basis, variables, product, taken) in [
+        (&line, 1, vec![0], Some(&x)),
+        (&line, 1, vec![0, 1], None),
+        (&line, 1, vec![1, 0], None),
+        (&surface, 2, vec![0], Some(&x)),
+        (&surface, 2, vec![0, 1], Some(&xz)),
+        (&surface, 2, vec![1, 0], Some(&xz)),
     ] {
         let case = format!("product {product:?} beside {}", basis.structural_kind());
         let spec = TermCollectionSpec {
@@ -356,8 +356,12 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
         let smooth = design.smooth.term_designs[0]
             .try_to_dense_arc("smooth design")
             .expect("dense smooth");
-        let outside = share_outside_span(full.as_ref(), &x);
-        assert!(outside < 1e-7, "{case}: {outside:.1e} of x is in no term");
+        // A surface carries both variables, a curve its own.
+        let of_the_smooth = [("x", &x), ("z", &z)].into_iter().take(variables);
+        for (name, column) in of_the_smooth {
+            let outside = share_outside_span(full.as_ref(), column);
+            assert!(outside < 1e-7, "{case}: {outside:.1e} of {name} is in no term");
+        }
         for (name, column) in [("x", &x), ("xz", &xz)] {
             let cross = smooth.t().dot(column);
             let size = smooth.iter().map(|v| v * v).sum::<f64>().sqrt() * column.dot(column).sqrt();

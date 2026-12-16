@@ -145,7 +145,7 @@ impl FixedRowSpaceProjector {
     ///
     /// The largest `sin θ` between the two spans decides, the top singular value of
     /// `Q − X(XᵀX)⁻XᵀQ`. The residual is formed row by row, because `1 − cos²θ` cannot resolve a
-    /// small angle. A contained constant comes out near `κ·ε` and a merely correlated one between
+    /// small angle; the Gram of the residual itself can. A contained constant comes out near `κ·ε` and a merely correlated one between
     /// 0.1 and 1, far on either side of `√ε`.
     pub fn is_spanned_by(&self, design: &DesignMatrix) -> Result<bool, BasisError> {
         if self.rank() == 0 {
@@ -164,19 +164,18 @@ impl FixedRowSpaceProjector {
             row *= if value > floor { 1.0 / value } else { 0.0 };
         }
         let coefficients = fast_ab(&eigenvectors, &coordinates);
-        let mut residual = self.range_basis.clone();
+        let mut gram = Array2::<f64>::zeros((self.rank(), self.rank()));
         for start in (0..design.nrows()).step_by(DESIGN_CROSS_CHUNK_SIZE) {
             let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(design.nrows());
             let chunk = design
                 .try_row_chunk(start..end)
                 .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
-            residual
-                .slice_mut(s![start..end, ..])
-                .scaled_add(-1.0, &fast_ab(&chunk, &coefficients));
+            let range_rows = self.range_basis.slice(s![start..end, ..]);
+            gram += &fast_ata(&(&range_rows - &fast_ab(&chunk, &coefficients)));
         }
-        let (_, sines, _) = gam_linalg::faer_ndarray::FaerSvd::svd(&residual, false, false)
-            .map_err(BasisError::LinalgError)?;
-        Ok(sines.iter().all(|&sine| sine <= f64::EPSILON.sqrt()))
+        let (sines_squared, _) =
+            FaerEigh::eigh(&gram, Side::Lower).map_err(BasisError::LinalgError)?;
+        Ok(sines_squared.iter().all(|&value| value <= f64::EPSILON))
     }
 
     /// `(P_C X)ᵀ(P_C X)`, from residuals formed row by row: where the block is contained,
