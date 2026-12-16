@@ -5,6 +5,10 @@
   which could miss a fast wave altogether. Now every size is compared on the working data of the
   fit at hand, and the smooth is refitted at the smallest one with the best evidence.
 
+- **A default `te(x, z)` gets a finer margin only when its residuals ask for one.** Each margin used to
+  be refitted at twice its intervals even where the first fit left nothing over. Now that happens
+  only where the residuals show structure the basis cannot follow.
+
 - **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
   a fit recorded no error for its criterion, so it was never compared with a larger basis and
   stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the

@@ -31,8 +31,8 @@ use gam_terms::smooth::AdaptiveResolution;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
-///   for: this loop proposes every level unconditionally, so a refusal there is
-///   the outcome of an experiment the engine chose to run.
+///   for: a refusal there is the outcome of an experiment the engine chose to
+///   run.
 ///
 /// The refinements are tried jointly for the terms that fit the residual rank
 /// together, then alone in formula order. A tensor smooth has several
@@ -186,23 +186,14 @@ fn certified_refinement(
             {
                 continue;
             }
-            if let [single] = attempt.as_slice()
-                && single.splits_several_margins()
-                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
-            {
-                log_refinements(&attempt, "not tried, the residuals show nothing");
-                open[single.term_index] = 0;
-                continue;
-            }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
             // A refit that does not converge certifies nothing, which is the
             // same state as one that converges and certifies no criterion gain:
             // the absence of evidence that the larger basis is better. It used
             // to be the one outcome that discarded the incumbent — a converged,
             // certified fit was thrown away because a refinement this loop
-            // proposes UNCONDITIONALLY refused, and the refusal reported the
-            // caller's own model as under-resolved although nothing had
-            // measured it so (#4529). It now closes the attempt on the same
+            // proposes refused, and the refusal reported the caller's own model
+            // as under-resolved (#4529). It now closes the attempt on the same
             // rule as a non-improving refit, records why, and leaves the
             // incumbent standing. Only a refit that breaks the loop's own
             // invariant — a different estimator representation for the same
@@ -557,9 +548,7 @@ impl AdaptiveRefinement {
 /// Splitting every interval of a tensor smooth multiplies its coefficients by
 /// two for each margin, and a surface is often rough along one covariate only.
 /// So each margin is split alone first. All margins together come last,
-/// for a ridge across the covariates, which no margin shows alone. That is the
-/// largest refit of all and usually declined, so it is made only when the
-/// residuals show such structure ([`may_lack_fit`]).
+/// for a ridge across the covariates, which no margin shows alone.
 fn growth_directions(
     current: &AdaptiveResolution,
     support: AdaptiveResolution,
@@ -723,6 +712,11 @@ fn adaptive_refinements(
                     notes.push(note);
                 }
             }
+        } else if matches!(current, AdaptiveResolution::TensorIntervals(_))
+            && !may_lack_fit(&result.basis_adequacy, term_index)
+        {
+            // It stays open for the same reason.
+            log::debug!("[growth] '{term_name}' stays at {current}, its residuals show nothing");
         } else {
             for support in growth_directions(&current, support) {
                 let level = chain_proposal(&current, &support, directions, spare_rank, width);
