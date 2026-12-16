@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A low-rank Duchon smooth treats its variables alike when its centres form a grid.** On a grid
+  the kernel has repeated eigenvalues, and the search for the leading ones started from one vector,
+  which can miss one function of a repeated pair. With `rank=10` on a 6 x 6 grid, exchanging the two
+  variables changed the functions the smooth can represent. All leading functions are kept now.
+  Fits on scattered centres move by at most 3.1e-10.
+
 - **`matern(x1, x2)` fits many rows in half the time.** A Gaussian fit of the default size on 16
   threads went from 90 to 46 seconds at 100,000 rows (one run each), and from 13.4 and 13.5 to
   7.3 and 7.8 seconds at 20,000. The search for the length scale no longer rebuilds the design to
