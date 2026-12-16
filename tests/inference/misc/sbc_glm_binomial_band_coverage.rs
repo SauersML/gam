@@ -130,7 +130,7 @@ fn response_band(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     // is switched off so the gate measures the calibration of the band itself —
     // the same central band #1871 compares to INLA.
     let options = BandRequest {
-        level: level,
+        level,
         covariance: InferenceCovarianceMode::SmoothingCorrected,
         observation: false,
     };

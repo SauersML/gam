@@ -136,7 +136,7 @@ fn confidence_band(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     // optional predictor corrections off, so the gate measures the band's own
     // calibration — the Wood/Nychka `se.fit` band #1871 compares to INLA.
     let options = BandRequest {
-        level: level,
+        level,
         covariance: InferenceCovarianceMode::SmoothingCorrected,
         observation: false,
     };

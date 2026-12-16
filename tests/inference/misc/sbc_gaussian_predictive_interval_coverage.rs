@@ -105,7 +105,7 @@ fn predictive_interval(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>
         .clone()
         .expect("fit records its likelihood family");
     let options = BandRequest {
-        level: level,
+        level,
         covariance: InferenceCovarianceMode::SmoothingCorrected,
         observation: true,
     };
