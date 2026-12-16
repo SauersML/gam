@@ -62,7 +62,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
 /// coefficients and the sparse posterior precision.
-pub const MODEL_PAYLOAD_VERSION: u32 = 45;
+/// 46 gives a multiscale measure-jet smooth its affine head, so its saved
+/// transform has rows for the head below those of the centers.
+pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
