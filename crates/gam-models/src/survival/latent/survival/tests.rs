@@ -2968,116 +2968,62 @@
         );
     }
 
-    /// #2566 diagnostic (zz_measure): which BRANCH the kernel bundle takes, as a
-    /// function of `log σ` and of the requested `max_k`.
+    /// The `log σ` curvature is the derivative of the `log σ` score, from a frailty
+    /// that hardly matters to one that spans thousands of log-hazard units (#2566).
     ///
-    /// This is the instrument for the question the 513-vs-1025 A/B left open. At
-    /// `log σ = 6` the analytic negative Hessian did not move to any printed
-    /// figure across a doubling of the quadrature node count, while the same
-    /// doubling shifted the FD authority by 34% — so the two channels are not
-    /// routing through the same branch there, and no amount of quadrature
-    /// resolution reaches the row where the sign inverts.
-    ///
-    /// RESULT (measured, run 30364896222): the `max_k` hypothesis this was built
-    /// to test is **REFUTED**, and so is a second idea it was going to support.
-    ///
-    /// The mode is CONSTANT in `k` across `0..8` at every `log σ ≥ 3`, so the
-    /// second-order path's larger `k` does not flip the branch:
-    ///
-    /// ```text
-    ///   log σ = 2  ->  S S Q Q Q Q Q Q Q     (the only QuadratureFallback rows)
-    ///   log σ = 3  ->  A A A A A A A A A
-    ///   log σ = 6  ->  A A A A A A A A A
-    ///   log σ = 7  ->  A A A A A A A A A
-    /// ```
-    ///
-    /// Two things follow, both negative and both worth keeping:
-    ///
-    /// * **`mode` cannot be the fidelity signal a consumer refuses on.** It is
-    ///   `ControlledAsymptotic` at `log σ = 4` (ratio 0.85, healthy) and equally
-    ///   `ControlledAsymptotic` at `log σ = 7` (ratio 402, sign inverted). It does
-    ///   not separate the good rows from the catastrophic ones, so surfacing it
-    ///   out of `latent_survival_row_primary_gradient_hessian` — which currently
-    ///   drops it, while `logk_q_derivatives` keeps it — would buy nothing.
-    /// * **`mode` is a fidelity CLASS, not a record of which kernel ran.** The
-    ///   513-vs-1025 A/B moved `log σ = 5` by 335×, and this probe reports that
-    ///   row as `A`, not `Q`. So a row can be node-count-sensitive while
-    ///   reporting a non-quadrature mode; do not read the tags as routing.
-    ///
-    /// It asserts no BOUND — the tags carry no bound to assert, and the comment
-    /// above is explicit that they must not be read as routing. What it does
-    /// assert is the property the census itself depends on (#2818): every mode
-    /// the bundle returns is one of the four this legend knows, and the sweep
-    /// actually reached every cell. An unknown tag means a fifth mode arrived
-    /// and this table has been silently mis-transcribing it ever since; an
-    /// all-refused sweep prints a full table of `E` and says nothing, which is
-    /// what a fixture that stopped constructing looks like.
+    /// At shift 0 the exit boundary sits 0.03 from the location where every even
+    /// derivative of the kernel vanishes. Judging those entries by their relative
+    /// error sent the whole sum to the rungs there, which left the curvature 8 %
+    /// wrong at `log σ = 5` and `10^5` times too large at 7.5.
     #[test]
-    fn zz_measure_2566_kernel_bundle_routing_by_k() {
+    fn log_sigma_curvature_is_the_derivative_of_the_score_2566() {
         let quadctx = QuadratureContext::new();
-        let mu = -0.15_f64;
-        let mut unknown_modes = Vec::new();
-        let mut cells = 0usize;
-        let mut resolved = 0usize;
-        eprintln!(
-            "#2566 routing: mode per (log_sigma, q, max_k); mu={mu}. NOTE: the tag \
-             is a fidelity CLASS, not a record of which kernel ran — log_sigma=5 \
-             reports A yet moved 335% under a node-count change."
-        );
-        for log_sigma in [-3.0_f64, 0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] {
-            let sigma = log_sigma.exp();
-            // The ladder fixture's three time coordinates; the latent path calls
-            // the bundle with `state.q.exp()` and one of these is that `q`.
-            for q in [-1.2_f64, -0.4, 0.5] {
-                let mut row = String::new();
-                for max_k in 0..=8usize {
-                    cells += 1;
-                    match log_kernel_bundle(&quadctx, q.exp(), mu, sigma, max_k) {
-                        Ok(bundle) => {
-                            let tag = match format!("{:?}", bundle.mode).as_str() {
-                                "ExactClosedForm" => "C",
-                                "ExactSpecialFunction" => "S",
-                                "ControlledAsymptotic" => "A",
-                                "QuadratureFallback" => "Q",
-                                other => {
-                                    eprintln!("#2566 routing: UNKNOWN mode {other}");
-                                    unknown_modes.push(format!(
-                                        "log_sigma={log_sigma} q={q} max_k={max_k} mode={other}"
-                                    ));
-                                    "?"
-                                }
-                            };
-                            row.push_str(tag);
-                            resolved += 1;
-                        }
-                        Err(_) => row.push('E'),
-                    }
+        let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
+        for shift in [-4.0_f64, 0.0, 3.0] {
+            let (q_entry, q_exit, q_right) = (shift - 1.2, shift - 0.4, shift + 0.5);
+            let (entry, exit, right) = (q_entry.exp(), q_exit.exp(), q_right.exp());
+            for (kind, row) in [
+                ("right", LatentSurvivalRow::right_censored(entry, exit, 0.01, 0.02)),
+                ("exact", LatentSurvivalRow::exact_event(entry, exit, 0.01, 0.02, 0.73, 0.08)),
+                (
+                    "interval",
+                    LatentSurvivalRow::interval_censored(entry, exit, right, 0.01, 0.02, 0.05),
+                ),
+            ] {
+                for step in 0..=22 {
+                    let log_sigma = -3.0 + 0.5 * f64::from(step);
+                    let at = |offset: f64| {
+                        let (_, gradient, negative_hessian) =
+                            latent_survival_row_primary_gradient_hessian(
+                                &quadctx,
+                                &row,
+                                LatentSurvivalPrimaryPoint {
+                                    q_entry,
+                                    q_exit,
+                                    qdot_exit: 0.73,
+                                    q_right,
+                                    mu: -0.15,
+                                    sigma: (log_sigma + offset).exp(),
+                                },
+                                true,
+                            )
+                            .expect("row derivatives");
+                        (gradient[s], negative_hessian[[s, s]])
+                    };
+                    let h = 1e-2;
+                    let score = |offset: f64| at(offset).0;
+                    let quotient = (score(2.0 * h) - score(-2.0 * h)
+                        - 8.0 * (score(h) - score(-h)))
+                        / (12.0 * h);
+                    let curvature = at(0.0).1;
+                    assert!(
+                        (curvature - quotient).abs() <= 1e-6 * quotient.abs(),
+                        "{kind} row, shift {shift}, log sigma {log_sigma}: curvature \
+                         {curvature:.9e}, derivative of the score {quotient:.9e}"
+                    );
                 }
-                eprintln!(
-                    "#2566 routing: log_sigma={log_sigma:>5.1} q={q:>5.1}  \
-                     max_k=0..8 -> {row}"
-                );
             }
         }
-        eprintln!("#2566 routing: legend C=ExactClosedForm S=ExactSpecialFunction \
-                   A=ControlledAsymptotic Q=QuadratureFallback E=refused");
-        assert_eq!(
-            cells,
-            8 * 3 * 9,
-            "the (log_sigma, q, max_k) census must reach every cell it prints a \
-             column for"
-        );
-        assert!(
-            unknown_modes.is_empty(),
-            "the legend claims four fidelity classes and the bundle returned \
-             another, so every row printed above has been transcribing it as `?`: \
-             {unknown_modes:?}"
-        );
-        assert!(
-            resolved > 0,
-            "every cell in the census refused, so the table is a picture of a \
-             fixture that stopped constructing, not of the bundle's routing"
-        );
     }
 
     /// The primary-jet producer must REFUSE a non-finite operating coordinate
@@ -4316,9 +4262,9 @@
             .start;
 
         // A β sweep rather than one point: the disagreement this gate exists for
-        // is state-dependent by construction (the `∂_a` tower is admitted per
-        // bundle by its own measured cancellation), so a single β can sit on
-        // either side of that admission and say nothing about the other.
+        // is state-dependent by construction (each term list is summed in the basis
+        // with the smaller measured error), so a single β can sit on either side of
+        // that choice and say nothing about the other.
         let base = array![-0.60, 0.85, -0.25, 0.40, 0.0_f64];
         let mut worst_accept_vs_gradient = 0.0_f64;
         let mut worst_accept_vs_working_sets = 0.0_f64;
