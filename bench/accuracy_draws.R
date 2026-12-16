@@ -1,10 +1,13 @@
 #!/usr/bin/env Rscript
 # Paired accuracy of gam and mgcv over many simulated data sets.
 #
-#   Rscript bench/accuracy_draws.R GAM_BINARY DRAWS CORES OUT.tsv [SCENARIO_REGEX]
+#   Rscript bench/accuracy_draws.R GAM_BINARY SEEDS CORES OUT.tsv [SCENARIO_REGEX [OPTION]]
+#
+# SEEDS is a count (40) or a range (41:80). OPTION, such as double_penalty=false, adds a
+# third arm: gam with that option in every s() and te(), to test one cause of a loss.
 #
 # One data set cannot tell a worse default from an unlucky draw, so every scenario is
-# repeated over DRAWS seeds and both programs fit the same rows of each. The error is the
+# repeated over SEEDS and both programs fit the same rows of each. The error is the
 # RMSE to the known truth on points neither program saw. A scenario is resolved only when
 # the mean log error ratio is more than two paired standard errors from zero.
 #
@@ -15,9 +18,10 @@
 suppressPackageStartupMessages({library(mgcv); library(parallel)})
 
 argv <- commandArgs(trailingOnly = TRUE)
-if (length(argv) < 4) stop("usage: accuracy_draws.R GAM_BINARY DRAWS CORES OUT.tsv [SCENARIO_REGEX]")
-gam_bin <- normalizePath(argv[1]); draws <- as.integer(argv[2]); cores <- as.integer(argv[3])
-out <- argv[4]; pattern <- if (length(argv) > 4) argv[5] else "."
+if (length(argv) < 4) stop("usage: accuracy_draws.R GAM_BINARY SEEDS CORES OUT.tsv [SCENARIO_REGEX [OPTION]]")
+gam_bin <- normalizePath(argv[1]); cores <- as.integer(argv[3])
+ends <- as.integer(strsplit(argv[2], ":")[[1]]); seeds <- if (length(ends) == 2) ends[1]:ends[2] else seq_len(ends)
+out <- argv[4]; pattern <- if (length(argv) > 4) argv[5] else "."; option <- if (length(argv) > 5) argv[6]
 
 # ---- truths ------------------------------------------------------------------------
 unit <- function(f, v) { m <- mean(v); s <- sd(v); function(...) (f(...) - m) / s }
@@ -158,6 +162,9 @@ one_draw <- function(job) {
   write.csv(train, file.path(dir, "train.csv"), row.names = FALSE, quote = FALSE)
   write.csv(test, file.path(dir, "test.csv"), row.names = FALSE, quote = FALSE)
   ours <- fit_gam(job$name, job$seed, "gam", s$gam, family$gam, dir, eta, mu)
+  changed <- if (!is.null(option)) fit_gam(
+    job$name, job$seed, "option", gsub("\\b(s|te)\\(([^()]*)\\)", paste0("\\1(\\2, ", option, ")"), s$gam),
+    family$gam, dir, eta, mu)
   t0 <- proc.time()[["elapsed"]]
   theirs <- tryCatch({
     m <- suppressWarnings(gam(as.formula(s$mgcv), family = eval(family$mgcv), data = train, method = "REML"))
@@ -165,32 +172,36 @@ one_draw <- function(job) {
     row(job$name, job$seed, "mgcv", rmse(as.numeric(predict(m, test)), eta),
         rmse(as.numeric(predict(m, test, type = "response")), mu), sec)
   }, error = function(e) row(job$name, job$seed, "mgcv", error = conditionMessage(e)))
-  rbind(ours, theirs)
+  rbind(ours, changed, theirs)
 }
 
 # ---- run and summarise -------------------------------------------------------------
 wanted <- grep(pattern, names(scenarios), value = TRUE)
-jobs <- do.call(c, lapply(seq_len(draws), function(seed) lapply(wanted, function(name) list(name = name, seed = seed))))
+jobs <- do.call(c, lapply(seeds, function(seed) lapply(wanted, function(name) list(name = name, seed = seed))))
 done <- mclapply(jobs, function(job) tryCatch(one_draw(job), error = function(e)
   row(job$name, job$seed, "driver", error = conditionMessage(e))), mc.cores = cores, mc.preschedule = FALSE)
 results <- do.call(rbind, done)
 write.table(results, out, sep = "\t", quote = FALSE, row.names = FALSE)
 
-cat(sprintf("%-32s %5s %5s | %8s %7s %6s %-9s | %8s %7s | %7s %7s\n", "scenario", "pairs", "fail",
-            "eta%", "sem%", "wins", "verdict", "mean%", "sem%", "gam_s", "mgcv_s"))
-for (name in wanted) {
-  r <- results[results$scenario == name, ]
-  w <- merge(r[r$arm == "gam", ], r[r$arm == "mgcv", ], by = "seed", suffixes = c(".g", ".m"))
-  failed <- sum(is.na(w$rmse_eta.g))
-  ok <- w[!is.na(w$rmse_eta.g) & !is.na(w$rmse_eta.m), ]
-  e <- log(ok$rmse_eta.g / ok$rmse_eta.m); m <- log(ok$rmse_mu.g / ok$rmse_mu.m)
+compare <- function(ours, theirs) {
+  cat(sprintf("\n%s against %s: log error ratio, negative favours %s\n", ours, theirs, ours))
+  cat(sprintf("%-32s %5s %5s | %8s %7s %6s %-9s | %8s %7s | %7s %7s\n", "scenario", "pairs", "fail",
+              "eta%", "sem%", "wins", "verdict", "mean%", "sem%", "sec", "vs_sec"))
   sem <- function(v) sd(v) / sqrt(length(v))
-  z <- mean(e) / sem(e)
-  verdict <- if (is.na(z) || abs(z) < 2) "tie" else if (z < 0) "gam" else "mgcv"
-  cat(sprintf("%-32s %5d %5d | %+8.2f %7.2f %6.2f %-9s | %+8.2f %7.2f | %7.2f %7.2f\n", name, nrow(ok), failed,
-              100 * mean(e), 100 * sem(e), mean(e < 0), verdict, 100 * mean(m), 100 * sem(m),
-              median(w$sec.g, na.rm = TRUE), median(w$sec.m, na.rm = TRUE)))
+  for (name in wanted) {
+    r <- results[results$scenario == name, ]
+    w <- merge(r[r$arm == ours, ], r[r$arm == theirs, ], by = "seed", suffixes = c(".a", ".b"))
+    ok <- w[!is.na(w$rmse_eta.a) & !is.na(w$rmse_eta.b), ]
+    e <- log(ok$rmse_eta.a / ok$rmse_eta.b); m <- log(ok$rmse_mu.a / ok$rmse_mu.b)
+    z <- mean(e) / sem(e)
+    verdict <- if (is.na(z) || abs(z) < 2) "tie" else if (z < 0) ours else theirs
+    cat(sprintf("%-32s %5d %5d | %+8.2f %7.2f %6.2f %-9s | %+8.2f %7.2f | %7.2f %7.2f\n", name, nrow(ok),
+                sum(is.na(w$rmse_eta.a)), 100 * mean(e), 100 * sem(e), mean(e < 0), verdict,
+                100 * mean(m), 100 * sem(m), median(w$sec.a, na.rm = TRUE), median(w$sec.b, na.rm = TRUE)))
+  }
 }
+compare("gam", "mgcv")
+if (!is.null(option)) { compare("option", "gam"); compare("option", "mgcv") }
 bad <- results[nzchar(results$error), ]
 if (nrow(bad)) {
   cat("\nfailures\n")
