@@ -155,8 +155,8 @@ model = gamfit.fit(
     noise_formula="s(age)",
 )
 pred = model.predict(test_df, interval=0.95)
-S    = pred.survival_at([1, 5, 10])
-se_S = pred.survival_se_at([1, 5, 10])
+S = pred.survival_at([1, 5, 10])
+lower, upper = pred.survival_band_at([1, 5, 10])
 ```
 
 ## Posterior sampling

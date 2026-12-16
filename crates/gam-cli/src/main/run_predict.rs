@@ -2438,14 +2438,97 @@ pub(crate) fn run_predict_saved_latent_binary(
     )
 }
 
-/// Survival marginal-slope prediction publishes exactly what the library's
-/// `predict_survival` computes (gam#3316): the posterior-mean survival at each
-/// row's own exit time from the same integration rule, the plug-in beside it by
-/// name, and the same refusal of a surface whose survival rises (gam#3026). The
-/// CLI formerly rebuilt the predictor here and published the probit-normal
-/// integral of a delta-method Gaussian for eta, a different quantity wherever
-/// the anchored index is nonlinear in the coefficients.
-fn run_predict_saved_survival_marginal_slope(
+/// Latent survival and latent binary models predict event-window probabilities from their own
+/// kernel, not a survival curve.
+fn run_predict_saved_latent(
+    args: &PredictArgs,
+    model: &SavedModel,
+    mode: SurvivalLikelihoodMode,
+    data: ndarray::ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    primary_offset: &Array1<f64>,
+) -> Result<(), String> {
+    let (_, loading) = fixed_hazard_multiplier_from_saved_family(&model.family_state)?;
+    if model.has_baseline_time_wiggle() {
+        return Err(
+            "saved latent survival/binary model contains baseline timewiggle metadata; refit without timewiggle(...)"
+                .to_string(),
+        );
+    }
+    let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
+    let termspec = resolve_termspec_for_prediction(
+        &model.resolved_termspec,
+        training_headers,
+        col_map,
+        "resolved_termspec",
+    )?;
+    let clipped = model.axis_clip_to_training_ranges(data, col_map);
+    let design = build_term_collection_design(
+        clipped.as_ref().map_or(data, |frame| frame.view()),
+        &termspec,
+    )
+    .map_err(|e| format!("failed to build survival prediction design: {e}"))?;
+    let offset = design
+        .compose_offset(primary_offset.view(), "survival CLI covariate block")
+        .map_err(|error| error.to_string())?;
+    let n = data.nrows();
+    let mut age_entry = Array1::<f64>::zeros(n);
+    let mut age_exit = Array1::<f64>::zeros(n);
+    for i in 0..n {
+        (age_entry[i], age_exit[i]) = normalize_survival_time_pair(
+            time_cols.row_entry_time(data, i),
+            data[[i, time_cols.exit_col]],
+            i,
+        )?;
+    }
+    let mut time_build = build_survival_time_basis(
+        &age_entry,
+        &age_exit,
+        load_survival_time_basis_config_from_model(model)?,
+        None,
+    )?;
+    require_structural_survival_time_basis(&time_build.basisname, "saved survival prediction")?;
+    let time_anchor = model
+        .survival_time_anchor
+        .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
+    // The fit centers every non-empty time design at its anchor (gam#2705).
+    if time_build.x_exit_time.ncols() > 0 {
+        let resolved = resolved_survival_time_basis_config_from_build(
+            &time_build.basisname,
+            time_build.degree,
+            time_build.knots.as_ref(),
+            time_build.keep_cols.as_ref(),
+        )?;
+        center_survival_time_designs_at_anchor(
+            &mut time_build.x_entry_time,
+            &mut time_build.x_exit_time,
+            &evaluate_survival_time_basis_row(time_anchor, &resolved)?,
+        )?;
+    }
+    let prepared = prepare_survival_time_stack(
+        &age_entry,
+        &age_exit,
+        &saved_survival_runtime_baseline_config(model)?,
+        mode,
+        None,
+        time_anchor,
+        survival_derivative_guard_for_likelihood(mode),
+        &time_build,
+        None,
+        Some(loading),
+    )?;
+    if mode == SurvivalLikelihoodMode::LatentBinary {
+        run_predict_saved_latent_binary(args, model, &design.design, &prepared, &offset)
+    } else {
+        run_predict_saved_latent_survival(args, model, &design.design, &prepared, &offset)
+    }
+}
+
+/// The library's survival prediction at each row's own exit time, written as CSV: the posterior
+/// mean, the plug-in beside it by name and, under `--uncertainty`, the posterior standard deviations
+/// and the central interval of the posterior law of `S` (gam#3560).
+pub(crate) fn run_predict_survival(
     args: &PredictArgs,
     model: &SavedModel,
     data: ndarray::ArrayView2<'_, f64>,
@@ -2453,21 +2536,34 @@ fn run_predict_saved_survival_marginal_slope(
     training_headers: Option<&Vec<String>>,
     primary_offset: &Array1<f64>,
     noise_offset: &Array1<f64>,
-    covariance_mode: InferenceCovarianceMode,
 ) -> Result<(), String> {
-    use gam::families::survival::predict::{
-        SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-        predict_survival, predict_survival_with_band,
-    };
-    if args.uncertainty {
-        validate_level(args.level)?;
+    let mode = require_saved_survival_likelihood_mode(model)?;
+    if args.noise_offset_column.is_some()
+        && !matches!(
+            mode,
+            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
+        )
+    {
+        return Err(
+            "--noise-offset-column is supported only for survival location-scale or marginal-slope"
+                .to_string(),
+        );
     }
-    let survival_covariance_mode = match covariance_mode {
-        InferenceCovarianceMode::Conditional => SurvivalPredictionCovarianceMode::Conditional,
-        InferenceCovarianceMode::SmoothingCorrected => {
-            SurvivalPredictionCovarianceMode::SmoothingCorrected
-        }
-    };
+    if matches!(
+        mode,
+        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
+    ) {
+        return run_predict_saved_latent(
+            args,
+            model,
+            mode,
+            data,
+            col_map,
+            training_headers,
+            primary_offset,
+        );
+    }
+    let covariance_mode = resolved_covariance_mode(args, model);
     let request = SurvivalPredictRequest {
         model,
         data,
@@ -2479,645 +2575,44 @@ fn run_predict_saved_survival_marginal_slope(
         with_uncertainty: args.uncertainty,
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
-    // Under `--uncertainty` the band is the central interval of the posterior
-    // law of `S` the library forms beside the mean (gam#3560), not
-    // `mean ± z·sd` clamped to `[0, 1]`.
     let result = if args.uncertainty {
-        predict_survival_with_band(request, survival_covariance_mode, args.level)
+        validate_level(args.level)?;
+        predict_survival_with_band(request, covariance_mode, args.level)
     } else {
-        predict_survival(request, survival_covariance_mode)
+        predict_survival(request, covariance_mode)
     }
-    .map_err(|e| format!("survival marginal-slope predict failed: {e}"))?;
-    // Without a time grid every row is evaluated at its own exit time, so each
-    // surface has exactly one column.
-    let own_exit = |surface: &Array2<f64>, name: &str| -> Result<Array1<f64>, String> {
-        if surface.ncols() != 1 {
-            return Err(format!(
-                "internal error: survival marginal-slope {name} has {} time columns at the rows' own exit times",
-                surface.ncols()
-            ));
-        }
-        Ok(surface.column(0).to_owned())
-    };
-    let mean = own_exit(&result.survival, "posterior-mean survival")?;
-    let survival_plugin = own_exit(
-        result.survival_plugin.as_ref().ok_or_else(|| {
-            "internal error: posterior-mean survival prediction carries no plug-in surface"
-                .to_string()
-        })?,
-        "plug-in survival",
-    )?;
-    let (eta_se, survival_sd, mean_lo, mean_hi) = if args.uncertainty {
-        let eta_se = result.eta_se.clone().ok_or_else(|| {
-            "internal error: survival marginal-slope eta_se missing under --uncertainty".to_string()
-        })?;
-        let survival_sd = own_exit(
-            result.survival_se.as_ref().ok_or_else(|| {
-                "internal error: survival marginal-slope survival_se missing under --uncertainty"
-                    .to_string()
-            })?,
-            "survival posterior standard deviation",
-        )?;
-        let lo = own_exit(
-            result.survival_lower.as_ref().ok_or_else(|| {
-                "internal error: survival marginal-slope survival_lower missing under --uncertainty"
-                    .to_string()
-            })?,
-            "survival band lower end",
-        )?;
-        let hi = own_exit(
-            result.survival_upper.as_ref().ok_or_else(|| {
-                "internal error: survival marginal-slope survival_upper missing under --uncertainty"
-                    .to_string()
-            })?,
-            "survival band upper end",
-        )?;
-        (Some(eta_se), Some(survival_sd), Some(lo), Some(hi))
-    } else {
-        (None, None, None, None)
-    };
+    .map_err(|e| format!("survival prediction failed: {e}"))?;
+    // Without a time grid each surface has one column, the rows' own exit times.
+    let own_exit = |surface: &Array2<f64>| surface.column(0).to_owned();
+    let mean = own_exit(&result.survival);
+    let survival_plugin = result.survival_plugin.as_ref().map(own_exit).ok_or_else(|| {
+        "internal error: posterior-mean survival prediction carries no plug-in surface".to_string()
+    })?;
+    let [std_error, lower, upper] =
+        [&result.survival_se, &result.survival_lower, &result.survival_upper]
+            .map(|surface| surface.as_ref().map(own_exit));
     write_survival_prediction_csv(
         &args.out,
         result.linear_predictor.view(),
         survival_plugin.view(),
         mean.view(),
-        eta_se.as_ref().map(|values| values.view()),
+        result.eta_se.as_ref().map(|values| values.view()),
         ResponseBand::from_parts(
-            survival_sd.as_ref().map(|values| values.view()),
-            mean_lo.as_ref().map(|values| values.view()),
-            mean_hi.as_ref().map(|values| values.view()),
+            std_error.as_ref().map(|values| values.view()),
+            lower.as_ref().map(|values| values.view()),
+            upper.as_ref().map(|values| values.view()),
         )?,
     )?;
-    // Result-owned provenance (#2296): the point integral ran under the
-    // requested covariance; the bands report what the engine says it used.
-    let uncertainty_source = result.covariance_source.map(|source| match source {
-        SurvivalPredictionCovarianceMode::Conditional => InferenceCovarianceMode::Conditional,
-        SurvivalPredictionCovarianceMode::SmoothingCorrected => {
-            InferenceCovarianceMode::SmoothingCorrected
-        }
-    });
+    // The point is the conditional posterior's under every mode; the band's law is the one the
+    // library says it used.
     cli_out!(
         "wrote predictions: {} (rows={}){}",
         args.out.display(),
         mean.len(),
-        covariance_provenance_note(Some(covariance_mode), uncertainty_source)
-    );
-    Ok(())
-}
-
-pub(crate) fn run_predict_survival(
-    args: &PredictArgs,
-    model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    primary_offset: &Array1<f64>,
-    noise_offset: &Array1<f64>,
-) -> Result<(), String> {
-    // `survival_entry == None` means the training response was the
-    // right-censored shorthand `Surv(time, event)`; entry times are
-    // synthesized as zero at prediction time too. Resolution flows
-    // through the shared `resolve_saved_survival_time_columns` helper
-    // so the CLI predict, library predict, FFI predict, and CLI sample
-    // paths all agree on the same fallback contract.
-    let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
-    let exit_col = time_cols.exit_col;
-    let covariance_mode = resolved_covariance_mode(args, model);
-    if require_saved_survival_likelihood_mode(model)? == SurvivalLikelihoodMode::MarginalSlope {
-        return run_predict_saved_survival_marginal_slope(
-            args,
-            model,
-            data,
-            col_map,
-            training_headers,
-            primary_offset,
-            noise_offset,
-            covariance_mode,
-        );
-    }
-    let termspec = resolve_termspec_for_prediction(
-        &model.resolved_termspec,
-        training_headers,
-        col_map,
-        "resolved_termspec",
-    )?;
-    let cov_clipped = model.axis_clip_to_training_ranges(data, col_map);
-    let cov_input = cov_clipped.as_ref().map_or(data, |arr| arr.view());
-    let cov_design = build_term_collection_design(cov_input, &termspec)
-        .map_err(|e| format!("failed to build survival prediction design: {e}"))?;
-    let n = data.nrows();
-    if primary_offset.len() != n || noise_offset.len() != n {
-        return Err(format!(
-            "survival prediction offset length mismatch: rows={n}, offset={}, noise_offset={}",
-            primary_offset.len(),
-            noise_offset.len()
-        ));
-    }
-    let effective_primary_offset = cov_design
-        .compose_offset(primary_offset.view(), "survival CLI covariate block")
-        .map_err(|error| error.to_string())?;
-    let p_cov = cov_design.design.ncols();
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let (t0, t1) = normalize_survival_time_pair(
-            time_cols.row_entry_time(data, i),
-            data[[i, exit_col]],
-            i,
-        )?;
-        age_entry[i] = t0;
-        age_exit[i] = t1;
-    }
-    let saved_likelihood_mode = require_saved_survival_likelihood_mode(model)?;
-    // Single-cause Weibull without a learned baseline timewiggle carries its
-    // ENTIRE log-cumulative-hazard baseline in the fitted `[1, log t]` linear
-    // time-basis coefficients, NOT in a parametric offset. The fit centers that
-    // basis at the survival time anchor (which zeroes the constant column so
-    // `beta[0]` is unidentified) and carries a Linear (zero) parametric offset,
-    // so the fitted baseline is exactly `beta[1] * (log t - log anchor)`. The
-    // saved model still records a `Weibull` baseline target (recovered
-    // scale/shape) for CIF/reporting, but re-entering it here as a parametric
-    // offset AND predicting against the un-centered basis double-counts the
-    // baseline (offset + beta): the fitted log-cumulative-hazard slope comes
-    // back ~2·k and the default posterior-mean survival collapses to a flat 0.5
-    // because the unidentified constant column's enormous posterior variance
-    // propagates through predict (issue #2129; same double-count the library
-    // predict path already avoids for #897). Mirror the fit — and the library
-    // predict path — by centering the basis at the anchor and forcing a zero
-    // baseline offset. Weibull-WITH-timewiggle is a different regime (the
-    // parametric offset IS the baseline and beta carries only the wiggle
-    // deviation), so it is excluded.
-    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle();
-    let time_cfg = load_survival_time_basis_config_from_model(model)?;
-    let mut time_build = build_survival_time_basis(&age_entry, &age_exit, time_cfg.clone(), None)?;
-    let resolved_time_cfg = resolved_survival_time_basis_config_from_build(
-        &time_build.basisname,
-        time_build.degree,
-        time_build.knots.as_ref(),
-        time_build.keep_cols.as_ref(),
-    )?;
-    // The fit centers every non-empty time design, so prediction does too. The
-    // former likelihood-mode allow-list omitted Transformation and evaluated
-    // Royston-Parmar's centered coefficients against uncentered rows whenever
-    // the saved anchor was interior (gam#2705). The design itself is the
-    // authority; adding another likelihood can no longer reopen this defect.
-    if time_build.x_exit_time.ncols() > 0 {
-        let time_anchor = model
-            .survival_time_anchor
-            .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
-        let time_anchor_row = evaluate_survival_time_basis_row(time_anchor, &resolved_time_cfg)?;
-        center_survival_time_designs_at_anchor(
-            &mut time_build.x_entry_time,
-            &mut time_build.x_exit_time,
-            &time_anchor_row,
-        )?;
-    }
-    if saved_likelihood_mode != SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle()
-    {
-        require_structural_survival_time_basis(&time_build.basisname, "saved survival sampling")?;
-    }
-    let baseline_cfg = if weibull_baseline_in_beta {
-        // Zero parametric offset: the baseline lives entirely in the
-        // anchor-centered linear time-basis coefficients (see the note above).
-        SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Linear,
-            scale: None,
-            shape: None,
-            rate: None,
-            makeham: None,
-        }
-    } else {
-        saved_survival_runtime_baseline_config(model)?
-    };
-    if matches!(
-        saved_likelihood_mode,
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-    ) {
-        let (_, loading) = fixed_hazard_multiplier_from_saved_family(&model.family_state)?;
-        if model.has_baseline_time_wiggle() {
-            return Err(
-                "saved latent survival/binary model contains baseline timewiggle metadata; refit without timewiggle(...)"
-                    .to_string(),
-            );
-        }
-        let time_anchor = model
-            .survival_time_anchor
-            .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
-        let prepared = prepare_survival_time_stack(
-            &age_entry,
-            &age_exit,
-            &baseline_cfg,
-            saved_likelihood_mode,
-            None,
-            time_anchor,
-            survival_derivative_guard_for_likelihood(saved_likelihood_mode),
-            &time_build,
-            None,
-            Some(loading),
-        )?;
-        return match saved_likelihood_mode {
-            SurvivalLikelihoodMode::Latent => run_predict_saved_latent_survival(
-                args,
-                model,
-                &cov_design.design,
-                &prepared,
-                &effective_primary_offset,
-            ),
-            SurvivalLikelihoodMode::LatentBinary => run_predict_saved_latent_binary(
-                args,
-                model,
-                &cov_design.design,
-                &prepared,
-                &effective_primary_offset,
-            ),
-            SurvivalLikelihoodMode::Transformation
-            | SurvivalLikelihoodMode::Weibull
-            | SurvivalLikelihoodMode::LocationScale
-            | SurvivalLikelihoodMode::MarginalSlope => Err(
-                "internal: non-latent survival modes are routed earlier; this branch is gated by an outer `if matches!(_, Latent | LatentBinary)` and cannot fire".to_string(),
-            ),
-        };
-    }
-    let saved_location_scale_inverse_link =
-        if saved_likelihood_mode == SurvivalLikelihoodMode::LocationScale {
-            Some(resolve_survival_inverse_link_from_saved(model)?)
-        } else {
-            None
-        };
-    let (mut eta_offset_entry, mut eta_offset_exit, mut derivative_offset_exit) =
-        build_survival_time_offsets_for_likelihood(
-            &age_entry,
-            &age_exit,
-            &baseline_cfg,
-            saved_likelihood_mode,
-            saved_location_scale_inverse_link.as_ref(),
-        )?;
-    if saved_likelihood_mode == SurvivalLikelihoodMode::LocationScale {
-        let time_anchor = model
-            .survival_time_anchor
-            .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
-        add_survival_time_derivative_guard_offset(
-            &age_entry,
-            &age_exit,
-            time_anchor,
-            survival_derivative_guard_for_likelihood(saved_likelihood_mode),
-            &mut eta_offset_entry,
-            &mut eta_offset_exit,
-            &mut derivative_offset_exit,
-        )?;
-    }
-    let saved_timewiggle_runtime = model.saved_baseline_time_wiggle()?;
-    if saved_likelihood_mode == SurvivalLikelihoodMode::LocationScale {
-        let saved_fit = saved_survival_location_scale_fit_result(model)?;
-        let saved_structure = model
-            .survival_location_scale_structure
-            .as_ref()
-            .ok_or_else(|| {
-                "saved survival location-scale model is missing exact replay structure".to_string()
-            })?;
-        let survival_inverse_link = saved_location_scale_inverse_link
-            .clone()
-            .ok_or_else(|| "saved location-scale model missing inverse link".to_string())?;
-        let thresholdspec = resolve_termspec_for_prediction(
-            &model.resolved_termspec,
-            training_headers,
-            col_map,
-            "resolved_termspec",
-        )?;
-        let threshold_clipped = model.axis_clip_to_training_ranges(data, col_map);
-        let threshold_input = threshold_clipped.as_ref().map_or(data, |arr| arr.view());
-        let threshold_design = build_term_collection_design(threshold_input, &thresholdspec)
-            .map_err(|e| format!("failed to build survival threshold design: {e}"))?;
-        let log_sigmaspec = resolve_termspec_for_prediction(
-            &model.resolved_termspec_noise,
-            training_headers,
-            col_map,
-            "resolved_termspec_noise",
-        )?;
-        let raw_sigma_design = build_term_collection_design(threshold_input, &log_sigmaspec)
-            .map_err(|e| format!("failed to build survival log-sigma design: {e}"))?;
-        if saved_structure.threshold_time_basis.is_some()
-            && threshold_design
-                .affine_offset
-                .iter()
-                .any(|value| *value != 0.0)
-        {
-            return Err(
-                "saved time-varying survival threshold cannot carry a non-zero smooth anchor"
-                    .to_string(),
-            );
-        }
-        if saved_structure.log_sigma_time_basis.is_some()
-            && raw_sigma_design
-                .affine_offset
-                .iter()
-                .any(|value| *value != 0.0)
-        {
-            return Err(
-                "saved time-varying survival log-sigma cannot carry a non-zero smooth anchor"
-                    .to_string(),
-            );
-        }
-        let effective_noise_offset = raw_sigma_design
-            .compose_offset(noise_offset.view(), "survival CLI log-sigma block")
-            .map_err(|error| error.to_string())?;
-        let mut threshold_replay = replay_survival_covariate_channels(
-            &threshold_design.design,
-            &effective_primary_offset,
-            &age_entry,
-            &age_exit,
-            saved_structure.threshold_time_basis.as_ref(),
-            "survival CLI location-scale threshold",
-        )?;
-        let sigma_replay = replay_survival_covariate_channels(
-            &raw_sigma_design.design,
-            &effective_noise_offset,
-            &age_entry,
-            &age_exit,
-            saved_structure.log_sigma_time_basis.as_ref(),
-            "survival CLI location-scale log-sigma",
-        )?;
-        let x_time_exit = match saved_structure.time_parameterization {
-            SurvivalLocationScaleTimeParameterization::MonotoneWarp => {
-                let x_time_exit_dense = time_build
-                    .x_exit_time
-                    .try_to_dense_arc("survival location-scale prediction time-exit design")?;
-                if let Some(runtime) = saved_timewiggle_runtime.as_ref() {
-                    let mut full =
-                        Array2::<f64>::zeros((n, x_time_exit_dense.ncols() + runtime.beta.len()));
-                    full.slice_mut(s![.., 0..x_time_exit_dense.ncols()])
-                        .assign(&x_time_exit_dense);
-                    full
-                } else {
-                    x_time_exit_dense.as_ref().clone()
-                }
-            }
-            SurvivalLocationScaleTimeParameterization::ReducedParametricAft => {
-                if saved_timewiggle_runtime.is_some() {
-                    return Err(
-                        "saved reduced parametric-AFT location-scale model cannot carry a time wiggle"
-                            .to_string(),
-                    );
-                }
-                for (offset, &time) in threshold_replay.offset.iter_mut().zip(age_exit.iter()) {
-                    *offset -= time.max(gam::families::survival::SURVIVAL_TIME_FLOOR).ln();
-                }
-                eta_offset_exit.fill(0.0);
-                time_build
-                    .x_exit_time
-                    .try_to_dense_arc("survival reduced-AFT prediction zero-lift time design")?
-                    .as_ref()
-                    .clone()
-            }
-        };
-        let link_wiggle_knots = model
-            .linkwiggle_knots
-            .as_ref()
-            .map(|k| Array1::from_vec(k.clone()));
-        let link_wiggle_degree = model.linkwiggle_degree;
-        let pred_input = SurvivalLocationScalePredictInput {
-            x_time_exit,
-            eta_time_offset_exit: eta_offset_exit.clone(),
-            time_wiggle_knots: saved_timewiggle_runtime
-                .as_ref()
-                .map(|w| Array1::from_vec(w.knots.clone())),
-            time_wiggle_degree: saved_timewiggle_runtime.as_ref().map(|w| w.degree),
-            time_wiggle_ncols: saved_timewiggle_runtime
-                .as_ref()
-                .map_or(0, |w| w.beta.len()),
-            x_threshold: threshold_replay.design_exit,
-            eta_threshold_offset: threshold_replay.offset,
-            x_log_sigma: sigma_replay.design_exit,
-            eta_log_sigma_offset: sigma_replay.offset,
-            x_link_wiggle: None,
-            link_wiggle_knots: link_wiggle_knots.clone(),
-            link_wiggle_degree,
-            inverse_link: survival_inverse_link.clone(),
-        };
-        let pred = predict_survival_location_scale(&pred_input, &saved_fit)
-            .map_err(|e| format!("survival location-scale predict failed: {e}"))?;
-        // The published survival probability is the posterior mean under the
-        // coefficient posterior; the response standard deviation is formed only
-        // when the caller asked for the band.
-        let cov_mat = covariance_from_model(model, covariance_mode)?;
-        let posterior_or_uncertainty = Some(
-            gam::families::survival::location_scale::predict_survival_location_scalewith_uncertainty(
-                &pred_input,
-                &saved_fit,
-                &cov_mat,
-                true,
-                args.uncertainty,
-            )
-            .map_err(|e| format!("survival location-scale uncertainty predict failed: {e}"))?,
-        );
-        let mean = posterior_or_uncertainty
-            .as_ref()
-            .map(|out| out.survival_prob.clone())
-            .unwrap_or_else(|| pred.survival_prob.clone());
-        let eta_out = posterior_or_uncertainty
-            .as_ref()
-            .map(|out| out.eta.clone())
-            .unwrap_or_else(|| pred.eta.clone());
-        if args.uncertainty {
-            validate_level(args.level)?;
-            let out = posterior_or_uncertainty.as_ref().ok_or_else(|| {
-                "internal error: survival location-scale uncertainty output missing".to_string()
-            })?;
-            // This branch requests response SDs above. Substituting zeros on
-            // None would silently collapse mean_lower/mean_upper to the point
-            // estimate; fail loudly instead.
-            let response_sd = out.response_standard_error.clone().ok_or_else(|| {
-                "internal error: survival location-scale response_standard_error missing under --uncertainty"
-                    .to_string()
-            })?;
-            // The band is the central interval of the posterior law of `S`
-            // whose mean and standard deviation are published beside it
-            // (gam#3560), not `mean ± z·sd` clamped to `[0, 1]`.
-            let (mean_lo, mean_hi) =
-                gam::families::survival::location_scale::predict_survival_location_scale_band(
-                    &pred_input,
-                    &saved_fit,
-                    &cov_mat,
-                    args.level,
-                )
-                .map_err(|e| format!("survival location-scale band predict failed: {e}"))?;
-            write_survival_prediction_csv(
-                &args.out,
-                eta_out.view(),
-                pred.survival_prob.view(),
-                mean.view(),
-                Some(out.eta_standard_error.view()),
-                Some(ResponseBand {
-                    std_error: response_sd.view(),
-                    lower: mean_lo.view(),
-                    upper: mean_hi.view(),
-                }),
-            )?;
-        } else {
-            write_survival_prediction_csv(
-                &args.out,
-                eta_out.view(),
-                pred.survival_prob.view(),
-                mean.view(),
-                None,
-                None,
-            )?;
-        }
-        cli_out!(
-            "wrote predictions: {} (rows={}){}",
-            args.out.display(),
-            mean.len(),
-            // Resolved by `covariance_from_model` (hard error when the
-            // requested definition is absent), consumed for both the
-            // posterior-mean point and the SE/bounds surfaces.
-            covariance_provenance_note(
-                Some(covariance_mode),
-                args.uncertainty.then_some(covariance_mode),
-            )
-        );
-        return Ok(());
-    }
-
-    let saved_timewiggle = saved_baseline_timewiggle_components(
-        &eta_offset_entry,
-        &eta_offset_exit,
-        &derivative_offset_exit,
-        model,
-    )?;
-    let p_time = time_build.x_exit_time.ncols();
-    let p_timewiggle = saved_timewiggle
-        .as_ref()
-        .map(|(_, exit, _)| exit.ncols())
-        .unwrap_or(0);
-    let p = p_time + p_timewiggle + p_cov;
-    let x_exit_time_dense = time_build
-        .x_exit_time
-        .try_to_dense_arc("survival prediction time-exit design")?;
-    let mut x_exit = Array2::<f64>::zeros((n, p));
-    if p_time > 0 {
-        x_exit
-            .slice_mut(s![.., ..p_time])
-            .assign(&x_exit_time_dense);
-    }
-    // Standard Royston-Parmar survival prediction must replay the saved
-    // baseline-timewiggle on the log cumulative hazard scale before the
-    // covariate offset is added. The location-scale branch handles its own
-    // dynamic timewiggle geometry above; this branch uses the saved fixed
-    // basis reconstruction for `predict_gam`.
-    if let Some((_, exit_w, _)) = saved_timewiggle.as_ref()
-        && p_timewiggle > 0
-    {
-        x_exit
-            .slice_mut(s![.., p_time..(p_time + p_timewiggle)])
-            .assign(exit_w);
-    }
-    if p_cov > 0 {
-        let cov_start = p_time + p_timewiggle;
-        let chunk_rows = gam_runtime::resource::rows_for_target_bytes(
-            gam::ResourcePolicy::default_library().row_chunk_target_bytes,
-            p_cov,
+        covariance_provenance_note(
+            Some(InferenceCovarianceMode::Conditional),
+            result.covariance_source
         )
-        .min(n.max(1));
-        for start in (0..n).step_by(chunk_rows) {
-            let end = (start + chunk_rows).min(n);
-            let chunk = cov_design
-                .design
-                .try_row_chunk(start..end)
-                .map_err(|err| format!("survival prediction covariate design chunk: {err}"))?;
-            x_exit
-                .slice_mut(s![start..end, cov_start..(cov_start + p_cov)])
-                .assign(&chunk);
-        }
-    }
-    if args.noise_offset_column.is_some() {
-        return Err(
-            "--noise-offset-column is supported only for survival location-scale or marginal-slope"
-                .to_string(),
-        );
-    }
-    eta_offset_entry += &effective_primary_offset;
-    eta_offset_exit += &effective_primary_offset;
-    let fit_saved = fit_result_from_saved_model_for_prediction(model)?;
-    let beta = fit_saved.beta.clone();
-    if beta.len() != p {
-        return Err(format!(
-            "survival model/design mismatch: beta has {} coefficients but design has {} columns",
-            beta.len(),
-            p
-        ));
-    }
-    let backend = prediction_backend_from_model(model, covariance_mode)?;
-    let (eta, mean) = {
-        let pred = predict_gam_posterior_meanwith_backend(
-            x_exit.view(),
-            beta.view(),
-            eta_offset_exit.view(),
-            LikelihoodSpec::royston_parmar(),
-            &backend,
-        )
-        .map_err(|e| format!("survival posterior-mean prediction failed: {e}"))?;
-        (pred.eta, pred.mean)
-    };
-    let survival_plugin = predict_gam(
-        x_exit.view(),
-        beta.view(),
-        eta_offset_exit.view(),
-        LikelihoodSpec::royston_parmar(),
-    )
-    .map_err(|e| format!("survival prediction failed: {e}"))?
-    .mean;
-    let mut eta_se = None;
-    let mut mean_sd = None;
-    let mut mean_lo = None;
-    let mut mean_hi = None;
-    if args.uncertainty {
-        validate_level(args.level)?;
-        let uncertainty = predict_gamwith_uncertainty(
-            x_exit.view(),
-            beta.view(),
-            eta_offset_exit.view(),
-            LikelihoodSpec::royston_parmar(),
-            &fit_saved,
-            &PredictUncertaintyOptions {
-                confidence_level: args.level,
-                covariance_mode,
-                includeobservation_interval: false,
-                ..PredictUncertaintyOptions::default()
-            },
-        )
-        .map_err(|e| format!("survival uncertainty prediction failed: {e}"))?;
-        // S = exp(-exp(eta)) is monotone in the one Gaussian linear predictor,
-        // so the image of the eta credible interval is the exact central
-        // band for S: publish the library's interval as-is (#3560). A
-        // mean +/- z*sd band clamped to [0, 1] is one-tailed near either rail.
-        //
-        // `std_error` is the posterior SD of the survival probability the band
-        // describes, never the link-scale sigma_eta beside it (#4533); the eta
-        // SD is published under its own `eta_std_error` column.
-        eta_se = Some(uncertainty.eta_standard_error);
-        mean_sd = Some(uncertainty.mean_standard_error);
-        mean_lo = Some(uncertainty.mean_lower);
-        mean_hi = Some(uncertainty.mean_upper);
-    }
-    write_survival_prediction_csv(
-        &args.out,
-        eta.view(),
-        survival_plugin.view(),
-        mean.view(),
-        eta_se.as_ref().map(|a| a.view()),
-        ResponseBand::from_parts(
-            mean_sd.as_ref().map(|a| a.view()),
-            mean_lo.as_ref().map(|a| a.view()),
-            mean_hi.as_ref().map(|a| a.view()),
-        )?,
-    )?;
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        mean.len(),
-        covariance_provenance_note(Some(covariance_mode), Some(covariance_mode))
     );
     Ok(())
 }

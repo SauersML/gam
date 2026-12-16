@@ -77,13 +77,12 @@ pub(crate) use gam::families::survival::{
 pub(crate) use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
 
 pub(crate) use gam::families::survival::location_scale::{
-    SurvivalLocationScalePredictInput,
-    SurvivalLocationScaleTimeParameterization, predict_survival_location_scale,
-    replay_survival_covariate_channels,
+    SurvivalLocationScaleTimeParameterization, replay_survival_covariate_channels,
 };
 
 pub(crate) use gam::families::survival::predict::{
-    fit_result_from_saved_model_for_prediction, require_saved_survival_likelihood_mode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
+    predict_survival, predict_survival_with_band, require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
     resolve_termspec_for_prediction, saved_baseline_timewiggle_components,
     saved_survival_location_scale_fit_result, saved_survival_runtime_baseline_config,

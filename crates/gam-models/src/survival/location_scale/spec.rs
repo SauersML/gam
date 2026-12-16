@@ -873,39 +873,6 @@ pub fn survival_fit_from_parts(
     .map_err(|e| e.to_string())
 }
 
-#[derive(Clone)]
-pub struct SurvivalLocationScalePredictInput {
-    pub x_time_exit: Array2<f64>,
-    pub eta_time_offset_exit: Array1<f64>,
-    pub time_wiggle_knots: Option<Array1<f64>>,
-    pub time_wiggle_degree: Option<usize>,
-    pub time_wiggle_ncols: usize,
-    pub x_threshold: DesignMatrix,
-    pub eta_threshold_offset: Array1<f64>,
-    pub x_log_sigma: DesignMatrix,
-    pub eta_log_sigma_offset: Array1<f64>,
-    pub x_link_wiggle: Option<DesignMatrix>,
-    pub link_wiggle_knots: Option<Array1<f64>>,
-    pub link_wiggle_degree: Option<usize>,
-    pub inverse_link: InverseLink,
-}
-
-#[derive(Clone, Debug)]
-pub struct SurvivalLocationScalePredictResult {
-    pub eta: Array1<f64>,
-    pub survival_prob: Array1<f64>,
-    /// `ln` of `survival_prob`, evaluated in log space (finite wherever `eta` is).
-    pub log_survival_prob: Array1<f64>,
-}
-
-#[derive(Clone)]
-pub struct SurvivalLocationScalePredictUncertaintyResult {
-    pub eta: Array1<f64>,
-    pub survival_prob: Array1<f64>,
-    pub eta_standard_error: Array1<f64>,
-    pub response_standard_error: Option<Array1<f64>>,
-}
-
 pub(crate) fn initial_log_lambdas<T>(
     penalties: &[T],
     rho0: Option<Array1<f64>>,

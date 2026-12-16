@@ -6,7 +6,7 @@
 //! - `error`            — the [`SurvivalLocationScaleError`] type and conversions.
 //! - `residual_dist`    — residual distribution, its derivative ops, link mapping,
 //!                          and the probit / q0 scalar numeric primitives.
-//! - `spec`             — public input / spec / result / predict-IO types, the
+//! - `spec`             — public input / spec / result types, the
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
 //! - `family`           — the `SurvivalLocationScaleFamily` struct and its small
 //!                          per-row state companions.
@@ -20,13 +20,14 @@
 //!                          and the spatial-ψ transform.
 //! - `time_block`       — time-block identifiability, structural constraints, the
 //!                          reduced-AFT time-warp pinning, and projection helpers.
-//! - `moments`          — exact Gaussian response-moment integration.
+//! - `moments`          — covariance factorization and the finalization gauge.
 //! - `family_solver`    — the `CustomFamily` impl, joint-Hessian / gradient
 //!                          assembly, the parametric-AFT direct MLE, and the
 //!                          exact-Newton workspaces.
 //! - `prepare`          — spec validation and prepared-model assembly / finalization.
 //! - `fit`              — the fit entry points and the reduced-parametric-AFT route.
-//! - `predict`          — the predict entry points and prediction helpers.
+//! - `predict`          — the residual distribution's survival function.
+//! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
 use gam_terms::basis::BasisOptions;
@@ -51,10 +52,6 @@ use crate::scale_design::{
 };
 
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
-
-use crate::survival::predict::{
-    LocationScaleEtaComponents, PosteriorMoment, location_scale_eta_components,
-};
 
 use crate::survival::time_constraints::{
     GuardConstraintFailure, GuardPolicy, build_time_derivative_guard_constraints,

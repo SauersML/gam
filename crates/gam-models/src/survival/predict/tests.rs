@@ -11,26 +11,18 @@ fn competing_risks_covariance_mode_selects_exact_requested_matrix() {
     let selected_conditional = select_survival_prediction_covariance(
         Some(&conditional),
         Some(&corrected),
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("conditional covariance");
     let selected_corrected = select_survival_prediction_covariance(
         Some(&conditional),
         Some(&corrected),
-        SurvivalPredictionCovarianceMode::SmoothingCorrected,
+        InferenceCovarianceMode::SmoothingCorrected,
     )
     .expect("smoothing-corrected covariance");
 
     assert_eq!(selected_conditional, &conditional);
     assert_eq!(selected_corrected, &corrected);
-    assert_eq!(
-        SurvivalPredictionCovarianceMode::Conditional.as_str(),
-        "conditional"
-    );
-    assert_eq!(
-        SurvivalPredictionCovarianceMode::SmoothingCorrected.as_str(),
-        "smoothing-corrected"
-    );
 }
 
 #[test]
@@ -39,7 +31,7 @@ fn competing_risks_smoothing_covariance_never_falls_back() {
     let error = select_survival_prediction_covariance(
         Some(&conditional),
         None,
-        SurvivalPredictionCovarianceMode::SmoothingCorrected,
+        InferenceCovarianceMode::SmoothingCorrected,
     )
     .expect_err("a corrected request must not substitute conditional covariance");
     assert_eq!(
@@ -1188,506 +1180,270 @@ impl Lcg3038 {
     }
 }
 
-/// gam#3038: a location-scale survival fit whose time channel sits against
-/// its cone publishes its posterior-mean surfaces by integrating the
-/// cone-truncated posterior `π = N(β_unc, Σ) | C` it reports, not the
-/// moment-matched normal `N(E_π[β], Σ_π)`, whose sigma points leave `C`
-/// where the model has no hazard.
-///
-/// The reference is independent of the rule: rejection draws from the
-/// ambient `N(β_unc, Σ)` kept only inside `C`, every draw replayed through
-/// the per-coefficient survival law. The published survival must match the
-/// Monte Carlo `E_π[S]` and the published density `h·S` its `E_π[f]`, each
-/// within four Monte Carlo standard errors plus the rule's certified
-/// relative accuracy.
-#[test]
-fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
-    use crate::fit_orchestration::FitConfig;
-    use crate::inference::model::FittedModel;
-    use crate::inference::model_payload_builders::fit_formula_to_payload;
-    use crate::survival::location_scale::factorize_psd_covariance;
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    // `log T = 0.4x + e^{−0.3 + 0.4x}·ε` with independent censoring: a
-    // linear log-scale, as in the report.
-    let n = 400;
-    let mut rng = Lcg3038(0x3038);
-    let mut records = Vec::with_capacity(n);
-    for _ in 0..n {
-        let x = rng.normal();
-        let log_t = 0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal();
-        let censor = (-0.5 + 2.5 * rng.unit()).exp();
-        let event_time = log_t.exp();
-        let (time, event) = if event_time <= censor {
-            (event_time, 1)
-        } else {
-            (censor, 0)
-        };
-        records.push(csv::StringRecord::from(vec![
-            format!("{time:.17e}"),
-            event.to_string(),
-            format!("{x:.17e}"),
-        ]));
-    }
-    let headers = ["time", "event", "x"].iter().map(|s| s.to_string()).collect();
+fn fitted_model(
+    records: Vec<csv::StringRecord>,
+    formula: &str,
+    config: &crate::fit_orchestration::FitConfig,
+) -> (SavedModel, HashMap<String, usize>, Vec<String>) {
+    let headers = ["time", "event", "x"].map(str::to_string).to_vec();
     let data = gam_data::encode_recordswith_inferred_schema(headers, records)
-        .expect("encode the #3038 fixture");
-    let config = FitConfig {
-        survival_likelihood: Some("location-scale".to_string()),
-        survival_distribution: "gaussian".to_string(),
-        noise_formula: Some("x".to_string()),
-        ..FitConfig::default()
-    };
-    let payload =
-        fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
-            .expect("survival location-scale fit");
-    let model = FittedModel::from_payload(payload);
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
-
-    assert_eq!(
-        SurvivalPosteriorIntegration::default_for(&model, mode).expect("default integration"),
-        SurvivalPosteriorIntegration::TruncatedLaw,
-        "the fixture's posterior must carry an active cone"
-    );
-
-    let frame = ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]];
-    let col_map = data.column_map();
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.25, 0.5, 1.0, 2.0, 4.0];
-    let request = |estimand| SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&data.headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty: false,
-        estimand,
-    };
-    let published = predict_survival(request(SurvivalPredictEstimand::PosteriorMean), mode)
-        .expect("the posterior-mean surfaces integrate the truncated law");
-    let sigma_point = predict_survival_posterior_mean_with(
-        request(SurvivalPredictEstimand::PosteriorMean),
-        mode,
-        SurvivalPosteriorIntegration::SigmaPoint,
-    );
-    eprintln!(
-        "[3038] moment-matched normal sigma points: {}",
-        match &sigma_point {
-            Ok(_) => "published".to_string(),
-            Err(error) => format!("refused: {error}"),
-        }
-    );
-
-    // The ambient law the cone truncates, in raw coefficients.
-    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
-    let geometry = fit.geometry.as_ref().expect("fit geometry");
-    let constrained = geometry
-        .constrained_posterior
-        .as_ref()
-        .expect("constrained posterior");
-    let correction = constrained
-        .correction()
-        .expect("available moments")
-        .expect("an active cone");
-    let gauge = &geometry.coefficient_gauge;
-    let unconstrained = constrained.unconstrained_center().expect("ambient centre");
-    let lift = gauge.t_full.dot(&correction.lift);
-    let ambient = fit.beta_covariance().expect("conditional covariance")
-        + &lift
-            .dot(&correction.removed_normal_variance)
-            .dot(&lift.t());
-    let factor = factorize_psd_covariance(&ambient, "#3038 ambient covariance")
-        .expect("ambient factor")
-        .factor;
-    let center = gauge.t_full.dot(unconstrained) + &gauge.affine_shift;
-    // Raw to active coordinates: every raw displacement `L·z` lies in the
-    // range of the full-column-rank gauge `T`, so `T d_a = d_raw` is solved
-    // exactly through its normal equations.
-    let normal = gauge.t_full.t().dot(&gauge.t_full);
-    let normal_inverse = {
-        let eig = factorize_psd_covariance(&normal, "#3038 gauge normal equations")
-            .expect("gauge factor");
-        let scaled = &eig.eigenvectors * &eig.inv_sqrt_eigenvalues;
-        scaled.dot(&scaled.t())
-    };
-
-    let chunks = 16usize;
-    let per_chunk = 250usize;
-    let (n_rows, n_times) = published.survival.dim();
-    let sums = (0..chunks)
-        .into_par_iter()
-        .map(|chunk| {
-            let mut rng = Lcg3038(0x5eed_3038 ^ ((chunk as u64 + 1) << 32));
-            let mut s1 = Array2::<f64>::zeros((n_rows, n_times));
-            let mut s2 = Array2::<f64>::zeros((n_rows, n_times));
-            let mut f1 = Array2::<f64>::zeros((n_rows, n_times));
-            let mut f2 = Array2::<f64>::zeros((n_rows, n_times));
-            let mut proposals = 0usize;
-            let mut accepted = 0usize;
-            while accepted < per_chunk {
-                proposals += 1;
-                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
-                let displacement = factor.dot(&z);
-                let active = unconstrained
-                    + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
-                let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
-                if slack.iter().any(|&value| value < 0.0) {
-                    continue;
-                }
-                accepted += 1;
-                let draw_model =
-                    saved_model_with_survival_coefficients(&model, &(&center + &displacement))
-                        .expect("draw model");
-                let draw = predict_survival_coefficient_law(
-                    SurvivalPredictRequest {
-                        model: &draw_model,
-                        estimand: SurvivalPredictEstimand::Plugin,
-                        ..request(SurvivalPredictEstimand::Plugin)
-                    },
-                    mode,
-                )
-                .expect("per-coefficient survival law at a feasible draw");
-                let density = &draw.survival * &draw.hazard;
-                s1 += &draw.survival;
-                s2 += &draw.survival.mapv(|s| s * s);
-                f1 += &density;
-                f2 += &density.mapv(|f| f * f);
-            }
-            (s1, s2, f1, f2, proposals)
-        })
-        .reduce(
-            || {
-                (
-                    Array2::<f64>::zeros((n_rows, n_times)),
-                    Array2::<f64>::zeros((n_rows, n_times)),
-                    Array2::<f64>::zeros((n_rows, n_times)),
-                    Array2::<f64>::zeros((n_rows, n_times)),
-                    0usize,
-                )
-            },
-            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4),
-        );
-    let draws = (chunks * per_chunk) as f64;
-    eprintln!(
-        "[3038] Monte Carlo: {} feasible draws of {} ambient proposals",
-        chunks * per_chunk,
-        sums.4
-    );
-    let mut worst_survival_gap = 0.0_f64;
-    let mut largest_truncation_effect = 0.0_f64;
-    let plugin = published
-        .survival_plugin
-        .as_ref()
-        .expect("posterior-mean prediction carries the plug-in survival");
-    for row in 0..n_rows {
-        for time in 0..n_times {
-            let cell = [row, time];
-            let mc_survival = sums.0[cell] / draws;
-            let mc_survival_se =
-                ((sums.1[cell] / draws - mc_survival * mc_survival).max(0.0) / draws).sqrt();
-            let mc_density = sums.2[cell] / draws;
-            let mc_density_se =
-                ((sums.3[cell] / draws - mc_density * mc_density).max(0.0) / draws).sqrt();
-            let survival = published.survival[cell];
-            let density = published.hazard[cell] * survival;
-            let rule_accuracy = 2.0e-3 * (mc_survival * (1.0 - mc_survival)).sqrt();
-            eprintln!(
-                "[3038] row {row} t={:.2}: E[S] rule {survival:.6} MC {mc_survival:.6} \
-                 (se {mc_survival_se:.1e}, plug-in {:.6}); E[f] rule {density:.6} MC \
-                 {mc_density:.6} (se {mc_density_se:.1e})",
-                times[time], plugin[cell]
-            );
-            assert!(
-                (survival - mc_survival).abs() <= 4.0 * mc_survival_se + rule_accuracy,
-                "row {row}, t={}: published E[S] {survival:.6} vs Monte Carlo \
-                 {mc_survival:.6} (se {mc_survival_se:.2e})",
-                times[time]
-            );
-            assert!(
-                (density - mc_density).abs()
-                    <= 4.0 * mc_density_se + 2.0e-3 * mc_density.abs(),
-                "row {row}, t={}: published E[f] {density:.6} vs Monte Carlo \
-                 {mc_density:.6} (se {mc_density_se:.2e})",
-                times[time]
-            );
-            worst_survival_gap = worst_survival_gap.max((survival - mc_survival).abs());
-            largest_truncation_effect =
-                largest_truncation_effect.max((plugin[cell] - mc_survival).abs());
-        }
-    }
-    eprintln!(
-        "[3038] max |E[S] rule − MC| {worst_survival_gap:.2e}; max |plug-in − MC| \
-         {largest_truncation_effect:.2e}"
-    );
+        .expect("encode the survival fixture");
+    let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
+        formula.to_string(),
+        &data,
+        config,
+    )
+    .expect("survival fit");
+    (SavedModel::from_payload(payload), data.column_map(), data.headers.clone())
 }
 
-/// gam#3575: a Royston-Parmar fit whose monotone I-spline baseline has a
-/// flat segment pins baseline coefficients on their bound `β_j = 0`. Its
-/// posterior is `N(β̂ − H⁻¹g, H⁻¹)` restricted to the cone, and the
-/// posterior-mean surfaces must integrate THAT law: a strictly positive
-/// survival SE and moments matching a rejection Monte Carlo of the same
-/// law. The fraction-to-boundary sigma-point rule this replaces collapsed
-/// every node onto the mode, publishing the plug-in with SE ≈ 0.
-///
-/// The reference is independent of the rule: rejection draws from the
-/// ambient `N(β_unc, Σ)` kept only inside the cone, every draw replayed
-/// through the per-coefficient survival law. The published `E[S]` must
-/// match the Monte Carlo mean, and the published variance `SE²` the Monte
-/// Carlo variance, each within four Monte Carlo standard errors plus the
-/// accuracy the rule certifies.
-#[test]
-fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
-    use crate::fit_orchestration::FitConfig;
-    use crate::inference::model::FittedModel;
-    use crate::inference::model_payload_builders::fit_formula_to_payload;
-    use crate::survival::location_scale::factorize_psd_covariance;
+fn record(time: f64, event: u8, x: f64) -> csv::StringRecord {
+    csv::StringRecord::from(vec![
+        format!("{time:.17e}"),
+        event.to_string(),
+        format!("{x:.17e}"),
+    ])
+}
+
+/// 4000 draws of a saved fit's cone-truncated coefficient posterior by rejection: the ambient
+/// `N(β_unc, Σ)`, kept only where every constraint of the fit holds. `surfaces` is evaluated at each,
+/// so the reference shares nothing with the rule that publishes the posterior mean.
+fn cone_rejection_draws(
+    model: &SavedModel,
+    seed: u64,
+    surfaces: impl Fn(&SavedModel) -> Vec<f64> + Sync,
+) -> Vec<Vec<f64>> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    // Events in two clusters, early `t ∈ (0.1, 0.3)` and late
-    // `t ∈ (8, 12)`, with subjects censored across the gap between them:
-    // the gap carries exposure but no events, so the maximum-likelihood
-    // baseline hazard is zero there and the monotone baseline presses
-    // against its cone.
-    let n = 300;
-    let mut rng = Lcg3038(0x3575);
-    let mut records = Vec::with_capacity(n);
-    for _ in 0..n {
-        let x = rng.normal();
-        let event_time = if rng.unit() < 0.5 {
-            0.1 + 0.2 * rng.unit()
-        } else {
-            8.0 + 4.0 * rng.unit()
-        };
-        let censor = if rng.unit() < 0.3 {
-            0.3 + 7.7 * rng.unit()
-        } else {
-            15.0
-        };
-        let (time, event) = if event_time <= censor {
-            (event_time, 1)
-        } else {
-            (censor, 0)
-        };
-        records.push(csv::StringRecord::from(vec![
-            format!("{time:.17e}"),
-            event.to_string(),
-            format!("{x:.17e}"),
-        ]));
-    }
-    let headers = ["time", "event", "x"].iter().map(|s| s.to_string()).collect();
-    let data = gam_data::encode_recordswith_inferred_schema(headers, records)
-        .expect("encode the #3575 fixture");
-    let config = FitConfig {
-        survival_likelihood: Some("transformation".to_string()),
-        ..FitConfig::default()
+    let factorize = |matrix: &Array2<f64>| {
+        crate::survival::location_scale::factorize_psd_covariance(matrix, "reference covariance")
+            .expect("a positive semidefinite reference matrix")
     };
-    let payload =
-        fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
-            .expect("Royston-Parmar survival fit");
-    let model = FittedModel::from_payload(payload);
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
-
-    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    let fit = fit_result_from_saved_model_for_prediction(model).expect("saved fit");
     let geometry = fit.geometry.as_ref().expect("fit geometry");
     let constrained = geometry
         .constrained_posterior
         .as_ref()
-        .expect("the Royston-Parmar fit publishes its cone-truncated posterior");
-    eprintln!(
-        "[3575] mode {:?}; published posterior mean {:?}",
-        constrained.mode,
-        fit.beta.to_vec()
-    );
-    let frame = ndarray::array![[1.0, 0.0, -1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
-    let col_map = data.column_map();
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.15, 0.25, 1.0, 4.0, 9.0, 11.0];
-    let request = |estimand, with_uncertainty| SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&data.headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty,
-        estimand,
-    };
-    let published = predict_survival(request(SurvivalPredictEstimand::PosteriorMean, true), mode)
-        .expect("the posterior-mean surfaces integrate the truncated law");
-    let published_se = published
-        .survival_se
-        .as_ref()
-        .expect("an uncertainty request publishes the survival SE");
-    // The ambient law the cone truncates. The Royston-Parmar gauge is the
-    // identity, so the active coordinates are the raw coefficients.
+        .expect("the fit publishes its constrained posterior");
     let correction = constrained
         .correction()
         .expect("available moments")
-        .expect("an active cone");
+        .expect("the fixture's posterior must carry an active cone");
     let gauge = &geometry.coefficient_gauge;
     let unconstrained = constrained.unconstrained_center().expect("ambient centre");
-    let lift = gauge.t_full.dot(&correction.lift);
-    let ambient = fit.beta_covariance().expect("conditional covariance")
-        + &lift
-            .dot(&correction.removed_normal_variance)
-            .dot(&lift.t());
-    let factor = factorize_psd_covariance(&ambient, "#3575 ambient covariance")
-        .expect("ambient factor")
-        .factor;
     let center = gauge.t_full.dot(unconstrained) + &gauge.affine_shift;
-    let normal = gauge.t_full.t().dot(&gauge.t_full);
-    let normal_inverse = {
-        let eig = factorize_psd_covariance(&normal, "#3575 gauge normal equations")
-            .expect("gauge factor");
-        let scaled = &eig.eigenvectors * &eig.inv_sqrt_eigenvalues;
-        scaled.dot(&scaled.t())
-    };
+    let lift = gauge.t_full.dot(&correction.lift);
+    let factor = factorize(
+        &(fit.beta_covariance().expect("conditional covariance")
+            + &lift.dot(&correction.removed_normal_variance).dot(&lift.t())),
+    );
+    // Every raw displacement lies in the range of the full-column-rank gauge `T`, so its active
+    // coordinates are `(TᵀT)⁻¹Tᵀd`.
+    let mut inverse_root = factorize(&gauge.t_full.t().dot(&gauge.t_full));
+    for mut column in inverse_root.columns_mut() {
+        let eigenvalue = column.dot(&column);
+        column /= eigenvalue;
+    }
+    let active = inverse_root.dot(&inverse_root.t()).dot(&gauge.t_full.t()).dot(&factor);
+    let cone = constrained.constraints.a.dot(&active);
+    let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
+    (0..16_u64)
+        .into_par_iter()
+        .flat_map_iter(|chunk| {
+            let mut rng = Lcg3038(seed ^ ((chunk + 1) << 32));
+            let mut kept = Vec::new();
+            while kept.len() < 250 {
+                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
+                if (&slack + &cone.dot(&z)).iter().all(|&value| value >= 0.0) {
+                    let draw =
+                        saved_model_with_survival_coefficients(model, &(&center + &factor.dot(&z)))
+                            .expect("draw model");
+                    kept.push(surfaces(&draw));
+                }
+            }
+            kept
+        })
+        .collect()
+}
 
-    // The Royston-Parmar log cumulative hazard is affine in the coefficients,
-    // `log H(β) = log H(β̄) + J(β − β̄)` about the published mean `β̄`, so each
-    // draw's survival surface is read off that map instead of a whole
-    // re-prediction. `J`'s columns are differences of re-predictions at `β̄`
-    // and `β̄ + e_j`, both inside the cone because `β̄` is and `e_j ≥ 0`; the
-    // map is checked at every feasible draw of the first chunk against a whole
-    // re-prediction.
-    let (n_rows, n_times) = published.survival.dim();
-    let log_cumulative_hazard_at = |beta: &Array1<f64>| -> Array2<f64> {
-        let draw_model =
-            saved_model_with_survival_coefficients(&model, beta).expect("draw model");
-        let draw = predict_survival_coefficient_law(
-            SurvivalPredictRequest {
-                model: &draw_model,
-                ..request(SurvivalPredictEstimand::Plugin, false)
-            },
-            mode,
-        )
-        .expect("per-coefficient survival law at a feasible coefficient vector");
-        draw.cumulative_hazard.mapv(f64::ln)
-    };
-    let base = fit.beta.clone();
-    let base_log_hazard = log_cumulative_hazard_at(&base);
-    let jacobian: Vec<Array2<f64>> = (0..base.len())
-        .map(|j| {
-            let mut shifted = base.clone();
-            shifted[j] += 1.0;
-            &log_cumulative_hazard_at(&shifted) - &base_log_hazard
+/// Each published mean and standard deviation is the draws' within four Monte Carlo standard errors
+/// plus four of the replicate standard errors the rule certifies it to, a hundredth of the posterior
+/// standard deviation each. A functional without spread is reproduced exactly.
+fn assert_moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) {
+    let count = draws.len() as f64;
+    for cell in 0..mean.len() {
+        let mc_mean = draws.iter().map(|draw| draw[cell]).sum::<f64>() / count;
+        let central = |power: i32| {
+            draws.iter().map(|draw| (draw[cell] - mc_mean).powi(power)).sum::<f64>() / count
+        };
+        let mc_variance = central(2);
+        let mc_sd = mc_variance.sqrt();
+        if draws.iter().all(|draw| draw[cell] == draws[0][cell]) {
+            assert_eq!((mean[cell], spread[cell]), (draws[0][cell], 0.0), "cell {cell}");
+            continue;
+        }
+        assert!(
+            (mean[cell] - mc_mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * mc_sd,
+            "cell {cell}: mean {} against Monte Carlo {mc_mean} (sd {mc_sd})",
+            mean[cell]
+        );
+        let variance_error = 4.0 * ((central(4) - mc_variance.powi(2)).max(0.0) / count).sqrt();
+        assert!(
+            (spread[cell].powi(2) - mc_variance).abs() <= variance_error + 8.0e-2 * mc_variance,
+            "cell {cell}: standard deviation {} against Monte Carlo {mc_sd}",
+            spread[cell]
+        );
+    }
+}
+
+/// gam#3038: a location-scale survival fit whose time channel sits against its cone publishes the
+/// posterior mean and spread of the cone-truncated posterior it reports, not of the moment-matched
+/// normal `N(E_π[β], Σ_π)`, whose nodes leave the cone where the model has no hazard.
+#[test]
+fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
+    // `log T = 0.4x + e^{−0.3 + 0.4x}·ε` with independent censoring: a linear log-scale, as in the
+    // report.
+    let mut rng = Lcg3038(0x3038);
+    let records = (0..400)
+        .map(|_| {
+            let x = rng.normal();
+            let event_time = (0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal()).exp();
+            let censor = (-0.5 + 2.5 * rng.unit()).exp();
+            record(event_time.min(censor), u8::from(event_time <= censor), x)
         })
         .collect();
-    let survival_of = |beta: &Array1<f64>| -> Array2<f64> {
-        let mut log_hazard = base_log_hazard.clone();
-        for (j, column) in jacobian.iter().enumerate() {
-            log_hazard.scaled_add(beta[j] - base[j], column);
-        }
-        log_hazard.mapv(|value| (-value.exp()).exp())
-    };
-    let chunks = 16usize;
-    let per_chunk = 250usize;
-    let (samples, proposals) = (0..chunks)
-        .into_par_iter()
-        .map(|chunk| {
-            let mut rng = Lcg3038(0x5eed_3575 ^ ((chunk as u64 + 1) << 32));
-            let mut samples = Vec::with_capacity(per_chunk);
-            let mut proposals = 0usize;
-            while samples.len() < per_chunk {
-                proposals += 1;
-                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
-                let displacement = factor.dot(&z);
-                let active = unconstrained
-                    + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
-                let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
-                if slack.iter().any(|&value| value < 0.0) {
-                    continue;
-                }
-                let beta = &center + &displacement;
-                let survival = survival_of(&beta);
-                if chunk == 0 {
-                    let replayed = log_cumulative_hazard_at(&beta).mapv(|value| (-value.exp()).exp());
-                    let gap = (&replayed - &survival)
-                        .iter()
-                        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-                    assert!(
-                        gap <= 1.0e-10,
-                        "the affine log-hazard map misses a whole re-prediction by {gap:e}"
-                    );
-                }
-                samples.push(survival);
-            }
-            (samples, proposals)
-        })
-        .reduce(
-            || (Vec::new(), 0usize),
-            |mut a, b| {
-                a.0.extend(b.0);
-                (a.0, a.1 + b.1)
-            },
-        );
-    let draws = samples.len() as f64;
-    eprintln!(
-        "[3575] Monte Carlo: {} feasible draws of {proposals} ambient proposals",
-        samples.len()
+    let (model, col_map, headers) = fitted_model(
+        records,
+        "Surv(time, event) ~ x",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("location-scale".to_string()),
+            survival_distribution: "gaussian".to_string(),
+            noise_formula: Some("x".to_string()),
+            ..Default::default()
+        },
     );
-    let plugin = published
-        .survival_plugin
-        .as_ref()
-        .expect("posterior-mean prediction carries the plug-in survival");
-    let mut largest_jensen_gap = 0.0_f64;
-    for row in 0..n_rows {
-        for time in 0..n_times {
-            let cell = [row, time];
-            let mc_mean = samples.iter().map(|s| s[cell]).sum::<f64>() / draws;
-            let central = |power: i32| {
-                samples
-                    .iter()
-                    .map(|s| (s[cell] - mc_mean).powi(power))
-                    .sum::<f64>()
-                    / draws
-            };
-            let mc_variance = central(2);
-            let mc_mean_se = (mc_variance / draws).sqrt();
-            let mc_variance_se = ((central(4) - mc_variance * mc_variance).max(0.0) / draws).sqrt();
-            let survival = published.survival[cell];
-            let se = published_se[cell];
-            // Four of the replicate standard errors the rule certifies its mean and its
-            // standard deviation to, each a hundredth of the posterior standard deviation.
-            let rule_accuracy = 4.0e-2 * mc_variance.sqrt();
-            eprintln!(
-                "[3575] row {row} t={:.2}: E[S] rule {survival:.6} MC {mc_mean:.6} \
-                 (se {mc_mean_se:.1e}, plug-in {:.6}); SE rule {se:.3e} MC {:.3e}",
-                times[time],
-                plugin[cell],
-                mc_variance.sqrt()
-            );
-            assert!(
-                se > 0.0,
-                "row {row}, t={}: the truncated posterior carries mass off the bound, yet the \
-                 published survival SE is {se:e}",
-                times[time]
-            );
-            assert!(
-                (survival - mc_mean).abs() <= 4.0 * mc_mean_se + rule_accuracy,
-                "row {row}, t={}: published E[S] {survival:.6} vs Monte Carlo {mc_mean:.6} \
-                 (se {mc_mean_se:.2e})",
-                times[time]
-            );
-            // An error δ in the standard deviation moves the variance by `2·sd·δ`.
-            assert!(
-                (se * se - mc_variance).abs()
-                    <= 4.0 * mc_variance_se + 2.0 * mc_variance.sqrt() * rule_accuracy,
-                "row {row}, t={}: published Var[S] {:.3e} vs Monte Carlo {mc_variance:.3e} \
-                 (se {mc_variance_se:.2e})",
-                times[time],
-                se * se
-            );
-            largest_jensen_gap = largest_jensen_gap.max((survival - plugin[cell]).abs());
-        }
+    let frame = ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]];
+    let zeros = Array1::<f64>::zeros(frame.nrows());
+    let times = [0.25, 0.5, 1.0, 2.0, 4.0];
+    let request = SurvivalPredictRequest {
+        model: &model,
+        data: frame.view(),
+        col_map: &col_map,
+        training_headers: Some(&headers),
+        primary_offset: &zeros,
+        noise_offset: &zeros,
+        time_grid: Some(&times),
+        with_uncertainty: true,
+        estimand: SurvivalPredictEstimand::PosteriorMean,
+    };
+    let published = predict_survival(request, InferenceCovarianceMode::Conditional)
+        .expect("the posterior-mean surfaces integrate the truncated law");
+    let draws = cone_rejection_draws(&model, 0x5eed_3038, |draw| {
+        let law = predict_survival_coefficient_law(SurvivalPredictRequest {
+            model: draw,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+            ..request
+        })
+        .expect("the survival law at a feasible coefficient vector");
+        let density = &law.survival * &law.hazard;
+        law.survival.iter().chain(&density).copied().collect()
+    });
+    let survival_draws: Vec<Vec<f64>> =
+        draws.iter().map(|draw| draw[..published.survival.len()].to_vec()).collect();
+    let spread = published.survival_se.as_ref().expect("survival SE");
+    assert_moments_match_draws(
+        &survival_draws,
+        &published.survival.iter().copied().collect::<Vec<_>>(),
+        &spread.iter().copied().collect::<Vec<_>>(),
+    );
+    // The published hazard is `E[f]/E[S]`, the hazard of the published survival.
+    let count = draws.len() as f64;
+    for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
+        let values = || draws.iter().map(|draw| draw[published.survival.len() + cell]);
+        let mean = values().sum::<f64>() / count;
+        let sd = (values().map(|f| (f - mean).powi(2)).sum::<f64>() / count).sqrt();
+        assert!(
+            (density - mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * sd,
+            "cell {cell}: density {density} against Monte Carlo {mean} (sd {sd})"
+        );
     }
-    eprintln!("[3575] max |E[S] − S(E[β])| {largest_jensen_gap:.2e}");
+}
+
+/// gam#3575: a Royston-Parmar fit whose monotone baseline has a flat segment pins coefficients on
+/// their bound. Its posterior-mean surfaces integrate the truncated law: a strictly positive survival
+/// SE, and moments matching a rejection Monte Carlo of the same law. The rule this replaced collapsed
+/// every node onto the mode and published the plug-in with a standard error near zero.
+#[test]
+fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
+    // Events early, `t ∈ (0.1, 0.3)`, and late, `t ∈ (8, 12)`, with subjects censored across the gap
+    // between them: exposure without events, where the maximum-likelihood hazard is zero.
+    let mut rng = Lcg3038(0x3575);
+    let records = (0..300)
+        .map(|_| {
+            let x = rng.normal();
+            let event_time = if rng.unit() < 0.5 {
+                0.1 + 0.2 * rng.unit()
+            } else {
+                8.0 + 4.0 * rng.unit()
+            };
+            let censor = if rng.unit() < 0.3 {
+                0.3 + 7.7 * rng.unit()
+            } else {
+                15.0
+            };
+            record(event_time.min(censor), u8::from(event_time <= censor), x)
+        })
+        .collect();
+    let (model, col_map, headers) = fitted_model(
+        records,
+        "Surv(time, event) ~ x",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("transformation".to_string()),
+            ..Default::default()
+        },
+    );
+    let frame = ndarray::array![[1.0, 0.0, -1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
+    let zeros = Array1::<f64>::zeros(frame.nrows());
+    let times = [0.15, 0.25, 1.0, 4.0, 9.0, 11.0];
+    let request = SurvivalPredictRequest {
+        model: &model,
+        data: frame.view(),
+        col_map: &col_map,
+        training_headers: Some(&headers),
+        primary_offset: &zeros,
+        noise_offset: &zeros,
+        time_grid: Some(&times),
+        with_uncertainty: true,
+        estimand: SurvivalPredictEstimand::PosteriorMean,
+    };
+    let published = predict_survival(request, InferenceCovarianceMode::Conditional)
+        .expect("the posterior-mean surfaces integrate the truncated law");
+    let spread = published.survival_se.as_ref().expect("survival SE");
     assert!(
-        largest_jensen_gap > 0.0,
-        "the posterior-mean survival must integrate the law, not re-publish the plug-in"
+        spread.iter().all(|&se| se > 0.0),
+        "the truncated posterior carries mass off the bound: {spread}"
+    );
+    assert_ne!(
+        Some(&published.survival),
+        published.survival_plugin.as_ref(),
+        "the posterior mean must integrate the law, not re-publish the plug-in"
+    );
+    let draws = cone_rejection_draws(&model, 0x5eed_3575, |draw| {
+        predict_survival_coefficient_law(SurvivalPredictRequest {
+            model: draw,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+            ..request
+        })
+        .expect("the survival law at a feasible coefficient vector")
+        .survival
+        .into_iter()
+        .collect()
+    });
+    assert_moments_match_draws(
+        &draws,
+        &published.survival.iter().copied().collect::<Vec<_>>(),
+        &spread.iter().copied().collect::<Vec<_>>(),
     );
 }
 
@@ -1704,12 +1460,6 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
 /// leaves 5% of the draws on either side of it to the same precision.
 #[test]
 fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
-    use crate::fit_orchestration::FitConfig;
-    use crate::inference::model::FittedModel;
-    use crate::inference::model_payload_builders::fit_formula_to_payload;
-    use crate::survival::location_scale::factorize_psd_covariance;
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
     // Cause 1 strikes in two clusters with an event-free gap between them;
     // cause 2 has a constant hazard over the whole follow-up.
     let mut rng = Lcg3038(0x3560_3575);
@@ -1729,27 +1479,19 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             } else {
                 (second, 2)
             };
-            csv::StringRecord::from(vec![
-                format!("{time:.17e}"),
-                event.to_string(),
-                format!("{x:.17e}"),
-            ])
+            record(time, event, x)
         })
         .collect();
-    let headers = ["time", "event", "x"].iter().map(|s| s.to_string()).collect();
-    let data = gam_data::encode_recordswith_inferred_schema(headers, records)
-        .expect("encode the competing-risks fixture");
-    let config = FitConfig {
-        survival_likelihood: Some("transformation".to_string()),
-        ..FitConfig::default()
-    };
-    let model = FittedModel::from_payload(
-        fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
-            .expect("competing-risks survival fit"),
+    let (model, col_map, headers) = fitted_model(
+        records,
+        "Surv(time, event) ~ x",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("transformation".to_string()),
+            ..Default::default()
+        },
     );
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    let mode = InferenceCovarianceMode::Conditional;
     let frame = ndarray::array![[1.0, 1.0, -1.0], [1.0, 1.0, 1.0]];
-    let col_map = data.column_map();
     let zeros = Array1::<f64>::zeros(frame.nrows());
     let times = [0.0, 0.2, 4.0, 11.0];
     let level = 0.9;
@@ -1757,7 +1499,7 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
         model: &model,
         data: frame.view(),
         col_map: &col_map,
-        training_headers: Some(&data.headers),
+        training_headers: Some(&headers),
         primary_offset: &zeros,
         noise_offset: &zeros,
         time_grid: Some(&times),
@@ -1776,37 +1518,6 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
     assert_eq!(point.cif, published.cif, "asking for a band must not move the point");
     assert_eq!(point.overall_survival, published.overall_survival);
 
-    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
-    let geometry = fit.geometry.as_ref().expect("fit geometry");
-    let constrained = geometry
-        .constrained_posterior
-        .as_ref()
-        .expect("a monotone baseline publishes its constrained posterior");
-    let correction = constrained
-        .correction()
-        .expect("available moments")
-        .expect("the fixture's posterior must carry an active cone");
-    let gauge = &geometry.coefficient_gauge;
-    let unconstrained = constrained.unconstrained_center().expect("ambient centre");
-    let lift = gauge.t_full.dot(&correction.lift);
-    let ambient = fit.beta_covariance().expect("conditional covariance")
-        + &lift
-            .dot(&correction.removed_normal_variance)
-            .dot(&lift.t());
-    let factor = factorize_psd_covariance(&ambient, "competing-risks ambient covariance")
-        .expect("ambient factor")
-        .factor;
-    let center = gauge.t_full.dot(unconstrained) + &gauge.affine_shift;
-    let normal_inverse = {
-        let eig = factorize_psd_covariance(
-            &gauge.t_full.t().dot(&gauge.t_full),
-            "competing-risks gauge normal equations",
-        )
-        .expect("gauge factor");
-        let scaled = &eig.eigenvectors * &eig.inv_sqrt_eigenvalues;
-        scaled.dot(&scaled.t())
-    };
-
     // Overall survival, then each cause's incidence, hazard and survival.
     let flatten = |overall: &Array2<f64>, by_cause: [&[Array2<f64>]; 3]| -> Vec<f64> {
         overall
@@ -1815,39 +1526,17 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             .copied()
             .collect()
     };
-    let draws: Vec<Vec<f64>> = (0..16_u64)
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let mut rng = Lcg3038(0x5eed_3560 ^ ((chunk + 1) << 32));
-            let mut kept = Vec::new();
-            while kept.len() < 250 {
-                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
-                let displacement = factor.dot(&z);
-                let active =
-                    unconstrained + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
-                let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
-                if slack.iter().any(|&value| value < 0.0) {
-                    continue;
-                }
-                let draw_model =
-                    saved_model_with_survival_coefficients(&model, &(&center + &displacement))
-                        .expect("draw model");
-                let draw = predict_competing_risks_survival(
-                    SurvivalPredictRequest {
-                        model: &draw_model,
-                        ..request(SurvivalPredictEstimand::Plugin, false)
-                    },
-                    mode,
-                )
-                .expect("the plug-in surfaces at a feasible coefficient vector");
-                kept.push(flatten(
-                    &draw.overall_survival,
-                    [&draw.cif, &draw.hazard, &draw.survival],
-                ));
-            }
-            kept
-        })
-        .collect();
+    let draws = cone_rejection_draws(&model, 0x5eed_3560, |draw_model| {
+        let draw = predict_competing_risks_survival(
+            SurvivalPredictRequest {
+                model: draw_model,
+                ..request(SurvivalPredictEstimand::Plugin, false)
+            },
+            mode,
+        )
+        .expect("the plug-in surfaces at a feasible coefficient vector");
+        flatten(&draw.overall_survival, [&draw.cif, &draw.hazard, &draw.survival])
+    });
 
     let mean = flatten(
         &published.overall_survival,
@@ -1870,33 +1559,16 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
         &bands.overall_survival_upper,
         [&bands.cif_upper, &bands.hazard_upper, &bands.survival_upper],
     );
+    assert_moments_match_draws(&draws, &mean, &spread);
     let count = draws.len() as f64;
     let tail = 0.5 * (1.0 - level);
     let tail_error = 4.0 * (tail * (1.0 - tail) / count).sqrt() + 4.0e-2 * tail.sqrt();
     for cell in 0..mean.len() {
-        let mc_mean = draws.iter().map(|draw| draw[cell]).sum::<f64>() / count;
-        let central = |power: i32| {
-            draws.iter().map(|draw| (draw[cell] - mc_mean).powi(power)).sum::<f64>() / count
-        };
-        let mc_variance = central(2);
         // The time origin is the same state under every coefficient vector.
-        if mc_variance == 0.0 {
-            assert_eq!((mean[cell], spread[cell]), (mc_mean, 0.0), "cell {cell}");
-            assert_eq!((lower[cell], upper[cell]), (mc_mean, mc_mean), "cell {cell}");
+        if spread[cell] == 0.0 {
+            assert_eq!((lower[cell], upper[cell]), (mean[cell], mean[cell]), "cell {cell}");
             continue;
         }
-        let mc_sd = mc_variance.sqrt();
-        assert!(
-            (mean[cell] - mc_mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * mc_sd,
-            "cell {cell}: mean {} against Monte Carlo {mc_mean} (sd {mc_sd})",
-            mean[cell]
-        );
-        let variance_error = 4.0 * ((central(4) - mc_variance.powi(2)).max(0.0) / count).sqrt();
-        assert!(
-            (spread[cell].powi(2) - mc_variance).abs() <= variance_error + 8.0e-2 * mc_variance,
-            "cell {cell}: standard deviation {} against Monte Carlo {mc_sd}",
-            spread[cell]
-        );
         let share = |outside: &dyn Fn(f64) -> bool| {
             draws.iter().filter(|draw| outside(draw[cell])).count() as f64 / count
         };
@@ -1911,140 +1583,5 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
                 upper[cell]
             );
         }
-    }
-}
-
-/// The sigma-point rule on a location-scale model replays its nodes on the
-/// designs assembled once for the pass; the moments it publishes are the
-/// sums the whole-re-prediction rule forms from 2·rank + 1 passes, which a
-/// banded request still runs.
-#[test]
-fn location_scale_sigma_nodes_replay_the_whole_reprediction_rule() {
-    use crate::fit_orchestration::FitConfig;
-    use crate::inference::model::FittedModel;
-    use crate::inference::model_payload_builders::fit_formula_to_payload;
-    let n = 300;
-    let mut rng = Lcg3038(0x5157);
-    let mut records = Vec::with_capacity(n);
-    for _ in 0..n {
-        let x = rng.normal();
-        let log_t = 0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal();
-        let censor = (-0.5 + 2.5 * rng.unit()).exp();
-        let event_time = log_t.exp();
-        let (time, event) = if event_time <= censor {
-            (event_time, 1)
-        } else {
-            (censor, 0)
-        };
-        records.push(csv::StringRecord::from(vec![
-            format!("{time:.17e}"),
-            event.to_string(),
-            format!("{x:.17e}"),
-        ]));
-    }
-    let headers = ["time", "event", "x"].iter().map(|s| s.to_string()).collect();
-    let data = gam_data::encode_recordswith_inferred_schema(headers, records)
-        .expect("encode the fixture");
-    let config = FitConfig {
-        survival_likelihood: Some("location-scale".to_string()),
-        survival_distribution: "gaussian".to_string(),
-        noise_formula: Some("x".to_string()),
-        ..FitConfig::default()
-    };
-    let payload = fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
-        .expect("survival location-scale fit");
-    let model = FittedModel::from_payload(payload);
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
-    let frame = ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]];
-    let col_map = data.column_map();
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.25, 0.5, 1.0, 2.0, 4.0];
-    let request = || SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&data.headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty: false,
-        estimand: SurvivalPredictEstimand::PosteriorMean,
-    };
-    let (fast_result, fast) = survival_sigma_point_posterior_moments(request(), mode, None)
-        .expect("the sigma nodes replay on the assembled designs");
-    // The reference: the rule's nodes each re-predicted whole, summed as the
-    // published moments are.
-    let (posterior_mean, active_covariance) =
-        survival_prediction_posterior_factor(&model, mode).expect("posterior factor");
-    let plugin = predict_survival(
-        SurvivalPredictRequest {
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-            ..request()
-        },
-        mode,
-    )
-    .expect("plug-in surfaces");
-    let (n_rows, n_times) = plugin.survival.dim();
-    let mut survival_sum = Array2::<f64>::zeros((n_rows, n_times));
-    let mut density_sum = Array2::<f64>::zeros((n_rows, n_times));
-    let mut hazard_sum = Array2::<f64>::zeros((n_rows, n_times));
-    let mut eta_sum = Array1::<f64>::zeros(n_rows);
-    let mut weight_sum = 0.0;
-    for_each_survival_posterior_node(&posterior_mean, &active_covariance, |node, weight| {
-        let draw_model = saved_model_with_survival_coefficients(&model, node)?;
-        let draw = predict_survival_coefficient_law(
-            SurvivalPredictRequest {
-                model: &draw_model,
-                with_uncertainty: false,
-                estimand: SurvivalPredictEstimand::Plugin,
-                ..request()
-            },
-            mode,
-        )?;
-        weight_sum += weight;
-        for row in 0..n_rows {
-            eta_sum[row] += weight * draw.linear_predictor[row];
-            for time in 0..n_times {
-                let survival = draw.survival[[row, time]];
-                let hazard = draw.hazard[[row, time]];
-                let density =
-                    conditional_event_density(survival, draw.cumulative_hazard[[row, time]], hazard)?;
-                survival_sum[[row, time]] += weight * survival;
-                density_sum[[row, time]] += weight * density;
-                hazard_sum[[row, time]] += weight * hazard;
-            }
-        }
-        Ok(())
-    })
-    .expect("the whole-re-prediction rule");
-    assert!((weight_sum - 1.0).abs() < 1e-12, "weights sum to one, got {weight_sum}");
-    assert_eq!(fast_result.times, plugin.times);
-    assert_eq!(fast.survival.dim(), (n_rows, n_times));
-    for ((row, time), moment) in fast.survival.indexed_iter() {
-        let reference = survival_sum[[row, time]];
-        assert!(
-            (moment.mean() - reference).abs() <= 1e-12 * reference.abs().max(1.0),
-            "survival at ({row}, {time}): {} vs {reference}",
-            moment.mean()
-        );
-        let (density, reference) = (fast.density_mean[[row, time]], density_sum[[row, time]]);
-        assert!(
-            (density - reference).abs() <= 1e-12 * reference.abs().max(1.0),
-            "density at ({row}, {time}): {density} vs {reference}"
-        );
-        let (hazard, reference) = (fast.hazard_mean[[row, time]], hazard_sum[[row, time]]);
-        assert!(
-            (hazard - reference).abs() <= 1e-12 * reference.abs().max(1.0),
-            "hazard at ({row}, {time}): {hazard} vs {reference}"
-        );
-    }
-    for (row, moment) in fast.eta.iter().enumerate() {
-        let reference = eta_sum[row];
-        assert!(
-            (moment.mean() - reference).abs() <= 1e-12 * reference.abs().max(1.0),
-            "eta at row {row}: {} vs {reference}",
-            moment.mean()
-        );
     }
 }

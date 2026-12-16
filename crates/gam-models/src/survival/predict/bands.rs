@@ -8,11 +8,8 @@
 //! - The sigma-point rule carries each marginal-slope cell's probit index at its posterior mean
 //!   and standard deviation and publishes the image of the index's interval
 //!   ([`SurvivalIndexCell`]).
-//! - A cone-truncated location-scale posterior is a mixture over its joint rule's nodes, and its
-//!   band is that mixture's certified central interval
-//!   ([`location_scale_truncated_surface_band`]).
-//! - The transformation and Weibull bands, single-event and competing-risks, come from
-//!   [`super::log_hazard`].
+//! - The transformation, Weibull and location-scale bands, single-event and competing-risks, are
+//!   quantiles of the coefficient law itself ([`crate::coefficient_law::CoefficientLaw`]).
 
 use super::*;
 
@@ -217,49 +214,6 @@ impl CompetingRisksBands {
         self.survival_lower[cause][cell] = (-upper).exp();
         self.survival_upper[cause][cell] = (-lower).exp();
     }
-}
-
-/// The central survival band of every published location-scale cell under the
-/// truncated law (gam#3560): the flattened prediction input's rows are the
-/// cells, and each row's band is the certified central interval of its index
-/// mixture ([`crate::survival::location_scale::truncated_survival_response_bands`]).
-/// A cell at the time origin is `S = 1` under every coefficient vector, so its
-/// band is that point.
-pub(super) fn location_scale_truncated_surface_band(
-    pred_input: &crate::survival::location_scale::SurvivalLocationScalePredictInput,
-    fit: &UnifiedFitResult,
-    covariance_mode: SurvivalPredictionCovarianceMode,
-    level: f64,
-    surface_cells: &[(usize, usize, usize)],
-    n_rows: usize,
-    t_cols: usize,
-) -> Result<Array2<(f64, f64)>, String> {
-    let covariance = select_survival_prediction_covariance(
-        fit.beta_covariance(),
-        fit.beta_covariance_corrected(),
-        covariance_mode,
-    )
-    .map_err(String::from)?;
-    let x_threshold_dense = pred_input.x_threshold.to_dense_arc();
-    let x_log_sigma_dense = pred_input.x_log_sigma.to_dense_arc();
-    let (lower, upper) = crate::survival::location_scale::truncated_survival_response_bands(
-        pred_input,
-        fit,
-        covariance,
-        &x_threshold_dense,
-        &x_log_sigma_dense,
-        level,
-    )?
-    .ok_or_else(|| {
-        "survival location-scale band: the truncated posterior's covariance retains no \
-         constraint row"
-            .to_string()
-    })?;
-    let mut band = Array2::from_elem((n_rows, t_cols), (1.0, 1.0));
-    for &(row, time, k) in surface_cells {
-        band[[row, time]] = (lower[k], upper[k]);
-    }
-    Ok(band)
 }
 
 #[cfg(test)]

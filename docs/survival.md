@@ -377,10 +377,7 @@ model = gamfit.fit(
 pred = model.predict(test_df, interval=0.95)
 
 S = pred.survival_at([1, 5, 10])
-se_S = pred.survival_se_at([1, 5, 10])
-
-upper = (S + 1.96 * se_S).clip(0.0, 1.0)
-lower = (S - 1.96 * se_S).clip(0.0, 1.0)
+lower, upper = pred.survival_band_at([1, 5, 10])
 ```
 
 Joint competing-risks fits expose uncertainty for every cause-specific

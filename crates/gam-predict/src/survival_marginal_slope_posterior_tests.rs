@@ -39,7 +39,7 @@ use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::predict::{
     SurvivalPosteriorIntegration, SurvivalPredictEstimand, SurvivalPredictRequest,
-    SurvivalPredictionCovarianceMode, predict_survival, predict_survival_coefficient_law,
+    InferenceCovarianceMode, predict_survival, predict_survival_coefficient_law,
     predict_survival_posterior_mean_with,
 };
 use ndarray::{Array1, Array2};
@@ -204,10 +204,10 @@ fn survival_surfaces(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     };
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    let mode = InferenceCovarianceMode::Conditional;
     let result = match surface {
         Surface::PlugIn => predict_survival(request, mode),
-        Surface::CoefficientLaw => predict_survival_coefficient_law(request, mode),
+        Surface::CoefficientLaw => predict_survival_coefficient_law(request),
         Surface::Published => predict_survival(
             SurvivalPredictRequest {
                 estimand: SurvivalPredictEstimand::PosteriorMean,
@@ -393,11 +393,7 @@ fn measure(
     seed: u64,
 ) -> Measured {
     assert_eq!(
-        SurvivalPosteriorIntegration::default_for(
-            model,
-            SurvivalPredictionCovarianceMode::Conditional
-        )
-        .expect("default integration"),
+        SurvivalPosteriorIntegration::default_for(model).expect("default integration"),
         SurvivalPosteriorIntegration::ExactAnchor,
         "[{label}] a rigid survival marginal-slope model publishes the exact integration"
     );
@@ -634,7 +630,7 @@ fn an_interval_never_moves_the_posterior_mean_survival_3421() {
     let (data, col_map, _) = survival_prediction_frame();
     let times = [0.75, 1.5, 3.0];
     let zero = Array1::<f64>::zeros(data.nrows());
-    let predict = |with_uncertainty: bool, mode: SurvivalPredictionCovarianceMode| {
+    let predict = |with_uncertainty: bool, mode: InferenceCovarianceMode| {
         predict_survival(
             SurvivalPredictRequest {
                 model: &model,
@@ -651,10 +647,10 @@ fn an_interval_never_moves_the_posterior_mean_survival_3421() {
         )
         .unwrap_or_else(|e| panic!("posterior-mean survival ({mode:?}, {with_uncertainty}): {e}"))
     };
-    let point = predict(false, SurvivalPredictionCovarianceMode::Conditional);
-    let point_corrected = predict(false, SurvivalPredictionCovarianceMode::SmoothingCorrected);
-    let conditional = predict(true, SurvivalPredictionCovarianceMode::Conditional);
-    let corrected = predict(true, SurvivalPredictionCovarianceMode::SmoothingCorrected);
+    let point = predict(false, InferenceCovarianceMode::Conditional);
+    let point_corrected = predict(false, InferenceCovarianceMode::SmoothingCorrected);
+    let conditional = predict(true, InferenceCovarianceMode::Conditional);
+    let corrected = predict(true, InferenceCovarianceMode::SmoothingCorrected);
     for (label, other) in [
         ("point-only, corrected mode", &point_corrected),
         ("conditional interval", &conditional),
@@ -670,11 +666,11 @@ fn an_interval_never_moves_the_posterior_mean_survival_3421() {
     assert!(point.survival_se.is_none() && point.covariance_source.is_none());
     assert_eq!(
         conditional.covariance_source,
-        Some(SurvivalPredictionCovarianceMode::Conditional)
+        Some(InferenceCovarianceMode::Conditional)
     );
     assert_eq!(
         corrected.covariance_source,
-        Some(SurvivalPredictionCovarianceMode::SmoothingCorrected)
+        Some(InferenceCovarianceMode::SmoothingCorrected)
     );
     let conditional_se = conditional.survival_se.expect("conditional survival SE");
     let corrected_se = corrected.survival_se.expect("corrected survival SE");

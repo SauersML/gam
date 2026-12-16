@@ -1440,7 +1440,6 @@ impl GlmFullConformalSubstrate {
         warm: &Array1<f64>,
     ) -> Result<LamlJet, String> {
         let n = self.n();
-        let p = self.p();
         let family = self.family.name();
         let lambdas = self.strengths(reselection, rho)?;
         let refit = self.at_strengths(reselection, rho, warm.clone())?;

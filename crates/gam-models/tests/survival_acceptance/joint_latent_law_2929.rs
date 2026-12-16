@@ -29,7 +29,7 @@ use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_survival,
 };
 use ndarray::{Array1, Array2};
@@ -244,7 +244,7 @@ fn predict_at_training_rows(
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("saved survival marginal-slope prediction at the training rows")
 }

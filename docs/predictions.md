@@ -310,8 +310,9 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 | `times` | `numpy.ndarray \| None` | Shared time grid for the dense surfaces. |
 | `hazard`, `survival`, `cumulative_hazard` | `numpy.ndarray \| None` | `(n_rows, len(times))` dense surfaces when produced by the FFI. |
 | `linear_predictor` | `numpy.ndarray \| None` | Linear predictor at each row's exit time. |
-| `survival_se` | `numpy.ndarray \| None` | Delta-method standard error on `S(t)`. Populated only when `interval=...` is set and the model uses the location-scale survival likelihood. |
-| `eta_se` | `numpy.ndarray \| None` | Delta-method standard error on the linear predictor under the same conditions as `survival_se`. |
+| `survival_se` | `numpy.ndarray \| None` | Posterior standard deviation of `S(t)`. Set when `interval=...` is. |
+| `survival_lower`, `survival_upper` | `numpy.ndarray \| None` | Ends of the central posterior band of `S(t)` at the `interval=` level: posterior quantiles, so they stay inside `[0, 1]` and need not be symmetric about `survival`. |
+| `eta_se` | `numpy.ndarray \| None` | Posterior standard deviation of the linear predictor. Set when `interval=...` is. |
 | `id_column`, `row_ids` | `str \| None`, `Sequence[str] \| None` | Set when `id_column=` was passed to `predict`. |
 
 ### Methods
@@ -321,6 +322,7 @@ pred.hazard_at(times)              # (n_rows, len(times))
 pred.survival_at(times)            # (n_rows, len(times))
 pred.cumulative_hazard_at(times)   # (n_rows, len(times))
 pred.survival_se_at(times)         # SE on S(t), or None if not computed
+pred.survival_band_at(times)       # (lower, upper) band of S(t), or None
 ```
 
 Each `times` argument is coerced to a 1-D array of finite floats; an empty
@@ -412,10 +414,7 @@ model = gamfit.fit(
 )
 pred = model.predict(test_df, interval=0.95)
 S = pred.survival_at([1, 5, 10])
-se = pred.survival_se_at([1, 5, 10])
-
-upper = (S + 1.96 * se).clip(0.0, 1.0)
-lower = (S - 1.96 * se).clip(0.0, 1.0)
+lower, upper = pred.survival_band_at([1, 5, 10])
 ```
 
 For a fitted competing-risks model, interval prediction propagates the complete

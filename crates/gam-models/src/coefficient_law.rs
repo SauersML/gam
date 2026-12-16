@@ -25,7 +25,8 @@ use gam_solve::constrained_posterior::{
 use gam_solve::model_types::{EstimationError, InferenceCovarianceMode, UnifiedFitResult};
 use ndarray::{Array1, Array2, ArrayView2};
 use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+    IntoParallelRefMutIterator, ParallelIterator,
 };
 
 use crate::survival::location_scale::{
@@ -57,6 +58,11 @@ const CACHED_PASSES: usize = 4;
 /// Nodes taken together through a caller's node tables.
 const NODE_BLOCK: usize = 128;
 
+/// Functionals, over all its rows, that one call of [`CoefficientLaw::integrate`] should take
+/// together, and the banded ones among them that keep node values at once. Each of those holds one
+/// value per node until its band certifies, so this bounds the memory of a band.
+pub(crate) const NODE_CHUNK_FUNCTIONALS: usize = 256;
+
 /// One equally weighted component of a [`CoefficientLaw`].
 enum Component {
     /// `center + factor·z`.
@@ -83,8 +89,7 @@ fn gaussian_rule(dimension: usize) -> Result<ConstrainedPosteriorJointRule, Stri
 
 impl Component {
     fn normal(center: Array1<f64>, covariance: &Array2<f64>) -> Result<Self, String> {
-        let factor =
-            leading_first(factorize_psd_covariance(covariance, "coefficient covariance")?.factor);
+        let factor = leading_first(factorize_psd_covariance(covariance, "coefficient covariance")?);
         let rule = gaussian_rule(factor.ncols())?;
         Ok(Self::Normal {
             center,
@@ -213,8 +218,7 @@ impl CoefficientLaw {
                             .dot(&gauge.t_full.t());
                         let factor = leading_first(
                             factorize_psd_covariance(&face, "boundary-mode face covariance")
-                                .map_err(invalid)?
-                                .factor,
+                                .map_err(invalid)?,
                         );
                         let rates = approximation.certificate.rates.clone();
                         let rule = gaussian_rule(rates.len() + factor.ncols()).map_err(invalid)?;
@@ -339,15 +343,48 @@ impl CoefficientLaw {
         tables: &(dyn Fn(ArrayView2<'_, f64>) -> Result<T, String> + Sync),
         evaluate: &(dyn Fn(&T, usize, usize, &mut [f64]) + Sync),
     ) -> Result<Vec<IntegratedRow>, String> {
+        let mut groups = functionals.banded.chunks(NODE_CHUNK_FUNCTIONALS.div_ceil(rows.max(1)));
+        let mut out = self.integrate_group(
+            rows,
+            functionals,
+            true,
+            groups.next().unwrap_or(&[]),
+            tables,
+            evaluate,
+        )?;
+        for banded in groups {
+            let bands = self.integrate_group(rows, functionals, false, banded, tables, evaluate)?;
+            for (row, group) in out.iter_mut().zip(bands) {
+                row.bands.extend(group.bands);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::integrate`] with the bands of `banded` alone, and the moments only `with_moments`.
+    fn integrate_group<T: Send + Sync>(
+        &self,
+        rows: usize,
+        functionals: &Functionals,
+        with_moments: bool,
+        banded: &[usize],
+        tables: &(dyn Fn(ArrayView2<'_, f64>) -> Result<T, String> + Sync),
+        evaluate: &(dyn Fn(&T, usize, usize, &mut [f64]) + Sync),
+    ) -> Result<Vec<IntegratedRow>, String> {
         let width = functionals.scales.len();
         let replicates = self.replicates();
         let strata = self.components.len() * replicates;
+        let pending_moments: Vec<usize> = if with_moments { (0..width).collect() } else { Vec::new() };
         let mut states: Vec<RowState> = (0..rows)
             .map(|_| RowState {
-                moments: vec![PosteriorMoment::EMPTY; strata * width],
-                values: vec![Vec::new(); functionals.banded.len()],
-                certified_moments: vec![None; width],
-                certified_bands: vec![None; functionals.banded.len()],
+                sums: vec![PosteriorMoment::EMPTY; strata * width],
+                values: vec![Vec::new(); banded.len()],
+                pending_moments: pending_moments.clone(),
+                pending_bands: (0..banded.len()).collect(),
+                out: IntegratedRow {
+                    moments: vec![PosteriorMoment::EMPTY; pending_moments.len()],
+                    bands: vec![(0.0, 0.0); banded.len()],
+                },
             })
             .collect();
         // Every row reads the same nodes, so the weights are kept once.
@@ -408,25 +445,27 @@ impl CoefficientLaw {
                     .enumerate()
                     .filter(|(_, state)| !state.finished())
                     .for_each(|(row, state)| {
+                        let pending: &RowState = state;
                         let sums: Vec<BlockSums> = prepared
                             .par_iter()
                             .zip(weighted.par_iter())
                             .map(|(table, (_, _, weight))| {
-                                BlockSums::of(functionals, weight, |node, values| {
+                                BlockSums::of(pending, width, banded, weight, |node, values| {
                                     evaluate(table, node, row, values)
                                 })
                             })
                             .collect();
                         for (sums, (stratum, rescale, _)) in sums.into_iter().zip(&weighted) {
-                            let kept = &mut state.moments[stratum * width..(stratum + 1) * width];
-                            for (moment, block) in kept.iter_mut().zip(sums.moments) {
+                            for (&functional, block) in state.pending_moments.iter().zip(sums.moments)
+                            {
+                                let kept = &mut state.sums[stratum * width + functional];
                                 if *rescale != 1.0 {
-                                    *moment = moment.scaled(*rescale);
+                                    *kept = kept.scaled(*rescale);
                                 }
-                                moment.merge(1.0, block);
+                                kept.merge(1.0, block);
                             }
-                            for (kept, block) in state.values.iter_mut().zip(sums.values) {
-                                kept.extend(block);
+                            for (&band, block) in state.pending_bands.iter().zip(sums.values) {
+                                state.values[band].extend(block);
                             }
                         }
                     });
@@ -439,8 +478,8 @@ impl CoefficientLaw {
                     empty / replicates
                 ));
             }
-            let node_weights = (!functionals.banded.is_empty())
-                .then(|| weights.normalized(self.components.len()));
+            let node_weights =
+                (!banded.is_empty()).then(|| weights.normalized(self.components.len()));
             let rounding = accumulation_growth(self.mean.len() + 2);
             let last_pass = strata * self.nodes_after(pass) >= MAXIMUM_NODES;
             states
@@ -448,32 +487,22 @@ impl CoefficientLaw {
                 .enumerate()
                 .filter(|(_, state)| !state.finished())
                 .try_for_each(|(row, state)| {
-                    let worst =
-                        state.certify(functionals, replicates, node_weights.as_ref(), rounding);
-                    if state.finished() {
-                        state.moments = Vec::new();
-                        state.values = Vec::new();
-                    } else if last_pass {
+                    let (functional, error) = state
+                        .certify(functionals, banded, replicates, node_weights.as_ref(), rounding)
+                        .map_err(|reason| format!("coefficient law: row {row}: {reason}"))?;
+                    if last_pass && !state.finished() {
                         return Err(format!(
-                            "coefficient law: functional {} of row {row} did not certify: after \
-                             {} nodes its replicate standard error is {:.3e} of its posterior \
-                             standard deviation, above {RELATIVE_ACCURACY:.1e}",
-                            worst.0,
+                            "coefficient law: functional {functional} of row {row} did not \
+                             certify: after {} nodes its replicate standard error is {error:.3e} \
+                             of its posterior standard deviation, above {RELATIVE_ACCURACY:.1e}",
                             strata * self.nodes_after(pass),
-                            worst.1
                         ));
                     }
                     Ok(())
                 })?;
             pass += 1;
         }
-        Ok(states
-            .into_iter()
-            .map(|state| IntegratedRow {
-                moments: state.certified_moments.into_iter().flatten().collect(),
-                bands: state.certified_bands.into_iter().flatten().collect(),
-            })
-            .collect())
+        Ok(states.into_iter().map(|state| state.out).collect())
     }
 }
 
@@ -506,48 +535,54 @@ pub(crate) struct IntegratedRow {
     pub(crate) bands: Vec<(f64, f64)>,
 }
 
-/// One row's functionals over one block of nodes.
+/// What a row still needs, over one block of nodes.
 struct BlockSums {
-    /// One per functional.
+    /// One per entry of [`RowState::pending_moments`].
     moments: Vec<PosteriorMoment>,
-    /// Each banded functional's value at every node of the block.
+    /// One per entry of [`RowState::pending_bands`]: the functional's value at every node.
     values: Vec<Vec<f64>>,
 }
 
 impl BlockSums {
     fn of(
-        functionals: &Functionals,
+        row: &RowState,
+        width: usize,
+        banded: &[usize],
         weights: &[f64],
         evaluate: impl Fn(usize, &mut [f64]),
     ) -> Self {
         let mut sums = Self {
-            moments: vec![PosteriorMoment::EMPTY; functionals.scales.len()],
-            values: vec![Vec::with_capacity(weights.len()); functionals.banded.len()],
+            moments: vec![PosteriorMoment::EMPTY; row.pending_moments.len()],
+            values: vec![Vec::with_capacity(weights.len()); row.pending_bands.len()],
         };
-        let mut values = vec![0.0_f64; functionals.scales.len()];
+        let mut values = vec![0.0_f64; width];
         for (node, &weight) in weights.iter().enumerate() {
             evaluate(node, &mut values);
-            for (moment, &value) in sums.moments.iter_mut().zip(&values) {
-                moment.merge(weight, PosteriorMoment::point(value));
+            for (moment, &functional) in sums.moments.iter_mut().zip(&row.pending_moments) {
+                moment.merge(weight, PosteriorMoment::point(values[functional]));
             }
-            for (kept, &functional) in sums.values.iter_mut().zip(&functionals.banded) {
-                kept.push(values[functional]);
+            for (kept, &band) in sums.values.iter_mut().zip(&row.pending_bands) {
+                kept.push(values[banded[band]]);
             }
         }
         sums
     }
 }
 
+/// One row on its way to its certificate.
+///
+/// Each result is taken at the first pass that certifies it, so it does not depend on which others
+/// are integrated beside it: asking for a band or a further surface never moves a reported mean.
 struct RowState {
     /// `stratum · width + functional`, each stratum on its own weight scale.
-    moments: Vec<PosteriorMoment>,
-    /// Each banded functional's value at every admitted node.
+    sums: Vec<PosteriorMoment>,
+    /// Each band's functional at every admitted node, until the band certifies.
     values: Vec<Vec<f64>>,
-    /// Each functional's moments, taken at the first pass that certifies them. A functional's
-    /// result therefore does not depend on which others are integrated beside it, so asking for a
-    /// band or a further surface never moves a reported mean.
-    certified_moments: Vec<Option<PosteriorMoment>>,
-    certified_bands: Vec<Option<(f64, f64)>>,
+    /// The functionals whose moments are not certified yet.
+    pending_moments: Vec<usize>,
+    /// The bands that are not certified yet.
+    pending_bands: Vec<usize>,
+    out: IntegratedRow,
 }
 
 /// The weights of the nodes admitted so far. A stratum is one replicate lattice of one component.
@@ -600,80 +635,99 @@ impl NodeWeights {
 
 impl RowState {
     fn finished(&self) -> bool {
-        self.certified_moments.iter().all(Option::is_some)
-            && self.certified_bands.iter().all(Option::is_some)
+        self.pending_moments.is_empty() && self.pending_bands.is_empty()
     }
 
     /// Record what this pass certifies, and return the functional with the largest error left and
-    /// that error.
+    /// that error. A functional that is not finite over the nodes so far stays so, and is refused.
     fn certify(
         &mut self,
         functionals: &Functionals,
+        banded: &[usize],
         replicates: usize,
         weights: Option<&NormalizedWeights>,
         rounding: f64,
-    ) -> (usize, f64) {
-        let width = functionals.scales.len();
-        let components = self.moments.len() / (width * replicates);
+    ) -> Result<(usize, f64), String> {
         let mut worst = (0usize, 0.0_f64);
-        // `NaN` is an error no pass certifies.
         let mut certified = |functional: usize, error: f64| {
-            if error <= RELATIVE_ACCURACY {
-                return true;
-            }
-            if !(error <= worst.1) {
+            if error > worst.1 {
                 worst = (functional, error);
             }
-            false
+            error <= RELATIVE_ACCURACY
         };
-        for (functional, scale) in functionals.scales.iter().enumerate() {
-            if self.certified_moments[functional].is_some() {
-                continue;
+        let mut pending = Vec::new();
+        for functional in std::mem::take(&mut self.pending_moments) {
+            let (moment, error) =
+                self.pooled(functional, functionals.scales[functional], replicates, rounding);
+            if !(moment.mean().is_finite() && moment.variance().is_finite()) {
+                return Err(format!(
+                    "functional {functional} has no finite posterior moments (mean {}, variance {})",
+                    moment.mean(),
+                    moment.variance()
+                ));
             }
-            let mut pooled = PosteriorMoment::EMPTY;
-            let mut means = Vec::with_capacity(replicates);
-            let mut deviations = Vec::with_capacity(replicates);
-            for replicate in 0..replicates {
-                let mut law = PosteriorMoment::EMPTY;
-                for component in 0..components {
-                    let stratum = component * replicates + replicate;
-                    law.merge(1.0, self.moments[stratum * width + functional].normalized());
-                }
-                let law = law.normalized();
-                means.push(law.mean());
-                deviations.push(law.variance().sqrt());
-                pooled.merge(1.0, law);
-            }
-            let deviation = pooled.variance().sqrt();
-            let mut spread = replicate_standard_error(&means);
-            if *scale == FunctionalScale::Bounded {
-                spread = spread.max(replicate_standard_error(&deviations));
-            }
-            // A functional is `f64` arithmetic on inner products of the coefficients, so a spread
-            // within their rounding is not integration error.
-            let excess = spread - rounding * (1.0 + pooled.mean().abs());
-            let error = if excess <= 0.0 { 0.0 } else { excess / deviation };
             if certified(functional, error) {
-                self.certified_moments[functional] = Some(pooled);
+                self.out.moments[functional] = moment;
+            } else {
+                pending.push(functional);
             }
         }
+        self.pending_moments = pending;
         if let Some(weights) = weights {
-            for (index, &functional) in functionals.banded.iter().enumerate() {
-                if self.certified_bands[index].is_some() {
-                    continue;
-                }
-                let (band, error) = weighted_central_band(
-                    &self.values[index],
+            let mut pending = Vec::new();
+            for band in std::mem::take(&mut self.pending_bands) {
+                let (ends, error) = weighted_central_band(
+                    &self.values[band],
                     weights,
                     replicates,
                     functionals.level,
                 );
-                if certified(functional, error) {
-                    self.certified_bands[index] = Some(band);
+                if certified(banded[band], error) {
+                    self.out.bands[band] = ends;
+                    self.values[band] = Vec::new();
+                } else {
+                    pending.push(band);
                 }
             }
+            self.pending_bands = pending;
         }
-        worst
+        Ok(worst)
+    }
+
+    /// One functional's moments over all replicates, and the error of them that the spread between
+    /// the replicates shows.
+    fn pooled(
+        &self,
+        functional: usize,
+        scale: FunctionalScale,
+        replicates: usize,
+        rounding: f64,
+    ) -> (PosteriorMoment, f64) {
+        let width = self.out.moments.len();
+        let components = self.sums.len() / (width * replicates);
+        let mut pooled = PosteriorMoment::EMPTY;
+        let mut means = Vec::with_capacity(replicates);
+        let mut deviations = Vec::with_capacity(replicates);
+        for replicate in 0..replicates {
+            let mut law = PosteriorMoment::EMPTY;
+            for component in 0..components {
+                let stratum = component * replicates + replicate;
+                law.merge(1.0, self.sums[stratum * width + functional].normalized());
+            }
+            let law = law.normalized();
+            means.push(law.mean());
+            deviations.push(law.variance().sqrt());
+            pooled.merge(1.0, law);
+        }
+        let mut spread = replicate_standard_error(&means);
+        if scale == FunctionalScale::Bounded {
+            spread = spread.max(replicate_standard_error(&deviations));
+        }
+        // A functional is `f64` arithmetic on inner products of the coefficients, so a spread
+        // within their rounding is not integration error.
+        let excess = spread - rounding * (1.0 + pooled.mean().abs());
+        let error = if excess <= 0.0 { 0.0 } else { excess / pooled.variance().sqrt() };
+        (pooled, error)
     }
 }
 
@@ -737,8 +791,9 @@ mod tests {
     }
 
     /// `exp(aᵀβ)` under a correlated normal law has a closed-form mean, standard deviation and
-    /// quantiles; the rule reaches them within its stated accuracy, and a constant functional has
-    /// exactly zero spread.
+    /// quantiles; the rule reaches them within its stated accuracy. A constant functional has
+    /// exactly zero spread, and `0.75 + 2⁻³⁰β₀`, whose variance is below the last bit of its squared
+    /// mean, keeps its own (gam#4086).
     #[test]
     fn a_lognormal_functional_matches_its_closed_form() {
         let mean = array![0.3, -0.2, 0.1];
@@ -746,7 +801,7 @@ mod tests {
         let law = normal_law(mean.clone(), covariance.clone());
         let contrast = array![1.0, -0.5, 2.0];
         let functionals = Functionals {
-            scales: vec![FunctionalScale::Bounded, FunctionalScale::Bounded],
+            scales: vec![FunctionalScale::Bounded; 3],
             banded: vec![0],
             level: 0.9,
         };
@@ -754,10 +809,11 @@ mod tests {
             .integrate(
                 1,
                 &functionals,
-                &|nodes| Ok(nodes.dot(&contrast)),
-                &|projection, node, _, values| {
+                &|nodes| Ok((nodes.dot(&contrast), nodes.column(0).to_owned())),
+                &|(projection, first), node, _, values| {
                     values[0] = projection[node].exp();
                     values[1] = 4.0;
+                    values[2] = 0.75 + first[node] / f64::from(1 << 30);
                 },
             )
             .expect("certified");
@@ -772,6 +828,11 @@ mod tests {
                 <= 4.0 * RELATIVE_ACCURACY * exact_sd
         );
         assert_eq!(row.moments[1].variance(), 0.0);
+        let small_sd = covariance[[0, 0]].sqrt() / f64::from(1 << 30);
+        assert!(
+            (row.moments[2].variance().sqrt() - small_sd).abs()
+                <= 4.0 * RELATIVE_ACCURACY * small_sd
+        );
         let z = gam_math::probability::standard_normal_quantile(0.95).expect("quantile");
         for (end, sign) in [(row.bands[0].0, -1.0), (row.bands[0].1, 1.0)] {
             let attained = gam_math::probability::normal_cdf(
@@ -783,5 +844,49 @@ mod tests {
                 "band end {end} attains level {attained}, wanted {wanted}"
             );
         }
+    }
+
+    /// More bands than are kept at once are integrated in groups, each exactly as it is alone; a
+    /// functional that is infinite at a node is refused at the first pass, not at the last.
+    #[test]
+    fn bands_do_not_depend_on_their_group_and_an_infinite_functional_is_refused() {
+        let law = normal_law(array![0.2], array![[0.3]]);
+        let width = NODE_CHUNK_FUNCTIONALS + 3;
+        let integrate = |banded: Vec<usize>| {
+            law.integrate(
+                1,
+                &Functionals {
+                    scales: vec![FunctionalScale::Bounded; width],
+                    banded,
+                    level: 0.9,
+                },
+                &|nodes| Ok(nodes.column(0).to_owned()),
+                &|beta, node, _, values| {
+                    for (power, value) in values.iter_mut().enumerate() {
+                        *value = (-(power as f64) / width as f64 * beta[node].exp()).exp();
+                    }
+                },
+            )
+            .expect("certified")
+            .remove(0)
+        };
+        let together = integrate((0..width).collect());
+        assert_eq!(together.bands.len(), width);
+        for functional in [1, width - 1] {
+            let alone = integrate(vec![functional]);
+            assert_eq!(alone.bands[0], together.bands[functional]);
+            assert_eq!(alone.moments[functional], together.moments[functional]);
+        }
+        let refused = law.integrate(
+            1,
+            &Functionals {
+                scales: vec![FunctionalScale::Unbounded],
+                banded: Vec::new(),
+                level: 0.9,
+            },
+            &|nodes| Ok(nodes.column(0).to_owned()),
+            &|beta, node, _, values| values[0] = if beta[node] > 0.2 { f64::INFINITY } else { 1.0 },
+        );
+        assert!(refused.is_err_and(|reason| reason.contains("no finite posterior moments")));
     }
 }

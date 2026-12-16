@@ -14,7 +14,7 @@ use gam_models::inference::generative::{
 use gam_models::inference::model::{FittedEstimator, FittedFamily, FittedModel, PredictModelClass};
 use gam_models::inference::predict_io::PredictResult;
 use gam_models::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
     resolve_saved_survival_time_columns,
 };
@@ -273,7 +273,7 @@ fn single_cause_window_spec(
             request.offset_noise,
             None,
         ),
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .map_err(|error| SavedGenerativeError::Evaluation {
         reason: format!("saved survival exit probability: {error}"),
@@ -308,7 +308,7 @@ fn single_cause_window_spec(
                 &offset_noise,
                 Some(&grid),
             ),
-            SurvivalPredictionCovarianceMode::Conditional,
+            InferenceCovarianceMode::Conditional,
         )
         .map_err(|error| SavedGenerativeError::Evaluation {
             reason: format!("saved survival entry probability rows {start}..{end}: {error}"),
@@ -352,7 +352,7 @@ fn competing_risks_window_spec(
             request.offset_noise,
             None,
         ),
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .map_err(|error| SavedGenerativeError::Evaluation {
         reason: format!("saved competing-risk exit probabilities: {error}"),
@@ -393,7 +393,7 @@ fn competing_risks_window_spec(
                 &offset_noise,
                 Some(&grid),
             ),
-            SurvivalPredictionCovarianceMode::Conditional,
+            InferenceCovarianceMode::Conditional,
         )
         .map_err(|error| SavedGenerativeError::Evaluation {
             reason: format!(

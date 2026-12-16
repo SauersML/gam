@@ -3084,6 +3084,7 @@ fn predict_survival_result(
 ) -> Result<gam::families::survival::predict::SurvivalPredictResult, String> {
     use gam::families::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival,
+        predict_survival_with_band,
     };
 
     let col_map = dataset.column_map();
@@ -3117,7 +3118,10 @@ fn predict_survival_result(
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let covariance_mode = survival_band_covariance_mode(model, options)?;
-    Ok(predict_survival(request, covariance_mode)?)
+    Ok(match options.interval {
+        Some(level) => predict_survival_with_band(request, covariance_mode, level)?,
+        None => predict_survival(request, covariance_mode)?,
+    })
 }
 
 /// The covariance definition behind a survival prediction's uncertainty: the
@@ -3129,18 +3133,11 @@ fn predict_survival_result(
 fn survival_band_covariance_mode(
     model: &FittedModel,
     options: &PyPredictOptions,
-) -> Result<gam::families::survival::predict::SurvivalPredictionCovarianceMode, String> {
-    use gam::families::survival::predict::{SurvivalPredictionCovarianceMode, saved_fit_result};
-    let mode = match parse_covariance_mode(options.covariance_mode.as_deref())? {
+) -> Result<gam_predict::InferenceCovarianceMode, String> {
+    Ok(match parse_covariance_mode(options.covariance_mode.as_deref())? {
         Some(mode) => mode,
-        None => saved_fit_result(model)?.published_covariance_mode(),
-    };
-    Ok(match mode {
-        gam_predict::InferenceCovarianceMode::Conditional => {
-            SurvivalPredictionCovarianceMode::Conditional
-        }
-        gam_predict::InferenceCovarianceMode::SmoothingCorrected => {
-            SurvivalPredictionCovarianceMode::SmoothingCorrected
+        None => {
+            gam::families::survival::predict::saved_fit_result(model)?.published_covariance_mode()
         }
     })
 }
@@ -3149,38 +3146,7 @@ fn serialize_survival_prediction_payload(
     model: &FittedModel,
     result: gam::families::survival::predict::SurvivalPredictResult,
 ) -> Result<String, String> {
-    // Rowwise flatten for JSON transport.
-    let n = result.hazard.nrows();
-    let t = result.hazard.ncols();
-    let mut hazard_rows = Vec::with_capacity(n);
-    let mut survival_rows = Vec::with_capacity(n);
-    let mut cumulative_rows = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut hrow = Vec::with_capacity(t);
-        let mut srow = Vec::with_capacity(t);
-        let mut crow = Vec::with_capacity(t);
-        for j in 0..t {
-            hrow.push(result.hazard[[i, j]]);
-            srow.push(result.survival[[i, j]]);
-            crow.push(result.cumulative_hazard[[i, j]]);
-        }
-        hazard_rows.push(hrow);
-        survival_rows.push(srow);
-        cumulative_rows.push(crow);
-    }
-    let survival_se_rows = result.survival_se.as_ref().map(|se| {
-        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut row = Vec::with_capacity(t);
-            for j in 0..t {
-                row.push(se[[i, j]]);
-            }
-            rows.push(row);
-        }
-        rows
-    });
-    let eta_se_vec = result.eta_se.as_ref().map(|v| v.to_vec());
-
+    let (n, t) = result.hazard.dim();
     // Populate explicit probability columns. For survival models the event
     // probability is `1 - survival_prob`; an ambiguous `mean` column makes
     // fixed-time Brier/calibration scoring easy to invert.
@@ -3255,13 +3221,15 @@ fn serialize_survival_prediction_payload(
         model_class: model_class_label,
         likelihood_mode: likelihood_mode_str.to_string(),
         times: result.times.clone(),
-        hazard: hazard_rows,
-        survival: survival_rows,
-        cumulative_hazard: cumulative_rows,
+        hazard: matrix_to_nested(&result.hazard),
+        survival: matrix_to_nested(&result.survival),
+        cumulative_hazard: matrix_to_nested(&result.cumulative_hazard),
         linear_predictor: result.linear_predictor.to_vec(),
         columns,
-        survival_se: survival_se_rows,
-        eta_se: eta_se_vec,
+        survival_se: result.survival_se.as_ref().map(matrix_to_nested),
+        survival_lower: result.survival_lower.as_ref().map(matrix_to_nested),
+        survival_upper: result.survival_upper.as_ref().map(matrix_to_nested),
+        eta_se: result.eta_se.as_ref().map(|values| values.to_vec()),
         // Result-owned provenance (#2296): serialized from what the engine
         // actually used, never echoed from the request.
         covariance_source: result

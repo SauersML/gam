@@ -40,21 +40,14 @@
 //! exact same `(t, d, age)` table is handed to gam and to lifelines.
 
 use csv::StringRecord;
-use gam::families::survival::construction::{
-    SURVIVAL_TIME_FLOOR, SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
-    SurvivalTimeBasisConfig, add_survival_time_derivative_guard_offset, build_survival_time_basis,
-    build_survival_time_offsets_for_likelihood, evaluate_survival_time_basis_row,
-    resolve_survival_time_anchor_for_mode, resolved_survival_time_basis_config_from_build,
-    survival_derivative_guard_for_likelihood,
+use gam::families::survival::predict::{
+    InferenceCovarianceMode, SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival,
 };
-use gam::families::survival::location_scale::{
-    SurvivalLocationScalePredictInput, predict_survival_location_scale,
-};
+use gam::inference::data::EncodedDataset;
+use gam::inference::model::FittedModel;
+use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::test_support::reference::{Column, QualityPair, pearson, relative_l2, rmse, run_python};
-use gam::types::InverseLink;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::{Array1, Array2};
 use std::path::Path;
 
@@ -177,11 +170,10 @@ fn gam_loglogistic_aft_matches_lifelines_on_haberman_ages() {
         time_num_internal_knots: 2,
         ..FitConfig::default()
     };
-    let result =
-        fit_from_formula("Surv(time, event) ~ age", &ds, &cfg).expect("gam log-logistic AFT fit");
-    let FitResult::SurvivalLocationScale(fit) = result else {
-        panic!("expected a survival location-scale fit result");
-    };
+    let model = FittedModel::from_payload(
+        fit_formula_to_payload("Surv(time, event) ~ age".to_string(), &ds, &cfg)
+            .expect("gam log-logistic AFT fit"),
+    );
 
     // ---- evaluation grid: age in [20, 70] x time grid (median-band times) ---
     let eval_ages: Vec<f64> = (0..11).map(|k| 20.0 + 5.0 * k as f64).collect();
@@ -201,27 +193,8 @@ fn gam_loglogistic_aft_matches_lifelines_on_haberman_ages() {
         }
     }
 
-    // Resolve the time basis ONCE from the training times (entry=0 for the
-    // right-censored shorthand, exit=observed time), fixing the I-spline knots /
-    // anchor the fit used so every grid evaluation reuses the same basis.
-    let train_entry = Array1::<f64>::zeros(n);
-    let train_exit = Array1::<f64>::from_vec(time.clone());
-    // Pass the same time_num_internal_knots the FitConfig uses (2) so the
-    // resolved knot vector and keep_cols column count match the fitted beta.
-    let (resolved_cfg, anchor, anchor_row) =
-        resolve_training_time_basis(&train_entry, &train_exit, cfg.time_num_internal_knots);
-    let time_ctx = TimeBasisCtx {
-        resolved_cfg,
-        anchor,
-        anchor_row,
-    };
-
-    // gam fitted S(t|age) over the grid, via the public location-scale survival
-    // predictor. The threshold (location) and log-sigma designs are rebuilt from
-    // the frozen, fitted specs at the grid covariates; the monotone time basis on
-    // log(t) is rebuilt with the SAME knots/anchor/centering/derivative-guard the
-    // fit used, so design*beta reproduces the model's linear predictor exactly.
-    let gam_surv = gam_grid_survival(&fit, &time_ctx, &grid_age, &grid_time);
+    // gam's S(t|age) over the grid, as `gam predict` publishes it.
+    let gam_surv = gam_survival(&model, &ds, &eval_ages, &eval_times);
 
     // ---- fit the SAME data with lifelines.LogLogisticAFT (the reference) -----
     // The harness CSV requires every column to have the SAME length (it asserts
@@ -301,7 +274,7 @@ emit("a_age", a_age)
         .collect();
 
     // ---- PRIMARY: gam recovers the true survivor surface --------------------
-    let gam_surv_vec: Vec<f64> = gam_surv.to_vec();
+    let gam_surv_vec: Vec<f64> = gam_surv.iter().copied().collect();
     let gam_truth_rmse = rmse(&gam_surv_vec, &true_surv);
     let ref_truth_rmse = rmse(ref_surv, &true_surv);
 
@@ -310,8 +283,8 @@ emit("a_age", a_age)
     // S(t|age): the model is location-scale on log-time, so log(median(age)) is
     // affine in age and the slope equals the AFT acceleration coefficient. Two
     // well-separated ages give the slope without touching internal coefficients.
-    let med_lo = gam_median_log_survival(&fit, &time_ctx, 35.0);
-    let med_hi = gam_median_log_survival(&fit, &time_ctx, 65.0);
+    let med_lo = gam_median_log_survival(&model, &ds, 35.0);
+    let med_hi = gam_median_log_survival(&model, &ds, 65.0);
     let gam_a_age = (med_hi - med_lo) / (65.0 - 35.0);
     let a_age_truth_err = (gam_a_age - b_age).abs();
 
@@ -362,214 +335,42 @@ emit("a_age", a_age)
     );
 }
 
-/// Resolve the I-spline time-basis config (with data-inferred knots) and the
-/// time anchor from the TRAINING times, exactly as gam's location-scale fit did.
-/// The monotone I-spline knots live on the empirical log-time quantiles of the
-/// training data, so the basis must be re-resolved from the same training times
-/// to reproduce the columns the fitted `beta_time` was estimated against. Once
-/// resolved, the basis is evaluated at arbitrary grid times via the provided
-/// knots — knot-stable, independent of where we evaluate.
-fn resolve_training_time_basis(
-    train_entry: &Array1<f64>,
-    train_exit: &Array1<f64>,
-    time_num_internal_knots: usize,
-) -> (SurvivalTimeBasisConfig, f64, Array1<f64>) {
-    let cfg = SurvivalTimeBasisConfig::ISpline {
-        degree: 3,
-        knots: Array1::zeros(0),
-        keep_cols: Vec::new(),
-    };
-    let time_build = build_survival_time_basis(
-        train_entry,
-        train_exit,
-        cfg,
-        // Must match the FitConfig's time_num_internal_knots so the resolved
-        // basis (knots + keep_cols) agrees with what the training engine used.
-        Some(time_num_internal_knots),
+/// The published `S(t | age)`, one row per age and one column per time.
+fn gam_survival(
+    model: &FittedModel,
+    training: &EncodedDataset,
+    ages: &[f64],
+    times: &[f64],
+) -> Array2<f64> {
+    // The frame has the training columns (time, event, age); a time grid replaces the first two.
+    let frame = Array2::from_shape_fn((ages.len(), 3), |(row, column)| {
+        [times[0], 0.0, ages[row]][column]
+    });
+    let zeros = Array1::<f64>::zeros(ages.len());
+    predict_survival(
+        SurvivalPredictRequest {
+            model,
+            data: frame.view(),
+            col_map: &training.column_map(),
+            training_headers: Some(&training.headers),
+            primary_offset: &zeros,
+            noise_offset: &zeros,
+            time_grid: Some(times),
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::PosteriorMean,
+        },
+        InferenceCovarianceMode::Conditional,
     )
-    .expect("resolve training survival time basis");
-    let resolved_cfg = resolved_survival_time_basis_config_from_build(
-        &time_build.basisname,
-        time_build.degree,
-        time_build.knots.as_ref(),
-        time_build.keep_cols.as_ref(),
-    )
-    .expect("resolve survival time basis config");
-    let anchor = resolve_survival_time_anchor_for_mode(
-        SurvivalLikelihoodMode::LocationScale,
-        train_entry,
-        train_exit,
-        None,
-    )
-    .expect("survival time anchor");
-    let anchor_row =
-        evaluate_survival_time_basis_row(anchor, &resolved_cfg).expect("survival anchor basis row");
-    (resolved_cfg, anchor, anchor_row)
-}
-
-/// Build the anchor-centered I-spline time-exit design and the exit-time offset
-/// channel at `eval_exit`, using the training-resolved knots/anchor so
-/// `design * beta_time + offset` reproduces the fitted time linear predictor.
-fn build_time_exit_design(
-    resolved_cfg: &SurvivalTimeBasisConfig,
-    anchor: f64,
-    anchor_row: &Array1<f64>,
-    eval_entry: &Array1<f64>,
-    eval_exit: &Array1<f64>,
-    baseline_cfg: &SurvivalBaselineConfig,
-    inverse_link: &InverseLink,
-) -> (Array2<f64>, Array1<f64>) {
-    let mode = SurvivalLikelihoodMode::LocationScale;
-    let p = anchor_row.len();
-    let mut x_time_exit = Array2::<f64>::zeros((eval_exit.len(), p));
-    for (i, &t) in eval_exit.iter().enumerate() {
-        let row =
-            evaluate_survival_time_basis_row(t, resolved_cfg).expect("survival time basis row");
-        for j in 0..p {
-            x_time_exit[[i, j]] = row[j] - anchor_row[j];
-        }
-    }
-
-    let (mut eta_entry, mut eta_exit, mut eta_deriv) = build_survival_time_offsets_for_likelihood(
-        eval_entry,
-        eval_exit,
-        baseline_cfg,
-        mode,
-        Some(inverse_link),
-    )
-    .expect("build survival time offsets");
-    add_survival_time_derivative_guard_offset(
-        eval_entry,
-        eval_exit,
-        anchor,
-        survival_derivative_guard_for_likelihood(mode),
-        &mut eta_entry,
-        &mut eta_exit,
-        &mut eta_deriv,
-    )
-    .expect("add survival derivative guard offset");
-
-    (x_time_exit, eta_exit)
-}
-
-/// Training-resolved time-basis context: the I-spline config carrying the
-/// data-inferred knots, the time anchor, and the centered anchor row. Fixed once
-/// from the training times so every grid evaluation reuses the SAME basis.
-struct TimeBasisCtx {
-    resolved_cfg: SurvivalTimeBasisConfig,
-    anchor: f64,
-    anchor_row: Array1<f64>,
-}
-
-/// gam fitted S(t|age) over the grid via the public location-scale predictor.
-fn gam_grid_survival(
-    fit: &gam::SurvivalLocationScaleFitResult,
-    ctx: &TimeBasisCtx,
-    grid_age: &Array1<f64>,
-    grid_time: &Array1<f64>,
-) -> Array1<f64> {
-    let grid_n = grid_age.len();
-    // entry = 0 (right-censored shorthand training), exit = grid time.
-    let eval_entry = Array1::<f64>::zeros(grid_n);
-    let eval_exit = grid_time.clone();
-
-    // Linear-baseline offsets: the model's parametric baseline target. With the
-    // default location-scale config this is the `linear` baseline (no parametric
-    // offset); the monotone I-spline carries the baseline hazard shape.
-    let baseline_cfg = SurvivalBaselineConfig {
-        target: SurvivalBaselineTarget::Linear,
-        scale: None,
-        shape: None,
-        rate: None,
-        makeham: None,
-    };
-    let (x_time_exit, eta_time_offset_exit) = build_time_exit_design(
-        &ctx.resolved_cfg,
-        ctx.anchor,
-        &ctx.anchor_row,
-        &eval_entry,
-        &eval_exit,
-        &baseline_cfg,
-        &fit.inverse_link,
-    );
-
-    // Threshold (location) design at the grid ages, rebuilt from the FITTED,
-    // frozen spec so its columns line up with beta_threshold. The frozen spec
-    // references the training column layout (time=0, event=1, age=2), so the
-    // grid design input mirrors that 3-column shape with age in column 2.
-    const AGE_COL: usize = 2;
-    const N_COLS: usize = 3;
-    let mut grid_data = Array2::<f64>::zeros((grid_n, N_COLS));
-    for i in 0..grid_n {
-        grid_data[[i, AGE_COL]] = grid_age[i];
-    }
-    let x_threshold = gam::smooth::build_term_collection_design(
-        grid_data.view(),
-        &fit.fit.resolved_thresholdspec,
-    )
-    .expect("rebuild threshold design at grid ages")
-    .design;
-    // Constant-scale (sigma) design: a single intercept column, identical for
-    // every grid row (noise_formula = "1").
-    let x_log_sigma = gam::smooth::build_term_collection_design(
-        grid_data.view(),
-        &fit.fit.resolved_log_sigmaspec,
-    )
-    .expect("rebuild log-sigma design at grid ages")
-    .design;
-
-    // Reduced parametric-AFT representation (#892 / gam#1110): when the constant-
-    // scale affine baseline collapses to the canonical σ-scaled log-t gauge, the
-    // time warp is removed (`beta_time ≡ 0`, `h ≡ 0`) and the `log t` baseline
-    // rides the LOCATION channel — exactly as the production sampling predictor
-    // reconstructs it (`predict_survival_location_scale_batch`: it detects the
-    // regime from `beta_time` being all-zero with no baseline time-wiggle and
-    // shifts `eta_threshold_offset → eta_threshold_offset − log t` so the
-    // standardized residual is `u = inv_sigma·(log t − eta_t)`). Mirror that exact
-    // detection + shift here so this manual reconstruction reproduces the model's
-    // actual S(t|age) for BOTH representations: a genuine free time warp (non-zero
-    // `beta_time` → no shift) and the collapsed parametric AFT (zero `beta_time` →
-    // log-t location shift). Without it the collapsed baseline would be dropped and
-    // S(t|age) would be flat in t.
-    let reduced_parametric_aft = fit.fit.fit.beta_time().iter().all(|&b| b == 0.0);
-    let eta_threshold_offset = if reduced_parametric_aft {
-        grid_time.mapv(|t| -(t.max(SURVIVAL_TIME_FLOOR).ln()))
-    } else {
-        Array1::<f64>::zeros(grid_n)
-    };
-
-    let input = SurvivalLocationScalePredictInput {
-        x_time_exit,
-        eta_time_offset_exit,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        x_threshold,
-        eta_threshold_offset,
-        x_log_sigma,
-        eta_log_sigma_offset: Array1::<f64>::zeros(grid_n),
-        x_link_wiggle: None,
-        link_wiggle_knots: None,
-        link_wiggle_degree: None,
-        inverse_link: fit.inverse_link.clone(),
-    };
-    predict_survival_location_scale(&input, &fit.fit.fit)
-        .expect("gam location-scale survival prediction")
-        .survival_prob
+    .expect("gam location-scale survival prediction")
+    .survival
 }
 
 /// log(median survival time) at a single age, found by bracketing S(t)=0.5 on a
 /// dense time grid. Pure prediction-derived; no internal coefficients touched.
-fn gam_median_log_survival(
-    fit: &gam::SurvivalLocationScaleFitResult,
-    ctx: &TimeBasisCtx,
-    age: f64,
-) -> f64 {
+fn gam_median_log_survival(model: &FittedModel, training: &EncodedDataset, age: f64) -> f64 {
     let times: Vec<f64> = (1..=400).map(|k| 0.25 * k as f64).collect();
     let m = times.len();
-    let grid_age = Array1::<f64>::from_elem(m, age);
-    let grid_time = Array1::<f64>::from_vec(times.clone());
-    let surv = gam_grid_survival(fit, ctx, &grid_age, &grid_time);
+    let surv = gam_survival(model, training, &[age], &times).row(0).to_owned();
     // S is monotone decreasing; find the crossing of 0.5 and linearly
     // interpolate in log-time.
     for i in 1..m {

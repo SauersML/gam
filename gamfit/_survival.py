@@ -148,6 +148,10 @@ class SurvivalPrediction:
     id_column: str | None = None
     row_ids: Sequence[str] | None = None
     survival_se: Any | None = None
+    #: Ends of the central posterior band of ``survival`` at the requested
+    #: ``interval=`` level: posterior quantiles, inside ``[0, 1]``.
+    survival_lower: Any | None = None
+    survival_upper: Any | None = None
     eta_se: Any | None = None
     #: Exact coefficient-covariance definition behind ``survival_se`` /
     #: ``eta_se`` (#2296): ``"conditional"`` or ``"smoothing-corrected"``,
@@ -267,6 +271,17 @@ class SurvivalPrediction:
             return None
         times_arr = self._coerce_times(times)
         return self._ffi_surface_at("survival_se", times_arr)
+
+    def survival_band_at(self, times: Any) -> tuple[Any, Any] | None:
+        """``(lower, upper)`` ends of the posterior band of ``S(t)``, or ``None``
+        when the prediction was made without ``interval=``."""
+        if self.survival_lower is None:
+            return None
+        times_arr = self._coerce_times(times)
+        return (
+            self._ffi_surface_at("survival_lower", times_arr),
+            self._ffi_surface_at("survival_upper", times_arr),
+        )
 
     def _ffi_surface_at(
         self,

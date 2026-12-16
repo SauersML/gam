@@ -356,15 +356,25 @@ struct SurvivalPredictionPayload {
     linear_predictor: Vec<f64>,
     #[serde(with = "crate::finite_safe_json::map")]
     columns: BTreeMap<String, Vec<f64>>,
-    /// Delta-method standard errors on the survival surface, when the
-    /// caller requested uncertainty via `interval=...`.  Same shape as
-    /// `survival`.  `None` otherwise.
+    /// Posterior standard deviation of the survival surface and the ends of its
+    /// central posterior band, when the caller requested uncertainty via
+    /// `interval=...`.  Same shape as `survival`.  `None` otherwise.
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "crate::finite_safe_json::opt_matrix"
     )]
     survival_se: Option<Vec<Vec<f64>>>,
-    /// Delta-method SE on the linear predictor at each row's own exit
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "crate::finite_safe_json::opt_matrix"
+    )]
+    survival_lower: Option<Vec<Vec<f64>>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "crate::finite_safe_json::opt_matrix"
+    )]
+    survival_upper: Option<Vec<Vec<f64>>>,
+    /// Posterior standard deviation of the linear predictor at each row's own exit
     /// time, when uncertainty was requested.  Length equals
     /// `linear_predictor.len()`.
     #[serde(
@@ -404,6 +414,10 @@ struct SurvivalPredictionJsonPayload {
     columns: Option<BTreeMap<String, Vec<f64>>>,
     #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
     survival_se: Option<Vec<Vec<f64>>>,
+    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
+    survival_lower: Option<Vec<Vec<f64>>>,
+    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
+    survival_upper: Option<Vec<Vec<f64>>>,
     #[serde(default, with = "crate::finite_safe_json::opt_vec")]
     eta_se: Option<Vec<f64>>,
     #[serde(default)]
@@ -1152,6 +1166,8 @@ fn survival_prediction_payload_from_json(py: Python<'_>, raw: &str) -> PyResult<
     let linear_predictor = payload.linear_predictor.unwrap_or_default();
     set_survival_prediction_array1(py, &out, "linear_predictor", linear_predictor.clone())?;
     set_survival_prediction_matrix(py, &out, "survival_se", payload.survival_se)?;
+    set_survival_prediction_matrix(py, &out, "survival_lower", payload.survival_lower)?;
+    set_survival_prediction_matrix(py, &out, "survival_upper", payload.survival_upper)?;
     set_survival_prediction_array1(py, &out, "eta_se", payload.eta_se.unwrap_or_default())?;
     match payload.covariance_source {
         Some(source) => out.set_item("covariance_source", source)?,
@@ -6407,9 +6423,11 @@ mod prediction_payload_tests {
             cumulative_hazard: vec![vec![0.5, f64::INFINITY], vec![0.36, f64::INFINITY]],
             linear_predictor: vec![1.99, 1000.0],
             columns,
-            // Defensive: a delta-method SE that blew up to NaN must also survive
+            // Defensive: a standard error that blew up to NaN must also survive
             // rather than crash the parse.
             survival_se: Some(vec![vec![0.01, f64::NAN], vec![0.02, f64::NAN]]),
+            survival_lower: None,
+            survival_upper: None,
             eta_se: Some(vec![0.1, f64::INFINITY]),
             covariance_source: Some("smoothing-corrected".to_string()),
             rmst_tau: Some(2.0),

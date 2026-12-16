@@ -1776,6 +1776,7 @@ mod tests {
 
     #[test]
     fn a_column_reference_parses_back_to_its_name() {
+        use super::{column_reference, unquote_column};
         for name in ["x", "x.1", "my col", "a, b", "f (x)", "2020", "h\u{f6}he"] {
             let reference = column_reference(name).expect("a referable name");
             assert_eq!(unquote_column(&reference), name);

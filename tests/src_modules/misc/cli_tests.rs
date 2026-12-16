@@ -6515,7 +6515,7 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
 #[test]
 fn cli_survival_marginal_slope_predict_publishes_library_posterior_mean_3316() {
     use gam::families::survival::predict::{
-        SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+        SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
         predict_survival_with_band,
     };
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
@@ -6614,7 +6614,7 @@ fn cli_survival_marginal_slope_predict_publishes_library_posterior_mean_3316() {
             with_uncertainty: true,
             estimand: SurvivalPredictEstimand::PosteriorMean,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
         0.9,
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "library survival predict", e));

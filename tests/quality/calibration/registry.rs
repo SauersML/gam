@@ -190,7 +190,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             guards: &[1891],
             audited_by: "sbc_survival_prediction_se_coverage \
                          (survival_posterior_mean_se_covers_true_survival_probability_at_nominal \
-                         + survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal)",
+                         + survival_location_scale_band_covers_true_survival_probability_at_nominal)",
         },
         // ---- Coefficient Wald/delta intervals -----------------------------
         CalibrationTarget {
@@ -539,7 +539,7 @@ fn survival_probe() -> SurvivalPredictResult {
         survival_se: Some(one2),
         eta_se: Some(one1),
         covariance_source: Some(
-            gam::families::survival::predict::SurvivalPredictionCovarianceMode::Conditional,
+            gam::families::survival::predict::InferenceCovarianceMode::Conditional,
         ),
         survival_plugin: Some(one2b.clone()),
         survival_lower: Some(one2b.clone()),

@@ -15,7 +15,7 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_survival,
 };
 use gam_terms::smooth::build_term_collection_design;
@@ -171,7 +171,7 @@ fn fit_heteroscedastic(
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("gam hetero survival location-scale prediction at the training rows");
     let train_loc = build_term_collection_design(ds.values.view(), &thresholdspec)
@@ -355,7 +355,7 @@ fn a_saved_model_predicts_the_log_likelihood_it_was_fit_at_2695() {
     use gam_models::inference::model_payload_builders::fit_formula_to_payload;
     use gam_models::survival::{
         SurvivalLocationScaleTimeParameterization, SurvivalPredictEstimand, SurvivalPredictRequest,
-        SurvivalPredictionCovarianceMode, predict_survival,
+        InferenceCovarianceMode, predict_survival,
     };
     use std::collections::HashMap;
 
@@ -420,7 +420,7 @@ fn a_saved_model_predicts_the_log_likelihood_it_was_fit_at_2695() {
                 with_uncertainty: false,
                 estimand: SurvivalPredictEstimand::Plugin,
             },
-            SurvivalPredictionCovarianceMode::Conditional,
+            InferenceCovarianceMode::Conditional,
         )
         .unwrap_or_else(|error| panic!("#2695 {label}: survival prediction: {error}"));
         let (mut reproduced, mut mass) = (0.0_f64, 0.0_f64);
