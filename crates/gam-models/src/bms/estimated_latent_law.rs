@@ -379,17 +379,113 @@ fn squared_distance(point: ArrayView1<'_, f64>, center: &[f64]) -> f64 {
         .sum()
 }
 
-fn nearest_center(point: ArrayView1<'_, f64>, centers: &[Vec<f64>]) -> usize {
-    let mut best = 0;
-    let mut best_d2 = f64::INFINITY;
+/// The centre nearest `point`, the first of equals, with its squared distance and
+/// the next centre's. A partial sum of squares only grows, so a centre is dropped
+/// once it is past the second best; `guess` is measured first to make that early.
+fn nearest_center(point: &[f64], centers: &[Vec<f64>], guess: usize) -> (usize, f64, f64) {
+    let distance = |center: &[f64], limit: f64| {
+        let mut sum = 0.0;
+        for (xs, cs) in point.chunks(4).zip(center.chunks(4)) {
+            for (&x, &c) in xs.iter().zip(cs) {
+                sum += (x - c) * (x - c);
+            }
+            if sum > limit {
+                break;
+            }
+        }
+        sum
+    };
+    let (mut best, mut best_d2) = (guess, distance(&centers[guess], f64::INFINITY));
+    let mut next_d2 = f64::INFINITY;
     for (idx, center) in centers.iter().enumerate() {
-        let d2 = squared_distance(point, center);
-        if d2 < best_d2 {
-            best = idx;
-            best_d2 = d2;
+        if idx == guess {
+            continue;
+        }
+        let d2 = distance(center, next_d2);
+        if d2 < best_d2 || (d2 == best_d2 && idx < best) {
+            next_d2 = best_d2;
+            (best, best_d2) = (idx, d2);
+        } else if d2 < next_d2 {
+            next_d2 = d2;
         }
     }
-    best
+    (best, best_d2, next_d2)
+}
+
+/// Lloyd's passes from `centers`, until one moves no row; returns every active
+/// row's context.
+///
+/// A row is measured again only when its context can have changed (Hamerly, 2010).
+/// Its distance to its own centre has grown by at most that centre's path since,
+/// and the distance to any other has shrunk by at most the sum of every pass's
+/// longest step. While the first bound stays under the second by more than their
+/// rounding, a scan would return the same context.
+fn lloyd(
+    points: &Array2<f64>,
+    weights: &Array1<f64>,
+    active: &[usize],
+    centers: &mut [Vec<f64>],
+) -> Vec<usize> {
+    #[derive(Clone, Copy)]
+    struct Nearest {
+        context: usize,
+        /// Distance to the own centre, less that centre's path up to the scan.
+        own: f64,
+        /// Distance to the next centre, plus the longest steps up to the scan.
+        next: f64,
+    }
+    let growth = gam_linalg::roundoff::accumulation_growth(
+        2 * (points.ncols() + LOCAL_LAW_MAX_LLOYD_PASSES) + 8,
+    );
+    let mut path = vec![0.0_f64; centers.len()];
+    let mut longest = 0.0_f64;
+    let mut nearest: Vec<Nearest> = Vec::new();
+    for _ in 0..LOCAL_LAW_MAX_LLOYD_PASSES {
+        let scan = |row: usize, guess: usize| {
+            let point = points.row(row);
+            let (context, own, next) =
+                nearest_center(point.as_slice().expect("row-major points"), centers, guess);
+            Nearest {
+                context,
+                own: own.sqrt() - path[context],
+                next: next.sqrt() + longest,
+            }
+        };
+        let pass: Vec<Nearest> = if nearest.is_empty() {
+            active.par_iter().map(|&row| scan(row, 0)).collect()
+        } else {
+            active
+                .par_iter()
+                .zip(nearest.par_iter())
+                .map(|(&row, last)| {
+                    let walked = path[last.context];
+                    let rounding =
+                        growth * (last.own.abs() + last.next + 2.0 * (walked + longest));
+                    if last.own + walked + rounding < last.next - longest {
+                        *last
+                    } else {
+                        scan(row, last.context)
+                    }
+                })
+                .collect()
+        };
+        let moved = nearest.is_empty()
+            || pass.iter().zip(&nearest).any(|(new, old)| new.context != old.context);
+        nearest = pass;
+        let before = centers.to_vec();
+        recompute_centers(points, weights, active, nearest.iter().map(|row| row.context), centers);
+        if !moved {
+            break;
+        }
+        let mut step = 0.0_f64;
+        for ((path, old), new) in path.iter_mut().zip(&before).zip(centers.iter()) {
+            let length = squared_distance(ArrayView1::from(old), new).sqrt();
+            *path += length;
+            step = step.max(length);
+        }
+        longest += step;
+    }
+    nearest.iter().map(|row| row.context).collect()
 }
 
 /// Weighted k-means++ seeding over the positive-weight rows, from a fixed seed.
@@ -433,28 +529,28 @@ fn seed_centers(
         }
         let chosen = pick(&mass, unit() * total);
         let center = points.row(active[chosen]).to_vec();
-        for (slot, &row) in nearest_d2.iter_mut().zip(active.iter()) {
-            *slot = slot.min(squared_distance(points.row(row), &center));
-        }
+        nearest_d2
+            .par_iter_mut()
+            .zip(active.par_iter())
+            .for_each(|(slot, &row)| *slot = slot.min(squared_distance(points.row(row), &center)));
         centers.push(center);
     }
     centers
 }
 
-/// Weighted centroid of each context under `assignment`; a context with no mass
-/// keeps its previous centre.
+/// Weighted centroid of each context, `contexts` naming each active row's; a
+/// context with no mass keeps its previous centre.
 fn recompute_centers(
     points: &Array2<f64>,
     weights: &Array1<f64>,
     active: &[usize],
-    assignment: &[usize],
+    contexts: impl Iterator<Item = usize>,
     centers: &mut [Vec<f64>],
 ) {
     let dim = points.ncols();
     let mut sums = vec![vec![0.0; dim]; centers.len()];
     let mut mass = vec![0.0; centers.len()];
-    for &row in active {
-        let context = assignment[row];
+    for (&row, context) in active.iter().zip(contexts) {
         let w = weights[row];
         mass[context] += w;
         for (slot, &x) in sums[context].iter_mut().zip(points.row(row).iter()) {
@@ -742,29 +838,14 @@ pub(crate) fn local_law_parts(
     }
 
     let mut centers = seed_centers(&points, weights, &active, contexts);
-    let mut assignment = vec![usize::MAX; n];
-    for _ in 0..LOCAL_LAW_MAX_LLOYD_PASSES {
-        let next: Vec<usize> = active
-            .par_iter()
-            .map(|&row| nearest_center(points.row(row), &centers))
-            .collect();
-        let mut moved = false;
-        for (&context_idx, &row) in next.iter().zip(active.iter()) {
-            moved |= assignment[row] != context_idx;
-            assignment[row] = context_idx;
-        }
-        recompute_centers(&points, weights, &active, &assignment, &mut centers);
-        if !moved {
-            break;
-        }
-    }
+    let assignment = lloyd(&points, weights, &active, &mut centers);
 
     // Dissolve contexts too small to carry a law. A row of a surviving context
     // was already nearest its own centre, so reassignment only moves the rows of
     // dissolved contexts, and every survivor keeps at least its own rows.
     let mut counts = vec![0usize; centers.len()];
-    for &row in &active {
-        counts[assignment[row]] += 1;
+    for &context in &assignment {
+        counts[context] += 1;
     }
     let survivors: Vec<Vec<f64>> = centers
         .iter()
@@ -780,21 +861,22 @@ pub(crate) fn local_law_parts(
         ));
     }
     let mut centers = survivors;
-    let reassigned: Vec<usize> = active
+    let assignment: Vec<usize> = active
         .par_iter()
-        .map(|&row| nearest_center(points.row(row), &centers))
+        .map(|&row| {
+            let point = points.row(row);
+            nearest_center(point.as_slice().expect("row-major points"), &centers, 0).0
+        })
         .collect();
-    for (&context_idx, &row) in reassigned.iter().zip(active.iter()) {
-        assignment[row] = context_idx;
-    }
-    recompute_centers(&points, weights, &active, &assignment, &mut centers);
+    recompute_centers(&points, weights, &active, assignment.iter().copied(), &mut centers);
 
     let mut grids = Vec::with_capacity(centers.len() + 1);
     for context_idx in 0..centers.len() {
         let rows: Vec<usize> = active
             .iter()
-            .copied()
-            .filter(|&row| assignment[row] == context_idx)
+            .zip(&assignment)
+            .filter(|&(_, &context)| context == context_idx)
+            .map(|(&row, _)| row)
             .collect();
         let local_z = Array1::from_iter(rows.iter().map(|&row| z[row]));
         let local_w = Array1::from_iter(rows.iter().map(|&row| weights[row]));
