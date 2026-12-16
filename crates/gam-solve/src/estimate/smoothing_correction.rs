@@ -1558,6 +1558,92 @@ fn dump_indefinite_rho_hessian_diagnostic(
     }
 }
 
+/// The smoothing correction of a covariance that is averaged over every smoothing parameter.
+///
+/// The first-order correction `J·V_ρ·Jᵀ` holds how the parameters move together. Each parameter's
+/// own part of it, `J_k J_kᵀ/H_kk`, is exchanged for the average over that parameter
+/// ([`crate::strength_average`]). A parameter at its limit has no first-order part, and only its
+/// average is left. The coefficients are reported at their mode, so the average's distance from it
+/// belongs to their variance.
+pub(crate) fn averaged_smoothing_correction(
+    reml_state: &RemlState<'_>,
+    fit: &pirls::PirlsResult,
+    strengths: &Array1<f64>,
+    noise: crate::strength_average::NoiseVariance,
+    hessian: &Array2<f64>,
+    inverse: &Array2<f64>,
+    first_order: &Array2<f64>,
+    rho_covariance: &Array2<f64>,
+    outer_hessian: Option<&Array2<f64>>,
+) -> Result<Array2<f64>, EstimationError> {
+    let failed = |reason: String| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "the average over the smoothing parameters failed: {reason}"
+        ))
+    };
+    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
+        &fit.reparam_result,
+        &reml_state.canonical_penalties,
+    )?;
+    let beta = fit.reparam_result.qs.dot(fit.beta_transformed.as_ref());
+    // The data's part is assembled and not read off as `H − S`: a penalty at its limit is larger
+    // than the data by more than the digits of the difference.
+    let (gram, response) = match (reml_state.gaussian_fixed_cache_if_eligible(), &fit.firth) {
+        (Some(data), _) => (data.xtwx_orig.clone(), data.xtwy_orig.clone()),
+        (None, pirls::FirthDiagnostics::Inactive) => {
+            let design = reml_state.x();
+            let weights =
+                gam_linalg::matrix::FiniteSignedWeightsView::try_new(fit.finalweights.view())
+                    .map_err(|error| failed(error.to_string()))?;
+            let gram = gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(design, weights)
+                .map_err(failed)?;
+            let response =
+                gram.dot(&beta) + design.transpose_vector_multiply(&fit.likelihood_score());
+            (gram, response)
+        }
+        (None, pirls::FirthDiagnostics::Active { .. }) => {
+            let mut gram = hessian.clone();
+            for (penalty, &strength) in penalties.iter().zip(strengths) {
+                let columns = penalty.col_range.clone();
+                gram.slice_mut(s![columns.clone(), columns]).scaled_add(-strength, &penalty.local);
+            }
+            (gram, hessian.dot(&beta))
+        }
+    };
+    let quadratic = crate::strength_average::QuadraticFit {
+        gram: &gram,
+        response: &response,
+        penalties: &penalties,
+        strengths,
+        noise,
+    };
+    let mut correction = first_order.clone();
+    let mut shift = Array1::<f64>::zeros(beta.len());
+    let add_square = |vector: &Array1<f64>, factor: f64, total: &mut Array2<f64>| {
+        for (mut row, &entry) in total.rows_mut().into_iter().zip(vector) {
+            row.scaled_add(factor * entry, vector);
+        }
+    };
+    for index in 0..strengths.len() {
+        let Some(average) = quadratic.averaged_over(index).map_err(failed)? else {
+            continue;
+        };
+        // Never more than `V_ρ` holds: nothing for a parameter at its limit.
+        let held = rho_covariance[[index, index]];
+        let own = outer_hessian
+            .map(|hessian| hessian[[index, index]].recip())
+            .filter(|&own| own > 0.0)
+            .map_or(held, |own| own.min(held));
+        add_square(&average.slope, -own, &mut correction);
+        correction.scaled_add(average.noise - noise.estimate(), inverse);
+        correction += &average.directions.dot(&average.spread).dot(&average.directions.t());
+        shift += &average.shift;
+    }
+    add_square(&shift, 1.0, &mut correction);
+    gam_linalg::matrix::symmetrize_in_place(&mut correction);
+    Ok(correction)
+}
+
 /// `outer_gradient` is the outer loop's residual gradient at the certified ρ̂,
 /// per coordinate (empty when unavailable). It is the resolution floor the
 /// ρ-Hessian's definiteness must be judged against — see

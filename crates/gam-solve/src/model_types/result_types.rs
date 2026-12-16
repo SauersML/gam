@@ -3079,12 +3079,6 @@ impl std::fmt::Debug for FitArtifacts {
     }
 }
 
-/// Serde default for `max_node_criterion_rise` on models written before the
-/// field existed: the rise was not measured, which is not the same as zero.
-fn unmeasured_criterion_rise() -> f64 {
-    f64::NAN
-}
-
 /// Which posterior covariance definition an uncertainty surface was built from.
 ///
 /// This is the library's ONE covariance-definition vocabulary, and it lives
@@ -3145,29 +3139,9 @@ pub enum SmoothingCorrectionMethod {
         active_rank: usize,
         rho_dimension: usize,
     },
-    /// Sigma-point integration of the smoothing-parameter posterior over a
-    /// finite node set. No fit mints this any more: the correction is the
-    /// analytic first-order one for every smoothing dimension. The variant is
-    /// kept only so models saved by earlier releases still deserialize, and it
-    /// is never reported as exact WPS.
-    SigmaPointCubature {
-        rank: usize,
-        n_points: usize,
-        /// Worst criterion rise `V(node) − V(ρ̂)` over the evaluation nodes the
-        /// correction was built from, against the `1/2` a one-sigma node is
-        /// asserted to sit at.
-        ///
-        /// This is the honest characterisation of the approximation, and it
-        /// replaces the perturbation ledger: what makes a sigma-point estimate
-        /// trustworthy is not that the rho-Hessian was left unperturbed, it is
-        /// that the nodes sit where the posterior actually has mass. A value of
-        /// `3309` — measured, before #2728 — says a node with posterior weight
-        /// `e^-3309` was carrying weight 1/2.
-        ///
-        /// `NaN` on a fit deserialized from before this field existed.
-        #[serde(default = "unmeasured_criterion_rise")]
-        max_node_criterion_rise: f64,
-    },
+    /// The first-order correction with each parameter's own part exchanged for the average over it
+    /// ([`crate::strength_average`]).
+    AveragedOverStrengths { rho_dimension: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.

@@ -44,6 +44,14 @@ pub enum NoiseVariance {
     Profiled { estimate: f64, degrees: f64 },
 }
 
+impl NoiseVariance {
+    pub fn estimate(self) -> f64 {
+        match self {
+            Self::Known(estimate) | Self::Profiled { estimate, .. } => estimate,
+        }
+    }
+}
+
 /// A fit at its optimum, with a likelihood that is quadratic in the coefficients. `gram` and
 /// `response` are `G` and `XᵀWz`, both without the factor `1/φ`.
 pub struct QuadraticFit<'a> {
