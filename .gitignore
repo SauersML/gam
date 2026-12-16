@@ -27,6 +27,7 @@ rustfmt.toml
 bench/datasets/hgdp_1kg_pc_data.tsv
 # Benchmark outputs
 speed.jsonl
+bench/pvalue_calibration/pv-*/results*
 scripts/__pycache__/
 scripts/codex_nightrun.sh
 *.png
