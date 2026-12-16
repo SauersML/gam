@@ -148,6 +148,7 @@ pub mod drivers;
 
 mod entry;
 mod error;
+mod falling_link;
 mod fit;
 mod fit_config;
 mod materialize;
