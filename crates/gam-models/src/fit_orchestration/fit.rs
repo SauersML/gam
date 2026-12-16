@@ -3254,11 +3254,9 @@ fn fit_cause_specific_survival_transformation_custom(
             // Non-Weibull survival uses the structural monotone I-spline time
             // basis (`set_structural_monotonicity` above), so its leading
             // `p_time_total` columns get the domain-wide coefficient cone
-            // `β_j ≥ 0`, as do a time wiggle's. The parametric Weibull `log t`
-            // baseline is not a monotone spline block, so it carries no cone here.
-            structural_time_columns: if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull
-                && spec.timewiggle.is_none()
-            {
+            // `β_j ≥ 0`. The parametric Weibull `log t` baseline is not an
+            // I-spline monotone block, so it carries no structural cone here.
+            structural_time_columns: if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
                 0
             } else {
                 p_time_total
@@ -3393,7 +3391,7 @@ fn fit_cause_specific_survival_transformation_custom(
     // (`shape = 1`, `scale = time-seed`), so any caller reading
     // `fit.baseline_cfg.scale/shape` to reconstruct `H = (t/scale)^shape`
     // would build the CIF from the uninitialized baseline and collapse it to
-    // null. For Weibull-without-timewiggle the time basis is the single-column
+    // null. For Weibull the time basis is the single-column
     // `log t` linear basis whose per-cause coefficient carries the
     // log-cumulative-hazard slope. #2301 dropped the redundant `[1, ·]` constant
     // column (it was exactly confounded with the covariate intercept, which
@@ -3404,9 +3402,7 @@ fn fit_cause_specific_survival_transformation_custom(
     // single (scale, shape), so we report the first cause's fitted baseline as
     // the representative shared value — the same pooled-baseline convention the
     // seed used, but post-fit rather than uninitialized.
-    let fitted_baseline_cfg = if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && spec.timewiggle.is_none()
-    {
+    let fitted_baseline_cfg = if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
         let first_block = fit.blocks.first().ok_or_else(|| {
             FitFailure::invariant("cause-specific survival fit produced no coefficient blocks")
         })?;
@@ -3430,7 +3426,6 @@ fn fit_cause_specific_survival_transformation_custom(
         likelihood_mode: spec.likelihood_mode,
         time_basis,
         time_base_ncols: spec.time_build.x_exit_time.ncols(),
-        baseline_timewiggle: prepared.timewiggle_block,
     })
 }
 
@@ -3806,9 +3801,8 @@ pub(crate) fn fit_survival_transformation_model(
     let exact_derivative_guard = survival_derivative_guard_for_likelihood(spec.likelihood_mode);
 
     let build_working_model =
-        |candidate: &crate::survival::construction::SurvivalBaselineConfig,
-         timewiggle: Option<&LinkWiggleFormulaSpec>| {
-            let mut prepared = prepare_survival_time_stack(
+        |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
+            let prepared = prepare_survival_time_stack(
                 &spec.age_entry,
                 &spec.age_exit,
                 candidate,
@@ -3817,13 +3811,12 @@ pub(crate) fn fit_survival_transformation_model(
                 spec.time_anchor,
                 exact_derivative_guard,
                 &spec.time_build,
-                timewiggle,
+                None,
                 None,
             )
-            // Baseline offsets, the derivative guard and the time wiggle each
-            // refuse for a different reason (#2937).
+            // Baseline offsets and the derivative guard each refuse for a
+            // different reason (#2937).
             .map_err(FitFailure::unclassified)?;
-            prepared.realize_timewiggle().map_err(FitFailure::unclassified)?;
             let mut eta_offset_entry = prepared.eta_offset_entry.clone();
             let mut eta_offset_exit = prepared.eta_offset_exit.clone();
             eta_offset_entry += &spec.covariate_offset;
@@ -3954,12 +3947,7 @@ pub(crate) fn fit_survival_transformation_model(
                         format!("failed to construct survival model: {err}"),
                     )
                 })?;
-            // A time wiggle is a monotone basis in every mode, so its coefficients
-            // carry the cone too; the Weibull mode's own `log t` column does not.
-            let monotone_time_block = p_time_total > 0
-                && (spec.likelihood_mode != SurvivalLikelihoodMode::Weibull
-                    || timewiggle.is_some());
-            if monotone_time_block {
+            if spec.likelihood_mode != SurvivalLikelihoodMode::Weibull {
                 model
                     .set_structural_monotonicity(true, p_time_total)
                     .map_err(|err| {
@@ -3967,8 +3955,7 @@ pub(crate) fn fit_survival_transformation_model(
                     })?;
             }
             let mut beta0 = Array1::<f64>::zeros(p);
-            if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull && spec.timewiggle.is_none()
-            {
+            if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
                 let (scale, shape) = spec
                     .weibull_seed
                     .ok_or_else(|| {
@@ -4006,7 +3993,7 @@ pub(crate) fn fit_survival_transformation_model(
                 beta0[intercept_col] = -shape * scale.ln();
             }
             let structural_lower_bounds =
-                if monotone_time_block {
+                if spec.likelihood_mode != SurvivalLikelihoodMode::Weibull && p_time_total > 0 {
                     let mut lb = Array1::from_elem(p, f64::NEG_INFINITY);
                     for j in 0..p_time_total {
                         lb[j] = 0.0;
@@ -4023,7 +4010,6 @@ pub(crate) fn fit_survival_transformation_model(
         &baseline_cfg,
         &spec.time_build,
         true,
-        spec.timewiggle.is_some(),
         spec.covariate_spec.level,
     ) {
         // The Weibull scaffold lies in span{1, log t} = the location's constant
@@ -4052,10 +4038,8 @@ pub(crate) fn fit_survival_transformation_model(
         // (contracted by baseline_chain_rule_gradient). See the derivation header
         // on baseline_chain_rule_gradient. Only scaffolds outside the Weibull
         // direct sum reach this search (Gompertz / Gompertz-Makeham shapes, a
-        // time-wiggle, a non-I-spline time basis, or no model constant), where θ
-        // is not absorbed by the time block. A time wiggle is left out of the
-        // search: it warps the fitted parametric baseline, and its columns move
-        // with θ, which these derivatives do not carry.
+        // non-I-spline time basis, or no model constant), where θ is not
+        // absorbed by the time block.
         // The search takes text (survival construction), so a candidate's
         // failure is kept typed here (#2937). The outer engine never retries a
         // thrown objective error: it ends the search, so the kept failure is the
@@ -4072,7 +4056,7 @@ pub(crate) fn fit_survival_transformation_model(
             "workflow survival transformation baseline",
             |candidate| {
                 let (_, _, beta0, structural_lower_bounds, mut model) =
-                    build_working_model(candidate, None).map_err(stop_on)?;
+                    build_working_model(candidate).map_err(stop_on)?;
                 let opts = gam_solve::pirls::WorkingModelPirlsOptions {
                     max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
                     convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
@@ -4169,7 +4153,7 @@ pub(crate) fn fit_survival_transformation_model(
     }
 
     let (prepared, mut penalty_blocks, beta0, structural_lower_bounds, mut model) =
-        build_working_model(&baseline_cfg, spec.timewiggle.as_ref())?;
+        build_working_model(&baseline_cfg)?;
     if cause_count > 1 || !spec.penalty_block_gamma_priors.is_empty() {
         let beta0_flat = replicate_pooled_baseline_seed_per_cause(beta0.view(), cause_count);
         return fit_cause_specific_survival_transformation_custom(
@@ -4327,7 +4311,7 @@ pub(crate) fn fit_survival_transformation_model(
         .map_err(|err| FitFailure::from(err).context("failed to evaluate survival optimum"))?;
     let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
     let fitted_baseline_cfg =
-        if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull && spec.timewiggle.is_none() {
+        if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
             let time_beta = beta
                 .slice(s![..spec.time_build.x_exit_time.ncols()])
                 .to_owned();
@@ -4388,7 +4372,6 @@ pub(crate) fn fit_survival_transformation_model(
         likelihood_mode: spec.likelihood_mode,
         time_basis,
         time_base_ncols,
-        baseline_timewiggle: prepared.timewiggle_block,
     })
 }
 

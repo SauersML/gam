@@ -277,7 +277,7 @@ df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c), "event": (t <= c).ast
 
 gamfit.fit(
     df,
-    "Surv(entry, exit, event) ~ s(age) + bmi + timewiggle(internal_knots=6)",
+    "Surv(entry, exit, event) ~ s(age) + bmi",
     survival_likelihood="transformation",
     baseline_target="weibull",
 )

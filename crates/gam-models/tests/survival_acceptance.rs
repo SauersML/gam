@@ -28,8 +28,6 @@ mod location_scale_heteroscedastic_globalization_1569;
 mod margslope_face_criterion_fd_2894;
 #[path = "survival_acceptance/moving_law_certificate_2926.rs"]
 mod moving_law_certificate_2926;
-#[path = "survival_acceptance/timewiggle_reaches_the_likelihood.rs"]
-mod timewiggle_reaches_the_likelihood;
 #[path = "survival_acceptance/timewiggle_seed_3061.rs"]
 mod timewiggle_seed_3061;
 #[path = "survival_acceptance/weibull_scaffold_direct_sum_1561.rs"]

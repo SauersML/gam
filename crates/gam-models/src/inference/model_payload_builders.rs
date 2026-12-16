@@ -1295,11 +1295,7 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.latent_z_conditional_calibration = inputs.latent_z_conditional_calibration;
     payload.baseline_slope = Some(inputs.baseline_slope);
     if let Some(timewiggle) = inputs.timewiggle {
-        payload.baseline_timewiggle_degree = Some(timewiggle.degree);
-        payload.baseline_timewiggle_knots = Some(timewiggle.knots);
-        payload.baseline_timewiggle_penalty_orders = timewiggle.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
-        apply_timewiggle_beta(&mut payload, timewiggle.beta);
+        timewiggle.apply_to(&mut payload);
     }
     payload.score_warp_runtime = inputs
         .score_warp_runtime
@@ -1323,36 +1319,23 @@ pub fn assemble_survival_marginal_slope_payload(
     Ok(payload)
 }
 
-/// Fitted baseline-timewiggle coefficients: a single block (net) or one per
-/// cause (joint cause-specific). Callers pass already-sliced coefficients.
-pub enum SurvivalTimewiggleBeta {
-    Single(Vec<f64>),
-    ByCause(Vec<Vec<f64>>),
-}
-
-/// Route the fitted baseline-timewiggle coefficients into the matching payload
-/// slot. Both survival payload assemblers funnel through this ONE exhaustive
-/// `match` so a new [`SurvivalTimewiggleBeta`] variant is a compile error rather
-/// than a silent drop (the location-scale assembler previously `if let`-matched
-/// only `Single` and silently discarded `ByCause`).
-fn apply_timewiggle_beta(payload: &mut FittedModelPayload, beta: SurvivalTimewiggleBeta) {
-    match beta {
-        SurvivalTimewiggleBeta::Single(beta) => {
-            payload.beta_baseline_timewiggle = Some(beta);
-        }
-        SurvivalTimewiggleBeta::ByCause(by_cause) => {
-            payload.beta_baseline_timewiggle_by_cause = Some(by_cause);
-        }
-    }
-}
-
 /// Snapshot of the baseline-timewiggle block persisted with a survival model.
 pub struct SurvivalTimewiggle {
     pub degree: usize,
     pub knots: Vec<f64>,
     pub penalty_orders: Option<Vec<usize>>,
     pub double_penalty: Option<bool>,
-    pub beta: SurvivalTimewiggleBeta,
+    pub beta: Vec<f64>,
+}
+
+impl SurvivalTimewiggle {
+    fn apply_to(self, payload: &mut FittedModelPayload) {
+        payload.baseline_timewiggle_degree = Some(self.degree);
+        payload.baseline_timewiggle_knots = Some(self.knots);
+        payload.baseline_timewiggle_penalty_orders = self.penalty_orders;
+        payload.baseline_timewiggle_double_penalty = self.double_penalty;
+        payload.beta_baseline_timewiggle = Some(self.beta);
+    }
 }
 
 /// Source-agnostic semantic content of a survival transformation
@@ -1372,7 +1355,6 @@ pub struct SurvivalTransformationInputs {
     pub time_basis: SavedSurvivalTimeBasis,
     pub survival_likelihood_label: String,
     pub resolved_termspec: TermCollectionSpec,
-    pub timewiggle: Option<SurvivalTimewiggle>,
 }
 
 /// Assemble the canonical survival transformation payload — single source of
@@ -1408,13 +1390,6 @@ pub fn assemble_survival_transformation_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    if let Some(timewiggle) = inputs.timewiggle {
-        payload.baseline_timewiggle_degree = Some(timewiggle.degree);
-        payload.baseline_timewiggle_knots = Some(timewiggle.knots);
-        payload.baseline_timewiggle_penalty_orders = timewiggle.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
-        apply_timewiggle_beta(&mut payload, timewiggle.beta);
-    }
     payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
@@ -1472,11 +1447,7 @@ pub fn assemble_survival_location_scale_payload(
     payload.linkwiggle_degree = inputs.linkwiggle_degree;
     payload.linkwiggle_knots = inputs.linkwiggle_knots;
     if let Some(timewiggle) = inputs.baseline_timewiggle {
-        payload.baseline_timewiggle_degree = Some(timewiggle.degree);
-        payload.baseline_timewiggle_knots = Some(timewiggle.knots);
-        payload.baseline_timewiggle_penalty_orders = timewiggle.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
-        apply_timewiggle_beta(&mut payload, timewiggle.beta);
+        timewiggle.apply_to(&mut payload);
     }
     payload.survival_entry = inputs.survival_entry;
     payload.survival_exit = Some(inputs.survival_exit);
@@ -2322,7 +2293,7 @@ fn payload_for_survival_marginal_slope(
                     .timewiggle
                     .as_ref()
                     .map(|config| config.double_penalty),
-                beta: SurvivalTimewiggleBeta::Single(beta_time.slice(s![p_base..]).to_vec()),
+                beta: beta_time.slice(s![p_base..]).to_vec(),
             })
         }
         _ => {
@@ -2512,7 +2483,6 @@ fn payload_for_survival_transformation(
     rp_result: crate::fit_orchestration::SurvivalTransformationFitResult,
 ) -> Result<FittedModelPayload, String> {
     use crate::survival::construction::survival_likelihood_modename;
-    use ndarray::s;
 
     let parsed = parse_formula(&formula)
         .map_err(|err| format!("failed to re-parse survival transformation formula: {err}"))?;
@@ -2522,49 +2492,6 @@ fn payload_for_survival_transformation(
 
     let cause_count = rp_result.fit.blocks.len().max(1);
     let is_joint_cause_specific = cause_count > 1;
-
-    // Source-specific work: extract the baseline-timewiggle coefficients from
-    // the differently-shaped fit struct (one block for net, one per cause for
-    // joint cause-specific). The canonical payload is then assembled by the same
-    // shared core the CLI uses.
-    let timewiggle = rp_result
-        .baseline_timewiggle
-        .as_ref()
-        .map(|timewiggle| -> Result<SurvivalTimewiggle, String> {
-            let start = rp_result.time_base_ncols;
-            let end = start + timewiggle.ncols;
-            let beta = if is_joint_cause_specific {
-                let mut by_cause = Vec::with_capacity(cause_count);
-                for (cause_idx, block) in rp_result.fit.blocks.iter().enumerate() {
-                    if block.beta.len() < end {
-                        return Err(format!(
-                            "joint cause-specific survival timewiggle beta mismatch for cause {}: beta has {}, needs {end}",
-                            cause_idx + 1,
-                            block.beta.len()
-                        ));
-                    }
-                    by_cause.push(block.beta.slice(s![start..end]).to_vec());
-                }
-                SurvivalTimewiggleBeta::ByCause(by_cause)
-            } else {
-                let beta = &rp_result.fit.beta;
-                if beta.len() < end {
-                    return Err(format!(
-                        "survival transformation timewiggle beta mismatch: beta has {}, needs {end}",
-                        beta.len()
-                    ));
-                }
-                SurvivalTimewiggleBeta::Single(beta.slice(s![start..end]).to_vec())
-            };
-            Ok(SurvivalTimewiggle {
-                degree: timewiggle.degree,
-                knots: timewiggle.knots.to_vec(),
-                penalty_orders: parsed.timewiggle.as_ref().map(|cfg| cfg.penalty_orders.clone()),
-                double_penalty: parsed.timewiggle.as_ref().map(|cfg| cfg.double_penalty),
-                beta,
-            })
-        })
-        .transpose()?;
 
     let payload = assemble_survival_transformation_payload(
         SurvivalTransformationInputs {
@@ -2584,7 +2511,6 @@ fn payload_for_survival_transformation(
             time_basis: rp_result.time_basis.clone(),
             survival_likelihood_label: likelihood_label,
             resolved_termspec: rp_result.resolvedspec,
-            timewiggle,
         },
         SavedModelSourceMetadata {
             training_headers: dataset.headers.clone(),
@@ -3127,51 +3053,6 @@ mod joint_latent_law_save_tests {
             doubled.contains("apply it twice") && doubled.contains("refused"),
             "unexpected refusal {doubled}"
         );
-    }
-}
-
-#[cfg(test)]
-mod apply_timewiggle_beta_tests {
-    use super::*;
-
-    /// Minimal payload with both baseline-timewiggle slots unset. Uses the
-    /// fixture-free `LatentBinary` family so the test needs no `LikelihoodSpec`.
-    fn empty_payload() -> FittedModelPayload {
-        FittedModelPayload::new(
-            "y ~ 1".to_string(),
-            ModelKind::Survival,
-            FittedFamily::LatentBinary {
-                frailty: crate::survival::lognormal_kernel::FrailtySpec::None,
-            },
-            "test".to_string(),
-        )
-    }
-
-    #[test]
-    fn by_cause_beta_populates_only_the_by_cause_slot() {
-        let mut payload = empty_payload();
-        apply_timewiggle_beta(
-            &mut payload,
-            SurvivalTimewiggleBeta::ByCause(vec![vec![1.0, 2.0], vec![3.0]]),
-        );
-        assert_eq!(
-            payload.beta_baseline_timewiggle_by_cause,
-            Some(vec![vec![1.0, 2.0], vec![3.0]]),
-            "ByCause coefficients must land in the by-cause slot (regression: the \
-             location-scale assembler used to silently drop them)"
-        );
-        assert!(
-            payload.beta_baseline_timewiggle.is_none(),
-            "ByCause must not populate the single-block slot"
-        );
-    }
-
-    #[test]
-    fn single_beta_populates_only_the_flat_slot() {
-        let mut payload = empty_payload();
-        apply_timewiggle_beta(&mut payload, SurvivalTimewiggleBeta::Single(vec![4.0, 5.0]));
-        assert_eq!(payload.beta_baseline_timewiggle, Some(vec![4.0, 5.0]));
-        assert!(payload.beta_baseline_timewiggle_by_cause.is_none());
     }
 }
 

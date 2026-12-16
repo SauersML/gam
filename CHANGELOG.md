@@ -6,10 +6,11 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
-- **`timewiggle(...)` changes the fit of transformation and Weibull survival models.** The
-  likelihood read zero columns for the wiggle while prediction read the real ones, so the term
-  never moved the fit. The wiggle now warps the fitted parametric baseline, with nonnegative
-  coefficients. Saved models with a `timewiggle(...)` have to be fitted again.
+- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
+  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
+  it out. A transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
