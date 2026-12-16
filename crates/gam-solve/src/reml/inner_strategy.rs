@@ -1,5 +1,5 @@
 use super::*;
-use crate::pirls::PirlsWorkspace;
+use crate::pirls::SparsePenalizedSystemStats;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GeometryBackendKind {
@@ -83,22 +83,21 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
-        let stats = workspace.sparse_penalized_system_stats(x_sparse, &s_lambda)?;
-        Ok(if stats.density_upper < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
+        let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda)?;
+        Ok(if stats.density < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
             SparseRemlDecision {
                 geometry: RemlGeometry::SparseExactSpd,
                 reason: "sparse_exact_spd",
                 p,
                 nnz_x,
-                nnz_h_upper_est: Some(stats.nnz_h_upper),
-                density_h_upper_est: Some(stats.density_upper),
+                nnz_h_upper_est: Some(stats.nnz_h),
+                density_h_upper_est: Some(stats.density),
             }
         } else {
             dense_backend(
                 "penalized_hessian_too_dense",
-                Some(stats.nnz_h_upper),
-                Some(stats.density_upper),
+                Some(stats.nnz_h),
+                Some(stats.density),
             )
         })
     }
