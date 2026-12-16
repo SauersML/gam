@@ -102,13 +102,14 @@ fn poisson_integer_weights_fit_the_replicated_rows() {
     }
 }
 
-#[test]
-fn default_tensor_grows_until_it_resolves_the_interaction() {
-    let mut rng = StdRng::seed_from_u64(0);
+const TENSOR_NOISE_SD: f64 = 0.1;
+
+/// The error of the default `te(x0, x1)` fitted to `n` rows of `x0·sin(x1)`, with a line that
+/// says what the fit ended on.
+fn line_times_sine_error(n: usize, seed: u64) -> (f64, String) {
+    let mut rng = StdRng::seed_from_u64(seed);
     let ux = Uniform::new(-5.0, 5.0).unwrap();
-    let noise_sd = 0.1;
-    let noise = Normal::new(0.0, noise_sd).unwrap();
-    let n = 3000;
+    let noise = Normal::new(0.0, TENSOR_NOISE_SD).unwrap();
     let mut rows = Vec::with_capacity(n);
     let mut truth = Vec::with_capacity(n);
     for _ in 0..n {
@@ -129,10 +130,12 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
     )
     .expect("default tensor fit");
     let fit = outcome.result;
-    let width = match &fit {
-        FitResult::Standard(standard) => standard.design.smooth.terms[0].coeff_range.len(),
-        _ => panic!("expected a standard fit"),
+    let FitResult::Standard(standard) = &fit else {
+        panic!("expected a standard fit");
     };
+    let width = standard.design.smooth.terms[0].coeff_range.len();
+    let certificate = standard.fit.artifacts.criterion_certificate.as_ref();
+    let certificate = certificate.expect("a fit that chose its smoothing parameters");
     let fitted = eta_at(&fit, &data.values.to_owned());
     let rmse = (fitted
         .iter()
@@ -141,12 +144,31 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
         .sum::<f64>()
         / n as f64)
         .sqrt();
-    // A resolved surface estimates the mean far more precisely than one
-    // observation's noise; a saturated basis leaves bias of the signal's order.
-    assert!(
-        rmse < 0.5 * noise_sd,
-        "te(x0, x1) recovery RMSE {rmse:.4} (width {width}) must sit below half the noise \
-         sd {noise_sd}; advisories: {:?}",
-        outcome.inference_notes.advisories
+    let ended_on = format!(
+        "{n} rows, seed {seed}: RMSE {rmse:.4}, width {width}, {:?}, {:?}, advisories {:?}",
+        certificate.criterion_error, certificate.stationarity, outcome.inference_notes.advisories
     );
+    println!("{ended_on}");
+    (rmse, ended_on)
+}
+
+/// A resolved surface estimates the mean far more precisely than one observation's noise; a
+/// saturated basis leaves bias of the signal's order.
+#[test]
+fn default_tensor_grows_until_it_resolves_the_interaction() {
+    let (rmse, ended_on) = line_times_sine_error(3000, 0);
+    assert!(rmse < 0.5 * TENSOR_NOISE_SD, "{ended_on}");
+}
+
+/// The surface is a line in `x0`, so the criterion is best with an infinite penalty on the bends
+/// along `x0`. In some data sets the first, coarse fit is certified at that limit, and its
+/// certificate said nothing about how good its criterion is: there the basis never grew.
+#[test]
+fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
+    let coarse: Vec<String> = (0..16)
+        .map(|seed| line_times_sine_error(800, seed))
+        .filter(|(rmse, _)| *rmse >= 0.5 * TENSOR_NOISE_SD)
+        .map(|(_, ended_on)| ended_on)
+        .collect();
+    assert!(coarse.is_empty(), "{}", coarse.join("\n"));
 }

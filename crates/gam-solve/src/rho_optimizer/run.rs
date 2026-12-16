@@ -4210,6 +4210,38 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // narrower scan, because `lambdas_railed` indexes smoothing parameters.
     let railed_lambda_block = certificate_railed_lambdas(&result.rho, layout.rho_dim(), config);
 
+    // #3331: the Newton decrement bounds the decrease left to the minimum; no other rung
+    // bounds the criterion value, so only it records one. It does so at the criterion's own
+    // rounding too, where that exceeds the statistical resolution and the curvature rung
+    // certifies the point. Without the bound a basis there cannot be compared with a larger
+    // one and never grows (#3993).
+    let at_own_resolution = match (&decrement_decided, analytic_hessian.as_ref()) {
+        (None, Some(hessian)) => decrement_at_own_resolution(
+            config,
+            hessian,
+            &projected_gradient,
+            &certificate_railed,
+            evaluation.cost,
+            &terminal_evidence,
+        )
+        .ok(),
+        _ => None,
+    };
+    let decrement_bound = decrement_decided
+        .as_ref()
+        .map(|(decision, _)| decision)
+        .or(at_own_resolution.as_ref())
+        .and_then(|decision| match &decision.verdict {
+            // The curvature rung certifies `½λ̂²`, so there `λ̂²` may be above it.
+            opt::DecrementVerdict::Certified(evidence)
+            | opt::DecrementVerdict::DecrementAboveTolerance(evidence) => {
+                Some(CriterionErrorBound {
+                    decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
+                    value_band: decision.objective_band.total(),
+                })
+            }
+            _ => None,
+        });
     // Typed stationary-at-asymptote rail certificate (#2348 Inc 1, #2299 layer 3,
     // #2337 Thm 2.1). Before falling through to the generic gradient/criterion-flat
     // verdict, POSITIVELY certify a railed optimum: the interior (non-railed)
@@ -4267,6 +4299,15 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 // construction. The certified stationarity facts (interior
                 // norms, rails) remain the judged ones.
                 own_certified_point_again(obj, config, context, result)?;
+                // The decrement bounds what the free coordinates have left, and a rail's gap
+                // what running on to its limit would still gain. A growing basis is compared
+                // with the next larger one by this bound, so without it a basis fitted at a
+                // limit never grew.
+                let criterion_error = decrement_bound.map(|free| CriterionErrorBound {
+                    decrease_left: free.decrease_left
+                        + rails.iter().map(|rail| rail.value_gap).sum::<f64>(),
+                    ..free
+                });
                 let certificate = OuterCriterionCertificate {
                     stationarity: OuterStationarityCertificate::AsymptoteRail {
                         interior_projected_grad_norm,
@@ -4288,8 +4329,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     ),
                     newton_polish: None,
                     curvature_floor: None,
-                    criterion_error: None,
-                    value_band: None,
+                    criterion_error,
+                    value_band: Some(point_band),
                 };
                 // Move the certified curvature onto the result; the mint path returns
                 // immediately, so the fall-through below never observes the move.
@@ -4528,36 +4569,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 criterion_invariance.as_ref(),
             )
         }),
-        // #3331: the Newton decrement bounds the decrease left to the minimum;
-        // no other rung bounds the criterion value, so only it records one. It does so
-        // at the criterion's own rounding too, where that exceeds the statistical
-        // resolution and the curvature rung certified the point. Without the bound a
-        // basis there cannot be compared with a larger one and never grows (#3993).
-        criterion_error: decrement_decided
-            .map(|(decision, _)| decision)
-            .or_else(|| {
-                decrement_at_own_resolution(
-                    config,
-                    analytic_hessian.as_ref()?,
-                    &projected_gradient,
-                    &certificate_railed,
-                    evaluation.cost,
-                    &terminal_evidence,
-                )
-                .ok()
-            })
-            .filter(|_| !flatness_moved_face)
-            .and_then(|decision| match &decision.verdict {
-                // The curvature rung certifies `½λ̂²`, so there `λ̂²` may be above it.
-                opt::DecrementVerdict::Certified(evidence)
-                | opt::DecrementVerdict::DecrementAboveTolerance(evidence) => {
-                    Some(CriterionErrorBound {
-                        decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
-                        value_band: decision.objective_band.total(),
-                    })
-                }
-                _ => None,
-            }),
+        criterion_error: decrement_bound.filter(|_| !flatness_moved_face),
         value_band: Some(point_band),
     };
     // Install the measured evidence before deciding its verdict.  A rejected
