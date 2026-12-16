@@ -14,7 +14,7 @@ use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::survival::predict::{
     resolve_termspec_for_prediction, saved_fit_result,
 };
-use gam_spec::FamilySpecKind;
+use gam_problem::FamilySpecKind;
 use gam_terms::inference::formula_dsl::formula_response_column;
 use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, s};

@@ -25,7 +25,7 @@ use gam_solve::inference::alo::{
     AloInput, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_alo_from_input,
     compute_multiblock_alo,
 };
-use gam_spec::GlmLikelihoodSpec;
+use gam_problem::GlmLikelihoodSpec;
 use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::parse_formula;
 use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
@@ -1411,8 +1411,8 @@ mod tests {
         // a profiled Gaussian carries sigma^2 outside it. A fixed-shape Gamma
         // folds its dispersion into the working weights, so its scale is 1.
         let gaussian = GlmLikelihoodSpec::try_new(
-            gam_spec::LikelihoodSpec::gaussian_identity(),
-            gam_spec::LikelihoodScaleMetadata::ProfiledGaussian,
+            gam_problem::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodScaleMetadata::ProfiledGaussian,
         )
         .expect("profiled Gaussian");
         assert_eq!(
@@ -1420,8 +1420,8 @@ mod tests {
             2.25
         );
         let gamma = GlmLikelihoodSpec::try_new(
-            gam_spec::LikelihoodSpec::gamma_log(),
-            gam_spec::LikelihoodScaleMetadata::FixedGammaShape { shape: 4.0 },
+            gam_problem::LikelihoodSpec::gamma_log(),
+            gam_problem::LikelihoodScaleMetadata::FixedGammaShape { shape: 4.0 },
         )
         .expect("fixed-shape Gamma");
         assert_eq!(

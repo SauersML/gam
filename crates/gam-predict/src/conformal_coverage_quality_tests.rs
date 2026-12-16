@@ -25,7 +25,7 @@
 use gam_solve::estimate::{FitOptions, fit_gamwith_heuristic_log_lambdas};
 use gam_linalg::matrix::DesignMatrix;
 use gam_terms::smooth::BlockwisePenalty;
-use gam_spec::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use crate::conformal::ConformalCalibrator;
 use crate::interval_policy::ResponseBounds;
 use crate::{

@@ -34,7 +34,7 @@ use crate::{
 };
 use gam_problem::EstimationError;
 use gam_solve::model_types::UnifiedFitResult;
-use gam_spec::{EtaFeasibility, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{EtaFeasibility, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2};
 
 /// Closed response-scale support `[lo, hi]` used to clamp a symmetric

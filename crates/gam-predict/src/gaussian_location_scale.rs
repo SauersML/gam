@@ -7,7 +7,7 @@ use super::*;
 ///
 /// `sigma_floor` is the standardized-response σ floor saved with the fit (the
 /// response's recording-grid bound `δ/√12`, see
-/// `gam_model_kernels::sigma_link::gaussian_resolution_sigma_floor`) and
+/// `gam_models::sigma_link::gaussian_resolution_sigma_floor`) and
 /// `response_scale` maps it back to raw response units. The `exp(η)` term is
 /// already in raw units (the persisted log-σ intercept is shifted by
 /// `+ln(response_scale)` at fit time), so only the floor is scaled here — see
@@ -64,7 +64,7 @@ impl GaussianLocationScalePredictor {
         let eta_noise = self.eta_noise(design_noise, offset_noise)?;
         let scaled_floor = self.response_scale * self.sigma_floor;
         Ok(eta_noise.mapv(|eta| {
-            gam_model_kernels::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta)
+            gam_models::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta)
         }))
     }
 
@@ -141,7 +141,7 @@ impl GaussianLocationScalePredictor {
         let (eta_noise, log_sigma_var) = self.log_sigma_posterior(input, &backend)?;
         let scaled_floor = self.response_scale * self.sigma_floor;
         Ok(Array1::from_shape_fn(eta_noise.len(), |i| {
-            gam_model_kernels::sigma_link::logb_sigma_posterior_mean_with_floor_scalar(
+            gam_models::sigma_link::logb_sigma_posterior_mean_with_floor_scalar(
                 scaled_floor,
                 eta_noise[i],
                 log_sigma_var[i],

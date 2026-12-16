@@ -92,7 +92,7 @@ pub fn auto_topology_formula(
         return Err("select_topology data cannot be empty".to_string());
     }
     let response = column_reference(response)?;
-    let config = gam_config::parse_fit_config_json(config_json)?;
+    let config = gam_models::fit_request::parse_fit_config_json(config_json)?;
     let intercept = parse_formula(&format!("{response} ~ 1")).map_err(|err| err.to_string())?;
     let read = fit_required_columns(&intercept, &config).map_err(|err| err.to_string())?;
     let predictors = dataset
@@ -249,7 +249,7 @@ pub fn select_topology(
                 Some(latent) => Some(retopologized_document(&document, latent, &name)?),
                 None => request.config_json.map(str::to_string),
             };
-            let config = gam_config::parse_fit_config_json(config_json.as_deref())?;
+            let config = gam_models::fit_request::parse_fit_config_json(config_json.as_deref())?;
             Ok((formula, config))
         });
         let (formula, config) = match prepared {

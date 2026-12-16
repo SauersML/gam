@@ -1,6 +1,6 @@
 //! Leave-one-out replay of the saved survival likelihoods.
 
-use gam_model_kernels::sigma_link::exp_sigma_inverse_from_eta_scalar;
+use gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar;
 use gam_models::inference::model::FittedModelError;
 use gam_models::quadrature::QuadratureContext;
 use gam_models::survival::latent::fixed_latent_hazard_frailty;

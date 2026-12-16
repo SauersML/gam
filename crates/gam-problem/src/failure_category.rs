@@ -54,8 +54,8 @@ impl FailureCategory {
     /// finish. A refused input is a property of the data the fit was handed;
     /// a violated invariant is an engine defect.
     #[must_use]
-    pub const fn error_category(self) -> gam_spec::ErrorCategory {
-        use gam_spec::ErrorCategory;
+    pub const fn error_category(self) -> crate::ErrorCategory {
+        use crate::ErrorCategory;
         match self {
             Self::Convergence
             | Self::StartupSeeds

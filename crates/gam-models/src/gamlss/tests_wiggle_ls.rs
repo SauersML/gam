@@ -1724,7 +1724,7 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
             .iter()
             .zip(eta_ls.iter())
             .map(|(&eta_t_i, &eta_ls_i)| {
-                binomial_location_scale_q0(eta_t_i, gam_model_kernels::sigma_link::exp_sigma_from_eta_scalar(eta_ls_i))
+                binomial_location_scale_q0(eta_t_i, crate::sigma_link::exp_sigma_from_eta_scalar(eta_ls_i))
             }),
     );
     let wiggle_design_current = family

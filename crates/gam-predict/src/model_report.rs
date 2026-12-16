@@ -14,7 +14,7 @@ use gam_models::inference::model::{
 };
 use gam_models::inference::saved_summary::saved_model_report_input;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
-use gam_report::{
+use gam_models::report::{
     AloData, AloRow, CalibrationData, ContinuousOrderRow, DiagnosticsInput, MeasureJetSpectrumRow,
     ReportInput, ResidualDiagnostics, SmoothPlotData,
 };
@@ -22,7 +22,7 @@ use gam_solve::estimate::{
     ContinuousSmoothnessOrderStatus, SummaryBlockOffset, smooth_term_summary_rows,
 };
 use gam_solve::model_types::UnifiedFitResult;
-use gam_spec::ResponseFamily;
+use gam_problem::ResponseFamily;
 use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::smooth::{
     SmoothBasisSpec, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
