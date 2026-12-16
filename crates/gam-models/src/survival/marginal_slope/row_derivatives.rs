@@ -639,11 +639,11 @@ mod tests {
     /// Every index tuple of `order` axes, as how often it takes each axis.
     fn index_counts<const P: usize>(order: usize) -> impl Iterator<Item = [usize; P]> {
         (0..P.pow(order as u32)).map(move |code| {
-            let mut counts = [0; P];
-            (0..order).fold(code, |rest, _| {
+            let (mut counts, mut rest) = ([0; P], code);
+            for _ in 0..order {
                 counts[rest % P] += 1;
-                rest / P
-            });
+                rest /= P;
+            }
             counts
         })
     }

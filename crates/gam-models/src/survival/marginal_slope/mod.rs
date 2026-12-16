@@ -31,8 +31,7 @@ pub(crate) use crate::model_types::UnifiedFitResult;
 
 pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_xt_diag_x};
 
-pub(crate) use crate::bms::{
-    CrossBlockIdentifiabilityWarning, DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
+pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
     LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef, ParametricAnchorBlock,
     ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
@@ -132,7 +131,10 @@ mod eval_score;
 mod eval_sigma;
 mod family;
 mod feasibility;
+mod fit_certificates;
 mod fit_entry;
+mod fit_problem;
+mod fit_search;
 mod frozen_time_limit;
 mod fit_setup;
 mod flex_sensitivity;

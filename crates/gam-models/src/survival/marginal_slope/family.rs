@@ -699,7 +699,6 @@ pub(crate) struct ThetaHints {
     pub(crate) slope_beta: Option<Array1<f64>>,
     pub(crate) score_warp_beta: Option<Array1<f64>>,
     pub(crate) link_dev_beta: Option<Array1<f64>>,
-    pub(crate) influence_beta: Option<Array1<f64>>,
 }
 
 impl SurvivalMarginalSlopeFamily {

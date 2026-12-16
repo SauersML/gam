@@ -571,12 +571,6 @@ fn route_multi_score_latent_laws(
 
 /// Decide the score-covariance field the fit will consume (gam#2766).
 ///
-/// Split out from [`fit_survival_marginal_slope_terms_impl`] for the same reason
-/// [`resolve_latent_score_calibration_from_parts`] is: the decision is about the
-/// calibrated scores, the weights and the conditioning block, and nothing else
-/// about a survival term spec bears on it — so it should be exercisable without
-/// standing up a whole fit.
-///
 /// `scores` must be the axis the row kernel will see, i.e. AFTER
 /// [`resolve_survival_latent_score_calibration`]. `Σ` is the covariance of the
 /// score the likelihood integrates over, so running this on the raw axis would
