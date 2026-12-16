@@ -159,7 +159,7 @@ use ndarray::{Array1, Array2, Axis};
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_atv, fast_av, fast_xt_diag_x};
 use gam_math::special::{logistic as sigmoid, softplus};
 use gam_problem::types::LikelihoodSpec;
-use gam_spec::FamilySpecKind;
+use gam_problem::FamilySpecKind;
 use opt::{BacktrackConfig, backtracking_line_search};
 
 use super::full_conformal::{

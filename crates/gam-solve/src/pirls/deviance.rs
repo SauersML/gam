@@ -934,7 +934,7 @@ pub fn deviance_eta_row_on_measure(
             }
         }
         ResponseFamily::Poisson => {
-            if !gam_spec::is_poisson_response(y) {
+            if !gam_problem::is_poisson_response(y) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Poisson response", eta, y));
             }
             let log_r = if y == 0.0 {
@@ -1037,7 +1037,7 @@ pub fn deviance_eta_row_on_measure(
                     *theta,
                 ));
             }
-            if !gam_spec::is_count_value(y) {
+            if !gam_problem::is_count_value(y) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(
                     row,
                     "negative-binomial response",

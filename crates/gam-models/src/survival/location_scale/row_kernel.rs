@@ -4258,7 +4258,7 @@ impl SurvivalLocationScaleFamily {
     /// `beta >= 0` cone.
     ///
     /// The cone is the block's DECLARED
-    /// [`block_linear_constraints`](gam_model_api::CustomFamily::block_linear_constraints)
+    /// [`block_linear_constraints`](gam_problem::custom_family::CustomFamily::block_linear_constraints)
     /// — the very system the blockwise QP enforces — built from the one
     /// constructor so the barrier hook and the QP cannot disagree about which
     /// points are feasible. Until gam#2719 this was a hand-rolled coordinate
@@ -5742,7 +5742,7 @@ impl SurvivalLocationScaleFamily {
                 // `(−log S)⁽⁵⁾ = −(log(1 − F))⁽⁵⁾`: the survival tower of the
                 // Bernoulli tail kernel, continued one step.
                 let neglog_survival_fifth = |eta: f64| {
-                    match gam_model_kernels::bernoulli_link::bernoulli_natural_log_fifth_derivatives(
+                    match crate::bernoulli_link::bernoulli_natural_log_fifth_derivatives(
                         eta,
                         inverse_link,
                     ) {

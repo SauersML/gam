@@ -2,10 +2,12 @@
 //! certificate or a refusal records about each (#2465, #2530, #2954): moved out
 //! of `run.rs` whole.
 
+use super::decrement_bands::coordinate_parts;
 use super::newton_polish::rail_face_kind;
-use super::run::OuterConfig;
+use super::run::{OuterConfig, outer_coordinate_bands};
 use super::{coordinate_rail_margin, native_coordinate};
-use crate::model_types::RailedCoordinateFact;
+use crate::estimate::outer_eval_capture::CertificateEvidence;
+use crate::model_types::{RailFaceKind, RailedCoordinateFact};
 use ndarray::Array1;
 
 /// Is outer coordinate `k` pinned within [`coordinate_rail_margin`] of either
@@ -153,6 +155,50 @@ pub(crate) fn railed_coordinate_facts(
         .collect()
 }
 
+/// The coordinates resting on their `λ → 0` limit face although that limit
+/// pulls them off it, each with the gradient the limit leaves (#4581).
+///
+/// The face stands for the unpenalized fit, where the data carry all the
+/// curvature: `tr(H⁻¹λ_kS_k)` and the mode response vanish, and
+///
+/// ```text
+///     ∂V/∂ρ_k → ½λ_kβ̂ᵀS_kβ̂ − ½·∂log|S_λ|₊/∂ρ_k.
+/// ```
+///
+/// An interpolating fit holds the face by its first term, and a penalty whose
+/// range the others cover leaves both terms at zero. Otherwise the second is
+/// minus half the rank only this penalty supplies, and the limit is a barrier.
+/// A point that is stationary there all the same has a penalty that still
+/// supplies the curvature it was meant to have left to the data: the criterion
+/// is flat in `ρ_k`, its minimum lies beyond the box, and the fit is not the
+/// unpenalized one the face declares.
+pub(crate) fn unpenalized_limit_barriers(
+    theta: &Array1<f64>,
+    config: &OuterConfig,
+    evidence: &CertificateEvidence,
+) -> Vec<(usize, f64)> {
+    let bands = outer_coordinate_bands(config, theta.len(), evidence);
+    (0..theta.len())
+        .filter_map(|k| {
+            let test = RailTest::evaluate(theta, k, config);
+            let (lower, _) = test.box_bounds?;
+            if test.theta > lower + test.margin
+                || rail_face_kind(config, k, false) != RailFaceKind::LimitModel
+            {
+                return None;
+            }
+            let part = coordinate_parts(config, evidence, k)?;
+            let slope = evidence.penalty_logdet_slopes.get(test.native_index)?;
+            let limit_gradient = part.fixed_beta - 0.5 * slope;
+            let band = bands
+                .as_ref()
+                .and_then(|bands| bands[k])
+                .map_or(config.tolerance, |band| band.band());
+            (limit_gradient < -band).then_some((test.native_index, limit_gradient))
+        })
+        .collect()
+}
+
 /// Render the rail tests for `indices`, so a refusal naming railed coordinates
 /// also states the interval and margin each was judged against (#2465).
 pub(crate) fn rail_test_summary(
@@ -170,7 +216,7 @@ pub(crate) fn rail_test_summary(
 /// Smoothing coordinates (leading ρ block) railed against the outer box.
 ///
 /// This is the **report**. `OuterCriterionCertificate::lambdas_railed` indexes
-/// *smoothing parameters*, and every consumer reads it that way — gam-report's
+/// *smoothing parameters*, and every consumer reads it that way — gam_models::report's
 /// "λ railed" warning, the pyffi certificate surface, `is_clean`. It is
 /// deliberately NOT the set the certificate reasons with; see
 /// [`certificate_railed_coordinates`].

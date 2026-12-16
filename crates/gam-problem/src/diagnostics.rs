@@ -571,12 +571,6 @@ pub fn diagnostics_from_predictions(
 /// smooth-construction rework is intended to eliminate; keep this variant
 /// intact when extending — it doubles as the user-facing signal for
 /// "an unconstrained polynomial null space slipped past absorption."
-///
-/// Relocated from `gam-solve`'s `custom_family/joint_newton.rs` (issue #1521
-/// crate carve): this is the neutral diagnostic carrier that `gam-solve`'s
-/// REML/PIRLS core consumes when classifying a custom-family cert refusal,
-/// so it must live BELOW both the core and the (extracted) custom-family
-/// subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KktRefusalDiagnosis {
     RankDeficientHPen,

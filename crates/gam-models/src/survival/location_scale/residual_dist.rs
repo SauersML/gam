@@ -2,7 +2,7 @@ use super::*;
 use gam_math::probability::{normal_cdf, normal_logcdf_derivatives};
 
 // Layer 2 defense (canonical implementation lives beside the σ-link in
-// `gam_model_kernels::sigma_link` so the fit engine and the prediction
+// `crate::sigma_link` so the fit engine and the prediction
 // crates share one guarded product): q0 = -eta_t · exp(-eta_ls) with exact
 // log-space overflow detection, saturating only past f64 representability.
 pub(crate) use crate::sigma_link::survival_q0_from_eta;
