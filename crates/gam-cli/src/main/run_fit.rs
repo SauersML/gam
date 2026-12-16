@@ -112,10 +112,15 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
     let dataset = load_fit_dataset(&args.data, &formula, &fit_config, categorical_response)?;
     let model = Model::fit(&formula, &dataset, &fit_config)
         .map_err(|error| CliError::from(error).context("formula fit failed"))?;
-    print_inference_summary(model.notes(), &[]);
     match &model {
-        Model::Formula(model) => print_fit_line(model)?,
-        Model::Multinomial(model) => print_multinomial_fit_summary(model),
+        Model::Formula(model) => {
+            print_inference_summary(&model.inference_notes, &model.informational_notes);
+            print_fit_line(model)?;
+        }
+        Model::Multinomial(model) => {
+            print_inference_summary(&model.inference_notes, &[]);
+            print_multinomial_fit_summary(model);
+        }
     }
     model.save(out)?;
     cli_out!("saved model: {}", out.display());

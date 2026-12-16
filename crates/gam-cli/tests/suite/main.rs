@@ -17,6 +17,7 @@ mod build_identity_version_3007;
 mod cli_bad_input_contract;
 mod criterion_absence_words_on_fit_lines_2627;
 mod fit_data_boundary;
+mod fit_notes_on_request;
 mod formula_dsl_surface;
 mod frontend_payload_parity_2470;
 mod joint_events_reload_2961;
