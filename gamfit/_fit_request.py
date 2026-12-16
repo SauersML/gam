@@ -9,7 +9,7 @@ depends on more than one option.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -147,9 +147,12 @@ def jsonable(value: Any) -> Any:
     return arr.tolist()
 
 
-def _expectile_levels(value: float | Sequence[float]) -> float | list[float]:
+def _expectile_levels(value: Any) -> float | list[float]:
     # One level, or a strictly increasing sequence fitted jointly.
-    return value if isinstance(value, (int, float)) else [float(tau) for tau in value]
+    import numpy as np
+
+    levels: float | list[float] = np.asarray(value, dtype=float).tolist()
+    return levels
 
 
 def _latent_documents(latents: Mapping[str, Any]) -> dict[str, Any]:
@@ -217,7 +220,7 @@ def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for index, penalty in enumerate(penalties):
         if isinstance(penalty, Penalty):
-            out.extend(part.to_rust_descriptor() for part in penalty.parts)
+            out.extend(part.to_rust_descriptor() for part in penalty._parts())
         elif isinstance(penalty, Mapping):
             out.append(jsonable(penalty))
         else:
@@ -229,7 +232,7 @@ def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
     return out
 
 
-_ENCODERS = {
+_ENCODERS: dict[str, Callable[[Any], Any]] = {
     "expectile_tau": _expectile_levels,
     "residual_columns": lambda names: [str(name) for name in names],
     "latents": _latent_documents,

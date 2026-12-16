@@ -37,7 +37,8 @@ class PosteriorPredictive:
     def summary(self, level: float = 0.95) -> dict[str, Any]:
         """Each row's posterior mean and credible band, named as in
         :meth:`PosteriorSamples.predict`."""
-        return _call("posterior_draw_bands", self.eta, self.mean, float(level))
+        bands: dict[str, Any] = _call("posterior_draw_bands", self.eta, self.mean, float(level))
+        return bands
 
     def __repr__(self) -> str:
         return (
@@ -187,7 +188,10 @@ class PosteriorSamples:
         schema (#2785) — the draw average is the posterior mean of the
         response — and no engine-internal ``eta`` key is exposed.
         """
-        return self._predict("posterior_predict_bands_table", new_data, float(level))
+        bands: dict[str, Any] = self._predict(
+            "posterior_predict_bands_table", new_data, float(level)
+        )
+        return bands
 
     def predict_draws(self, new_data: Any) -> PosteriorPredictive:
         return PosteriorPredictive(**self._predict("posterior_predict_table", new_data))

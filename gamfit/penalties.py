@@ -59,12 +59,13 @@ __all__ = [
 class Penalty:
     """What every penalty can do. ``p(t)`` is ``p.value(t)``."""
 
-    parts: tuple[_BlockPenalty, ...]
+    def _parts(self) -> tuple[_BlockPenalty, ...]:
+        raise NotImplementedError
 
     def __add__(self, other: Any) -> Penalty:
         if not isinstance(other, Penalty):
             return NotImplemented
-        return PenaltySum(self.parts + other.parts)
+        return PenaltySum(self._parts() + other._parts())
 
     def __radd__(self, other: Any) -> Penalty:
         # The built-in ``sum`` starts from 0.
@@ -114,7 +115,7 @@ class Penalty:
         """The latent blocks and the penalties as JSON, each part on a block of ``shape``."""
         blocks = {}
         documents = []
-        for index, part in enumerate(self.parts):
+        for index, part in enumerate(self._parts()):
             n, d = part._block(shape)
             blocks[str(index)] = {"n": n, "d": d}
             documents.append({**part.to_rust_descriptor(), "target": str(index)})
@@ -127,6 +128,9 @@ class PenaltySum(Penalty):
 
     parts: tuple[_BlockPenalty, ...]
 
+    def _parts(self) -> tuple[_BlockPenalty, ...]:
+        return self.parts
+
 
 @dataclass(frozen=True, eq=False)
 class _BlockPenalty(Penalty):
@@ -134,8 +138,7 @@ class _BlockPenalty(Penalty):
 
     target: str | None = field(default=None, kw_only=True)
 
-    @property
-    def parts(self) -> tuple[_BlockPenalty, ...]:
+    def _parts(self) -> tuple[_BlockPenalty, ...]:
         return (self,)
 
     def to_rust_descriptor(self) -> dict[str, Any]:
