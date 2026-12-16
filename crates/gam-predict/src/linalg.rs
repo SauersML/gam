@@ -212,6 +212,46 @@ impl<'a> PredictionCovarianceBackend<'a> {
         })
     }
 
+    /// The untruncated ambient covariance this backend's law is built from,
+    /// applied on its ACTIVE coordinates: `φ·H⁻¹·rhs`, plus `B·(Bᵀ·rhs)` on a
+    /// smoothing-corrected backend. No truncation and no gauge lift: this is
+    /// the block `Σ·Aᵀ` a truncation's lift is derived from.
+    pub fn apply_ambient_active(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
+        match self {
+            Self::Dense(covariance) => Err(format!(
+                "a dense {}x{} prediction covariance has no separate ambient law",
+                covariance.nrows(),
+                covariance.ncols()
+            )),
+            Self::Factorized {
+                factor,
+                dim,
+                phi_scale,
+                smoothing_factor,
+                ..
+            } => {
+                if rhs.nrows() != *dim {
+                    return Err(format!(
+                        "ambient covariance application has {} rows, expected {dim}",
+                        rhs.nrows()
+                    ));
+                }
+                let mut solved = factor.solvemulti(rhs)?;
+                if (*phi_scale - 1.0).abs() > 0.0 {
+                    solved.mapv_inplace(|v| v * *phi_scale);
+                }
+                if let Some(smoothing) = smoothing_factor {
+                    solved += &smoothing.dot(&smoothing.t().dot(rhs));
+                }
+                Ok(solved)
+            }
+            Self::Mixture { components, .. } => Err(format!(
+                "a mixture of {} truncated laws has no single ambient law",
+                components.len()
+            )),
+        }
+    }
+
     /// Carry a factorized active-coordinate precision to the saved coefficient
     /// frame through the coefficient gauge section `T` (#1561).
     pub fn with_gauge_lift(self, lift: ArrayView2<'a, f64>) -> Result<Self, String> {

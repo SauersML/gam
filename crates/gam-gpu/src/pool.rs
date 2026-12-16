@@ -22,6 +22,7 @@
 //! `ctx.bind_to_thread()` for its ordinal before issuing any CUDA work, so the
 //! thread-local current context is correct for every kernel launched on it.
 
+use super::device::GpuDeviceInfo;
 use super::device_runtime::GpuRuntime;
 
 impl GpuRuntime {
@@ -29,6 +30,19 @@ impl GpuRuntime {
     #[must_use]
     pub fn device_count(&self) -> usize {
         self.devices.len()
+    }
+
+    /// Per-device byte budget: free memory capped at half of total, matching the
+    /// primary-device budget computed in `device_runtime::probe`. Falls back to the
+    /// primary `memory_budget_bytes` when the ordinal is not in the pool so a
+    /// caller that passes a stale ordinal still gets a usable (conservative)
+    /// budget rather than zero.
+    #[must_use]
+    pub fn memory_budget_for(&self, ordinal: usize) -> usize {
+        self.devices
+            .iter()
+            .find(|device| device.ordinal == ordinal)
+            .map_or(self.memory_budget_bytes, GpuDeviceInfo::memory_budget_bytes)
     }
 }
 

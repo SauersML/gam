@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod exact_jet_objective;
 pub mod gauge;
 pub mod gaussian_reml;
+pub mod gaussian_reml_multi_penalty;
 pub mod glm_sufficient_lane;
 pub mod gpu;
 pub mod gpu_kernels;
