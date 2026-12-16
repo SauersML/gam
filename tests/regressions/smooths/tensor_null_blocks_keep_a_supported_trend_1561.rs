@@ -25,7 +25,7 @@ use gam::{
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/bench/measurements/issue_1561/poisson-tensor.csv"
+    "/tests/data/poisson_tensor_1561.csv"
 );
 
 #[test]

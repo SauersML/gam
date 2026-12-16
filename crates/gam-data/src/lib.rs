@@ -1,5 +1,5 @@
 use csv::{ReaderBuilder, StringRecord};
-use gam_spec::ErrorCategory;
+use gam_problem::ErrorCategory;
 use ndarray::{Array2, ArrayViewMut1, Axis, s};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};

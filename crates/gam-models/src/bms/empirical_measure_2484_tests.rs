@@ -393,8 +393,7 @@ fn the_total_zeta_sensitivity_matches_a_double_central_fd_of_the_objective_2484(
 #[test]
 fn the_standardization_annihilates_location_and_scale_2484() {
     // An exact structural property of `D`, and the reason the cross-row channel
-    // is smaller in the published standard error than its matrix norm suggests
-    // (measured in `scripts/probe_2484_empirical_measure_sensitivity.py`).
+    // is smaller in the published standard error than its matrix norm suggests.
     //
     // The grid is STANDARDIZED: its nodes carry weighted mean 0 and weighted sd
     // 1 by construction. So no perturbation of `ζ` can move the measure's
@@ -448,8 +447,7 @@ fn the_cross_row_channel_is_a_first_class_part_of_the_total_2484() {
     // This is a claim about the SENSITIVITY MATRIX, which is what this file can
     // see. It is deliberately NOT a claim about the published standard error:
     // three contractions (`G = S_effᵀJ`, `Vb·G`, the `V₁` congruence) sit
-    // between the two, and the sweep in
-    // `scripts/probe_2484_empirical_measure_sensitivity.py` measures the SE
+    // between the two, and a sweep over simulated fits measured the SE
     // effect at 1.2e-5 to 9.0e-3 relative, growing with the SLOPE rather
     // than with the grid size. Small enough that a direct-only implementation
     // would pass casual inspection, which is the reason to be exact rather than
