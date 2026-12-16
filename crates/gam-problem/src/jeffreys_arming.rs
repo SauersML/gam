@@ -323,16 +323,16 @@ impl CustomFamilyError {
         })
     }
 
-    /// Replace the direction of the descending ray this refusal carries with
-    /// `lift(direction)`, reading a whole-search refusal through its last
-    /// objective refusal. A refusal that carries no ray is unchanged.
+    /// Restate the descending ray this refusal carries, in both refusals of a whole
+    /// search (#2943). A refusal that carries no ray is unchanged.
     ///
-    /// The inner solve raises its ray in reduced coordinates. The fit calls this
-    /// where the refusal leaves it, with the identifiability gauge's linear
-    /// lift, so arming evidence reads the direction in raw joint order (#979).
-    pub fn map_descending_ray_direction(&mut self, lift: &dyn Fn(&[f64]) -> std::sync::Arc<[f64]>) {
-        // Both refusals a whole-search refusal carries are lifted, so they read in
-        // one coordinate order (#2943).
+    /// The inner solve states its ray in its own coordinates: reduced coefficients,
+    /// and one strength per penalty. Whoever passes the refusal on restates it in
+    /// those of the reader (#979).
+    pub fn restate_descending_ray(
+        &mut self,
+        restate: &dyn Fn(&mut crate::custom_family_error::RayRestoration),
+    ) {
         if let Self::OuterSmoothingFailed {
             last_refusal,
             search_inner_refusal,
@@ -340,7 +340,7 @@ impl CustomFamilyError {
         } = self
         {
             for refusal in [last_refusal, search_inner_refusal].into_iter().flatten() {
-                refusal.map_descending_ray_direction(lift);
+                refusal.restate_descending_ray(restate);
             }
         }
         if let Self::InnerSolveNotConverged {
@@ -353,7 +353,7 @@ impl CustomFamilyError {
             ..
         } = self
         {
-            ray.direction = lift(&ray.direction);
+            restate(ray);
         }
     }
 }
@@ -411,8 +411,7 @@ mod tests {
                 cycles: 9,
                 ray: RayRestoration {
                     block: 1,
-                    rho_first: 2,
-                    rho_count: 1,
+                    rho_indices: vec![2],
                     log_strength_ratio: 0.75,
                     likelihood_slope: -3.0,
                     penalty_slope: 1.4,
@@ -490,8 +489,7 @@ mod tests {
     fn jeffreys_arming_evidence_reads_each_certified_refusal_979() {
         let ray = RayRestoration {
             block: 1,
-            rho_first: 2,
-            rho_count: 1,
+            rho_indices: vec![2],
             log_strength_ratio: 0.75,
             likelihood_slope: -3.0,
             penalty_slope: 1.4,
@@ -617,8 +615,8 @@ mod tests {
 
         // The fit lifts the ray's direction where the refusal leaves it, through the
         // last refusal of a whole search, and a refusal without a ray is unchanged.
-        let double = |direction: &[f64]| -> std::sync::Arc<[f64]> {
-            direction.iter().map(|value| 2.0 * value).collect()
+        let double = |ray: &mut RayRestoration| {
+            ray.direction = ray.direction.iter().map(|value| 2.0 * value).collect();
         };
         let mut lifted = search(Some(joint_newton_refusal(
             JointNewtonTerminalReason::StalledOnDescendingRay {
@@ -627,8 +625,7 @@ mod tests {
                 cycles: 9,
                 ray: RayRestoration {
                     block: 1,
-                    rho_first: 2,
-                    rho_count: 1,
+                    rho_indices: vec![2],
                     log_strength_ratio: 0.75,
                     likelihood_slope: -3.0,
                     penalty_slope: 1.4,
@@ -638,7 +635,7 @@ mod tests {
             },
             false,
         )));
-        lifted.map_descending_ray_direction(&double);
+        lifted.restate_descending_ray(&double);
         assert_eq!(
             lifted.jeffreys_arming_evidence(),
             Some(JeffreysArmingEvidence::DescendingRay {
@@ -650,7 +647,7 @@ mod tests {
             })
         );
         let mut budget_only = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
-        budget_only.map_descending_ray_direction(&double);
+        budget_only.restate_descending_ray(&double);
         assert_eq!(budget_only.jeffreys_arming_evidence(), None);
 
         // Negative controls: an unfinished solve is not evidence, whichever exit

@@ -75,6 +75,21 @@ impl PenaltyLabelLayout {
         self.physical_to_outer.len()
     }
 
+    /// The outer coordinate of every strength the evaluator counts: those of the blocks, then
+    /// the joint ones. A fixed strength has none.
+    pub(crate) fn all_to_outer(&self) -> Vec<Option<usize>> {
+        let joint = self.joint_to_outer.iter().map(|&outer| Some(outer));
+        self.physical_to_outer.iter().copied().chain(joint).collect()
+    }
+
+    /// The outer coordinates that move the given strengths, each once and in order.
+    pub(crate) fn outer_coordinates(&self, strengths: &[usize]) -> Vec<usize> {
+        let to_outer = self.all_to_outer();
+        let outer: std::collections::BTreeSet<usize> =
+            strengths.iter().filter_map(|&strength| to_outer[strength]).collect();
+        outer.into_iter().collect()
+    }
+
     /// Whether an optimizer-coordinate rho must be expanded before it can be
     /// stored in a warm start consumed by the physical per-block solver.
     ///
@@ -327,6 +342,26 @@ mod tests {
         assert_eq!(layout.joint_to_outer, vec![1]);
         assert!(layout.physical_rho_requires_remap());
         assert!(!layout.supports_direct_physical_efs());
+    }
+
+    #[test]
+    fn strengths_are_named_by_the_coordinates_that_move_them() {
+        let eye = || PenaltyMatrix::Dense(Array2::<f64>::eye(2));
+        let specs = vec![one_block(
+            vec![
+                eye().with_fixed_log_lambda(2.0),
+                eye().with_precision_label("shared"),
+                eye().with_precision_label("shared"),
+            ],
+            vec![2.0, -1.0, -1.0],
+        )];
+        let layout =
+            penalty_label_layout_with_joint(&specs, vec![3], vec![joint_penalty("own", -2.0)])
+                .expect("a fixed, two tied and one joint strength");
+        assert_eq!(layout.all_to_outer(), vec![None, Some(0), Some(0), Some(1)]);
+        assert_eq!(layout.outer_coordinates(&[0, 1, 2]), vec![0]);
+        assert_eq!(layout.outer_coordinates(&[3]), vec![1]);
+        assert!(layout.outer_coordinates(&[0]).is_empty());
     }
 
     #[test]

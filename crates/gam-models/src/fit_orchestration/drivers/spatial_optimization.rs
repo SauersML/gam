@@ -5403,8 +5403,7 @@ mod exact_joint_refusal_3467_tests {
                     cycles: 44,
                     ray: RayRestoration {
                         block: 0,
-                        rho_first: 0,
-                        rho_count: 1,
+                        rho_indices: vec![0],
                         log_strength_ratio: 4.3551,
                         likelihood_slope: -3.643e-2,
                         penalty_slope: 4.677e-4,
@@ -5437,7 +5436,7 @@ mod exact_joint_refusal_3467_tests {
         let Some(DescendingRayExit::Closable(ray)) = solver.descending_ray_exit() else {
             panic!("the startup ray restoration must read the closable ray, got {error:?}");
         };
-        assert_eq!((ray.block, ray.rho_first, ray.rho_count), (0, 0, 1));
+        assert_eq!((ray.block, ray.rho_indices.as_slice()), (0, &[0][..]));
         assert_eq!(ray.log_strength_ratio, 4.3551);
     }
 

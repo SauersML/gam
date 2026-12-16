@@ -204,8 +204,7 @@ fn descending_ray_reading(
             let (first, last) = ranges[block];
             DescendingRayReading::Closable(gam_problem::RayRestoration {
                 block,
-                rho_first,
-                rho_count,
+                rho_indices: (rho_first..rho_first + rho_count).collect(),
                 log_strength_ratio: (-objective_slope / slope).ln_1p(),
                 likelihood_slope,
                 penalty_slope: slope,
@@ -272,7 +271,7 @@ mod descending_ray_reading_4592_tests {
         let DescendingRayReading::Closable(ray) = read(1.0e-3, 0.1, 1.0e-2) else {
             panic!("the time block's penalty closes the coupled ray");
         };
-        assert_eq!((ray.block, ray.rho_first, ray.rho_count), (0, 0, 1));
+        assert_eq!((ray.block, ray.rho_indices), (0, vec![0]));
         assert!((ray.likelihood_slope - (-0.0195)).abs() <= 1e-15);
         assert!((ray.penalty_slope - 1.0e-3).abs() <= 1e-15);
         assert!((ray.log_strength_ratio - 19.5_f64.ln()).abs() <= 1e-12);
@@ -351,7 +350,7 @@ mod descending_ray_reading_4592_tests {
         else {
             panic!("both penalties rise along this step");
         };
-        assert_eq!((ray.block, ray.rho_first, ray.rho_count), (0, 1, 1));
+        assert_eq!((ray.block, ray.rho_indices), (0, vec![1]));
         assert!((ray.penalty_slope - 0.15).abs() <= 1e-14);
         assert!((ray.log_strength_ratio - (1.0_f64 + 0.8 / 0.15).ln()).abs() <= 1e-12);
 

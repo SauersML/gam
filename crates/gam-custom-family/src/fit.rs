@@ -647,8 +647,8 @@ fn refusal_in_raw_frame(
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
     mut refusal: CustomFamilyError,
 ) -> CustomFamilyError {
-    refusal.map_descending_ray_direction(&|reduced| {
-        lift_direction_to_raw(&canonical.gauge, reduced)
+    refusal.restate_descending_ray(&|ray| {
+        ray.direction = lift_direction_to_raw(&canonical.gauge, &ray.direction);
     });
     refusal
 }
