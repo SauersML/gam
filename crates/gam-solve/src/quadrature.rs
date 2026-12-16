@@ -677,7 +677,7 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
 ///
 /// For `s ≤ √ε` the leading chaos term alone is exact to `O(s²) ≤ ε`
 /// relative: `Var = (s·σ'(μ))²`.
-pub fn logit_posterior_variance(mu: f64, sigma: f64) -> Result<f64, EstimationError> {
+fn logit_posterior_variance(mu: f64, sigma: f64) -> Result<f64, EstimationError> {
     if !(mu.is_finite() && sigma.is_finite() && sigma >= 0.0) {
         crate::bail_invalid_estim!(
             "logit posterior variance requires finite mu and finite non-negative sigma"
