@@ -104,5 +104,4 @@ def test_native_ctn_chain_save_load_and_batches(tmp_path):
                                probabilities[[3]], rtol=1e-8, atol=1e-10)
     for state in (model.dumps(), restored.dumps()):
         saved = json.loads(state)["model"]
-        assert saved.get("latent_z_rank_int_calibration") is None
         assert saved.get("latent_z_conditional_calibration") is None

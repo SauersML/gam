@@ -43,7 +43,7 @@ def compare_models(
       common parametric part); across different fixed effects the REML
       likelihoods are of different transformed data and are not comparable.
 
-    A fit with no corrected AIC (for example a spline-scan fit) is refused
+    A fit with no corrected AIC (for example a location-scale fit) is refused
     with the reason its summary records.
     """
     for fit in fits:

@@ -97,26 +97,6 @@ fn raised_fit_failure(category: FailureCategory, reason: impl Into<String>) -> W
     WorkflowError::Fit(FitFailure::raised(category, reason))
 }
 
-/// An exact smoothing-spline scan refusal, under its category.
-fn spline_scan_failure(error: gam_solve::spline_scan::SplineScoreProofError) -> WorkflowError {
-    use gam_solve::spline_scan::SplineScoreProofError as E;
-    let category = match &error {
-        E::InnovationContainsZero { .. }
-        | E::NonPositiveInnovation { .. }
-        | E::NonPositiveProfileResidual { .. }
-        | E::InvalidArithmetic { .. }
-        | E::AccumulatorDiverged { .. } => FailureCategory::Numerical,
-        E::InvalidInput(_) => FailureCategory::Input,
-        E::MissingEndpointCertificate { .. }
-        | E::GlobalValueOrderingUnresolved { .. }
-        | E::OptimumKktUncertified { .. }
-        | E::Search(_) => FailureCategory::Convergence,
-        // Prose from several kinds of computation.
-        E::Computation(_) => FailureCategory::Unclassified,
-    };
-    raised_fit_failure(category, error.to_string())
-}
-
 /// A residual-cascade proof or convergence refusal, under its category.
 fn residual_cascade_failure(
     error: gam_solve::residual_cascade::ResidualCascadeError,
@@ -3273,15 +3253,6 @@ fn fit_materialized_once_with_notes(
         }),
         _ => None,
     };
-    // Exact O(n) spline-scan fast path (#1030): when the materialized request
-    // is the single 1-D Gaussian-identity penalized-smooth shape the
-    // state-space scan solves exactly, route through it and return the
-    // scan-bearing model directly — the same penalized posterior at O(n) per
-    // λ-trial instead of the dense design/Gram route. Detection is structural
-    // and conservative (see `spline_scan_fast_path`); every other shape falls
-    // through to the dense `fit_model` path unchanged. Mirrors the CLI
-    // (main.rs run_fit) and FFI consumers, which build the persistence payload
-    // from this same `SplineScanFit`.
     let mut realized_design = None;
     if let FitRequest::Standard(request) = &mat.request {
         // Route selection comes before the exact Gaussian boundary. The
@@ -3305,23 +3276,9 @@ fn fit_materialized_once_with_notes(
                 GaussianStandardRoute::Iterative(design) => realized_design = design,
             }
         }
-        if let Some(inputs) = spline_scan_fast_path(request) {
-            let scan = gam_solve::spline_scan::fit_spline_scan(
-                &inputs.x,
-                &inputs.y,
-                &inputs.w,
-                inputs.order,
-            )
-            .map_err(spline_scan_failure)?;
-            return Ok(FormulaFitResult {
-                result: FitResult::SplineScan(scan),
-                inference_notes,
-                unidentified_scalar_terms,
-            });
-        }
         // O(n log n) multiresolution residual-cascade fast path (#1032): a
         // scattered low-d Gaussian-identity Duchon/Matérn smooth past the
-        // dense-kernel cliff. UNLIKE the scan, the cascade is a DIFFERENT
+        // dense-kernel cliff. The cascade is a DIFFERENT
         // posterior from the dense radial term, so it only ever fires as an
         // explicit alternative estimator on the exact structural signature
         // (`residual_cascade_fast_path`). Once that explicit structural route
@@ -4227,177 +4184,6 @@ fn publish_expectile_sandwich_covariance(
     fit.add_coefficient_covariance_correction(&correction)
         .map_err(|error| invariant(error.to_string()))
 }
-/// Detection seam for the exact O(n) cubic-smoothing-spline fast path.
-///
-/// This is the EARLIEST point in the standard workflow where a materialized
-/// fit request carries everything needed to prove the model is exactly the
-/// problem the scan solves: a Gaussian likelihood with identity link over
-/// `intercept + one 1-D cubic-class penalized smooth` — i.e. the penalized
-/// least-squares problem `min Σ w_i (y_i − f(x_i))² + λ∫f″²` with an
-/// unpenalized `{1, x}` null space. The Kalman/RTS scan computes that
-/// posterior (mean, pointwise variance, exact diffuse REML for λ) in O(n) per
-/// λ-trial instead of the dense design/Gram O(n·k²) + O(k³) route.
-///
-/// Returns `Some` only when ALL of the following hold; everything else falls
-/// through to the dense path:
-/// - family is Gaussian + identity link;
-/// - no link wiggle, no coefficient groups, no penalty
-///   hyperpriors, no linear/box constraints, no Firth, no externally
-///   injected null-space dims;
-/// - the term collection is exactly one smooth term — no linear terms, no
-///   random effects, no by-variables / factor interactions;
-/// - that smooth is a plain 1-D B-spline whose penalty order is compatible
-///   with the exact scan and whose null space is unshrunk
-///   (`double_penalty=false`). `double_penalty` (mgcv `select = TRUE`) on a free
-///   B-spline emits a second REML coordinate — the Marra & Wood (2011) null-space
-///   shrinkage block — that the scan cannot represent (its polynomial null space
-///   is an improper diffuse prior it can never shrink); routing such a fit
-///   through the scan would silently drop that penalty and select λ from the
-///   bending penalty alone, which is exactly the EDF inflation #1266 reports.
-///   Those fits fall through to the dense two-rho path, which owns both penalties
-///   jointly. Natural cubic regression (`bs="cr"`) terms also fall
-///   through: their knot-value parameterization is a finite-rank regression
-///   spline, not the scan's full smoothing-spline state-space posterior;
-/// - the offset is identically zero and every weight is finite and positive;
-/// - at least `order + 1` distinct finite abscissae (the scan's `order`
-///   diffuse innovations plus one proper innovation to profile σ²).
-///
-/// λ-mapping note: the scan's penalty is exactly `λ∫f″²` (state-space
-/// `q = 1/λ` at unit σ²). The dense 1-D B-spline path penalizes the same
-/// cubic class through a reduced-rank discrete-difference Gram whose
-/// normalization differs by a basis-dependent constant, so a λ selected by
-/// one parameterization does not transfer numerically to the other. The scan
-/// therefore always re-selects λ by its own exact diffuse REML criterion
-/// (the optimizer of the same restricted likelihood, expressed in the scan's
-/// parameterization); user-pinned smoothing parameters are not representable
-/// at this seam (the formula DSL exposes none for this term class), so no
-/// pinned-λ mapping arises.
-///
-/// Only two identifiability policies are eligible: `none` and sum-to-zero
-/// centring. Each removes at most the constant, and the intercept puts it
-/// back, so the model spans the same `{1, x, …} ⊕ wiggle` the scan solves.
-/// Linear-trend removal (`identifiability="linear"`) takes the `x` direction
-/// out of the model. Design-column orthogonality and a frozen transform can
-/// impose any constraint. The scan honours none of these, so they fall through
-/// to the dense path (#3870).
-pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineScanInputs> {
-    if !request.family.is_gaussian_identity() {
-        return None;
-    }
-    if request.wiggle.is_some()
-        || !request.coefficient_groups.is_empty()
-        || !request.penalty_block_gamma_priors.is_empty()
-    {
-        return None;
-    }
-    let options = &request.options;
-    if options.latent_cloglog.is_some()
-        || options.mixture_link.is_some()
-        || options.sas_link.is_some()
-        || options.linear_constraints.is_some()
-        || options.firth_bias_reduction
-        || !options.nullspace_dims.is_empty()
-    {
-        return None;
-    }
-    let spec = &request.spec;
-    if !spec.linear_terms.is_empty()
-        || !spec.random_effect_terms.is_empty()
-        || spec.smooth_terms.len() != 1
-    {
-        return None;
-    }
-    let term = &spec.smooth_terms[0];
-    if !term.shape.is_none() || term.joint_null_rotation.is_some() {
-        return None;
-    }
-    let gam_terms::smooth::SmoothBasisSpec::BSpline1D {
-        feature_col,
-        spec: bspec,
-    } = &term.basis
-    else {
-        return None;
-    };
-    // Smoothing-spline order m = penalty_order ∈ {1, 2, 3}. The exact scan
-    // integrates the order-m integrated-Wiener prior whose natural spline has
-    // degree 2m−1 (m=1 → linear, m=2 → cubic, m=3 → quintic), so require that
-    // degree to match user intent. The de Jong exact diffuse leading-block
-    // smoother (#1044) handles the m−1 partially-diffuse leading nodes for all
-    // m ≤ MAX_ORDER; m > MAX_ORDER falls through to the dense path.
-    let order = bspec.penalty_order;
-    // Double-penalty (mgcv `select = TRUE`) is NOT representable by the scan and
-    // must fall through to the dense two-rho path (#1266). On a free B-spline the
-    // double penalty emits a *second* REML coordinate — the Marra & Wood (2011)
-    // null-space shrinkage block, in its function-space form `G Z (ZᵀGZ)⁻¹ ZᵀG`
-    // with `G` the basis Gram (see `bspline_penalty_candidates`) —
-    // whose entire purpose is to let REML shrink the unpenalized `{1, x, …}`
-    // polynomial null space toward `EDF → 0` for an unsupported term. The scan,
-    // by construction, carries that null space as an *improper diffuse* prior it
-    // can never shrink (its EDF floor is the null-space dimension `order`), so
-    // routing a `double_penalty` fit through it silently DROPS the second penalty
-    // and selects λ from the single bending penalty alone. The scan's own exact
-    // diffuse REML then genuinely prefers a mildly wiggly fit at finite λ for
-    // some noise realizations (an interior REML optimum, EDF ≈ 3–4), which is the
-    // EDF inflation #1266 reports. The dense path owns both penalties jointly and
-    // its outer REML, seeded into the over-smoothing basin, drives the null space
-    // out (EDF → null-space dim) when the data are truly polynomial. Excluding
-    // `double_penalty` here keeps such a fit on the dense path; single-penalty
-    // and boundary-conditioned single-penalty B-splines keep the exact O(n) scan.
-    if !(1..=3).contains(&order)
-        || bspec.degree != 2 * order - 1
-        || bspec.double_penalty
-        || !matches!(
-            bspec.identifiability,
-            gam_terms::basis::BSplineIdentifiability::None
-                | gam_terms::basis::BSplineIdentifiability::WeightedSumToZero { .. }
-        )
-        || !bspec.boundary_conditions.is_free()
-        || !matches!(bspec.boundary, gam_terms::basis::OneDimensionalBoundary::Open)
-        || matches!(
-            bspec.knotspec,
-            gam_terms::basis::BSplineKnotSpec::PeriodicUniform { .. }
-        )
-        // `bs="cr"` materialises a `NaturalCubicRegression` value-knot
-        // spec: a Lancaster–Salkauskas cubic-regression basis whose columns
-        // index `f(x*_i)` at `k` quantile knots — a genuinely DIFFERENT finite
-        // basis (and hence a different penalized posterior) from the free
-        // integrated-Wiener natural spline the exact scan solves on the raw data
-        // points. The scan builds its own knots from `x` and ignores this spec,
-        // so routing a cr fit through it would silently solve the wrong model and
-        // (per #1844) return a non-`Standard` `SplineScan` result the predict-time
-        // design replay cannot reconstruct. Keep cr/cs on the dense path.
-        || matches!(
-            bspec.knotspec,
-            gam_terms::basis::BSplineKnotSpec::NaturalCubicRegression { .. }
-        )
-    {
-        return None;
-    }
-    if request.offset.iter().any(|&v| v != 0.0) {
-        return None;
-    }
-    if request.weights.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-        return None;
-    }
-    if *feature_col >= request.data.ncols() || request.y.len() != request.data.nrows() {
-        return None;
-    }
-    let x: Vec<f64> = request.data.column(*feature_col).iter().copied().collect();
-    let y: Vec<f64> = request.y.iter().copied().collect();
-    let w: Vec<f64> = request.weights.iter().copied().collect();
-    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    // The diffuse polynomial null space consumes `order` innovations; the scan
-    // needs at least one proper innovation beyond them to profile σ².
-    let mut sorted = x.clone();
-    sorted.sort_by(f64::total_cmp);
-    sorted.dedup();
-    if sorted.len() < order + 1 {
-        return None;
-    }
-    Some(SplineScanInputs { x, y, w, order })
-}
 
 /// Derived dense-kernel cliff: the cascade auto-route fires once the dense
 /// radial design the smooth would otherwise build no longer fits the basis
@@ -4587,12 +4373,10 @@ pub fn residual_cascade_structural_signature(
 /// Detection seam for the O(n log n) multiresolution residual-cascade fast path
 /// (issue #1032).
 ///
-/// This mirrors [`spline_scan_fast_path`] in shape but carries one CRITICAL
-/// difference dictated by the issue: the cascade is **not** the same posterior
+/// The cascade is **not** the same posterior
 /// as the Duchon/Matérn term it stands in for (a different finite basis — the
-/// multilevel Wendland frame, not the reduced-rank radial kernel). So unlike
-/// the 1-D scan, which silently swaps an identical posterior, this path must
-/// only fire as an explicit alternative estimator on the structural signature
+/// multilevel Wendland frame, not the reduced-rank radial kernel). So this path
+/// must only fire as an explicit alternative estimator on the structural signature
 /// the issue names, never as a transparent replacement. It returns `Some` only
 /// when the request carries the structural signature
 /// ([`residual_cascade_structural_signature`]) AND `n` is past the derived
@@ -4690,6 +4474,11 @@ fn materialize_impl<'a>(
         .resolve()
         .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     let config = &config;
+    if config.gpu_policy == gam_gpu::GpuPolicy::Required {
+        gam_gpu::device_runtime::GpuRuntime::require().map_err(|error| {
+            WorkflowError::InvalidConfig { reason: error.to_string() }
+        })?;
+    }
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
     check_smooths(&parsed, config)?;
@@ -5083,43 +4872,6 @@ pub fn fit_residual_cascade_from_formula(
     })
     .map(Some)
     .map_err(residual_cascade_failure)
-}
-
-/// Formula-level direct entry for the exact O(n) smoothing-spline scan.
-///
-/// Materializes the formula exactly like [`fit_from_formula`], then runs the
-/// [`spline_scan_fast_path`] detection on the resulting standard request.
-/// This public entry point is for library callers that specifically need the
-/// specialized [`gam_solve::spline_scan::SplineScanFit`] rather than the
-/// [`FitResult::SplineScan`] sum-type returned by the canonical workflow. When
-/// detection fires the fit is routed through
-/// [`gam_solve::spline_scan::fit_spline_scan`] — the exact diffuse
-/// REML Kalman/RTS scan — and the full in-memory posterior
-/// ([`gam_solve::spline_scan::SplineScanFit`]: knots, smoothed
-/// states, pointwise variances, lag-one gains, σ², log λ, exact EDF, and an
-/// exact `predict`) is returned. `Ok(None)` means the model is not the
-/// scan-eligible shape; the direct caller then chooses another estimator.
-/// Persistence-bearing workflows do not call this probe: [`fit_from_formula`]
-/// returns [`FitResult::SplineScan`], and the shared
-/// [`crate::inference::model_payload_builders::assemble_spline_scan_payload`]
-/// authority writes the exact scan state for both CLI and FFI consumers.
-pub fn fit_spline_scan_from_formula(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<Option<gam_solve::spline_scan::SplineScanFit>, WorkflowError> {
-    let mat = materialize(formula, data, config)?;
-    let FitRequest::Standard(request) = mat.request else {
-        return Ok(None);
-    };
-    let Some(inputs) = spline_scan_fast_path(&request) else {
-        return Ok(None);
-    };
-    gam_runtime::parallel::install(|| {
-        gam_solve::spline_scan::fit_spline_scan(&inputs.x, &inputs.y, &inputs.w, inputs.order)
-    })
-    .map(Some)
-    .map_err(spline_scan_failure)
 }
 
 #[cfg(test)]
@@ -5573,53 +5325,26 @@ mod residual_cascade_geometry_tests {
 }
 
 #[cfg(test)]
-mod spline_scan_identifiability_routing_tests {
+mod required_device_tests {
     use super::*;
     use csv::StringRecord;
     use gam_data::encode_recordswith_inferred_schema;
 
-    fn trend_data() -> Dataset {
-        let headers: Vec<String> = ["x", "y"].iter().map(|h| h.to_string()).collect();
+    /// `gpu="required"` on a host without a device is refused before anything is
+    /// fitted, on every route.
+    #[test]
+    fn a_required_device_that_is_absent_refuses_the_fit() {
+        use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
+        let headers = ["x", "y"].map(String::from).to_vec();
         let rows = (0..60)
-            .map(|i| {
-                let x = i as f64 / 59.0;
-                let y = 2.0 * x + 0.3 * (7.0 * x).sin() + 0.05 * ((i * 37 % 11) as f64 - 5.0);
-                StringRecord::from(vec![x.to_string(), y.to_string()])
-            })
+            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
             .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode")
-    }
-
-    fn routes_to_scan(identifiability: &str) -> bool {
-        let data = trend_data();
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        let formula = format!(
-            "y ~ s(x, bs=\"ps\", degree=3, penalty_order=2, double_penalty=False{identifiability})"
-        );
-        match materialize(&formula, &data, &config)
-            .expect("materialize")
-            .request
-        {
-            FitRequest::Standard(request) => spline_scan_fast_path(&request).is_some(),
-            _ => panic!("a Gaussian s(x) formula materializes a standard request"),
+        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
+            let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
+            let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");
+            assert!(matches!(refusal, WorkflowError::InvalidConfig { .. }), "{refusal}");
+            assert_eq!(gam_gpu::global_policy(), GpuPolicy::Auto);
         }
-    }
-
-    /// Sum-to-zero centring spans `{1, x} ⊕ wiggle` with the intercept, which
-    /// is exactly the scan's model.
-    #[test]
-    fn centred_smooths_keep_the_scan() {
-        assert!(routes_to_scan(""));
-        assert!(routes_to_scan(", identifiability=\"sum_tozero\""));
-    }
-
-    /// `identifiability="linear"` removes the `x` direction, which the scan's
-    /// unpenalized null space would fit back in (#3870).
-    #[test]
-    fn linear_trend_removal_falls_through_to_the_dense_path() {
-        assert!(!routes_to_scan(", identifiability=\"linear\""));
     }
 }

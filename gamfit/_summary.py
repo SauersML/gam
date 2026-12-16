@@ -194,7 +194,7 @@ class Summary:
         smooth's covariates which its realized basis cannot represent. See
         :meth:`gamfit.Model.basis_check` for the construction and its limits.
         Empty when the fit recorded none.
-    convergence : dict or None
+    convergence : dict
         How the optimization that produced this fit terminated, read from the
         certificate the fit carries rather than recomputed.
 

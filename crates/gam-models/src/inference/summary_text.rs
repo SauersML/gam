@@ -36,10 +36,7 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
     line("Link function", summary.link.clone());
     line("Formula", summary.formula.clone());
     line("Model class", summary.model_class.clone());
-    // The spline scan certifies no optimizer and so names no estimator.
-    if let Some(convergence) = &summary.convergence {
-        line("Estimator", convergence.estimator.text.clone());
-    }
+    line("Estimator", summary.convergence.estimator.text.clone());
     line("n", summary.n_obs.to_string());
 
     let mut tables = String::new();
@@ -111,13 +108,7 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
     if let Some(source) = summary.coefficient_se_source.as_deref() {
         line("Coefficient covariance", source.to_string());
     }
-    line(
-        "Convergence",
-        summary.convergence.as_ref().map_or_else(
-            || "not applicable (this route solves no optimizer whose termination is certified)".to_string(),
-            convergence_text,
-        ),
-    );
+    line("Convergence", convergence_text(&summary.convergence));
     if !summary.notes.is_empty() {
         out.push_str("\n  Notes:");
         for note in &summary.notes {
@@ -449,7 +440,7 @@ mod tests {
             covariance_kind: None,
             covariance: None,
             coefficient_se_source: Some("smoothing-corrected".to_string()),
-            convergence: Some(SummaryConvergence {
+            convergence: SummaryConvergence {
                 certified: true,
                 inner_status: "Converged".to_string(),
                 outer_iterations: 7,
@@ -469,7 +460,7 @@ mod tests {
                     reason: None,
                     text: "penalized likelihood".to_string(),
                 },
-            }),
+            },
             notes: Vec::new(),
         }
     }

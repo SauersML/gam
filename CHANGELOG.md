@@ -1,5 +1,33 @@
 ## Unreleased
 
+- **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
+  one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
+  and Poisson fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000 rows,
+  none of the 490 inner solves had a dense design. A Gaussian fit had no such condition. On a machine
+  with a GPU it took its coefficients from one factorization on the device and skipped the CPU's
+  solve with all that it checks and corrects, so the two kinds of machine could give different
+  answers. That comes from reading the code; it was not run on a GPU. Single dense products and
+  factorizations still go to the device when that is faster. `gam_solve::gpu`,
+  `gpu_kernels::pirls_row` and `gam_gpu::cuda_selected` are gone from the Rust crates.
+
+- **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
+  for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
+  word. Fits that run at the same time in one process still share the setting of the latest.
+
+- **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
+  to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
+
+- **`s(x, double_penalty=False)` with a Gaussian response is fitted like every other smooth**
+  (gam#2627). It used to go to a separate exact spline scan with a knot at every row, at every size.
+  The scan was slow (a median of 24 s at 200 rows), ignored `k=`, `knots=` and `domain=`, and was
+  less accurate: at 10,000 rows with noise its squared error on a curve of five periods was 1.6 to
+  2.2 times that of the ordinary fit. Such fits now also have coefficients, `design_matrix()`,
+  `smooth_significance()` and a corrected AIC. Very wiggly curves in very large data lose accuracy
+  for now: with 25 periods in a million rows (one data set) the ordinary basis stops at 102 columns,
+  and its squared error is 2.4 times the scan's. A model saved from a scan must be refitted.
+  `gam_solve::spline_scan`,
+  `FitResult::SplineScan` and `fit_spline_scan_from_formula` are gone from the Rust crates.
+
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
   time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
@@ -441,6 +469,28 @@
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **Every saved model keeps the weight column of its fit.** Only standard models and spline scans
+  did. A weighted survival, location-scale, marginal-slope, transformation-normal or residual-cascade
+  model was read back as unweighted, so its observation bands, leave-one-out diagnostics and
+  generated data treated every row as having weight one. `gam generate` now reads that column;
+  before, it failed for every weighted model.
+
+- **A transformation-normal fit no longer depends on the unit of the response.** The slope of the
+  transformation had a floor of 1e-8 per unit of the response, the knots reached at least 1e-3 units
+  past the data, and a response with a span below 1e-8 got knots on [-3, 3]. All three are now
+  relative to the span of the response. With a standard deviation of 1e9 the floor had dominated
+  the fit.
+- **Transformation-normal observation intervals no longer end at a level.** They were read from a
+  closed form of the predictive distribution that treats the slope of the transformation as
+  Gaussian. Where that slope is uncertain it reaches no level past a limit, or does not increase,
+  and the prediction was refused. The limits now use the expansion the posterior mean uses, which
+  agrees with the closed form to the order of the Laplace approximation. Where the slope is
+  uncertain, intervals that existed before are slightly narrower. A row is still refused when its
+  quantiles do not increase, which takes a covariate far outside the data.
+
+- **Saved models have to be fitted again** (format 43). The format states each fact once, and a
+  document with a field the reader does not know is refused.
 
 - **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
   800 rows could end after 200 iterations without its certificate. When the signs of the residuals

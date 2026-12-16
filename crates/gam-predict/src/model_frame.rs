@@ -274,7 +274,7 @@ pub fn affine_design_for_model_frame(
 mod tests {
     use super::*;
     use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
-    use gam_models::inference::model::{FittedFamily, FittedModelPayload, ModelKind};
+    use gam_models::inference::model::{FittedFamily, FittedModelPayload};
     use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
     use ndarray::array;
 
@@ -292,7 +292,6 @@ mod tests {
     fn a_prediction_reads_the_weight_and_not_the_response() {
         let mut payload = FittedModelPayload::new(
             "y ~ x".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::new(
                     ResponseFamily::Gaussian,

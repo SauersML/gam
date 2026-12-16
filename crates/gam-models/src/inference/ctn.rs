@@ -160,7 +160,7 @@ pub(crate) fn latent_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f
         return scores_from_schema(&transform, data, columns,
                                   model.require_data_schema().map_err(|error| error.to_string())?);
     }
-    let name = model.z_column.as_ref().ok_or("marginal-slope model lacks score column")?;
+    let name = model.z_column().ok_or("marginal-slope model lacks score column")?;
     Ok(data.column(*columns.get(name).ok_or_else(|| format!("missing score column '{name}'"))?).to_owned())
 }
 

@@ -7,9 +7,7 @@
 //! tables of the summary: the covariates of a survival model follow its time basis.
 
 use super::model::FittedModel;
-use super::saved_summary::{
-    scan_introspection, scan_smooth_label, summary_predictor_blocks, summary_training_ranges,
-};
+use super::saved_summary::{summary_predictor_blocks, summary_training_ranges};
 use crate::survival::predict::saved_fit_result;
 use gam_data::DataSchema;
 use gam_solve::estimate::{FittedBlock, UnifiedFitResult};
@@ -37,21 +35,8 @@ pub struct CoefficientLayout {
     pub names: Vec<String>,
 }
 
-/// The coefficient layout of a saved model. A spline scan (#1046) has one smooth, whose
-/// coefficients are its values at the knots.
+/// The coefficient layout of a saved model.
 pub fn coefficient_layout(model: &FittedModel) -> Result<CoefficientLayout, String> {
-    if let Some(scan) = scan_introspection(model)? {
-        let name = scan_smooth_label(&scan);
-        return Ok(CoefficientLayout {
-            names: numbered(&name, scan.n_knots),
-            term_blocks: vec![TermBlock {
-                name,
-                kind: "smooth",
-                columns: 0..scan.n_knots,
-                predictor: None,
-            }],
-        });
-    }
     layout_in_fit(model, saved_fit_result(model)?)
 }
 

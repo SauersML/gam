@@ -767,8 +767,8 @@ jobs:
             # `RemlOptimizationFailed|REML smoothing optimization` alternatives
             # do not cover it: this refusal is raised by the term/solve layer
             # (`gam-terms/src/structure/anova_atom.rs`, `grid_spline_2d.rs`,
-            # `gam-solve/src/spline_scan.rs`, `residual_cascade.rs`,
-            # `gam-sae/src/identifiability.rs`) with its own wording. All five
+            # `gam-solve/src/residual_cascade.rs`,
+            # `gam-sae/src/identifiability.rs`) with its own wording. All
             # sites share the literal phrase `REML optimum is value-resolved`,
             # which is gam's own prose and cannot be produced by a test
             # describing its reference tool, so that phrase is the key.

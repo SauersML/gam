@@ -9,7 +9,7 @@
 
 use super::loop_driver::max_symmetric_asymmetry;
 use super::{
-    PirlsPenalty, PirlsWorkspace, StablePLSResult, WorkingReparamTransform,
+    PirlsPenalty, StablePLSResult, WorkingReparamTransform,
     calculate_edf_from_factor, calculate_edf_from_sparse_factor,
     certify_sparse_penalized_hessian, solve_sparse_spd, sparse_penalized_hessian,
 };
@@ -219,7 +219,6 @@ pub(super) fn solve_penalized_least_squares_implicit(
     weights: ArrayView1<f64>,
     offset: ArrayView1<f64>,
     penalty: &PirlsPenalty,
-    workspace: &mut PirlsWorkspace,
     gaussian_fixed_cache: Option<&GaussianFixedCache>,
 ) -> Result<StablePLSResult, EstimationError> {
     let p_dim = penalty.dim();
@@ -253,14 +252,13 @@ pub(super) fn solve_penalized_least_squares_implicit(
         && !rows_stale_without_sparse_gram
         && let Some(x_sparse) = x_original.as_sparse()
     {
-        let PirlsPenalty::Dense { s_transformed, .. } = penalty;
         // 1. H = X'diag(w)X + S_λ, with no stabilization ridge (#2901 V22). The
         //    product is the cached one for a Gaussian-identity fit, whose weights
         //    never move, and the factor of the SPD check serves the solve.
         let (h_sparse, factor) = certify_sparse_penalized_hessian(sparse_penalized_hessian(
             x_sparse,
             &weights.to_owned(),
-            &dense_to_sparse_symmetric_upper(s_transformed),
+            &dense_to_sparse_symmetric_upper(&penalty.gram),
             gaussian_fixed_cache.and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
         )?)?;
 
@@ -303,11 +301,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
         }
         cache.xtwx_orig.clone()
     } else {
-        super::gam_working_model::GamWorkingModel::compute_xtwx_blas(
-            workspace,
-            x_original,
-            &weights.to_owned(),
-        )?
+        super::gam_working_model::GamWorkingModel::compute_xtwx_blas(x_original, &weights.to_owned())?
     };
     let mut penalized_hessian = match transform {
         Some(transform) => transform.conjugate_matrix(&xtwx_orig),
@@ -457,13 +451,8 @@ fn minimum_norm_pls_solve(
         rank += 1;
         let v = eigenvectors.column(k);
         beta.scaled_add(v.dot(rhs) / lambda, &v);
-        let penalty_energy = match penalty {
-            PirlsPenalty::Dense { e_transformed, .. } => {
-                let root_v = e_transformed.dot(&v);
-                root_v.dot(&root_v)
-            }
-        };
-        penalty_trace += penalty_energy / lambda;
+        let root_v = penalty.root.dot(&v);
+        penalty_trace += root_v.dot(&root_v) / lambda;
     }
     if !array_is_finite(&beta) || !penalty_trace.is_finite() {
         return Err(EstimationError::LinearSystemSolveFailed(
@@ -500,14 +489,14 @@ mod tests {
             }
         }
         let root = 18.0_f64.exp();
-        let e_transformed = Array2::from_shape_fn((p - 2, p), |(row, col)| match col.wrapping_sub(row) {
+        let penalty_root = Array2::from_shape_fn((p - 2, p), |(row, col)| match col.wrapping_sub(row) {
             0 | 2 => root,
             1 => -2.0 * root,
             _ => 0.0,
         });
-        let penalty = PirlsPenalty::Dense {
-            s_transformed: e_transformed.t().dot(&e_transformed),
-            e_transformed,
+        let penalty = PirlsPenalty {
+            gram: penalty_root.t().dot(&penalty_root),
+            root: penalty_root,
         };
         let lines = Array2::from_shape_fn((p, 2), |(j, k)| (j as f64).powi(k as i32));
         let seen = x.dot(&lines);
@@ -527,7 +516,6 @@ mod tests {
                 Array1::ones(n).view(),
                 Array1::zeros(n).view(),
                 &penalty,
-                &mut PirlsWorkspace::default(),
                 None,
             )
             .expect("the penalized solve");

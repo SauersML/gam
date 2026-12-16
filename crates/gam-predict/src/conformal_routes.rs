@@ -128,18 +128,6 @@ pub fn full_conformal_prediction_columns(
             "conformal_level must be in (0, 1), got {conformal_level}"
         )));
     }
-    if model
-        .saved_spline_scan()
-        .map_err(|err| err.to_string())?
-        .is_some()
-    {
-        return Err(FullConformalError::Unsupported(
-            "exact full-conformal intervals require a penalised-spline (B-spline) model; \
-             this model was fit by the exact O(n) state-space scan. Refit with \
-             double_penalty=true to obtain the standard model that carries the frozen penalty."
-                .to_string(),
-        ));
-    }
     if let Some(weight_column) = model.weight_column.as_ref() {
         return Err(FullConformalError::PriorWeights {
             weight_column: weight_column.clone(),
@@ -259,7 +247,7 @@ pub fn full_conformal_prediction_columns(
                 y_labeled,
                 offset_labeled,
                 penalty.s_lambda().clone(),
-                penalty.penalty_count(),
+                Some(penalty.penalty_count()),
                 fit.beta.clone(),
             )?
             .with_components(penalty.components().to_vec())?;
@@ -358,19 +346,6 @@ pub fn split_conformal_prediction_columns(
     if !(conformal_level.is_finite() && conformal_level > 0.0 && conformal_level < 1.0) {
         return Err(format!(
             "conformal_level must be in (0, 1), got {conformal_level}"
-        ));
-    }
-    // Split-conformal calibration is built on the dense predictor + fit_result,
-    // neither of which a scan-routed model carries. Point and posterior-interval
-    // prediction (the scan-aware predict path) work for these models, so direct
-    // users there rather than failing with the cryptic missing-resolved_termspec
-    // error (#1046).
-    if let Some((feature_column, _)) = model.saved_spline_scan().map_err(|err| err.to_string())? {
-        return Err(format!(
-            "s({feature_column}) is fit by the exact O(n) state-space spline scan, which \
-             does not carry the dense predictor split-conformal calibration needs. Use a \
-             posterior interval (scan-aware), or refit with double_penalty=true for \
-             conformal intervals."
         ));
     }
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
