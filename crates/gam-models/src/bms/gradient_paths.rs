@@ -2375,37 +2375,6 @@ pub(super) fn contract_fourth_full(
     out
 }
 
-pub(super) fn ensure_finite_third_full_cache_row(
-    t: &[[[f64; 2]; 2]; 2],
-    context: &str,
-) -> Result<(), String> {
-    if t.iter().flatten().flatten().all(|value| value.is_finite()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context}: warmed third-derivative cache row contains a non-finite value"
-        ))
-    }
-}
-
-pub(super) fn ensure_finite_fourth_full_cache_row(
-    t: &[[[[f64; 2]; 2]; 2]; 2],
-    context: &str,
-) -> Result<(), String> {
-    if t.iter()
-        .flatten()
-        .flatten()
-        .flatten()
-        .all(|value| value.is_finite())
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context}: warmed fourth-derivative cache row contains a non-finite value"
-        ))
-    }
-}
-
 pub(crate) fn unary_derivatives_sqrt(x: f64) -> [f64; 5] {
     // One reciprocal: with `s = √x`, `1/x = r²` for `r = 1/s`, so every
     // derivative is a power of `r` times a constant.

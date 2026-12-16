@@ -627,10 +627,11 @@ impl BernoulliMarginalSlopeFamily {
         }
         let flexible = self.effective_flex_active(block_states)?;
         match direction {
-            Some(_) => self.prewarm_expected_information_third(
+            Some(_) => self.prewarm_expected_information(
                 block_states,
                 &cache,
                 flexible,
+                15,
                 "expected Jeffreys information second drift",
             )?,
             None if flexible => cache
@@ -715,10 +716,11 @@ impl BernoulliMarginalSlopeFamily {
         let primary = &cache.primary;
         let total = slices.total;
         let flexible = self.effective_flex_active(block_states)?;
-        self.prewarm_expected_information_fourth(
+        self.prewarm_expected_information(
             block_states,
             &cache,
             flexible,
+            21,
             "expected Jeffreys information third derivative",
         )?;
         let empty = || vec![Array2::<f64>::zeros((total, total)); total];
@@ -966,10 +968,11 @@ impl BernoulliMarginalSlopeFamily {
         let slices = &cache.slices;
         let primary = &cache.primary;
         let flexible = self.effective_flex_active(block_states)?;
-        self.prewarm_expected_information_third(
+        self.prewarm_expected_information(
             block_states,
             &cache,
             flexible,
+            15,
             "expected Jeffreys information psi pair",
         )?;
         let (axis_i, axis_j) = (&pair.first, &pair.second);
@@ -1061,10 +1064,11 @@ impl BernoulliMarginalSlopeFamily {
         let primary = &cache.primary;
         let total = slices.total;
         let flexible = self.effective_flex_active(block_states)?;
-        self.prewarm_expected_information_fourth(
+        self.prewarm_expected_information(
             block_states,
             &cache,
             flexible,
+            21,
             "expected Jeffreys information psi pair drift",
         )?;
         let (axis_i, axis_j) = (&pair.first, &pair.second);
@@ -1259,10 +1263,11 @@ impl BernoulliMarginalSlopeFamily {
             ));
         }
         let flexible = self.effective_flex_active(block_states)?;
-        self.prewarm_expected_information_fourth(
+        self.prewarm_expected_information(
             block_states,
             &cache,
             flexible,
+            21,
             "expected Jeffreys information psi second drift",
         )?;
         let psi_block = psi_block_range(slices, axis);
@@ -1534,17 +1539,6 @@ impl BernoulliMarginalSlopeFamily {
                 "BMS expected information frailty-scale drift expected a direction of length {total}, got {}",
                 direction.len()
             ));
-        }
-        if matches!(
-            order,
-            LogFrailtyAxesOrder::Design(_) | LogFrailtyAxesOrder::Directional(_)
-        ) {
-            self.prewarm_expected_information_fourth(
-                block_states,
-                &cache,
-                false,
-                "expected Jeffreys information frailty-scale drift",
-            )?;
         }
         let empty = || vec![Array2::<f64>::zeros((total, total)); total];
         let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
@@ -2020,45 +2014,19 @@ impl BernoulliMarginalSlopeFamily {
         Ok(state.per_unit_weight(fourth))
     }
 
-    /// Build what a parallel fold of contracted row thirds reads before the fold starts, so no
-    /// worker races its lazy construction: the degree-15 cell bundle of a flexible fit.
-    fn prewarm_expected_information_third(
+    /// The degree-`degree` cell bundle a flexible fit's row contractions read; a rigid
+    /// fit's row tensors build on their own first read.
+    fn prewarm_expected_information(
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
         flexible: bool,
+        degree: usize,
         what: &'static str,
     ) -> Result<(), String> {
         if flexible {
             cache.row_primary_hessians.reject_device_cpu_recompute(what)?;
-            self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
-        }
-        Ok(())
-    }
-
-    /// [`Self::prewarm_expected_information_third`] for contracted row fourths: the degree-21
-    /// cell bundle of a flexible fit, or the rigid fourth table, checked finite once.
-    fn prewarm_expected_information_fourth(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        flexible: bool,
-        what: &'static str,
-    ) -> Result<(), String> {
-        if flexible {
-            cache.row_primary_hessians.reject_device_cpu_recompute(what)?;
-            self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-            return Ok(());
-        }
-        let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-        if !warmed
-            .iter()
-            .flatten()
-            .flatten()
-            .flatten()
-            .all(|value| value.is_finite())
-        {
-            return Err(format!("BMS {what}: the rigid fourth tensor is not finite"));
+            self.prewarm_flex_cell_bundle(block_states, cache, degree)?;
         }
         Ok(())
     }

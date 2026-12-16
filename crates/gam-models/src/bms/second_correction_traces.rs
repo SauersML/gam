@@ -80,19 +80,8 @@ impl BernoulliMarginalSlopeFamily {
         if pairs.is_empty() || n == 0 || rank == 0 {
             return Ok(Array1::zeros(pairs.len()));
         }
-        // Warm the lazily built caches serially, before the row fan-out, exactly
-        // as the per-pair operator builder does (a lazy cache first filled under
-        // Rayon can deadlock).
         let flex = self.effective_flex_active(block_states)?;
-        if flex {
-            self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        } else {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "bernoulli marginal-slope second correction traces rigid fourth-cache warm-up",
-            )?;
-        }
+        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let mode_columns: Vec<Array1<f64>> = second_modes
             .columns()
             .into_iter()

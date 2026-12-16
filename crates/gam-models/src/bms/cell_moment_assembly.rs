@@ -1340,31 +1340,9 @@ impl BernoulliMarginalSlopeFamily {
         Ok(stored.as_ref().map_err(|e| e.clone())?.as_ref())
     }
 
-    /// Prewarm the degree-`required_degree` full-row cell-moment bundle once,
-    /// from serial setup code, before a FLEX outer-derivative row par-fold.
-    ///
-    /// The FLEX third/fourth row contraction kernels
-    /// (`row_primary_{third,fourth}_contracted*`) read the per-cell
-    /// moments through `standard_normal_row_cells`, which only
-    /// consults an *already-built* bundle. Without a serial prewarm, the first
-    /// row to need degree-15 moments finds no bundle and falls back to
-    /// `evaluate_cell_derivative_moments_uncached` — recomputing the
-    /// transcendental cell moments for *every* row on *every* operator
-    /// application (gam#683). Under `linkwiggle()` the cells are non-affine and
-    /// the cross-row LRU key is row-unique, so that fallback never amortizes:
-    /// the outer-REML continuation and post-fit Hessian builds rebuild the
-    /// whole degree-15 moment table from scratch each step.
-    ///
-    /// Building the bundle once here populates `cache.row_cell_moments_d15`
-    /// (a `RayonSafeOnce` tied to the β-cache), so every subsequent per-row
-    /// kernel — across all CG iterations and HVP applications at this β — reads
-    /// the prebuilt moments and only pays the cheap directional contraction.
-    /// Mirrors the rigid `rigid_{third,fourth}_full_cached` prewarm and the
-    /// degree-21 prewarm in the psi-second-order path. No-op (returns `Ok(())`)
-    /// when the FLEX path is inactive, when the bundle build is skipped by the
-    /// resource-byte budget, or for an empirical-grid latent measure that
-    /// bypasses the cell path; in those cases callers fall back exactly as
-    /// before.
+    /// Builds the degree-`required_degree` cell-moment bundle of every row before a row
+    /// fan-out reads it; without it each row evaluates its own moments. A rigid fit has
+    /// no cells and returns at once.
     pub(super) fn prewarm_flex_cell_bundle(
         &self,
         block_states: &[ParameterBlockState],

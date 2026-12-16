@@ -7858,7 +7858,7 @@ fn bernoulli_psi_second_order_terms_from_cache_subsample_half_scales_correctly()
 }
 
 #[test]
-fn bernoulli_psihessian_directional_derivative_from_cache_subsample_full_equals_unsampled() {
+fn bernoulli_psihessian_derivative_subsample_full_equals_unsampled() {
     use crate::outer_subsample::OuterScoreSubsample;
     let n = 200usize;
     let family = make_block_psi_test_family(n);
@@ -7871,41 +7871,28 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_full_equals_
     let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
     d_beta_flat[slices.marginal.start] = 0.05;
     d_beta_flat[slices.slope.start] = -0.04;
+    let derivative = |options: &BlockwiseFitOptions| {
+        family
+            .joint_psi_hessian_derivative(&states, &derivative_blocks, 0, &d_beta_flat, &cache, options)
+            .expect("psi Hessian derivative")
+            .expect("axis 0 moves the marginal design")
+            .to_dense(slices)
+    };
 
-    let baseline = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline", e))
-        .expect("some");
+    let baseline = derivative(&BlockwiseFitOptions::default());
 
     let mut opts_full = BlockwiseFitOptions::default();
     opts_full.outer_score_subsample = Some(Arc::new(
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
-    let with_full = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_full,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "with full", e))
-        .expect("some");
+    let with_full = derivative(&opts_full);
 
     let rel = rel_diff_array2(&with_full, &baseline);
     assert!(rel < 1e-12, "drift rel {}", rel);
 }
 
 #[test]
-fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_correctly() {
+fn bernoulli_psihessian_derivative_subsample_half_scales_correctly() {
     use crate::outer_subsample::OuterScoreSubsample;
     let n = 200usize;
     let family = make_block_psi_test_family(n);
@@ -7918,6 +7905,13 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_
     let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
     d_beta_flat[slices.marginal.start] = 0.05;
     d_beta_flat[slices.slope.start] = -0.04;
+    let derivative = |options: &BlockwiseFitOptions| {
+        family
+            .joint_psi_hessian_derivative(&states, &derivative_blocks, 0, &d_beta_flat, &cache, options)
+            .expect("psi Hessian derivative")
+            .expect("axis 0 moves the marginal design")
+            .to_dense(slices)
+    };
 
     let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
     let m = even_mask.len();
@@ -7926,33 +7920,13 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_
     opts_half.outer_score_subsample = Some(Arc::new(
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
-    let scaled = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_half,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled", e))
-        .expect("some");
+    let scaled = derivative(&opts_half);
 
     let mut opts_raw = BlockwiseFitOptions::default();
     opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
         even_mask, m, 0, 1.0,
     )));
-    let raw = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_raw,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "raw", e))
-        .expect("some");
+    let raw = derivative(&opts_raw);
 
     let factor = n as f64 / m as f64;
     let exp = &raw * factor;
@@ -7960,109 +7934,3 @@ fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_
     assert!(rel < 1e-12, "drift rel {}", rel);
 }
 
-#[test]
-fn bernoulli_psihessian_operator_from_cache_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline operator", e))
-        .expect("some");
-    let baseline_dense = baseline.to_dense();
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_full,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "with full", e))
-        .expect("some");
-    let with_full_dense = with_full.to_dense();
-
-    let rel = rel_diff_array2(&with_full_dense, &baseline_dense);
-    assert!(rel < 1e-12, "operator drift rel {}", rel);
-}
-
-#[test]
-fn bernoulli_psihessian_operator_from_cache_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_half,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled", e))
-        .expect("some");
-    let scaled_dense = scaled.to_dense();
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_raw,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "raw", e))
-        .expect("some");
-    let raw_dense = raw.to_dense();
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw_dense * factor;
-    let rel = rel_diff_array2(&scaled_dense, &exp);
-    assert!(rel < 1e-12, "operator drift rel {}", rel);
-}

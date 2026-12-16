@@ -287,18 +287,6 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        if !self.effective_flex_active(block_states)? {
-            let third = self.rigid_third_full_cached(block_states, cache, 0)?;
-            ensure_finite_third_full_cache_row(
-                third,
-                "BMS explicit-psi Jeffreys third-cache warm-up",
-            )?;
-            let fourth = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                fourth,
-                "BMS explicit-psi Jeffreys fourth-cache warm-up",
-            )?;
-        }
 
         let tail_pairs = Self::primary_tail_block_pairs(slices, primary);
         let tail_tail = |weight: &Array2<f64>| -> Vec<f64> {
@@ -1657,12 +1645,13 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             .map(Some)
         } else {
             let cache = self.build_exact_eval_cache(block_states)?;
-            self.exact_newton_joint_hessian_directional_derivative_from_cache(
+            let derivatives = self.joint_hessian_derivatives(
                 block_states,
-                d_beta_flat,
+                std::slice::from_ref(d_beta_flat),
                 &cache,
                 &BlockwiseFitOptions::default(),
-            )
+            )?;
+            Ok(derivatives.first().map(|derivative| derivative.to_dense(&cache.slices)))
         }
     }
 
@@ -1691,13 +1680,13 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             .map(Some)
         } else {
             let cache = self.build_exact_eval_cache(block_states)?;
-            self.exact_newton_joint_hessiansecond_directional_derivative_from_cache(
+            let derivatives = self.joint_hessian_second_derivatives(
                 block_states,
-                d_beta_u_flat,
-                d_beta_v_flat,
+                &[(d_beta_u_flat, d_beta_v_flat)],
                 &cache,
                 &BlockwiseFitOptions::default(),
-            )
+            )?;
+            Ok(derivatives.first().map(|derivative| derivative.to_dense(&cache.slices)))
         }
     }
 
@@ -2128,14 +2117,15 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             }
         }
         let cache = self.build_exact_eval_cache(block_states)?;
-        self.exact_newton_joint_psihessian_directional_derivative_from_cache(
+        let derivative = self.joint_psi_hessian_derivative(
             block_states,
             hyper_layout.design_derivative_blocks(),
             psi_index,
             d_beta_flat,
             &cache,
             &BlockwiseFitOptions::default(),
-        )
+        )?;
+        Ok(derivative.map(|derivative| derivative.to_dense(&cache.slices)))
     }
 
     fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
@@ -2351,6 +2341,18 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
 }
 
 impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
+    fn derivative_operators(
+        &self,
+        derivatives: Vec<BernoulliBlockHessianAccumulator>,
+    ) -> Vec<Option<Arc<dyn HyperOperator>>> {
+        derivatives
+            .into_iter()
+            .map(|derivative| {
+                Some(Arc::new(derivative.into_operator(&self.cache.slices)) as Arc<dyn HyperOperator>)
+            })
+            .collect()
+    }
+
     pub(super) fn new(
         family: BernoulliMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
@@ -2828,39 +2830,33 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         &self,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        self.family
-            .exact_newton_joint_hessian_directional_derivative_operator_from_cache(
-                &self.block_states,
-                d_beta_flat,
-                &self.cache,
-                &self.options,
-            )
+        Ok(self.directional_derivative_operators(std::slice::from_ref(d_beta_flat))?.remove(0))
     }
 
     fn directional_derivative_operators(
         &self,
         d_beta_flats: &[Array1<f64>],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        self.family
-            .exact_newton_joint_hessian_directional_derivative_operators_from_cache(
-                &self.block_states,
-                d_beta_flats,
-                &self.cache,
-                &self.options,
-            )
+        let derivatives = self.family.joint_hessian_derivatives(
+            &self.block_states,
+            d_beta_flats,
+            &self.cache,
+            &self.options,
+        )?;
+        Ok(self.derivative_operators(derivatives))
     }
 
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.family
-            .exact_newton_joint_hessian_directional_derivative_from_cache(
-                &self.block_states,
-                d_beta_flat,
-                &self.cache,
-                &self.options,
-            )
+        let derivatives = self.family.joint_hessian_derivatives(
+            &self.block_states,
+            std::slice::from_ref(d_beta_flat),
+            &self.cache,
+            &self.options,
+        )?;
+        Ok(derivatives.first().map(|derivative| derivative.to_dense(&self.cache.slices)))
     }
 
     /// Every canonical axis's Hessian derivative, served from this workspace's own exact cache.
@@ -2896,27 +2892,26 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache(
-                &self.block_states,
-                d_beta_u_flat,
-                d_beta_v_flat,
-                &self.cache,
-                &self.options,
-            )
+        let derivatives = self.family.joint_hessian_second_derivatives(
+            &self.block_states,
+            &[(d_beta_u_flat, d_beta_v_flat)],
+            &self.cache,
+            &self.options,
+        )?;
+        Ok(self.derivative_operators(derivatives).remove(0))
     }
 
     fn second_directional_derivative_operators(
         &self,
         d_beta_pairs: &[(Array1<f64>, Array1<f64>)],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache(
-                &self.block_states,
-                d_beta_pairs,
-                &self.cache,
-                &self.options,
-            )
+        let derivatives = self.family.joint_hessian_second_derivatives(
+            &self.block_states,
+            &d_beta_pairs.iter().map(|(u, v)| (u, v)).collect::<Vec<_>>(),
+            &self.cache,
+            &self.options,
+        )?;
+        Ok(self.derivative_operators(derivatives))
     }
 
     fn second_directional_derivative(
@@ -2924,14 +2919,13 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_from_cache(
-                &self.block_states,
-                d_beta_u_flat,
-                d_beta_v_flat,
-                &self.cache,
-                &self.options,
-            )
+        let derivatives = self.family.joint_hessian_second_derivatives(
+            &self.block_states,
+            &[(d_beta_u_flat, d_beta_v_flat)],
+            &self.cache,
+            &self.options,
+        )?;
+        Ok(derivatives.first().map(|derivative| derivative.to_dense(&self.cache.slices)))
     }
 }
 
@@ -3433,32 +3427,6 @@ impl BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
         // does not materialize per-row primary Hessians, so it keys a separate
         // store slot from the Hessian-workspace build.
         let cache = family.build_or_reuse_shared_exact_cache(&block_states, &options, false)?;
-        // Prime the per-row uncontracted third-derivative tensor at workspace
-        // construction (rigid path only). The build runs at top-level rayon
-        // here, so the parallel row pass uses all cores. If we instead let
-        // it run lazily inside `build_psi_hyper_coords` axis calls, those
-        // calls are themselves at top level — so leaving lazy would also be
-        // parallel — but priming here lifts the first-axis cost out of the
-        // workspace's `first_order_terms` measurement. The warm-up writes the
-        // `RayonSafeOnce` interior fields of the (possibly shared) cache; that
-        // is idempotent and yields the same values across a shared `Arc`.
-        if !family.effective_flex_active(&block_states)? {
-            let warmed_third = family.rigid_third_full_cached(&block_states, cache.as_ref(), 0)?;
-            ensure_finite_third_full_cache_row(
-                warmed_third,
-                "BernoulliMarginalSlopeExactNewtonJointPsiWorkspace third-cache warm-up",
-            )?;
-            // Outer-Hessian path consumes per-row fourth-tensor over every
-            // (ψ-axis-i, ψ-axis-j) pair — prime here too so the 528-pair
-            // sweep reads a populated cache instead of triggering the
-            // 8-direction empirical jet on its first per-pair call.
-            let warmed_fourth =
-                family.rigid_fourth_full_cached(&block_states, cache.as_ref(), 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed_fourth,
-                "BernoulliMarginalSlopeExactNewtonJointPsiWorkspace fourth-cache warm-up",
-            )?;
-        }
         Ok(Self {
             family,
             block_states,
@@ -3723,14 +3691,16 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         psi_index: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        self.family
-            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-                &self.block_states,
-                self.hyper_layout.design_derivative_blocks(),
-                psi_index,
-                d_beta_flat,
-                &self.cache,
-                &self.options,
-            )
+        let derivative = self.family.joint_psi_hessian_derivative(
+            &self.block_states,
+            self.hyper_layout.design_derivative_blocks(),
+            psi_index,
+            d_beta_flat,
+            &self.cache,
+            &self.options,
+        )?;
+        Ok(derivative.map(|derivative| {
+            Arc::new(derivative.into_operator(&self.cache.slices)) as Arc<dyn HyperOperator>
+        }))
     }
 }

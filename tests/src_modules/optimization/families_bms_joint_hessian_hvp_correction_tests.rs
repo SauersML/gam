@@ -70,9 +70,13 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                 for axis in 0..5 {
                     let mut direction = Array1::zeros(5);
                     direction[axis] = 1.0;
-                    let old = family.exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-                        &states, &blocks, psi, &direction, &cache, &options,
-                    ).unwrap().unwrap().to_dense();
+                    let old = family
+                        .joint_psi_hessian_derivative(
+                            &states, &blocks, psi, &direction, &cache, &options,
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .to_dense(&cache.slices);
                     let rel = rel_diff_array2(&batch[axis], &old);
                     assert!(
                         rel < 2e-12,
@@ -145,9 +149,6 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
     ];
     let cache = family.build_exact_eval_cache(&states).unwrap();
     let options = BlockwiseFitOptions::default();
-    // Both measurements reuse the exact same warm row tensors.
-    family.rigid_third_full_cached(&states, &cache, 0).unwrap();
-    family.rigid_fourth_full_cached(&states, &cache, 0).unwrap();
     let start = std::time::Instant::now();
     let batch = family
         .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache, &options)
@@ -159,12 +160,10 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         let mut direction = Array1::zeros(2 * width);
         direction[axis] = 1.0;
         let old = family
-            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
-                &states, &blocks, 0, &direction, &cache, &options,
-            )
+            .joint_psi_hessian_derivative(&states, &blocks, 0, &direction, &cache, &options)
             .unwrap()
             .unwrap()
-            .to_dense();
+            .to_dense(&cache.slices);
         assert!(rel_diff_array2(&batch[axis], &old) < 2e-12);
     }
     eprintln!(
@@ -456,8 +455,21 @@ fn bms_test_design_hyper_layout(
         .expect("BMS test hyper layout must satisfy the typed axis contract")
 }
 
+fn dense_hessian_derivative(
+    family: &BernoulliMarginalSlopeFamily,
+    states: &[ParameterBlockState],
+    direction: &Array1<f64>,
+    cache: &BernoulliMarginalSlopeExactEvalCache,
+    options: &BlockwiseFitOptions,
+) -> Array2<f64> {
+    family
+        .joint_hessian_derivatives(states, std::slice::from_ref(direction), cache, options)
+        .expect("Hessian derivative")[0]
+        .to_dense(&cache.slices)
+}
+
 #[test]
-fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_full_equals_unsampled() {
+fn bernoulli_jointhessian_derivative_subsample_full_equals_unsampled() {
     use crate::outer_subsample::OuterScoreSubsample;
     let n = 200usize;
     let family = make_block_psi_test_family(n);
@@ -470,31 +482,20 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_full_equal
     d_beta_flat[slices.marginal.start] = 0.05;
     d_beta_flat[slices.slope.start] = -0.04;
 
-    let baseline = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(&states, &d_beta_flat, &cache, &BlockwiseFitOptions::default())
-        .expect("baseline")
-        .expect("some");
+    let baseline = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &BlockwiseFitOptions::default());
 
     let mut opts_full = BlockwiseFitOptions::default();
     opts_full.outer_score_subsample = Some(Arc::new(
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
-    let with_full = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
+    let with_full = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &opts_full);
 
     let rel = rel_diff_array2(&with_full, &baseline);
     assert!(rel < 1e-12, "joint Hessian dH drift rel {}", rel);
 }
 
 #[test]
-fn bernoulli_jointhessian_batched_directional_operators_match_single_direction_path() {
+fn bernoulli_jointhessian_batched_derivatives_match_single_directions() {
     use crate::outer_subsample::OuterScoreSubsample;
 
     let n = 200usize;
@@ -520,29 +521,14 @@ fn bernoulli_jointhessian_batched_directional_operators_match_single_direction_p
         0xB47C,
     )));
     let batched = family
-        .exact_newton_joint_hessian_directional_derivative_operators_from_cache(
-            &states,
-            &directions,
-            &cache,
-            &opts,
-        )
-        .expect("batched operators");
+        .joint_hessian_derivatives(&states, &directions, &cache, &opts)
+        .expect("batched derivatives");
     assert_eq!(batched.len(), directions.len());
 
     for (idx, direction) in directions.iter().enumerate() {
-        let single = family
-            .exact_newton_joint_hessian_directional_derivative_operator_from_cache(
-                &states, direction, &cache, &opts,
-            )
-            .expect("single operator")
-            .expect("single operator some")
-            .to_dense();
-        let batched_dense = batched[idx]
-            .as_ref()
-            .expect("batched operator some")
-            .to_dense();
-        let rel = rel_diff_array2(&batched_dense, &single);
-        assert!(rel < 1e-12, "batched operator {idx} drift rel {rel}");
+        let single = dense_hessian_derivative(&family, &states, direction, &cache, &opts);
+        let rel = rel_diff_array2(&batched[idx].to_dense(slices), &single);
+        assert!(rel < 1e-12, "batched derivative {idx} drift rel {rel}");
     }
 }
 
@@ -1353,42 +1339,6 @@ fn bernoulli_flex_hvp_cache_materializes_when_reuse_amortizes_the_row_lowering()
 }
 
 #[test]
-fn bernoulli_jointhessian_directional_operator_matches_dense_small_case() {
-    let n = 17usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let dense = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("dense dH")
-        .expect("dH present");
-    let operator = family
-        .exact_newton_joint_hessian_directional_derivative_operator_from_cache(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("operator dH")
-        .expect("dH operator present");
-
-    let rel = rel_diff_array2(&operator.to_dense(), &dense);
-    assert!(rel < 1e-12, "operator dH rel {}", rel);
-}
-
-#[test]
 fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case() {
     let n = 17usize;
     let family = make_block_psi_test_family(n);
@@ -1404,26 +1354,17 @@ fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case()
     d_beta_v[slices.marginal.start] = -0.03;
     d_beta_v[slices.slope.start] = 0.02;
 
-    let dense = family
-        .exact_newton_joint_hessiansecond_directional_derivative_from_cache(
+    let derivative = family
+        .joint_hessian_second_derivatives(
             &states,
-            &d_beta_u,
-            &d_beta_v,
+            &[(&d_beta_u, &d_beta_v)],
             &cache,
             &BlockwiseFitOptions::default(),
         )
-        .expect("dense d2H")
-        .expect("d2H present");
-    let operator = family
-        .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache(
-            &states,
-            &d_beta_u,
-            &d_beta_v,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("operator d2H")
-        .expect("d2H operator present");
+        .expect("d2H")
+        .remove(0);
+    let dense = derivative.to_dense(slices);
+    let operator = derivative.into_operator(slices);
 
     let rel = rel_diff_array2(&operator.to_dense(), &dense);
     assert!(rel < 1e-12, "operator d2H rel {}", rel);
@@ -1444,7 +1385,7 @@ fn bernoulli_large_scale_outer_derivatives_keep_analytic_hessian_route() {
 }
 
 #[test]
-fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_half_scales_correctly() {
+fn bernoulli_jointhessian_derivative_subsample_half_scales_correctly() {
     use crate::outer_subsample::OuterScoreSubsample;
     let n = 200usize;
     let family = make_block_psi_test_family(n);
@@ -1464,29 +1405,13 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_half_scale
     opts_half.outer_score_subsample = Some(Arc::new(
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
-    let scaled = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
+    let scaled = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &opts_half);
 
     let mut opts_raw = BlockwiseFitOptions::default();
     opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
         even_mask, m, 0, 1.0,
     )));
-    let raw = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
+    let raw = dense_hessian_derivative(&family, &states, &d_beta_flat, &cache, &opts_raw);
 
     let factor = n as f64 / m as f64;
     let exp = &raw * factor;

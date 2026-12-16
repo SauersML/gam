@@ -1223,22 +1223,6 @@ impl BernoulliMarginalSlopeFamily {
         let n = self.y.len();
         let k = axes.len();
 
-        // Eager-prime the per-row uncontracted third-derivative cache *before*
-        // entering the per-axis row `par_iter` so the build's own `par_iter`
-        // does not nest inside an active rayon job. Subsequent ψ-axis sweeps
-        // hit the cache via O(1) lookups in `rigid_third_full_cached`. Skipped
-        // on the FLEX path because that branch routes through the flex jet
-        // machinery, which has its own row-cell-moments cache.
-        if !self.effective_flex_active(block_states)? {
-            let warmed = self.rigid_third_full_cached(block_states, cache, 0)?;
-            ensure_finite_third_full_cache_row(
-                warmed,
-                "run_psi_row_pass_for_axes rigid third-cache warm-up",
-            )?;
-        }
-        // FLEX analogue: prewarm the degree-15 cell-moment bundle so the
-        // per-row third-order recompute reuses prebuilt moments instead of
-        // recomputing them per row on every operator application (gam#683).
         self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
 
         // Block-local accumulator path: avoids O(n p^2) dense Hessian
@@ -1928,13 +1912,6 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        if !self.effective_flex_active(block_states)? {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "exact_newton_joint_psisecond_order_terms_contracted rigid fourth-cache warm-up",
-            )?;
-        }
 
         // One accumulator per output row i (the K D²_β H_L[ψ_i, ψ(α)] block
         // operators), plus the contracted objective scalar and score vector per
@@ -2227,139 +2204,6 @@ impl BernoulliMarginalSlopeFamily {
         ))
     }
 
-    /// The ψ derivative of the Hessian along `d_beta_flat`, over every row, or over the rows of
-    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let slices = &cache.slices;
-        let primary = &cache.primary;
-        let Some((block_idx, local_idx)) = psi_derivative_location(derivative_blocks, psi_index)
-        else {
-            return Ok(None);
-        };
-        let idx_primary = if block_idx == 0 { 0 } else { 1 };
-        let n = self.y.len();
-        let deriv = &derivative_blocks[block_idx][local_idx];
-        let (p_psi, psi_label) = match block_idx {
-            0 => (
-                self.marginal_design.ncols(),
-                "BernoulliMarginalSlopeFamily marginal",
-            ),
-            1 => (
-                self.slope_design.ncols(),
-                "BernoulliMarginalSlopeFamily slope",
-            ),
-            _ => {
-                return Err(format!(
-                    "bernoulli marginal-slope psi hessian only supports marginal/slope blocks, got block {block_idx}"
-                ));
-            }
-        };
-
-        // Build the psi design map once; rowwise calls use direct row_vector(row).
-        let psi_map = gam_custom_family::resolve_custom_family_x_psi_map(
-            deriv,
-            n,
-            p_psi,
-            0..n,
-            psi_label,
-            &self.policy,
-        ).map_err(|error| error.to_string())?;
-
-        // FLEX: prewarm the degree-21 cell-moment bundle so per-row third/
-        // fourth recompute reuses prebuilt moments rather than recomputing
-        // them per row on every operator application. The fourth-order
-        // recompute reads degree-21 cells, and a degree-21 bundle also serves
-        // the third-order (degree-15) lookups (gam#683).
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
-        let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            weighted_rows.len(),
-            |index_range| -> Result<_, String> {
-                let mut acc = BernoulliBlockHessianAccumulator::new(slices);
-                for wr in &weighted_rows[index_range] {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let row_dir =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_flat)?;
-                    let psi_dir = self.row_primary_psi_direction_from_map(
-                        row,
-                        block_idx,
-                        &psi_map,
-                        block_states,
-                        primary,
-                    )?;
-                    let psi_action = self.row_primary_psi_action_on_direction_from_map(
-                        row,
-                        block_idx,
-                        &psi_map,
-                        slices,
-                        d_beta_flat,
-                        primary,
-                    )?;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let mut third_beta = self.row_primary_third_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_dir,
-                    )?;
-                    let mut fourth = self.row_primary_fourth_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_dir,
-                        &psi_dir,
-                    )?;
-                    if w != 1.0 {
-                        third_beta.mapv_inplace(|v| v * w);
-                        fourth.mapv_inplace(|v| v * w);
-                    }
-                    let psi_row = self.block_psi_row_from_map(row, block_idx, &psi_map, slices)?;
-                    let right_primary = third_beta.row(idx_primary);
-                    acc.add_rank1_psi_cross(
-                        self,
-                        row,
-                        slices,
-                        primary,
-                        psi_row.block_idx,
-                        &psi_row.local_vec,
-                        right_primary,
-                    )?;
-                    acc.add_pullback(self, row, slices, primary, &fourth);
-                    let mut third_action = self.row_primary_third_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &psi_action,
-                    )?;
-                    if w != 1.0 {
-                        third_action.mapv_inplace(|v| v * w);
-                    }
-                    acc.add_pullback(self, row, slices, primary, &third_action);
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<_, String> {
-                left.add(&right);
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
-        Ok(Some(block_acc.to_dense(slices)))
-    }
-
     /// All coefficient derivatives of the spatial information drift. For a
     /// rigid row, eta = X beta has two primary coordinates. Differentiating
     /// D_psi D_beta^3 ell gives a fourth-order primary tensor contraction and
@@ -2385,12 +2229,6 @@ impl BernoulliMarginalSlopeFamily {
         let mut weights = vec![0.0; n];
         for row in cache.outer_weighted_rows_cached(options, n).iter() {
             weights[row.index] += row.weight;
-        }
-        if n > 0 {
-            // Publish the lazily built row tensor tables before the fold, so no
-            // rayon worker below triggers their full-n parallel build.
-            self.rigid_third_full_cached(states, cache, 0)?;
-            self.rigid_fourth_full_cached(states, cache, 0)?;
         }
         let psi_map = &axis.psi_map;
         let offset = if block == 0 { 0 } else { pm };
@@ -2555,12 +2393,6 @@ impl BernoulliMarginalSlopeFamily {
         let mut weights = vec![0.0; n];
         for row in cache.outer_weighted_rows_cached(options, n).iter() {
             weights[row.index] += row.weight;
-        }
-        if n > 0 {
-            // Publish the lazily built row tensor tables before the fold, so no
-            // rayon worker below triggers their full-n parallel build.
-            self.rigid_third_full_cached(states, cache, 0)?;
-            self.rigid_fourth_full_cached(states, cache, 0)?;
         }
         let kernels: Vec<ndarray::CowArray<'_, f64, ndarray::Ix2>> =
             kernels.iter().map(|kernel| kernel.as_standard_layout()).collect();
@@ -2746,7 +2578,10 @@ impl BernoulliMarginalSlopeFamily {
             .collect()
     }
 
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_operator_from_cache(
+    /// The derivative of `∂H/∂ψ` along `d_beta_flat` for ψ axis `psi_index`, over every
+    /// row, or over the rows of `options.outer_score_subsample` with their
+    /// Horvitz-Thompson weights. `None` when the axis moves no design.
+    pub(super) fn joint_psi_hessian_derivative(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
@@ -2754,418 +2589,112 @@ impl BernoulliMarginalSlopeFamily {
         d_beta_flat: &Array1<f64>,
         cache: &BernoulliMarginalSlopeExactEvalCache,
         options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        let slices = &cache.slices;
-        let primary = &cache.primary;
-        let Some((block_idx, local_idx)) = psi_derivative_location(derivative_blocks, psi_index)
-        else {
+    ) -> Result<Option<BernoulliBlockHessianAccumulator>, String> {
+        let (slices, primary) = (&cache.slices, &cache.primary);
+        let Some((block, local)) = psi_derivative_location(derivative_blocks, psi_index) else {
             return Ok(None);
         };
-        let idx_primary = if block_idx == 0 { 0 } else { 1 };
-        let n = self.y.len();
-        let deriv = &derivative_blocks[block_idx][local_idx];
-        let (p_psi, psi_label) = match block_idx {
-            0 => (
-                self.marginal_design.ncols(),
-                "BernoulliMarginalSlopeFamily marginal",
-            ),
-            1 => (
-                self.slope_design.ncols(),
-                "BernoulliMarginalSlopeFamily slope",
-            ),
-            _ => {
-                return Err(format!(
-                    "bernoulli marginal-slope psi hessian operator only supports marginal/slope blocks, got block {block_idx}"
-                ));
-            }
-        };
-
-        // Build the psi design map once; rowwise calls use direct row_vector(row).
-        let psi_map = gam_custom_family::resolve_custom_family_x_psi_map(
-            deriv,
-            n,
-            p_psi,
-            0..n,
-            psi_label,
-            &self.policy,
-        ).map_err(|error| error.to_string())?;
-
-        // FLEX: prewarm the degree-21 cell-moment bundle so per-row third/
-        // fourth recompute reuses prebuilt moments rather than recomputing
-        // them per row on every operator application. The fourth-order
-        // recompute reads degree-21 cells, and a degree-21 bundle also serves
-        // the third-order (degree-15) lookups (gam#683).
+        let PsiAxisSpec { block_idx, idx_primary, psi_map } =
+            self.resolve_psi_axis_spec(derivative_blocks, block, local)?;
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
-        let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            weighted_rows.len(),
-            |index_range| -> Result<_, String> {
-                let mut acc = BernoulliBlockHessianAccumulator::new(slices);
-                for wr in &weighted_rows[index_range] {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let row_dir =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_flat)?;
-                    let psi_dir = self.row_primary_psi_direction_from_map(
-                        row,
-                        block_idx,
-                        &psi_map,
-                        block_states,
-                        primary,
-                    )?;
-                    let psi_action = self.row_primary_psi_action_on_direction_from_map(
-                        row,
-                        block_idx,
-                        &psi_map,
-                        slices,
-                        d_beta_flat,
-                        primary,
-                    )?;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let mut third_beta = self.row_primary_third_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_dir,
-                    )?;
-                    let mut fourth = self.row_primary_fourth_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_dir,
-                        &psi_dir,
-                    )?;
-                    if w != 1.0 {
-                        third_beta.mapv_inplace(|v| v * w);
-                        fourth.mapv_inplace(|v| v * w);
-                    }
-                    let psi_row = self.block_psi_row_from_map(row, block_idx, &psi_map, slices)?;
-                    let right_primary = third_beta.row(idx_primary);
-                    acc.add_rank1_psi_cross(
-                        self,
-                        row,
-                        slices,
-                        primary,
-                        psi_row.block_idx,
-                        &psi_row.local_vec,
-                        right_primary,
-                    )?;
-                    acc.add_pullback(self, row, slices, primary, &fourth);
-                    let mut third_action = self.row_primary_third_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &psi_action,
-                    )?;
-                    if w != 1.0 {
-                        third_action.mapv_inplace(|v| v * w);
-                    }
-                    acc.add_pullback(self, row, slices, primary, &third_action);
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<_, String> {
-                left.add(&right);
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
-        Ok(Some(
-            Arc::new(block_acc.into_operator(slices)) as Arc<dyn HyperOperator>
-        ))
+        let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
+        let visit_row = |index: usize,
+                         accs: &mut [BernoulliBlockHessianAccumulator]|
+         -> Result<(), String> {
+            let WeightedOuterRow { index: row, weight, .. } = weighted_rows[index];
+            let directions = [
+                self.row_primary_direction_from_flat(row, slices, primary, d_beta_flat)?,
+                self.row_primary_psi_action_on_direction_from_map(
+                    row,
+                    block_idx,
+                    &psi_map,
+                    slices,
+                    d_beta_flat,
+                    primary,
+                )?,
+            ];
+            let psi_direction = self.row_primary_psi_direction_from_map(
+                row,
+                block_idx,
+                &psi_map,
+                block_states,
+                primary,
+            )?;
+            let row_ctx = Self::row_ctx(cache, row);
+            let thirds = self.row_primary_third_contracted_many_with_moments(
+                row,
+                block_states,
+                cache,
+                row_ctx,
+                &directions,
+            )?;
+            let fourth = self.row_primary_fourth_contracted(
+                row,
+                block_states,
+                cache,
+                row_ctx,
+                &directions[0],
+                &psi_direction,
+            )?;
+            let psi_row = self.block_psi_row_from_map(row, block_idx, &psi_map, slices)?;
+            accs[0].add_rank1_psi_cross(
+                self,
+                row,
+                slices,
+                primary,
+                psi_row.block_idx,
+                &psi_row.local_vec,
+                (weight * &thirds[0].row(idx_primary)).view(),
+            )?;
+            accs[0].add_pullback(self, row, slices, primary, &(weight * (fourth + &thirds[1])));
+            Ok(())
+        };
+        let zero = || vec![BernoulliBlockHessianAccumulator::new(slices)];
+        Ok(Self::fold_hessian_accumulators(weighted_rows.len(), 1, zero, visit_row)?.pop())
     }
 
-    /// The dense Hessian derivative along `d_beta_flat`, over every row, or over the rows of
-    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_cache(
+    /// The Hessian's derivative along each direction, over every row, or over the
+    /// rows of `options.outer_score_subsample` with their Horvitz-Thompson weights.
+    pub(super) fn joint_hessian_derivatives(
         &self,
         block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
+        directions: &[Array1<f64>],
         cache: &BernoulliMarginalSlopeExactEvalCache,
         options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let slices = &cache.slices;
-        let primary = &cache.primary;
-        let n = self.y.len();
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
-
-        // ── Rigid closed-form: 3rd-order scalar kernel ───────────────
-        if !self.effective_flex_active(block_states)? {
-            let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |index_range| -> Result<_, String> {
-                    let mut acc = BernoulliBlockHessianAccumulator::new(slices);
-                    for wr in &weighted_rows[index_range] {
-                        let row = wr.index;
-                        let w = wr.weight;
-                        let marginal_eta = block_states[0].eta[row];
-                        let marginal = self.marginal_link_map(marginal_eta)?;
-                        let g = block_states[1].eta[row];
-                        let dq = self
-                            .marginal_design
-                            .dot_row_view(row, d_beta_flat.slice(s![slices.marginal.clone()]));
-                        let dg = self
-                            .slope_design
-                            .dot_row_view(row, d_beta_flat.slice(s![slices.slope.clone()]));
-                        let t = self.rigid_row_third_contracted(row, marginal, g, dq, dg)?;
-                        acc.add_pullback_rigid_2x2(self, row, &t, w);
-                    }
-                    Ok(acc)
-                },
-                |mut left, right| {
-                    left.add(&right);
-                    Ok(left)
-                },
-            )?
-            .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
-            return Ok(Some(block_acc.to_dense(slices)));
-        }
-
-        // FLEX: prewarm the degree-15 cell-moment bundle so the per-row
-        // third-order recompute reuses prebuilt moments rather than
-        // recomputing them per row on every operator application (gam#683).
-        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
-
-        let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            weighted_rows.len(),
-            |index_range| -> Result<_, String> {
-                let mut acc = BernoulliBlockHessianAccumulator::new(slices);
-                for wr in &weighted_rows[index_range] {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let row_dir =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_flat)?;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let mut third = self.row_primary_third_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_dir,
-                    )?;
-                    if w != 1.0 {
-                        third.mapv_inplace(|v| v * w);
-                    }
-                    acc.add_pullback(self, row, slices, primary, &third);
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<_, String> {
-                left.add(&right);
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
-        Ok(Some(block_acc.to_dense(slices)))
-    }
-
-    /// The Hessian derivative along a direction, as an operator, over every row, or over the rows of
-    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_operator_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        let slices = &cache.slices;
-        let primary = &cache.primary;
-        let n = self.y.len();
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
-
-        if !self.effective_flex_active(block_states)? {
-            let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |index_range| -> Result<_, String> {
-                    let mut acc = BernoulliBlockHessianAccumulator::new(slices);
-                    for wr in &weighted_rows[index_range] {
-                        let row = wr.index;
-                        let w = wr.weight;
-                        let marginal_eta = block_states[0].eta[row];
-                        let marginal = self.marginal_link_map(marginal_eta)?;
-                        let g = block_states[1].eta[row];
-                        let dq = self
-                            .marginal_design
-                            .dot_row_view(row, d_beta_flat.slice(s![slices.marginal.clone()]));
-                        let dg = self
-                            .slope_design
-                            .dot_row_view(row, d_beta_flat.slice(s![slices.slope.clone()]));
-                        let t = self.rigid_row_third_contracted(row, marginal, g, dq, dg)?;
-                        acc.add_pullback_rigid_2x2(self, row, &t, w);
-                    }
-                    Ok(acc)
-                },
-                |mut left, right| -> Result<_, String> {
-                    left.add(&right);
-                    Ok(left)
-                },
-            )?
-            .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
-            return Ok(Some(
-                Arc::new(block_acc.into_operator(slices)) as Arc<dyn HyperOperator>
-            ));
-        }
-
-        // FLEX: prewarm the degree-15 cell-moment bundle so the per-row
-        // third-order recompute reuses prebuilt moments rather than
-        // recomputing them per row on every operator application (gam#683).
-        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
-
-        let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            weighted_rows.len(),
-            |index_range| -> Result<_, String> {
-                let mut acc = BernoulliBlockHessianAccumulator::new(slices);
-                for wr in &weighted_rows[index_range] {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let row_dir =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_flat)?;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let mut third = self.row_primary_third_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_dir,
-                    )?;
-                    if w != 1.0 {
-                        third.mapv_inplace(|v| v * w);
-                    }
-                    acc.add_pullback(self, row, slices, primary, &third);
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<_, String> {
-                left.add(&right);
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
-        Ok(Some(
-            Arc::new(block_acc.into_operator(slices)) as Arc<dyn HyperOperator>
-        ))
-    }
-
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_operators_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flats: &[Array1<f64>],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        if d_beta_flats.is_empty() {
+    ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
+        if directions.is_empty() {
             return Ok(Vec::new());
         }
-        let slices = &cache.slices;
-        let primary = &cache.primary;
+        let (slices, primary) = (&cache.slices, &cache.primary);
         let n = self.y.len();
         let weighted_rows = cache.outer_weighted_rows_cached(options, n);
+        let (n_rows, n_dirs) = (weighted_rows.len(), directions.len());
         let make_accs = || {
-            (0..d_beta_flats.len())
+            directions
+                .iter()
                 .map(|_| BernoulliBlockHessianAccumulator::new(slices))
                 .collect::<Vec<_>>()
         };
-        let started = std::time::Instant::now();
-
-        let n_rows = weighted_rows.len();
-        let n_dirs = d_beta_flats.len();
         let flex_active = self.effective_flex_active(block_states)?;
-        let bundle_present = cache.row_cell_moments.is_some();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS batched dH n={n} rows={n_rows} p={} dirs={n_dirs} flex={flex_active} cell_moments_bundle={bundle_present}",
+            "BMS Hessian derivatives n={n} rows={n_rows} p={} dirs={n_dirs} flex={flex_active}",
             slices.total
         ));
-        log::debug!(
-            "[BMS batched dH start] n={} rows={} p={} dirs={} flex={} cell_moments_bundle={}",
-            n,
-            n_rows,
-            slices.total,
-            n_dirs,
-            flex_active,
-            bundle_present,
-        );
-        let progress = Arc::new(AtomicUsize::new(0));
-        let progress_step = (n_rows / 8).max(1);
-        let progress_started = started;
-        let bump_progress = |progress: &AtomicUsize| {
-            let now = progress.fetch_add(1, Ordering::Relaxed) + 1;
-            if now == n_rows || now.is_multiple_of(progress_step) {
-                log::debug!(
-                    "[BMS batched dH progress] rows={}/{} dirs={} elapsed={:.3}s",
-                    now,
-                    n_rows,
-                    n_dirs,
-                    progress_started.elapsed().as_secs_f64(),
-                );
-            }
-        };
         let dense_contiguous_rows = weighted_rows.len() == n
             && weighted_rows
                 .iter()
                 .enumerate()
                 .all(|(row, wr)| wr.index == row && wr.weight == 1.0);
-        // Pre-warm the per-row caches the row loop transitively reaches, so the
-        // first row to enter the par_iter does not lazily run a nested
-        // `into_par_iter()` inside a lazy cache initializer / `RayonSafeOnce`
-        // race and starve the outer pool. Two distinct hazards:
-        //   1. The rigid third-derivative tensor cache (`rigid_third_full_cached`).
-        //      Used by the chunked / else branches when `!flex_active`; harmless
-        //      to populate even when the `!flex_active` rank-1 branch will not
-        //      consult it.
-        //   2. Lazy dense materialization of any kernel / coefficient-transform
-        //      design operator (`ChunkedKernelDesignOperator::materialized_combined`
-        //      → `build_row_chunk_combined` runs `par_chunks_mut`). Multiple
-        //      racing outer workers each spawn that nested parallel build, and
-        //      with the rigid rank-1 row body (`dot_row_view`, `syr_row_into`)
-        //      every row touches both designs — guaranteed contention. Touching
-        //      a single row on the main thread before the par_iter forces the
-        //      lazy build once, leaving the par_iter body to read
-        //      already-materialized `Array2` rows in O(p).
-        // Mirrors the same discipline applied in
-        // `exact_newton_joint_hessiansecond_directional_derivative_from_cache`.
-        if !flex_active && n > 0 {
-            let warmed = self.rigid_third_full_cached(block_states, cache, 0)?;
-            ensure_finite_third_full_cache_row(
-                warmed,
-                "compute_gradient_and_hessian_via_psi_axes rigid third-cache warm-up",
-            )?;
-        }
-        // FLEX analogue: prewarm the degree-15 cell-moment bundle once, serially,
-        // so the per-row third-order recompute reuses prebuilt moments instead
-        // of recomputing them per row across all directions/chunks (gam#683).
-        if flex_active && n > 0 {
-            self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
-        }
-        if n > 0 {
-            let warm_marg = Array1::<f64>::zeros(slices.marginal.end - slices.marginal.start);
-            let marginal_probe = self.marginal_design.dot_row_view(0, warm_marg.view());
-            if !marginal_probe.is_finite() {
-                return Err(
-                    "compute_gradient_and_hessian_via_psi_axes marginal design warm-up produced a non-finite value"
-                        .to_string(),
-                );
-            }
-            let warm_log = Array1::<f64>::zeros(slices.slope.end - slices.slope.start);
-            let slope_probe = self.slope_design.dot_row_view(0, warm_log.view());
-            if !slope_probe.is_finite() {
-                return Err(
-                    "compute_gradient_and_hessian_via_psi_axes slope design warm-up produced a non-finite value"
-                        .to_string(),
-                );
-            }
-        }
-        let mut accs = if dense_contiguous_rows {
+        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
+        self.materialize_designs(slices);
+        let derivatives = if dense_contiguous_rows {
             // Each chunk projects its rows' directions with one product per
             // design and closes the marginal and slope blocks with one weighted
             // Gram per direction, `Xᵀ diag(w) X`. The rows are contiguous with
             // unit weight, so the chunk borrows the design rows.
             let chunk_rows = gam_linalg::pairwise_reduce::BASE_CHUNK;
-            let marginal_dirs = Self::stacked_direction_block(d_beta_flats, slices.marginal.clone());
-            let slope_dirs = Self::stacked_direction_block(d_beta_flats, slices.slope.clone());
+            let marginal_dirs = Self::stacked_direction_block(directions, slices.marginal.clone());
+            let slope_dirs = Self::stacked_direction_block(directions, slices.slope.clone());
             let visit_chunk = |chunk: usize,
                                accs: &mut [BernoulliBlockHessianAccumulator]|
              -> Result<(), String> {
@@ -3200,7 +2729,7 @@ impl BernoulliMarginalSlopeFamily {
                             local,
                             slices,
                             primary,
-                            d_beta_flats,
+                            directions,
                             &marginal_projected,
                             &slope_projected,
                         );
@@ -3230,7 +2759,6 @@ impl BernoulliMarginalSlopeFamily {
                             w_gg[idx][local] = third[1][1];
                         }
                     }
-                    bump_progress(&progress);
                 }
                 for (idx, acc) in accs.iter_mut().enumerate() {
                     acc.add_weighted_design_grams_from_chunks(
@@ -3246,7 +2774,7 @@ impl BernoulliMarginalSlopeFamily {
              -> Result<(), String> {
                 let WeightedOuterRow { index: row, weight, .. } = weighted_rows[index];
                 if flex_active {
-                    let row_dirs = d_beta_flats
+                    let row_dirs = directions
                         .iter()
                         .map(|direction| {
                             self.row_primary_direction_from_flat(row, slices, primary, direction)
@@ -3267,7 +2795,7 @@ impl BernoulliMarginalSlopeFamily {
                     }
                 } else {
                     let full = self.rigid_third_full_cached(block_states, cache, row)?;
-                    for (acc, direction) in accs.iter_mut().zip(d_beta_flats) {
+                    for (acc, direction) in accs.iter_mut().zip(directions) {
                         let dq = self
                             .marginal_design
                             .dot_row_view(row, direction.slice(s![slices.marginal.clone()]));
@@ -3278,330 +2806,64 @@ impl BernoulliMarginalSlopeFamily {
                         acc.add_pullback_rigid_2x2(self, row, &third, weight);
                     }
                 }
-                bump_progress(&progress);
                 Ok(())
             };
             Self::fold_hessian_accumulators(n_rows, n_dirs, make_accs, visit_row)?
         };
 
-        let elapsed = started.elapsed().as_secs_f64();
-        log::debug!(
-            "[BMS batched dH] n={} rows={} p={} dirs={} elapsed={:.3}s",
-            n,
-            n_rows,
-            slices.total,
-            n_dirs,
-            elapsed
-        );
-        let operators = accs
-            .drain(..)
-            .map(|acc| Some(Arc::new(acc.into_operator(slices)) as Arc<dyn HyperOperator>))
-            .collect();
         drop(process_monitor_guard);
-        Ok(operators)
+        Ok(derivatives)
     }
 
-    /// The dense second Hessian derivative along two directions, over every row, or over the rows of
-    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let slices = &cache.slices;
-        let primary = &cache.primary;
-        let n = self.y.len();
-        let make_acc = || BernoulliBlockHessianAccumulator::new(slices);
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
-
-        // Eager-prime the per-row uncontracted fourth-derivative cache *before*
-        // entering the per-row `par_iter` so the cache's nested-`par_iter`
-        // build does not race with Rayon workers already inside the outer
-        // loop — see `feedback_oncelock_rayon_deadlock` and the mirror
-        // pre-warm for the third-derivative tensor at the top of
-        // `compute_gradient_and_hessian_via_psi_axes`. Skipped on the FLEX
-        // path because that branch routes through the flex jet machinery
-        // instead of `rigid_fourth_full_cached`.
-        if !self.effective_flex_active(block_states)? {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "exact_newton_joint_hessiansecond_directional_derivative_from_cache rigid fourth-cache warm-up",
-            )?;
+    /// Builds a lazily materialized design before a row fan-out: every worker that
+    /// reads an unbuilt one would start its own build.
+    fn materialize_designs(&self, slices: &BlockSlices) {
+        for (design, block) in
+            [(&self.marginal_design, &slices.marginal), (&self.slope_design, &slices.slope)]
+        {
+            design.dot_row_view(0, Array1::<f64>::zeros(block.len()).view());
         }
-        // FLEX analogue: prewarm the degree-21 cell-moment bundle so the per-row
-        // fourth-order recompute reuses prebuilt moments rather than recomputing
-        // them per row on every operator application. The fourth-order recompute
-        // reads degree-21 cells (gam#683).
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-
-        // ── Rigid closed-form: 4th-order scalar kernel ───────────────
-        if !self.effective_flex_active(block_states)? {
-            let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |index_range| -> Result<_, String> {
-                    let mut acc = make_acc();
-                    for wr in &weighted_rows[index_range] {
-                        let row = wr.index;
-                        let w = wr.weight;
-                        let uq = self
-                            .marginal_design
-                            .dot_row_view(row, d_beta_u_flat.slice(s![slices.marginal.clone()]));
-                        let ug = self
-                            .slope_design
-                            .dot_row_view(row, d_beta_u_flat.slice(s![slices.slope.clone()]));
-                        let vq = self
-                            .marginal_design
-                            .dot_row_view(row, d_beta_v_flat.slice(s![slices.marginal.clone()]));
-                        let vg = self
-                            .slope_design
-                            .dot_row_view(row, d_beta_v_flat.slice(s![slices.slope.clone()]));
-                        let t = self.rigid_fourth_full_cached(block_states, cache, row)?;
-                        let f = contract_fourth_full(t, uq, ug, vq, vg);
-                        let mut f_arr = Array2::from_shape_fn((2, 2), |(a, b)| f[a][b]);
-                        if w != 1.0 {
-                            f_arr.mapv_inplace(|v| v * w);
-                        }
-                        acc.add_pullback(self, row, slices, primary, &f_arr);
-                    }
-                    Ok(acc)
-                },
-                |mut left, right| -> Result<_, String> {
-                    left.add(&right);
-                    Ok(left)
-                },
-            )?
-            .unwrap_or_else(make_acc);
-            return Ok(Some(block_acc.to_dense(slices)));
-        }
-
-        let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            weighted_rows.len(),
-            |index_range| -> Result<_, String> {
-                let mut acc = make_acc();
-                for wr in &weighted_rows[index_range] {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let row_u =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_u_flat)?;
-                    let row_v =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_v_flat)?;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let mut fourth = self.row_primary_fourth_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_u,
-                        &row_v,
-                    )?;
-                    if w != 1.0 {
-                        fourth.mapv_inplace(|v| v * w);
-                    }
-                    acc.add_pullback(self, row, slices, primary, &fourth);
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<_, String> {
-                left.add(&right);
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(make_acc);
-        Ok(Some(block_acc.to_dense(slices)))
     }
 
-    /// The second Hessian derivative along two directions, as an operator, over every row, or over the rows of
-    /// `options.outer_score_subsample` with their Horvitz-Thompson weights.
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache(
+    /// The Hessian's second derivative along each pair of directions, over every
+    /// row, or over the rows of `options.outer_score_subsample` with their
+    /// Horvitz-Thompson weights.
+    pub(super) fn joint_hessian_second_derivatives(
         &self,
         block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
+        pairs: &[(&Array1<f64>, &Array1<f64>)],
         cache: &BernoulliMarginalSlopeExactEvalCache,
         options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        let slices = &cache.slices;
-        let primary = &cache.primary;
-        let n = self.y.len();
-        let make_acc = || BernoulliBlockHessianAccumulator::new(slices);
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
-
-        // Eager-prime the per-row uncontracted fourth-derivative cache *before*
-        // entering the per-row `par_iter` to avoid the lazy-cache-under-rayon
-        // deadlock pattern — see `feedback_oncelock_rayon_deadlock`.
-        if !self.effective_flex_active(block_states)? {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache rigid fourth-cache warm-up",
-            )?;
-        }
-        // FLEX analogue: prewarm the degree-21 cell-moment bundle so the per-row
-        // fourth-order recompute reuses prebuilt moments rather than recomputing
-        // them per row on every operator application. The fourth-order recompute
-        // reads degree-21 cells (gam#683).
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-
-        if !self.effective_flex_active(block_states)? {
-            let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |index_range| -> Result<_, String> {
-                    let mut acc = make_acc();
-                    for wr in &weighted_rows[index_range] {
-                        let row = wr.index;
-                        let w = wr.weight;
-                        let uq = self
-                            .marginal_design
-                            .dot_row_view(row, d_beta_u_flat.slice(s![slices.marginal.clone()]));
-                        let ug = self
-                            .slope_design
-                            .dot_row_view(row, d_beta_u_flat.slice(s![slices.slope.clone()]));
-                        let vq = self
-                            .marginal_design
-                            .dot_row_view(row, d_beta_v_flat.slice(s![slices.marginal.clone()]));
-                        let vg = self
-                            .slope_design
-                            .dot_row_view(row, d_beta_v_flat.slice(s![slices.slope.clone()]));
-                        let t = self.rigid_fourth_full_cached(block_states, cache, row)?;
-                        let f = contract_fourth_full(t, uq, ug, vq, vg);
-                        let mut f_arr = Array2::from_shape_fn((2, 2), |(a, b)| f[a][b]);
-                        if w != 1.0 {
-                            f_arr.mapv_inplace(|v| v * w);
-                        }
-                        acc.add_pullback(self, row, slices, primary, &f_arr);
-                    }
-                    Ok(acc)
-                },
-                |mut left, right| -> Result<_, String> {
-                    left.add(&right);
-                    Ok(left)
-                },
-            )?
-            .unwrap_or_else(make_acc);
-            return Ok(Some(
-                Arc::new(block_acc.into_operator(slices)) as Arc<dyn HyperOperator>
-            ));
-        }
-
-        let block_acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            weighted_rows.len(),
-            |index_range| -> Result<_, String> {
-                let mut acc = make_acc();
-                for wr in &weighted_rows[index_range] {
-                    let row = wr.index;
-                    let w = wr.weight;
-                    let row_u =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_u_flat)?;
-                    let row_v =
-                        self.row_primary_direction_from_flat(row, slices, primary, d_beta_v_flat)?;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let mut fourth = self.row_primary_fourth_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &row_u,
-                        &row_v,
-                    )?;
-                    if w != 1.0 {
-                        fourth.mapv_inplace(|v| v * w);
-                    }
-                    acc.add_pullback(self, row, slices, primary, &fourth);
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<_, String> {
-                left.add(&right);
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(make_acc);
-        Ok(Some(
-            Arc::new(block_acc.into_operator(slices)) as Arc<dyn HyperOperator>
-        ))
-    }
-
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_pairs: &[(Array1<f64>, Array1<f64>)],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        if d_beta_pairs.is_empty() {
+    ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
+        if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        let slices = &cache.slices;
-        let primary = &cache.primary;
+        let (slices, primary) = (&cache.slices, &cache.primary);
         let n = self.y.len();
         let weighted_rows = cache.outer_weighted_rows_cached(options, n);
         let mut unique_dirs = Vec::<Array1<f64>>::new();
-        let mut pair_indices = Vec::<(usize, usize)>::with_capacity(d_beta_pairs.len());
-        for (u, v) in d_beta_pairs {
-            let u_idx = Self::find_or_push_unique_direction(&mut unique_dirs, u);
-            let v_idx = Self::find_or_push_unique_direction(&mut unique_dirs, v);
-            pair_indices.push((u_idx, v_idx));
-        }
+        let pair_indices = pairs
+            .iter()
+            .map(|(u, v)| {
+                let u_idx = Self::find_or_push_unique_direction(&mut unique_dirs, u);
+                (u_idx, Self::find_or_push_unique_direction(&mut unique_dirs, v))
+            })
+            .collect::<Vec<_>>();
         let make_accs = || {
-            (0..d_beta_pairs.len())
+            pairs
+                .iter()
                 .map(|_| BernoulliBlockHessianAccumulator::new(slices))
                 .collect::<Vec<_>>()
         };
-
-        let started = std::time::Instant::now();
-        let n_rows = weighted_rows.len();
-        let n_pairs = d_beta_pairs.len();
-        let n_unique_dirs = unique_dirs.len();
+        let (n_rows, n_pairs) = (weighted_rows.len(), pairs.len());
         let flex_active = self.effective_flex_active(block_states)?;
-        let bundle_present = cache.row_cell_moments.is_some();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS batched d2H n={n} rows={n_rows} p={} pairs={n_pairs} unique_dirs={n_unique_dirs} flex={flex_active} cell_moments_bundle={bundle_present}",
-            slices.total
-        ));
-        log::debug!(
-            "[BMS batched d2H start] n={} rows={} p={} pairs={} unique_dirs={} flex={} cell_moments_bundle={}",
-            n,
-            n_rows,
+            "BMS Hessian second derivatives n={n} rows={n_rows} p={} pairs={n_pairs} unique_dirs={} flex={flex_active}",
             slices.total,
-            n_pairs,
-            n_unique_dirs,
-            flex_active,
-            bundle_present,
-        );
-        let progress = Arc::new(AtomicUsize::new(0));
-        let progress_step = (n_rows / 8).max(1);
-        let bump_progress = |progress: &AtomicUsize| {
-            let now = progress.fetch_add(1, Ordering::Relaxed) + 1;
-            if now == n_rows || now.is_multiple_of(progress_step) {
-                log::debug!(
-                    "[BMS batched d2H progress] rows={}/{} pairs={} unique_dirs={} elapsed={:.3}s",
-                    now,
-                    n_rows,
-                    n_pairs,
-                    n_unique_dirs,
-                    started.elapsed().as_secs_f64(),
-                );
-            }
-        };
-
-        if !flex_active && n > 0 {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "exact_newton_joint_hessiansecond_directional_derivative_operators_from_cache rigid fourth-cache warm-up",
-            )?;
-        }
-        // FLEX analogue: prewarm the degree-21 cell-moment bundle once, serially,
-        // so the per-row fourth-order recompute reuses prebuilt moments instead
-        // of recomputing them per row across all direction pairs. The
-        // fourth-order recompute reads degree-21 cells (gam#683).
-        if flex_active && n > 0 {
-            self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        }
+            unique_dirs.len()
+        ));
+        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
+        self.materialize_designs(slices);
         let visit_row = |index: usize,
                          accs: &mut [BernoulliBlockHessianAccumulator]|
          -> Result<(), String> {
@@ -3650,24 +2912,11 @@ impl BernoulliMarginalSlopeFamily {
                     acc.add_pullback_rigid_2x2(self, row, &fourth, weight);
                 }
             }
-            bump_progress(&progress);
             Ok(())
         };
-        let accs = Self::fold_hessian_accumulators(n_rows, n_pairs, make_accs, visit_row)?;
-        log::debug!(
-            "[BMS batched d2H done] n={} rows={} p={} pairs={} unique_dirs={} elapsed={:.3}s",
-            n,
-            n_rows,
-            slices.total,
-            n_pairs,
-            n_unique_dirs,
-            started.elapsed().as_secs_f64(),
-        );
+        let derivatives = Self::fold_hessian_accumulators(n_rows, n_pairs, make_accs, visit_row)?;
         drop(process_monitor_guard);
-        Ok(accs
-            .into_iter()
-            .map(|acc| Some(Arc::new(acc.into_operator(slices)) as Arc<dyn HyperOperator>))
-            .collect())
+        Ok(derivatives)
     }
 
     /// Fold `count` items into one Hessian accumulator per direction, across the
