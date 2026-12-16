@@ -692,8 +692,8 @@ pub enum SurfaceKind {
     /// Frequentist test p-value; audited as a type-I size curve under a
     /// simulated null (#1872 post-selection LR, #1873 Bartlett/Lawley).
     TestPValue,
-    /// Posterior-sample surface audited by SBC rank uniformity (NUTS,
-    /// ρ-posterior #1810, Polya-Gamma).
+    /// Posterior-sample surface audited by SBC rank uniformity (HMC,
+    /// ρ-posterior #1810).
     PosteriorSample,
 }
 

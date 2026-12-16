@@ -2155,8 +2155,7 @@ fn exp_neg_half_square(x: f64) -> f64 {
 ///
 /// Uses `libm::erfc` (msun double-precision implementation, ≤ 1 ulp) rather
 /// than `statrs::function::erf::erfc` (a 6-term rational approximation that
-/// carries ~3·10⁻¹¹ relative error around `|x| ≈ 1/√2` — see the existing
-/// `libm::erfc` consumer at `inference::polya_gamma_core::normal_cdf`). That
+/// carries ~3·10⁻¹¹ relative error around `|x| ≈ 1/√2`). That
 /// statrs error propagates directly into `T_0`, then through every higher
 /// moment `T_n` (the recurrence `T_n = a^{n-1}e^{-a²/2} − b^{n-1}e^{-b²/2}
 /// + (n-1)·T_{n-2}` walks `T_0` up two steps at a time), then through every

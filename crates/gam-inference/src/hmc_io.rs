@@ -2248,8 +2248,7 @@ impl Default for NutsConfig {
 ///
 /// Every constructor of a draw set stamps its own variant here, so the public
 /// `method` badge is a property of the draws and can never be re-derived from
-/// the model class by a downstream consumer (gam#2778: the Python badge keyed
-/// on `predict_model_class()` and reported `"nuts"` for closed-form draws).
+/// the model class by a downstream consumer (#2778).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PosteriorSampler {
     /// HMC split around the Gaussian (Laplace) approximation, corrected by a

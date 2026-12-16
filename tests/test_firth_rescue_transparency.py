@@ -7,9 +7,8 @@
 * When the estimator does change, the model says which estimator ran and
   why, in the same words in ``summary()``, the model ``repr`` and the CLI's
   ``gam summary``: all three print the line rendered by the engine.
-* Posterior draws under the Jeffreys prior come from the exact Pólya-Gamma
-  kernel with a Metropolis step for the ``|I(beta)|^(1/2)`` factor, and match
-  the posterior computed by quadrature within Monte Carlo error.
+* Posterior draws under the Jeffreys prior match the posterior computed by
+  quadrature within Monte Carlo error.
 """
 
 from __future__ import annotations
