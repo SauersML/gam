@@ -21,14 +21,14 @@ def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[
     failed = [case for case in cases if case["outcome"] != "passed"]
     clean = bool(run["complete"]) and bool(cases) and not failed
     lines = [f"## Quality suite: {'clean' if clean else 'FAILED'}", ""]
-    lines.append(f"{len(cases)} cases, {len(failed)} failed, {run['seconds']:.0f} s. Engine built from {run['engine'] or 'an unknown commit'}.")
     if earlier is not None:
         now, then = ({case["case"]: case["outcome"] == "passed" for case in one["cases"]} for one in (run, earlier))
         for what, names in (
             ("Started to fail", [name for name, ok in now.items() if not ok and then.get(name, True)]),
             ("Stopped failing", [name for name, ok in now.items() if ok and not then.get(name, True)]),
         ):
-            lines.append(f"{what} since the engine of {earlier['engine'] or 'an unknown commit'}: {', '.join(names) or 'none'}.")
+            lines.append(f"{what} since the engine of {earlier['engine'] or 'an unknown commit'}: {', '.join(names) or 'none'}.\n")
+    lines.append(f"{len(cases)} cases, {len(failed)} failed, {run['seconds']:.0f} s. Engine built from {run['engine'] or 'an unknown commit'}.")
     if not run["complete"]:
         lines.append(f"**The run did not finish.** Not measured: {', '.join(run['unfinished']) or 'unknown'}.")
     versus = [(case["case"].split("::", 1)[-1], r) for case in cases for r in case["records"] if r["kind"] == "versus"]

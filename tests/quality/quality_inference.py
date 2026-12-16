@@ -104,7 +104,11 @@ def test_unpenalized_fit_is_the_glm(quality: Quality, name: str, draw: Any, opti
 
 
 def test_posterior_draws(quality: Quality) -> None:
-    """NUTS intervals against mgcv's Metropolis-Hastings sampler of the same posterior."""
+    """NUTS intervals against mgcv's Metropolis-Hastings sampler of the same posterior.
+
+    The draws also check what predict() reports without sampling: the posterior
+    mean, and the width of the interval at the fitted smoothing parameter.
+    """
     grid = pd.DataFrame({"x": np.linspace(0.05, 0.95, 40)})
     truth = 0.3 + 1.2 * np.sin(2 * PI * grid.x.to_numpy())
 
@@ -119,14 +123,21 @@ def test_posterior_draws(quality: Quality) -> None:
   eta <- predict(m, test, type = "lpmatrix") %*% t(draws)
   out$mean <- rowMeans(plogis(eta))
   out$low <- plogis(apply(eta, 1, quantile, 0.05)); out$high <- plogis(apply(eta, 1, quantile, 0.95))"""
-    target, scores, errors, worst = logistic(truth), [], [], 0.0
+    target, scores, errors, worst, shifts, widths = logistic(truth), [], [], 0.0, [], []
     for index, split in enumerate(splits):
-        posterior = fit(split, "y ~ s(x, k=10)", family="binomial").sample(split.train, samples=1000, seed=index)
+        model = fit(split, "y ~ s(x, k=10)", family="binomial")
+        posterior = model.sample(split.train, samples=1000, seed=index)
         worst = max(worst, float(posterior.rhat))
         band = posterior.predict(grid, level=0.90)
         scores.append(interval_score(target, np.asarray(band["posterior_mean_lower"]), np.asarray(band["posterior_mean_upper"]), 0.90))
         errors.append(rmse(np.asarray(band["posterior_mean"]), target))
+        direct = predict(model, grid, interval=0.90, covariance_mode="conditional")
+        shifts.append(rmse(np.asarray(band["posterior_mean"]), direct["posterior_mean"]))
+        drawn = np.asarray(band["posterior_mean_upper"]) - np.asarray(band["posterior_mean_lower"])
+        widths.append(float(np.median(drawn / (direct["posterior_mean_upper"] - direct["posterior_mean_lower"]))))
     reference = run_r(body, splits)
     quality.bar("worst_rhat", worst, most=1.05)
+    quality.bar("drawn_minus_reported_mean", float(np.mean(shifts)), most=0.01)
+    quality.bar("drawn_over_reported_width", abs(float(np.mean(widths)) - 1), most=0.05)
     quality.versus("mgcv_gam.mh", "interval_score", scores, [interval_score(target, r["low"], r["high"], 0.90) for r in reference])
     quality.versus("mgcv_gam.mh", "posterior_mean_rmse", errors, [rmse(r["mean"], target) for r in reference])

@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from quality_harness import (
+    DATASETS,
     Quality,
     Split,
     auc,
@@ -222,6 +223,51 @@ def test_predicts_held_out_rows(quality: Quality, case: Real) -> None:
     reference = [case.loss(y, np.exp(r["eta"])) for r, y in zip(run_r(mgcv(formula, case.reference), splits), observed)]
     quality.bar("deviance_share_of_null", float(np.sum(gam) / np.sum(null)), most=case.null_share)
     quality.versus("mgcv", "held_out_deviance", gam, reference)
+
+
+def test_recovers_probability_by_age(quality: Quality) -> None:
+    """The reported probability is a posterior mean: near the truth, and with an honest band."""
+    ages = pd.read_csv(DATASETS / "haberman.csv", header=None)[0].astype(float)
+    data = pd.DataFrame({"age": ages})
+    truth = logistic(1.4 * np.sin((ages.to_numpy() - 30) / 13) - 0.9)
+    splits = replicates(lambda rng: Split(data.assign(y=rng.binomial(1, truth)), data), 25, seed=39)
+    gam = [predict(fit(s, "y ~ s(age)", family="binomial"), data, interval=0.95) for s in splits]
+    ours = [rmse(p["posterior_mean"], truth) for p in gam]
+    theirs = [rmse(logistic(r["eta"]), truth) for r in run_r(mgcv("y ~ s(age)", "binomial()"), splits)]
+    quality.bar("rmse_share_of_range", float(np.mean(ours) / np.ptp(truth)), most=0.25)
+    covered = [np.mean((p["posterior_mean_lower"] <= truth) & (truth <= p["posterior_mean_upper"])) for p in gam]
+    quality.bar("coverage", float(np.mean(covered)), least=0.80)
+    quality.versus("mgcv", "probability_rmse_to_truth", ours, theirs)
+
+
+@pytest.mark.parametrize("source", ["simulated", "visits"])
+def test_counts_against_boosted_gam(quality: Quality, source: str) -> None:
+    """Poisson smooths against InterpretML's boosted GAM with the Poisson objective."""
+    from interpret.glassbox import ExplainableBoostingRegressor
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x, z = rng.uniform(0, 10, (2, 250))
+        mean = np.exp(0.5 + 0.2 * np.sin(PI * x / 5) + 0.15 * np.cos(PI * z / 5))
+        data = pd.DataFrame({"x": x, "z": z, "y": rng.poisson(mean)})
+        return Split(data[:175], data[175:], {"mean": mean[175:]})
+
+    if source == "simulated":
+        splits, terms = replicates(simulate, 25, seed=40), "s(x, k=6) + s(z, k=6)"
+        target = [s.truth["mean"] for s in splits]
+    else:
+        data = dataset("badhealth.csv").rename(columns={"numvisit": "y"})[["age", "badh", "y"]].astype(float)
+        splits, terms = folds(data, 5, seed=41), "s(age, k=6) + badh"
+        target = [s.test["y"].to_numpy() for s in splits]
+    gam = [predict(fit(s, f"y ~ {terms}", family="poisson"), s.test)["posterior_mean"] for s in splits]
+    boosted = []
+    for s in splits:
+        model = ExplainableBoostingRegressor(objective="poisson_deviance", interactions=0, random_state=0)
+        model.fit(s.train.drop(columns="y").to_numpy(), s.train["y"].to_numpy())
+        boosted.append(np.clip(model.predict(s.test.drop(columns="y").to_numpy()), 1e-8, None))
+    losses = {name: [poisson_deviance(y, p) for y, p in zip(target, each)] for name, each in (("gam", gam), ("ebm", boosted))}
+    null = [poisson_deviance(y, np.full(y.size, s.train["y"].mean())) for y, s in zip(target, splits)]
+    quality.bar("deviance_share_of_constant", float(np.sum(losses["gam"]) / np.sum(null)), most=0.97)
+    quality.versus("ebm", "deviance", losses["gam"], losses["ebm"])
 
 
 def test_classifies_prostate(quality: Quality) -> None:
