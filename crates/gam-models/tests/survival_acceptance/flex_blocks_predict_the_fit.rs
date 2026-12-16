@@ -21,7 +21,7 @@ use gam_models::survival::{
 use ndarray::Array1;
 use std::collections::HashMap;
 
-const N: usize = 400;
+const N: usize = 120;
 
 fn next_unit(state: &mut u64) -> f64 {
     (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64

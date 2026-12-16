@@ -6703,7 +6703,10 @@ fn current_scalars_use_the_vector_covariance_scale_at_k_two_2473() {
         .unwrap()
         .materialize_identity(DesignMatrix::from(slope_design.clone()), &slope_offset)
         .unwrap();
-    let family = make_timewiggle_test_family(n, p_base, p_m, layout, z, covariance);
+    let mut family = make_timewiggle_test_family(n, p_base, p_m, layout, z, covariance);
+    // A per-score slope is not fitted beside a time wiggle.
+    (family.time_wiggle_knots, family.time_wiggle_degree) = (None, None);
+    family.time_wiggle_ncols = 0;
 
     let beta_time = Array1::from_iter((0..p_time).map(|j| 0.12 - 0.04 * j as f64));
     let beta_marginal = Array1::from_iter((0..p_m).map(|j| 0.07 + 0.03 * j as f64));

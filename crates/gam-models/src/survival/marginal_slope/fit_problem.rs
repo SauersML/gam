@@ -543,7 +543,7 @@ impl SurvivalFitProblem {
                 .map_err(FitFailure::invariant)?;
         let per_score = slope_topology.is_per_score();
         if per_score {
-            refuse_spatial_terms_beside_per_score_slope(&marginal_spec, &slope_spec, spec.z.ncols())?;
+            refuse_terms_beside_per_score_slope(&spec, &marginal_spec, &slope_spec)?;
         }
         let (tensored_slope, slope_follow_up) =
             tensorize_slope_design_over_time(slope_design.clone(), &spec.slope_template)
@@ -1036,14 +1036,23 @@ impl SurvivalFitProblem {
     }
 }
 
-/// The ψ terms of a spatial length scale are formed on the shared-slope row
-/// program, and the length-scale search rebuilds the slope block from one spec.
-fn refuse_spatial_terms_beside_per_score_slope(
+/// The per-score row terms read the location indices as linear in the time
+/// coefficients. The ψ terms of a spatial length scale are formed on the
+/// shared-slope row program, and the length-scale search rebuilds the slope
+/// block from one spec.
+fn refuse_terms_beside_per_score_slope(
+    spec: &SurvivalMarginalSlopeTermSpec,
     marginal_spec: &TermCollectionSpec,
     slope_spec: &TermCollectionSpec,
-    score_count: usize,
 ) -> Result<(), SurvivalMarginalSlopeError> {
-    let reason = if !spatial_length_scale_term_indices(marginal_spec).is_empty() {
+    let score_count = spec.z.ncols();
+    let reason = if spec.timewiggle_block.is_some() {
+        format!(
+            "a time wiggle beside a per-score slope over K={score_count} scores is refused: the \
+             per-score likelihood reads the baseline as linear in its coefficients, so the wiggle \
+             would be left out of its derivatives"
+        )
+    } else if !spatial_length_scale_term_indices(marginal_spec).is_empty() {
         format!(
             "a spatial length-scale term in the marginal formula of a per-score slope over \
              K={score_count} scores is refused: its length-scale derivatives are formed on the \
