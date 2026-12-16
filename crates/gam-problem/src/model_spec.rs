@@ -2365,9 +2365,7 @@ pub const COUNT_RESPONSE_SUPPORT_REQUIREMENT: &str =
 /// non-integer response reaches this contract only when the caller names the
 /// family.
 pub const POISSON_RESPONSE_SUPPORT_REQUIREMENT: &str =
-    "finite non-negative response values (y ≥ 0); a non-integer y is evaluated through the \
-     ln Γ(y+1) continuation of the log-mass, which under a log link leaves the fit a function of \
-     Xᵀy (the Poisson quasi-likelihood at dispersion one)";
+    "finite non-negative response values (y ≥ 0), whole numbers or not";
 
 /// The row-level Poisson response contract: finite and non-negative. See
 /// [`POISSON_RESPONSE_SUPPORT_REQUIREMENT`] for why integrality is not required.

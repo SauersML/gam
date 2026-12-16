@@ -49,7 +49,7 @@ pub enum SavedModelError {
         expected: u64,
     },
     /// The text is not a model document of the expected shape.
-    #[error("the saved model is not a model document: {reason}")]
+    #[error("the saved model is not a model document; use a file that gam saved ({reason})")]
     Malformed {
         /// What the parser refused.
         reason: String,

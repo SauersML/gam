@@ -459,7 +459,7 @@ pub fn parse_survival_likelihood_mode(raw: &str) -> Result<SurvivalLikelihoodMod
         "latent-binary" => Ok(SurvivalLikelihoodMode::LatentBinary),
         other => Err(SurvivalConstructionError::UnsupportedDistribution {
             reason: format!(
-                "unsupported --survival-likelihood '{other}'; use transformation|weibull|location-scale|marginal-slope|latent|latent-binary"
+                "unknown survival likelihood '{other}'; use transformation|weibull|location-scale|marginal-slope|latent|latent-binary"
             ),
         }
         .into()),

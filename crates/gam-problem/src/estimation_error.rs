@@ -493,9 +493,9 @@ pub enum EstimationError {
     },
 
     #[error(
-        "Pre-fit rank deficiency detected in the realized unpenalized design: rank {rank} < {num_unpenalized_columns} \
-        unpenalized columns (min eigenvalue {min_eigenvalue:.3e}, tolerance {tolerance:.3e}, columns {column_indices:?}). \
-        Remove/reparameterize the aliased columns or add an explicit penalty/constraint before fitting."
+        "Pre-fit rank deficiency: some unpenalized terms carry the same information, so their coefficients \
+        are not determined (rank {rank} < {num_unpenalized_columns} columns; min eigenvalue {min_eigenvalue:.3e}, \
+        tolerance {tolerance:.3e}, design columns {column_indices:?})."
     )]
     PrefitRankDeficientDesignDetected {
         rank: usize,
@@ -814,7 +814,7 @@ pub enum EstimationError {
     /// this is a fact about the trial point, and the outer search walks away
     /// from it (#4468).
     #[error(
-        "The penalized inner solve did not resolve at this smoothing strength ({context}).          The object that failed carries the penalty, so a heavier penalty can resolve it;          the outer search treats this smoothing strength as infeasible."
+        "The penalized inner solve did not resolve at this smoothing strength ({context}). The object that failed carries the penalty, so a heavier penalty can resolve it; the outer search treats this smoothing strength as infeasible."
     )]
     InnerSolveUnresolvedAtRho { context: &'static str },
 
@@ -825,7 +825,7 @@ pub enum EstimationError {
     /// it is fatal, and it is the one class for which "reduce the number of
     /// knots or increase regularization" is the right advice (#3310, #4468).
     #[error(
-        "The model is not identified by its design and penalty together ({context}): the          penalized Hessian is singular at every smoothing strength, so no smoothing          parameter can be scored. Reduce the number of basis functions, or penalize the          direction the design does not identify."
+        "The model is not identified by its design and penalty together ({context}): the penalized Hessian is singular at every smoothing strength, so no smoothing parameter can be scored. Reduce the number of basis functions, or penalize the direction the design does not identify."
     )]
     ModelIsUnidentified { context: &'static str },
 
@@ -835,7 +835,7 @@ pub enum EstimationError {
     /// producers factor λ-free objects — the unpenalized Gram `XᵀWX`, a tangent
     /// precision — so no smoothing strength repairs it.
     #[error(
-        "The {context} factor is singular at coordinate {index}: its pivot is {pivot:.3e}.          The factored operator carries no penalty, so no smoothing strength repairs it."
+        "The {context} factor is singular at coordinate {index}: its pivot is {pivot:.3e}. The factored operator carries no penalty, so no smoothing strength repairs it."
     )]
     SingularFactorPivot {
         context: &'static str,
@@ -848,7 +848,7 @@ pub enum EstimationError {
     /// no numerical value at all, so the failure has no conditioning content
     /// and no smoothing strength changes it (#4468).
     #[error(
-        "The sparse factorization's {stage} stage failed. That stage reads only the          sparsity pattern, so the failure is structural: it carries no conditioning and          no smoothing strength changes it."
+        "The sparse factorization's {stage} stage failed. That stage reads only the sparsity pattern, so the failure is structural: it carries no conditioning and no smoothing strength changes it."
     )]
     SymbolicFactorizationFailed { stage: &'static str },
 
@@ -1029,16 +1029,19 @@ impl EstimationError {
     /// the two front ends disagreed (#2470).
     #[must_use]
     pub fn advice(&self) -> Option<String> {
-        const SEPARATION: &str = "Enable Firth/Jeffreys bias reduction, remove or regularize \
-             the separating predictor, or switch link via link(type=...).";
+        const SEPARATION: &str = "Use Firth/Jeffreys bias reduction (firth=True, or --firth on the \
+             command line), remove or regularize the separating predictor, or switch link via \
+             link(type=...).";
         // A Firth-capable binomial fit adopts the Jeffreys prior on a pre-fit
         // certificate (#3129), so the certificate reaches the caller only when
         // the prior cannot be armed: optimized link parameters (#2654).
         const PREFIT_SEPARATION: &str = "Fix the SAS or mixture link parameters instead of \
              optimizing them so the Jeffreys prior can be fitted, remove or regularize the \
              separating predictor, or switch link via link(type=...).";
-        const CONDITIONING: &str = "Check for collinear or constant predictors and overly \
-             complex smooth bases.";
+        const NOT_CONVERGED: &str = "There is no model, because the fit stopped before it reached \
+             an optimum. Try fewer terms or a smaller k, and look for a separated outcome, extreme \
+             values, or two columns that carry the same information. If that does not help, please \
+             report this message at https://github.com/SauersML/gam/issues.";
         match self {
             Self::BasisError(inner) => inner.advice(),
             Self::OuterObjectiveEvaluationFailed { source, .. } => {
@@ -1069,7 +1072,8 @@ impl EstimationError {
                  that force the mean to the boundary."
             )),
             Self::PrefitRankDeficientDesignDetected { column_indices, .. } => Some(format!(
-                "Matrix conditioning issue in unpenalized columns {column_indices:?}. {CONDITIONING}"
+                "Look among design columns {column_indices:?} for one that is constant, a copy or a \
+                 sum of others, and remove it."
             )),
             Self::ModelIsUnidentified { .. }
             | Self::InnerSolveUnresolvedAtRho { .. }
@@ -1077,10 +1081,14 @@ impl EstimationError {
             | Self::SymbolicFactorizationFailed { .. }
             | Self::HessianNotPositiveDefinite { .. }
             | Self::LinearSystemSolveFailed(_)
-            | Self::EigendecompositionFailed(_) => Some(format!(
-                "Matrix conditioning issue detected. {CONDITIONING}"
-            )),
-            _ => None,
+            | Self::EigendecompositionFailed(_) => Some(
+                "Look for constant or collinear predictors, and try a smaller k.".to_string(),
+            ),
+            _ => matches!(
+                self.failure_category(),
+                FailureCategory::Convergence | FailureCategory::StartupSeeds
+            )
+            .then(|| NOT_CONVERGED.to_string()),
         }
     }
 
@@ -1863,7 +1871,7 @@ mod tests {
         let advice = wrapped
             .advice()
             .expect("conditioning advice survives the wrap");
-        assert!(advice.contains("conditioning"), "{advice}");
+        assert!(advice.contains("collinear"), "{advice}");
 
         let input = EstimationError::InvalidInput("frame mismatch".to_string())
             .wrap_preserving_trial_point("inner state");
@@ -1906,7 +1914,7 @@ mod tests {
             wrapped
                 .advice()
                 .expect("typed advice")
-                .contains("conditioning")
+                .contains("collinear")
         );
         assert!(std::error::Error::source(&wrapped).is_some());
         assert!(!wrapped.is_trial_point_infeasible());

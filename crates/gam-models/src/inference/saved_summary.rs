@@ -1742,10 +1742,9 @@ fn residual_cascade_report_input(
     )];
     if let Some(refinement) = fit.refinement.as_ref() {
         notes.push(format!(
-            "Refinement stopped where one more level stopped earning its own Occam \
-             factor: the complete candidate level buys {:.2e} of penalized objective \
-             against a break-even of {:.2e}, for {:+.2e} of restricted log-likelihood.",
-            refinement.gain, refinement.tolerance, refinement.evidence,
+            "Refinement stopped because one more level would improve the penalized objective by \
+             only {:.2e}, and it has to earn {:.2e}.",
+            refinement.gain, refinement.tolerance,
         ));
     }
     ReportInput {

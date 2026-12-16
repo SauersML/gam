@@ -98,7 +98,7 @@ impl IntervalReference {
     pub fn central_multiplier(self, level: f64) -> Result<f64, EstimationError> {
         if !(level.is_finite() && level > 0.0 && level < 1.0) {
             return Err(EstimationError::InvalidInput(format!(
-                "confidence_level must be in (0,1), got {level}"
+                "the interval level must be between 0 and 1, such as 0.95; got {level}"
             )));
         }
         self.quantile(0.5 + 0.5 * level)

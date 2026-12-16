@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
+  column, the row or the option at fault. A missing column gives the same message from the data
+  file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
+  once when the data file and the formula are swapped or when the folder given in `--out` does not
+  exist; the missing folder used to show only after the fit. Code that compares message texts has to
+  change. In Rust, `WorkflowError::FormulaDsl` has no `context` field any more.
+
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
   time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
