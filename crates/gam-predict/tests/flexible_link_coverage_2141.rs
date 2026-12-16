@@ -112,8 +112,8 @@ fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     );
     // 3 of 200 samples were refused when this was written, which is a fault of its own.
     assert!(refused.len() <= 5, "refused: {refused:#?}");
-    // Both were 0.92 on 197 other samples; the bounds leave about three Monte Carlo standard
-    // errors for 100. Intervals that are too wide fail too.
+    // On 197 other samples the ratio was 0.96 and the coverage 0.92; 0.88 is about 2.5 Monte
+    // Carlo standard errors lower for 100. Intervals that are too wide fail too.
     assert!(
         (0.8..=1.25).contains(&ratio),
         "reported over actual error {ratio:.3}"
