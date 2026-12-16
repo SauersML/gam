@@ -3635,10 +3635,6 @@ dependencies = [
  "libm",
  "log",
  "ndarray 0.17.2",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "objc2-metal-performance-shaders",
  "rayon",
  "serde",
  "serde_json",
@@ -6206,18 +6202,6 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
-]
-
-[[package]]
-name = "objc2-metal-performance-shaders"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a10f15ff4e2045f947ffca8a17fc351b155c321de16f04278a008a1f446784"
-dependencies = [
- "bitflags 2.13.1",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
 ]
 
 [[package]]
