@@ -1781,7 +1781,8 @@ impl MixedAxisRule {
 
     /// `Ψ` and its node measure from the excess `ΔF` at every node. An
     /// infeasible node (`ΔF = +∞`) is dropped from each piece it is in, as the
-    /// tensor rule drops it; the anchor is the mode and always feasible.
+    /// tensor rule drops it, and so is one whose mass rounds to zero; the anchor is
+    /// the mode and always feasible.
     pub(super) fn posterior(&self, excesses: &[f64]) -> Result<MixedAxisPosterior, EstimationError> {
         let q = self.node_count();
         if excesses.len() != q {
@@ -1818,6 +1819,7 @@ impl MixedAxisRule {
             let nodes: Vec<(usize, f64)> = feasible
                 .into_iter()
                 .map(|(node, lw)| (node, (lw - log_mass).exp()))
+                .filter(|&(_, prob)| prob > 0.0)
                 .collect();
             for &(node, prob) in &nodes {
                 node_weights[node] += piece.coefficient * prob;

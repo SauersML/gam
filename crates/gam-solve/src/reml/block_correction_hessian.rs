@@ -798,6 +798,10 @@ fn piece_second_order(
     let mut node_gradients: Vec<(f64, Array1<f64>)> = Vec::with_capacity(feasible.len());
     for (tau, sensitivity, lw, ngs) in feasible {
         let prob = (lw - log_mass).exp();
+        // A node whose mass rounds to zero adds nothing, and its row derivatives can overflow.
+        if prob == 0.0 {
+            continue;
+        }
         // The displacement the excess and score were evaluated at, bit for bit:
         // on a truncated axis a node can sit one rounding from the end `η = 0`.
         let s = piece_target.displacement(&Array1::from_elem(1, tau / sqrt_lambda));

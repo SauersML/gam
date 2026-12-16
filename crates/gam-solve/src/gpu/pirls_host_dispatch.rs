@@ -130,8 +130,7 @@ where
                 Err(e) => return Some(Err(e)),
             };
             let gpu_input = GpuGaussianPlsInput {
-                xtwx_orig: cache.xtwx_orig.view(),
-                xtwy_orig: cache.xtwy_orig.view(),
+                fixed_cache: cache,
                 s_transformed: s_transformed.view(),
                 qs: qs_view,
                 likelihood: &config.likelihood,
@@ -144,7 +143,6 @@ where
                 x_transformed_design,
                 coordinate_frame,
                 linear_constraints: linear_constraints.clone(),
-                centered_weighted_y_sq: cache.centered_weighted_y_sq,
                 frozen_rows: cost_only_gaussian_rows.map(Arc::clone),
             };
             if let Some(result) = try_gpu_gaussian_pls_dispatch(gpu_input) {
