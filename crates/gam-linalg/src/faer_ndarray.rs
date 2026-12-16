@@ -923,8 +923,13 @@ fn scale_by_power_of_two(mut target: MatMut<'_, f64>, mut exponent: i32) {
     }
 }
 
+/// The binade that [`scale_for_householder`] moves a matrix to. Half the exponent range would keep
+/// the most entries above one, but faer squares the norm of a column that is not contiguous, and
+/// `(√m · 2^481)²` has to stay finite.
+const HOUSEHOLDER_BINADE: i32 = 480;
+
 /// Scale a matrix about to be Householder-factored so its largest entry lies
-/// in `[2^k, 2^(k+1))`, `2^k ≤ √f64::MAX`, and return the exponent applied.
+/// in [`HOUSEHOLDER_BINADE`], and return the exponent applied.
 ///
 /// faer's column norm (`norm_l2`, once per reflector) accumulates
 /// `Σ (x·√f64::MIN_POSITIVE)²` alongside `Σ x²`, and every product of the
@@ -937,16 +942,15 @@ fn scale_by_power_of_two(mut target: MatMut<'_, f64>, mut exponent: i32) {
 /// The scaling is exact, `Q` is scale-free (the reflector essentials and
 /// block coefficients are ratios), and `R` scales with `A`, so the caller
 /// unscales `R` and nothing else. No step overflows: orthogonal transforms
-/// keep every entry within its column's norm, at most `√m · 2^(k+1)`,
-/// reflector essentials are at most one in magnitude, and `norm_l2` switches
-/// to its small-scaled accumulator whenever `Σ x²` could overflow.
+/// keep every entry within its column's norm, and reflector essentials are at
+/// most one in magnitude.
 fn scale_for_householder(target: MatMut<'_, f64>) -> i32 {
     let mut largest = 0.0_f64;
     zip!(target.as_ref()).for_each(|unzip!(entry)| largest = largest.max(entry.abs()));
     if largest == 0.0 || !largest.is_finite() {
         return 0;
     }
-    let exponent = binary_exponent(f64::MAX.sqrt()) - binary_exponent(largest);
+    let exponent = HOUSEHOLDER_BINADE - binary_exponent(largest);
     scale_by_power_of_two(target, exponent);
     exponent
 }
@@ -3270,7 +3274,7 @@ mod householder_scaling_tests {
     }
 
     /// Every scale of the same matrix normalizes to the same words, whose
-    /// largest entry shares the binade of `√f64::MAX`. On the unscaled
+    /// largest entry lies in [`HOUSEHOLDER_BINADE`]. On the unscaled
     /// rare-event root faer's small-scaled norm accumulator
     /// `(x·√f64::MIN_POSITIVE)²` is subnormal for every entry; once scaled,
     /// every column reaches the normal range.
@@ -3285,9 +3289,8 @@ mod householder_scaling_tests {
         );
         let mut reference = a.to_owned();
         let reference_exponent = scale_for_householder(reference.as_mut());
-        let target = binary_exponent(f64::MAX.sqrt());
         let largest = reference.norm_max();
-        assert_eq!(binary_exponent(largest), target);
+        assert_eq!(binary_exponent(largest), HOUSEHOLDER_BINADE);
         assert!(
             reference
                 .col_iter()
@@ -3338,6 +3341,21 @@ mod householder_scaling_tests {
                 "R of 2^{k}·A is not 2^{k}·R(A) word for word"
             );
         }
+    }
+
+    /// Columns whose norm is many times their largest entry, stored by rows: `R` stays finite and
+    /// `RᵀR = AᵀA`.
+    #[test]
+    fn householder_r_of_a_matrix_stored_by_rows_does_not_overflow() {
+        let a = Array2::from_shape_fn((300, 40), |(i, j)| 1.0 + (0.7 * (i * (j + 1)) as f64).sin());
+        let gram = a.t().dot(&a);
+        let r = householder_r(a);
+        let gap = &r.t().dot(&r) - &gram;
+        let largest = gram.iter().copied().fold(0.0, f64::max);
+        assert!(
+            gap.iter().all(|value| value.abs() <= 1e-12 * largest),
+            "RᵀR misses AᵀA, or is not finite"
+        );
     }
 
     #[test]
