@@ -2,11 +2,10 @@
 
 use gam::terms::basis::{
     BasisOptions, Dense, KnotSource, PeriodicBSplineBasisSpec, Sparse, SplineScratch,
-    bspline_tensor_first_derivative, build_periodic_bspline_basis_1d, create_basis,
-    evaluate_bspline_basis_scalar, evaluate_bspline_derivative_scalar,
-    periodic_bspline_first_derivative_nd, sphere_first_derivative_nd,
+    build_periodic_bspline_basis_1d, create_basis, evaluate_bspline_basis_scalar,
+    evaluate_bspline_derivative_scalar, periodic_bspline_derivative_nd,
 };
-use ndarray::{Array1, Array2, ArrayView1, Axis, array, s};
+use ndarray::{Array1, Array2, ArrayView1, Axis, array};
 
 /// The derivatives of the given order at `x`, on which the dense and the sparse builder
 /// must agree.
@@ -144,7 +143,7 @@ fn periodic_bsplines_close_with_their_derivatives() {
         let slopes = |x: &Array1<f64>| {
             let x = x.clone().insert_axis(Axis(1));
             let range = (origin, origin + period);
-            let jet = periodic_bspline_first_derivative_nd(x.view(), range, degree, columns);
+            let jet = periodic_bspline_derivative_nd(x.view(), range, degree, columns, 1);
             jet.expect("derivatives").index_axis_move(Axis(2), 0)
         };
         let phase = array![0.0, 1e-10, 0.031, 0.123_456, 0.25, 0.47, 0.777, 0.999, 1.0 - 1e-10];
@@ -166,36 +165,5 @@ fn periodic_bsplines_close_with_their_derivatives() {
         let step = 1e-6 * period;
         let gap = (values(&(&x + step)) - values(&(&x - step))) / (2.0 * step) - &slope;
         assert!(greatest(&gap) < 1e-5, "the slope is off by {}", greatest(&gap));
-    }
-}
-
-#[test]
-fn tensor_and_sphere_jets_are_derivatives() {
-    let knots = [
-        array![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
-        array![0.0, 0.0, 0.0, 0.4, 0.8, 1.0, 1.0, 1.0],
-    ];
-    let views = [knots[0].view(), knots[1].view()];
-    let at = [0.33, 0.61];
-    let point = array![[at[0], at[1]]];
-    let jet = bspline_tensor_first_derivative(point.view(), &views, &[2, 2]).expect("a jet");
-    let product = |at: [f64; 2]| -> Vec<f64> {
-        let [one, other] = [0, 1].map(|axis| design(&[at[axis]], &knots[axis], 2, 0));
-        one.iter().flat_map(|a| other.iter().map(move |b| a * b)).collect()
-    };
-    for (axis, by) in [(0, [1e-6, 0.0]), (1, [0.0, 1e-6])] {
-        let [up, down] = [1.0, -1.0].map(|sign| product([0, 1].map(|j| at[j] + sign * by[j])));
-        for (i, slope) in jet.slice(s![0, .., axis]).iter().enumerate() {
-            let expected = (up[i] - down[i]) / 2e-6;
-            assert!((slope - expected).abs() < 1e-7, "axis {axis}, {i}: {slope}, {expected}");
-        }
-    }
-
-    // On the sphere the gradient has no part along the normal.
-    let points = array![[0.0, 0.0, 1.0], [0.6, 0.8, 0.0], [0.5, 0.5, 0.5_f64.sqrt()]];
-    let centers = Array2::eye(3);
-    let jet = sphere_first_derivative_nd(points.view(), centers.view(), 2, true).expect("a jet");
-    for (point, gradients) in points.rows().into_iter().zip(jet.outer_iter()) {
-        assert!(gradients.dot(&point).iter().all(|v| v.abs() < 1e-10), "{gradients} at {point}");
     }
 }

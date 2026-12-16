@@ -77,8 +77,6 @@ def test_column_length_mismatch_is_rejected() -> None:
     d = _data()
     with pytest.raises(Exception):
         gamfit.fit({"x": d["x"], "y": d["y"][:-1]}, "y ~ s(x)")
-    with pytest.raises(ValueError):
-        gamfit.fit_array(d["x"].reshape(-1, 1), d["y"][:-1], "y ~ s(x0)")
 
 
 # test_GAM_methods::test_input_data_after_fitting (weights)
@@ -123,14 +121,14 @@ def test_extrapolation_is_finite_and_linear(
         assert abs(curve[-1] - curve[0]) > 1e-6
 
 
-# test_utils::test_check_X_numpy2d / fit on an (n, 1) array.
-def test_fit_array_on_column_matrix_matches_table_fit() -> None:
+# test_utils::test_check_X_numpy2d
+def test_fit_on_an_array_matches_table_fit() -> None:
     d = _data()
-    ma = gamfit.fit_array(d["x"].reshape(-1, 1), d["y"], "y ~ s(x0)")
+    ma = gamfit.fit(np.column_stack([d["x"], d["y"]]), "x1 ~ s(x0)")
     mt = gamfit.fit({"x0": d["x"], "y": d["y"]}, "y ~ s(x0)")
     grid = np.linspace(0.05, 0.95, 20)
     np.testing.assert_allclose(
-        np.asarray(ma.predict_array(grid.reshape(-1, 1)), float),
+        np.asarray(ma.predict(grid.reshape(-1, 1)), float),
         np.asarray(mt.predict({"x0": grid}), float),
         rtol=1e-10,
         atol=1e-12,

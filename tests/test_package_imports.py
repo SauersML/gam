@@ -76,7 +76,7 @@ def test_all_public_names_are_exported() -> None:
 
 def test_every_class_from_rust_is_found_by_its_name() -> None:
     classes = {name: value for name, value in vars(_rust).items() if isinstance(value, type)}
-    assert {"_FittedModel", "SphereManifold", "ARDPenalty"} <= set(classes)
+    assert {"_FittedModel", "_Manifold", "_MultinomialModel"} <= set(classes)
     for name, value in classes.items():
         assert (value.__module__, value.__qualname__) == ("gamfit._rust", name)
         assert getattr(importlib.import_module(value.__module__), name) is value

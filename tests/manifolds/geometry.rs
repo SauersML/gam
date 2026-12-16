@@ -1,12 +1,11 @@
 //! What the conformance tests of `gam-geometry` leave out: points off the manifold, steps that
 //! are not tangent, angles at the end of their range and points close to each other.
 
-use gam::geometry::poincare::poincare_distance;
 use gam::geometry::sphere::sphere_frechet_mean;
 use gam::geometry::{
-    CircleManifold, EuclideanManifold, GeometryError, GeometryResult, GrassmannManifold,
-    ProductManifold, RiemannianManifold, RiemannianObjective, RiemannianTrustRegion,
-    SphereManifold, StiefelManifold, TorusManifold,
+    CircleManifold, ConstantCurvature, EuclideanManifold, GeometryError, GeometryResult,
+    GrassmannManifold, ProductManifold, RiemannianManifold, RiemannianObjective,
+    RiemannianTrustRegion, SphereManifold, StiefelManifold, TorusManifold,
 };
 use gam::test_support::rng::TestRng;
 use gam_math::roundoff::unit_normalization_band;
@@ -180,7 +179,8 @@ fn the_poincare_distance_is_accurate_for_near_and_far_points() {
         (0.0, 0.0, -1.0),
     ] {
         let to = from + gap;
-        let found = poincare_distance(array![from].view(), array![to].view(), curvature);
+        let space = ConstantCurvature::new(1, curvature);
+        let found = space.distance(array![from].view(), array![to].view());
         let found = found.expect("a distance");
         // The points are on a line through the origin.
         let root = f64::sqrt(-curvature);

@@ -1,6 +1,7 @@
 """Multinomial models: the labels of the classes, the summary, and a saved model."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 
@@ -9,7 +10,7 @@ import pandas as pd
 import pytest
 
 import gamfit
-from gamfit._model import MultinomialModel
+from gamfit import MultinomialModel
 
 
 def _sample(odds) -> tuple[dict[str, np.ndarray], np.ndarray]:
@@ -72,9 +73,10 @@ def test_the_summary_shows_all_smoothing_parameters_and_the_norm_of_each_class()
     for part in ("MultinomialModel formula", "s(x)", "s(z)", "null space"):
         assert part in summary, summary
     shown = [len(line.split(", ")) for line in re.findall(r"λ = \[(.*)\]", summary)]
-    assert shown == list(model._metadata["lambdas_per_block"]) and shown == [4, 4, 4], shown
+    saved = json.loads(model.dumps())["saved"]
+    assert shown == list(saved["lambdas_per_block"]) and shown == [4, 4, 4], shown
 
-    coefficients = np.reshape(model._metadata["coefficients_flat"], (-1, 3))
+    coefficients = np.reshape(saved["coefficients_flat"], (-1, 3))
     norms = np.linalg.norm(coefficients, axis=0)
     wrong = np.linalg.norm(coefficients.reshape(3, -1), axis=1)
     assert np.abs(norms - wrong).max() > 0.01 * norms.max(), "the two orders look alike"

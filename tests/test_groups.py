@@ -139,11 +139,12 @@ def test_fits_share_one_precision(model):
     energy = sum(fit["quadratic_contribution"] for fit in pooled["fits"])
     assert pooled["lambda"] == pytest.approx((2 * 3 + 2 * (3.0 - 1.0)) / (energy + 2 * 0.5))
 
-    by_label = {"shape": 3.0, "rate": 0.5, "labels": {"left": "g", "right": "g"}}
+    labels = {"left": "g", "right": "g"}
+    by_label = SharedPrecisionGroup("level", shape=3.0, rate=0.5, labels=labels)
     fits = {"left": model, "right": other}
-    renamed = cross_fit_shared_precision_groups(fits, {"level": by_label})["level"]
+    renamed = cross_fit_shared_precision_groups(fits, [by_label])["level"]
     assert renamed["lambda"] == pooled["lambda"]
-    in_order = cross_fit_shared_precision_groups([model], [{"name": "g"}])["g"]
+    in_order = cross_fit_shared_precision_groups([model], [SharedPrecisionGroup("g")])["g"]
     assert [fit["model"] for fit in in_order["fits"]] == [0]
     with pytest.raises(ValueError, match="did not match any model coefficients"):
         cross_fit_shared_precision_groups([model], [SharedPrecisionGroup("missing")])

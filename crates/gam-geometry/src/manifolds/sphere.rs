@@ -1074,6 +1074,14 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_opposite_the_base_has_no_logarithm() {
+        let base = ndarray::array![0.6, 0.8];
+        let error = response_sphere_log_map(ndarray::array![[-0.6, -0.8]].view(), base.view())
+            .expect_err("every direction leads to the opposite point");
+        assert!(error.contains("antipodal"), "{error}");
+    }
+
+    #[test]
     fn empty_input_still_errors() {
         // Zero-weight / empty input has no minimizer; the genuine error must remain.
         let values = array![[1.0, 0.0, 0.0]];

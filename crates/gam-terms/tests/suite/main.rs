@@ -7,8 +7,6 @@ mod basis_scale_recovery;
 mod basis_storage_recovery;
 mod duchon_axis_scales;
 mod factor_by_level_null_ridge_replays_the_fit;
-mod latent_collision_design_gradient;
-mod latent_coord_design_jacobian_frame_fd_2643;
 mod matern_aniso_structural_ridge_derivative_fd;
 mod measure_jet_geometry;
 mod parametric_orthogonality_costs_no_dimension_2747;

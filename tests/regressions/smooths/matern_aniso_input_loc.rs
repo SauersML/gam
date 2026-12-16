@@ -2,9 +2,7 @@
 //! `r² = Σ exp(2 ψ_a) (t_a − c_a)²` with `ψ = η − mean η`.
 
 use gam::terms::basis::{
-    CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
-    build_matern_basis_literal_aniso, matern_input_location_hessian_nd,
-    matern_input_location_jet_nd,
+    MaternNu, matern_design_nd, matern_input_location_hessian_nd, matern_input_location_jet_nd,
 };
 use ndarray::{Array2, Array3, Array4, ArrayView2, Axis, array, s};
 
@@ -31,18 +29,9 @@ fn unit<'a>(
 
 impl Kernel<'_> {
     fn values(&self, points: &Array2<f64>) -> Array2<f64> {
-        let spec = MaternBasisSpec {
-            periodic: None,
-            center_strategy: CenterStrategy::UserProvided(self.centers.clone()),
-            length_scale: MaternLengthScale::fixed(self.length_scale),
-            nu: self.nu,
-            include_intercept: false,
-            double_penalty: false,
-            identifiability: MaternIdentifiability::None,
-            aniso_log_scales: self.log_scales.map(<[f64]>::to_vec),
-        };
-        let built = build_matern_basis_literal_aniso(points.view(), &spec);
-        built.expect("the kernel").design.to_dense()
+        let (centers, scale) = (self.centers.view(), self.length_scale);
+        matern_design_nd(points.view(), centers, scale, self.nu, self.log_scales)
+            .expect("the kernel")
     }
 
     fn slopes(&self, points: &Array2<f64>) -> Array3<f64> {
@@ -63,8 +52,8 @@ fn gap(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> f64 {
     a.iter().zip(b).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs() / (1.0 + b.abs())))
 }
 
-/// The derivatives once used the plain distance (#437). They also have to leave out a center
-/// that the kernel leaves out, as it does with the second of two equal ones (#755).
+/// The derivatives once used the plain distance (#437), and the second ones had another width
+/// than the first when a center was given twice (#755).
 #[test]
 fn matern_derivatives_by_the_rows_match_differences() {
     let square = array![
@@ -75,26 +64,24 @@ fn matern_derivatives_by_the_rows_match_differences() {
         [0.12, -0.44],
         [-0.66, -0.18]
     ];
-    let cases: [(&Array2<f64>, Array2<f64>, f64, &[f64], usize); 4] = [
-        (&square, array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1]], 0.8, &[0.9, -0.3], 3),
+    let cases: [(&Array2<f64>, Array2<f64>, f64, &[f64]); 4] = [
+        (&square, array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1]], 0.8, &[0.9, -0.3]),
         (
             &array![[0.2, 0.5, -0.1], [0.7, -0.3, 0.4], [-0.4, 0.1, 0.6], [0.9, 0.8, -0.5]],
             array![[0.0, 0.0, 0.0], [0.6, 0.4, -0.2], [-0.3, 0.5, 0.7]],
             1.1,
             &[0.7, -0.2, 0.15],
-            3,
         ),
-        (&square, array![[0.0, 0.0], [2.0, 0.1], [4.0, -0.1], [1.0, 0.6]], 1.3, &[0.0; 2], 4),
+        (&square, array![[0.0, 0.0], [2.0, 0.1], [4.0, -0.1], [1.0, 0.6]], 1.3, &[0.0; 2]),
         (
             &square,
             array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [-0.5, 0.4], [1.0, 0.2]],
             0.8,
             &[0.4, -0.4],
-            4,
         ),
     ];
     let step = 1e-5;
-    for (points, centers, length_scale, log_scales, width) in &cases {
+    for (points, centers, length_scale, log_scales) in &cases {
         for nu in SMOOTH {
             let kernel = Kernel {
                 centers,
@@ -104,7 +91,8 @@ fn matern_derivatives_by_the_rows_match_differences() {
             };
             let (slopes, curvatures) = (kernel.slopes(points), kernel.curvatures(points));
             let covariates = points.ncols();
-            assert_eq!(slopes.dim(), (points.nrows(), *width, covariates), "{nu:?}");
+            assert_eq!(slopes.dim(), (points.nrows(), centers.nrows(), covariates));
+            assert_eq!(curvatures.dim(), (points.nrows(), centers.nrows(), covariates, covariates));
             for axis in 0..covariates {
                 let moved = |by: f64| {
                     let mut points = (*points).clone();

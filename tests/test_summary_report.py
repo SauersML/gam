@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit._summary import Summary
 
 COLUMNS = ["name", "edf", "ref_df", "chi_sq", "p_value", "lambdas"]
 
@@ -123,15 +122,6 @@ def test_a_fit_without_smooths_has_an_empty_table_and_no_search(data):
     assert summary.convergence["certified"] is True
     assert summary.convergence["outer"] is None
     assert summary.convergence["outer_iterations"] == 0
-
-
-def test_the_reason_for_a_missing_table_is_a_field():
-    reason = "the design could not be built again"
-    summary = Summary.from_dict(
-        {"formula": "y ~ s(x)", "family_name": "Gaussian", "smooth_terms_unavailable": reason}
-    )
-    assert summary.smooth_terms == [] and summary.smooth_terms_unavailable == reason
-    assert "smooth_terms_unavailable" not in summary.extras
 
 
 def test_the_null_deviance_of_counts_is_that_of_their_mean(data):
