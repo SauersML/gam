@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
+  The saved deviation block was checked again for every evaluated value, which took 94 % of the
+  time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
+  predicted on one core and now uses all of them. No predicted value changes.
+- **A fit searched from several starts publishes the same result on every run.** Which searches
+  were released early depended on which finished first, and so could the published fit. The runs
+  are now read in the order of their starts, and a confirmed optimum is replaced only by a value
+  below it by more than the certificate's tolerance. A warm start from other data is searched last.
+- **A binary marginal-slope fit says when it drops a requested deviation block.** A score warp or
+  link deviation that the other terms already reproduce is left out of the fit. Since the fit moved
+  into the library nothing reported that, so the fitted model was smaller than the requested one
+  without a word. The fit's advisories now name the block and the reason, in the program's output,
+  in the saved model and in its summary.
+
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 
@@ -330,6 +344,15 @@
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+
+- **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
+  distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
+  deviations' full width at every node of that distribution. A node now adds to a few sums whose
+  size does not depend on the width, and the columns are filled once per span of a deviation. Two
+  small fits with deviations in both formulas went from 96 s to 3 s (64 rows) and from 24 s to
+  0.9 s (50 rows), three runs each on the same 16 cores, with the same objective and the same mean
+  fitted risk to the digits printed.
+
 
 - **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
   that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly

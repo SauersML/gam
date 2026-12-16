@@ -791,12 +791,12 @@ mod saved_survival_marginal_slope_test_support {
         link_beta: Option<&Array1<f64>>,
     ) -> Result<Vec<exact_kernel::DenestedPartitionCell>, String> {
         let score_breaks = if let Some(runtime) = score_runtime {
-            runtime.breakpoints()?
+            runtime.breakpoints.clone()
         } else {
             Vec::new()
         };
         let link_breaks = if let Some(runtime) = link_runtime {
-            runtime.breakpoints()?
+            runtime.breakpoints.clone()
         } else {
             Vec::new()
         };
