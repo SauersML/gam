@@ -660,6 +660,7 @@ mod tests {
                         scales: vec![FunctionalScale::Bounded; 6],
                         banded: Vec::new(),
                         level: 0.5,
+                        sums: Vec::new(),
                     },
                     &|nodes| Ok(nodes.to_owned()),
                     &|nodes, node, _, values| {

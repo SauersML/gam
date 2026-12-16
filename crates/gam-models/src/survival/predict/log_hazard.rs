@@ -361,6 +361,7 @@ impl<'a> LogHazardModel<'a> {
                 scales: vec![FunctionalScale::Unbounded],
                 banded: vec![0],
                 level,
+                sums: Vec::new(),
             };
             let block = &self.blocks[cause];
             let split = block.start + self.time.width();
@@ -713,6 +714,9 @@ impl<'a> LogHazardModel<'a> {
                 Vec::new()
             },
             level: band_level.unwrap_or(0.5),
+            sums: (0..columns)
+                .map(|column| (column * stride..=column * stride + causes).collect())
+                .collect(),
         };
         let size = NODE_CHUNK_FUNCTIONALS.div_ceil(stride * columns);
         let groups = self.for_incidence_groups(size, law.mean(), |rule, chunk| {

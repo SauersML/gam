@@ -327,6 +327,7 @@ impl LatentWindows {
             scales: vec![FunctionalScale::Bounded],
             banded: level.map(|_| 0).into_iter().collect(),
             level: level.unwrap_or(0.5),
+            sums: Vec::new(),
         };
         let rows = self.entry.len();
         let mut out = Vec::with_capacity(rows);

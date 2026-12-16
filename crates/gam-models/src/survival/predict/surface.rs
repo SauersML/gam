@@ -485,6 +485,7 @@ pub(super) fn integrate_family<C: Sync, T: Send + Sync>(
             Vec::new()
         },
         level: band_level.unwrap_or(0.5),
+        sums: Vec::new(),
     };
     let size = NODE_CHUNK_FUNCTIONALS.div_ceil(functionals.scales.len());
     for start in (0..rows).step_by(size) {

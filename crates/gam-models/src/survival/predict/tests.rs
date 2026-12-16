@@ -1,5 +1,6 @@
 use super::*;
 use crate::bms::LatentMeasureKind;
+use crate::coefficient_law::{CoefficientLaw, FunctionalScale, Functionals};
 use crate::inference::model::SavedLatentZNormalization;
 use crate::probability::{normal_cdf, normal_pdf};
 
@@ -1445,6 +1446,36 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         &published.survival.iter().copied().collect::<Vec<_>>(),
         &spread.iter().copied().collect::<Vec<_>>(),
     );
+
+    // The smoothing-corrected law is the mixture whose moments the fit publishes under that name.
+    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    let corrected = CoefficientLaw::of_fit(&fit, InferenceCovarianceMode::SmoothingCorrected)
+        .expect("the smoothing-corrected law");
+    let coefficients = corrected
+        .integrate(
+            1,
+            &Functionals {
+                scales: vec![FunctionalScale::Bounded; fit.beta.len()],
+                banded: Vec::new(),
+                level: 0.95,
+                sums: Vec::new(),
+            },
+            &|nodes| Ok(nodes.to_owned()),
+            &|nodes: &Array2<f64>, node, _, values| {
+                for (value, coefficient) in values.iter_mut().zip(nodes.row(node)) {
+                    *value = *coefficient;
+                }
+            },
+        )
+        .expect("certified coefficient moments")
+        .remove(0);
+    let covariance = fit.beta_covariance_corrected().expect("corrected covariance");
+    assert_ne!(Some(covariance), fit.beta_covariance());
+    for (j, moment) in coefficients.moments.iter().enumerate() {
+        let sd = covariance[[j, j]].sqrt();
+        assert!((moment.mean() - corrected.mean()[j]).abs() <= 4.0e-2 * sd, "mean {j}");
+        assert!((moment.variance().sqrt() - sd).abs() <= 4.0e-2 * sd, "spread {j}");
+    }
 }
 
 /// gam#3575 and gam#3560 for competing risks: a cause with a gap in its event
@@ -1517,6 +1548,11 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             .expect("competing-risks posterior means");
     assert_eq!(point.cif, published.cif, "asking for a band must not move the point");
     assert_eq!(point.overall_survival, published.overall_survival);
+    let total = published.cif.iter().fold(published.overall_survival.clone(), |sum, cif| sum + cif);
+    assert!(
+        total.iter().all(|total| (total - 1.0).abs() <= 1e-12),
+        "a subject is event-free or has had one of the events: {total}"
+    );
 
     // Overall survival, then each cause's incidence, hazard, survival and linear predictor.
     let flatten = |overall: &Array2<f64>,

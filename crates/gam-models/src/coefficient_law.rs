@@ -177,6 +177,12 @@ impl CoefficientLaw {
                 covariance.dim()
             )));
         }
+        // A fit whose smoothing was fixed reports one posterior under both names.
+        let mode = if fit.beta_covariance() == Some(&covariance) {
+            InferenceCovarianceMode::Conditional
+        } else {
+            mode
+        };
         let mut mean = fit.beta.clone();
         let constrained = fit
             .geometry
@@ -525,6 +531,9 @@ pub(crate) struct Functionals {
     pub(crate) banded: Vec<usize>,
     /// The level of those bands, strictly inside `(0, 1)`.
     pub(crate) level: f64,
+    /// Functionals with a constant sum. Their means are taken at the first pass that certifies all
+    /// of them, so the reported means have that sum too.
+    pub(crate) sums: Vec<Vec<usize>>,
 }
 
 /// One row's certified posterior moments and bands.
@@ -655,7 +664,7 @@ impl RowState {
             }
             error <= RELATIVE_ACCURACY
         };
-        let mut pending = Vec::new();
+        let (mut pending, mut settled) = (Vec::new(), Vec::new());
         for functional in std::mem::take(&mut self.pending_moments) {
             let (moment, error) =
                 self.pooled(functional, functionals.scales[functional], replicates, rounding);
@@ -667,11 +676,21 @@ impl RowState {
                 ));
             }
             if certified(functional, error) {
-                self.out.moments[functional] = moment;
+                settled.push((functional, moment));
             } else {
                 pending.push(functional);
             }
         }
+        let waits = |functional: usize| {
+            let mut sums = functionals.sums.iter().filter(|sum| sum.contains(&functional));
+            sums.any(|sum| sum.iter().any(|term| pending.contains(term)))
+        };
+        let (waiting, settled): (Vec<_>, Vec<_>) =
+            settled.into_iter().partition(|&(functional, _)| waits(functional));
+        for (functional, moment) in settled {
+            self.out.moments[functional] = moment;
+        }
+        pending.extend(waiting.into_iter().map(|(functional, _)| functional));
         self.pending_moments = pending;
         if let Some(weights) = weights {
             let mut pending = Vec::new();
@@ -804,6 +823,7 @@ mod tests {
             scales: vec![FunctionalScale::Bounded; 3],
             banded: vec![0],
             level: 0.9,
+            sums: Vec::new(),
         };
         let rows = law
             .integrate(
@@ -859,6 +879,7 @@ mod tests {
                     scales: vec![FunctionalScale::Bounded; width],
                     banded,
                     level: 0.9,
+                    sums: Vec::new(),
                 },
                 &|nodes| Ok(nodes.column(0).to_owned()),
                 &|beta, node, _, values| {
@@ -883,6 +904,7 @@ mod tests {
                 scales: vec![FunctionalScale::Unbounded],
                 banded: Vec::new(),
                 level: 0.9,
+                sums: Vec::new(),
             },
             &|nodes| Ok(nodes.column(0).to_owned()),
             &|beta, node, _, values| values[0] = if beta[node] > 0.2 { f64::INFINITY } else { 1.0 },
