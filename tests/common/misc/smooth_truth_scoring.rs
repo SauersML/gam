@@ -16,7 +16,8 @@
 //! the basis cannot express (a step, an endpoint pin the truth violates, a
 //! too-small basis) is the basis's own approximation floor `‖f_B − f‖`,
 //! which no estimator in this basis can undo. It is reported and not charged to
-//! the fit: a caller whose basis should express the truth has to bound it. When the basis expresses `f`, `f_B = f`.
+//! the fit: a caller whose basis should express the truth has to bound it.
+//! When the basis expresses `f`, `f_B = f`.
 //!
 //! With more columns than independent rows many `β_B` give the same values at
 //! the rows and different ones at the probes. The equation above holds for each,

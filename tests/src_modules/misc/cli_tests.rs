@@ -3194,7 +3194,7 @@ fn parametric_double_penalty_is_the_default_with_an_explicit_opt_out() {
 fn build_termspec_accepts_joint_thinplate_above_three_dimensions() {
     // TPS supports arbitrary dimensions via the general polyharmonic kernel
     // with auto-selected penalty order m = floor(d/2) + 1.
-    let parsed = parse_formula("y ~ thinplate(pc1, pc2, pc3, pc4, centers=6)")
+    let parsed = parse_formula("y ~ tps(pc1, pc2, pc3, pc4, centers=6)")
         .expect("formula");
     let n = 20;
     let mut rng = 42u64;
