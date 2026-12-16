@@ -29,21 +29,14 @@ use gam_solve::rho_optimizer::{
     OuterProblem, SeedOutcome,
 };
 use ndarray::{Array1, Array2, Array3, s};
-use serde::{Deserialize, Serialize};
-
-use crate::inference::model::FittedModel;
 
 const FIT_CONTEXT: &str = "shared-tangent Gaussian REML";
-/// Version 2 (gam#3350): the embedded `template_model` is written as its bare
-/// payload, with no `model_type` tag, no `unified` copy and no payload version,
-/// so this container's version is the one guard on its nested model.
-pub(crate) const RESPONSE_GEOMETRY_MODEL_VERSION: u32 = 2;
 
 /// One compact predictor-space smoothing penalty.
 ///
 /// `matrix` occupies the coefficient columns beginning at `column_start`.
 /// The tangent-output identity factor is implicit and is never materialized.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct SharedTangentPenalty {
     pub column_start: usize,
     pub matrix: Array2<f64>,
@@ -92,11 +85,11 @@ impl SharedTangentRemlRequest {
     }
 }
 
-/// A converged, serializable shared-tangent model.
+/// A converged shared-tangent fit.
 ///
 /// This type is constructed only after the shared outer runner has produced a
 /// successful analytic stationarity certificate.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct SharedTangentRemlFit {
     /// Predictor-by-output coefficient matrix (`K x D`).
     pub coefficients: Array2<f64>,
@@ -116,229 +109,6 @@ pub struct SharedTangentRemlFit {
     pub n_outputs: usize,
     pub outer_iterations: usize,
     pub outer_certificate: OuterCriterionCertificate,
-}
-
-impl SharedTangentRemlFit {
-    /// Predict tangent vectors from an operator-capable design.
-    pub fn predict(&self, design: &DesignMatrix) -> Result<Array2<f64>, EstimationError> {
-        predict_from_coefficients(design, &self.coefficients)
-    }
-}
-
-/// Typed curvature-as-estimand record carried by a response-geometry archive.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ResponseGeometryCurvature {
-    pub kappa_hat: f64,
-    pub confidence_level: f64,
-    pub confidence_lower: f64,
-    pub confidence_upper: f64,
-    pub lower_at_bound: bool,
-    pub upper_at_bound: bool,
-    pub verdict: String,
-    pub flatness_likelihood_ratio: f64,
-    pub flatness_p_value: f64,
-    pub railed_at_resolution_limit: bool,
-    pub scale_free_kappa_radius_squared: f64,
-    pub characteristic_radius: f64,
-}
-
-impl ResponseGeometryCurvature {
-    fn validate(&self) -> Result<(), ResponseGeometryModelError> {
-        let finite = [
-            self.kappa_hat,
-            self.confidence_level,
-            self.confidence_lower,
-            self.confidence_upper,
-            self.flatness_likelihood_ratio,
-            self.flatness_p_value,
-            self.scale_free_kappa_radius_squared,
-            self.characteristic_radius,
-        ];
-        if finite.iter().any(|value| !value.is_finite()) {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "curvature record contains non-finite values".to_string(),
-            ));
-        }
-        if !(self.confidence_level > 0.0 && self.confidence_level < 1.0) {
-            return Err(ResponseGeometryModelError::InvalidMetadata(format!(
-                "curvature confidence level must lie in (0, 1), got {}",
-                self.confidence_level
-            )));
-        }
-        if self.confidence_lower > self.confidence_upper {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "curvature confidence interval is reversed".to_string(),
-            ));
-        }
-        if !(self.flatness_likelihood_ratio >= 0.0
-            && (0.0..=1.0).contains(&self.flatness_p_value)
-            && self.characteristic_radius > 0.0)
-        {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "curvature likelihood-ratio, p-value, or characteristic radius is invalid"
-                    .to_string(),
-            ));
-        }
-        if self.verdict.trim().is_empty() {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "curvature verdict must not be empty".to_string(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Persistence and presentation metadata for [`ResponseGeometryModel`].
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ResponseGeometryMetadata {
-    pub response_geometry: String,
-    pub response_columns: Vec<String>,
-    pub base_point: Array1<f64>,
-    pub coordinates: String,
-    pub reference: isize,
-    pub training_table_kind: String,
-    pub curvature: Option<ResponseGeometryCurvature>,
-}
-
-/// Core summary of a fitted response-geometry model.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ResponseGeometrySummary {
-    pub model_class: String,
-    pub metadata: ResponseGeometryMetadata,
-    pub tangent_dimension: usize,
-    pub shared_smoothing: bool,
-    pub reml_score: f64,
-    pub lambdas: Array1<f64>,
-    pub edf_by_penalty: Array1<f64>,
-    pub edf_total: f64,
-    pub sigma2: f64,
-    pub template_formula: String,
-    pub template_family: String,
-}
-
-/// A complete typed response-geometry model archive.
-///
-/// The scalar template is the native [`FittedModel`] used to reconstruct the
-/// formula design for new data.  The joint tangent coefficients and REML
-/// diagnostics stay in [`SharedTangentRemlFit`]; no opaque Python bytes,
-/// base64, or Python-side matrix multiplication are part of this format.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ResponseGeometryModel {
-    pub version: u32,
-    pub template_model: FittedModel,
-    pub metadata: ResponseGeometryMetadata,
-    pub shared_tangent_fit: SharedTangentRemlFit,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ResponseGeometryModelError {
-    #[error("invalid response-geometry metadata: {0}")]
-    InvalidMetadata(String),
-    #[error("invalid response-geometry template model: {0}")]
-    InvalidTemplate(String),
-}
-
-impl ResponseGeometryModel {
-    pub fn new(
-        template_model: FittedModel,
-        metadata: ResponseGeometryMetadata,
-        shared_tangent_fit: SharedTangentRemlFit,
-    ) -> Result<Self, ResponseGeometryModelError> {
-        let model = Self {
-            version: RESPONSE_GEOMETRY_MODEL_VERSION,
-            template_model,
-            metadata,
-            shared_tangent_fit,
-        };
-        model.validate()?;
-        Ok(model)
-    }
-
-    pub fn validate(&self) -> Result<(), ResponseGeometryModelError> {
-        if self.version != RESPONSE_GEOMETRY_MODEL_VERSION {
-            return Err(ResponseGeometryModelError::InvalidMetadata(format!(
-                "archive version {} does not match required version {}",
-                self.version, RESPONSE_GEOMETRY_MODEL_VERSION
-            )));
-        }
-        if self.metadata.response_geometry.trim().is_empty()
-            || self.metadata.coordinates.trim().is_empty()
-        {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "geometry and coordinate-chart labels must not be empty".to_string(),
-            ));
-        }
-        if self.metadata.response_columns.is_empty()
-            || self
-                .metadata
-                .response_columns
-                .iter()
-                .any(|column| column.trim().is_empty())
-        {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "response columns must be non-empty names".to_string(),
-            ));
-        }
-        let unique: std::collections::HashSet<&str> = self
-            .metadata
-            .response_columns
-            .iter()
-            .map(String::as_str)
-            .collect();
-        if unique.len() != self.metadata.response_columns.len() {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "response columns must be unique".to_string(),
-            ));
-        }
-        if self.metadata.base_point.is_empty()
-            || self
-                .metadata
-                .base_point
-                .iter()
-                .any(|value| !value.is_finite())
-        {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "base point must be non-empty and finite".to_string(),
-            ));
-        }
-        if self.metadata.training_table_kind.trim().is_empty() {
-            return Err(ResponseGeometryModelError::InvalidMetadata(
-                "training table kind must be non-empty".to_string(),
-            ));
-        }
-        if let Some(curvature) = self.metadata.curvature.as_ref() {
-            curvature.validate()?;
-        }
-        validate_archived_tangent_fit(&self.shared_tangent_fit)?;
-        self.template_model
-            .validate_for_persistence()
-            .map_err(|error| ResponseGeometryModelError::InvalidTemplate(error.to_string()))?;
-        self.template_model
-            .validate_numeric_finiteness()
-            .map_err(|error| ResponseGeometryModelError::InvalidTemplate(error.to_string()))?;
-        Ok(())
-    }
-
-    pub fn metadata(&self) -> ResponseGeometryMetadata {
-        self.metadata.clone()
-    }
-
-    pub fn summary(&self) -> ResponseGeometrySummary {
-        let payload = self.template_model.payload();
-        ResponseGeometrySummary {
-            model_class: "response-geometry".to_string(),
-            metadata: self.metadata.clone(),
-            tangent_dimension: self.shared_tangent_fit.coefficients.ncols(),
-            shared_smoothing: true,
-            reml_score: self.shared_tangent_fit.reml_score,
-            lambdas: self.shared_tangent_fit.lambdas.clone(),
-            edf_by_penalty: self.shared_tangent_fit.edf_by_penalty.clone(),
-            edf_total: self.shared_tangent_fit.edf_total,
-            sigma2: self.shared_tangent_fit.sigma2,
-            template_formula: payload.formula.clone(),
-            template_family: payload.family.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1750,52 +1520,6 @@ fn validate_evaluation(
         return Err(EstimationError::RemlOptimizationFailed(format!(
             "{FIT_CONTEXT}: objective evaluation produced non-finite value or derivatives"
         )));
-    }
-    Ok(())
-}
-
-fn validate_archived_tangent_fit(
-    fit: &SharedTangentRemlFit,
-) -> Result<(), ResponseGeometryModelError> {
-    if fit.n_observations == 0
-        || fit.n_outputs == 0
-        || fit.coefficients.nrows() == 0
-        || fit.coefficients.ncols() != fit.n_outputs
-        || fit.fitted.dim() != (fit.n_observations, fit.n_outputs)
-    {
-        return Err(ResponseGeometryModelError::InvalidMetadata(
-            "shared tangent fit has inconsistent dimensions".to_string(),
-        ));
-    }
-    if fit.lambdas.len() != fit.edf_by_penalty.len() {
-        return Err(ResponseGeometryModelError::InvalidMetadata(
-            "shared tangent lambda and EDF vectors are misaligned".to_string(),
-        ));
-    }
-    if fit.coefficients.iter().any(|value| !value.is_finite())
-        || fit.fitted.iter().any(|value| !value.is_finite())
-        || fit
-            .lambdas
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-        || fit
-            .edf_by_penalty
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-        || !fit.sigma2.is_finite()
-        || fit.sigma2 <= 0.0
-        || !fit.edf_total.is_finite()
-        || fit.edf_total < 0.0
-        || !fit.reml_score.is_finite()
-    {
-        return Err(ResponseGeometryModelError::InvalidMetadata(
-            "shared tangent fit contains invalid numerical values".to_string(),
-        ));
-    }
-    if !fit.outer_certificate.certifies() {
-        return Err(ResponseGeometryModelError::InvalidMetadata(
-            "shared tangent fit lacks a valid convergence certificate".to_string(),
-        ));
     }
     Ok(())
 }

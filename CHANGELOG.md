@@ -23,6 +23,7 @@ Put it under Changed, Added or Fixed. Commit messages hold the rest.
 ### Fixed
 
 - `matern` smooths with an estimated length scale predicted new rows wrongly.
+- Some multinomial models with more than 24 smoothing parameters were refused although they can be fitted. Such fits now use exact curvature, which takes longer.
 - A Gaussian location-scale model lost part of the mean smooth when both formulas used the same column.
 - `s(x)` stayed too small when `x` had an extreme outlier.
 - Two-dimensional `duchon` smooths could be refused or get a wrong penalty.
