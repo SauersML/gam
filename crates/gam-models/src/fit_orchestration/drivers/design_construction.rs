@@ -4041,34 +4041,6 @@ fn evaluate_joint_reml_efs_at_theta(
     )
 }
 
-fn exact_joint_spatial_outer_hessian_available(
-    family: &LikelihoodSpec,
-    design: &TermCollectionDesign,
-) -> bool {
-    // Every supported response (Gaussian, Binomial-*, Poisson, Tweedie,
-    // NegativeBinomial, Beta, Gamma, inverse Gaussian, Royston-Parmar) routes
-    // through the unified evaluator's outer-Hessian path, which chooses the
-    // matrix-free operator representation when dense assembly is too large.
-    // Match every response explicitly so any future family addition (which
-    // may not yet provide outer-Hessian ingredients) forces an authoring
-    // decision here rather than silently inheriting `true`.
-    let family_supported = match &family.response {
-        ResponseFamily::Gaussian
-        | ResponseFamily::Binomial
-        | ResponseFamily::Poisson
-        | ResponseFamily::Tweedie { .. }
-        | ResponseFamily::NegativeBinomial { .. }
-        | ResponseFamily::Beta { .. }
-        | ResponseFamily::Gamma
-        | ResponseFamily::InverseGaussian
-        | ResponseFamily::StudentT { .. }
-        | ResponseFamily::RoystonParmar => true,
-    };
-    // A design with zero columns has no joint outer-Hessian to compute;
-    // the analytic path is only meaningful for non-empty parameter blocks.
-    family_supported && design.design.ncols() > 0
-}
-
 fn try_build_spatial_term_log_kappa_derivativeinfo(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,
