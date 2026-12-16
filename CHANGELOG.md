@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
+  They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
+  test. Where the curvature at the fit does not allow a test, the row says so and has no p-value: 17
+  of 80 simulated fits without an effect.
+- **A survival location-scale fit can search the length scale of a spatial term** (gam#3201). Its
+  criterion now has the exact derivatives of the designs that move with the length scale.
+
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
   file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
