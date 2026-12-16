@@ -103,16 +103,6 @@ dispatch policy defaults mixed precision to refinement: lower-precision
 work is accepted only behind residual/refinement checks, and the solver
 boundary uses `f64` before Cholesky or evidence derivatives are exposed.
 
-## Benchmarks
-
-The CUDA comparison harnesses live under `bench/cargo_benches/`:
-
-```text
-pirls_gpu_bench.rs
-```
-
-Each benchmark builds deterministic large-scale-shaped synthetic inputs and reports CPU reference timings next to the CUDA path.
-
 ## Numerical Stability
 
 `tests/arrow_gpu/gpu/gpu_numerical_stability.rs` compares CPU and CUDA outputs across more than 20 deterministic SPD/PIRLS/REML cases when CUDA is available. The asserted tolerance is `1e-8` relative-or-absolute for Hessians, directions, log determinants, and REML score components.
