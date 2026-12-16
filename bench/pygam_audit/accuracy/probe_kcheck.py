@@ -5,5 +5,4 @@ with warnings.catch_warnings(record=True) as w:
     warnings.simplefilter("always")
     m=gamfit.fit({"x":x,"y":y},"y ~ s(x)",family="gaussian")
     print("WARNINGS:",[str(i.message)[:300] for i in w])
-print(m.basis_check({"x":x,"y":y}))
 print(m.summary().basis_checks)

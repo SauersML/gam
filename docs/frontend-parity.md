@@ -28,7 +28,7 @@ APIs such as a matrix kernel.
 | Conformal prediction bands | `gam_predict::conformal_routes` | `predict --conformal`, `--training-data`, `--calibration`, `--level` | `Model.predict(interval="conformal", training_data=... or calibration=...)` | Same Rust routes |
 | CTN observed-response score | saved-model prediction machinery | `transformation-score` | `Model.transformation_score` | Parity |
 | Marginal-slope conditional latent residual `(z − m(a))/√v(a)` | `FittedModel::latent_conditional_residual` over `FittedLatentScoreMap` | `latent-residual` | `Model.latent_conditional_residual` | Parity |
-| Diagnostics / ALO | `gam::inference::alo`, saved-model ALO | `diagnose`; report may include diagnostics | `Model.diagnose`, `check`, `basis_check`, `curvature` | Core diagnostics shared; Python methods are programmatic views |
+| Diagnostics / ALO | `gam::inference::alo`, saved-model ALO | `diagnose`; report may include diagnostics | `Model.diagnose`, `check`, `curvature` | Core diagnostics shared; Python methods are programmatic views |
 | Term partial effects with pointwise intervals and simultaneous bands | `gam_predict::partial_effect::partial_effect` | `partial-effect MODEL --term --level --n-points --grid --out` (JSON or CSV) | `Model.partial_dependence` → `PartialEffect`; `Model.plot_terms` draws it | Same Rust function |
 | Posterior coefficient sampling | `gam::inference::sample` / `gam::hmc` | `sample --samples --seed` | `Model.sample` with the same controls | Same Rust sampler |
 | Posterior predictive / response generation | `gam::predict::generative` | `generate --n-draws --seed` | `sample_replicates`, `iter_replicates`; multinomial `posterior_predict` | Same Rust generator |
@@ -74,7 +74,7 @@ The formula front doors are `fit`, `fit_array` and `validate_formula`. The compl
 
 The fitted `Model` public workflow methods/properties are `predict`,
 `predict_array`, `transformation_score`, `latent_conditional_residual`, `summary`,
-`smoothing_parameters`, `check`, `curvature`, `basis_check`, `debiased_functional`, `report`, `sample`, `sample_replicates`,
+`smoothing_parameters`, `check`, `curvature`, `debiased_functional`, `report`, `sample`, `sample_replicates`,
 `iter_replicates`, `design_matrix`, `design_matrix_array`, `difference_smooth`,
 `partial_dependence`, `plot_terms`, `variance_share`, `evidence_ratio_vs`,
 `diagnose`, `plot`, persistence methods, group extension, and model metadata.

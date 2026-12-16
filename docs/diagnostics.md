@@ -1,11 +1,10 @@
 # Diagnostics, summaries, plots, reports
 
-A fitted `Model` exposes six inspection methods:
+A fitted `Model` exposes five inspection methods:
 
 | Method | Returns | Contents |
 | --- | --- | --- |
 | `summary()` | `Summary` | Formula, family/link name, model class, deviance, REML/LAML score (in the `reml_score` field), per-coefficient table, smoothing parameters (`lambdas`), group metadata, and deployment extensions. |
-| `basis_check(data)` | `list[dict]` | Per-smooth basis-adequacy report: is each smooth's basis rich enough for the function it was asked to represent? |
 | `diagnose(data)` | `Diagnostics` | Observed values, predicted columns, residuals, and aggregate metrics for point-payload models (the point column is the one the model's class publishes: `posterior_mean`, or `mean` for the transformation-normal and Bernoulli marginal-slope classes). |
 | `check(data)` | `SchemaCheck` | Schema validation result with structured issues. |
 | `plot(data, x=, kind=)` | `matplotlib.axes.Axes` | Prediction / residual / observed-vs-predicted plot. |
@@ -105,7 +104,7 @@ Why the number is withheld:
   inside the cone and has no active set. Its λ is selected by REML on the same
   data. Neither reference applies.
 
-`basis_check` still reports for these terms. It tests structure outside the
+`basis_checks` still reports for these terms. It tests structure outside the
 term's column span, which the cone does not restrict: its score is built from
 enrichment columns made orthogonal (in the working weights) to the whole
 design, so for a Gaussian identity fit the score equals the enrichment
@@ -115,7 +114,7 @@ unconstrained term. For other families the score uses the fitted mean, which
 is consistent under the null for the truncated posterior mean as it is for the
 unconstrained one.
 
-## basis_check() — is the basis big enough?
+## Is the basis big enough? {#basis-checks}
 
 A converged, `certified` fit says nothing about whether the basis it was given
 can represent the function it was asked to model. Both a smooth whose basis
@@ -124,7 +123,7 @@ a per-term EDF that is some fraction of the term's column count. What separates
 them is whether the **residuals still carry structure in that smooth's own
 covariates**.
 
-That is what `basis_check` measures, and what every fit now measures for itself:
+That is what the basis check measures, for every fit:
 
 ```python
 import numpy as np
@@ -144,9 +143,13 @@ model = gamfit.fit(data, "case ~ dose + duchon(pc1, pc2, pc3, pc4, centers=24)",
 #     (<m> unpenalized), and the fit's residuals still carry structure in its
 #     covariates that this basis cannot represent (lack-of-fit p = <p> ...)"
 
-model.summary().basis_checks     # the same evidence, no data, no refit
-model.basis_check(data)          # recomputed from the training rows
+# 2. the evidence itself, one row per smooth:
+model.summary().basis_checks
 ```
+
+The alternative follows the curve that is fitted. For `s(x, by=g)` each level is tested on
+its own rows, for `s(x, by=z)` the alternative is multiplied by `z`, and a factor smooth is
+tested in every level at once.
 
 Each row carries
 
@@ -395,7 +398,7 @@ These are read-only properties.
 
 | Symptom | Try this |
 | --- | --- |
-| `diag.metrics["r_squared"]` low on training | A fixed basis may be too small for the function. A default `s(x)` grows its own basis, but an explicit `k`, a `by=` smooth and the tensor-product, cyclic, factor-smooth and Matérn bases do not. Run `basis_check(data)`; where it reports a fixed basis is inadequate, drop the `k=` on an `s(x)` or give the other bases a larger `k`. Or add interactions via `te(...)` / multi-d smooths. See [Choosing k](formulas.md#choosing-k). |
+| `diag.metrics["r_squared"]` low on training | A fixed basis may be too small for the function. A default `s(x)` grows its own basis, but an explicit `k`, a `by=` smooth and the tensor-product, cyclic, factor-smooth and Matérn bases do not. Look at `summary().basis_checks`; where it reports a fixed basis is inadequate, drop the `k=` on an `s(x)` or give the other bases a larger `k`. Or add interactions via `te(...)` / multi-d smooths. See [Choosing k](formulas.md#choosing-k). |
 | `rmse` low on training, high on test | Lowering `k` is not the fix: REML already penalizes wiggliness the data do not support. Check for leakage between training and test rows, for a shift between them, and for terms that should not be in the model. |
 | `diagnose()` raises about the response column | Pass `y="column_name"` explicitly. |
 | `check()` reports `missing_column` | The prediction data is missing a required feature. |

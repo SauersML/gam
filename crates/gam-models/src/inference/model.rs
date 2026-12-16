@@ -521,9 +521,7 @@ pub struct FittedModelPayload {
     /// Persisted because it is EVIDENCE ABOUT THIS FIT, not a re-derivable
     /// property of the saved model: it is computed from the converged IRLS row
     /// state (weights, working response, linear predictor), and a saved model
-    /// carries none of those. `Model.basis_check(data)` recomputes it from the
-    /// training rows; this field is what `summary()` can report with no data at
-    /// all, which is the difference between a user seeing the warning and not.
+    /// carries none of those.
     ///
     /// `#[serde(default)]` keeps payloads written before this field existed
     /// deserializing as "not measured" — which is exactly what they are.

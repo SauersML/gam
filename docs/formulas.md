@@ -434,7 +434,7 @@ functions back. It costs time, not accuracy.
 
 A fixed basis can fail in one way: it can be too small for the truth. An edf
 close to the basis dimension is the symptom, and
-[`basis_check()`](diagnostics.md#basis_check-is-the-basis-big-enough)
+[`summary().basis_checks`](diagnostics.md#basis-checks)
 is the test: it looks for structure left in the residuals along the
 covariate. A small p-value means the basis ran out. For `s(x)`, drop the
 `k=` and let the default grow. A basis that never grows by itself (a
@@ -453,7 +453,7 @@ data = pd.DataFrame({"x": x, "y": truth + rng.normal(0, 0.3, x.size)})
 
 for formula in ["y ~ s(x, k=12)", "y ~ s(x)"]:
     model = gamfit.fit(data, formula)
-    check = model.basis_check(data)[0]
+    check = model.summary().basis_checks[0]
     error = np.sqrt(np.mean((model.predict(data) - truth) ** 2))
     print(f"{formula:16s} basis_dim={check['basis_dim']:2d}  edf={check['edf']:5.1f}  "
           f"basis check p={check['p_value']:.2g}  RMSE vs truth={error:.3f}")

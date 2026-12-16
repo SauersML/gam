@@ -69,7 +69,6 @@ __all__ = [
     "analytic_penalty_hvp",
     "analytic_penalty_value_grad",
     "auc_from_predictions",
-    "basis_adequacy_json",
     "brier_from_predictions",
     "bspline_basis",
     "bspline_basis_derivative",
@@ -510,7 +509,6 @@ def analytic_penalty_value_grad(latents_json: str, penalties_json: str, target: 
 
 def auc_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 
-def basis_adequacy_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> str: ...
 
 def brier_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 

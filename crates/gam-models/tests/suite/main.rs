@@ -4,6 +4,7 @@
 
 mod adaptive_basis_resolution_3078;
 mod adaptive_growth_certificate_3331;
+mod basis_check_reads_each_curve;
 mod bms_finite_law_score_units_3231;
 mod bms_generated_regressor_covariance_2943;
 mod bms_latent_conditional_residual_3016;

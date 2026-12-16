@@ -7,7 +7,7 @@ for n in [500,5000]:
     with warnings.catch_warnings(record=True) as w, contextlib.redirect_stdout(io.StringIO()):
         warnings.simplefilter("always")
         m=gamfit.fit(d,"y ~ s(x)")
-        bc=m.basis_check(d) if 'data' in m.basis_check.__code__.co_varnames else m.basis_check()
+        bc=m.summary().basis_checks
         m2=gamfit.fit(d,"y ~ s(x, k=30)")
     mu=np.asarray(m.predict(d)).ravel(); mu2=np.asarray(m2.predict(d)).ravel()
     print(f" n={n}: default rmse={np.sqrt(np.mean((mu-f)**2)):.4f} coefs={len(m.summary().coefficients)} | k=30 rmse={np.sqrt(np.mean((mu2-f)**2)):.4f}")

@@ -93,6 +93,8 @@ impl BasisAdequacyProvenance {
 ///
 /// `p_value` is `None` exactly when `provenance != RadialEnrichment`; the two
 /// are emitted together so an absent verdict never appears without its reason.
+/// The fit measures the row and the model carries it, because the score needs the
+/// converged IRLS row state, which is not saved.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BasisAdequacyRow {
     pub name: String,
@@ -116,22 +118,22 @@ pub struct BasisAdequacyRow {
     /// of saturation when they are evidence of nothing (#2774).
     ///
     /// `None` when the term owns no penalty block whose EDF could be traced.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edf: Option<f64>,
     /// Realized column width of the higher-resolution alternative the residuals
     /// were tested against (equal to its center count — the spec-chart builder's
     /// width is a function of the centers alone, so the reference d.f. of the
     /// test cannot depend on which rows the basis was evaluated at).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment_dim: Option<usize>,
     /// Estimable enrichment directions left after the design was projected out
     /// — the reference d.f. of the test, and a direct measure of how much NEW
     /// resolution the alternative carried.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment_rank: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statistic: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p_value: Option<f64>,
     pub provenance: BasisAdequacyProvenance,
 }
@@ -208,8 +210,9 @@ fn conditional_reference_row_cap(design_width: usize, enrichment_width: usize) -
 }
 
 /// The enrichment width for one term, or `None` when the budget cannot beat the
-/// realized width.
-fn enrichment_width(realized_width: usize, n_rows: usize) -> Option<usize> {
+/// realized width. The test reads `n_rows`, of which the term's curves are fitted
+/// on `fitted_rows`.
+fn enrichment_width(realized_width: usize, n_rows: usize, fitted_rows: usize) -> Option<usize> {
     let target = enrichment_target(realized_width);
     let flop_cap = (ENRICHMENT_FLOP_BUDGET / (n_rows.max(1) as f64))
         .sqrt()
@@ -219,7 +222,7 @@ fn enrichment_width(realized_width: usize, n_rows: usize) -> Option<usize> {
         .min(byte_cap)
         .min(ENRICHMENT_WIDTH_MAX as f64)
         .max(0.0) as usize;
-    let width = target.min(cap).min(n_rows / ENRICHMENT_ROWS_PER_CENTER);
+    let width = target.min(cap).min(fitted_rows / ENRICHMENT_ROWS_PER_CENTER);
     (width > realized_width).then_some(width)
 }
 
@@ -429,61 +432,92 @@ fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<
     (dense.ncols() > 0 && dense.iter().all(|value| value.is_finite())).then_some(dense)
 }
 
-/// The continuous covariates a term's alternative is drawn over, and the
-/// grouping column that gates it.
+/// The rows each curve of a term is fitted on, as positions in `rows`, with the factor
+/// that multiplies the curve there.
 ///
-/// A factor smooth fits one curve per level of its grouping factor, so the
-/// alternative that asks "can any group's curve carry structure this basis
-/// cannot represent" is the radial enrichment in the continuous covariates,
-/// gated by each level's indicator. A pooled enrichment would only test the
-/// groups' shared curve and miss group curves that cancel on average.
-fn enrichment_frame(basis: &gam_terms::smooth::SmoothBasisSpec) -> (Vec<usize>, Option<usize>) {
-    let group = match basis {
-        gam_terms::smooth::SmoothBasisSpec::FactorSmooth { spec } => Some(spec.group_col),
-        _ => None,
-    };
-    (basis.structural_feature_cols(), group)
-}
-
-/// The distinct levels of `group_col` on the selected rows, and each row's
-/// level index.
-fn group_levels(
+/// A plain smooth is one curve over every row. A `by=` variable multiplies the curve by
+/// its value or by its level's indicator, and a factor smooth has a curve for every level.
+fn fitted_curves(
+    basis: &SmoothBasisSpec,
     data: ArrayView2<'_, f64>,
-    group_col: usize,
     rows: &[usize],
-) -> Option<(usize, Vec<usize>)> {
-    if group_col >= data.ncols() {
-        return None;
+) -> Option<Vec<Vec<(usize, f64)>>> {
+    let level = gam_data::canonical_level_bits;
+    let column = |col: usize| (col < data.ncols()).then(|| select_rows(data.column(col), rows));
+    match basis {
+        SmoothBasisSpec::ByVariable { inner, by_col, by } => {
+            let mut factor = column(*by_col)?;
+            if let gam_terms::smooth::ByVariableSpec::Level { value_bits, .. } = by {
+                let own = level(f64::from_bits(*value_bits));
+                factor.mapv_inplace(|value| f64::from(level(value) == own));
+            }
+            let mut curves = fitted_curves(inner, data, rows)?;
+            for curve in &mut curves {
+                curve.iter_mut().for_each(|(row, weight)| *weight *= factor[*row]);
+                curve.retain(|&(_, weight)| weight != 0.0);
+            }
+            Some(curves)
+        }
+        SmoothBasisSpec::FactorSmooth { spec } => {
+            let mut levels = std::collections::BTreeMap::<u64, Vec<(usize, f64)>>::new();
+            for (row, &value) in column(spec.group_col)?.iter().enumerate() {
+                levels.entry(level(value)).or_default().push((row, 1.0));
+            }
+            Some(levels.into_values().collect())
+        }
+        _ => Some(vec![(0..rows.len()).map(|row| (row, 1.0)).collect()]),
     }
-    let codes: Vec<u64> = rows
-        .iter()
-        .map(|&row| data[[row, group_col]].to_bits())
-        .collect();
-    let mut levels = codes.clone();
-    levels.sort_unstable();
-    levels.dedup();
-    let index = codes
-        .iter()
-        .map(|code| levels.binary_search(code).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some((levels.len(), index))
 }
 
-/// `enrichment` gated by each row's group: level `j`'s rows carry the shared
-/// radial columns in block `j` and zeros elsewhere.
-fn group_gated_enrichment(
-    enrichment: &Array2<f64>,
-    level_count: usize,
-    level_of_row: &[usize],
-) -> Array2<f64> {
-    let width = enrichment.ncols();
-    let mut out = Array2::<f64>::zeros((enrichment.nrows(), width * level_count));
-    for (row, &level) in level_of_row.iter().enumerate() {
-        out.row_mut(row)
-            .slice_mut(s![level * width..(level + 1) * width])
-            .assign(&enrichment.row(row));
+/// The alternative a term is tested against: for each of its curves a finer radial basis
+/// over the covariates of that curve's rows, multiplied as the curve is.
+///
+/// An alternative over the covariates alone would blame the misfit of one level on every
+/// level, miss misfits that cancel between levels, and hardly see what `f(x)·z` lacks where
+/// `z` varies around zero.
+fn term_enrichment(
+    basis: &SmoothBasisSpec,
+    data: ArrayView2<'_, f64>,
+    rows: &[usize],
+    realized_width: usize,
+) -> Result<Array2<f64>, BasisAdequacyProvenance> {
+    let features = basis.structural_feature_cols();
+    if features.is_empty() {
+        return Err(BasisAdequacyProvenance::NoContinuousCovariates);
     }
-    out
+    let curves = fitted_curves(basis, data, rows)
+        .ok_or(BasisAdequacyProvenance::DegenerateCovariates)?;
+    let fitted_rows: usize = curves.iter().map(Vec::len).sum();
+    // The budget bounds the whole alternative, so the curves share it.
+    let width = enrichment_width(realized_width, rows.len(), fitted_rows)
+        .ok_or(BasisAdequacyProvenance::EnrichmentBudgetBelowRealizedWidth)?;
+    let mut missing = BasisAdequacyProvenance::DegenerateCovariates;
+    let mut blocks = Vec::new();
+    for curve in &curves {
+        let own: Vec<usize> = curve.iter().map(|&(row, _)| rows[row]).collect();
+        let Some(covariates) = standardized_covariates(data, &features, &own) else {
+            continue;
+        };
+        missing = BasisAdequacyProvenance::EnrichmentBuildFailed;
+        let centers = (width / curves.len()).min(own.len() / ENRICHMENT_ROWS_PER_CENTER);
+        if let Some(radial) = radial_enrichment(covariates.view(), centers) {
+            blocks.push((curve, radial));
+        }
+    }
+    if blocks.is_empty() {
+        return Err(missing);
+    }
+    let total: usize = blocks.iter().map(|(_, radial)| radial.ncols()).sum();
+    let mut enrichment = Array2::<f64>::zeros((rows.len(), total));
+    let mut start = 0;
+    for (curve, radial) in &blocks {
+        let end = start + radial.ncols();
+        for (values, &(row, weight)) in radial.rows().into_iter().zip(curve.iter()) {
+            enrichment.slice_mut(s![row, start..end]).scaled_add(weight, &values);
+        }
+        start = end;
+    }
+    Ok(enrichment)
 }
 
 /// The IRLS row state the score test needs, read off the fit's retained P-IRLS
@@ -763,38 +797,10 @@ pub fn basis_adequacy_report(
         .map(|idx| {
             let realized = &design.smooth.terms[idx];
             let realized_width = realized.coeff_range.len();
-            let (feature_cols, group_col) = enrichment_frame(&spec.smooth_terms[idx].basis);
-            if feature_cols.is_empty() {
-                return undetermined(idx, BasisAdequacyProvenance::NoContinuousCovariates);
-            }
-            let Some(covariates) = standardized_covariates(data, &feature_cols, &report_rows)
-            else {
-                return undetermined(idx, BasisAdequacyProvenance::DegenerateCovariates);
-            };
-            let groups = match group_col {
-                Some(col) => match group_levels(data, col, &report_rows) {
-                    Some(groups) => Some(groups),
-                    None => return undetermined(idx, BasisAdequacyProvenance::DegenerateCovariates),
-                },
-                None => None,
-            };
-            let level_count = groups.as_ref().map_or(1, |(count, _)| *count);
-            // The budget bounds the whole alternative, so a gated enrichment
-            // shares it between the groups.
-            let Some(centers) = enrichment_width(realized_width, report_rows.len())
-                .map(|width| width / level_count)
-            else {
-                return undetermined(
-                    idx,
-                    BasisAdequacyProvenance::EnrichmentBudgetBelowRealizedWidth,
-                );
-            };
-            let Some(radial) = radial_enrichment(covariates.view(), centers) else {
-                return undetermined(idx, BasisAdequacyProvenance::EnrichmentBuildFailed);
-            };
-            let enrichment = match &groups {
-                Some((count, level_of_row)) => group_gated_enrichment(&radial, *count, level_of_row),
-                None => radial,
+            let basis = &spec.smooth_terms[idx].basis;
+            let enrichment = match term_enrichment(basis, data, &report_rows, realized_width) {
+                Ok(enrichment) => enrichment,
+                Err(reason) => return undetermined(idx, reason),
             };
             let outcome = match &reference {
                 ScoreReference::Conditional(null_fit) => {
@@ -934,37 +940,4 @@ pub(crate) fn basis_adequacy_notes(rows: &[BasisAdequacyRow]) -> Vec<String> {
             )
         })
         .collect()
-}
-
-#[cfg(test)]
-mod group_gated_enrichment_tests {
-    use super::{group_gated_enrichment, group_levels};
-    use ndarray::array;
-
-    #[test]
-    fn each_level_carries_the_shared_columns_in_its_own_block() {
-        // Column 1 is the grouping factor; rows 0 and 2 share a level.
-        let data = array![[0.1, 7.0], [0.2, 3.0], [0.3, 7.0], [0.4, 5.0]];
-        let (level_count, level_of_row) = group_levels(data.view(), 1, &[0, 1, 2, 3]).unwrap();
-        assert_eq!(level_count, 3);
-        assert_eq!(level_of_row, vec![2, 0, 2, 1]);
-
-        let radial = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]];
-        let gated = group_gated_enrichment(&radial, level_count, &level_of_row);
-        assert_eq!(
-            gated,
-            array![
-                [0.0, 0.0, 0.0, 0.0, 1.0, 2.0],
-                [3.0, 4.0, 0.0, 0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0, 0.0, 5.0, 6.0],
-                [0.0, 0.0, 7.0, 8.0, 0.0, 0.0],
-            ]
-        );
-    }
-
-    #[test]
-    fn a_grouping_column_outside_the_data_has_no_levels() {
-        let data = array![[0.1], [0.2]];
-        assert!(group_levels(data.view(), 1, &[0, 1]).is_none());
-    }
 }

@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **The basis check of a `by=` smooth looks at the curve that is fitted.** It looked for structure in
+  the covariate alone, so the misfit of one level of `s(x, by=g)` was reported for every level, and
+  what `s(x, by=z)` lacked was hardly seen where `z` varies around zero.
+  **Breaking:** `Model.basis_check(data)` is removed. It refitted the model to return the rows of
+  `summary().basis_checks`.
+
+- **An anchored end replaces the intercept only where it sets the level.** `s(x, by=z,
+  bc_left=anchored)` with a numeric `z` lost the model's intercept, although `f(x)*z` is zero at
+  `z = 0`. With a factor `g` the formula got the main effect of `g` as well, which moved every curve
+  off its pinned end; write `+ g` to have it.
+
+- **`s(x, g, bs="sz") + x` shrinks only what no curvature penalty charges.** The null-space penalty of
+  the deviations was rebuilt from the curvature of a single level and also charged the others.
+
 - **The p-value of a smooth no longer depends on how the other smooths were shrunk, and there is
   one of them.** The score test fitted the other terms with their estimated smoothing parameters.
   When two covariates are correlated, REML sometimes gives a real neighbour's effect to the null

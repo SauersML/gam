@@ -786,7 +786,7 @@ fn scan_summary_payload(
         // because this constructor forgot" are different states, and only the
         // first one keeps saying the truth if the scan route ever records a
         // row.
-        basis_checks: summary_basis_checks(model),
+        basis_checks: model.payload().basis_adequacy.clone(),
         deviance: scan.deviance,
         null_deviance: None,
         deviance_explained: None,
@@ -876,29 +876,6 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         outer,
         estimator: SummaryEstimator::of(fit),
     }
-}
-
-/// The #2774 basis-adequacy rows a fitted model carries, mapped onto the FFI
-/// summary shape. A pure read of persisted fit-time evidence — no refit, no
-/// recomputation, and no fabrication when the fit recorded none.
-fn summary_basis_checks(model: &FittedModel) -> Vec<SummaryBasisCheckRow> {
-    model
-        .payload()
-        .basis_adequacy
-        .iter()
-        .map(|row| SummaryBasisCheckRow {
-            name: row.name.clone(),
-            term_idx: row.term_idx,
-            basis_dim: row.basis_dim,
-            nullspace_dim: row.nullspace_dim,
-            edf: row.edf,
-            enrichment_dim: row.enrichment_dim,
-            enrichment_rank: row.enrichment_rank,
-            statistic: row.statistic,
-            p_value: row.p_value,
-            provenance: row.provenance.label(),
-        })
-        .collect()
 }
 
 /// Why an O(n) spline-scan model reports no corrected AIC.
@@ -1128,7 +1105,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         smooth_terms,
         smooth_terms_unavailable,
         curvature_estimands: summary_curvature_estimands(model),
-        basis_checks: summary_basis_checks(model),
+        basis_checks: model.payload().basis_adequacy.clone(),
         covariance_kind: covariance.as_ref().map(|(kind, _)| kind.clone()),
         covariance_n: covariance.as_ref().map(|(_, cov)| cov.nrows()),
         covariance_flat: covariance.map(|(_, cov)| cov.iter().copied().collect()),
@@ -1358,57 +1335,6 @@ pub struct SummaryCurvatureRow {
 }
 
 
-/// One smooth term's #2774 basis-adequacy row for the FFI summary.
-///
-/// Measured AT FIT TIME and persisted with the model, because the residual
-/// lack-of-fit score needs the converged IRLS row state (weights, working
-/// response, linear predictor) and a saved model carries none of it. A caller
-/// holding the training rows can recompute the whole table — including on a
-/// model saved before this existed — via `basis_adequacy_json` (Python
-/// `Model.basis_check(data)`), which refits at the frozen spec first.
-///
-/// `p_value` is present exactly when `provenance == "radial_enrichment"`; every
-/// other provenance value NAMES the evidence that was missing, so "adequate"
-/// and "not measured" are never confusable.
-#[derive(Serialize)]
-pub struct SummaryBasisCheckRow {
-    pub name: String,
-    pub term_idx: usize,
-    /// Realized coefficient width `k'` of the term.
-    pub basis_dim: usize,
-    /// Dimension of the term's JOINT penalty null space — the directions no
-    /// penalty on it touches — so `basis_dim − nullspace_dim` is the penalizable
-    /// capacity. `0` for every double-penalized smooth, the radial family
-    /// included: a Duchon term carries an RKHS curvature Gram AND a
-    /// complementary trend ridge on its polynomial block, so nothing in it is
-    /// completely unshrunk. That block is only WEAKLY penalized, though, so it
-    /// carries most of the term's EDF and makes an EDF-vs-`basis_dim` reading
-    /// look saturated on a fit whose problem is its basis's SPAN (#2774).
-    pub nullspace_dim: usize,
-    /// The term's effective degrees of freedom, carried BESIDE `basis_dim` and
-    /// `nullspace_dim` because the three only mean anything together. The
-    /// penalized occupancy is `edf − nullspace_dim` out of a capacity of
-    /// `basis_dim − nullspace_dim`; the natural summary-table reading of `edf`
-    /// against `basis_dim` counts the always-full null space as evidence of
-    /// saturation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub edf: Option<f64>,
-    /// Width of the higher-resolution alternative the residuals were tested
-    /// against.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enrichment_dim: Option<usize>,
-    /// Estimable alternative directions after the fitted design was projected
-    /// out — the test's reference d.f., and a direct measure of how much NEW
-    /// resolution the alternative carried.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enrichment_rank: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub statistic: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p_value: Option<f64>,
-    pub provenance: &'static str,
-}
-
 #[derive(Serialize)]
 pub struct SummaryPayload {
     pub formula: String,
@@ -1547,7 +1473,7 @@ pub struct SummaryPayload {
     /// the adequacy of the basis it converged on, and this table is where that
     /// separate question is answered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub basis_checks: Vec<SummaryBasisCheckRow>,
+    pub basis_checks: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
     pub covariance_kind: Option<String>,
     pub covariance_n: Option<usize>,
     pub covariance_flat: Option<Vec<f64>>,

@@ -95,9 +95,8 @@ slope fitted without the ridge.
 
 `basis_checks` asks a different question: whether the residuals still carry
 structure in a smooth's covariates that its basis cannot reach. A small
-`p_value` means `k` is too small. The `basis_check()` section of
-[Diagnostics](diagnostics.md) gives the construction. It is not a test of
-whether the term matters.
+`p_value` means `k` is too small. [Diagnostics](diagnostics.md#basis-checks) gives the
+construction. It is not a test of whether the term matters.
 
 ## Calibration
 

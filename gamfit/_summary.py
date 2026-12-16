@@ -285,7 +285,7 @@ class Summary:
         ``provenance`` is not ``"radial_enrichment"`` carries no ``p_value``. A
         small ``p_value`` says the fit's residuals still carry structure in that
         smooth's covariates which its realized basis cannot represent. See
-        :meth:`gamfit.Model.basis_check` for the construction and its limits.
+        the diagnostics page of the documentation for the construction and its limits.
         Empty when the fit recorded none.
     convergence : dict or None
         How the optimization that produced this fit terminated, read from the
@@ -388,8 +388,8 @@ class Summary:
     #: A small ``p_value`` says the fit's residuals still carry structure in that
     #: smooth's covariates which its realized basis cannot represent — i.e. the
     #: basis is too small, not that the smoothing parameter is too large (the
-    #: statistic is constructed to be blind to shrinkage; see
-    #: :meth:`Model.basis_check`). ``p_value`` is present exactly when
+    #: statistic is constructed to be blind to shrinkage).
+    #: ``p_value`` is present exactly when
     #: ``provenance == "radial_enrichment"``; every other provenance value names
     #: the evidence that was missing, so "adequate" and "not measured" are never
     #: confusable. Empty for models saved before the check existed.

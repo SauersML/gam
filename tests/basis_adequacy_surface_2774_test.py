@@ -7,7 +7,7 @@ the part a gamfit user actually touches, and the part the issue says was
 missing: a fit that cannot represent what it was asked to model must SAY SO,
 through the ordinary surfaces, without the caller knowing to look.
 
-Four independent angles on the same fix, so a regression is caught even if one
+Three independent angles on the same fix, so a regression is caught even if one
 assertion drifts:
 
 1. ``gamfit.fit`` raises a :class:`~gamfit.errors.GamInferenceWarning` at fit time.
@@ -15,9 +15,7 @@ assertion drifts:
    go looking.
 2. ``summary().basis_checks`` carries the evidence with NO data and no refit —
    the persisted-payload path, which is what a saved model can offer.
-3. ``Model.basis_check(data)`` recomputes it from the training rows and agrees
-   with the persisted verdict.
-4. The same design with an ADEQUATE basis warns about nothing. Without this a
+3. The same design with an ADEQUATE basis warns about nothing. Without this a
    diagnostic that fires unconditionally would pass every other check here.
 
 The fixture is a reduced version of the filed one: a null exposure correlated
@@ -198,32 +196,6 @@ def test_summary_carries_the_evidence_without_data(underfitted):
     )
 
 
-def test_basis_check_recomputes_and_agrees(underfitted):
-    """The data-carrying path agrees with the persisted verdict.
-
-    ``basis_check`` refits at the frozen spec, so this is not a tautology: it
-    re-derives the IRLS row state the fit-time report was computed from. The two
-    must reach the same conclusion, or one of them is measuring a different
-    model.
-    """
-    frame, model, _ = underfitted
-    recomputed = model.basis_check(frame)
-    assert len(recomputed) == 1, recomputed
-    row = recomputed[0]
-    persisted = model.summary().basis_checks[0]
-    assert row["provenance"] == persisted["provenance"] == "radial_enrichment"
-    assert row["basis_dim"] == persisted["basis_dim"]
-    assert row["nullspace_dim"] == persisted["nullspace_dim"]
-    assert row["edf"] == pytest.approx(persisted["edf"], rel=1e-6)
-    assert row["p_value"] < NOTE_LEVEL, row
-    # Same fit, same rows, same frozen spec: the statistic should land in the
-    # same place rather than merely on the same side of the threshold.
-    assert row["statistic"] == pytest.approx(persisted["statistic"], rel=1e-6), (
-        row,
-        persisted,
-    )
-
-
 def test_adequate_basis_warns_about_nothing(adequate):
     """The negative control, and the reason the rest of this file is not vacuous.
 
@@ -237,7 +209,6 @@ def test_adequate_basis_warns_about_nothing(adequate):
     assert len(checks) == 1, checks
     assert checks[0]["provenance"] == "radial_enrichment"
     assert checks[0]["p_value"] > NOTE_LEVEL, checks[0]
-    assert model.basis_check(frame)[0]["p_value"] > NOTE_LEVEL
 
 
 def test_a_model_without_smooths_reports_no_rows():
@@ -251,4 +222,3 @@ def test_a_model_without_smooths_reports_no_rows():
         warnings.simplefilter("ignore")
         model = gamfit.fit(frame, "y ~ x", family="binomial")
     assert model.summary().basis_checks == []
-    assert model.basis_check(frame) == []
