@@ -642,7 +642,8 @@ Two limits are worth stating plainly:
   by the cross-fitted rule one score uses. The choice is recorded as
   `estimated-moving-law` with its certificate, and the fit re-solves on another
   arm where the rule prefers it (gam#2949). No arm follows a joint law whose
-  shape moves with the covariates.
+  shape moves with the covariates: a calibrated score whose third moment still moves
+  on the span is named in the record's `uncertified`, beside the certificate.
   When every score passes the screen, the closed form at `Σ(a)` is
   provisional, and the converged fit certifies it by `D̂` under the joint
   law, each row's residual `Σ_m w_m Φ(−(q·√(1 + rᵀΣ(a)r) + rᵀu_m)) − Φ(−q)`
