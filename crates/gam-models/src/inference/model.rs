@@ -5691,9 +5691,10 @@ mod tests {
         assert!(error.to_string().contains("transformation_chart"), "{error}");
 
         // A chart read from a file has not been through its constructor.
-        let mut json: JsonValue = serde_json::from_slice(&bytes).expect("parse");
-        json["model"]["transformation_chart"]["median"] = JsonValue::Null;
-        let error = FittedModel::from_saved_bytes(&serde_json::to_vec(&json).expect("write"))
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        assert_eq!(text.matches("\"median\":0.5").count(), 1);
+        let text = text.replace("\"median\":0.5", "\"median\":null");
+        let error = FittedModel::from_saved_bytes(text.as_bytes())
             .err()
             .expect("a chart without a median must be refused");
         assert!(error.to_string().contains("null"), "{error}");

@@ -7,7 +7,7 @@ use gam::data::EncodedDataset;
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_competing_risks_survival, predict_survival,
+    predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
 };
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -53,6 +53,14 @@ fn prediction(model: &FittedModel, data: &EncodedDataset) -> Vec<f64> {
     let columns = data.column_map();
     let headers = model.training_headers.as_ref();
     let zero = Array1::zeros(N);
+    if let Some((column, scan)) = model.saved_spline_scan().expect("spline scan") {
+        return data
+            .values
+            .column(columns[column])
+            .iter()
+            .flat_map(|&x| <[f64; 2]>::from(scan.predict(x).expect("prediction")))
+            .collect();
+    }
     if model.predict_model_class() != PredictModelClass::Survival {
         let input = build_predict_input_for_model(
             model,
@@ -82,6 +90,10 @@ fn prediction(model: &FittedModel, data: &EncodedDataset) -> Vec<f64> {
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     };
+    if model.survival_likelihood() == Some("latent") {
+        let result = predict_latent_window_survival(request).expect("prediction");
+        return result.window_survival.iter().chain(&result.grid_survival.expect("grid")).copied().collect();
+    }
     let mode = SurvivalPredictionCovarianceMode::Conditional;
     if model.survival_cause_count.is_some_and(|causes| causes > 1) {
         let result = predict_competing_risks_survival(request, mode).expect("prediction");
@@ -207,9 +219,12 @@ fn a_document_with_an_unknown_field_is_refused() {
     let payload = fit_formula_to_payload("y ~ x".to_string(), &table(), &family("gaussian"))
         .expect("fit");
     let saved = FittedModel::from_payload(payload).to_saved_bytes().expect("save");
-    let mut document: serde_json::Value = serde_json::from_slice(&saved).expect("JSON");
-    document["model"]["field_of_another_version"] = serde_json::Value::from(1);
-    let error = FittedModel::from_saved_bytes(&serde_json::to_vec(&document).expect("JSON"))
+    let text = String::from_utf8(saved).expect("UTF-8").replacen(
+        "\"model\":{",
+        "\"model\":{\"field_of_another_version\":1,",
+        1,
+    );
+    let error = FittedModel::from_saved_bytes(text.as_bytes())
         .err()
         .expect("an unknown field must be refused");
     assert!(error.to_string().contains("field_of_another_version"), "{error}");
