@@ -60,12 +60,6 @@ const EXEMPTIONS: &[(&str, &str, &str)] = &[
          caps task COUNT by working-set size; it is not a chunk size and shares \
          no consumer with the row-chunk target",
     ),
-    (
-        "crates/gam-sae/src/corpus/shard_reader.rs",
-        "const DEFAULT_PREFETCH_WINDOW_BYTES",
-        "an I/O read-ahead window on a shard reader, sized by storage latency \
-         rather than by a compute working set",
-    ),
 ];
 
 /// Every way an author plausibly writes `value` in Rust source, derived FROM the

@@ -144,8 +144,8 @@ def run_benches(examples: str = DEFAULT_EXAMPLES, branch: str = "main", build_on
 
 
 @app.function(image=image, gpu="T4", volumes={"/cache": cache}, timeout=1800)
-def run_tests(test_target: str = "sae", filters: str = "", branch: str = "main"):
-    """Run cargo integration tests on the A100 (the #1026 synthetic K-ladder / EV-vs-K path).
+def run_tests(test_target: str = "arrow_gpu", filters: str = "", branch: str = "main"):
+    """Run cargo integration tests on the A100 .
 
     filters: comma-separated test-name filters; each is run with --exact.
     """
@@ -204,7 +204,7 @@ def run_injected(example_name: str, source: str, branch: str = "main"):
 
 
 @app.local_entrypoint()
-def tests(filters: str = "", test_target: str = "sae", branch: str = "main"):
+def tests(filters: str = "", test_target: str = "arrow_gpu", branch: str = "main"):
     res = run_tests.remote(test_target=test_target, filters=filters, branch=branch)
     print("\n[gam-gpu] TEST RESULT:", res)
 
