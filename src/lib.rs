@@ -282,7 +282,7 @@ pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, BinomialLocationScaleFitRequest,
     CtnStage1Recipe, DispersionLocationScaleFitRequest, DispersionLocationScaleFitResult,
     FitConfig, FitRequest, FitResult, FormulaFitResult, GaussianLocationScaleFitRequest,
-    LatentBinaryFitRequest, LatentSurvivalFitRequest, LinkWiggleConfig, MaterializedModel,
+    LatentBinaryFitRequest, LatentSurvivalFitRequest, LinkWiggleFormulaSpec, MaterializedModel,
     PreparedSurvivalTimeStack, ResidualCascadeInputs, ResidualCascadeSignature, SplineScanInputs,
     StandardBinomialWiggleConfig, StandardFitRequest, StandardFitResult,
     SurvivalLocationScaleFitRequest, SurvivalLocationScaleFitResult,

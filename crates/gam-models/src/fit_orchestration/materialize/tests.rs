@@ -2904,8 +2904,8 @@ fn binomial_location_scale_dataset() -> Dataset {
         .expect("encode binomial location-scale dataset")
 }
 
-fn small_wiggle_cfg() -> LinkWiggleConfig {
-    LinkWiggleConfig {
+fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
+    LinkWiggleFormulaSpec {
         degree: 3,
         num_internal_knots: 3,
         // Keep this orchestration-parity fixture on the full-rank anchored
@@ -3035,7 +3035,7 @@ fn reference_gaussian_no_wiggle(
 fn reference_gaussian_wiggle(
     data: ArrayView2<'_, f64>,
     mut spec: GaussianLocationScaleTermSpec,
-    wiggle_cfg: &LinkWiggleConfig,
+    wiggle_cfg: &LinkWiggleFormulaSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> GaussianLocationScaleFitResult {

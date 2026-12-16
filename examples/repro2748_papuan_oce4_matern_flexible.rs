@@ -48,7 +48,7 @@ use gam::smooth::{
 use gam::test_support::synthetic::papuan_oce_columns;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
-    FitRequest, FitResult, LinkWiggleConfig, StandardBinomialWiggleConfig, StandardFitRequest,
+    FitRequest, FitResult, LinkWiggleFormulaSpec, StandardBinomialWiggleConfig, StandardFitRequest,
 };
 use ndarray::Array1;
 use std::time::Instant;
@@ -111,7 +111,7 @@ fn wiggle_config() -> StandardBinomialWiggleConfig {
     let cfg = gam_spec::WigglePenaltyConfig::cubic_triple_operator_default();
     StandardBinomialWiggleConfig {
         link_kind: InverseLink::Standard(StandardLink::Logit),
-        wiggle: LinkWiggleConfig {
+        wiggle: LinkWiggleFormulaSpec {
             degree: cfg.degree,
             num_internal_knots: cfg.num_internal_knots,
             penalty_orders: cfg.penalty_orders.clone(),

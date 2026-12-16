@@ -561,12 +561,6 @@ pub(crate) fn materialize_survival<'a>(
     }
     let effective_linkwiggle =
         effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
-    let effective_linkwiggle_cfg = effective_linkwiggle.clone().map(|cfg| LinkWiggleConfig {
-        degree: cfg.degree,
-        num_internal_knots: cfg.num_internal_knots,
-        penalty_orders: cfg.penalty_orders,
-        double_penalty: cfg.double_penalty,
-    });
 
     // `weights` was resolved once above for the fittability gate (#2276); reuse it.
     let threshold_offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;
@@ -952,7 +946,7 @@ pub(crate) fn materialize_survival<'a>(
         Ok::<_, String>(SurvivalLocationScaleFitRequest {
             data: data.values.view(),
             spec,
-            wiggle: effective_linkwiggle_cfg.clone(),
+            wiggle: effective_linkwiggle.clone(),
             kappa_options: config.spatial_optimization.clone(),
         })
     };

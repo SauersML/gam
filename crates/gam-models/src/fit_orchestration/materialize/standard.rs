@@ -22,49 +22,14 @@ pub(crate) fn materialize_standard<'a>(
             },
         });
     }
-    let y_col = resolve_role_col(col_map, &parsed.response, "response")?;
-    let mut y = resolve_continuous_column(data, col_map, &parsed.response, "response")?;
-    let y_kind = response_column_kind(data, y_col);
     let mut inference_notes = FitNotes::default();
-    let weights = resolve_fit_weight_column(data, col_map, config.weight_column.as_deref())?;
-    reject_too_few_rows_for_formula(parsed, weights.view())?;
-
-    let link_choice = effective_link_choice_for_materialize(parsed, config)?;
-    let family = resolve_family(
-        config.family.as_deref(),
-        config.negative_binomial_theta,
-        link_choice.as_ref(),
-        y.view(),
-        y_kind.clone(),
-        &parsed.response,
-    )?;
-    code_two_level_label_response(
-        &family,
-        &y_kind,
-        &mut y,
-        &parsed.response,
-        &mut inference_notes,
-    );
-
-    // Per-family response-support validation (#335 Gamma requires y > 0;
-    // #337 NegativeBinomial requires non-negative integer counts; #4572 Poisson
-    // takes any finite non-negative response;
-    // mirrors the Beta (0,1)-support check in the external-design GLM path).
-    // The family itself owns the check — see
-    // `ResponseFamily::validate_response_support` — so adding a new family
-    // that constrains its support is a single edit on the type, not a
-    // coordinated update across every materializer. Only positive-weight rows
-    // are judged: a zero weight excludes its row from the likelihood.
-    validate_response_against_family(&family, y.view(), weights.view(), &parsed.response)?;
-
-    // An explicit `linkwiggle(...)` term is only wired into the fit below for a
-    // binomial family; reject it for a non-binomial response rather than drop
-    // it silently (#371).
-    reject_explicit_linkwiggle_for_nonbinomial(parsed, &family)?;
-    reject_flexible_link_for_nonbinomial(link_choice.as_ref(), &family)?;
-
-    let effective_linkwiggle =
-        effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
+    let ResponseModel {
+        y,
+        weights,
+        family,
+        link_choice,
+        linkwiggle,
+    } = resolve_response_model(parsed, data, col_map, config, &mut inference_notes)?;
 
     let latent_prepared = prepare_standard_latent_coord(parsed, data, y.view(), config)?;
     let (latent_dataset, latent_parsed, mut latent_coord) = match latent_prepared {
@@ -266,8 +231,8 @@ pub(crate) fn materialize_standard<'a>(
     options.resource_policy = policy.clone();
     let kappa_options = config.spatial_optimization.clone();
 
-    let wiggle = match effective_linkwiggle.as_ref() {
-        Some(cfg) if family.is_binomial() => {
+    let wiggle = match linkwiggle {
+        Some(wiggle) if family.is_binomial() => {
             let link_kind = match link_choice.as_ref() {
                 Some(c) => match StandardLink::try_from(c.link) {
                     Ok(std_link) => InverseLink::Standard(std_link),
@@ -295,12 +260,7 @@ pub(crate) fn materialize_standard<'a>(
             };
             Some(StandardBinomialWiggleConfig {
                 link_kind,
-                wiggle: LinkWiggleConfig {
-                    degree: cfg.degree,
-                    num_internal_knots: cfg.num_internal_knots,
-                    penalty_orders: cfg.penalty_orders.clone(),
-                    double_penalty: cfg.double_penalty,
-                },
+                wiggle,
                 // The second-stage refit options live inside the wiggle config so
                 // the pilot can't be configured without them (see
                 // `StandardBinomialWiggleConfig` doc + #320). Magic-by-default:

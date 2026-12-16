@@ -662,7 +662,7 @@ struct LocationScaleWorkflowParts<'a, S, C> {
     spec: S,
     /// Spec-derived quantities the assembled result records alongside the fit.
     context: C,
-    wiggle: Option<LinkWiggleConfig>,
+    wiggle: Option<LinkWiggleFormulaSpec>,
     options: BlockwiseFitOptions,
     kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -714,7 +714,7 @@ trait LocationScaleWorkflowAdapter {
         data: ArrayView2<'_, f64>,
         spec: Self::Spec,
         pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleConfig,
+        wiggle_cfg: &LinkWiggleFormulaSpec,
         options: &BlockwiseFitOptions,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>;
@@ -901,7 +901,7 @@ impl LocationScaleWorkflowAdapter for GaussianLocationScaleWorkflow {
         data: ArrayView2<'_, f64>,
         spec: Self::Spec,
         pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleConfig,
+        wiggle_cfg: &LinkWiggleFormulaSpec,
         options: &BlockwiseFitOptions,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
@@ -1025,7 +1025,7 @@ impl LocationScaleWorkflowAdapter for BinomialLocationScaleWorkflow {
         data: ArrayView2<'_, f64>,
         spec: Self::Spec,
         pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleConfig,
+        wiggle_cfg: &LinkWiggleFormulaSpec,
         options: &BlockwiseFitOptions,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
@@ -4246,7 +4246,7 @@ pub(crate) fn fit_survival_location_scale_model(
     fn profile_survival_location_scale(
         data: ArrayView2<'_, f64>,
         spec: SurvivalLocationScaleTermSpec,
-        wiggle: Option<LinkWiggleConfig>,
+        wiggle: Option<LinkWiggleFormulaSpec>,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<SurvivalLocationScaleProfile, FitFailure> {
         let mut wiggle_knots = None;
