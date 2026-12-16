@@ -159,9 +159,6 @@ struct ResponseGeometryDocument {
     training_table_kind: String,
     #[serde(default)]
     curvature: Option<ResponseCurvatureSummary>,
-    /// Per-coordinate scalar models of the retired unshared fit; always empty.
-    #[serde(default)]
-    coordinate_models_b64: Vec<String>,
     shared_tangent_fit: SharedTangentRecord,
 }
 
@@ -591,7 +588,6 @@ impl ResponseGeometryModel {
             reference: self.reference,
             training_table_kind: self.training_table_kind.clone(),
             curvature: self.curvature.clone(),
-            coordinate_models_b64: Vec::new(),
             shared_tangent_fit: SharedTangentRecord {
                 template_model_b64: base64_encode(&template),
                 coefficients: self.coefficients.outer_iter().map(|row| row.to_vec()).collect(),
@@ -610,13 +606,6 @@ impl ResponseGeometryModel {
                 "response-geometry model schema {:?} is not {RESPONSE_GEOMETRY_SCHEMA:?}",
                 document.schema
             ));
-        }
-        if !document.coordinate_models_b64.is_empty() {
-            return Err(
-                "this response-geometry model carries per-coordinate models from the retired \
-                 unshared fit; refit it"
-                    .to_string(),
-            );
         }
         let template_bytes = base64_decode(&document.shared_tangent_fit.template_model_b64)?;
         let template = FittedModel::from_saved_bytes(&template_bytes).map_err(|err| err.to_string())?;

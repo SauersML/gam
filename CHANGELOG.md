@@ -36,6 +36,9 @@
   `gam_predict::model_report::saved_model_report`. Residuals are taken about the published posterior
   mean, and models of the exact smoothers get them too. `Model.sample` on a survival model reads the
   event column of its table, which was dropped before the sampler saw it.
+  The "Smoothing Forensics" table is gone: its two paths were final values, its penalty split was
+  blank, and its second EDF read the list of smoothing parameters by block number. The EDF table
+  lists each block's smoothing parameters instead.
 
 - **`gam predict --uncertainty` publishes a multinomial model's intervals.** It wrote standard errors
   alone, labelled them conditional on the smoothing parameters when they were not, and refused

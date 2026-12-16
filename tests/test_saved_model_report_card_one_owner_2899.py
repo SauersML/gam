@@ -5,7 +5,7 @@ model, and the two disagreed:
 
 * the CLI printed the model class as the enum's Debug name (``Standard``), while
   Python and every prediction payload print ``standard``;
-* the Python card had no optimality certificate and no smoothing-forensics section.
+* the Python card had no optimality certificate and no smoothing parameters.
 
 Both now render ``gam_predict::model_report::saved_model_report``, so on the same rows
 they write the same page.
@@ -96,8 +96,8 @@ def test_both_front_doors_write_the_same_page_for_the_same_rows(tmp_path: Any) -
 
 def test_the_python_card_carries_what_the_fit_recorded(tmp_path: Any) -> None:
     _model, python_html, cli_html = _both_reports(tmp_path)
-    assert "<h2>Smoothing Forensics</h2>" in cli_html
-    assert "<h2>Smoothing Forensics</h2>" in python_html
+    assert "<th>Smoothing parameters</th>" in cli_html
+    assert "<th>Smoothing parameters</th>" in python_html
     assert ("Optimality Certificate" in _card(python_html)) == (
         "Optimality Certificate" in _card(cli_html)
     )
