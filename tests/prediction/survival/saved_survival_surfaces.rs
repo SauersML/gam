@@ -227,13 +227,6 @@ fn weibull_with_delayed_entries() {
     check("Surv(t0, t1, event) ~ x", &WEIBULL, &sample, TIMES);
 }
 
-/// Here the baseline is an offset, not a pair of coefficients.
-#[test]
-fn weibull_with_a_timewiggle() {
-    let formula = "Surv(t0, t1, event) ~ x + timewiggle(internal_knots=6)";
-    check(formula, &WEIBULL, &RISING, TIMES);
-}
-
 #[test]
 fn log_normal_location_scale() {
     let sample = Sample { law: Law::LogNormal, end: 16.0, ..RISING };

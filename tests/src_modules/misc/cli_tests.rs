@@ -7,7 +7,7 @@ use super::{
     compact_fit_result_for_batch,
     covariance_from_model,
     fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
-    parse_surv_response, parse_survival_time_basis_config, predict_gam,
+    parse_surv_response, parse_survival_time_basis_config,
     prepend_id_column_to_prediction_csv,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_estimand_explicit_prediction_csv, write_prediction_csv,
@@ -5088,158 +5088,11 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     payload.set_training_feature_metadata(vec![], vec![]);
     payload.resolved_termspec = Some(empty_termspec());
     let model = SavedModel::from_payload(payload);
-    let got = super::saved_baseline_timewiggle_components(&eta, &eta, &deriv, &model)
-        .expect("baseline-timewiggle metadata check");
+    let got = gam::families::survival::predict::saved_baseline_timewiggle_components(
+        &eta, &eta, &deriv, &model,
+    )
+    .expect("baseline-timewiggle metadata check");
     assert!(got.is_none());
-}
-
-#[test]
-fn run_predict_survival_supports_saved_baseline_timewiggle_model() {
-    let age_entry = array![10.0, 12.0];
-    let age_exit = array![20.0, 24.0];
-    let baseline_cfg = SurvivalBaselineConfig {
-        target: SurvivalBaselineTarget::Weibull,
-        scale: Some(15.0),
-        shape: Some(1.3),
-        rate: None,
-        makeham: None,
-    };
-    let (eta_entry, eta_exit, derivative_exit) =
-        build_survival_baseline_offsets(&age_entry, &age_exit, &baseline_cfg)
-            .expect("baseline offsets");
-    let wiggle_cfg = parse_linkwiggle_formulaspec(
-        &BTreeMap::from([
-            ("degree".to_string(), "3".to_string()),
-            ("internal_knots".to_string(), "4".to_string()),
-        ]),
-        "timewiggle(degree=3, internal_knots=4)",
-    )
-    .expect("baseline-timewiggle cfg");
-    let built = build_survival_timewiggle_from_baseline(
-        &eta_entry,
-        &eta_exit,
-        &derivative_exit,
-        &wiggle_cfg,
-    )
-    .expect("baseline-timewiggle build");
-    let beta = Array1::from_iter((0..built.ncols).map(|j| 0.05 * (j as f64 + 1.0)));
-    let mut fit_beta = Array1::<f64>::zeros(beta.len() + 1);
-    fit_beta.slice_mut(s![..beta.len()]).assign(&beta);
-    let p = fit_beta.len();
-    let fit_result = core_saved_fit_result(
-        fit_beta,
-        // A saved strength is `exp(rho)`, so the fixture carries a positive one;
-        // a zero strength is refused by the builder (#2469).
-        Array1::ones(built.penalties.len()),
-        1.0,
-        Some(Array2::<f64>::eye(p)),
-        None,
-        saved_fit_summary_fixture(),
-    ).expect("saved fit reconstruction");
-    let mut payload = test_payload(
-        "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
-        ModelKind::Survival,
-        FittedFamily::Survival {
-            likelihood: LikelihoodSpec::new(
-                ResponseFamily::RoystonParmar,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            survival_likelihood: Some("transformation".to_string()),
-            survival_distribution: Some(ResidualDistribution::Gaussian),
-            frailty: gam::families::survival::lognormal_kernel::FrailtySpec::None,
-        },
-        "survival",
-    );
-    payload.fit_result = Some(fit_result);
-    payload.baseline_timewiggle_knots = Some(built.knots.to_vec());
-    payload.baseline_timewiggle_degree = Some(built.degree);
-    payload.baseline_timewiggle_penalty_orders = Some(wiggle_cfg.penalty_orders.clone());
-    payload.baseline_timewiggle_double_penalty = Some(wiggle_cfg.double_penalty);
-    payload.beta_baseline_timewiggle = Some(Array1::<f64>::zeros(built.ncols).to_vec());
-    payload.survival_entry = Some("entry".to_string());
-    payload.survival_exit = Some("exit".to_string());
-    payload.survival_event = Some("event".to_string());
-    payload.survivalspec = Some("net".to_string());
-    payload.survival_baseline_target = Some("weibull".to_string());
-    payload.survival_baseline_scale = Some(15.0);
-    payload.survival_baseline_shape = Some(1.3);
-    payload.survival_time_basis = Some("none".to_string());
-    payload.survival_likelihood = Some("transformation".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
-    payload.set_training_feature_metadata(
-        vec!["entry".to_string(), "exit".to_string()],
-        vec![(0.0, 0.0); 2],
-    );
-    payload.resolved_termspec = Some(empty_termspec());
-    payload.data_schema = Some(DataSchema {
-        columns: vec![
-            SchemaColumn {
-                name: "entry".to_string(),
-                kind: ColumnKindTag::Continuous,
-                levels: vec![],
-            },
-            SchemaColumn {
-                name: "exit".to_string(),
-                kind: ColumnKindTag::Continuous,
-                levels: vec![],
-            },
-        ],
-    });
-    let model = SavedModel::from_payload(payload);
-    let data = array![[10.0, 20.0], [12.0, 24.0]];
-    let col_map = HashMap::from([("entry".to_string(), 0usize), ("exit".to_string(), 1usize)]);
-    let out_dir = tempdir().expect("tempdir");
-    let out_path = out_dir.path().join("survival_baseline_timewiggle_pred.csv");
-    // No covariance mode: the fixture carries a conditional covariance only, and a named
-    // mode that the fit does not have is refused (#2779).
-    let Ok(Command::Predict(args)) = parse_cli(&[
-        "predict", "unused.model.json", "unused.csv", "--out",
-        out_path.to_str().expect("UTF-8 path"),
-    ]) else {
-        panic!("the predict arguments should parse");
-    };
-    super::run_predict_survival(
-        &args,
-        &model,
-        data.view(),
-        &col_map,
-        model.training_headers.as_ref(),
-        &Array1::zeros(data.nrows()),
-        &Array1::zeros(data.nrows()),
-    )
-    .expect("survival predict with timewiggle");
-    let (_, exit_w, _) = super::saved_baseline_timewiggle_components(
-        &eta_entry,
-        &eta_exit,
-        &derivative_exit,
-        &model,
-    )
-    .expect("rebuild saved baseline-timewiggle")
-    .expect("saved baseline-timewiggle metadata");
-    let expected = predict_gam(
-        exit_w,
-        beta.view(),
-        eta_exit.view(),
-        LikelihoodSpec::royston_parmar(),
-    )
-    .expect("expected survival predict");
-
-    // The library expectation is the plug-in `S(η̂)`, which the CSV publishes by name.
-    let etas = csv_column(&out_path, "eta");
-    let plugins = csv_column(&out_path, "survival_prob_plugin");
-    assert_eq!(etas.len(), 2);
-    for (i, (eta, survival_prob)) in etas.into_iter().zip(plugins).enumerate() {
-        assert!(
-            (eta - expected.eta[i]).abs() <= 1e-12,
-            "row {i}: eta mismatch: got {eta}, expected {}",
-            expected.eta[i]
-        );
-        let expected_survival_prob = expected.mean[i].clamp(0.0, 1.0);
-        assert!(
-            (survival_prob - expected_survival_prob).abs() <= 1e-12,
-            "row {i}: survival_prob mismatch: got {survival_prob}, expected {expected_survival_prob}",
-        );
-    }
 }
 
 #[test]
@@ -6065,17 +5918,20 @@ fn survival_integration_small_dataset_converges() {
 }
 
 #[test]
-fn survival_timewiggle_with_parametric_baseline_skips_base_basis_requirement() {
-    let saved = Workspace::new(SURVIVAL_CSV)
+fn a_transformation_fit_request_with_timewiggle_is_refused() {
+    let work = Workspace::new(SURVIVAL_CSV);
+    let err = work
         .fit_request(
             "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
-            r#"{"survival_likelihood":"transformation","baseline_target":"gompertz-makeham",
-                "time_degree":2,"time_num_internal_knots":4}"#,
+            r#"{"survival_likelihood":"transformation","baseline_target":"gompertz-makeham"}"#,
         )
-        .expect("survival timewiggle fit");
-    assert_eq!(saved.survival_time_basis.as_deref(), Some("none"));
-    assert!(saved.baseline_timewiggle_knots.is_some());
-    assert!(saved.beta_baseline_timewiggle.is_some());
+        .map(|_| ())
+        .expect_err("the transformation fit has no time wiggle");
+    assert!(
+        err.contains("timewiggle(...) is not defined for survival_likelihood='transformation'"),
+        "{err}"
+    );
+    assert!(!std::path::Path::new(&work.path("model.json")).exists(), "a refused fit left a model");
 }
 
 #[test]
