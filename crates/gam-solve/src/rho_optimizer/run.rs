@@ -5231,11 +5231,9 @@ fn try_certify_asymptote_rail(
 
     let mut rails: Vec<RailCoordinate> = Vec::new();
     let mut decline: Option<String> = None;
-    let mut probed_any = false;
     for &k in upper_face.iter() {
         // Every coordinate here rails at λ → ∞: the probes step ρ downward
         // into the tail.
-        probed_any = true;
         match build_and_assess_rail_coordinate(
             obj,
             rho,
@@ -5256,23 +5254,27 @@ fn try_certify_asymptote_rail(
     // The probes warm-started the inner solve away from ρ̂; restore it so the
     // shipped fitted state sees the certified point. A failure here is a
     // genuinely broken objective, not a refusal.
-    if probed_any {
-        obj.eval_cost(rho).map_err(|err| {
-            EstimationError::RemlOptimizationFailed(format!(
-                "{}: failed to restore the objective to the certified point after \
-                 asymptote-rail probing: {err}",
-                inputs.context
-            ))
-        })?;
-    }
+    obj.eval_cost(rho).map_err(|err| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "{}: failed to restore the objective to the certified point after \
+             asymptote-rail probing: {err}",
+            inputs.context
+        ))
+    })?;
 
     if let Some(reason) = decline {
         return Ok(Err(reason));
     }
-    if rails.is_empty() {
-        return Ok(Err(
-            "no railed coordinate produced a certifiable tail".to_string()
-        ));
+    // Each tail was measured alone, but the fit ships at one point: what is
+    // left on the face is what all the tails leave together.
+    let value_gap: f64 = rails.iter().map(|rail| rail.value_gap).sum();
+    if !(value_gap <= inputs.objective_tol) {
+        return Ok(Err(format!(
+            "the {} settled tails together still leave a value gap {value_gap:.3e} > criterion \
+             resolution {:.3e}",
+            rails.len(),
+            inputs.objective_tol
+        )));
     }
     Ok(Ok((
         interior_projected_grad_norm,
