@@ -99,6 +99,11 @@
   curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
   estimate before. With the formula `y ~ 1` it is still estimated.
 
+- **`s(x, g, bs="sz")` beside a linear `x` no longer depends on the names of the levels.** The
+  penalty on the straight part of such a smooth also shrank the curves of all levels but the one
+  whose name sorts first. In one Poisson data set renaming the levels moved a prediction by 0.8
+  standard deviations of the response.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
