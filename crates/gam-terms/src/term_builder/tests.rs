@@ -5712,6 +5712,67 @@ fn term_prediction_columns_match_the_full_prediction_design() {
     assert_eq!(columns, reference);
 }
 
+/// A search writes a length scale, a range or a curvature into a frozen spec. That moves the
+/// smooth's design, so the constant has to be taken out of the new design. With the correction
+/// of the old one the curve is not centred, and the intercept absorbs the difference.
+#[test]
+fn a_smooth_moved_by_a_search_is_centred_where_it_moved_to() {
+    use crate::smooth as sm;
+    use crate::smooth::SmoothBasisSpec as Basis;
+    let train = prediction_design_dataset(160);
+    let data = train.values.view();
+    let ones = Array2::<f64>::ones((160, 1));
+    for formula in
+        ["y ~ matern(x, z, centers=12)", "y ~ mjs(x, z, centers=12)", "y ~ curv(x, z, centers=12)"]
+    {
+        let spec = build_formula(formula, &train);
+        let fitted = sm::build_term_collection_design(data, &spec)
+            .unwrap_or_else(|err| panic!("`{formula}` training design: {err}"));
+        let mut moved = sm::freeze_term_collection_from_design(&spec, &fitted)
+            .unwrap_or_else(|err| panic!("`{formula}` freeze: {err}"));
+        let changed = match &moved.smooth_terms[0].basis {
+            Basis::Matern { spec, .. } => {
+                let length = spec.length_scale.resolved().expect("a frozen length scale");
+                sm::set_spatial_length_scale(&mut moved, 0, 2.0 * length).map(|()| true)
+            }
+            Basis::MeasureJet { spec, .. } => {
+                let psi: Vec<f64> =
+                    sm::measure_jet_psi_seed(spec).iter().map(|value| value + 0.7).collect();
+                sm::set_measure_jet_psi_dials(&mut moved, 0, &psi)
+            }
+            Basis::ConstantCurvature { .. } => {
+                let (_, largest) = sm::constant_curvature_kappa_bounds(data, &moved, 0);
+                sm::set_constant_curvature_kappa(&mut moved, 0, &[0.5 * largest])
+            }
+            other => panic!("`{formula}` built a {} smooth", other.structural_kind()),
+        };
+        assert!(changed.unwrap_or_else(|err| panic!("`{formula}` move: {err}")), "`{formula}`");
+
+        let design = sm::build_term_collection_design(data, &moved)
+            .unwrap_or_else(|err| panic!("`{formula}` moved design: {err}"));
+        let curve = &design.smooth.term_designs[0];
+        let shift = (&curve.to_dense() - &fitted.smooth.term_designs[0].to_dense())
+            .iter()
+            .fold(0.0_f64, |largest, entry| largest.max(entry.abs()));
+        assert!(shift > 1e-3, "`{formula}`: the move has to change the design, not by {shift:e}");
+        let level = sm::orthogonality_relative_residual_for_design(curve, ones.view())
+            .expect("the design and the constant have the same rows");
+        assert!(level <= 1e-8, "`{formula}`: the moved smooth keeps a level of {level:e}");
+
+        // A saved model has the correction of the design it was fitted on, whatever rows it is
+        // evaluated on.
+        let saved = sm::freeze_term_collection_from_design(&moved, &design)
+            .unwrap_or_else(|err| panic!("`{formula}` second freeze: {err}"));
+        let few = sm::build_term_collection_design(data.slice(ndarray::s![..40, ..]), &saved)
+            .unwrap_or_else(|err| panic!("`{formula}` design on 40 rows: {err}"));
+        let gap = (&few.design.to_dense()
+            - &design.design.to_dense().slice(ndarray::s![..40, ..]))
+            .iter()
+            .fold(0.0_f64, |largest, entry| largest.max(entry.abs()));
+        assert!(gap <= 1e-9, "`{formula}`: the saved smooth differs on 40 of its rows by {gap:e}");
+    }
+}
+
 #[test]
 fn frozen_tensor_design_is_built_without_its_penalties() {
     let train = prediction_design_dataset(160);

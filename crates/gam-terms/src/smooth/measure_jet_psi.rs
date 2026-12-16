@@ -143,5 +143,8 @@ pub fn set_single_term_measure_jet_psi_dials(
         }
         moved |= std::mem::replace(field, next) != next;
     }
+    if moved {
+        term.basis_moved();
+    }
     Ok(moved)
 }

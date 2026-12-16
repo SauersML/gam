@@ -468,6 +468,16 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
+impl SmoothTermSpec {
+    /// To be called after a change to the smooth's own basis parameters: a frozen `R` has to
+    /// follow the design (see [`ParametricResidualizationChart::correction_is_stale`]).
+    pub fn basis_moved(&mut self) {
+        if let Some(chart) = &mut self.frozen_parametric_residualization {
+            chart.correction_is_stale = true;
+        }
+    }
+}
+
 /// How a smooth's block is kept orthogonal to `C`, the columns other terms carry: it is
 /// `X·T − C·R`, with `X` the smooth's own build after its joint-null rotation `Q`.
 ///
@@ -2641,10 +2651,8 @@ pub fn set_spatial_length_scale(
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
-    // The term's design moves with its length scale, and its frozen row-space
-    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
-    if moved && let Some(chart) = term.frozen_parametric_residualization.as_mut() {
-        chart.correction_is_stale = true;
+    if moved {
+        term.basis_moved();
     }
     match &mut term.basis {
         SmoothBasisSpec::ThinPlate { spec, .. } => {
@@ -2978,12 +2986,12 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    if cc.kappa != next_kappa {
+    let moved = cc.kappa != next_kappa;
+    if moved {
         cc.kappa = next_kappa;
-        Ok(true)
-    } else {
-        Ok(false)
+        term.basis_moved();
     }
+    Ok(moved)
 }
 
 pub(crate) fn spatial_identifiability_policy(
@@ -3348,12 +3356,8 @@ pub fn set_spatial_aniso_log_scales(
         SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.as_ref(),
         _ => None,
     };
-    // The term's design moves with its anisotropy, and its frozen row-space
-    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
-    if current != Some(&eta)
-        && let Some(chart) = term.frozen_parametric_residualization.as_mut()
-    {
-        chart.correction_is_stale = true;
+    if current != Some(&eta) {
+        term.basis_moved();
     }
     match &mut term.basis {
         SmoothBasisSpec::Matern { spec, .. } => {

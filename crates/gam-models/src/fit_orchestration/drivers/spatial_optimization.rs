@@ -7225,15 +7225,13 @@ fn spatial_kappa_incumbent(
     for term_idx in pinned_kappa_free_range_terms {
         let length_scale_hat =
             constant_curvature_range_only_optimum(data, y.view(), &resolvedspec, term_idx)?;
-        if let Some(SmoothBasisSpec::ConstantCurvature { spec: cc, .. }) = resolvedspec
-            .smooth_terms
-            .get_mut(term_idx)
-            .map(|term| &mut term.basis)
-        {
+        let term = &mut resolvedspec.smooth_terms[term_idx];
+        if let SmoothBasisSpec::ConstantCurvature { spec: cc, .. } = &mut term.basis {
             // `length_scale_fixed` stays as the user left it, for the same
             // reason the free-κ arm leaves it alone: a realized value frozen
             // into the spec must not be mistaken for a pin on a later fit.
             cc.length_scale = length_scale_hat;
+            term.basis_moved();
         }
     }
     for term_idx in free_curvature_terms {
@@ -7244,17 +7242,15 @@ fn spatial_kappa_incumbent(
             term_idx,
             options,
         )?;
-        if let Some(SmoothBasisSpec::ConstantCurvature { spec: cc, .. }) = resolvedspec
-            .smooth_terms
-            .get_mut(term_idx)
-            .map(|term| &mut term.basis)
-        {
+        let term = &mut resolvedspec.smooth_terms[term_idx];
+        if let SmoothBasisSpec::ConstantCurvature { spec: cc, .. } = &mut term.basis {
             cc.kappa = psi_hat.kappa;
             // Write the fitted range back too (#2747). `length_scale_fixed` is
             // left alone: it records whether the USER pinned the range, and a
             // realized value frozen into the spec must not be mistaken for a
             // pin on a later fit of the same spec.
             cc.length_scale = psi_hat.length_scale;
+            term.basis_moved();
         }
     }
 
