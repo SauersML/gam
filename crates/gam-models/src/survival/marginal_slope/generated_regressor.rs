@@ -146,7 +146,7 @@ pub(crate) fn apply_survival_generated_regressor_correction(
     raw_z: ArrayView1<'_, f64>,
     a_block: ArrayView2<'_, f64>,
 ) -> Result<(), String> {
-    let Some(naive) = fit.covariance_conditional.clone() else {
+    let Some(naive) = fit.covariance_conditional.as_ref() else {
         // No covariance was computed, so there is nothing to correct and
         // nothing to withhold. `Some` on the declined field must always mean "a
         // covariance existed and was taken away".
@@ -171,7 +171,7 @@ pub(crate) fn apply_survival_generated_regressor_correction(
                 // correction exists to add, so it would ship intervals that are
                 // too narrow and indistinguishable from corrected ones
                 // (gam#2718). The point estimates are unaffected and published.
-                withhold_covariance(fit, &reason);
+                withhold_covariance(fit, reason);
                 return Ok(());
             }
         };
@@ -196,8 +196,10 @@ pub(crate) fn apply_survival_generated_regressor_correction(
     Ok(())
 }
 
-fn withhold_covariance(fit: &mut UnifiedFitResult, reason: &str) {
-    fit.covariance_conditional = None;
+fn withhold_covariance(fit: &mut UnifiedFitResult, unavailable_channel: String) {
+    let Some(given_first_stage) = fit.covariance_conditional.take() else {
+        return;
+    };
     fit.covariance_corrected = None;
     if let Some(inference) = fit.inference.as_mut() {
         inference.factorized_standard_errors = None;
@@ -205,7 +207,8 @@ fn withhold_covariance(fit: &mut UnifiedFitResult, reason: &str) {
     }
     let declined = gam_solve::estimate::CovarianceDeclined::
         SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
-            unavailable_channel: reason.to_string(),
+            unavailable_channel,
+            given_first_stage,
         };
     log::debug!("[survival-marginal-slope latent-z] {}", declined.explain());
     fit.artifacts.covariance_declined = Some(declined);
