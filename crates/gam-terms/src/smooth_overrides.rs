@@ -43,7 +43,7 @@ use crate::smooth::{
     BySmoothKind, ByVariableSpec, SmoothBasisSpec, SmoothTermSpec, TensorBSplineSpec,
     TermCollectionSpec,
 };
-use crate::term_builder::duchon_center_strategy;
+use crate::term_builder::{count_centers_where_the_duchon_kernel_moves, duchon_center_strategy};
 use gam_data::{ColumnKindTag, EncodedDataset as Dataset};
 
 /// Apply the Python-side `smooths={...}` registry to a built term collection.
@@ -555,6 +555,7 @@ fn apply_duchon(
              Duchon function-norm penalty already spans the polynomial null space"
         ));
     }
+    count_centers_where_the_duchon_kernel_moves(spec, d);
     Ok(())
 }
 
@@ -1194,8 +1195,9 @@ fn explicit_duchon_center_strategy(num_centers: usize, d: usize) -> CenterStrate
     duchon_center_strategy(num_centers, d, false)
 }
 
-/// `n_centers` is the registry spelling of the formula's `k`: it fixes how
-/// many centers the term places, never how it places them. The count is
+/// `n_centers` fixes how many centers the term places, never how it places
+/// them. On a Duchon term whose `k` keeps the best functions of a wider set it
+/// asks for the plain basis on that many centers instead. The count is
 /// written into the term's own placement rule (the formula already chose
 /// farthest-point, equal-mass, the 1-D grid, ...), and — like an explicit
 /// formula `k` — the `Auto` wrapper is dropped so adaptive resolution cannot
@@ -1212,10 +1214,7 @@ fn apply_center_strategy(
     fn without_auto(strategy: &CenterStrategy) -> CenterStrategy {
         match strategy {
             CenterStrategy::Auto(inner) => without_auto(inner),
-            CenterStrategy::DuchonSpectral { knots, basis } => CenterStrategy::DuchonSpectral {
-                knots: Box::new(without_auto(knots)),
-                basis: basis.clone(),
-            },
+            CenterStrategy::DuchonSpectral { knots, .. } => without_auto(knots),
             other => other.clone(),
         }
     }
@@ -1229,17 +1228,8 @@ fn apply_center_strategy(
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| format!("smooths[{symbol:?}].n_centers must be positive"))?;
-        let placed = without_auto(target);
-        *target = match center_strategy_with_num_centers(&placed, n, d) {
-            Ok(resized) => resized,
-            Err(_) => match placed {
-                CenterStrategy::DuchonSpectral { basis, .. } => CenterStrategy::DuchonSpectral {
-                    knots: Box::new(explicit_rule(n, d)),
-                    basis,
-                },
-                _ => explicit_rule(n, d),
-            },
-        };
+        *target = center_strategy_with_num_centers(&without_auto(target), n, d)
+            .unwrap_or_else(|_| explicit_rule(n, d));
     }
     Ok(())
 }
@@ -1398,8 +1388,8 @@ fn parse_matern_nu(nu: f64, symbol: &str) -> Result<MaternNu, String> {
 mod tests {
     use super::*;
     use crate::basis::{
-        BSplineIdentifiability, DuchonNullspaceOrder, MaternNu, SpatialIdentifiability,
-        auto_spatial_center_strategy,
+        BSplineIdentifiability, DuchonNullspaceOrder, DuchonSpectralBasis, MaternNu,
+        SpatialIdentifiability, auto_spatial_center_strategy,
     };
     use crate::smooth::ShapeConstraint;
     use serde_json::json;
@@ -1679,6 +1669,37 @@ mod tests {
         let err = apply_thinplate(&mut zero, 2, &obj(json!({"n_centers": 0})), "x")
             .expect_err("n_centers = 0 must be rejected");
         assert!(err.contains("n_centers must be positive"), "got: {err}");
+    }
+
+    /// `k=12` keeps the 12 best functions of a wider set of centers. A descriptor that moves the
+    /// kernel makes it 12 centers, as the same option does inside the formula, and `n_centers`
+    /// asks for centers by name.
+    #[test]
+    fn a_duchon_descriptor_that_moves_the_kernel_makes_k_count_centers() {
+        let after = |descriptor: serde_json::Value| {
+            let mut spec = duchon_spec();
+            spec.center_strategy = CenterStrategy::DuchonSpectral {
+                knots: Box::new(duchon_center_strategy(24, 1, false)),
+                basis: DuchonSpectralBasis::Fresh { rank: 12 },
+            };
+            apply_duchon(&mut spec, 1, &obj(descriptor), "x").unwrap();
+            format!("{:?}", spec.center_strategy)
+        };
+        for (descriptor, centers) in [
+            (json!({"length_scale": 0.5}), 12),
+            (json!({"length_scale": "auto"}), 12),
+            (json!({"periodic_per_axis": [6.5]}), 12),
+            (json!({"aniso_log_scales": [0.0]}), 12),
+            (json!({"n_centers": 8}), 8),
+            (json!({"n_centers": 8, "length_scale": 0.5}), 8),
+        ] {
+            assert_eq!(
+                after(descriptor.clone()),
+                format!("{:?}", duchon_center_strategy(centers, 1, false)),
+                "{descriptor}"
+            );
+        }
+        assert!(after(json!({"m": 2})).contains("rank: 12"));
     }
 
     #[test]

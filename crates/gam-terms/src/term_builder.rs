@@ -4692,6 +4692,7 @@ pub fn enable_scale_dimensions(spec: &mut TermCollectionSpec) {
                 if duchon.aniso_log_scales.is_none() && !duchon.length_scale_is_fixed() {
                     let d = feature_cols.len();
                     duchon.aniso_log_scales = Some(vec![0.0; d]);
+                    count_centers_where_the_duchon_kernel_moves(duchon, d);
                 }
             }
             // Bases with no per-axis length-scale vector to seed: either
@@ -4836,6 +4837,21 @@ pub(crate) fn duchon_center_strategy(
         CenterStrategy::Auto(Box::new(realized))
     } else {
         realized
+    }
+}
+
+/// `k` counts the kernel's best functions only where the kernel stays as it is. A length scale,
+/// axis scales or a period set after the formula was read make it the number of centers, as the
+/// same options do inside the formula.
+pub(crate) fn count_centers_where_the_duchon_kernel_moves(spec: &mut DuchonBasisSpec, d: usize) {
+    let periodic = spec.periodic.iter().flatten().any(Option::is_some);
+    if (periodic || spec.length_scale.is_some() || spec.aniso_log_scales.is_some())
+        && let CenterStrategy::DuchonSpectral {
+            basis: DuchonSpectralBasis::Fresh { rank },
+            ..
+        } = spec.center_strategy
+    {
+        spec.center_strategy = duchon_center_strategy(rank, d, false);
     }
 }
 

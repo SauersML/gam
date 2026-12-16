@@ -1987,12 +1987,15 @@ fn spectral_duchon_dataset(rows: usize) -> Dataset {
     )
 }
 
-fn spectral_duchon_strategy(ds: &Dataset, formula: &str) -> CenterStrategy {
+fn spectral_duchon_terms(ds: &Dataset, formula: &str) -> TermCollectionSpec {
     let parsed = parse_formula(formula).expect("parse");
     let col_map = ds.column_map();
     let mut notes = Vec::new();
-    let terms = build_termspec(&parsed.terms, ds, &col_map, &mut notes)
-        .expect("build spectral Duchon termspec");
+    build_termspec(&parsed.terms, ds, &col_map, &mut notes)
+        .expect("build spectral Duchon termspec")
+}
+
+fn duchon_strategy(terms: &TermCollectionSpec) -> CenterStrategy {
     let SmoothBasisSpec::Duchon { spec, .. } = &terms.smooth_terms[0].basis else {
         panic!("expected Duchon term");
     };
@@ -2005,8 +2008,8 @@ fn spectral_duchon_strategy(ds: &Dataset, formula: &str) -> CenterStrategy {
 fn duchon_k_counts_functions_and_centers_counts_what_they_are_built_from() {
     let ds = spectral_duchon_dataset(64);
     for (sizes, k, centers) in [("k=6", 6, 12), ("k=6, centers=20", 6, 20), ("k=40", 40, 64)] {
-        let strategy =
-            spectral_duchon_strategy(&ds, &format!("y ~ duchon(x1, x2, x3, x4, {sizes}, order=0)"));
+        let formula = format!("y ~ duchon(x1, x2, x3, x4, {sizes}, order=0)");
+        let strategy = duchon_strategy(&spectral_duchon_terms(&ds, &formula));
         let CenterStrategy::DuchonSpectral { knots, basis } = &strategy else {
             panic!("{sizes}: expected the eigenvector basis, got {strategy:?}");
         };
@@ -2027,9 +2030,18 @@ fn duchon_k_counts_functions_and_centers_counts_what_they_are_built_from() {
 #[test]
 fn duchon_k_counts_centers_where_the_kernel_moves() {
     let ds = spectral_duchon_dataset(64);
-    for option in ["length_scale=auto", "scale_dims=true"] {
-        let strategy =
-            spectral_duchon_strategy(&ds, &format!("y ~ duchon(x1, x2, k=12, {option})"));
+    // `scale_dimensions=True` of the whole fit sets the axis scales after the formula was read.
+    for (option, whole_fit) in [
+        ("length_scale=auto", false),
+        ("scale_dims=true", false),
+        ("order=1", true),
+    ] {
+        let mut terms =
+            spectral_duchon_terms(&ds, &format!("y ~ duchon(x1, x2, k=12, {option})"));
+        if whole_fit {
+            enable_scale_dimensions(&mut terms);
+        }
+        let strategy = duchon_strategy(&terms);
         assert!(
             !matches!(strategy, CenterStrategy::DuchonSpectral { .. }),
             "{option}: {strategy:?}"

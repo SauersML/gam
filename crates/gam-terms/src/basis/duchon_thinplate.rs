@@ -297,6 +297,9 @@ pub fn build_duchon_basis_spec_chart(
 /// Duchon spline: retain the `rank` eigenpairs of largest magnitude, then remove
 /// the polynomial component *inside that eigenspace*. Projecting the full
 /// center space first and truncating afterward is a different approximation.
+///
+/// Where `rank` cuts through a repeated eigenvalue, as some ranks do on a square grid, which part
+/// of that eigenspace stays is the eigensolver's choice.
 struct DuchonSpectralKernelChart {
     kernel_transform: Array2<f64>,
     bending_penalty: Array2<f64>,
