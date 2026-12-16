@@ -7,8 +7,14 @@
 //! 2. the outer search over ρ and any parameter of the link or the likelihood
 //!    ([`search`]);
 //! 3. the accept fit at the certified point;
-//! 4. its inference ([`inference`], [`identified_rank`], [`smoothing_mixture`]),
-//!    from the certified factors in [`inference_factor`].
+//! 4. its inference ([`inference`], [`identified_rank`]), from the certified factors
+//!    in [`inference_factor`].
+//!
+//! Inequality constraints on the coefficients enter at the third stage. The search
+//! and the dispersion are those of the fit without them, the mode solves for them at
+//! the selected ρ, and the reported posterior is the Gaussian of that fit moved to
+//! its nearest feasible point
+//! ([`ConstraintLaw::Projected`](crate::constrained_posterior::ConstraintLaw)).
 
 use super::*;
 use crate::estimate::prefit::{
@@ -25,7 +31,6 @@ pub(super) mod inference;
 mod inference_factor;
 mod response_units;
 mod search;
-mod smoothing_mixture;
 
 pub(super) use inference_factor::InferenceHessianFactor;
 pub(crate) use response_units::ResponseUnits;
@@ -117,7 +122,7 @@ pub(crate) fn optimize_external_design_with_specs(
         Arc::clone(&cfg),
         Some(nullspace_dims),
         None,
-        constraints.clone(),
+        None,
     )?;
     install_shape(&mut state, &cfg);
     reject_prefit_unpenalized_rank_deficiency(
@@ -160,7 +165,6 @@ pub(crate) fn optimize_external_design_with_specs(
         cfg: Arc::clone(&cfg),
         weights: w,
         columns: p,
-        constraints: constraints.as_ref(),
         scale,
         heuristic: heuristic_log_lambdas
             .filter(|given| given.len() == k)
@@ -256,23 +260,31 @@ pub(crate) fn optimize_external_design_with_specs(
         outer.final_grad_norm = Some(finalgrad_norm);
     }
 
-    let accepted = accept_fit(&state, &cfg, constraints.as_ref(), y, w, offset, &rho)?;
+    let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
+    let constrained = constraints
+        .as_ref()
+        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
+        .transpose()?;
+    let accepted = constrained.as_ref().unwrap_or(&free);
     // A row of zero weight is an absent row, so it is not counted (#584).
     let rows = w.iter().filter(|&&weight| weight > 0.0).count();
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
-    let deviance = if gaussian {
-        let shift = units.map_or(0.0, |units| units.shift());
-        identity_residual_sum_of_squares(y, w, accepted.final_eta.view(), shift, p + 1)
-    } else {
-        accepted.deviance
+    let deviance_of = |fit: &PirlsResult| {
+        if gaussian {
+            let shift = units.map_or(0.0, |units| units.shift());
+            identity_residual_sum_of_squares(y, w, fit.final_eta.view(), shift, p + 1)
+        } else {
+            fit.deviance
+        }
     };
+    let deviance = deviance_of(accepted);
 
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
     let needs_factors = opts.compute_inference || constraints.is_some();
     let penalized_hessian = if needs_factors {
-        map_hessian_to_original_basis(&accepted)?
+        map_hessian_to_original_basis(accepted)?
     } else {
         Array2::zeros((0, 0))
     };
@@ -300,7 +312,8 @@ pub(crate) fn optimize_external_design_with_specs(
         outer: &outer,
         rho: &rho,
         lambdas: &lambdas,
-        pirls: &accepted,
+        pirls: accepted,
+        free: &free,
         hessian: &penalized_hessian,
         railed: &railed,
     };
@@ -310,15 +323,25 @@ pub(crate) fn optimize_external_design_with_specs(
     // Without inference or constraints no EDF is formed, and `σ̂²` is the
     // maximum-likelihood `RSS/n`.
     let edf = factors.as_ref().map_or(0.0, |factors| factors.edf.edf_total);
-    let dispersion = FittedDispersion::of(&accepted.likelihood, deviance, rows as f64 - edf)?;
-    // A fit under inequality constraints reports the mean of its truncated
-    // Laplace posterior, not the boundary mode, whether or not inference is
-    // asked for.
-    let mut constrained_posterior = match (&constraints, &factors) {
+    // What the constraints take out of the fit is not noise, so a profiled `σ̂²` is
+    // the free fit's.
+    let free_edf = match &constrained {
+        Some(_) => {
+            let free = AcceptedFit { pirls: &free, ..fit };
+            ModeFactors::at(&free, y.len(), false)?.edf.edf_total
+        }
+        None => edf,
+    };
+    let dispersion = FittedDispersion::of(
+        &accepted.likelihood,
+        deviance_of(&free),
+        rows as f64 - free_edf,
+    )?;
+    let constrained_posterior = match (&constraints, &factors) {
         (Some(constraints), Some(factors)) => Some(inference::constrained_posterior(
-            &accepted,
+            accepted,
             &factors.transformed,
-            dispersion.covariance_scale,
+            &dispersion,
             constraints,
         )?),
         _ => None,
@@ -343,7 +366,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut inference = None;
     if let Some(factors) = factors.filter(|_| opts.compute_inference) {
         covariance =
-            CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_mut())?;
+            CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
         // The PSIS grade of the plug-in ρ and the tier it escalates to (#938)
         // cost thousands of inner solves, so they run only on request, uncharged
         // to the search (#3010). A draw past a saturated face takes the
@@ -474,7 +497,7 @@ pub(crate) fn optimize_external_design_with_specs(
         reml_score: (!dispersion.is_zero)
             .then(|| outer.final_value + conditioning.criterion_shift()),
         artifacts: FitArtifacts {
-            pirls: Some(accepted),
+            pirls: Some(constrained.unwrap_or(free)),
             criterion_certificate: outer.criterion_certificate,
             lower_face_probe,
             rho_posterior,

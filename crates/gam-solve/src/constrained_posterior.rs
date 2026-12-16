@@ -813,6 +813,20 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
+    /// The projected posterior with the same centre and constraints and another
+    /// covariance `Σ`, of which `normals` is `ΣAᵀ`.
+    pub fn under(&self, normals: ArrayView2<'_, f64>) -> Result<Self, String> {
+        let center = self.unconstrained_center()?;
+        let correction =
+            projected_posterior_correction(normals, center, &self.mode, &self.constraints)?;
+        Ok(Self::projected(
+            self.constraints.clone(),
+            self.mode.clone(),
+            center.clone(),
+            correction,
+        ))
+    }
+
     /// The posterior of [`ConstraintLaw::Truncated`].
     pub fn with_moments(
         constraints: LinearInequalityConstraints,

@@ -152,8 +152,6 @@ where
 
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &specs);
     let x_fit = conditioning.apply_to_design(&x);
-    let fit_linear_constraints =
-        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
 
     // Decide the binomial prior before any inner solve, as the fitting entry
     // does: a separated unpenalized design has no finite flat-prior mode
@@ -172,7 +170,7 @@ where
         &cfg,
         Some(active_nullspace_dims),
         None,
-        fit_linear_constraints,
+        None,
     )?;
     reml_state.set_rho_prior(opts.rho_prior.clone());
     reml_state.set_link_states(

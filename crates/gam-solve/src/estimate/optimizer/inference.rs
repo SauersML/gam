@@ -3,12 +3,8 @@
 //! correction.
 
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
-use super::smoothing_mixture::{
-    dense_mixture_with_covariance, factorized_mixture_standard_errors,
-    standard_route_smoothing_mixture,
-};
 use super::*;
-use crate::constrained_posterior::ConstrainedPosteriorGeometry;
+use crate::constrained_posterior::{ConstrainedPosteriorGeometry, projected_posterior_correction};
 use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
@@ -70,6 +66,7 @@ pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservat
 }
 
 /// The accepted fit at `ρ̂`, as every inference stage reads it.
+#[derive(Clone, Copy)]
 pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) state: &'a RemlState<'data>,
     pub(super) conditioning: &'a ParametricColumnConditioning,
@@ -77,6 +74,9 @@ pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) rho: &'a Array1<f64>,
     pub(super) lambdas: &'a Array1<f64>,
     pub(super) pirls: &'a PirlsResult,
+    /// The fit without inequality constraints, whose criterion `ρ̂` minimizes.
+    /// `pirls` itself where there are none.
+    pub(super) free: &'a PirlsResult,
     /// `H` in the conditioned original basis.
     pub(super) hessian: &'a Array2<f64>,
     /// The ρ coordinates the outer certificate holds at a rail.
@@ -290,60 +290,81 @@ impl FittedDispersion {
     }
 }
 
-/// The truncated Laplace posterior of a fit under inequality constraints.
+/// The posterior of a fit under inequality constraints: the Gaussian its mode's score
+/// and Hessian describe, moved to its nearest feasible point.
 ///
-/// Its moments are taken in the transformed PIRLS frame, where the factor, the
-/// rows, the score and the mode are aligned, and lifted through `Qs` together.
-/// They take one solve a row, not a dense inverse.
+/// Its moments are taken in the original basis, from one solve a row and no dense
+/// inverse. The mode is the centre moved there, and where the dispersion is zero it is
+/// the whole law.
 pub(super) fn constrained_posterior(
     pirls: &PirlsResult,
     factor: &InferenceHessianFactor,
-    covariance_scale: f64,
+    dispersion: &FittedDispersion,
     constraints: &pirls::LinearInequalityConstraints,
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
-    let transformed = pirls.linear_constraints_transformed.as_ref().ok_or_else(|| {
-        failed(
-            "fit accepted linear inequalities but PIRLS did not export their transformed geometry"
-                .to_string(),
-        )
-    })?;
-    let h = &pirls.stabilizedhessian_transformed;
-    let sigma_at = factor.certified_solve(
-        h,
-        &transformed.a.t().to_owned(),
-        "constrained posterior normal geometry",
-    )? * covariance_scale;
+    let qs = &pirls.reparam_result.qs;
+    let mode = qs.dot(pirls.beta_transformed.as_ref());
+    if dispersion.is_zero {
+        return Ok(ConstrainedPosteriorGeometry::projected(
+            constraints.clone(),
+            mode.clone(),
+            mode,
+            None,
+        ));
+    }
+    let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
     // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
     let center = pirls.beta_transformed.as_ref()
         - &factor.certified_vector_solve(
-            h,
+            &pirls.stabilizedhessian_transformed,
             &pirls.penalized_gradient_transformed,
             "constrained posterior unconstrained centre",
         )?;
-    let mut correction = crate::constrained_posterior::constrained_posterior_correction(
-        sigma_at.view(),
-        &center,
-        transformed,
-    )
-    .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
+    let center = qs.dot(&center);
+    let correction = projected_posterior_correction(normals.view(), &center, &mode, constraints)
+        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
+    Ok(ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, correction))
+}
+
+/// `Vb·Aᵀ` in the original basis.
+fn constraint_normals(
+    pirls: &PirlsResult,
+    factor: &InferenceHessianFactor,
+    dispersion: &FittedDispersion,
+    constraints: &pirls::LinearInequalityConstraints,
+) -> Result<Array2<f64>, EstimationError> {
     let qs = &pirls.reparam_result.qs;
-    if let Some(correction) = correction.as_mut() {
-        correction.lift = qs.dot(&correction.lift);
+    let solved = factor.certified_solve(
+        &pirls.stabilizedhessian_transformed,
+        &qs.t().dot(&constraints.a.t()),
+        "constrained posterior normal geometry",
+    )?;
+    Ok(qs.dot(&solved) * dispersion.covariance_scale)
+}
+
+/// The covariance of `posterior`, `ambient` being that of the Gaussian it moves. It is
+/// a sum of Grams, so a pinned coordinate's variance is a sum of squares and not a
+/// cancellation (#2705).
+fn constrained_covariance(
+    posterior: &ConstrainedPosteriorGeometry,
+    ambient: &Array2<f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    match posterior.correction().map_err(failed)? {
+        Some(correction) => correction
+            .truncated_covariance_psd(ambient, &posterior.constraints)
+            .map_err(|reason| {
+                failed(format!("constrained posterior covariance is not a covariance: {reason}"))
+            }),
+        None => Ok(ambient.clone()),
     }
-    Ok(ConstrainedPosteriorGeometry::with_moments(
-        constraints.clone(),
-        qs.dot(pirls.beta_transformed.as_ref()),
-        qs.dot(&center),
-        correction,
-    ))
 }
 
 /// The coefficient covariances and the smoothing correction of one fit.
 #[derive(Default)]
 pub(super) struct CoefficientCovariance {
-    /// `Vb = s·H⁻¹`, truncated to the feasible set under constraints.
+    /// `Vb = s·H⁻¹`, or that of the law the constraints leave of it.
     pub(super) conditional: Option<Array2<f64>>,
-    /// `Vp = Vb + J·V_ρ·Jᵀ`, or the mixture of truncated laws over ρ.
+    /// `Vp = Vb + J·V_ρ·Jᵀ`, or that of the law the constraints leave of it.
     pub(super) corrected: Option<Array2<f64>>,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
@@ -362,14 +383,15 @@ impl CoefficientCovariance {
         fit: &AcceptedFit<'_, '_>,
         factors: &ModeFactors<'_>,
         dispersion: &FittedDispersion,
-        posterior: Option<&mut ConstrainedPosteriorGeometry>,
+        posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Self, EstimationError> {
         let mut covariance = Self::default();
         if let Some(factor) = &factors.original {
-            covariance.form_conditional(fit, factors, factor, dispersion, posterior.as_deref())?;
+            let unconstrained =
+                covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            covariance.form_corrected(fit, dispersion, posterior)?;
+            covariance.form_corrected(posterior.zip(unconstrained.as_ref()))?;
             return Ok(covariance);
         }
         let workspace = MemoryGovernor::global().try_reserve_dense_f64_copies(
@@ -393,7 +415,8 @@ impl CoefficientCovariance {
         Ok(covariance)
     }
 
-    /// `Vb`, and `F`, `Ve` and `XᵀWX` beside it.
+    /// `Vb`, and `F`, `Ve` and `XᵀWX` beside it. Returns `s·H⁻¹` where the constraints
+    /// made `Vb` another matrix.
     ///
     /// `H⁻¹` is formed because it is the estimand. `F` and `Ve` are solved for:
     /// a product with `H⁻¹` carries `cond(H)` times its backward error, which put
@@ -405,7 +428,7 @@ impl CoefficientCovariance {
         factor: &OriginalBasisHessianFactor<'_>,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
-    ) -> Result<(), EstimationError> {
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
         let scale = dispersion.covariance_scale;
         let mut conditional = scaled_covariance(factor.inverse().map_err(uncertified)?, scale);
         let truncation = posterior
@@ -413,17 +436,10 @@ impl CoefficientCovariance {
             .transpose()
             .map_err(failed)?
             .flatten();
-        if let (Some(truncation), Some(posterior)) = (truncation, posterior) {
-            // As a sum of Grams, so a pinned coordinate's variance is a sum of
-            // squares and not a cancellation (#2705).
-            conditional = truncation
-                .truncated_covariance_psd(&conditional, &posterior.constraints)
-                .map_err(|reason| {
-                    failed(format!(
-                        "constrained posterior covariance could not be assembled in its \
-                         positive-semidefinite form: {reason}"
-                    ))
-                })?;
+        let mut unconstrained = None;
+        if let Some(posterior) = posterior {
+            let moved = constrained_covariance(posterior, &conditional)?;
+            unconstrained = Some(std::mem::replace(&mut conditional, moved));
         }
         // `H` is positive definite, so a zero variance is a defect, unless the
         // dispersion is zero or a constraint removed the coordinate's variance.
@@ -468,7 +484,7 @@ impl CoefficientCovariance {
         self.weighted_gram = Some(gram);
         self.influence = Some(influence);
         self.frequentist = Some(frequentist);
-        Ok(())
+        Ok(unconstrained)
     }
 
     /// The square root `B` (`p × r`) of `J·V_ρ·Jᵀ` (Wood, Pya and Säfken 2016).
@@ -507,7 +523,7 @@ impl CoefficientCovariance {
         let outcome = fit.state.compute_smoothing_correction_outcome(
             fit.rho,
             fit.lambdas,
-            fit.pirls,
+            fit.free,
             outer.final_gradient().unwrap_or(&no_gradient),
             outer.final_hessian.as_ref(),
             &measured_error,
@@ -535,46 +551,23 @@ impl CoefficientCovariance {
     /// `J` and `V_ρ` already carry the response's units, so `J·V_ρ·Jᵀ` is on the
     /// variance scale as `Vb` is and takes no `φ` (#582).
     ///
-    /// Under constraints β given ρ is a truncated law, so its marginal is the
-    /// mixture of those laws over ρ (gam#3229), neither the truncated `Vb` plus
-    /// the correction, whose variances can be negative (#2705), nor a truncation
-    /// of the sum. Where that mixture cannot be formed the fit says so.
+    /// Under constraints the marginal Gaussian of the free fit is what moves to its
+    /// nearest feasible point, `constrained` being the posterior and its `s·H⁻¹`.
     fn form_corrected(
         &mut self,
-        fit: &AcceptedFit<'_, '_>,
-        dispersion: &FittedDispersion,
-        posterior: Option<&mut ConstrainedPosteriorGeometry>,
+        constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<(), EstimationError> {
         let (Some(conditional), Some(correction)) = (&self.conditional, &self.correction) else {
             return Ok(());
         };
-        let corrected = if let Some(geometry) = posterior {
-            let mixture = standard_route_smoothing_mixture(
-                geometry,
-                fit.hessian,
-                dispersion.covariance_scale,
-                fit.pirls,
-                fit.lambdas,
-                self.rho_covariance.as_ref(),
-                true,
-            )?;
-            match mixture.and_then(dense_mixture_with_covariance) {
-                Ok((mixture, covariance)) => {
-                    geometry.set_smoothing_mixture(mixture).map_err(failed)?;
-                    covariance
-                }
-                Err(detail) => {
-                    self.correction_absence = Some(
-                        SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail },
-                    );
-                    return Ok(());
-                }
-            }
-        } else {
-            let mut corrected = conditional + correction;
-            gam_linalg::matrix::symmetrize_in_place(&mut corrected);
-            corrected
-        };
+        let mut corrected =
+            constrained.map_or(conditional, |(_, unconstrained)| unconstrained) + correction;
+        gam_linalg::matrix::symmetrize_in_place(&mut corrected);
+        if let Some((posterior, _)) = constrained {
+            let normals = corrected.dot(&posterior.constraints.a.t());
+            let marginal = posterior.under(normals.view()).map_err(failed)?;
+            corrected = constrained_covariance(&marginal, &corrected)?;
+        }
         se_from_covariance(&corrected).map_err(|error| {
             failed(format!(
                 "corrected coefficient covariance is not a valid standard-error source: {error}"
@@ -592,7 +585,7 @@ impl CoefficientCovariance {
         fit: &AcceptedFit<'_, '_>,
         factors: &ModeFactors<'_>,
         dispersion: &FittedDispersion,
-        posterior: Option<&mut ConstrainedPosteriorGeometry>,
+        posterior: Option<&ConstrainedPosteriorGeometry>,
         correction: Option<Array2<f64>>,
     ) -> Result<(), EstimationError> {
         let qs = &fit.pirls.reparam_result.qs;
@@ -616,7 +609,6 @@ impl CoefficientCovariance {
                 )
             })?;
         let truncation = posterior
-            .as_deref()
             .map(ConstrainedPosteriorGeometry::correction)
             .transpose()
             .map_err(failed)?
@@ -632,51 +624,28 @@ impl CoefficientCovariance {
         let Some(factor) = correction else {
             return Ok(());
         };
-        let standard_errors = if let Some(geometry) = posterior {
-            let mixture = standard_route_smoothing_mixture(
-                geometry,
-                fit.hessian,
-                scale,
-                fit.pirls,
-                fit.lambdas,
-                self.rho_covariance.as_ref(),
-                false,
-            )?;
-            let published = match mixture {
-                Ok(mixture) => factorized_mixture_standard_errors(
-                    &mixture,
-                    geometry,
-                    fit.hessian,
-                    fit.conditioning,
-                    qs,
-                    chunk,
-                )?
-                .map(|standard_errors| (mixture, standard_errors)),
-                Err(detail) => Err(detail),
-            };
-            match published {
-                Ok((mixture, standard_errors)) => {
-                    geometry.set_smoothing_mixture(mixture).map_err(failed)?;
-                    standard_errors
-                }
-                Err(detail) => {
-                    self.correction_method = None;
-                    self.correction_absence = Some(
-                        SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail },
-                    );
-                    return Ok(());
-                }
-            }
-        } else {
-            factorized_standard_errors(
-                fit.conditioning,
-                &inverse_diagonal,
-                scale,
-                Some(&factor),
-                None,
-                false,
-            )?
-        };
+        let marginal = posterior
+            .map(|posterior| {
+                let constraints = &posterior.constraints;
+                let normals =
+                    constraint_normals(fit.pirls, &factors.transformed, dispersion, constraints)?
+                        + factor.dot(&constraints.a.dot(&factor).t());
+                posterior.under(normals.view()).map_err(failed)
+            })
+            .transpose()?;
+        let standard_errors = factorized_standard_errors(
+            fit.conditioning,
+            &inverse_diagonal,
+            scale,
+            Some(&factor),
+            marginal
+                .as_ref()
+                .map(ConstrainedPosteriorGeometry::correction)
+                .transpose()
+                .map_err(failed)?
+                .flatten(),
+            false,
+        )?;
         self.factorized_correction = Some(FactorizedSmoothingCorrection {
             factor,
             standard_errors,
