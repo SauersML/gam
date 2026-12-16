@@ -67,6 +67,7 @@ pub fn canonical_standard_fit_options(
         // no formula fit consults ambient process state.
         persistent_warm_start_store: config.persistent_warm_start_store.clone(),
         evidence_only: false,
+        start_log_strengths: config.start_log_strengths.clone(),
     }
 }
 

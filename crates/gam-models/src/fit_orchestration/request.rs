@@ -208,6 +208,8 @@ pub struct StandardFitResult {
     /// loop reads the fitted resolution, its data support and its next
     /// refinement from these specs (see [`gam_terms::smooth::AdaptiveResolution`]).
     pub adaptive_bases: Vec<Option<gam_terms::smooth::SmoothBasisSpec>>,
+    /// The fit stopped at its Laplace evidence ([`FitOptions::evidence_only`]).
+    pub evidence_only: bool,
     pub kappa_timing: Option<SpatialLengthScaleOptimizationTiming>,
     pub saved_link_state: FittedLinkState,
     pub wiggle_knots: Option<Array1<f64>>,
@@ -627,6 +629,12 @@ pub struct FitConfig {
     /// evidence-backed resolution for that smooth only. This is in-process
     /// orchestration state, never a user knob or environment setting.
     pub adaptive_resolution: Option<Vec<Option<gam_terms::smooth::AdaptiveResolution>>>,
+    /// Whether that loop still compares sizes, so the fit needs its evidence
+    /// alone ([`FitOptions::evidence_only`]).
+    pub evidence_only: bool,
+    /// The strengths that loop's last fit ended at
+    /// ([`FitOptions::start_log_strengths`]).
+    pub start_log_strengths: Option<Vec<f64>>,
     /// Whether the fit computes and publishes a coefficient covariance (and the
     /// standard errors derived from it). `None` keeps each family's own
     /// default, which for every path that reaches this field today is "yes";
@@ -712,6 +720,8 @@ impl Default for FitConfig {
             smooth_overrides: None,
             persistent_warm_start_store: None,
             adaptive_resolution: None,
+            evidence_only: false,
+            start_log_strengths: None,
         }
     }
 }

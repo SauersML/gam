@@ -490,6 +490,7 @@ pub(crate) fn fit_standard_model(
         resolvedspec: fitted.resolvedspec,
         basis_adequacy: Vec::new(),
         adaptive_bases: adaptive_bases(&request.spec),
+        evidence_only: request.options.evidence_only,
         kappa_timing: fitted.kappa_timing,
         wiggle_knots: None,
         wiggle_degree: None,

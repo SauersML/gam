@@ -2013,6 +2013,11 @@ pub struct FitOptions {
     /// optimum and admits no block correction there. The basis-growth loop
     /// compares sizes by that evidence and returns none of these fits.
     pub evidence_only: bool,
+    /// Where the search starts, one entry per penalty block, when an earlier fit
+    /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
+    /// normalized by. That is the strength of the penalty itself, which a nested
+    /// basis of another size shares and the normalized `λ` does not.
+    pub start_log_strengths: Option<Vec<f64>>,
 }
 
 impl Default for FitOptions {
@@ -2034,6 +2039,7 @@ impl Default for FitOptions {
             rho_prior: gam_problem::RhoPrior::default(),
             persistent_warm_start_store: None,
             evidence_only: false,
+            start_log_strengths: None,
         }
     }
 }

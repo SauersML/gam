@@ -205,12 +205,7 @@ fn fit_to_certified_resolution(
     if config.warm_start.is_some() && expectile_levels_for_config(config)?.is_some() {
         return Err(warm_start_refused("an expectile fit"));
     }
-    let start = FitConfig {
-        adaptive_resolution: Some(Vec::new()),
-        ..config.clone()
-    };
-    let first = fit_once(&formula, data, &start)?;
-    let mut fitted = finish_adaptive_spatial_fit(&formula, data, start, first)?;
+    let mut fitted = fit_at_certified_resolution(&formula, data, config)?;
     report_warm_start(config, &mut fitted.inference_notes)?;
     Ok(fitted)
 }

@@ -188,6 +188,14 @@ pub(crate) fn materialize_standard<'a>(
         },
     );
     options.resource_policy = policy.clone();
+    // A Gaussian identity fit is exact in its coefficients, so its evidence is
+    // the fit it returns.
+    options.evidence_only = config.evidence_only
+        && !family.is_gaussian_identity()
+        && spec
+            .smooth_terms
+            .iter()
+            .any(|term| gam_terms::smooth::adaptive_refinement_can_nest(&term.basis));
     let kappa_options = config.spatial_optimization.clone();
 
     let wiggle = match linkwiggle {

@@ -602,6 +602,7 @@ fn deterministic_gaussian_standard_fit(
         resolvedspec,
         basis_adequacy: Vec::new(),
         adaptive_bases: adaptive_bases(&request.spec),
+        evidence_only: false,
         kappa_timing: None,
         saved_link_state: gam_solve::estimate::FittedLinkState::Standard(None),
         wiggle_knots: None,

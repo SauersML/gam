@@ -38,133 +38,195 @@ use gam_terms::smooth::AdaptiveResolution;
 /// converge, or whose realized refinement is not nested, is closed and never
 /// proposed again, so the loop terminates after at most one rejected refit per
 /// term plus one accepted refit per level grown.
-pub(super) fn finish_adaptive_spatial_fit(
+///
+/// The sizes are compared by their Laplace evidence. The model returned is one
+/// complete fit at the size they settle on; where that fit does not converge,
+/// the next smaller accepted size is completed instead, on the rule for a
+/// refinement that does not.
+pub(super) fn fit_at_certified_resolution(
     formula: &str,
     data: &Dataset,
-    mut config: FitConfig,
-    mut current: FormulaFitResult,
+    config: &FitConfig,
 ) -> Result<FormulaFitResult, WorkflowError> {
-    let mut open: Option<Vec<bool>> = None;
+    let mut config = FitConfig {
+        adaptive_resolution: Some(Vec::new()),
+        evidence_only: true,
+        ..config.clone()
+    };
+    let mut current = fit_once(formula, data, &config)?;
+    let mut open: Vec<bool> = standard_result(&current).map_or_else(Vec::new, |first| {
+        let can_nest = gam_terms::smooth::adaptive_refinement_can_nest;
+        first.adaptive_bases.iter().map(|basis| basis.as_ref().is_some_and(can_nest)).collect()
+    });
     let mut declined: Vec<String> = Vec::new();
+    let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
+    while let Some(larger) =
+        certified_refinement(formula, data, &config, &current, &mut open, &mut declined)?
+    {
+        smaller.push((config, current));
+        (config, current) = larger;
+    }
     loop {
-        let Some(current_standard) = standard_result(&current) else {
-            return Ok(with_declined_refinements(current, &mut declined));
-        };
-        let open = open.get_or_insert_with(|| {
-            current_standard
-                .adaptive_bases
-                .iter()
-                .map(|basis| {
-                    basis
-                        .as_ref()
-                        .is_some_and(gam_terms::smooth::adaptive_refinement_can_nest)
-                })
-                .collect()
-        });
-        let refinements = adaptive_refinements(current_standard, data, open)?;
-        if refinements.is_empty() {
-            return Ok(with_declined_refinements(current, &mut declined));
-        }
-        // Without a certified error bar on the current criterion there is no
-        // honest comparison to make, so the basis stays where it is.
-        let Some(current_evidence) = certified_evidence(current_standard)? else {
-            return Ok(with_declined_refinements(current, &mut declined));
-        };
-        let term_count = current_standard.adaptive_bases.len();
-        let spare_rank = spare_design_rank(current_standard, data);
-
-        let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
-        let joint = joint_refinement_prefix(&refinements, spare_rank);
-        if joint.len() > 1 {
-            attempts.push(joint);
-        }
-        attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
-
-        let mut accepted = None;
-        for attempt in attempts {
-            if attempt
-                .iter()
-                .any(|refinement| !open[refinement.term_index])
-            {
-                continue;
+        match complete_fit(formula, data, &config, current) {
+            Ok(mut fitted) => {
+                // Advisories, because the basis returned is smaller than the
+                // one the loop proposed.
+                fitted.inference_notes.advisories.append(&mut declined);
+                return Ok(fitted);
             }
-            let candidate_config = config_with_refinements(&config, term_count, &attempt);
-            // A refit that does not converge certifies nothing, which is the
-            // same state as one that converges and certifies no criterion gain:
-            // the absence of evidence that the larger basis is better. It used
-            // to be the one outcome that discarded the incumbent — a converged,
-            // certified fit was thrown away because a refinement this loop
-            // proposes UNCONDITIONALLY refused, and the refusal reported the
-            // caller's own model as under-resolved although nothing had
-            // measured it so (#4529). It now closes the attempt on the same
-            // rule as a non-improving refit, records why, and leaves the
-            // incumbent standing. Only a refit that breaks the loop's own
-            // invariant — a different estimator representation for the same
-            // formula — is still an error.
-            let candidate = match fit_once(formula, data, &candidate_config) {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    declined.push(refinement_declined_note(&attempt, &error.to_string()));
-                    if let [single] = attempt.as_slice() {
-                        open[single.term_index] = false;
-                    }
-                    continue;
-                }
-            };
-            let Some(candidate_standard) = standard_result(&candidate) else {
-                return Err(refinement_failure(
-                    &attempt,
-                    "the refinement refit changed estimator representation".to_string(),
-                    None,
+            Err(error) => {
+                let Some(previous) = smaller.pop() else {
+                    return Err(error);
+                };
+                declined.push(format!(
+                    "Adaptive resolution: returned a smaller basis than the evidence chose, \
+                     because the complete fit there did not converge. That fit reported: {error}"
                 ));
-            };
-            // Evidence is compared only between truly nested bases. A realized
-            // refinement that is not nested (farthest-point tie orbits capped
-            // differently, a knot that moved) is never compared, and its terms
-            // are closed: there is no valid evidence statement about them.
-            let not_nested =
-                non_nested_refinements(current_standard, candidate_standard, &attempt)?;
-            if !not_nested.is_empty() {
-                for term_index in not_nested {
-                    open[term_index] = false;
-                }
-                continue;
+                (config, current) = previous;
             }
-            let improves = match criterion_ceiling(candidate_standard)? {
-                Some(ceiling) => certified_evidence_gain(current_evidence, ceiling),
-                None => false,
-            };
-            if improves {
-                accepted = Some((candidate_config, candidate));
-                break;
-            }
-            if let [single] = attempt.as_slice() {
-                open[single.term_index] = false;
-            }
-        }
-        match accepted {
-            Some((candidate_config, candidate)) => {
-                config = candidate_config;
-                current = candidate;
-            }
-            None => return Ok(with_declined_refinements(current, &mut declined)),
         }
     }
 }
 
-/// Carry the declined-refinement advisories out on the fit the loop returns.
-///
-/// The loop holds `current` borrowed while it reasons about the refinements, so
-/// the notes are accumulated beside it and attached at the one point the fit
-/// leaves the loop. They are advisories rather than informational notes because
-/// the basis the caller receives is smaller than the one the engine would have
-/// grown, which is the fitted model differing from the request's intent.
-fn with_declined_refinements(
-    mut current: FormulaFitResult,
+/// The complete fit at the size and strengths `evidence` settled on, which is
+/// `evidence` itself unless it stopped at its Laplace evidence.
+fn complete_fit(
+    formula: &str,
+    data: &Dataset,
+    config: &FitConfig,
+    evidence: FormulaFitResult,
+) -> Result<FormulaFitResult, WorkflowError> {
+    match standard_result(&evidence) {
+        Some(standard) if standard.evidence_only => {
+            let complete = FitConfig {
+                evidence_only: false,
+                start_log_strengths: log_strengths(standard),
+                ..config.clone()
+            };
+            fit_once(formula, data, &complete)
+        }
+        _ => Ok(evidence),
+    }
+}
+
+/// The strengths `result` ended at ([`FitOptions::start_log_strengths`]).
+fn log_strengths(result: &StandardFitResult) -> Option<Vec<f64>> {
+    let blocks = &result.design.penaltyinfo;
+    let log_lambdas = &result.fit.log_lambdas;
+    (log_lambdas.len() == blocks.len()).then(|| {
+        log_lambdas
+            .iter()
+            .zip(blocks)
+            .map(|(log_lambda, block)| log_lambda - block.penalty.normalization_scale.ln())
+            .collect()
+    })
+}
+
+/// The next size of `current` whose evidence is certified better, with the
+/// configuration that fits it, or `None` where growth ends.
+fn certified_refinement(
+    formula: &str,
+    data: &Dataset,
+    config: &FitConfig,
+    current: &FormulaFitResult,
+    open: &mut [bool],
     declined: &mut Vec<String>,
-) -> FormulaFitResult {
-    current.inference_notes.advisories.append(declined);
-    current
+) -> Result<Option<(FitConfig, FormulaFitResult)>, WorkflowError> {
+    let Some(current_standard) = standard_result(current) else {
+        return Ok(None);
+    };
+    let refinements = adaptive_refinements(current_standard, data, open)?;
+    if refinements.is_empty() {
+        return Ok(None);
+    }
+    // Without a certified error bar on the current criterion there is no
+    // honest comparison to make, so the basis stays where it is.
+    let Some(current_evidence) = certified_evidence(current_standard)? else {
+        return Ok(None);
+    };
+    // A coordinate that ran to a face of its domain left no strength to
+    // carry: the larger basis may resolve what this one could not.
+    let railed = current_standard
+        .fit
+        .artifacts
+        .criterion_certificate
+        .as_ref()
+        .is_some_and(|certificate| !certificate.lambdas_railed.is_empty());
+    let config = FitConfig {
+        start_log_strengths: log_strengths(current_standard).filter(|_| !railed),
+        ..config.clone()
+    };
+    let term_count = current_standard.adaptive_bases.len();
+    let spare_rank = spare_design_rank(current_standard, data);
+
+    let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
+    let joint = joint_refinement_prefix(&refinements, spare_rank);
+    if joint.len() > 1 {
+        attempts.push(joint);
+    }
+    attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
+
+    for attempt in attempts {
+        if attempt
+            .iter()
+            .any(|refinement| !open[refinement.term_index])
+        {
+            continue;
+        }
+        let candidate_config = config_with_refinements(&config, term_count, &attempt);
+        // A refit that does not converge certifies nothing, which is the
+        // same state as one that converges and certifies no criterion gain:
+        // the absence of evidence that the larger basis is better. It used
+        // to be the one outcome that discarded the incumbent — a converged,
+        // certified fit was thrown away because a refinement this loop
+        // proposes UNCONDITIONALLY refused, and the refusal reported the
+        // caller's own model as under-resolved although nothing had
+        // measured it so (#4529). It now closes the attempt on the same
+        // rule as a non-improving refit, records why, and leaves the
+        // incumbent standing. Only a refit that breaks the loop's own
+        // invariant — a different estimator representation for the same
+        // formula — is still an error.
+        let candidate = match fit_once(formula, data, &candidate_config) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                declined.push(refinement_declined_note(&attempt, &error.to_string()));
+                if let [single] = attempt.as_slice() {
+                    open[single.term_index] = false;
+                }
+                continue;
+            }
+        };
+        let Some(candidate_standard) = standard_result(&candidate) else {
+            return Err(refinement_failure(
+                &attempt,
+                "the refinement refit changed estimator representation".to_string(),
+                None,
+            ));
+        };
+        // Evidence is compared only between truly nested bases. A realized
+        // refinement that is not nested (farthest-point tie orbits capped
+        // differently, a knot that moved) is never compared, and its terms
+        // are closed: there is no valid evidence statement about them.
+        let not_nested =
+            non_nested_refinements(current_standard, candidate_standard, &attempt)?;
+        if !not_nested.is_empty() {
+            for term_index in not_nested {
+                open[term_index] = false;
+            }
+            continue;
+        }
+        let improves = match criterion_ceiling(candidate_standard)? {
+            Some(ceiling) => certified_evidence_gain(current_evidence, ceiling),
+            None => false,
+        };
+        if improves {
+            return Ok(Some((candidate_config, candidate)));
+        }
+        if let [single] = attempt.as_slice() {
+            open[single.term_index] = false;
+        }
+    }
+    Ok(None)
 }
 
 /// A fit's comparable REML/LAML criterion (lower is better) together with the
