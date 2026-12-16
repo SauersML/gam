@@ -4162,68 +4162,6 @@ impl FittedModel {
             .unwrap_or(false)
     }
 
-    /// Whether the default point prediction must integrate the inverse link
-    /// over the coefficient posterior — reporting the posterior mean
-    /// `E[g⁻¹(Xβ)]` — rather than plugging in the posterior mode `g⁻¹(Xβ̂)`.
-    ///
-    /// SPEC (issue #960): the posterior mean is *always* the default point
-    /// estimate (never MAP). It is observably distinct from the plug-in exactly
-    /// when the inverse link is *curved* over the posterior's uncertainty, so
-    /// `E[g⁻¹(η)] ≠ g⁻¹(E[η])` by Jensen. The curvature-based classification is:
-    ///   * all log-link families (Poisson / Gamma / Tweedie / NegativeBinomial):
-    ///     `E[exp η] = exp(η + se²/2) ≠ exp(η)` (log-normal MGF);
-    ///   * the reciprocal links (`1/η` for Gaussian / Gamma, `η^{-1/2}` for
-    ///     Inverse-Gaussian) and Inverse-Gaussian's log link;
-    ///   * all Binomial links (logit / probit / cloglog / SAS / BetaLogistic /
-    ///     Mixture / LatentCLogLog): bounded sigmoidal inverse links;
-    ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
-    ///   * Royston–Parmar (curved survival-probability inverse link).
-    /// The integral collapses to the plug-in (so the cheaper plug-in path is
-    /// exact and taken instead) only for the linear identity-link Gaussian. Any model carrying a link wiggle or baseline-time wiggle is
-    /// curved regardless of family. This curvature partition mirrors
-    /// `families::family_runtime::posterior_mean`, the compute path that produces the
-    /// corrected mean for each of these families.
-    ///
-    /// This is the single source of truth shared by the CLI (`gam predict`)
-    /// and the Python FFI prediction path so the two can never drift on which
-    /// models receive the posterior-mean correction.
-    #[inline]
-    pub fn prediction_uses_posterior_mean(&self) -> bool {
-        let family = self.likelihood();
-        let curved_family = match &family.response {
-            // Identity-link Gaussian: inverse link is linear, so the posterior
-            // mean equals the plug-in and the cheaper exact path is taken. The
-            // inverse link `1/η` is curved. Student-t is identity-only.
-            ResponseFamily::StudentT { .. } => false,
-            ResponseFamily::Gaussian => {
-                !matches!(&family.link, InverseLink::Standard(StandardLink::Identity))
-            }
-            // Log-link families: E[exp η] = exp(η + se²/2) ≠ exp(η). Gamma's
-            // inverse link and both Inverse-Gaussian links (`η^{-1/2}`, `exp`)
-            // are curved as well.
-            ResponseFamily::Poisson
-            | ResponseFamily::Gamma
-            | ResponseFamily::InverseGaussian
-            | ResponseFamily::Tweedie { .. }
-            | ResponseFamily::NegativeBinomial { .. } => true,
-            // Beta (logit link): E[σ(η)] ≠ σ(E[η]).
-            ResponseFamily::Beta { .. } => true,
-            // Royston–Parmar: curved survival-probability inverse link.
-            ResponseFamily::RoystonParmar => true,
-            // Binomial: every link variant (logit / probit / cloglog / SAS /
-            // BetaLogistic / Mixture / LatentCLogLog) is a curved sigmoid.
-            ResponseFamily::Binomial => matches!(
-                &family.link,
-                InverseLink::Standard(_)
-                    | InverseLink::Sas(_)
-                    | InverseLink::BetaLogistic(_)
-                    | InverseLink::Mixture(_)
-                    | InverseLink::LatentCLogLog(_)
-            ),
-        };
-        curved_family || self.has_link_wiggle() || self.has_baseline_time_wiggle()
-    }
-
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
         if matches!(
             self.predict_model_class(),
@@ -5869,7 +5807,7 @@ impl FittedModel {
     /// reconstruct it. Anything else is rejected at save/load time rather than
     /// failing on the first prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        if !self.prediction_uses_posterior_mean() {
+        if !self.likelihood().has_curved_mean() {
             return Ok(());
         }
         let fit = self

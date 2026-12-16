@@ -11,7 +11,7 @@ use crate::{InferenceCovarianceMode, IntervalReference, PredictInput, PredictRes
 use gam_linalg::matrix::DesignMatrix;
 use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy};
 use gam_problem::gauge::Gauge;
-use gam_problem::{EstimationError, LikelihoodSpec, LinkFunction, ResponseFamily};
+use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::{ConstrainedMixtureProjectionLaw, ConstrainedProjectionLaw};
 use gam_solve::model_types::UnifiedFitResult;
@@ -266,10 +266,7 @@ pub fn with_posterior<T>(
     let law = predictor.law();
     let (spec, width) = (law.family(), predictor.coefficients());
     let label = format!("{} prediction", law.name());
-    // The mean of an identity link is linear in the coefficients, so its posterior mean is the
-    // plug-in and reads no covariance.
-    let integrates = law.link_function() != LinkFunction::Identity
-        || spec.response == ResponseFamily::RoystonParmar;
+    let integrates = spec.has_curved_mean();
     let conditional = InferenceCovarianceMode::Conditional;
     let mut covariances = Vec::new();
     if integrates && bands.is_none_or(|bands| bands.covariance != conditional) {
