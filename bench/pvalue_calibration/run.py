@@ -159,7 +159,7 @@ def run_chunk(
 
 
 def default_jobs() -> int:
-    return os.cpu_count() or 1
+    return isolated.cores()
 
 
 def default_memcap_mb(jobs: int) -> float:
@@ -188,7 +188,7 @@ def run_plan(
         "host": platform.node(),
         "platform": platform.platform(),
         "python": platform.python_version(),
-        "nproc": os.cpu_count(),
+        "nproc": isolated.cores(),
         "total_ram_mb": psutil.virtual_memory().total / 2**20,
         "git_sha": isolated.git_sha(),
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

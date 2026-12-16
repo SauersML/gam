@@ -22,6 +22,21 @@ def test_small_run_measures_every_tool(tmp_path: Path) -> None:
         assert r["error"] < 0.6, r
 
 
+def test_every_model_can_be_drawn(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).parent))
+    import numpy as np
+    from models import MODELS
+    from simulate import make
+
+    for name, model in MODELS.items():
+        make(model, 40, 0, tmp_path)
+        train = np.fromfile(tmp_path / "train.bin").reshape(len(model.columns) + 1, -1)
+        test, truth = np.fromfile(tmp_path / "test.bin"), np.fromfile(tmp_path / "truth.bin")
+        assert train.shape[1] == truth.size == 40 and test.size == 40 * len(model.columns), name
+        assert np.isfinite(train).all() and np.isfinite(test).all() and truth.std() > 0, name
+        assert model.family != "binomial" or set(train[-1]) <= {0, 1}, name
+
+
 def test_report_puts_losses_first_and_names_failures(tmp_path: Path) -> None:
     host = {"machine": "m", "threads": 4, "date": "2026-01-01", "rows": 1000, "seed": 0}
     fit = {"predict_s": 0.1, "peak_mb": 100.0, "error": 0.1, "version": "1"}

@@ -27,7 +27,12 @@ such files.
 
 Basis sizes are each tool's own default. They differ (mgcv uses 10 functions per smooth,
 pyGAM 20, gam grows the basis with the data), so read time and error together.
-`models.py` holds the models, one row each, with the formula every tool gets.
+`models.py` holds the models, one row each, with the formula every tool gets, and `simulate.py`
+the truths behind them.
+
+`--hard` runs harder models instead: one smooth over 3 to 16 principal-component-like covariates
+with the same basis and size in gam and mgcv, rough curves, and real electricity demand. Those
+are about accuracy, and about fits that fail, more than about speed.
 
 ## How it is measured
 
