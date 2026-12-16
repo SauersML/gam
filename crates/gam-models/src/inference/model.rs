@@ -2880,6 +2880,96 @@ impl FittedFamily {
     }
 }
 
+/// The columns of [`FittedModel::random_effect_group_columns`], for the frozen
+/// `specs` of any model trained on `training_headers`.
+pub(crate) fn random_effect_group_columns(
+    specs: &[&TermCollectionSpec],
+    training_headers: &[String],
+) -> HashSet<String> {
+    let mut per_level_curve_cols = HashSet::<usize>::new();
+    let mut lenient_cols = HashSet::<usize>::new();
+    for spec in specs {
+        for term in &spec.smooth_terms {
+            collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
+            // `s(x, g, bs="re")` is a smooth term with a `FactorSmooth { flavour: Re }`
+            // basis, not a `random_effect_terms` entry (#2365).
+            lenient_cols.extend(re_factor_smooth_group_col(&term.basis));
+        }
+        lenient_cols.extend(
+            spec.random_effect_terms
+                .iter()
+                .filter(|term| term.lenient_unseen)
+                .map(|term| term.feature_col),
+        );
+    }
+    lenient_cols
+        .difference(&per_level_curve_cols)
+        .filter_map(|&col| training_headers.get(col).cloned())
+        .collect()
+}
+
+/// The refusals of [`FittedModel::unseen_numeric_factor_levels`], for the frozen
+/// `specs` of any model trained on `training_headers` under `schema`.
+pub(crate) fn unseen_numeric_factor_levels(
+    specs: &[&TermCollectionSpec],
+    training_headers: &[String],
+    schema: &gam_data::DataSchema,
+    headers: &[String],
+    values: ndarray::ArrayView2<'_, f64>,
+) -> Vec<gam_data::DataError> {
+    let mut out = Vec::new();
+    for spec in specs {
+        for term in &spec.random_effect_terms {
+            if term.lenient_unseen {
+                continue;
+            }
+            let Some(levels) = term.frozen_levels.as_ref() else {
+                continue;
+            };
+            let Some(name) = training_headers.get(term.feature_col) else {
+                continue;
+            };
+            // Skip string factors: they are Categorical in the schema and
+            // are already validated by the schema projection.
+            let is_numeric = schema
+                .columns
+                .iter()
+                .find(|c| &c.name == name)
+                .map(|c| matches!(c.kind, ColumnKindTag::Continuous | ColumnKindTag::Binary))
+                .unwrap_or(false);
+            if !is_numeric {
+                continue;
+            }
+            let Some(index) = headers.iter().position(|header| header == name) else {
+                continue;
+            };
+            let vocab: HashSet<u64> = levels
+                .iter()
+                .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
+                .collect();
+            let column = values.column(index);
+            let Some((row, value)) = column
+                .iter()
+                .enumerate()
+                .find(|(_, value)| !vocab.contains(&gam_data::canonical_level_bits(**value)))
+            else {
+                continue;
+            };
+            let known_levels = levels
+                .iter()
+                .map(|&b| f64::from_bits(b).to_string())
+                .collect::<Vec<_>>();
+            out.push(gam_data::DataError::unseen_level_cell(
+                name,
+                row + 1,
+                &value.to_string(),
+                &known_levels,
+            ));
+        }
+    }
+    out
+}
+
 /// The grouping column of a random-slope factor smooth (`s(x, g, bs="re")`),
 /// unwrapped through `by=`/sum-to-zero wrappers (#2365). `None` for every
 /// other basis: only the `Re` flavour is a genuine random effect under the
@@ -4979,45 +5069,9 @@ impl FittedModel {
     /// column is therefore removed from the whitelist, so an unseen level hits
     /// the strict schema encode (see `collect_per_level_curve_group_cols`).
     pub fn random_effect_group_columns(&self) -> HashSet<String> {
-        let Some(training_headers) = self.training_headers.as_ref() else {
-            return HashSet::new();
-        };
-        let mut per_level_curve_cols = HashSet::<usize>::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
-            }
-        }
-        let per_level_curve_names: HashSet<&String> = per_level_curve_cols
-            .iter()
-            .filter_map(|&col| training_headers.get(col))
-            .collect();
-        let mut out = HashSet::<String>::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if !term.lenient_unseen {
-                    continue;
-                }
-                if let Some(name) = training_headers.get(term.feature_col) {
-                    out.insert(name.clone());
-                }
-            }
-            // The `s(x, g, bs="re")` spelling is a smooth term whose basis is
-            // `FactorSmooth { flavour: Re }`, not a `random_effect_terms`
-            // entry — without this arm its group column never entered the
-            // lenient whitelist and the schema encode rejected a held-out
-            // group before the design operator could apply its zero-deviation
-            // contract (#2365).
-            for term in &spec.smooth_terms {
-                if let Some(group_col) = re_factor_smooth_group_col(&term.basis)
-                    && let Some(name) = training_headers.get(group_col)
-                {
-                    out.insert(name.clone());
-                }
-            }
-        }
-        out.retain(|name| !per_level_curve_names.contains(name));
-        out
+        self.training_headers.as_ref().map_or_else(HashSet::new, |headers| {
+            random_effect_group_columns(&self.saved_term_specs(), headers)
+        })
     }
 
     /// Refuse the out-of-vocabulary levels of FIXED-factor terms (`factor(g)`
@@ -5044,63 +5098,18 @@ impl FittedModel {
         headers: &[String],
         values: ndarray::ArrayView2<'_, f64>,
     ) -> Vec<gam_data::DataError> {
-        let Some(training_headers) = self.training_headers.as_ref() else {
+        let (Some(training_headers), Some(schema)) =
+            (self.training_headers.as_ref(), self.data_schema.as_ref())
+        else {
             return Vec::new();
         };
-        let Some(schema) = self.data_schema.as_ref() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if term.lenient_unseen {
-                    continue;
-                }
-                let Some(levels) = term.frozen_levels.as_ref() else {
-                    continue;
-                };
-                let Some(name) = training_headers.get(term.feature_col) else {
-                    continue;
-                };
-                // Skip string factors: they are Categorical in the schema and
-                // are already validated by the schema projection.
-                let is_numeric = schema
-                    .columns
-                    .iter()
-                    .find(|c| &c.name == name)
-                    .map(|c| matches!(c.kind, ColumnKindTag::Continuous | ColumnKindTag::Binary))
-                    .unwrap_or(false);
-                if !is_numeric {
-                    continue;
-                }
-                let Some(index) = headers.iter().position(|header| header == name) else {
-                    continue;
-                };
-                let vocab: HashSet<u64> = levels
-                    .iter()
-                    .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
-                    .collect();
-                let column = values.column(index);
-                let Some((row, value)) = column
-                    .iter()
-                    .enumerate()
-                    .find(|(_, value)| !vocab.contains(&gam_data::canonical_level_bits(**value)))
-                else {
-                    continue;
-                };
-                let known_levels = levels
-                    .iter()
-                    .map(|&b| f64::from_bits(b).to_string())
-                    .collect::<Vec<_>>();
-                out.push(gam_data::DataError::unseen_level_cell(
-                    name,
-                    row + 1,
-                    &value.to_string(),
-                    &known_levels,
-                ));
-            }
-        }
-        out
+        unseen_numeric_factor_levels(
+            &self.saved_term_specs(),
+            training_headers,
+            schema,
+            headers,
+            values,
+        )
     }
 
     pub fn validate_for_persistence(&self) -> Result<(), FittedModelError> {
@@ -5802,8 +5811,8 @@ impl FittedModel {
     /// value `g⁻¹(η̂)`. A coefficient mode alone is therefore not a complete
     /// saved model whenever the response map is curved. Persist either the
     /// joint conditional covariance in the saved coefficient frame, or a
-    /// same-frame strictly-SPD penalized precision from which prediction can
-    /// reconstruct it. Anything else is rejected at save/load time rather than
+    /// strictly-SPD penalized precision from which prediction can reconstruct
+    /// it, lifted through the coefficient gauge it lives behind. Anything else is rejected at save/load time rather than
     /// failing on the first prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
         if !self.likelihood().has_curved_mean() {
@@ -5843,31 +5852,13 @@ impl FittedModel {
             return Ok(());
         }
 
-        if fit
-            .geometry
-            .as_ref()
-            .is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
-        {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "curved-link model has no saved/raw-frame covariance and its penalized precision lives in an active gauge; persist the lifted {p}x{p} covariance required for posterior-mean prediction"
-                ),
-            });
-        }
-        let precision = fit.penalized_hessian().ok_or_else(|| FittedModelError::MissingField {
-            reason: format!(
-                "curved-link model must persist a {p}x{p} joint conditional covariance or penalized precision to compute the required posterior mean"
-            ),
-        })?;
-        if precision.dim() != (p, p) {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "curved-link model penalized precision has shape {}x{}, expected {p}x{p} in the saved coefficient frame",
-                    precision.nrows(),
-                    precision.ncols(),
-                ),
-            });
-        }
+        let (precision, _) =
+            fit.coefficient_precision(p)
+                .map_err(|reason| FittedModelError::SchemaMismatch {
+                    reason: format!(
+                        "curved-link model must persist the joint conditional covariance or penalized precision of its {p} coefficients to compute the required posterior mean: {reason}"
+                    ),
+                })?;
         precision
             .cholesky(faer::Side::Lower)
             .map_err(|error| FittedModelError::PayloadCorrupt {
@@ -6684,26 +6675,32 @@ mod tests {
     }
 
     #[test]
-    fn curved_link_persistence_rejects_active_frame_precision_without_lifted_covariance() {
-        let mut fit = saved_fit(vec![FittedBlock {
-            beta: array![0.25],
-            role: BlockRole::Mean,
-            edf: 1.0,
-            lambdas: Array1::zeros(0),
-        }]);
-        fit.covariance_conditional = None;
-        fit.geometry = Some(gam_solve::estimate::FitGeometry {
-            coefficient_gauge: gam_problem::gauge::Gauge::from_block_transforms(&[array![[2.0]]]),
-            penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(array![[2.0]]),
-            constrained_posterior: None,
-            working: None,
-        });
-
-        let error = standard_binomial_model(fit)
+    fn curved_link_persistence_accepts_an_active_frame_precision_its_gauge_lifts() {
+        let model = |lift: Array2<f64>| {
+            let mut fit = saved_fit(vec![FittedBlock {
+                beta: array![0.25],
+                role: BlockRole::Mean,
+                edf: 1.0,
+                lambdas: Array1::zeros(0),
+            }]);
+            fit.covariance_conditional = None;
+            fit.geometry = Some(gam_solve::estimate::FitGeometry {
+                coefficient_gauge: gam_problem::gauge::Gauge::from_block_transforms(&[lift]),
+                penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(
+                    array![[2.0]],
+                ),
+                constrained_posterior: None,
+                working: None,
+            });
+            standard_binomial_model(fit)
+        };
+        model(array![[2.0]])
             .validate_required_posterior_mean_state()
-            .expect_err("active-frame precision cannot be paired with raw prediction rows");
-        assert!(error.to_string().contains("active gauge"));
-        assert!(error.to_string().contains("lifted"));
+            .expect("prediction lifts the precision to the saved coefficient");
+        let error = model(array![[2.0], [1.0]])
+            .validate_required_posterior_mean_state()
+            .expect_err("the gauge lifts to two coefficients and the model has one");
+        assert!(error.to_string().contains("lifts to 2 coefficients instead of 1"), "{error}");
     }
 
     /// gam#3008: a curved-link fit that converged on a constraint boundary and

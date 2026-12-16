@@ -73,58 +73,6 @@ fn validate_dense_prediction_covariance(
     Ok(())
 }
 
-/// The saved penalized precision and, when it lives on active coordinates, the
-/// coefficient gauge section that lifts it. A saved precision is `H_θ` on the
-/// active coordinates of `β = T·θ + a` (`FitGeometry`); prediction rows are on
-/// the saved coefficients, whose covariance is `T·Cov(θ)·Tᵀ` (#1561).
-fn usable_penalized_hessian<'a>(
-    fit: &'a UnifiedFitResult,
-    expected_dim: usize,
-    label: &str,
-) -> Option<(&'a Array2<f64>, Option<&'a Array2<f64>>)> {
-    let gauge = fit
-        .geometry
-        .as_ref()
-        .map(|geometry| &geometry.coefficient_gauge)
-        .filter(|gauge| !gauge.is_identity());
-    let (active_dim, lift) = match gauge {
-        Some(gauge) => {
-            if let Err(reason) = gauge.validate() {
-                log::debug!(
-                    "{label}: ignoring penalized Hessian behind an invalid coefficient gauge: {reason}"
-                );
-                return None;
-            }
-            if gauge.raw_total() != expected_dim {
-                log::debug!(
-                    "{label}: ignoring penalized Hessian whose coefficient gauge lifts to {} \
-                     coefficients; expected {expected_dim}",
-                    gauge.raw_total()
-                );
-                return None;
-            }
-            (gauge.reduced_total(), Some(&gauge.t_full))
-        }
-        None => (expected_dim, None),
-    };
-    let hessian = fit.penalized_hessian()?;
-    if hessian.nrows() != active_dim || hessian.ncols() != active_dim {
-        log::debug!(
-            "{label}: ignoring penalized Hessian with shape {}x{}; expected {}x{}",
-            hessian.nrows(),
-            hessian.ncols(),
-            active_dim,
-            active_dim
-        );
-        return None;
-    }
-    if !hessian.iter().any(|value| value.abs() > 0.0) {
-        log::debug!("{label}: ignoring zero penalized Hessian placeholder");
-        return None;
-    }
-    Some((hessian, lift))
-}
-
 /// `Cov(β | λ̂)`: the covariance the fit published, else `scale·H⁻¹` from the penalized Hessian it
 /// saved. A fit with neither has no posterior to integrate, and the plug-in is not a substitute.
 pub(crate) fn conditional_covariance<'a>(
@@ -140,12 +88,12 @@ pub(crate) fn conditional_covariance<'a>(
             Err(reason) => rejected = format!(" (rejected: {reason})"),
         }
     }
-    let Some((hessian, gauge_lift)) = usable_penalized_hessian(fit, expected_dim, label) else {
-        return Err(EstimationError::InvalidInput(format!(
+    let (hessian, gauge_lift) = fit.coefficient_precision(expected_dim).map_err(|reason| {
+        EstimationError::InvalidInput(format!(
             "{label} requires a coefficient covariance or penalized Hessian of dimension \
-             {expected_dim}x{expected_dim}{rejected}"
-        )));
-    };
+             {expected_dim}x{expected_dim}{rejected}: {reason}"
+        ))
+    })?;
     // The saved Hessian is the unscaled precision. Its covariance scale is `σ̂²` for the profiled
     // Gaussian and one for every family whose working weight already carries `1/φ` (#679).
     let scale = fit.coefficient_covariance_scale()?;
@@ -234,10 +182,10 @@ fn smoothing_corrected_factorized_backend<'a>(
     };
     fit.require_posterior_mean(label)?;
     let (hessian, gauge_lift) =
-        usable_penalized_hessian(fit, expected_dim, label).ok_or_else(|| {
+        fit.coefficient_precision(expected_dim).map_err(|reason| {
             EstimationError::InvalidInput(format!(
                 "{label}: the fit carries a factorized smoothing correction but no usable \
-                 penalized Hessian to apply it with"
+                 penalized Hessian to apply it with: {reason}"
             ))
         })?;
     if let Some(posterior) = fit

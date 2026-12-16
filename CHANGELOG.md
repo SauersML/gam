@@ -94,6 +94,18 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **A marginal-slope fit that withholds its covariance can be saved.** On data with tied scores the
+  generated-regressor correction of a Bernoulli marginal-slope fit can be undefined, and the fit
+  then publishes no covariance and says why. `gam fit` refused to write such a model when its
+  penalized precision was kept on fewer coordinates than it has coefficients, although prediction
+  lifts that precision. The model is now written and predicts its posterior mean; a standard error
+  or an interval is refused with the fit's reason.
+
+- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
+  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
+  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
+  Saved multinomial models have to be fitted again.
+
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
   searched gradient-only and reached the terminal certificate with no curvature to price the

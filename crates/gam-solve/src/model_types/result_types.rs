@@ -7129,6 +7129,47 @@ impl UnifiedFitResult {
             })
     }
 
+    /// The saved penalized precision of `coefficients` coefficients and, when it lives on the active
+    /// coordinates of `β = T·θ + a` (`FitGeometry`), the section `T` that lifts it: the covariance
+    /// of the coefficients is then `T·Cov(θ)·Tᵀ` (gam#1561).
+    pub fn coefficient_precision(
+        &self,
+        coefficients: usize,
+    ) -> Result<(&Array2<f64>, Option<&Array2<f64>>), String> {
+        let precision = self
+            .penalized_hessian()
+            .ok_or_else(|| "the fit saved no penalized precision".to_string())?;
+        let gauge = self
+            .geometry
+            .as_ref()
+            .map(|geometry| &geometry.coefficient_gauge)
+            .filter(|gauge| !gauge.is_identity());
+        let (active, lift) = match gauge {
+            Some(gauge) => {
+                gauge.validate()?;
+                if gauge.raw_total() != coefficients {
+                    return Err(format!(
+                        "the coefficient gauge lifts to {} coefficients instead of {coefficients}",
+                        gauge.raw_total()
+                    ));
+                }
+                (gauge.reduced_total(), Some(&gauge.t_full))
+            }
+            None => (coefficients, None),
+        };
+        if precision.dim() != (active, active) {
+            return Err(format!(
+                "the saved penalized precision is {}x{} for {active} active coefficients",
+                precision.nrows(),
+                precision.ncols()
+            ));
+        }
+        if precision.iter().all(|&value| value == 0.0) {
+            return Err("the saved penalized precision is zero".to_string());
+        }
+        Ok((precision, lift))
+    }
+
     /// Smoothing-parameter uncertainty covariance contribution `J·Var(ρ)·Jᵀ`
     /// in coefficient space, on the same dispersion scale as the conditional
     /// covariance `Vb = φ·H⁻¹`. This is the exact ρ-uncertainty term assembled
