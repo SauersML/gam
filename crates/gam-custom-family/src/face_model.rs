@@ -18,7 +18,7 @@
 //! acceptable as the radius falls.
 
 use super::*;
-use crate::joint_newton::WhitenedHessianSpectrum;
+use crate::whitened_spectrum::WhitenedHessianSpectrum;
 use gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
 
 pub(crate) struct FaceModel {
