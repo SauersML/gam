@@ -2181,7 +2181,8 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
 
 /// The outer gradient in `log λ` is the derivative of the criterion's own value, from light to
 /// heavy smoothing, for a rigid fit with a global-empirical score law. A search asks for the
-/// gradient with or without the Hessian, so both are checked.
+/// gradient with or without the Hessian, so both are checked, with and without the Jeffreys
+/// term.
 #[test]
 fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
     use gam_custom_family::evaluate_custom_family_joint_hyper;
@@ -2237,10 +2238,11 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
     spec.penalties = penalties;
     let coordinates = 2 * spec.penalties.len();
     let specs = vec![spec.clone(), spec];
-    let family = BernoulliMarginalSlopeFamily {
-        y: Arc::new(y),
+    let family_with = |jeffreys_armed: bool| BernoulliMarginalSlopeFamily {
+        jeffreys_armed,
+        y: Arc::new(y.clone()),
         weights: Arc::new(Array1::ones(n)),
-        z: Arc::new(z),
+        z: Arc::new(z.clone()),
         marginal_design: design.design.clone(),
         slope_design: design.design.clone(),
         latent_measure: empirical_rigid_fd_fixture().0.latent_measure,
@@ -2253,9 +2255,9 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
         outer_tol: 1e-10,
         ..BlockwiseFitOptions::default()
     };
-    let evaluate = |rho: &Array1<f64>, mode: EvalMode| {
+    let evaluate = |family: &BernoulliMarginalSlopeFamily, rho: &Array1<f64>, mode: EvalMode| {
         let result =
-            evaluate_custom_family_joint_hyper(&family, &specs, &options, rho, &layout, None, mode)
+            evaluate_custom_family_joint_hyper(family, &specs, &options, rho, &layout, None, mode)
                 .expect("outer evaluation");
         assert!(result.inner_converged, "the inner solution at {rho}");
         (result.objective, result.gradient)
@@ -2266,14 +2268,15 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
         [-2.0, 3.0, 8.0, 12.0].map(|level| Array1::from_elem(coordinates, level)).to_vec();
     points.push(Array1::from_shape_fn(coordinates, |k| if k % 2 == 0 { -1.0 } else { 12.0 }));
     let mut misses = Vec::new();
-    for rho in &points {
+    for (jeffreys, rho) in [true, false].iter().flat_map(|j| points.iter().map(move |rho| (j, rho))) {
+        let family = family_with(*jeffreys);
         let gradients = [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian]
-            .map(|mode| evaluate(rho, mode).1);
+            .map(|mode| evaluate(&family, rho, mode).1);
         for k in 0..coordinates {
             let value = |steps: f64| {
                 let mut moved = rho.clone();
                 moved[k] += steps * step;
-                evaluate(&moved, EvalMode::ValueOnly).0
+                evaluate(&family, &moved, EvalMode::ValueOnly).0
             };
             // Central differences of fourth order.
             let difference =
@@ -2282,7 +2285,8 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
                 let miss = (gradient[k] - difference).abs();
                 if !(miss <= 1e-6 * (1.0 + difference.abs())) {
                     misses.push(format!(
-                        "{mode}, coordinate {k} at {rho}: {:.9e} against {difference:.9e}",
+                        "{mode}, Jeffreys {jeffreys}, coordinate {k} at {rho}: {:.9e} against \
+                         {difference:.9e}",
                         gradient[k]
                     ));
                 }
