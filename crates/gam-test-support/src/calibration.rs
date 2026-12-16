@@ -669,7 +669,7 @@ impl CalibrationRng {
 // registry rows and the exhaustive payload field-walk live in the calibration
 // test suite (`tests/quality/calibration/`), which is the only layer that can
 // name the upper-crate payload structs (`PredictUncertaintyResult`, the ALO /
-// conformal / model-comparison / ρ-posterior results).
+// conformal / model-comparison results).
 // ---------------------------------------------------------------------------
 
 /// The statistical kind of an uncertainty surface. Selects the audit mode and
@@ -692,8 +692,7 @@ pub enum SurfaceKind {
     /// Frequentist test p-value; audited as a type-I size curve under a
     /// simulated null (#1872 post-selection LR, #1873 Bartlett/Lawley).
     TestPValue,
-    /// Posterior-sample surface audited by SBC rank uniformity (HMC,
-    /// ρ-posterior #1810).
+    /// Posterior draws, audited by SBC rank uniformity.
     PosteriorSample,
 }
 
@@ -1204,11 +1203,11 @@ mod tests {
                 audited_by: "sbc_gaussian_smooth_band_coverage",
             },
             CalibrationTarget {
-                name: "rho_posterior_adequacy",
+                name: "posterior_draws",
                 kind: SurfaceKind::PosteriorSample,
                 mode: AuditMode::SbcRankUniformity,
                 guards: &[1810],
-                audited_by: "calibration::rho_posterior_sbc",
+                audited_by: "calibration::posterior_draws_sbc",
             },
         ]
     }

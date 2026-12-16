@@ -7816,7 +7816,6 @@ fn spatial_kappa_incumbent(
         }
     }
 
-    let baseline_options = superseded_fit_options(options);
     let best = fit_term_collection_forspec(
         data,
         y.view(),
@@ -7824,7 +7823,7 @@ fn spatial_kappa_incumbent(
         offset.view(),
         &resolvedspec,
         family.clone(),
-        &baseline_options,
+        options,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
     // The freeze step can rewrite a term's basis variant — most notably when

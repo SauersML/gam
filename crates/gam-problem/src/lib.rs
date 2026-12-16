@@ -49,7 +49,6 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
 pub mod row_metric;

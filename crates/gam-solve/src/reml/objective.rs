@@ -3487,49 +3487,6 @@ mod tk_math_tests {
         assert_eq!(eval.hessian, None);
     }
 
-    /// Issues #2450/#2623. The ρ-posterior samplers target
-    /// `exp(−criterion(ρ))`, so they need a proper density. The deterministic
-    /// criterion remains pure REML/LAML: an unset prior contributes exactly zero
-    /// at every finite ρ, with no response-dependent hidden gate.
-    ///
-    /// Both halves have to stay true at once, and this pins them together: the
-    /// The correction a sampler adds is therefore the whole PC prior, including
-    /// the `+1/2` upper-tail gradient that makes the sampled density decay like
-    /// `e^{−ρ/2}` instead of running flat.
-    #[test]
-    pub(crate) fn sampler_prior_correction_restores_the_density_the_criterion_must_not_have_2450() {
-        use crate::rho_prior_eval::{
-            pc_prior_rate, pc_prior_terms, rho_distribution_default_terms,
-        };
-        let upper = RHO_DISTRIBUTION_PC_UPPER;
-        let theta = pc_prior_rate(upper, RHO_DISTRIBUTION_PC_TAIL_PROB);
-
-        for &r in &[-30.0, -20.0, -4.7, 0.0, 5.0, 30.0] {
-            assert_eq!(
-                rho_distribution_default_terms(theta, r),
-                pc_prior_terms(theta, r),
-                "the sampler correction is the PC prior at ρ={r}"
-            );
-        }
-
-        // The mechanism, made executable: the restored upper-tail gradient tends to
-        // `+1/2`, so the sampled density decays like `e^{−ρ/2}`. The shortfall is
-        // exactly `(θ/2)·e^{−ρ/2}`, which is below 1e-7 by ρ = 30 — the ρ box bound,
-        // i.e. the far edge of the region a sampler can reach.
-        let (_, tail_grad, _) = rho_distribution_default_terms(theta, 30.0);
-        let shortfall = 0.5 * theta * (-0.5 * 30.0f64).exp();
-        assert!(
-            (0.5 - tail_grad - shortfall).abs() < 1e-15,
-            "the tail shortfall must be exactly (θ/2)e^{{-ρ/2}}: {} vs {shortfall}",
-            0.5 - tail_grad
-        );
-        assert!(
-            shortfall < 1e-7,
-            "the restored upper-tail gradient must have reached +1/2 by the box bound, \
-             shortfall {shortfall}"
-        );
-    }
-
     #[test]
     pub(crate) fn penalty_rank_uses_actual_positive_eigenspace_not_root_rows() {
         let e = array![[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0],];

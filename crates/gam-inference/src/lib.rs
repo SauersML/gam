@@ -28,7 +28,6 @@ pub use gam_terms::inference::formula_dsl;
 pub mod probability;
 pub mod quadrature;
 pub use gam_solve::inference::residual_factor;
-pub mod rho_posterior;
 pub use gam_solve::inference::riesz;
 pub use gam_solve::row_sampling_measure as row_measure;
 pub mod row_metric;

@@ -12,13 +12,12 @@ use gam_terms::smooth::AdaptiveResolution;
 /// shape-constrained terms, the Firth toggle read
 /// off the `FitConfig`). Every *policy* field of `FitOptions` — the ones that
 /// decide HOW the outer REML optimization behaves (`compute_inference`,
-/// `skip_rho_posterior_inference`, `tol`, and the `max_iter` default) — is
+/// `tol`, and the `max_iter` default) — is
 /// filled in by [`canonical_standard_fit_options`] and is
 /// NOT settable here, so the CLI binary and the Python/PyO3 path cannot resolve
 /// a different optimization policy for the same model (#1196). Before this seam
-/// existed the CLI hand-built `FitOptions` with `tol: 1e-6` /
-/// `skip_rho_posterior_inference: false` while the formula path used
-/// `tol: 1e-10` / `skip_rho_posterior_inference: true`, so the identical model
+/// existed the CLI hand-built `FitOptions` with `tol: 1e-6` while the formula
+/// path used `tol: 1e-10`, so the identical model
 /// fit *differently* depending on which entry point you called it from — the
 /// exact class of divergence #1191 surfaced.
 #[derive(Default)]
@@ -37,7 +36,7 @@ pub struct StandardFitOptionsInputs {
 /// Both standard-fit entry points — `materialize_standard` (the formula /
 /// Python / PyO3 path) and the `gam` CLI's `run_fit` — construct their
 /// `StandardFitRequest` options through this function, so the outer REML
-/// optimization policy (`compute_inference`, `skip_rho_posterior_inference`,
+/// optimization policy (`compute_inference`,
 /// `tol` and `max_iter` default) is identical by
 /// construction. New policy fields must be set HERE, never re-derived at a call
 /// site, which is what makes Python/CLI behavioral divergence structurally
@@ -59,15 +58,6 @@ pub fn canonical_standard_fit_options(
         // Posterior covariance is always computed so `predict --uncertainty`
         // works for every family (the `COV_MAX_P` diagonal fallback caps cost).
         compute_inference: true,
-        // Formula/CLI fits are the interactive/default path: keep coefficient
-        // covariance and the analytic first-order smoothing correction, which
-        // the returned fit needs. The rho-posterior adequacy diagnostic (Tier-0
-        // PSIS over dozens of refits, and its Tier-1/Tier-2 escalations) has no
-        // reader on this path, so the fit publishes
-        // `NotComputed(InferenceNotRequested)` and spends no criterion
-        // evaluation on it (#3010); lower-level callers that read it request it
-        // (`skip_rho_posterior_inference: false`).
-        skip_rho_posterior_inference: true,
         // The count for the loops that still take one: the negative-binomial
         // alternation, the expectile LAWS iterations, the bounded-effect
         // custom-family search and the latent-coordinate joint search. Each

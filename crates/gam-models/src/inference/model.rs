@@ -108,7 +108,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
 // under one of those readings and no mixture, so it is a different wire shape at the same
 // field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
+// v42 drops `rho_posterior` from the fit artifacts: the smoothing-parameter posterior
+// diagnostic it recorded is gone (#938).
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///
@@ -6511,8 +6513,6 @@ mod tests {
                 survival_link_wiggle_degree: None,
                 criterion_certificate: None,
                 lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
                 rho_covariance: None,
                 joint_log_lambdas: None,
                 firth_bias_reduction: false,

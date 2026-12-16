@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **The smoothing-parameter posterior diagnostic is gone** (#938). It drew smoothing parameters
+  around the fitted ones, graded the plug-in intervals from the weights of those draws, and could go on
+  to quadrature or NUTS over the smoothing parameters. It cost at least 2155 refits, ran only when a Rust
+  caller cleared `skip_rho_posterior_inference`, and no command, summary or Python call showed its
+  result. The uncertainty of the smoothing parameters is still in the smoothing-corrected covariance
+  that `summary()`, `predict()` and `sample()` use. Gone from Rust: `inference::rho_posterior`,
+  `gam_problem::rho_posterior`, the option, the two `FitArtifacts` fields, and
+  `psis::{shape_standard_error, reliable_sample_size}`. `WeightTailShape` lives in `gam_solve::psis`.
+  With it go the `general-mcmc` dependency and 498 of the 936 packages in the lock file. Models saved
+  before this version must be refitted.
+
 - **A debiased functional's standard error is that of the debiased estimate.** `debiased_functional`
   centred its 95% interval on the penalty-debiased estimate but took its width from the plug-in
   estimate, which leaves out the noise the correction adds. For a 20-column cubic B-spline fit of a

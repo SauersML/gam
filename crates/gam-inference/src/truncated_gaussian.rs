@@ -48,7 +48,7 @@ use gam_solve::model_types::InferenceCovarianceMode;
 use gam_solve::pirls::LinearInequalityConstraints;
 
 use crate::hmc_io::{
-    MIN_NUTS_SAMPLES, NUTS_CHAINS, NUTS_CONVERGENCE, NutsResult, PosteriorSampler,
+    MAX_RHAT, MIN_ESS, MIN_NUTS_SAMPLES, NUTS_CHAINS, NutsResult, PosteriorSampler,
     mixing_converged,
 };
 use crate::mixing::{split_rhat_and_ess, worst_rhat_and_ess};
@@ -264,7 +264,7 @@ pub(crate) fn sample_reflective_hmc<'a>(
 /// with and the transitions each chain ran.
 ///
 /// Windows double from the fewest draws split R-hat needs until one meets
-/// [`NUTS_CONVERGENCE`]. Each window sets the number of kicks and, without walls,
+/// [`MAX_RHAT`] and [`MIN_ESS`]. Each window sets the number of kicks and, without walls,
 /// the reference. Behind walls the draws' covariance is that of the truncated law,
 /// not of its reference. When a window that mixed moves the reference, another one
 /// has to mix with the new reference.
@@ -294,7 +294,7 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
                     "HMC has not mixed after {transitions} burn-in transitions per chain \
                      (effective sample size {ess:.1} of {} needed, split R-hat {rhat:.3}), and a \
                      longer window does not fit: {err}",
-                    NUTS_CONVERGENCE.min_ess
+                    MIN_ESS
                 )
             })?;
         let mut window = Array3::<f64>::zeros((NUTS_CHAINS, window_len, p));
@@ -329,8 +329,8 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
                 *sum += ess;
             }
         }
-        if rhat >= NUTS_CONVERGENCE.max_rhat
-            && own_ess.iter().all(|&ess| ess > NUTS_CONVERGENCE.min_ess)
+        if rhat >= MAX_RHAT
+            && own_ess.iter().all(|&ess| ess > MIN_ESS)
         {
             disagreeing_windows += 1;
             if disagreeing_windows == 2 {
@@ -338,7 +338,7 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
                     "HMC chains disagree after {transitions} burn-in transitions per chain: split \
                      R-hat {rhat} stayed at or above {} in two consecutive windows whose chains \
                      each met the ESS target",
-                    NUTS_CONVERGENCE.max_rhat
+                    MAX_RHAT
                 ));
             }
         } else {

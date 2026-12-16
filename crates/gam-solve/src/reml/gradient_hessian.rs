@@ -3751,41 +3751,6 @@ impl<'a> RemlState<'a> {
         .expect("Saturate policy never errors")
     }
 
-    /// The amount by which a consumer needing a ρ *distribution* must correct
-    /// the criterion's ρ-prior contribution (#2450).
-    ///
-    /// [`evaluate_configured_rho_prior`](Self::evaluate_configured_rho_prior)
-    /// evaluates an unset coordinate as exactly flat. That is right for the
-    /// deterministic REML/LAML criterion and wrong for anything that has to be
-    /// a density: a flat ρ posterior is improper on a finite λ=∞ face.
-    ///
-    /// `RHO_DISTRIBUTION_PC_UPPER` and `RHO_DISTRIBUTION_PC_TAIL_PROB` calibrate
-    /// the weak PC default for exactly this purpose. Explicit Gamma precision
-    /// priors also need the log-precision Jacobian. Every distribution consumer
-    /// adds the same correction to the fitting criterion.
-    ///
-    /// The samplers consume the cost and gradient; the curvature (diagonal,
-    /// since every term is per-coordinate) is what places them on the sampled
-    /// density's own Laplace geometry (#3293).
-    pub(crate) fn rho_prior_distribution_correction(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<crate::rho_prior_eval::DistributionCorrection, EstimationError> {
-        // The SAME weight anchoring the criterion's own prior evaluation uses
-        // (#877), so the correction is taken at the coordinate the terms it
-        // corrects were evaluated at.
-        let anchor = self.rho_weight_anchor();
-        let theta = crate::rho_prior_eval::pc_prior_rate(
-            RHO_DISTRIBUTION_PC_UPPER,
-            RHO_DISTRIBUTION_PC_TAIL_PROB,
-        );
-        let anchored = rho.mapv(|r| r - anchor);
-        crate::rho_prior_eval::distribution_correction(&self.rho_prior, &anchored, theta)
-            .map_err(|error| EstimationError::TrialPointRefused {
-                reason: format!("invalid smoothing posterior prior: {error:?}"),
-            })
-    }
-
     /// Emit the configured ρ-prior as a criterion atom after every REML/LAML
     /// prior policy has been applied. Callers project cost, gradient, and
     /// Hessian from this one object instead of making separate evaluator calls.

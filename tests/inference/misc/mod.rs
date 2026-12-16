@@ -6,7 +6,6 @@ mod marginal_slope_neyman_orthogonal_reference;
 mod margslope_flex_large_scale_repro;
 mod margslope_smallcondition_smoke;
 mod multi_z_marginal_slope;
-mod nuts_leapfrog_identity_posterior_recovery;
 mod random_effect_recovers_group_means;
 mod riesz_functionals_contract;
 mod uncertainty_integration;

@@ -113,7 +113,6 @@ fn assert_invalid_pure_duchon_simulated_10d(power: usize, nullspace_order: Ducho
             sas_link: None,
             optimize_sas: false,
             compute_inference: true,
-            skip_rho_posterior_inference: false,
             max_iter: 60,
             tol: 1e-6,
             nullspace_dims: vec![],
@@ -245,7 +244,6 @@ fn duchon_2d_aniso_binomial_fits_successfully() {
             sas_link: None,
             optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             // #2547: this is the OUTER smoothing-parameter budget as well as the
             // inner cycle cap (`options.max_iter` feeds both `outer_max_iter` and
             // `inner_max_cycles`), so capping it at 8 asked the outer search to
@@ -411,7 +409,6 @@ fn duchon_2d_scale_dimensions_does_not_abort_on_clean_data_issue_382() {
             sas_link: None,
             optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             max_iter: 16,
             tol: 1e-4,
             nullspace_dims: vec![],
