@@ -198,8 +198,8 @@ pub(crate) fn jeffreys_term_skippable_for_source(
     let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
         match source {
             JointHessianSource::Dense(matrix) => Ok(matrix.dot(v)),
-            JointHessianSource::Operator { apply, .. } => {
-                apply(v).map_err(|error| error.to_string())
+            JointHessianSource::Operator(operator) => {
+                operator.apply(v).map_err(|error| error.to_string())
             }
         }
     };

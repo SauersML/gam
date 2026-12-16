@@ -972,16 +972,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 eval.as_ref(),
             )?,
         };
-        if !joint_hessian_source_curvature_is_finite(&source) {
+        if let Err(error) = joint_hessian_source_finite_check(&source) {
             if cycle == 0 {
-                joint_hessian_source_finite_check(&source)?;
+                return Err(error);
             }
             reason = Reason::NonFiniteCurvature { cycle };
             break;
         }
         let diagonal = match &source {
             JointHessianSource::Dense(hessian) => hessian.diag().to_owned(),
-            JointHessianSource::Operator { diagonal, .. } => diagonal.clone(),
+            JointHessianSource::Operator(operator) => operator.diagonal.clone(),
         };
         let metric =
             joint_penalty_preconditioner_diag(&diagonal, &ranges, &s_lambdas, joint_bundle);
@@ -1062,7 +1062,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let iterative = if constraints.is_none()
             && jeffreys.is_none()
             && residual > residual_tol
-            && matches!(source, JointHessianSource::Operator { .. })
+            && matches!(source, JointHessianSource::Operator(_))
         {
             conjugate_gradient_step(
                 &source,

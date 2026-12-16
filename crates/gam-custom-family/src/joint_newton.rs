@@ -43,113 +43,106 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
     Ok(h)
 }
 
+/// A likelihood's joint Hessian: a matrix, or the products of its workspace.
 pub enum JointHessianSource {
     Dense(Array2<f64>),
-    Operator {
-        apply: Arc<dyn Fn(&Array1<f64>) -> Result<Array1<f64>, CustomFamilyError> + Send + Sync>,
-        /// Write-into matvec used by the inner-Newton PCG hot path so the
-        /// matvec result no longer allocates an `Array1<f64>` per CG iter.
-        /// At large scale (~6400 inner CG iters per outer iter, p~200) this
-        /// removes thousands of small `Vec<f64>` allocations from the tightest
-        /// loop. Wired from `workspace.hessian_matvec_into`.
-        apply_into: Arc<dyn Fn(&Array1<f64>, &mut Array1<f64>) -> Result<(), CustomFamilyError> + Send + Sync>,
-        /// Batched multi-RHS apply: `out = H · V` for `(total, n_rhs)` `V`.
-        /// Wired from `workspace.hessian_apply_mat`, which for the BMS tiled
-        /// row-primary Hessian sweeps each row tile once and applies its `Hᵢ`
-        /// to every column. Column-basis dense reconstruction below uses this
-        /// to materialise the operator in one batched sweep (`H = H · I`)
-        /// rather than `total` single-vector HVPs, each of which re-reads every
-        /// row tile. Numerically identical to looping `apply_into`.
-        apply_mat: Arc<dyn Fn(&Array2<f64>, &mut Array2<f64>) -> Result<(), CustomFamilyError> + Send + Sync>,
-        diagonal: Array1<f64>,
-        /// Forced dense materialization that bypasses the workspace's
-        /// `hessian_dense` amortization gate. Returns `Some` when the
-        /// workspace can build dense via a structural direct path, `None` when the
-        /// caller should fall back to column-basis HVP through `apply`.
-        dense_forced: Arc<dyn Fn() -> Result<Option<Array2<f64>>, CustomFamilyError> + Send + Sync>,
-    },
+    Operator(JointHessianOperator),
 }
 
-pub(crate) fn exact_joint_hessian_dense_bytes(total: usize) -> Result<usize, CustomFamilyError> {
-    total
-        .checked_mul(total)
-        .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
-        .ok_or_else(|| CustomFamilyError::trial_point(format!("joint Hessian dense byte count overflow for dim={total}")))
+/// The matrix-free joint Hessian of a workspace.
+pub struct JointHessianOperator {
+    workspace: Arc<dyn ExactNewtonJointHessianWorkspace>,
+    pub diagonal: Array1<f64>,
+    context: String,
 }
 
-/// Refuse a dense joint Hessian past the memory governor's
-/// single-materialization cap. The same cap decides when the inner PCG attempt
-/// is the only solve (`JointHessianWork::pcg_attempt`), so a Hessian whose
-/// attempt may hand the step to the dense route is never refused here.
+impl JointHessianOperator {
+    pub fn apply(&self, vector: &Array1<f64>) -> Result<Array1<f64>, CustomFamilyError> {
+        let mut out = Array1::<f64>::zeros(self.diagonal.len());
+        self.apply_into(vector, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn apply_into(
+        &self,
+        vector: &Array1<f64>,
+        out: &mut Array1<f64>,
+    ) -> Result<(), CustomFamilyError> {
+        if !self.workspace.hessian_matvec_into(vector, out)? {
+            return Err(self.without_products());
+        }
+        if out.iter().any(|value| !value.is_finite()) {
+            return Err(CustomFamilyError::NumericalFailure {
+                reason: format!("{}: operator matvec returned non-finite values", self.context),
+            });
+        }
+        Ok(())
+    }
+
+    /// The workspace's own dense build, or one batched product with the identity, which sweeps
+    /// the rows once for all columns.
+    fn to_dense(&self) -> Result<Array2<f64>, CustomFamilyError> {
+        let total = self.diagonal.len();
+        if let Some(matrix) = self.workspace.hessian_dense_forced()? {
+            return symmetrized_square_matrix(matrix, total, &self.context);
+        }
+        let mut matrix = Array2::<f64>::zeros((total, total));
+        if !self.workspace.hessian_apply_mat(&Array2::eye(total), &mut matrix)? {
+            return Err(self.without_products());
+        }
+        symmetrized_square_matrix(matrix, total, &self.context)
+    }
+
+    fn without_products(&self) -> CustomFamilyError {
+        CustomFamilyError::UnsupportedConfiguration {
+            reason: format!("{}: the workspace announced Hessian products and served none", self.context),
+        }
+    }
+}
+
+/// Refuse a dense joint Hessian past the memory governor's single-materialization cap. The same
+/// cap decides when conjugate gradients are the only solve (`JointHessianWork::pcg_attempt`), so
+/// a Hessian whose step may be handed to the dense route is never refused here.
 pub(crate) fn ensure_exact_joint_hessian_dense_budget(
     total: usize,
     context: &str,
 ) -> Result<(), CustomFamilyError> {
-    let bytes = exact_joint_hessian_dense_bytes(total)?;
     let cap = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
+    let bytes = total
+        .checked_mul(total)
+        .and_then(|cells| cells.checked_mul(std::mem::size_of::<f64>()))
+        .unwrap_or(usize::MAX);
     if bytes > cap {
         return Err(CustomFamilyError::UnsupportedConfiguration {
             reason: format!(
-                "{context}: exact dense joint Hessian for dim={total} requires {bytes} bytes \
-             ({:.2} GiB), exceeding the memory governor's single-materialization cap of \
-             {cap} bytes ({:.2} GiB); refusing approximate determinant algebra",
-                bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                "{context}: the dense joint Hessian of {total} coefficients takes {bytes} bytes, \
+                 past the memory governor's single-materialization cap of {cap} bytes"
             ),
         });
     }
     Ok(())
 }
 
-/// Cheap, deterministic non-finite-curvature probe for the joint Hessian
-/// source (gam#1088). A `NaN`/`Inf` in the penalized Hessian `H_pen = H +
-/// S(λ)` makes its spectrum (`λ_max`, `λ_min`, `cond`) degenerate to `NaN`,
-/// so the KKT certificate — which thresholds on that spectrum — can *never*
-/// be satisfied, the spectral step solve returns garbage, and the projected
-/// residual neither converges nor early-exits through the finite-comparison
-/// guards. Left undetected the coupled joint-Newton loop then grinds the full
-/// `inner_loop_hard_ceiling` (1200 cycles) on *every* outer ρ-eval / seed,
-/// which is the multi-hour benchmark timeout (link-wiggle & location-scale
-/// paths). The penalty `S(λ)` is finite by construction, so a non-finite
-/// `H_pen` originates entirely in the family curvature `H` we probe here.
-///
-/// For the `Dense` variant the matrix is already materialized, so we scan it
-/// directly. For the matrix-free `Operator` variant the full operator is never
-/// formed; we scan its `diagonal`, which carries the per-row assembled
-/// curvature (`XᵀWX`) — exactly where a collapsed/`0÷0` row weight injects the
-/// `NaN`, corrupting the whole row block including its diagonal entry. Returns
-/// `true` when every probed entry is finite.
-pub(crate) fn joint_hessian_source_curvature_is_finite(source: &JointHessianSource) -> bool {
-    match source {
-        JointHessianSource::Dense(h_joint) => h_joint.iter().all(|v| v.is_finite()),
-        JointHessianSource::Operator { diagonal, .. } => diagonal.iter().all(|v| v.is_finite()),
-    }
-}
-
-/// Loud contract-boundary variant of [`joint_hessian_source_curvature_is_finite`].
-/// Where the boolean probe answers "does the joint curvature carry a non-finite
-/// entry", this returns an error that locates the first offending entry. It is used at the
-/// initial-iterate (cycle 0) boundary: a non-finite entry in the family's
-/// analytic joint curvature *at the starting β* is a contract violation against
-/// the family's second derivative — the solve cannot even begin — so it is a
-/// typed hard failure, not a ρ-rejection. (A non-finite entry that only emerges
-/// *after* the coupled Newton loop has driven β to an overflowing operating
-/// point is a genuine ρ-degeneracy and stays a graceful non-converged exit;
-/// gam#1088.) The `Operator` variant probes its assembled `diagonal`, exactly
-/// as the boolean twin does, since the full operator is never materialized here.
-pub(crate) fn joint_hessian_source_finite_check(source: &JointHessianSource) -> Result<(), CustomFamilyError> {
+/// Refuse a curvature with a non-finite entry, naming the first: its spectrum is NaN, so no
+/// certificate could ever be met and no step is defined (gam#1088). An operator is read at its
+/// diagonal, where a collapsed row weight shows.
+pub(crate) fn joint_hessian_source_finite_check(
+    source: &JointHessianSource,
+) -> Result<(), CustomFamilyError> {
     let offender = match source {
-        JointHessianSource::Dense(h_joint) => h_joint
-            .indexed_iter()
-            .find_map(|((row, col), &value)| (!value.is_finite()).then_some((row, col, value))),
-        JointHessianSource::Operator { diagonal, .. } => diagonal
+        JointHessianSource::Dense(hessian) => {
+            hessian.indexed_iter().find(|(_, value)| !value.is_finite())
+        }
+        JointHessianSource::Operator(operator) => operator
+            .diagonal
             .iter()
             .enumerate()
-            .find_map(|(idx, &value)| (!value.is_finite()).then_some((idx, idx, value))),
+            .find(|(_, value)| !value.is_finite())
+            .map(|(index, value)| ((index, index), value)),
     };
     match offender {
         None => Ok(()),
-        Some((row, col, value)) => Err(CustomFamilyError::NumericalFailure {
+        Some(((row, col), value)) => Err(CustomFamilyError::NumericalFailure {
             reason: format!(
                 "smooth-regularized logdet Hessian contains non-finite entry at ({row}, {col}): {value}"
             ),
@@ -164,101 +157,38 @@ pub(crate) fn materialize_joint_hessian_source(
 ) -> Result<Array2<f64>, CustomFamilyError> {
     match source {
         JointHessianSource::Dense(matrix) => Ok(matrix.clone()),
-        JointHessianSource::Operator {
-            apply_mat,
-            dense_forced,
-            ..
-        } => {
+        JointHessianSource::Operator(operator) => {
             ensure_exact_joint_hessian_dense_budget(total, context)?;
-            // Preferred path: the workspace exposes a structural direct-dense
-            // build. That is `Θ(n·p²)` like column-basis HVP would be, but the constant
-            // factor is much better because the structural build sweeps rows
-            // once and uses BLAS-3 for the chain-rule pullback. Falling back
-            // to column-basis HVP would re-walk all `n` rows once per column.
-            if let Some(mut matrix) = dense_forced()? {
-                if matrix.nrows() != total || matrix.ncols() != total {
-                    return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "{context}: dense_forced shape mismatch: got {}x{}, expected {total}x{total}",
-                        matrix.nrows(),
-                        matrix.ncols()
-                    ) });
-                }
-                if matrix.iter().any(|value| !value.is_finite()) {
-                    return Err(CustomFamilyError::NumericalFailure {
-                        reason: format!("{context}: dense_forced returned non-finite values"),
-                    });
-                }
-                symmetrize_dense_in_place(&mut matrix);
-                return Ok(matrix);
-            }
-            // Column-basis reconstruction `H = H · I`. Driving it through the
-            // batched multi-RHS apply lets a tiled/streamed operator sweep each
-            // row tile exactly once for all `total` columns instead of once per
-            // column (`total` full sweeps). The result is, column for column,
-            // identical to applying the operator to each unit basis vector.
-            let identity = Array2::<f64>::eye(total);
-            let mut matrix = Array2::<f64>::zeros((total, total));
-            apply_mat(&identity, &mut matrix)?;
-            if matrix.iter().any(|value| !value.is_finite()) {
-                return Err(CustomFamilyError::NumericalFailure {
-                    reason: format!("{context}: operator matvec returned non-finite values"),
-                });
-            }
-            symmetrize_dense_in_place(&mut matrix);
-            Ok(matrix)
+            operator.to_dense()
         }
     }
 }
 
+/// The workspace's joint Hessian in the form it prefers for `intent`, or `None` where it offers
+/// none. A workspace that prefers products and lacks them is refused.
 pub fn exact_newton_joint_hessian_source_from_workspace(
     workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>,
     total: usize,
     intent: MaterializationIntent,
     context: &str,
 ) -> Result<Option<JointHessianSource>, CustomFamilyError> {
-    if workspace.hessian_source_preference_for_intent(intent)
-        == JointHessianSourcePreference::Operator
-    {
-        return exact_newton_joint_hessian_operator_source_from_workspace(
-            workspace, total, intent, context,
-        );
+    let prefers_products = workspace.hessian_source_preference_for_intent(intent)
+        == JointHessianSourcePreference::Operator;
+    if !prefers_products && let Some(hessian) = workspace.hessian_dense()? {
+        return symmetrized_square_matrix(hessian, total, context)
+            .map(|hessian| Some(JointHessianSource::Dense(hessian)));
     }
-
-    if let Some(mut hessian) = workspace.hessian_dense()? {
-        if hessian.nrows() != total || hessian.ncols() != total {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "{context}: dense Hessian shape mismatch: got {}x{}, expected {total}x{total}",
-                    hessian.nrows(),
-                    hessian.ncols()
-                ),
-            });
-        }
-        if hessian.iter().any(|value| !value.is_finite()) {
-            return Err(CustomFamilyError::NumericalFailure {
-                reason: format!("{context}: dense Hessian contains non-finite values"),
-            });
-        }
-        symmetrize_dense_in_place(&mut hessian);
-        return Ok(Some(JointHessianSource::Dense(hessian)));
-    }
-
-    exact_newton_joint_hessian_operator_source_from_workspace(workspace, total, intent, context)
-}
-
-pub(crate) fn exact_newton_joint_hessian_operator_source_from_workspace(
-    workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>,
-    total: usize,
-    intent: MaterializationIntent,
-    context: &str,
-) -> Result<Option<JointHessianSource>, CustomFamilyError> {
-    let Some(diagonal) = workspace.hessian_diagonal()? else {
-        if workspace.hessian_source_preference_for_intent(intent)
-            == JointHessianSourcePreference::Operator
-        {
+    let diagonal = if workspace.hessian_matvec_available() {
+        workspace.hessian_diagonal()?
+    } else {
+        None
+    };
+    let Some(diagonal) = diagonal else {
+        if prefers_products {
             return Err(CustomFamilyError::UnsupportedConfiguration {
                 reason: format!(
-                    "{context}: operator-preferred Hessian workspace did not provide a diagonal"
+                    "{context}: the workspace prefers Hessian products and does not provide them \
+                     with a diagonal"
                 ),
             });
         }
@@ -267,9 +197,8 @@ pub(crate) fn exact_newton_joint_hessian_operator_source_from_workspace(
     if diagonal.len() != total {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
-                "{context}: operator diagonal length mismatch: got {}, expected {}",
-                diagonal.len(),
-                total
+                "{context}: operator diagonal length mismatch: got {}, expected {total}",
+                diagonal.len()
             ),
         });
     }
@@ -278,154 +207,11 @@ pub(crate) fn exact_newton_joint_hessian_operator_source_from_workspace(
             reason: format!("{context}: operator diagonal contains non-finite values"),
         });
     }
-
-    if !workspace.hessian_matvec_available() {
-        if workspace.hessian_source_preference_for_intent(intent)
-            == JointHessianSourcePreference::Operator
-        {
-            return Err(CustomFamilyError::UnsupportedConfiguration {
-                reason: format!(
-                    "{context}: operator-preferred Hessian workspace did not provide HVPs"
-                ),
-            });
-        }
-        return Ok(None);
-    }
-
-    let workspace_apply = Arc::clone(workspace);
-    let workspace_apply_into = Arc::clone(workspace);
-    let workspace_apply_mat = Arc::clone(workspace);
-    let workspace_dense_forced = Arc::clone(workspace);
-    let context_apply: Arc<str> = Arc::from(context);
-    let context_apply_into = Arc::clone(&context_apply);
-    let context_apply_mat = Arc::clone(&context_apply);
-    let context_dense_forced = Arc::clone(&context_apply);
-    Ok(Some(JointHessianSource::Operator {
-        apply: Arc::new(move |v: &Array1<f64>| {
-            if v.len() != total {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "{}: operator input length mismatch: got {}, expected {total}",
-                        &*context_apply,
-                        v.len()
-                    ),
-                });
-            }
-            let Some(out) = workspace_apply.hessian_matvec(v)? else {
-                return Err(CustomFamilyError::UnsupportedConfiguration {
-                    reason: "joint exact-newton operator matvec unavailable".to_string(),
-                });
-            };
-            if out.len() != total {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "{}: operator matvec length mismatch: got {}, expected {total}",
-                        &*context_apply,
-                        out.len()
-                    ),
-                });
-            }
-            if out.iter().any(|value| !value.is_finite()) {
-                return Err(CustomFamilyError::NumericalFailure {
-                    reason: format!(
-                        "{}: operator matvec returned non-finite values",
-                        &*context_apply
-                    ),
-                });
-            }
-            Ok(out)
-        }),
-        apply_into: Arc::new(move |v: &Array1<f64>, out: &mut Array1<f64>| {
-            if v.len() != total || out.len() != total {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "{}: operator input/output length mismatch: v={} out={} expected={total}",
-                        &*context_apply_into,
-                        v.len(),
-                        out.len()
-                    ),
-                });
-            }
-            if !workspace_apply_into.hessian_matvec_into(v, out)? {
-                return Err(CustomFamilyError::UnsupportedConfiguration {
-                    reason: "joint exact-newton operator matvec unavailable".to_string(),
-                });
-            }
-            if out.iter().any(|value| !value.is_finite()) {
-                return Err(CustomFamilyError::NumericalFailure {
-                    reason: format!(
-                        "{}: operator matvec returned non-finite values",
-                        &*context_apply_into
-                    ),
-                });
-            }
-            Ok(())
-        }),
-        apply_mat: Arc::new(move |v_cols: &Array2<f64>, out: &mut Array2<f64>| {
-            if v_cols.nrows() != total || out.nrows() != total {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "{}: operator batched apply row mismatch: v_cols={}x{} out={}x{} expected rows={total}",
-                        &*context_apply_mat,
-                        v_cols.nrows(),
-                        v_cols.ncols(),
-                        out.nrows(),
-                        out.ncols()
-                    ),
-                });
-            }
-            if v_cols.ncols() != out.ncols() {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "{}: operator batched apply column mismatch: v_cols has {} columns, out has {}",
-                        &*context_apply_mat,
-                        v_cols.ncols(),
-                        out.ncols()
-                    ),
-                });
-            }
-            if !workspace_apply_mat.hessian_apply_mat(v_cols, out)? {
-                return Err(CustomFamilyError::UnsupportedConfiguration {
-                    reason: "joint exact-newton operator batched apply unavailable".to_string(),
-                });
-            }
-            if out.iter().any(|value| !value.is_finite()) {
-                return Err(CustomFamilyError::NumericalFailure {
-                    reason: format!(
-                        "{}: operator batched apply returned non-finite values",
-                        &*context_apply_mat
-                    ),
-                });
-            }
-            Ok(())
-        }),
+    Ok(Some(JointHessianSource::Operator(JointHessianOperator {
+        workspace: Arc::clone(workspace),
         diagonal,
-        dense_forced: Arc::new(move || -> Result<Option<Array2<f64>>, CustomFamilyError> {
-            match workspace_dense_forced.hessian_dense_forced()? {
-                Some(mut matrix) => {
-                    if matrix.nrows() != total || matrix.ncols() != total {
-                        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                            "{}: hessian_dense_forced shape mismatch: got {}x{}, expected {total}x{total}",
-                            &*context_dense_forced,
-                            matrix.nrows(),
-                            matrix.ncols()
-                        ) });
-                    }
-                    if matrix.iter().any(|value| !value.is_finite()) {
-                        return Err(CustomFamilyError::NumericalFailure {
-                            reason: format!(
-                                "{}: hessian_dense_forced returned non-finite values",
-                                &*context_dense_forced
-                            ),
-                        });
-                    }
-                    symmetrize_dense_in_place(&mut matrix);
-                    Ok(Some(matrix))
-                }
-                None => Ok(None),
-            }
-        }),
-    }))
+        context: context.to_string(),
+    })))
 }
 
 pub(crate) fn symmetrized_square_matrix(
@@ -2074,9 +1860,7 @@ pub(crate) fn apply_joint_penalized_hessian_into(
         JointHessianSource::Dense(h_joint) => {
             gam_linalg::faer_ndarray::fast_av_view_into(h_joint, vector, out.view_mut());
         }
-        JointHessianSource::Operator { apply_into, .. } => {
-            apply_into(vector, out)?;
-        }
+        JointHessianSource::Operator(operator) => operator.apply_into(vector, out)?,
     }
     penalty_scratch.fill(0.0);
     apply_joint_block_penalty_into(

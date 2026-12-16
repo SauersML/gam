@@ -2910,22 +2910,15 @@ mod gram_inner_contraction_tests {
         .expect("source construction succeeds")
         .expect("source is present");
 
-        let JointHessianSource::Operator {
-            apply,
-            apply_into,
-            diagonal,
-            ..
-        } = source
-        else {
+        let JointHessianSource::Operator(operator) = source else {
             panic!("row-kernel inner solve must use operator source");
         };
-        assert_eq!(diagonal.len(), p);
+        assert_eq!(operator.diagonal.len(), p);
 
         let v = Array1::from_shape_fn(p, |i| (i as f64 % 7.0 - 3.0) * 0.125);
-        let hv = apply(&v).expect("operator apply succeeds");
-        let mut hv_into = Array1::<f64>::zeros(p);
-        apply_into(&v, &mut hv_into).expect("operator apply_into succeeds");
-        assert_eq!(hv, hv_into);
+        let served = operator.apply(&v).expect("operator apply succeeds");
+        let own = workspace.hessian_matvec(&v).expect("matvec succeeds");
+        assert_eq!(Some(served), own);
     }
 
     /// Independent reference: per-row, per-column bilinear-of-K-vector form,

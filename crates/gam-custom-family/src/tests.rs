@@ -1481,7 +1481,7 @@ pub(crate) fn workspace_hessian_source_prefers_dense_without_zero_matvec_probe()
     assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
     match source {
         JointHessianSource::Dense(hessian) => assert_eq!(hessian, Array2::<f64>::eye(2)),
-        JointHessianSource::Operator { .. } => panic!("dense source was not preferred"),
+        JointHessianSource::Operator(_) => panic!("dense source was not preferred"),
     }
     assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
 }
@@ -1511,9 +1511,9 @@ pub(crate) fn workspace_hessian_source_honors_operator_preference_before_dense_p
         "operator-preferred source construction must not probe hessian_dense"
     );
     match source {
-        JointHessianSource::Operator { apply, .. } => {
+        JointHessianSource::Operator(operator) => {
             let v = array![3.0, -2.0];
-            assert_eq!(apply(&v).expect("operator apply should succeed"), v);
+            assert_eq!(operator.apply(&v).expect("operator apply should succeed"), v);
             assert_eq!(matvec_calls.load(Ordering::Relaxed), 1);
         }
         JointHessianSource::Dense(_) => panic!("operator source was not preferred"),
@@ -2419,7 +2419,7 @@ pub(crate) fn logdet_intent_takes_dense_while_inner_solve_takes_operator() {
     assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
     match logdet_source {
         JointHessianSource::Dense(hessian) => assert_eq!(hessian, Array2::<f64>::eye(2)),
-        JointHessianSource::Operator { .. } => {
+        JointHessianSource::Operator(_) => {
             panic!("logdet intent must take the dense representation")
         }
     }
@@ -2440,9 +2440,9 @@ pub(crate) fn logdet_intent_takes_dense_while_inner_solve_takes_operator() {
         "inner-solve intent must not probe hessian_dense"
     );
     match inner_source {
-        JointHessianSource::Operator { apply, .. } => {
+        JointHessianSource::Operator(operator) => {
             let v = array![1.5, -4.0];
-            assert_eq!(apply(&v).expect("operator apply should succeed"), v);
+            assert_eq!(operator.apply(&v).expect("operator apply should succeed"), v);
             assert_eq!(matvec_calls.load(Ordering::Relaxed), 1);
         }
         JointHessianSource::Dense(_) => {
