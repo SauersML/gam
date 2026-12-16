@@ -7,6 +7,8 @@ import pytest
 
 import gamfit
 
+_BOTH = {"weights": "w", "offset": "o"}
+
 
 def _data(n: int = 200) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(29)
@@ -17,13 +19,19 @@ def _data(n: int = 200) -> dict[str, np.ndarray]:
 
 
 @pytest.mark.parametrize(
-    ("formula", "call"),
+    ("formula", "options", "call"),
     [
-        ("y ~ s(x) + s(z)", lambda model, table: model.smooth_significance(table)),
-        ("y ~ curv(x, z, centers=8)", lambda model, table: model.curvature(table)),
-        ("y ~ s(x) + s(z)", lambda model, table: model.debiased_functional(table, "average_value")),
+        ("y ~ s(x) + s(z)", _BOTH, lambda model, table: model.smooth_significance(table)),
+        # The curvature of a smooth is estimated without weights and offset only.
+        ("y ~ curv(x, z, centers=8)", {}, lambda model, table: model.curvature(table)),
         (
             "y ~ s(x) + s(z)",
+            _BOTH,
+            lambda model, table: model.debiased_functional(table, "average_value"),
+        ),
+        (
+            "y ~ s(x) + s(z)",
+            _BOTH,
             lambda model, table: model.debiased_functional(
                 table, "average_derivative", deriv_var="x"
             ),
@@ -31,9 +39,9 @@ def _data(n: int = 200) -> dict[str, np.ndarray]:
     ],
     ids=["smooth_significance", "curvature", "average_value", "average_derivative"],
 )
-def test_the_order_of_the_training_columns_does_not_matter(formula, call) -> None:
+def test_the_order_of_the_training_columns_does_not_matter(formula, options, call) -> None:
     data = _data()
-    model = gamfit.fit(data, formula, weights="w", offset="o")
+    model = gamfit.fit(data, formula, **options)
     reordered = {name: data[name] for name in ("o", "z", "w", "y", "x")}
     assert call(model, reordered) == call(model, data)
 
