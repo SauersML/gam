@@ -10,7 +10,7 @@ use crate::bms::{
 };
 use crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL;
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
-pub use crate::fit_orchestration::fit_formula_to_payload;
+pub use crate::fit_orchestration::{fit_formula_to_payload, fit_provisioned_standard_formula};
 use crate::fit_orchestration::{
     DispersionLocationScaleFitResult, ExpectileLocationScaleFitResult, FitConfig, FitNotes,
     StandardFitResult, expectile_levels_for_config,
