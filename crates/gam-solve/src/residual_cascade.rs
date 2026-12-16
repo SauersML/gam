@@ -392,8 +392,8 @@ pub enum RefinementObstruction {
         centers: usize,
         maximum_centers: usize,
     },
-    /// The design already has as many penalized columns as the sites identify. With more,
-    /// the REML score is flat by rank deficiency.
+    /// The design already has as many penalized columns as the sites identify, and no
+    /// scatter around the site means. With more, the REML score does not rise for small λ.
     IdentifiabilityCapacity {
         candidate_columns: usize,
         candidate_penalized_modes: usize,
@@ -1290,17 +1290,20 @@ impl ResidualCascadeDesign {
         self.data.z.len() - self.geometry.nullity()
     }
 
-    /// Penalized columns the design may still take before the sites no longer identify them
-    /// or λ can no longer be selected; the limit that binds once none are left.
+    /// Penalized columns the design may still take before λ is no longer identified or can
+    /// no longer be selected; the limit that binds once none are left.
+    ///
+    /// With a column per site the fit can pass through every site mean. Scatter around the
+    /// means then still bounds σ² from below and the score rises for small λ, so the number
+    /// of columns is no limit. Without scatter it does not rise there.
     fn room(&self, candidate_columns: usize) -> Result<usize, RefinementObstruction> {
         let nullity = self.geometry.nullity();
         let identifiable_directions = self.identifiable_directions();
         let selectable = CERTIFIED_SPECTRUM_MAX - nullity;
-        match identifiable_directions
-            .min(selectable)
-            .saturating_sub(self.num_centers())
-        {
-            0 if identifiable_directions <= selectable => {
+        let sites_limit = self.data.scatter == 0.0 && identifiable_directions <= selectable;
+        let limit = if sites_limit { identifiable_directions } else { selectable };
+        match limit.saturating_sub(self.num_centers()) {
+            0 if sites_limit => {
                 Err(RefinementObstruction::IdentifiabilityCapacity {
                     candidate_columns,
                     candidate_penalized_modes: candidate_columns - nullity,
@@ -1853,6 +1856,39 @@ mod tests {
         assert!(close(fit.rss_pen, reference.rss_pen + scatter), "{}", fit.rss_pen);
         assert_eq!(fit.training_sample_size(), rows.y.len());
         assert!(close(fit.sigma2, fit.rss_pen / (rows.y.len() - 3) as f64));
+    }
+
+    /// Repeated rows leave λ identified with more columns than sites, so the refinement goes
+    /// on until a level is no longer worth it. Without scatter the sites are the limit.
+    #[test]
+    fn scatter_at_repeated_sites_lets_the_refinement_pass_the_number_of_sites() {
+        const SITES: usize = 60;
+        let mut rng = TestRng(31);
+        let (mut noisy, mut exact) = (Sample::empty(), Sample::empty());
+        for row in 0..3_000 {
+            let (mut a, mut b) = (rng.uniform(), rng.uniform());
+            if row >= SITES {
+                (a, b) = (noisy.x1[row % SITES], noisy.x2[row % SITES]);
+            }
+            let truth = (std::f64::consts::TAU * a).sin() * (std::f64::consts::TAU * b).cos();
+            noisy.push(a, b, truth + 0.1 * rng.normal(), if row % 7 == 0 { 0.5 } else { 1.0 });
+            exact.push(a, b, truth, 1.0);
+        }
+        let fit = noisy.fit(2.0).expect("fit of repeated rows");
+        assert!(fit.num_centers() > SITES, "{} centers", fit.num_centers());
+        assert!(!fit.refinement.expect("comparison").warrants_refinement());
+
+        let narrow = exact.design(2.0, 3);
+        assert_eq!(narrow.room(narrow.m), Ok(SITES - 3 - narrow.num_centers()));
+        let wide = exact.design(2.0, 4);
+        assert_eq!(
+            wide.room(wide.m),
+            Err(RefinementObstruction::IdentifiabilityCapacity {
+                candidate_columns: wide.m,
+                candidate_penalized_modes: wide.num_centers(),
+                identifiable_directions: SITES - 3,
+            })
+        );
     }
 
     /// A linear function added to the response moves the predictions by itself and leaves λ
