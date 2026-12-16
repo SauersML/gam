@@ -425,7 +425,8 @@ REAL = [
 
 def brier(train: pd.DataFrame, test: pd.DataFrame, surface: np.ndarray, times: np.ndarray) -> float:
     """Brier score averaged over `times`, weighted for censoring (Graf et al.)."""
-    order = np.argsort(train["t"].to_numpy(), kind="stable")
+    # On a tied day the deaths leave first, so a censoring sees only those still at risk.
+    order = np.lexsort((-train["event"].to_numpy(), train["t"].to_numpy()))
     t, censor = train["t"].to_numpy()[order], 1 - train["event"].to_numpy()[order]
     at_risk = np.arange(len(t), 0, -1)
     steps = np.cumprod(1 - censor / at_risk)
