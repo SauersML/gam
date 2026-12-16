@@ -1,23 +1,10 @@
-//! Tests for identifiability-audit drift.
-//!
-//! Verifies that:
-//!
-//! 1. The drift detection log fires when the rank verdict changes between
-//!    the pilot β and a non-trivial β
-//!    (audit_drift_detection_logs_when_rank_changes).
-//! 2. The drift detection is silent when the rank verdict is stable
-//!    (audit_drift_silent_when_rank_stable).
-//!
-//! Architecture: all tests are self-contained — no survival family construction,
-//! no cargo --release, no parallel cargo.
+//! The identifiability verdict at one operating point against the pilot's.
 
-use gam::identifiability::audit::{IdentifiabilityAudit, maybe_log_audit_drift};
+use gam::identifiability::audit::{
+    IdentifiabilityAudit, audit_identifiability, audit_verdict_drift,
+};
 use ndarray::Array2;
 use gam_problem::test_support::spec_from_dense;
-
-// ── helpers ────────────────────────────────────────────────────────────────
-
-// ── Audit drift when rank changes ─────────────────────────────────────────
 
 /// Build a minimal audit result with a given set of dropped columns.
 fn fake_audit(effective_dims: &[usize], original_dims: &[usize]) -> IdentifiabilityAudit {
@@ -55,21 +42,10 @@ fn fake_audit(effective_dims: &[usize], original_dims: &[usize]) -> Identifiabil
         dropped_columns,
         fatal: false,
         summary: "test audit".to_string(),
-        // Hand-built fixture, not the product of a ranked audit path, so there
-        // is no joint-rank margin to publish.
-        joint_rank_certificate: None,
     }
 }
 
-/// The drift detection should fire (return Some(summary)) when the rank
-/// verdict changes.  We create a simple synthetic setup where two single-
-/// column blocks share the same raw design column (so the flat audit would
-/// detect aliasing at the current β), but the pilot audit says rank 2/2.
-/// Because `maybe_log_audit_drift` re-runs the flat audit at beta_current,
-/// it will detect the drop.
-///
-/// Note: we verify via the returned `AuditDriftSummary`, not by inspecting
-/// log output (test harness doesn't capture log).
+/// Two identical columns against a pilot that counted both: the audit drops one.
 #[test]
 fn audit_drift_detection_fires_when_rank_changes() {
     let n: usize = 32;
@@ -86,27 +62,8 @@ fn audit_drift_detection_fires_when_rank_changes() {
 
     // Pilot audit says rank 2 (no drops — this is the "before" state).
     let pilot_audit = fake_audit(&[1, 1], &[1, 1]);
-    let beta_pilot = vec![0.0_f64; 2];
-
-    // Current β differs significantly: relative change = ‖[5,5]‖/ε >> 0.5.
-    let beta_current = vec![5.0_f64, 5.0_f64];
-
-    // The drift check threshold: relative change 5/ε >> 0.5, so the
-    // large-beta-movement branch fires immediately.
-    let summary = maybe_log_audit_drift(
-        &specs,
-        &pilot_audit,
-        &beta_pilot,
-        &beta_current,
-        None,
-        0, // outer_iter
-        10,
-        1.0,
-    )
-    .expect("current-state audit must succeed");
-
-    // Drift re-audit finds rank 1 (one drop) vs pilot rank 2 → summary present.
-    let summary = summary.expect("audit_drift_detection_fires_when_rank_changes: expected Some");
+    let current = audit_identifiability(&specs).expect("current-state audit must succeed");
+    let summary = audit_verdict_drift(&pilot_audit, &current);
     assert_eq!(summary.pilot_rank, 2, "pilot_rank should be 2");
     assert!(
         summary.current_rank < 2,
@@ -115,15 +72,7 @@ fn audit_drift_detection_fires_when_rank_changes() {
     );
 }
 
-// ── Stable audit rank ─────────────────────────────────────────────────────
-
-/// When the rank verdict is stable (no change between pilot and current β),
-/// `maybe_log_audit_drift` should still return `Some` (the check ran), but
-/// the summary shows no newly_dropped or recovered, and pilot_rank ==
-/// current_rank.
-///
-/// We use two linearly independent columns so the flat audit always says
-/// rank 2/2 regardless of β.
+/// Independent columns the pilot also counted: no drop and no recovery.
 #[test]
 fn audit_drift_silent_when_rank_stable() {
     let n: usize = 16;
@@ -141,23 +90,8 @@ fn audit_drift_silent_when_rank_stable() {
 
     // Pilot audit: rank 2/2, no drops.
     let pilot_audit = fake_audit(&[1, 1], &[1, 1]);
-    let beta_pilot = vec![0.0_f64; 2];
-    // Large relative β change (> 0.5 threshold) to force the re-audit.
-    let beta_current = vec![10.0_f64, 10.0_f64];
-
-    let summary = maybe_log_audit_drift(
-        &specs,
-        &pilot_audit,
-        &beta_pilot,
-        &beta_current,
-        None,
-        0,
-        10,
-        1.0,
-    )
-    .expect("current-state audit must succeed");
-
-    let summary = summary.expect("audit_drift_silent_when_rank_stable: expected Some");
+    let current = audit_identifiability(&specs).expect("current-state audit must succeed");
+    let summary = audit_verdict_drift(&pilot_audit, &current);
     assert_eq!(
         summary.pilot_rank, summary.current_rank,
         "pilot_rank and current_rank should be equal when rank is stable \

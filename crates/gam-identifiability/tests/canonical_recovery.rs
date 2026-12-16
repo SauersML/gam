@@ -294,7 +294,7 @@ fn operating_point(
 /// model. The like-for-like channel-aware re-audit reports no change.
 #[test]
 fn converged_drift_ranks_penalty_covered_aliases_with_the_pilot_audit_2627() {
-    use gam_identifiability::audit::{audit_beta_relative_change, maybe_log_audit_drift};
+    use gam_identifiability::audit::{audit_identifiability_at, audit_verdict_drift};
     use gam_identifiability::canonical::converged_channel_aware_verdict;
     let n = 64;
     let specs = two_channel_specs(
@@ -332,18 +332,17 @@ fn converged_drift_ranks_penalty_covered_aliases_with_the_pilot_audit_2627() {
     assert!(!canonical.audit.fatal, "the penalty covers each alias");
     let beta_pilot = vec![0.0; 8];
     let beta_current: Vec<f64> = (0..8).map(|index| 0.25 + 0.1 * index as f64).collect();
-    let flat = maybe_log_audit_drift(
+    let flat_audit = audit_identifiability_at(
         &specs,
-        &canonical.audit,
-        &beta_pilot,
-        &beta_current,
-        Some(&converged),
-        0,
-        1,
-        1.0,
+        &gam_problem::FamilyLinearizationState {
+            beta: &beta_current,
+            family_scalars: Some(Arc::clone(&converged)),
+            channel_hessian: None,
+            probit_frailty_scale: 1.0,
+        },
     )
-    .expect("flat drift audit runs")
-    .expect("a period-one drift audit always runs");
+    .expect("flat drift audit runs");
+    let flat = audit_verdict_drift(&canonical.audit, &flat_audit);
     assert!(
         flat.verdict_changed() && !flat.recovered.is_empty(),
         "positive control: the penalty-augmented flat re-audit reports the penalty-covered \
@@ -355,8 +354,6 @@ fn converged_drift_ranks_penalty_covered_aliases_with_the_pilot_audit_2627() {
         &specs,
         &canonical,
         converged,
-        audit_beta_relative_change(&beta_pilot, &beta_current),
-        0,
     )
     .expect("channel-aware converged verdict runs");
     assert!(
@@ -376,7 +373,6 @@ fn converged_drift_ranks_penalty_covered_aliases_with_the_pilot_audit_2627() {
 /// at the converged operating point is newly dropped.
 #[test]
 fn converged_drift_refuses_a_direction_lost_at_convergence_2627() {
-    use gam_identifiability::audit::audit_beta_relative_change;
     use gam_identifiability::canonical::converged_channel_aware_verdict;
     let n = 64;
     let specs = two_channel_specs(
@@ -412,8 +408,6 @@ fn converged_drift_refuses_a_direction_lost_at_convergence_2627() {
         &specs,
         &canonical,
         converged,
-        audit_beta_relative_change(&beta_pilot, &beta_current),
-        0,
     )
     .expect("channel-aware converged verdict runs");
     assert!(
@@ -432,7 +426,6 @@ fn converged_drift_refuses_a_direction_lost_at_convergence_2627() {
 /// no penalty covers.
 #[test]
 fn converged_drift_refuses_a_fatal_alias_at_convergence_2627() {
-    use gam_identifiability::audit::audit_beta_relative_change;
     use gam_identifiability::canonical::converged_channel_aware_verdict;
     let n = 64;
     let specs = two_channel_specs(
@@ -460,8 +453,6 @@ fn converged_drift_refuses_a_fatal_alias_at_convergence_2627() {
         &specs,
         &canonical,
         converged,
-        audit_beta_relative_change(&beta_pilot, &beta_current),
-        0,
     )
     .expect("channel-aware converged verdict runs");
     assert!(
@@ -498,7 +489,7 @@ fn converged_drift_refuses_a_fatal_alias_at_convergence_2627() {
 #[test]
 fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627() {
     use gam_identifiability::audit::{
-        IdentifiabilityAudit, audit_beta_relative_change, audit_verdict_drift,
+        IdentifiabilityAudit, audit_verdict_drift,
     };
     use gam_identifiability::canonical::{
         channel_aware_audit_at_operating_scalars, converged_channel_aware_verdict,
@@ -526,7 +517,6 @@ fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627
     let converged = operating_point(scales, true);
     let beta_pilot = vec![0.0; 6];
     let beta_current = vec![0.5; 6];
-    let change = audit_beta_relative_change(&beta_pilot, &beta_current);
     let drops = |audit: &IdentifiabilityAudit| {
         audit
             .dropped_columns
@@ -562,7 +552,7 @@ fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627
         vec![("surface_3".to_string(), 0)],
         "C absorbs the converged alias c = e0 + b"
     );
-    let label_drift = audit_verdict_drift(&canonical.audit, &current, change, 0);
+    let label_drift = audit_verdict_drift(&canonical.audit, &current);
     assert!(
         label_drift.verdict_changed()
             && label_drift.pilot_rank == label_drift.current_rank
@@ -576,7 +566,7 @@ fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627
         label_drift.recovered.len()
     );
     let swap =
-        converged_channel_aware_verdict(&swap_specs, &canonical, Arc::clone(&converged), change, 0)
+        converged_channel_aware_verdict(&swap_specs, &canonical, Arc::clone(&converged))
             .expect("channel-aware converged verdict runs");
     assert!(
         swap.pilot_gauge_reaudit.is_some(),
@@ -603,7 +593,7 @@ fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627
         vec![("surface_2".to_string(), 0)],
         "the loss fixture shares the pilot's drop"
     );
-    let loss = converged_channel_aware_verdict(&loss_specs, &loss_canonical, converged, change, 0)
+    let loss = converged_channel_aware_verdict(&loss_specs, &loss_canonical, converged)
         .expect("channel-aware converged verdict runs");
     assert_eq!(
         loss.drift.pilot_rank, loss.drift.current_rank,
@@ -628,7 +618,6 @@ fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627
 ///   so the fit ran without a direction convergence identifies, and the verdict refuses.
 #[test]
 fn converged_verdict_accepts_a_recovery_the_identity_gauge_ran_3304() {
-    use gam_identifiability::audit::audit_beta_relative_change;
     use gam_identifiability::canonical::converged_channel_aware_verdict;
     let n = 64;
     let specs = two_channel_specs(
@@ -644,7 +633,6 @@ fn converged_verdict_accepts_a_recovery_the_identity_gauge_ran_3304() {
     let converged = operating_point(vec![vec![1.0; 2], vec![1.0; 2]], false);
     let beta_pilot = vec![0.0; 4];
     let beta_current = vec![0.5; 4];
-    let change = audit_beta_relative_change(&beta_pilot, &beta_current);
     let verdict_under = |coordinates: &[CoefficientCoordinate]| {
         let canonical = canonicalize_for_identifiability_with_operating_scalars(
             &specs,
@@ -666,7 +654,7 @@ fn converged_verdict_accepts_a_recovery_the_identity_gauge_ran_3304() {
         assert!(!canonical.audit.fatal, "the penalty covers the dead column");
         let reduced_width = canonical.reduced_specs[1].design.ncols();
         let verdict =
-            converged_channel_aware_verdict(&specs, &canonical, Arc::clone(&converged), change, 0)
+            converged_channel_aware_verdict(&specs, &canonical, Arc::clone(&converged))
                 .expect("channel-aware converged verdict runs");
         assert_eq!(
             (verdict.drift.pilot_rank, verdict.drift.current_rank),

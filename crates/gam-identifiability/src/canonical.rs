@@ -477,17 +477,10 @@ pub fn converged_channel_aware_verdict(
     raw_specs: &[ParameterBlockSpec],
     canonical: &CanonicalSpecs,
     converged_scalars: Arc<dyn std::any::Any + Send + Sync>,
-    beta_relative_change: f64,
-    outer_iter: usize,
 ) -> Result<ConvergedChannelAwareVerdict, CustomFamilyError> {
     let current =
         channel_aware_audit_at_operating_scalars(raw_specs, Some(Arc::clone(&converged_scalars)))?;
-    let drift = crate::audit::audit_verdict_drift(
-        &canonical.audit,
-        &current,
-        beta_relative_change,
-        outer_iter,
-    );
+    let drift = crate::audit::audit_verdict_drift(&canonical.audit, &current);
     // The gauge is a column selection, so it is the identity exactly when every block
     // keeps its raw width.
     let gauge_is_identity = raw_specs

@@ -159,7 +159,6 @@ pub use identifiability_audit::{
     BlockIdentity,
     DroppedColumn,
     IdentifiabilityAudit,
-    JointRankCertificate,
     MapUniquenessError,
 };
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};

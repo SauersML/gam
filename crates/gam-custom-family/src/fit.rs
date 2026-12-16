@@ -166,42 +166,6 @@ fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
     })
 }
 
-/// The `(pilot, current)` β pair the converged drift audit prices against each
-/// other, flattened over blocks in spec order.
-///
-/// The pilot is the operating point the PRE-FIT audit linearized at, and
-/// [`pre_fit_operating_scalars`] builds that from `spec.initial_beta` — zeros
-/// are its fallback for a block with no warm start, not the pilot itself.
-///
-/// Handing the drift audit a bare zero vector instead is not a cosmetic slip.
-/// `maybe_log_audit_drift` publishes
-/// `beta_relative_change = ‖β̂ − β₀‖ / (‖β₀‖ + f64::EPSILON)`, so a zeros
-/// reference puts MACHINE EPSILON in the denominator and the reported number is
-/// ~1e16 for every warm-started fit regardless of how far it actually
-/// travelled — it cannot distinguish the two cases it exists to distinguish
-/// (#2360).
-///
-/// Both halves live here so there is one place that decides the pair, and so
-/// the contract is reachable from a test: `audit_converged_identifiability` has
-/// no other route to it.
-pub(crate) fn drift_audit_beta_pair(
-    specs: &[ParameterBlockSpec],
-    raw_states: &[ParameterBlockState],
-) -> (Vec<f64>, Vec<f64>) {
-    let pilot: Vec<f64> = specs
-        .iter()
-        .flat_map(|spec| match spec.initial_beta.as_ref() {
-            Some(beta) => beta.to_vec(),
-            None => vec![0.0; spec.design.ncols()],
-        })
-        .collect();
-    let current: Vec<f64> = raw_states
-        .iter()
-        .flat_map(|state| state.beta.iter().copied())
-        .collect();
-    (pilot, current)
-}
-
 /// Re-run the identifiability audit at the converged raw-coordinate state when a
 /// family exposes dynamic primary scalars, and refuse on any verdict change.
 ///
@@ -222,7 +186,6 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     raw_specs: &[ParameterBlockSpec],
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
     reduced_states: &[ParameterBlockState],
-    outer_iter: usize,
 ) -> Result<(), CustomFamilyError> {
     let raw_states = lift_block_states_to_raw(canonical, reduced_states.to_vec());
     let Some(family_scalars) = family
@@ -234,14 +197,11 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     else {
         return Ok(());
     };
-    let (beta_pilot, beta_current) = drift_audit_beta_pair(raw_specs, &raw_states);
     let (drift, refuses, pilot_gauge_rank) = if canonical.used_channel_aware_audit {
         let verdict = gam_identifiability::canonical::converged_channel_aware_verdict(
             raw_specs,
             canonical,
-            Arc::clone(&family_scalars),
-            gam_identifiability::audit::audit_beta_relative_change(&beta_pilot, &beta_current),
-            outer_iter,
+            family_scalars,
         )?;
         let refuses = verdict.refuses();
         let pilot_gauge_rank = verdict.pilot_gauge_rank();
@@ -274,24 +234,21 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
         }
         (verdict.drift, refuses, Some(pilot_gauge_rank))
     } else {
-        let drift = gam_identifiability::audit::maybe_log_audit_drift(
+        let beta = flatten_state_betas(&raw_states, raw_specs);
+        let current = gam_identifiability::audit::audit_identifiability_at(
             raw_specs,
-            &canonical.audit,
-            &beta_pilot,
-            &beta_current,
-            Some(&family_scalars),
-            outer_iter,
-            1,
-            family.identifiability_probit_frailty_scale(),
+            &gam_problem::FamilyLinearizationState {
+                beta: &beta.to_vec(),
+                family_scalars: Some(family_scalars),
+                channel_hessian: None,
+                probit_frailty_scale: family.identifiability_probit_frailty_scale(),
+            },
         )
         .map_err(|error| CustomFamilyError::Optimization {
             context: "converged identifiability audit",
             reason: error.to_string(),
-        })?
-        .ok_or_else(|| CustomFamilyError::Optimization {
-            context: "converged identifiability audit",
-            reason: "period-one converged audit did not run".to_string(),
         })?;
+        let drift = gam_identifiability::audit::audit_verdict_drift(&canonical.audit, &current);
         let refuses = drift.verdict_changed();
         (drift, refuses, None)
     };
@@ -309,37 +266,6 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
                 pilot_gauge_rank.map_or_else(|| "n/a (flat audit)".to_string(), |rank| rank.to_string()),
             ),
         });
-    }
-    // #2360 (#2337 §8 Thm 8.3) — say WHY this accepted.
-    //
-    // Agreeing endpoint ranks is a statement about two points, and the fit
-    // lives on the path between them: the pilot verdict can hold at both ends
-    // while the interior went somewhere else entirely. When the pilot's
-    // certificate transported, the agreement is a genuine path guarantee. When
-    // its margin was provably exhausted, the agreement is a coincidence that
-    // happens to be the right answer, and the record should not read as more
-    // than that. The verdict stays as-is either way — this is the honest
-    // provenance of an acceptance, not a new refusal.
-    match drift.pilot_certificate_transported {
-        Some(false) => {
-            let (excursion, radius) = drift.excursion_vs_radius.unwrap_or((f64::NAN, f64::NAN));
-            log::debug!(
-                "[AUDIT-TRANSPORT] converged identifiability accepted on ENDPOINT AGREEMENT \
-                 ONLY (rank={}): the pilot certificate's transport radius {radius:.3e} was \
-                 exhausted by an excursion of at least {excursion:.3e}, so the pilot verdict is \
-                 not certified along the path it travelled",
-                drift.current_rank
-            );
-        }
-        Some(true) => {
-            let (excursion, radius) = drift.excursion_vs_radius.unwrap_or((f64::NAN, f64::NAN));
-            log::trace!(
-                "[AUDIT-TRANSPORT] converged identifiability rank={} TRANSPORTED from the pilot \
-                 (excursion {excursion:.3e} within radius {radius:.3e})",
-                drift.current_rank
-            );
-        }
-        None => {}
     }
     Ok(())
 }
@@ -2737,7 +2663,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             return Err(refusal);
         }
         refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-        audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states, 0)?;
+        audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
         let hessian = materialize_owned_terminal_unpenalized_hessian(
             family,
             specs,
@@ -3866,7 +3792,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         raw_specs,
         &canonical,
         &inner.block_states,
-        certified_outer.iterations(),
     )?;
 
     // Consume the exact returned-beta authority retained by the inner solve.
@@ -4301,7 +4226,7 @@ fn fit_custom_family_user_fixed_log_lambdas_impl<
         reason: reason.to_string(),
     })?;
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states, 0)?;
+    audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
     let hessian = materialize_owned_terminal_unpenalized_hessian(
         family,
         specs,
@@ -4562,7 +4487,6 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
         audit_specs,
         &canonical,
         &inner.block_states,
-        outer_iterations,
     )?;
 
     let hessian = materialize_owned_terminal_unpenalized_hessian(
