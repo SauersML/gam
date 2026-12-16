@@ -18,8 +18,10 @@
   window's mesh, its Gauss-Hermite rule and the number of draws are refined until each error is
   within 0.05 posterior standard deviations.
 - **`gam joint-events`, `gamfit.fit_joint_event_model` and `gam_event_history::joint` are gone.** Call
-  `gam fit-events` and `gamfit.fit_event_history` with the formula `1` instead: they fit the same
-  constant rates per mark, also for a mark without any event, and add covariates and a latent state.
+  `gam fit-events --formula 1` or `gamfit.fit_event_history(subjects, events, marks=...)` instead,
+  which fit the same constant rate per mark, also for a mark without any event. `gam fit-events
+  --save-model` writes a model that `gam forecast-events` and `gamfit.load` read, and the covariate
+  table is optional.
 - **An event-history model fits a mark or a covariate level nobody had an event at.** Such a rate
   has no finite estimate, and the fit ran away or was refused. It now gets Jeffreys' prior, half an
   event, where the fit without it proves that it needs one.

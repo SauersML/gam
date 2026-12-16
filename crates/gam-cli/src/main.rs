@@ -169,6 +169,8 @@ mod run_sample_generate_report;
 mod run_fit_events;
 #[path = "main/smooth_warnings.rs"]
 mod smooth_warnings;
+#[path = "main/text_table.rs"]
+mod text_table;
 
 pub(crate) use cli_args::*;
 pub(crate) use cli_errors::*;
@@ -275,7 +277,8 @@ fn run() -> CliResult<()> {
         Command::Compare(args) => run_compare(args),
         Command::Sample(args) => run_sample(args),
         Command::Generate(args) => run_generate(args),
-        Command::FitEvents(args) => run_fit_events(args).map_err(CliError::from),
+        Command::FitEvents(args) => run_fit_events(args),
+        Command::ForecastEvents(args) => run_forecast_events(args),
     }
 }
 

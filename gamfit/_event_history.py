@@ -470,8 +470,8 @@ class EventHistoryModel(EventHistoryPredictor):
 def fit_event_history(
     subjects: Any,
     events: Any,
-    covariates: Any,
-    formula: str | Sequence[str],
+    covariates: Any = None,
+    formula: str | Sequence[str] = "1",
     *,
     marks: Mapping[str, str] | Sequence[str] | None = None,
     id_column: str = "id",
@@ -483,7 +483,7 @@ def fit_event_history(
     ``subjects`` has columns ``id, entry, exit``; ``events`` has ``id, time,
     mark``; ``covariates`` has ``id, start`` and the covariate columns, one row
     per covariate segment (a subject's covariates are constant from ``start``
-    until its next segment). String, boolean or categorical covariate columns
+    until its next segment), or is absent for a model of time alone. String, boolean or categorical covariate columns
     are categorical covariates; numeric columns are continuous. ``formula``
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
@@ -540,6 +540,8 @@ def fit_event_history(
             raise ValueError(f"event subject {label!r} is not in the subjects table")
         event_subject.append(index[label])
     event_time = _column(events, "time").astype(float).tolist()
+    if covariates is None:
+        covariates = {id_column: subject_values, "start": _column(subjects, "entry")}
     covariate_names = [
         c for c in _column_names(covariates) if c not in (id_column, "start")
     ]

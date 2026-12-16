@@ -61,10 +61,13 @@ pub(crate) enum Command {
     /// Fit an event-history model (marked counting process with a latent
     /// per-subject state) from subjects, events and covariate-segment tables.
     FitEvents(FitEventsArgs),
+    /// Forecast histories from a model `gam fit-events --save-model` wrote.
+    ForecastEvents(ForecastEventsArgs),
 }
 
+/// The tables of histories, and what to forecast for them.
 #[derive(Args, Debug)]
-pub(crate) struct FitEventsArgs {
+pub(crate) struct EventTablesArgs {
     #[arg(
         long,
         value_name = "CSV",
@@ -74,7 +77,7 @@ pub(crate) struct FitEventsArgs {
     #[arg(
         long,
         value_name = "CSV",
-        help = "Events table: columns id, time, mark"
+        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history"
     )]
     pub(crate) events: PathBuf,
     #[arg(
@@ -82,7 +85,45 @@ pub(crate) struct FitEventsArgs {
         value_name = "CSV",
         help = "Covariate segments: columns id, start, then the covariate columns; a subject's covariates hold from start until its next segment"
     )]
-    pub(crate) covariates: PathBuf,
+    pub(crate) covariates: Option<PathBuf>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Forecast horizons as offsets after each subject's exit (or after --forecast-cutoff), comma separated"
+    )]
+    pub(crate) horizons_after_exit: Vec<f64>,
+    #[arg(
+        long,
+        value_name = "TIME",
+        help = "Forecast every subject from what was known at this time: its history cut at the cutoff (events at or before it, covariate segments begun before it), the horizons counted from it; subjects not under follow-up at the cutoff are skipped"
+    )]
+    pub(crate) forecast_cutoff: Option<f64>,
+    #[arg(
+        long,
+        value_name = "COLUMN",
+        help = "Column of the subjects table with the index, from 0, of each subject's reference stratum: its --reference-row profile in the order given"
+    )]
+    pub(crate) reference_stratum: Option<String>,
+    #[arg(
+        long,
+        value_name = "JSON",
+        help = "Write the JSON document here instead of stdout"
+    )]
+    pub(crate) out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ForecastEventsArgs {
+    #[arg(long, value_name = "MODEL.json", help = "A model saved by `gam fit-events --save-model`")]
+    pub(crate) model: PathBuf,
+    #[command(flatten)]
+    pub(crate) tables: EventTablesArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct FitEventsArgs {
+    #[command(flatten)]
+    pub(crate) tables: EventTablesArgs,
     #[arg(
         long,
         value_name = "RHS",
@@ -104,34 +145,16 @@ pub(crate) struct FitEventsArgs {
     pub(crate) marks: Vec<String>,
     #[arg(
         long,
-        value_delimiter = ',',
-        help = "Forecast horizons as offsets after each subject's exit (or after --forecast-cutoff), comma separated"
-    )]
-    pub(crate) horizons_after_exit: Vec<f64>,
-    #[arg(
-        long,
-        value_name = "TIME",
-        help = "Forecast every subject from what was known at this time: its history cut at the cutoff (events at or before it, covariate segments begun before it), the horizons counted from it; subjects not under follow-up at the cutoff are skipped"
-    )]
-    pub(crate) forecast_cutoff: Option<f64>,
-    #[arg(
-        long,
         value_name = "ROW",
         help = "Centre the baselines on the risk sets rather than on the stationary prior, using this row of the covariates table as the reference population's profile: exp(baseline) is then the incidence among those still at risk at every time, not the rate over the cohort as it started. Repeat once per stratum, with --reference-stratum naming the column that assigns subjects to them"
     )]
     pub(crate) reference_row: Vec<usize>,
     #[arg(
         long,
-        value_name = "COLUMN",
-        help = "Column of the subjects table assigning each subject to a reference stratum; its distinct values, in sorted order, take the --reference-row profiles in the order given"
+        value_name = "MODEL.json",
+        help = "Write what the model predicts with here, for `gam forecast-events`; it holds no subject's records"
     )]
-    pub(crate) reference_stratum: Option<String>,
-    #[arg(
-        long,
-        value_name = "JSON",
-        help = "Write the summary here instead of stdout"
-    )]
-    pub(crate) out: Option<PathBuf>,
+    pub(crate) save_model: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]

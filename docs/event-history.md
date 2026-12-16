@@ -226,6 +226,10 @@ training participants' records are in the file.
 the model in memory does on the same build. It cannot serve `forecast`, which
 names a training subject. Another kind of file, or another version, is refused.
 
+On the command line, `gam fit-events --save-model model.json` writes the same file,
+and `gam forecast-events --model model.json` forecasts the histories of a subjects,
+an events and, if the model has covariates, a covariates table.
+
 ## Python example
 
 ```python

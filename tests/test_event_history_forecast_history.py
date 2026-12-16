@@ -61,6 +61,18 @@ def test_a_reloaded_predictor_forecasts_what_its_fit_forecasts(tmp_path) -> None
             np.testing.assert_array_equal(there[name], here[name])
 
 
+def test_constant_rates_need_no_covariate_table() -> None:
+    subjects, events, _ = _simulate(150, 4.0, {"disease": 0.25, "death": 0.15}, seed=5)
+    model = gamfit.fit_event_history(subjects, events, marks=MARKS)
+    alive = float((subjects["exit"] - subjects["entry"]).sum())
+    onset = events[events["mark"] == "disease"].set_index("id")["time"]
+    healthy = float(subjects.set_index("id")["exit"].combine(onset, min, fill_value=np.inf).sum())
+    counts = events["mark"].value_counts()
+    expected = [counts["disease"] / healthy, counts["death"] / alive]
+    assert model.rank == 0
+    np.testing.assert_allclose(model.baseline_rates({}, [1.0])[0], expected, rtol=0.03)
+
+
 def test_forecast_history_matches_the_training_subject_and_is_prefix_invariant() -> None:
     subjects, events, covariates = _simulate(250, 4.0, {"disease": 0.25, "death": 0.15}, seed=3)
     model = gamfit.fit_event_history(subjects, events, covariates, "g", marks=MARKS)
