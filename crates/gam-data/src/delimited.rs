@@ -5,11 +5,11 @@
 //! read, so a file costs its bytes divided over the workers, and memory holds
 //! two blocks of text beside the encoded table.
 
-use crate::blocks::{Reads, TableBuilder};
+use crate::blocks::{Reads, TableBuilder, table_of_blocks};
 use crate::error::DataError;
-use crate::load::{projected_headers, resolve_requested_columns};
+use crate::load::{projected_headers, resolve_requested_columns, visited_columns};
 use crate::table::EncodedDataset;
-use crate::text::encode_text_table;
+use crate::text::{TextColumns, encode_text_table};
 use csv::{ByteRecord, ReaderBuilder};
 use rayon::prelude::*;
 use std::fs::File;
@@ -326,6 +326,58 @@ pub(crate) fn load_delimited<'s>(
         )?;
         Ok(table)
     })
+}
+
+/// Give the requested columns of a delimited file to `visit`, one read block at a time, with the
+/// trimmed cells of `text_column`. `reads` says how each column is read, by name; no kind is inferred.
+pub(crate) fn visit_delimited<'s>(
+    path: &Path,
+    delimiter: u8,
+    requested_columns: &[String],
+    text_column: Option<&str>,
+    reads: impl Fn(&str) -> Result<Reads<'s>, DataError>,
+    mut visit: impl FnMut(EncodedDataset, Vec<String>) -> ControlFlow<()>,
+) -> Result<(), DataError> {
+    let file = DelimitedFile::open(path, delimiter)?;
+    let (selected, text) = visited_columns(&file.headers, requested_columns, text_column)?;
+    let headers = projected_headers(&file.headers, &selected);
+    let reads = headers.iter().map(|name| reads(name)).collect::<Result<Vec<_>, _>>()?;
+    let columns = TextColumns::new(&headers, &reads);
+    let mut failed = None;
+    file.scan(
+        |records| {
+            let mut block = columns.new_block();
+            let mut cells = Vec::new();
+            let rows = records.visit(|row, record| {
+                if let Some(index) = text {
+                    let cell = field(record, index, row, &file.headers[index])?;
+                    cells.push(cell.trim().to_string());
+                }
+                columns.push_row(&mut block, row, |j| {
+                    field(record, selected[j], row, &file.headers[selected[j]])
+                })
+            })?;
+            Ok((rows, (rows, block, cells)))
+        },
+        |pieces, _| {
+            let mut rows = 0;
+            let mut blocks = Vec::with_capacity(pieces.len());
+            let mut cells = Vec::new();
+            for (count, block, text) in pieces {
+                rows += count;
+                blocks.push(block);
+                cells.extend(text);
+            }
+            match table_of_blocks(blocks, rows, &headers, &reads) {
+                Ok(table) => visit(table, cells),
+                Err(error) => {
+                    failed = Some(error);
+                    ControlFlow::Break(())
+                }
+            }
+        },
+    )?;
+    failed.map_or(Ok(()), Err)
 }
 
 /// One column's cells, trimmed, as they are written.
