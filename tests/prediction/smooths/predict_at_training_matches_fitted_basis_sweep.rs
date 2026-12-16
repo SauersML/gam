@@ -156,7 +156,7 @@ fn predict_at_training_matches_fitted_across_1d_bases() {
         ("ps", "y ~ s(x, bs=\"ps\", k=10)"),
         ("cr", "y ~ s(x, bs=\"cr\", k=10)"),
         ("cc", "y ~ s(x, bs=\"cyclic\", k=10)"),
-        ("ds", "y ~ s(x, bs=\"ds\", k=10)"),
+        ("ds", "y ~ s(x, bs=\"duchon\", k=10)"),
     ];
 
     let mut failures = Vec::<String>::new();

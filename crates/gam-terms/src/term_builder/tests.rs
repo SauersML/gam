@@ -1,19 +1,9 @@
 #![cfg(test)]
 //! Unit tests for [`super`], the formula-term builder.
-//!
-//! Split out of `term_builder.rs` under #2791: the parent crossed the 10,000
-//! line ceiling that `build.rs`'s `scan_for_oversized_tracked_files` enforces,
-//! and production code versus its unit tests is the one seam in this file that
-//! is genuinely cohesive on both sides. `use super::*` keeps every private item
-//! of the parent in scope, so the tests are unchanged apart from indentation.
-//!
-//! The `#![cfg(test)]` above is redundant with the sole declaration of this
-//! module (`#[cfg(test)] mod tests;` in the parent) and is there on purpose: it
-//! states the test-only scope to the COMPILER rather than to the file name,
-//! which is what `build.rs`'s scope tracker reads.
 
+use super::bases::*;
 use super::*;
-use crate::basis::{OperatorPenaltySpec, PenaltySource};
+use crate::basis::{MaternBasisSpec, OperatorPenaltySpec, PenaltySource};
 use crate::smooth::ShapeConstraint;
 use crate::inference::formula_dsl::parse_formula;
 use gam_data::{DataSchema, SchemaColumn};
@@ -425,6 +415,27 @@ fn build_sphere_over_lat_lon(ds: &Dataset) -> Result<SmoothBasisSpec, String> {
         ds,
         &mut notes,
     )
+}
+
+/// An option of the other method, or two answers to the same question, used to be dropped.
+#[test]
+fn a_sphere_refuses_what_its_method_does_not_read() {
+    let rows = (0..60).map(|i| {
+        let t = i as f64 / 59.0;
+        vec![0.0, -70.0 + 140.0 * t, -170.0 + 340.0 * ((7 * i) % 60) as f64 / 59.0]
+    });
+    let ds = continuous_dataset(&["y", "lat", "lon"], rows.collect());
+    for (options, expected) in [
+        ("method=harmonic, centers=20", "centers= does not apply"),
+        ("max_degree=4, lmax=20", "lmax= does not apply"),
+        ("method=sobolev, max_degree=4", "max_degree= does not apply"),
+        ("max_degree=4, k=20", "not both"),
+        ("method=harmonic, k=5000", "from 1 to 32"),
+        ("lmax=3", "outside 5..=200"),
+    ] {
+        let error = formula_error(&format!("y ~ sphere(lat, lon, {options})"), &ds);
+        assert!(error.contains(expected), "{options}: {error}");
+    }
 }
 
 /// The sphere `method=` values that once named a pseudo-spline kernel, and were
@@ -2539,7 +2550,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             (_, "s") => &["1.2"],
             (_, "scales") => &["3"],
             (_, "length_scale") => &["0.4"],
-            (_, "chunk_size") => &["64"],
             // Flags and selectors.
             // Both polarities: the default is not the same on every arm
             // (`mjs` defaults the null-space penalty OFF, `s()`/`fs`/`sz`
@@ -2550,11 +2560,8 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             (_, "scale_dims") => &["true"],
             (_, "multiscale") => &["true"],
             (_, "learn_length_scale") => &["false"],
-            (_, "centered") => &["false"],
-            (_, "lazy_path") => &["true"],
             (_, "radians") => &["true"],
             (_, "method") => &["harmonic"],
-            (_, "path" | "pca_basis_path") => &["'/nonexistent/pca.npy'"],
             other => panic!(
                 "no probe value for {other:?}; add one (or an exemption with a \
                      reason) so the guard stays exhaustive"
@@ -2658,18 +2665,11 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         ("tensor", "te(x, z", TENSOR_SMOOTH_OPTION_KEYS),
         ("fs", "s(x, g, bs='fs'", FACTOR_SMOOTH_OPTION_KEYS),
         ("sz", "s(x, g, bs='sz'", FACTOR_SMOOTH_OPTION_KEYS),
-        // `re` is swept against the SUPERSET on purpose: its own whitelist
-        // (`RANDOM_EFFECT_SMOOTH_OPTION_KEYS`) is three structurally-inert
-        // selectors, so sweeping it would probe nothing. Driving the
-        // penalized flavours' list through the `re` arm is what pins the
-        // #2791 property — every basis-shaping key is REFUSED there, which
-        // this guard counts as a pass, rather than silently dropped.
+        // `re` takes no option but `bs=`. It must refuse those of its siblings
+        // rather than drop them (#2791).
         ("re", "s(x, g, bs='re'", FACTOR_SMOOTH_OPTION_KEYS),
     ];
-    // `pca(...)` is the one arm not swept here: half its options name an
-    // on-disk basis file (`path`, `pca_basis_path`, `lazy_path`), so probing
-    // them means writing fixtures rather than building a term, which belongs
-    // in that path's own integration tests.
+    // `pca(...)` reads its basis from a file, which its own integration tests write.
 
     // Options that are accepted and inert TODAY, each with what is actually
     // wrong. They are expected failures, so the guard stays green while
@@ -5357,10 +5357,7 @@ fn explicit_knots_and_placement_are_honoured_or_refused() {
         "y ~ s(x, periodic=true, period=1, knot_placement=quantile)",
         &wide,
     );
-    assert!(
-        periodic_placement.contains("knot_placement= does not apply on a periodic axis"),
-        "{periodic_placement}"
-    );
+    assert!(periodic_placement.contains("uniform cyclic grid"), "{periodic_placement}");
     let list_placement =
         formula_error("y ~ s(x, knots=[0.3, 0.6], knot_placement=quantile)", &wide);
     assert!(list_placement.contains("cannot be combined"), "{list_placement}");
@@ -5404,7 +5401,7 @@ fn scalar_bs_on_te_is_broadcast_to_every_margin() {
     }
     let err = formula_error("y ~ te(x, z, bs=re)", &ds);
     assert!(
-        err.contains("margin 0 basis 're' is not a supported penalized-spline margin"),
+        err.contains("'re' is not a penalized-spline margin"),
         "{err}"
     );
 }
@@ -5427,8 +5424,8 @@ fn domain_is_validated_against_the_data_and_its_own_shape() {
         ("te(x, z, domain=[0, 1])", "needs one [lower, upper] interval (or none) per margin"),
         ("te(x, z, domain=[[0, 1]])", "needs one [lower, upper] interval (or none) per margin"),
         ("te(x, z, domain=[[0, 1], [0.5, 1]])", "tensor margin 1"),
-        ("cyclic(x, period=1, domain=[0, 1])", "period="),
-        ("s(x, bs=cyclic, period=1, domain=[0, 1])", "period="),
+        ("cyclic(x, period=1, domain=[0, 1])", "does not accept option `domain`"),
+        ("s(x, period=1, domain=[0, 1])", "uniform cyclic grid"),
     ] {
         let err = formula_error(&format!("y ~ {term}"), &ds);
         assert!(err.contains("in term"), "`{term}`: {err}");

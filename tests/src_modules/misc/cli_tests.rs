@@ -5265,7 +5265,7 @@ fn build_termspec_rejects_duchon_double_penalty_option() {
         &mut inference_notes,
     )
     .expect_err("Duchon double_penalty should be rejected");
-    assert!(err.to_string().contains("does not support double_penalty"));
+    assert!(err.to_string().contains("does not accept option `double_penalty`"));
     assert!(inference_notes.is_empty());
 }
 

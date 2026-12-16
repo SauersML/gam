@@ -56,6 +56,8 @@
   The values of `identifiability=` and `knot_placement=` have one name each too, and an error for
   an unknown value lists the valid ones. `curv()` no longer takes `double_penalty=`, which had no
   effect.
+  A `bs=` has one name for each basis: `tps`, `ps`, `duchon` and `sphere`, not `thinplate`, `bspline`,
+  `p-spline`, `bs`, `ds`, `sos` or `s2`.
   `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing. `id=` and
   `ordered=` are refused too: both were accepted and ignored.
 

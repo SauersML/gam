@@ -83,8 +83,8 @@ fn spherical_basis_builds_raw_wahba_design_and_penalties() {
 }
 
 #[test]
-fn sphere_formula_and_mgcv_sos_alias_resolve_to_sphere_basis() {
-    let parsed = parse_formula("y ~ sphere(lat, lon, k=4) + s(lat, lon, bs=\"sos\", k=4)")
+fn sphere_function_and_bs_sphere_build_the_same_basis() {
+    let parsed = parse_formula("y ~ sphere(lat, lon, k=4) + s(lat, lon, bs=\"sphere\", k=4)")
         .expect("formula parses");
     assert_eq!(parsed.terms.len(), 2);
     assert!(

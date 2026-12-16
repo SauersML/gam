@@ -17,6 +17,14 @@ pub(crate) type RemovedSpelling = (&'static str, &'static str);
 /// `bs=` smooth-type values (also tensor-margin `bs=` vector entries).
 pub(crate) const SMOOTH_TYPES: &[RemovedSpelling] = &[
     ("tp", "tps"),
+    ("thinplate", "tps"),
+    ("thin-plate", "tps"),
+    ("bs", "ps"),
+    ("bspline", "ps"),
+    ("p-spline", "ps"),
+    ("ds", "duchon"),
+    ("sos", "sphere"),
+    ("s2", "sphere"),
     ("gp", "matern"),
     ("cs", "cr"),
     ("cc", "cyclic"),

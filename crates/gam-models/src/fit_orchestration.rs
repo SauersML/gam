@@ -132,8 +132,7 @@ use gam_terms::inference::formula_dsl::{
 pub use gam_terms::{FitNoteSink, FitNotes};
 use gam_terms::term_builder::{
     SECONDARY_CENTER_CAP_OPTION, build_termspec, column_map_with_alias, enable_scale_dimensions,
-    has_explicit_countwith_basis_alias, resolve_role_col, resolve_smooth_type_name,
-    smooth_type_uses_spatial_center_heuristic,
+    resolve_role_col,
 };
 
 /// Shared analytic-penalty descriptor parser. Both this in-process workflow

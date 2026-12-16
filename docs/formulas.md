@@ -303,7 +303,7 @@ difference-penalized P-spline of the same dimension.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `k` | from data | Total basis dimension. |
-| `knots` | from data | Number of interior knots, or explicit interior positions `[a, b, ...]` (the value knots on `bs=cr`; refused on a periodic axis). Cannot combine with `k`. |
+| `knots` | from data | Number of interior knots, or explicit interior positions `[a, b, ...]` (the value knots on `bs=cr`). Not with `k`, and not on an axis that wraps, whose size is `k`. |
 | `knot_placement` | `uniform` | `uniform` or `quantile` placement of generated interior knots. Refused with explicit `knots=[...]`, on `bs=cr` (value knots sit at data quantiles) and on a periodic axis (uniform cyclic grid). |
 | `degree` | 3 | Polynomial degree of the B-spline. |
 | `penalty_order` | 2 | Derivative order penalised (1 = slope, 2 = curvature). |
@@ -367,7 +367,7 @@ Three combinations are refused rather than silently resolved: an anchored
 endpoint already fixes the smooth's level, so it cannot also be centered
 (use `identifiability='none'`, which is what an anchored smooth defaults to);
 and `linear` needs open-knot B-spline geometry, so it is not available on a
-periodic basis (a linear trend is not periodic) or on `bs='cr'`/`'cs'`
+periodic basis (a linear trend is not periodic) or on `bs='cr'`
 (a natural cubic regression basis is indexed by values at knots, not by a
 B-spline coefficient chart).
 
@@ -537,7 +537,7 @@ on its own coefficient block. With a numeric `by=z` the cone constrains
 
 Only open 1-D B-spline `s(x)` smooths, `te()` products of them, and either
 with `by=` accept `shape=`. Periodic (`cyclic()`), cubic-regression
-(`bs='cr'`/`'cs'`) and boundary-conditioned bases, and
+(`bs='cr'`) and boundary-conditioned bases, and
 thin-plate/Duchon/Matérn/sphere smooths reject a non-`none` shape with an
 error.
 
@@ -584,11 +584,6 @@ Radial-basis surface smooth with thin-plate kernel.
 | `length_scale` | auto | Global length scale. Omitted: derived from the data once, when the basis is built. It is fixed geometry and never learned: REML already learns the smoothing penalty, and a thin-plate kernel scale is not identifiable beside it. |
 | `double_penalty` | `true` | Ridge + main penalty. |
 | `by`, `identifiability` | — | `identifiability` takes `none` or `orthogonal_to_parametric`; see [univariate smooths](#univariate-smooths). |
-
-`include_intercept` is a Matérn option and is rejected here: the thin-plate
-basis already spans its polynomial null space (the constant and linear terms),
-so an appended constant column would be exactly collinear with one already in
-the span.
 
 ### Matérn (`matern`)
 
@@ -658,9 +653,10 @@ the poles.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `method` | `sobolev` | `sobolev` or `harmonic`. |
-| `centers` / `k` | auto | Number of Wahba radial centers. For `method=harmonic`, `k` is instead resolved to the smallest `L` with `L(L+2) >= k`. |
-| `max_degree` | auto | Maximum degree `L` of the spherical harmonics; basis width is `L(L+2)`. Selects `method=harmonic`. |
-| `lmax` | none | Truncates the Sobolev kernel at this degree; `penalty_order=1` needs it. |
+| `k` | auto | Size of the basis. For `method=harmonic`, the smallest `L` with `L(L+2) >= k`. |
+| `centers` | auto | The same as `k`, for `method=sobolev` only. |
+| `max_degree` | auto | The maximum degree `L` of the spherical harmonics, instead of `k`; the basis has `L(L+2)` functions. Selects `method=harmonic`. |
+| `lmax` | none | Truncates the Sobolev kernel at this degree; `penalty_order=1` needs it. Not for `method=harmonic`. |
 | `penalty_order` | `2` | Wahba penalty order. |
 | `radians` | `false` | Treat latitude/longitude as radians instead of degrees. |
 | `double_penalty` | `true` | Add a ridge penalty alongside the curvature penalty. |
@@ -714,11 +710,10 @@ path through a distinct `bs=`:
   decouples `ρ̂` from the range (in the `exp` gauge `ρ̂` falls one-for-one with
   `ln ℓ`, so a wide range box walks the smoothing parameter into its own bound
   for no statistical reason).
-- `pca(...)` — PCA-subspace smooth.
+- `pca(..., lazy_path="scores.npy")` — a smooth on the leading principal components of
+  its variables, whose scores are read from a file `chunk_size` rows at a time.
 
-Each requires at least one variable and accepts radial-smooth options
-(`centers`/`k`, `length_scale`, plus their own keys such as `kappa=` for
-`curv`).
+`mjs` and `curv` also take `centers` or `k`.
 
 ### Tensor product (`te`, `ti`) {#periodic-cyclic-smooths}
 
@@ -744,7 +739,7 @@ takes the same options as `te(...)`.
 | `knot_placement` | cr quantile value-knots | `uniform` or `quantile` knot placement for the margins. |
 | `double_penalty` | `true` | Ridge alongside per-margin penalties. |
 | `period`, `origin`, `periodic` | — | The margins that wrap (see [Declaring a period](#declaring-a-period)). |
-| `bs` | `cr` per margin | Margin basis: `tps`, `ps`, `bs`, `cr`, `cyclic`. A scalar `bs=ps` applies to every margin; `bs=c('cyclic', 'ps')` sets them per margin. `te()` is always a tensor product — `bs=` never turns it into a different smooth. |
+| `bs` | `cr` per margin | Margin basis: `tps`, `ps`, `cr`, `cyclic`. A scalar `bs=ps` applies to every margin; `bs=c('cyclic', 'ps')` sets them per margin. `te()` is always a tensor product — `bs=` never turns it into a different smooth. |
 | `domain` | data range, per margin | One `[lower, upper]` interval (or `none`) per margin: `domain=[[0, 1], none]`. See [Fixing the spline's interval](#spline-domain). |
 | `by` | — | See [univariate smooths](#univariate-smooths). |
 | `identifiability` | `sum_tozero` (`te`), `marginal_sum_tozero` (`ti`) | `none`, `sum_tozero`, or `marginal_sum_tozero`. |
@@ -761,7 +756,7 @@ second-order — so a margin that asks for anything else is built as a B-spline
 margin instead, which does carry both as free parameters. Concretely, a margin
 leaves the cr basis when the formula sets
 
-* `bs=` to a B-spline family (`ps`, `bs`, `bspline`, `p-spline`) on that margin,
+* `bs=ps` on that margin,
 * `degree` to anything other than 3, or `penalty_order` to anything other than 2,
 * `knot_placement` explicitly (either value),
 * a period on that margin (a wrapping margin is a cyclic B-spline), or

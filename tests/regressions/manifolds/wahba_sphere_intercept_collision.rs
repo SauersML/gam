@@ -118,8 +118,7 @@ fn fit_predict_and_rmse(formula: &str) -> (Vec<f64>, f64) {
 fn wahba_sphere_with_intercept_fits_and_recovers_truth() {
     init_parallelism();
 
-    // bs="sos" is the mgcv alias for the Wahba spherical spline.
-    let (pred, rmse) = fit_predict_and_rmse("y ~ s(lat, lon, bs=\"sos\", k=40)");
+    let (pred, rmse) = fit_predict_and_rmse("y ~ s(lat, lon, bs=\"sphere\", k=40)");
     assert!(
         pred.iter().all(|v| v.is_finite()),
         "Wahba-sphere predictions must be finite after frozen-transform replay"
