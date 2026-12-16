@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
+  (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
+  searched gradient-only and reached the terminal certificate with no curvature to price the
+  residual gradient. Two reference-quality fits with 27 coordinates were refused there (gam#1561):
+  the smooth-by-factor fit with `|Pg|` 1.8e-3 against a bound of 3.6e-8, and the decision-boundary
+  fit with 1.3e-3 against 5.4e-7. The gate is deleted, so the declaration follows what the family
+  can compute, and the certificate judges those fits with their exact curvature. In local runs both
+  fits certify on the curvature-resolvability rung. Fits above 24 coordinates now pay for the exact
+  outer Hessian, which the deleted gate kept smooth-by-factor fits from paying. On four local fits
+  (27 to 69 coordinates, all refused before), a certified fit took 2.7 to 7.9 times as long as the
+  refused gradient-only search, and assembling the Hessian took 79% to 94% of its time. The cost
+  for a fit above 24 coordinates that already certified is not measured. The default standard
+  errors of such a fit can become smoothing-corrected.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does
