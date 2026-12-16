@@ -2,8 +2,8 @@
 
 - **P-IRLS runs on the CPU only; the CUDA version is deleted.** It worked on a design held as one
   dense matrix, and formula fits keep theirs as an operator or a sparse matrix, so they never
-  reached it: in 13 fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000
-  rows, none of the 441 inner solves had a dense design. Single dense products and factorizations
+  reached it: in 14 fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000
+  rows, none of the 490 inner solves had a dense design. Single dense products and factorizations
   still go to the device when that is faster. `gam_solve::gpu`, `gpu_kernels::pirls_row` and
   `gam_gpu::cuda_selected` are gone from the Rust crates.
 
