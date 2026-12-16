@@ -4,8 +4,6 @@
 
 mod adaptive_basis_resolution_3078;
 mod adaptive_growth_certificate_3331;
-mod binomial_outer_certificate_3305;
-mod bms_generated_regressor_covariance_2943;
 mod bms_latent_conditional_residual_3016;
 mod bms_learned_sigma_finite_law_3059;
 mod bms_per_smooth_summary_2997;
@@ -19,7 +17,6 @@ mod explicit_length_scale_pinned_every_family_3020;
 mod fit_data_boundary;
 mod frequency_weights_and_adaptive_tensors;
 mod learned_link_likelihood;
-mod matern_gamma_surface_3236;
 mod multinomial_contracted_jeffreys_2612;
 mod multinomial_dominated_face_2627;
 mod multinomial_lambda_selection_561;
@@ -34,7 +31,6 @@ mod null_rail_outer_certify;
 mod offset_shift;
 mod poisson_chicago_like_refinement_3425;
 mod production_row_program_policy;
-mod standard_reml_outer_search_2817;
 mod survival_summary_block_offsets_3568;
 mod warm_start_from;
 mod weibull_survival_summary_3297;

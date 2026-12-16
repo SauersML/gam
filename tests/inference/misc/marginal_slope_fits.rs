@@ -1,12 +1,12 @@
 //! Marginal-slope fits with surfaces that share curves with each other, with the intercept or
 //! with the score.
 
-use crate::common::dataset;
 use crate::common::covariance::assert_covariance;
 use crate::common::marginal_slope::{fit, settings};
+use crate::common::{dataset, saved};
 use gam::data::EncodedDataset;
 use gam::families::bms::LatentMeasureKind;
-use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam::inference::model::{ColumnKindTag, DataSchema, FittedModel, SchemaColumn};
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
 use gam::transformation_normal::TransformationNormalConfig;
@@ -176,17 +176,36 @@ fn a_score_made_of_the_components_does_not_stop_a_fit_754() {
 }
 
 /// The first score has nothing normal left without the mean that the components give it. Such
-/// a fit had no covariance (#2484), and before that it was lost (#2718). The second surface
-/// has 60 centers for four points.
+/// a fit had no covariance (#2484), and before that it was lost (#2718). Later the correction for
+/// that mean reached one of two copies of the covariance only, so the standard errors were not
+/// its own and the saved model was refused (#2943). The second surface has 60 centers for four
+/// points.
 #[test]
 fn hard_fits_have_a_covariance_2718() {
     let law = Some("conditional-location-scale".to_string());
     let (formula, settings) = model("centers=6, length_scale=1");
     let settings = FitConfig { latent_measure: law, ..settings };
-    let first = fit(&formula, &few_rows(true), &settings);
+    let first = saved(&formula, &few_rows(true), &settings);
     let measure = &first.latent_measure;
-    assert!(matches!(measure, LatentMeasureKind::GlobalEmpirical { .. }), "{measure:?}");
-    assert_covariance(&first.fit);
+    assert!(matches!(measure, Some(LatentMeasureKind::GlobalEmpirical { .. })), "{measure:?}");
+    assert!(first.latent_z_conditional_calibration.is_some(), "the score was left as it is");
+    let result = first.fit_result.as_ref().expect("a fit");
+    assert_covariance(result);
+    for (errors, covariance) in [
+        (result.beta_standard_errors(), result.beta_covariance()),
+        (result.beta_standard_errors_corrected(), result.beta_covariance_corrected()),
+    ] {
+        let errors = errors.expect("standard errors").mapv(|error| error * error);
+        let variances = covariance.expect("a covariance").diag();
+        assert_eq!(errors.len(), variances.len());
+        for (square, variance) in errors.iter().zip(variances) {
+            assert!((square - variance).abs() <= 1e-12 * variance.max(1.0), "{errors}");
+        }
+    }
+    let written = serde_json::to_vec(&first).expect("a file");
+    let read: FittedModel = serde_json::from_slice(&written).expect("a model");
+    read.validate_for_persistence().expect("a model that can be used");
+    read.validate_numeric_finiteness().expect("a model of numbers");
 
     let (formula, settings) = model("centers=60, length_scale=1");
     assert_covariance(&fit(&formula, &four_points(), &settings).fit);

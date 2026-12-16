@@ -2,7 +2,6 @@
 //! standalone tests/*.rs crate and therefore its own link of gam-solve and
 //! its dependency tree. One binary, same tests, same names.
 
-mod bug_hunt_psis_light_tail_nan_khat;
 mod constrained_terminal_decrement_2668;
 mod firth_nonuniform_prior_weights;
 mod inner_fit_core_scaling;

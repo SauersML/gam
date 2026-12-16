@@ -8,11 +8,11 @@ use crate::common::{
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
 use gam::predict::FittedModelPredictExt;
-use gam::test_support::reference::rmse;
+use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult, load_csvwith_inferred_schema};
 use gam_math::special::logistic;
-use ndarray::Array1;
+use ndarray::{Array1, ArrayView1};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Bernoulli, Distribution, Normal, Poisson, Uniform};
@@ -34,9 +34,10 @@ fn load(file: &str) -> EncodedDataset {
 }
 
 /// Training folds of small samples. In the nearly separated ones the block correction
-/// multiplied a rounding error by a huge penalty, so the criterion was noise.
+/// multiplied a rounding error by a huge penalty, so the criterion was noise. The odds of the
+/// last two are lines, so the penalty of their curvature grows without a limit (#3305).
 #[test]
-fn folds_of_small_binomial_samples_certify_3239() {
+fn small_binomial_samples_certify_3239() {
     let cancer = "y ~ s(age) + s(year) + s(nodes)";
     for (file, formula) in [
         ("binom_add4_n300_fold0", "y ~ s(x0) + s(x1) + s(x2) + s(x3)"),
@@ -45,6 +46,8 @@ fn folds_of_small_binomial_samples_certify_3239() {
         ("haberman_fold2", cancer),
         ("haberman_fold4", cancer),
         ("haberman_fold0", "y ~ s(age, k=20) + s(year, k=20) + s(nodes, k=20)"),
+        ("line_slope2_n200", "y ~ s(x)"),
+        ("line_slope2_5_n200", "y ~ s(x)"),
     ] {
         eprintln!("{file}");
         certifies(formula, &load(&format!("pygam_outer_certify/{file}.csv")), "binomial");
@@ -356,6 +359,43 @@ fn well_posed_models_take_few_steps_1082() {
         // The variance of an estimated chance is about 0.25 * 15 / 2000.
         assert!(error < 0.004, "`{formula}`: mean squared error {error}");
     }
+}
+
+/// The search with the Matern surface once refused step after step (#3236). The responses are
+/// gamma draws of shape 5.
+#[test]
+fn surfaces_of_a_gamma_mean_certify_3236() {
+    let data = load("gamma_surface_3236.csv");
+    let mean = |row: ArrayView1<f64>| (0.8 * (3.0 * row[1]).sin() + 0.5 * row[2]).exp();
+    let truth: Vec<f64> = data.values.outer_iter().map(mean).collect();
+    for (terms, least) in [("te(x, z)", 0.4), ("matern(x, z)", 0.5)] {
+        let fit = certifies(&format!("y ~ {terms}"), &data, "gamma");
+        let fitted = fit.design.design.dot(&fit.fit.beta).mapv(f64::exp);
+        let likeness = pearson(&fitted.to_vec(), &truth);
+        assert!(likeness > least, "{terms}: the correlation with the truth is {likeness}");
+    }
+}
+
+/// Each start of the search once used all of its 200 steps, and the fit was refused (#2817).
+/// The count is that of all starts together.
+#[test]
+fn fifty_thousand_rows_take_less_than_200_steps_2817() {
+    let mut rng = StdRng::seed_from_u64(2817);
+    let unit = Uniform::new(-1.0_f64, 1.0).expect("uniform");
+    let noise = Normal::new(0.0, 0.3).expect("normal");
+    let mut columns = [const { Vec::new() }; 7];
+    for _ in 0..50_000 {
+        let x: [f64; 6] = std::array::from_fn(|_| unit.sample(&mut rng));
+        let smooth = (PI * x[0]).sin() + x[1] * x[1] + 0.5 * x[2].powi(3) + (2.0 * x[3]).cos();
+        let y = smooth + (PI * x[4]).sin() * x[5] + noise.sample(&mut rng);
+        columns.iter_mut().zip(x.into_iter().chain([y])).for_each(|(column, v)| column.push(v));
+    }
+    let names = ["x1", "x2", "x3", "x4", "x5", "x6", "y"];
+    let data: Vec<(&str, &[f64])> =
+        names.into_iter().zip(&columns).map(|(name, column)| (name, &column[..])).collect();
+    let formula = "y ~ s(x1) + s(x2) + s(x3) + s(x4) + te(x5, x6)";
+    let steps = certifies(formula, &dataset(&data), "gaussian").fit.outer_iterations;
+    assert!(steps < 200, "{steps} steps");
 }
 
 /// Three levels with the same curve. At the end of the search the criterion is computed in two

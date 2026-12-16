@@ -1,6 +1,6 @@
 // Child module of `gamlss::tests` (see the `#[path]` declaration there):
 // wiggle-family FD gates, binomial location-scale expected-info and release
-// cells, NB dispersion convergence, and the zz2155 mode-geography probes.
+// cells, and NB dispersion convergence.
 // Split out of tests.rs for the source-file length budget only.
 #![cfg(test)]
 

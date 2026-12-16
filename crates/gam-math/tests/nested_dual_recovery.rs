@@ -1,169 +1,76 @@
-//! #2818 recovery of the public nested-dual contracts behind #932.
+//! A dual number whose parts are dual numbers, against the tower of all derivatives (#932).
 
 use gam_math::jet_tower::Tower4;
 use gam_math::nested_dual::{Dual2, JetField};
 
-fn smooth_program<J: JetField>(x: &J, y: &J) -> J {
-    let exponential_argument = x.mul(y).add(&x.scale(0.3));
-    let exponential = exponential_argument.value().exp();
-    let logarithm_argument = x
+/// `exp(x y + 0.3 x) + ln(1 + x² + 0.5 y² + 0.2 x y) - 0.7 (x - y)²`.
+fn function<J: JetField>(x: &J, y: &J) -> J {
+    let exponent = x.mul(y).add(&x.scale(0.3));
+    let argument = x
         .constant_like(1.0)
         .add(&x.mul(x))
         .add(&y.mul(y).scale(0.5))
         .add(&x.mul(y).scale(0.2));
-    let reciprocal = 1.0 / logarithm_argument.value();
-    let logarithm = logarithm_argument.compose_unary([
-        logarithm_argument.value().ln(),
-        reciprocal,
-        -reciprocal.powi(2),
-        2.0 * reciprocal.powi(3),
-        -6.0 * reciprocal.powi(4),
-    ]);
-    let difference = x.sub(y);
-    exponential_argument
-        .compose_unary([exponential; 5])
-        .add(&logarithm)
-        .sub(&difference.mul(&difference).scale(0.7))
+    let [value, one] = [argument.value(), 1.0 / argument.value()];
+    let logarithm =
+        [value.ln(), one, -one.powi(2), 2.0 * one.powi(3), -6.0 * one.powi(4)];
+    let gap = x.sub(y);
+    exponent
+        .compose_unary([exponent.value().exp(); 5])
+        .add(&argument.compose_unary(logarithm))
+        .sub(&gap.mul(&gap).scale(0.7))
 }
 
-fn directional_seed(value: f64, outer: f64, inner: f64) -> Dual2<Dual2<f64>> {
-    Dual2 {
-        v: Dual2 {
-            v: value,
-            g: inner,
-            h: 0.0,
-        },
-        g: Dual2::constant(outer),
-        h: Dual2::constant(0.0),
-    }
+/// A value that the outer dual moves at the rate `u` and the inner ones at the rate `v`.
+fn moving(value: f64, u: f64, v: f64) -> Dual2<Dual2<f64>> {
+    let inner = Dual2 { v: value, g: v, h: 0.0 };
+    Dual2 { v: inner, g: Dual2::constant(u), h: Dual2::constant(0.0) }
 }
 
-fn compare_channels(actual: &[f64], expected: &[f64]) -> f64 {
-    assert_eq!(actual.len(), expected.len());
-    actual.iter().zip(expected).enumerate().map(|(channel, (&got, &want))| {
-        let relative_error = (got - want).abs() / want.abs().max(1.0);
-        assert!(relative_error <= 1e-12,
-            "channel {channel}: got {got:.16e}, expected {want:.16e}, relative error {relative_error:.3e}");
-        relative_error
-    }).fold(0.0, f64::max)
+/// The derivatives along `u` and `v` in the order of the channels: none, u, v, uu, uv, vv, uuv,
+/// uvv, uuvv.
+fn along(tower: &Tower4<2>, u: [f64; 2], v: [f64; 2]) -> [f64; 9] {
+    let one = |t: [f64; 2], a: [f64; 2]| t[0] * a[0] + t[1] * a[1];
+    let two = |t: [[f64; 2]; 2], a, b| one(t.map(|t| one(t, b)), a);
+    let three = |t: [[[f64; 2]; 2]; 2], a, b, c| one(t.map(|t| two(t, b, c)), a);
+    let four = one(tower.t4.map(|t| three(t, u, v, v)), u);
+    let (g, h, t) = (tower.g, tower.h, tower.t3);
+    let [uu, uv, vv] = [two(h, u, u), two(h, u, v), two(h, v, v)];
+    [tower.v, one(g, u), one(g, v), uu, uv, vv, three(t, u, u, v), three(t, u, v, v), four]
 }
 
 #[test]
-fn nested_dual2_reproduces_tower4_channels_932() {
-    let mut maximum_error = 0.0_f64;
-    let mut fourth_order_witness = 0.0_f64;
-    for (x, y) in [(0.31, -0.42), (-0.85, 0.17), (0.05, 0.93), (1.2, -0.6)] {
-        let tower = smooth_program(&Tower4::<2>::variable(x, 0), &Tower4::<2>::variable(y, 1));
-        let nested = smooth_program(
-            &Dual2::variable(Dual2::constant(x)),
-            &Dual2::constant(Dual2::variable(y)),
-        );
-        let expected = [
-            tower.v,
-            tower.g[0],
-            tower.g[1],
-            tower.h[0][0],
-            tower.h[0][1],
-            tower.h[1][1],
-            tower.t3[0][0][1],
-            tower.t3[0][1][1],
-            tower.t4[0][0][1][1],
-        ];
-        maximum_error = maximum_error.max(compare_channels(&nested.channels(), &expected));
-        fourth_order_witness = fourth_order_witness.max(expected[8].abs());
-    }
-    assert!(
-        fourth_order_witness > 0.1,
-        "the mixed fourth derivative must be resolved"
-    );
-    eprintln!(
-        "#932 nested/tower nine channels: maximum_error={maximum_error:.6e} fourth_order_witness={fourth_order_witness:.6e}"
-    );
-}
-
-#[test]
-fn nested_dual2_directional_matches_tower4_contraction_932() {
-    let outer = [0.7, -0.3];
-    let inner = [0.4, 0.9];
-    let mut maximum_error = 0.0_f64;
-    let mut fourth_order_witness = 0.0_f64;
-    for (x, y) in [(0.31, -0.42), (-0.85, 0.17), (1.2, -0.6)] {
-        let tower = smooth_program(&Tower4::<2>::variable(x, 0), &Tower4::<2>::variable(y, 1));
-        let mut expected = [0.0; 4];
-        for a in 0..2 {
-            expected[0] += tower.g[a] * outer[a];
-            expected[1] += tower.g[a] * inner[a];
-            for b in 0..2 {
-                expected[2] += tower.h[a][b] * outer[a] * inner[b];
-                for c in 0..2 {
-                    for d in 0..2 {
-                        expected[3] +=
-                            tower.t4[a][b][c][d] * outer[a] * outer[b] * inner[c] * inner[d];
-                    }
-                }
+fn nested_duals_are_the_derivatives_along_two_directions_932() {
+    for [u, v] in [[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]], [[0.7, -0.3], [0.4, 0.9]]] {
+        for (x, y) in [(0.31, -0.42), (-0.85, 0.17), (0.05, 0.93), (1.2, -0.6)] {
+            let tower = function(&Tower4::variable(x, 0), &Tower4::variable(y, 1));
+            let expected = along(&tower, u, v);
+            let found = function(&moving(x, u[0], v[0]), &moving(y, u[1], v[1])).channels();
+            for (found, expected) in found.iter().zip(expected) {
+                let gap = (found - expected).abs();
+                assert!(gap <= 1e-12 * expected.abs().max(1.0), "at {x}, {y}: {found}, {expected}");
             }
         }
-        let channels = smooth_program(
-            &directional_seed(x, outer[0], inner[0]),
-            &directional_seed(y, outer[1], inner[1]),
-        )
-        .channels();
-        maximum_error = maximum_error.max(compare_channels(
-            &[channels[1], channels[2], channels[4], channels[8]],
-            &expected,
-        ));
-        fourth_order_witness = fourth_order_witness.max(expected[3].abs());
     }
-    assert!(
-        fourth_order_witness > 0.1,
-        "the contracted fourth derivative must be resolved"
-    );
-    eprintln!(
-        "#932 directional contractions: maximum_error={maximum_error:.6e} fourth_order_witness={fourth_order_witness:.6e}"
-    );
 }
 
+/// `1 + 2x + 3y + 2x² + 5xy + 3y² + 3.5x²y + 4xy² + 2.25x²y²` has the derivatives 1 to 9.
 #[test]
-fn nested_dual2_seed_swap_symmetry_932() {
-    let x = 0.4;
-    let y = -0.55;
-    let ab = smooth_program(
-        &directional_seed(x, 1.0, 0.0),
-        &directional_seed(y, 0.0, 1.0),
-    )
-    .channels();
-    let ba = smooth_program(
-        &directional_seed(x, 0.0, 1.0),
-        &directional_seed(y, 1.0, 0.0),
-    )
-    .channels();
-    let swapped = [
-        ba[0], ba[2], ba[1], ba[5], ba[4], ba[3], ba[7], ba[6], ba[8],
-    ];
-    compare_channels(&ab, &swapped);
-}
-
-#[test]
-fn nested_dual2_channels_follow_polynomial_derivative_order_932() {
-    // The deleted from_channels convenience wrapper is not a live contract.
-    // A polynomial with analytic derivatives 1..9 independently pins the public
-    // channel order, including the factorial factors in repeated derivatives.
+fn the_channels_are_derivatives_in_their_order_932() {
     let x = Dual2::variable(Dual2::constant(0.0));
     let y = Dual2::constant(Dual2::variable(0.0));
-    let x_squared = x.mul(&x);
-    let y_squared = y.mul(&y);
-    let polynomial = x
-        .constant_like(1.0)
-        .add(&x.scale(2.0))
-        .add(&y.scale(3.0))
-        .add(&x_squared.scale(2.0))
-        .add(&x.mul(&y).scale(5.0))
-        .add(&y_squared.scale(3.0))
-        .add(&x_squared.mul(&y).scale(3.5))
-        .add(&x.mul(&y_squared).scale(4.0))
-        .add(&x_squared.mul(&y_squared).scale(2.25));
-    assert_eq!(
-        polynomial.channels(),
-        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
-    );
+    let [xx, xy, yy] = [x.mul(&x), x.mul(&y), y.mul(&y)];
+    let terms = [
+        (2.0, x),
+        (3.0, y),
+        (2.0, xx),
+        (5.0, xy),
+        (3.0, yy),
+        (3.5, xx.mul(&y)),
+        (4.0, x.mul(&yy)),
+        (2.25, xx.mul(&yy)),
+    ];
+    let one = x.constant_like(1.0);
+    let sum = terms.iter().fold(one, |sum, (factor, term)| sum.add(&term.scale(*factor)));
+    assert_eq!(sum.channels(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
 }

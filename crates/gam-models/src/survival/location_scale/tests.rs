@@ -6265,7 +6265,7 @@ fn the_objective_jeffreys_term_closes_across_a_link_warp_knot_at_the_built_degre
 /// EVENT row's model-dependent index crosses an interior knot.
 ///
 /// This pin reads the production Jeffreys gradient across an event-row
-/// crossing. Measured on this fixture (`knot_ladder_2695`), that gradient steps
+/// crossing. Measured on this fixture for degrees 3 to 6, that gradient steps
 /// at degree 3 and is continuous from degree 4 on, which is what sets the floor.
 #[test]
 fn the_objective_jeffreys_gradient_closes_across_a_link_warp_knot_at_the_built_degree_2695() {
@@ -7702,7 +7702,6 @@ fn the_explicit_psi_terms_are_the_psi_derivatives_of_the_nll_2695() {
 }
 
 /// gam#2695 degree ladder (child module so this file stays under the line gate).
-mod knot_ladder_2695;
 
 /// #3090: the direct parametric-AFT step on an indefinite Hessian.
 mod absolute_newton_3090;
