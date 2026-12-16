@@ -294,7 +294,10 @@ v.family_name
 v.response_column
 ```
 
-Returns a `FormulaValidation` dataclass and does no fitting. It takes the
+Returns a `FormulaValidation` dataclass and does no fitting. `formula` has the
+columns that a `.` term stands for, and `n_rows` leaves out rows of weight zero.
+A formula or a table that `gamfit.fit` would refuse before it starts raises the
+same error here. It takes the
 options of `gamfit.fit` with the same meaning, except those that act outside
 the fit request: `warm_start_from`, `fisher_rao_w` and the `response_*` group.
 

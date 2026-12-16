@@ -322,8 +322,8 @@ softmax model. The Python API returns a `MultinomialModel`; scalar
 `Model.predict` details do not apply to that class.
 
 `gamfit.fit(..., family="multinomial")` dispatches to the dedicated
-multinomial formula path. `gamfit.validate_formula(...)` uses the scalar
-materialization preflight, so it is not a multinomial validator.
+multinomial formula path, and `gamfit.validate_formula(...)` checks a formula
+for it too.
 
 ### Expectile regression
 

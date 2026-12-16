@@ -38,7 +38,7 @@ pub(crate) use gam::terms::{
 pub(crate) use gam::types::ResponseFamily;
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitRequest, WorkflowError, materialize_structural,
+    FitConfig, WorkflowError,
     resolve_offset_column, resolve_weight_column,
 };
 

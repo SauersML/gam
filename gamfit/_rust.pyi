@@ -107,7 +107,7 @@ __all__ = [
     "term_blocks_for_model",
     "term_curvatures",
     "transformation_score_table",
-    "validate_formula_json",
+    "validate_formula",
     "write_saved_model_file",
     "write_survival_csv",
 ]
@@ -453,7 +453,7 @@ def term_curvatures(model: _FittedModel, rows: _EncodedTable, level: float) -> A
 
 def transformation_score_table(model: _FittedModel, rows: _EncodedTable) -> NDArray[np.float64]: ...
 
-def validate_formula_json(rows: _EncodedTable, formula: str, config_json: str | None) -> str: ...
+def validate_formula(rows: _EncodedTable, formula: str, config_json: str) -> str: ...
 
 def write_saved_model_file(path: str | os.PathLike[str], saved: bytes) -> None: ...
 

@@ -255,56 +255,6 @@ fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {
     gam::config_resolve::parse_fit_config_json(config_json)
 }
 
-fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str) {
-    match request {
-        FitRequest::Standard(standard_request) => {
-            (standard_request.family.pretty_name(), "standard")
-        }
-        FitRequest::GaussianLocationScale(_) => {
-            ("Gaussian location-scale", "gaussian location-scale")
-        }
-        FitRequest::BinomialLocationScale(_) => {
-            ("Binomial location-scale", "binomial location-scale")
-        }
-        FitRequest::SurvivalLocationScale(_) => {
-            ("Survival location-scale", "survival location-scale")
-        }
-        FitRequest::SurvivalTransformation(request) => {
-            // cause_count is Result<usize, SurvivalError>; on error fall through
-            // to the non-competing-risks branches (display-only path).
-            let cause_count = gam::families::survival::cause_count_from_event_codes(
-                request.spec.event_target.view(),
-            )
-            .unwrap_or(1);
-            if cause_count > 1 {
-                ("Cause-specific survival", "competing risks survival")
-            } else {
-                match request.spec.likelihood_mode {
-                    gam::families::survival::construction::SurvivalLikelihoodMode::Weibull => {
-                        ("Survival Weibull", "survival")
-                    }
-                    _ => ("Survival", "survival"),
-                }
-            }
-        }
-        FitRequest::BernoulliMarginalSlope(_) => {
-            ("Bernoulli marginal-slope", "bernoulli marginal-slope")
-        }
-        FitRequest::SurvivalMarginalSlope(_) => {
-            ("Survival marginal-slope", "survival marginal-slope")
-        }
-        FitRequest::LatentSurvival(_) => ("Latent survival", "latent survival"),
-        FitRequest::LatentBinary(_) => ("Latent binary", "latent binary"),
-        FitRequest::TransformationNormal(_) => {
-            ("Transformation-normal", "transformation-normal")
-        }
-        FitRequest::DispersionLocationScale(_) => (
-            "Dispersion location-scale",
-            "dispersion location-scale",
-        ),
-    }
-}
-
 fn ensure_unique_headers(headers: &[String]) -> Result<(), String> {
     if headers.is_empty() {
         return Err("table must have at least one column".to_string());

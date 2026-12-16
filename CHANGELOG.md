@@ -45,6 +45,10 @@
     attributes `error_category`, `causes` and `fields` are gone; what `fields` held is in plain
     attributes. `explain_error` is gone, since the messages say more than it did. A check in the
     Python layer raises the same classes.
+  - Fixed: `validate_formula` refused the `.` term and `family="multinomial"` or described
+    another model than the fit's for them and for `family="expectile"`, counted rows of weight
+    zero, and called every refusal an error in the formula. It builds the request of the fit
+    now and raises the fit's errors. `n_columns` is gone: it was `len(columns)`.
   - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
     conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
     error in the formula.

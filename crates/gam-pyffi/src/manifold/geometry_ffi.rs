@@ -38,7 +38,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     crate::saved_model::register(module)?;
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
-    module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
+    module.add_function(wrap_pyfunction!(validate_formula, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;
     module.add_function(wrap_pyfunction!(latent_conditional_residual_table, module)?)?;
@@ -115,40 +115,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     Ok(())
-}
-
-fn validate_formula_dataset_json_impl(
-    dataset: &EncodedDataset,
-    formula: String,
-    config_json: Option<&str>,
-) -> Result<String, String> {
-    let mut fit_config = parse_fit_config(config_json)?;
-    let transformed;
-    let mut dataset = dataset;
-    if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
-        (transformed, fit_config) =
-            gam::inference::ctn::structural_inputs(&formula, dataset, &fit_config)?;
-        dataset = &transformed;
-    }
-    // Structural-only: validate must NOT fit. The survival baseline-θ resolution
-    // (a real BFGS-over-`fit_model` inner fit for location-scale / latent modes)
-    // is skipped, so a non-converging baseline fit can no longer surface as a
-    // validation error. Metadata (family / model_class / schema) is
-    // unchanged by the baseline-θ optimization, so the payload is identical.
-    let materialized = materialize_structural(&formula, dataset, &fit_config)?;
-    let (family_name, model_class) = request_metadata(&materialized.request);
-    let response_column = response_column_name(&formula);
-    let payload = ValidationPayload {
-        formula,
-        family_name: family_name.to_string(),
-        model_class: model_class.to_string(),
-        response_column,
-        columns: dataset.headers.clone(),
-        n_rows: dataset.values.nrows(),
-        n_columns: dataset.values.ncols(),
-    };
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("failed to serialize validation payload: {err}"))
 }
 
 fn predict_encoded_table_impl(

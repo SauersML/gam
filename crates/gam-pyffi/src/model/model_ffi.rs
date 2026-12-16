@@ -88,17 +88,6 @@ struct PredictionPayload {
     point_covariance_note: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ValidationPayload {
-    formula: String,
-    family_name: String,
-    model_class: String,
-    response_column: Option<String>,
-    columns: Vec<String>,
-    n_rows: usize,
-    n_columns: usize,
-}
-
 #[pyfunction]
 fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let info = PyDict::new(py);
@@ -523,17 +512,24 @@ fn is_multinomial_family_name(family: &str) -> bool {
     gam::families::fit_orchestration::is_multinomial_family_name(family)
 }
 
+/// See `gamfit.validate_formula`.
 #[pyfunction]
-fn validate_formula_json(
+fn validate_formula(
     py: Python<'_>,
     rows: PyRef<'_, PyEncodedTable>,
-    formula: String,
-    config_json: Option<String>,
+    formula: &str,
+    config_json: &str,
 ) -> PyResult<String> {
+    let config = parse_fit_config(Some(config_json))
+        .map_err(|reason| workflow_error_to_pyerr(reason.into()))?;
     let dataset = &rows.dataset;
-    detach_py_result(py, "validate_formula_json", move || {
-        validate_formula_dataset_json_impl(dataset, formula, config_json.as_deref())
-    })
+    let validation = detach_typed_py_result(
+        py,
+        "validate_formula",
+        move || gam::inference::formula_validation::validate_formula(formula, dataset, &config),
+        workflow_error_to_pyerr,
+    )?;
+    serde_json::to_string(&validation).map_err(|error| py_value_error(error.to_string()))
 }
 
 #[pyfunction(signature = (model, rows, interval, covariance_mode=None, observation_interval=false, time_grid=None))]

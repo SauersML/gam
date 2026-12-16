@@ -549,17 +549,17 @@ def validate_formula(
     """Check a formula against a dataset without fitting.
 
     Takes the request options of :func:`fit` with the same meaning, and builds
-    the same request, so what validates here is what :func:`fit` is asked to
-    fit. The arguments of :func:`fit` that act outside its request are not
-    accepted: ``warm_start_from``, ``fisher_rao_w`` and the ``response_*``
-    group.
+    the same request and its designs. What it refuses, :func:`fit` refuses with
+    the same error. The arguments of :func:`fit` that act outside its request
+    are not accepted: ``warm_start_from``, ``fisher_rao_w`` and the
+    ``response_*`` group.
 
     Returns
     -------
     FormulaValidation
-        The model the formula describes and the shape of its data.
+        The model the formula describes and the data it would be fitted to.
     """
     payload = fit_request(options, caller="validate_formula")
     rows, _ = fit_table(data, formula, payload)
-    raw = rust_module().validate_formula_json(rows, formula, json.dumps(payload))
+    raw = rust_module().validate_formula(rows, formula, json.dumps(payload))
     return FormulaValidation(**json.loads(raw))
