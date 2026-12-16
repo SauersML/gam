@@ -53,30 +53,37 @@ fn left_truncated_cohorts_fit_when_the_seed_smoothing_has_no_criterion_value() {
 }
 
 /// Every third event has cause 2. The likelihood is a sum over the causes, each with the other
-/// one censored, so the joint fit has the slopes of the two single-cause fits.
+/// one censored, so the joint fit exists where the single-cause fits do and has their slopes. They
+/// are not equal to the last digit, because the joint criterion also prices the mass of the
+/// monotone cone and so chooses slightly other strengths. The difference has to stay well inside
+/// the slope's sampling error.
 #[test]
 fn left_truncated_competing_risks_fit_like_their_causes_alone() {
-    let slopes = |data: &EncodedDataset| {
+    let fit = |data: &EncodedDataset| {
         match fit_from_formula("Surv(entry, exit, event) ~ x", data, &FitConfig::default()) {
-            Ok(FitResult::SurvivalTransformation(fit)) => fit
-                .fit
-                .blocks
-                .iter()
-                .map(|block| *block.beta.last().expect("a slope"))
-                .collect::<Vec<f64>>(),
+            Ok(FitResult::SurvivalTransformation(fit)) => fit.fit,
             Ok(_) => panic!("expected a survival transformation fit"),
             Err(error) => panic!("{error}"),
         }
     };
     for (seed, shape) in [(5, 0.7), (3, 1.0), (1, 1.5), (2, 3.0)] {
-        let joint = slopes(&cohort(seed, shape, |k| if k % 3 == 0 { 2 } else { 1 }));
-        let first = slopes(&cohort(seed, shape, |k| u8::from(k % 3 != 0)));
-        let second = slopes(&cohort(seed, shape, |k| u8::from(k % 3 == 0)));
-        let alone = [first[first.len() - 1], second[second.len() - 1]];
-        eprintln!("seed {seed}, shape {shape}: joint {joint:?}, alone {alone:?}");
-        assert_eq!(joint.len(), 2);
-        for (joint, alone) in joint.iter().zip(alone) {
-            assert!((joint - alone).abs() < 0.02, "seed {seed}, shape {shape}: {joint} {alone}");
+        let joint = fit(&cohort(seed, shape, |k| if k % 3 == 0 { 2 } else { 1 }));
+        let alone = [
+            fit(&cohort(seed, shape, |k| u8::from(k % 3 != 0))),
+            fit(&cohort(seed, shape, |k| u8::from(k % 3 == 0))),
+        ];
+        assert_eq!(joint.blocks.len(), 2);
+        for (cause, (together, single)) in joint.blocks.iter().zip(&alone).enumerate() {
+            let errors = single.beta_standard_errors().expect("standard errors");
+            let error = *errors.last().expect("a slope");
+            let slope = *together.beta.last().expect("a slope");
+            let reference = *single.blocks[0].beta.last().expect("a slope");
+            let told = format!(
+                "seed {seed}, shape {shape}, cause {}: {slope} together, {reference} alone, standard error {error}",
+                cause + 1
+            );
+            eprintln!("{told}");
+            assert!((slope - reference).abs() < 0.5 * error, "{told}");
         }
     }
 }
