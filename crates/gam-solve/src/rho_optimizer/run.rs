@@ -1476,6 +1476,8 @@ pub enum OuterResultOrigin {
     BfgsCostStallExit,
     /// The parameter space is empty; there was nothing to optimize.
     EmptyParameterSpace,
+    /// A caller-supplied point audited without running any optimizer.
+    StationaryPointAudit,
 }
 
 /// Result of a completed outer optimization.
@@ -1815,6 +1817,96 @@ mod certified_outer_result_tests;
 mod multistart;
 pub use multistart::MultistartOutcome;
 pub use multistart::probe_face_for_a_lower_basin;
+
+/// Typed refusal from [`audit_stationary_point`]. The rejected point and every
+/// analytic certificate field measured before refusal remain available to the
+/// caller; `source` records why those measurements did not certify.
+#[derive(Debug)]
+pub struct OuterStationaryPointRejection {
+    pub result: OuterResult,
+    pub source: EstimationError,
+}
+
+impl std::fmt::Display for OuterStationaryPointRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for OuterStationaryPointRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Apply the shared analytic outer-optimality authority to one caller-supplied
+/// point without running an optimizer or taking a step.
+///
+/// The objective controls whether evaluating that point mutates its profiled
+/// state. Callers auditing an already-installed inner state must put their
+/// objective in a frozen evaluation mode before calling this function.
+/// `iterations == 0` in the returned result is structural: no optimization loop
+/// exists on this path.
+///
+/// `n_obs` and `p_coefficients` are the problem size the criterion is summed
+/// over, exactly as [`OuterProblem::with_problem_size`] declares them for a
+/// search: the point is judged against the same statistical resolution
+/// `τ_stat = 1/(2n)` a search of that criterion would stop at.
+pub fn audit_stationary_point(
+    obj: &mut dyn OuterObjective,
+    rho: Array1<f64>,
+    n_obs: usize,
+    p_coefficients: usize,
+    context: &str,
+) -> Result<OuterResult, OuterStationaryPointRejection> {
+    let config = OuterConfig {
+        problem_size: OuterProblemSize {
+            n_obs: Some(n_obs),
+            p_coefficients: Some(p_coefficients),
+            information_count: None,
+        },
+        ..OuterConfig::default()
+    };
+    audit_stationary_point_in(obj, config, rho, context)
+}
+
+/// [`audit_stationary_point`] under a caller's configuration. The point is judged
+/// against the domain [`OuterProblem::run`] would search from that configuration:
+/// the objective's declared faces within the configured model domain.
+pub(crate) fn audit_stationary_point_in(
+    obj: &mut dyn OuterObjective,
+    mut config: OuterConfig,
+    rho: Array1<f64>,
+    context: &str,
+) -> Result<OuterResult, OuterStationaryPointRejection> {
+    let capability = obj.capability();
+    let selected_plan = plan(&capability);
+    // There is intentionally no independent value-only probe. The analytic
+    // sample is the authority being audited, and infinity records that no
+    // optimizer-produced terminal value exists to compare against it.
+    let mut result = OuterResult::new(rho, f64::INFINITY, 0, false, selected_plan);
+    result.origin = OuterResultOrigin::StationaryPointAudit;
+    let installed = obj
+        .outer_domain_lower_bound()
+        .and_then(|lower| obj.outer_domain_upper_bound().map(|upper| (lower, upper)))
+        .and_then(|(lower, upper)| {
+            if lower.is_some() || upper.is_some() {
+                install_objective_domain(&mut config, capability.n_params, lower, upper)
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(source) = installed {
+        return Err(OuterStationaryPointRejection { result, source });
+    }
+    match certify_outer_optimality(obj, &config, context, &mut result) {
+        Ok(certificate) => {
+            result.criterion_certificate = Some(certificate);
+            Ok(result)
+        }
+        Err(source) => Err(OuterStationaryPointRejection { result, source }),
+    }
+}
 
 // ─── First-order optimality certificate (#934) ────────────────────────
 //
@@ -6984,65 +7076,3 @@ mod canonical_checkpoint_order_tests;
 #[cfg(test)]
 #[path = "native_coordinate_order_tests.rs"]
 mod native_coordinate_order_tests;
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    /// A refused point with what the certificate measured there, and why it refused.
-    #[derive(Debug)]
-    pub(crate) struct RefusedPoint {
-        pub(crate) result: OuterResult,
-        pub(crate) source: EstimationError,
-    }
-
-    impl std::fmt::Display for RefusedPoint {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            self.source.fmt(f)
-        }
-    }
-
-    /// Judge `rho` as a search of a criterion over `n_obs` rows would, without a search.
-    pub(crate) fn audit_stationary_point(
-        obj: &mut dyn OuterObjective,
-        rho: Array1<f64>,
-        n_obs: usize,
-        p_coefficients: usize,
-        context: &str,
-    ) -> Result<OuterResult, RefusedPoint> {
-        let config = OuterConfig {
-            problem_size: OuterProblemSize {
-                n_obs: Some(n_obs),
-                p_coefficients: Some(p_coefficients),
-                information_count: None,
-            },
-            ..OuterConfig::default()
-        };
-        audit_stationary_point_in(obj, config, rho, context)
-    }
-
-    /// The same under a caller's configuration, in the domain a search from it would have:
-    /// the objective's declared faces within the configured model domain.
-    pub(crate) fn audit_stationary_point_in(
-        obj: &mut dyn OuterObjective,
-        mut config: OuterConfig,
-        rho: Array1<f64>,
-        context: &str,
-    ) -> Result<OuterResult, RefusedPoint> {
-        let capability = obj.capability();
-        let mut result = OuterResult::new(rho, f64::INFINITY, 0, false, plan(&capability));
-        let lower = obj.outer_domain_lower_bound().expect("a lower domain bound");
-        let upper = obj.outer_domain_upper_bound().expect("an upper domain bound");
-        if lower.is_some() || upper.is_some() {
-            install_objective_domain(&mut config, capability.n_params, lower, upper)
-                .expect("the objective's faces fit the model domain");
-        }
-        match certify_outer_optimality(obj, &config, context, &mut result) {
-            Ok(certificate) => {
-                result.criterion_certificate = Some(certificate);
-                Ok(result)
-            }
-            Err(source) => Err(RefusedPoint { result, source }),
-        }
-    }
-}

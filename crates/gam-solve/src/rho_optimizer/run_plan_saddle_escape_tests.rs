@@ -4,7 +4,6 @@
 // the parent via `use super::*`; the split is purely physical.
 
 use super::*;
-use crate::rho_optimizer::run::test_support::audit_stationary_point;
 use ndarray::array;
 
 // ─── #2334 terminal-coefficient-mode reset for cap-less mode owners ──
