@@ -1,12 +1,12 @@
-//! Variance-component score test for one smooth term.
+//! Variance-component test for one smooth term, from its score.
 //!
 //! A penalized smooth `f_j(x) = X_j·β_j` is the random effect
-//! `β_j ~ N(0, τ·S_j⁻)`, and "no effect" is the boundary null `τ = 0`. The
-//! score for `τ` at `τ = 0` is a quadratic form in the term's score vector
-//! (Lin 1997; Zhang & Lin 2003), with `K` the fixed covariance direction below,
+//! `β_j ~ N(0, φτ·K)` with `K` the fixed covariance direction below, and "no
+//! effect" is the boundary null `τ = 0`. The data enter through the term's score
+//! vector
 //!
 //! ```text
-//! s = X_jᵀ W (z − X_o β̃_o),        Q = sᵀ K s / φ̂,
+//! s = X_jᵀ W (z − X_o β̃_o),
 //! ```
 //!
 //! where `o` is every other coefficient and `z` the working response.
@@ -31,14 +31,16 @@
 //! s = b_j − Aᵀ b_o,        C = Var(s)/φ = G_jj − G_jo A,
 //! ```
 //!
-//! and under the null `Q` is exactly `Σ w_i χ²₁` with `w = eig(K^½ C K^½)` for a
-//! Gaussian response.
+//! and in the eigenbasis of `K^½ C K^½ = V·diag(κ)·Vᵀ` the whitened score
+//! `u = κ^(−½) Vᵀ K^½ s` is `N(0, φI)` under the null, exactly for a Gaussian
+//! response, and `N(0, φ(I + τ·diag(κ)))` under the alternative. The p-value is
+//! the integrated likelihood-ratio test of those two laws
+//! ([`super::variance_component_lr`]).
 //!
-//! When `φ` is estimated, `φ̂ = D′/ν` is read off the residual of the full model
-//! fit unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual
-//! is `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
-//! independent, `D′/φ ~ χ²_ν`, and the tail is the signed weighted chi-square
-//! `P(Σ w_i χ²₁ − (q/ν)·χ²_ν > 0)`. The penalized fit's residual has neither
+//! When `φ` is estimated, it is judged by the residual of the full model fit
+//! unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual is
+//! `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
+//! independent and `D′/φ ~ χ²_ν`. The penalized fit's residual has neither
 //! property and makes the test anti-conservative (gam#3832).
 //!
 //! `D′` needs no rows. The unpenalized fit is one Newton step from `β̂` in the
@@ -52,11 +54,11 @@
 //! and not `u_i²/W_H,i` in the observed curvature of `G`: for a Gamma log link
 //! `W_H = y/μ`, so `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)` overstates `φ̂`.
 //!
-//! Why a score test rather than a Wald test on `β̂_j`: under the null the term's
-//! own `λ_j` goes to its boundary in a large share of samples, which puts an
-//! atom at `p ≈ 1` in the Wald statistic's law and no fixed reference fits. The
-//! score test looks at no smoothing parameter of a smooth, so its law holds
-//! across the whole unit interval.
+//! Why not a Wald test on `β̂_j`: under the null the term's own `λ_j` goes to its
+//! boundary in a large share of samples, which puts an atom at `p ≈ 1` in the
+//! Wald statistic's law and no fixed reference fits. This test looks at no
+//! smoothing parameter of a smooth, so its law holds across the whole unit
+//! interval.
 //!
 //! `K` is the covariance direction of the linear variance-component model
 //! `β_j = Σ_l β_l`, one independent component `β_l ~ N(0, φ·τ_l·K_l)` per
@@ -113,13 +115,13 @@
 //! it carries no score and is left out of `K`.
 
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_math::probability::{WeightedChiSquareTerm, signed_weighted_chi_square_sf};
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 use crate::inference::random_effect_test::equilibrated_pseudo_inverse;
 use crate::inference::smooth_test::SmoothTestResult;
+use crate::inference::variance_component_lr::{Dispersion, variance_component_p_value};
 
 /// Inputs to [`smooth_score_test`]. `beta`, `penalized_hessian` (`H = G + S(λ)`)
 /// and `weighted_gram` (`G = XᵀWX`) are the full fit in one coefficient layout;
@@ -215,11 +217,10 @@ pub enum SmoothScoreTestRefusal {
 
 /// The variance-component score test of one smooth term; see the module docs.
 ///
-/// The returned `statistic` is `Q` rescaled so that its null mean equals the
-/// reported `ref_df = (Σw)²/Σw²`, the two-moment effective degrees of freedom
-/// of the null law. The rescaling is a unit choice for display and does not
-/// change the p-value, which is the exact tail of `Σ w_i χ²₁` (over `χ²_ν/ν`
-/// when the scale is estimated).
+/// The returned `statistic` is `|u|²/φ̂`, the squared length of the whitened
+/// score, whose null mean is the reported `ref_df`, its number of coordinates.
+/// The p-value also uses where that length lies: the same length counts for more
+/// along the directions the penalties leave cheap.
 pub fn smooth_score_test(
     input: SmoothScoreTestInput<'_>,
 ) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
@@ -370,47 +371,33 @@ pub fn smooth_score_test_at_working_score(
         column.mapv_inplace(|v| v * kernel_evals[i].sqrt());
     }
 
-    // The dispersion `Q` is on, and the `χ²_ν` it carries when estimated.
-    let (dispersion, residual_df) = match input.scale {
-        ScoreTestScale::Known { covariance_scale } => (covariance_scale, None),
+    let (dispersion, law) = match input.scale {
+        ScoreTestScale::Known { covariance_scale } => (covariance_scale, Dispersion::Known),
         ScoreTestScale::Estimated { residual } => {
             let residual = residual.ok_or(SmoothScoreTestRefusal::ResidualDfUnavailable)?;
             let (deviance, df) = unpenalized_residual(&b, g, input.beta, residual)?;
-            (deviance / df, Some(df))
+            (deviance / df, Dispersion::Estimated { df })
         }
     };
-    let whitened_score = root.t().dot(&score);
-    let q = whitened_score.dot(&whitened_score) / dispersion;
-    let whitened_cov = symmetrized(&root.t().dot(&score_cov.dot(&root)));
-    let (weights, _) = whitened_cov
+    let (kappa, axes) = symmetrized(&root.t().dot(&score_cov.dot(&root)))
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
-    let weight_tolerance = crate::basis::spectral_tolerance(&weights);
-    let weights: Vec<f64> = weights.iter().copied().filter(|&w| w > weight_tolerance).collect();
-    if weights.is_empty() {
+    let kappa_tolerance = crate::basis::spectral_tolerance(&kappa);
+    let along = axes.t().dot(&root.t().dot(&score));
+    let (kappa, squares): (Vec<f64>, Vec<f64>) = kappa
+        .iter()
+        .zip(&along)
+        .filter(|(k, _)| **k > kappa_tolerance)
+        .map(|(k, v)| (*k, v * v / (k * dispersion)))
+        .unzip();
+    if kappa.is_empty() {
         return Err(SmoothScoreTestRefusal::NotIdentified);
     }
-    let total: f64 = weights.iter().sum();
-    let total_sq: f64 = weights.iter().map(|w| w * w).sum();
-    let ref_df = total * total / total_sq;
-    let unit = ref_df / total;
-    let statistic = q * unit;
-
-    let mut terms: Vec<WeightedChiSquareTerm> = weights
-        .iter()
-        .map(|&w| WeightedChiSquareTerm { weight: w * unit, degrees_of_freedom: 1.0 })
-        .collect();
-    let tail = match residual_df {
-        None => signed_weighted_chi_square_sf(&terms, statistic),
-        Some(df) => {
-            terms.push(WeightedChiSquareTerm { weight: -statistic / df, degrees_of_freedom: df });
-            signed_weighted_chi_square_sf(&terms, 0.0)
-        }
-    };
-    if !tail.probability.is_finite() {
+    let p_value = variance_component_p_value(&kappa, &squares, law);
+    if !p_value.is_finite() {
         return Err(SmoothScoreTestRefusal::InconsistentFit);
     }
-    Ok(SmoothTestResult { statistic, ref_df, p_value: tail.probability.clamp(0.0, 1.0) })
+    Ok(SmoothTestResult { statistic: squares.iter().sum(), ref_df: kappa.len() as f64, p_value })
 }
 
 /// The full model's unpenalized residual `D′` and its degrees of freedom

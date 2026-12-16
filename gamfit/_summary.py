@@ -302,16 +302,13 @@ class Summary:
         smooth / random-effect term with keys ``name``, ``edf``, ``ref_df``,
         ``lambdas`` (the term's smoothing parameters) and — for penalized
         smooths — ``chi_sq`` and ``p_value`` from the
-        variance-component score test of ``f = 0`` (Lin 1997; Zhang & Lin 2003).
-        The score fits the other terms only and weights the term's directions by
-        its fixed structural penalties, one variance component per penalty on
-        its own null scale, so it never reads the term's own fitted
-        smoothing parameter, and its reference law (a weighted
-        :math:`\\chi^2_1` sum, over :math:`\\chi^2_\\nu/\\nu` when the scale is
-        estimated, with the scale taken from the residual of the full model fit
-        unpenalized on :math:`\\nu = n^+ - \\mathrm{rank}(X^\\top W X)`) is
-        the null law at the fitted smoothing parameters of the other terms;
-        ``chi_sq`` is scaled so its null mean is ``ref_df``.
+        variance-component test of ``f = 0``: the likelihood ratio of the term's
+        score with and without the effect, averaged over the size of the effect.
+        The other terms are projected out, and the term's own fitted smoothing
+        parameter is never read, so the p-value is an exact null tail for a
+        Gaussian response. ``chi_sq`` is the squared length of the whitened score
+        and ``ref_df`` its number of coordinates, which is its null mean; the
+        p-value also uses the direction of the score.
         Random-effect blocks carry the score test of their variance component
         against its exact boundary null law, or a ``"random_effect_*"``
         reason when it could not be scored. A smooth with no valid
@@ -588,7 +585,7 @@ class Summary:
 
         This is the canonical mgcv ``summary.gam`` per-smooth significance
         table: columns ``name``, ``edf``, ``ref_df``, ``chi_sq`` (the
-        variance-component score statistic, scaled so its null mean is
+        squared length of the whitened score, whose null mean is
         ``ref_df``), ``p_value``, ``lambdas``. A row with no valid p-value has
         no ``chi_sq`` or ``p_value`` and adds a ``p_value_unavailable`` column
         naming the reason, and a multi-predictor model adds a ``predictor``

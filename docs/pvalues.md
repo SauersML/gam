@@ -16,7 +16,7 @@ miscalibrated.
 
 | where | tests | statistic | reference distribution |
 |---|---|---|---|
-| `model.summary().smooth_terms[i]["p_value"]`, penalized smooth | the smooth is identically zero | variance-component score statistic `chi_sq` (Lin 1997; Zhang & Lin 2003) | its exact null law `Σ w_i χ²₁` when the scale is known (binomial, Poisson, negative binomial); `P(Σ w_i χ²₁ − (q/ρ)·χ²_ρ > 0)` when the fit estimates it (Gaussian, Gamma) |
+| `model.summary().smooth_terms[i]["p_value"]`, penalized smooth | the smooth is identically zero | likelihood ratio of the variance component, averaged over its size, computed from the term's score | its exact null law, with the unpenalized residual `χ²_ν` when the fit estimates the scale (Gaussian, Gamma) |
 | `model.summary().smooth_terms[i]["p_value"]`, random effect `group(g)` | the variance component is zero | variance-component score statistic `‖X̃_Rᵀv‖²` (Lin 1997) | its exact spectral law `Σ μ_j χ²₁` (Wood 2013), against the residual `χ²_ν` when the scale is estimated |
 | `model.summary().parametric_terms[i]["p_value"]`, unpenalized coefficient | the coefficient is zero | Wald ratio `estimate / std_error` | `t` on the residual degrees of freedom when the fit estimates the scale, `N(0, 1)` when it is known |
 | `model.summary().parametric_terms[i]["p_value"]`, ridged linear term (the default) | the slope is zero | variance-component score statistic of the slope's ridge, reported as its signed square root | `χ²₁` (known scale) or `F_{1, ν}` on the unpenalized residual (estimated scale); for a Gaussian fit it is exactly the partial `t` of the unpenalized slope |
@@ -29,24 +29,29 @@ variance-component score test, or a typed reason why that test is unavailable.
 It has no single-coefficient `parametric_terms` row and no
 `smooth_significance` row.
 
-### The score tests in `summary()`
+### The variance-component tests in `summary()`
 
 `summary()` needs only the saved model, so its p-value is the one available
 everywhere. A penalized smooth `f_j = X_j β_j` is the random effect
-`β_j ~ N(0, τ·S_j⁻)`, and "no effect" is the boundary null `τ = 0`. The score
-for `τ` there is a quadratic form in the term's score vector:
+`β_j ~ N(0, φτ·K)`, and "no effect" is the boundary null `τ = 0`. The data enter
+through the term's score vector:
 
 ```text
-s = b_j − G_jo G_oo⁻ b_o,        b = Hβ̂,        Q = sᵀ K s / φ̂,
+s = b_j − G_jo G_oo⁻ b_o,        b = Hβ̂,
 ```
 
-with `G = XᵀWX`, `H = G + S(λ)`, `o` every other coefficient and
-`K = Σ_l K_l / t_l` the term's structural penalties, each on its own null
-scale. Under the null `Q` has exactly the law `Σ w_i χ²₁` with
-`w = eig(K^½ C K^½)`, `C` the covariance of `s`. When the scale is
-estimated, the tail is the signed weighted chi-square
-`P(Σ w_i χ²₁ − (q/ρ)·χ²_ρ > 0)`. The reported `chi_sq` is scaled so that its
-null mean is `ref_df = (Σw)² / Σw²`.
+with `G = XᵀWX`, `H = G + S(λ)`, `o` every other coefficient and `K` built from
+the term's structural penalties, each on its own null scale. Whitened, the score
+is `u ~ N(0, φI)` under the null and `u ~ N(0, φ(I + τ·diag(κ)))` otherwise. The
+test statistic is the likelihood ratio of these two laws averaged over `τ`, with
+the average shrinkage `1/(1 + τκ̄)` uniform on `(0, 1)`. The p-value is its exact
+null tail, computed by a fixed, seeded importance sample whose relative standard
+error is about 2.5% for ten coefficients at every size of p-value. When the scale
+is estimated, `u` is judged against the residual of the unpenalized fit.
+
+The reported `chi_sq` is `|u|²/φ̂`, whose null mean is `ref_df`, the number of
+coefficients the test can see. The p-value also uses where that length lies: a
+trend or a smooth curve needs less of it than a rough one.
 
 The other terms are projected out unpenalized, so neither their true curves
 nor their fitted smoothing parameters can move `s`, however strongly the
@@ -56,8 +61,8 @@ is constant within groups is judged against the variation between groups.
 
 A Wald statistic on `β̂_j` is a function of the term's own fitted smoothing
 parameter, which under the null runs to its boundary in a large share of
-replicates and leaves an atom of p-values at 1. The score test never reads
-`λ_j`, and `K` is fixed by the basis.
+replicates and leaves an atom of p-values at 1. This test never reads `λ_j`, and
+`K` is fixed by the basis.
 
 A random effect `group(g)` carries the score test of its variance component
 `σ²_b = 0` (Lin 1997): `T = ‖u‖²`, `u = X̃_Rᵀ v`, with `v` the working

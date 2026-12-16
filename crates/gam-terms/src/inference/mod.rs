@@ -14,4 +14,5 @@ pub mod lawley;
 pub mod random_effect_test;
 pub mod smooth_score_test;
 pub mod smooth_test;
+mod variance_component_lr;
 pub mod structure_evidence;
