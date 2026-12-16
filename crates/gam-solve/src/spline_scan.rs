@@ -195,12 +195,12 @@ impl Ball {
             lo: if denominator.hi == 1.0 {
                 1.0
             } else {
-                next_down_ball(1.0 / denominator.hi)
+                f64::next_down(1.0 / denominator.hi)
             },
             hi: if denominator.lo == 1.0 {
                 1.0
             } else {
-                next_up_ball(1.0 / denominator.lo)
+                f64::next_up(1.0 / denominator.lo)
             },
         };
         self.mul(reciprocal)
@@ -242,12 +242,12 @@ impl Ball {
             } else if lo_abs == 1.0 {
                 1.0
             } else {
-                next_down_ball(lo_abs * lo_abs)
+                f64::next_down(lo_abs * lo_abs)
             },
             hi: if hi_abs == 0.0 || hi_abs == 1.0 {
                 hi_abs
             } else {
-                next_up_ball(hi_abs * hi_abs)
+                f64::next_up(hi_abs * hi_abs)
             },
         }
     }
@@ -268,7 +268,7 @@ impl Ball {
         // exact distance is subnormal and the rounded subtraction is zero.
         // Every Ball primitive already preserves exact structural zero or
         // moves each inexact endpoint by one representable value.
-        next_up_ball(
+        f64::next_up(
             (self.value - self.lo)
                 .abs()
                 .max((self.hi - self.value).abs()),
@@ -487,30 +487,6 @@ fn require_positive_innovation(
     } else {
         Ok(())
     }
-}
-
-#[inline]
-fn next_down_ball(value: f64) -> f64 {
-    if value.is_nan() || value == f64::NEG_INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return -f64::from_bits(1);
-    }
-    let bits = value.to_bits();
-    f64::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
-}
-
-#[inline]
-fn next_up_ball(value: f64) -> f64 {
-    if value.is_nan() || value == f64::INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return f64::from_bits(1);
-    }
-    let bits = value.to_bits();
-    f64::from_bits(if value > 0.0 { bits + 1 } else { bits - 1 })
 }
 
 #[inline]
@@ -1070,8 +1046,8 @@ fn ball_sqrt(value: Ball) -> Option<Ball> {
     }
     Some(Ball {
         value: value.value.max(0.0).sqrt(),
-        lo: next_down_ball(value.lo.sqrt()).max(0.0),
-        hi: next_up_ball(value.hi.sqrt()),
+        lo: f64::next_down(value.lo.sqrt()).max(0.0),
+        hi: f64::next_up(value.hi.sqrt()),
     })
 }
 
@@ -1190,7 +1166,7 @@ fn ball_retriangularize(
             }
             let cosine = a / radius;
             let sine = b / radius;
-            gram_scale = next_up_ball(gram_scale * (cosine * cosine + sine * sine));
+            gram_scale = f64::next_up(gram_scale * (cosine * cosine + sine * sine));
             for row in prearray.iter_mut().take(order) {
                 let x = row[i];
                 let y = row[k];
@@ -1209,7 +1185,7 @@ fn ball_retriangularize(
     for row in prearray.iter().take(order) {
         for entry in row.iter().take(columns).skip(order) {
             let magnitude = entry.lo.abs().max(entry.hi.abs());
-            trailing = next_up_ball(trailing + next_up_ball(magnitude * magnitude));
+            trailing = f64::next_up(trailing + f64::next_up(magnitude * magnitude));
         }
     }
     (factor, trailing, gram_scale)
@@ -2023,7 +1999,7 @@ const ZONOTOPE_GENERATOR_CAP: usize = 240;
 fn ball_radius_about_value(ball: Ball) -> f64 {
     let above = ball.hi - ball.value;
     let below = ball.value - ball.lo;
-    next_up_ball(above.max(below).max(0.0))
+    f64::next_up(above.max(below).max(0.0))
 }
 
 /// A linear recursion's state as a ZONOTOPE — a centre plus a list of error
@@ -2117,13 +2093,13 @@ impl<const N: usize> Zonotope<N> {
     fn coordinate(&self, index: usize) -> Ball {
         let mut radius = self.shared_q[index].abs();
         for generator in &self.generators {
-            radius = next_up_ball(radius + generator[index].abs());
+            radius = f64::next_up(radius + generator[index].abs());
         }
         let value = self.center[index];
         Ball {
             value,
-            lo: next_down_ball(value - radius),
-            hi: next_up_ball(value + radius),
+            lo: f64::next_down(value - radius),
+            hi: f64::next_up(value + radius),
         }
     }
 
@@ -2163,7 +2139,7 @@ impl<const N: usize> Zonotope<N> {
         for generator in &self.generators {
             for j in 0..dim {
                 generator_column_sum[j] =
-                    next_up_ball(generator_column_sum[j] + generator[j].abs());
+                    f64::next_up(generator_column_sum[j] + generator[j].abs());
             }
         }
 
@@ -2181,12 +2157,12 @@ impl<const N: usize> Zonotope<N> {
                 let coefficient = map[i][j].value;
                 center += coefficient * self.center[j];
                 shared_q += coefficient * self.shared_q[j];
-                magnitude = next_up_ball(
+                magnitude = f64::next_up(
                     magnitude
                         + (coefficient * self.center[j]).abs()
                         + coefficient.abs() * generator_column_sum[j],
                 );
-                radius = next_up_ball(
+                radius = f64::next_up(
                     radius
                         + ball_radius_about_value(map[i][j])
                             * (self.center[j].abs() + generator_column_sum[j]),
@@ -2208,7 +2184,7 @@ impl<const N: usize> Zonotope<N> {
             // returns that bound, with the forming of its own factor and product
             // counted, and the outward step keeps the enclosure's rounding
             // convention (#2469).
-            fresh_radius[i] = next_up_ball(gam_math::roundoff::inflated(
+            fresh_radius[i] = f64::next_up(gam_math::roundoff::inflated(
                 radius + gam_math::roundoff::accumulation_growth(dim + 1) * magnitude,
                 4,
             ));
@@ -2281,7 +2257,7 @@ impl<const N: usize> Zonotope<N> {
         let mut folded = [0.0f64; N];
         for generator in &self.generators {
             for i in 0..dim {
-                folded[i] = next_up_ball(folded[i] + generator[i].abs());
+                folded[i] = f64::next_up(folded[i] + generator[i].abs());
             }
         }
         let mut next = Vec::with_capacity(retained.len() + dim);
@@ -2437,8 +2413,8 @@ fn covariance_zonotope_measurement_update(
     }
     let r_error = Ball {
         value: 0.0,
-        lo: next_down_ball(r.lo - r.value),
-        hi: next_up_ball(r.hi - r.value),
+        lo: f64::next_down(r.lo - r.value),
+        hi: f64::next_up(r.hi - r.value),
     };
     let denominator_error = column_error[0].add(r_error);
     let denominator = centre_f.add(denominator_error);
@@ -3333,8 +3309,8 @@ fn run_filter_ball_traced(
                 };
                 let scale = Ball {
                     value: 1.0,
-                    lo: next_down_ball(1.0 / gram_scale),
-                    hi: next_up_ball(gram_scale),
+                    lo: f64::next_down(1.0 / gram_scale),
+                    hi: f64::next_up(gram_scale),
                 };
                 for i in 0..order {
                     for j in 0..order {
@@ -5417,7 +5393,7 @@ mod tests {
                 .fold(0.0_f64, f64::max);
                 if radius > 0.0 {
                     let mut generator = [0.0_f64; COVARIANCE_D1_DIM];
-                    let radius = next_up_ball(radius);
+                    let radius = f64::next_up(radius);
                     generator[i * order + j] = radius;
                     generator[j * order + i] = radius;
                     state.generators.push(generator);

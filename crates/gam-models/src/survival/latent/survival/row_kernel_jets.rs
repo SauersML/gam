@@ -271,7 +271,7 @@ impl LatentExactExpansion {
         if value == 0.0 {
             return Ok(0.0);
         }
-        Ok(Self::next_up(value))
+        Ok(f64::next_up(value))
     }
 
     fn scalar(value: f64) -> Self {
@@ -465,24 +465,6 @@ impl LatentExactExpansion {
         Ok(out)
     }
 
-    #[inline]
-    fn next_up(value: f64) -> f64 {
-        if value.is_nan() || value == f64::INFINITY {
-            value
-        } else if value == 0.0 {
-            f64::from_bits(1)
-        } else if value > 0.0 {
-            f64::from_bits(value.to_bits() + 1)
-        } else {
-            f64::from_bits(value.to_bits() - 1)
-        }
-    }
-
-    #[inline]
-    fn next_down(value: f64) -> f64 {
-        -Self::next_up(-value)
-    }
-
     /// Sign of the exact expansion after adding one binary64 scalar.
     ///
     /// Every finite binary64 is an integer multiple of 2^-1074. Accumulating
@@ -524,8 +506,8 @@ impl LatentExactExpansion {
     /// neighbours is nearer — the radius of its rounding cell.
     #[inline]
     fn rounding_cell_radius(value: f64) -> f64 {
-        let up = Self::next_up(value) - value;
-        let down = value - Self::next_down(value);
+        let up = f64::next_up(value) - value;
+        let down = value - f64::next_down(value);
         0.5 * up.min(down)
     }
 
@@ -605,9 +587,9 @@ impl LatentExactExpansion {
                 return Self::certify_exact_sum_against_mass(candidate, mass);
             }
             let adjacent = if residual_sign > 0.0 {
-                Self::next_up(candidate)
+                f64::next_up(candidate)
             } else {
-                Self::next_down(candidate)
+                f64::next_down(candidate)
             };
             if !adjacent.is_finite() {
                 return Err("the exact cumulant is outside the finite binary64 range");
@@ -664,8 +646,8 @@ impl LatentExactExpansion {
                     // exactly on a midpoint. The certification refused precisely
                     // the inputs it can round exactly.
                     //
-                    // `candidate` and `adjacent` are bit-adjacent -- `next_up` /
-                    // `next_down` are `to_bits() +/- 1` -- so exactly one of the
+                    // `candidate` and `adjacent` are bit-adjacent -- `f64::next_up` /
+                    // `f64::next_down` are `to_bits() +/- 1` -- so exactly one of the
                     // two has an even significand, and the low bit of the pattern
                     // is that significand's LSB. Selecting the even one IS the
                     // tie-to-even neighbour; no tolerance and no choice enter.
@@ -1312,7 +1294,7 @@ mod tests_multidir_kernel {
                 + MULTIDIR_COMBINE_OPERATIONS;
         const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
         let operation_roundoff = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
-        let gamma = LatentExactExpansion::next_up(
+        let gamma = f64::next_up(
             operation_roundoff / (1.0 - operation_roundoff),
         );
         let exact = latent_certified_cumulants(
@@ -1322,13 +1304,13 @@ mod tests_multidir_kernel {
         )?;
         for mask in 1..term_lists.len() {
             let relative_roundoff =
-                LatentExactExpansion::next_up(gamma * exact[mask].absolute_term_mass);
+                f64::next_up(gamma * exact[mask].absolute_term_mass);
             let gradual_underflow =
                 MULTIDIR_MAX_OPERATIONS as f64 * f64::from_bits(1);
             let arithmetic_bound =
-                LatentExactExpansion::next_up(relative_roundoff + gradual_underflow);
+                f64::next_up(relative_roundoff + gradual_underflow);
             let error =
-                LatentExactExpansion::next_up((out.coeffs[mask] - exact[mask].value).abs());
+                f64::next_up((out.coeffs[mask] - exact[mask].value).abs());
             assert!(
                 error <= arithmetic_bound,
                 "{context}: MultiDir mask {mask:#06b} escaped its derived forward-error \
@@ -1518,7 +1500,7 @@ fn latent_certified_cumulants<const M: usize>(
                     .and_then(|term| cumulant.add(term))
                     .map_err(|reason| unresolved_with_span(mask, reason))?;
                 cumulant = subtract;
-                let term_mass = LatentExactExpansion::next_up(
+                let term_mass = f64::next_up(
                     certificates[block].absolute_term_mass
                         * rounded_moments[complement].abs(),
                 );
@@ -1529,7 +1511,7 @@ fn latent_certified_cumulants<const M: usize>(
                     ));
                 }
                 absolute_term_mass =
-                    LatentExactExpansion::next_up(absolute_term_mass + term_mass);
+                    f64::next_up(absolute_term_mass + term_mass);
                 if !absolute_term_mass.is_finite() {
                     return Err(unresolved(
                         mask,
