@@ -167,7 +167,6 @@ pub use smoothing_mixture::{
     NodeTruncation, SmoothingMixture, SmoothingMixtureInputs, drift_root,
 };
 mod cone_laplace;
-mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
     ConeRowMotion,

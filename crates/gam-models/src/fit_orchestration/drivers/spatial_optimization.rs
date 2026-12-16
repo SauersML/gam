@@ -7557,8 +7557,8 @@ fn select_isotropic_matern_range_basin(
                  length_scale={long_length_scale:.6}, profiled REML {endpoint_score:.6} \
                  < short-basin {best_score:.6}"
             );
-            resolvedspec = endpoint.resolvedspec;
-            best = FittedTermCollection { fit: endpoint.fit, design: endpoint.design };
+            resolvedspec = freeze_term_collection_from_design(&endpoint_spec, &endpoint.design)?;
+            best = endpoint;
             best_score = endpoint_score;
         } else {
             log::debug!(
@@ -7675,7 +7675,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
                 "[spatial-kappa] joint kappa optimization DECLINED its own candidate                  (incumbent={baseline_score:.12e}, candidate={optimized_score:.12e},                  regression={:.3e}); shipping the incumbent scalar-route fit at the                  incumbent κ, which is what the decline means. Not an unavailability.",
                 optimized_score - baseline_score,
             );
-            let incumbent = refit_term_collection_at_fitted_strengths(
+            let fitted = refit_term_collection_at_fitted_strengths(
                 data,
                 y.view(),
                 weights.view(),
@@ -7686,8 +7686,10 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
                 options,
             )?;
             return Ok(FittedTermCollectionWithSpec {
+                fit: fitted.fit,
+                design: fitted.design,
+                resolvedspec,
                 kappa_timing: Some(kappa_timing),
-                ..incumbent
             });
         }
         JointSpatialKappaOutcome::Unavailable => {
@@ -7726,7 +7728,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
          it refines is not a reason to have no fit (#2748).",
         exact_score - initial_score,
     );
-    let incumbent = refit_term_collection_at_fitted_strengths(
+    let fitted = refit_term_collection_at_fitted_strengths(
         data,
         y.view(),
         weights.view(),
@@ -7737,8 +7739,10 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
         options,
     )?;
     Ok(FittedTermCollectionWithSpec {
+        fit: fitted.fit,
+        design: fitted.design,
+        resolvedspec,
         kappa_timing: exact_joint.kappa_timing,
-        ..incumbent
     })
 }
 
@@ -7874,14 +7878,6 @@ fn spatial_kappa_incumbent(
                     && !constant_curvature_length_scale_is_fixed(&resolvedspec, term_idx)
             })
             .collect();
-    if !(free_curvature_terms.is_empty() && pinned_kappa_free_range_terms.is_empty())
-        && !options.rho_prior.is_unset()
-    {
-        crate::bail_invalid_estim!(
-            "precision_hyperpriors is not supported while curv() estimates its curvature or length \
-             scale, since that search does not read them; set kappa= and length_scale="
-        );
-    }
     for &term_idx in &free_curvature_terms {
         validate_constant_curvature_profile_inputs(
             &resolvedspec,
@@ -7985,7 +7981,7 @@ fn spatial_kappa_incumbent(
     // rather than the zero sentinel from --scale-dimensions.
     sync_aniso_contrasts_from_metadata(&mut resolvedspec, &best.design.smooth);
     if spatial_terms.is_empty() {
-        return refit_term_collection_at_fitted_strengths(
+        let fitted = refit_term_collection_at_fitted_strengths(
             data,
             y.view(),
             weights.view(),
@@ -7994,8 +7990,13 @@ fn spatial_kappa_incumbent(
             &best.fit,
             family.clone(),
             options,
-        )
-        .map(SpatialKappaIncumbent::Final);
+        )?;
+        return Ok(SpatialKappaIncumbent::Final(FittedTermCollectionWithSpec {
+            fit: fitted.fit,
+            design: fitted.design,
+            resolvedspec,
+            kappa_timing: None,
+        }));
     }
     let initial_score = fit_score(&best.fit);
     if !initial_score.is_finite() {

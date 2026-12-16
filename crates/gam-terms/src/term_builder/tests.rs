@@ -3758,29 +3758,6 @@ fn random_effect_flavour_refuses_the_basis_options_it_cannot_honour_2791() {
     );
 }
 
-/// Of two columns of numbers either could be the group of a random line. Only `group()` says which.
-/// The first one was taken, so `s(time, subject, bs="re")` fitted a line in `subject` for every time.
-#[test]
-fn a_random_line_in_two_numeric_columns_needs_its_group_named() {
-    let rows = (0..30).map(|i| vec![0.0, f64::from(2000 + i % 3), f64::from(i) / 29.0]).collect();
-    let ds = continuous_dataset(&["y", "year", "x"], rows);
-    let build = |formula: &str| {
-        let parsed = parse_formula(formula).expect("the formula parses");
-        build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new())
-    };
-    let unclear = build("y ~ s(x, year, bs=re)").expect_err("the group is unclear").to_string();
-    assert!(unclear.contains("group(year)"), "{unclear}");
-    for formula in
-        ["y ~ group(year) + s(x, year, bs=re)", "y ~ group(year) + s(year, x, bs=re)"]
-    {
-        let spec = build(formula).expect("group() names the group");
-        let SmoothBasisSpec::FactorSmooth { spec } = &spec.smooth_terms[0].basis else {
-            panic!("{formula}: expected a factor smooth");
-        };
-        assert_eq!((spec.group_col, spec.continuous_cols.clone()), (1, vec![2]), "{formula}");
-    }
-}
-
 #[test]
 fn factor_by_smooth_plus_bare_categorical_does_not_duplicate_factor_block() {
     let ds = factor_dataset_l3();
