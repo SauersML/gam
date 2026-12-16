@@ -39,6 +39,11 @@ on:
         type: choice
         options: [full, linux, x86]
         default: full
+      publish:
+        # Off: build and smoke-test the same artifacts from any commit, upload nothing.
+        description: 'Upload to PyPI (off = dry run on any commit)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -104,6 +109,7 @@ jobs:
       # one under the release string is how different engines came to share one
       # version (gam#3157).
       - name: Require the source commit to be the release it publishes
+        if: inputs.publish
         run: python3 scripts/gamfit_version.py release
 
       - name: Verify release-cache policy
@@ -173,6 +179,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      # One fat-LTO module holds the whole engine, and its peak is near the
+      # runner's 16 GB. The ARM lanes went past it in runs 35963818328 and
+      # 36004162860: rustc was killed with no diagnostic (exit status 2), or the
+      # runner itself went down.
+      - name: Add swap for the fat-LTO link
+        run: |
+          sudo fallocate -l 16G /lto.swap
+          sudo chmod 600 /lto.swap
+          sudo mkswap /lto.swap
+          sudo swapon /lto.swap
+          free -h
+          df -h /
       - name: Build Linux wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -209,6 +227,7 @@ jobs:
               local status=0
               command maturin "$@" || status=$?
               release_cache_verify || status=1
+              echo "Peak swap of this build: $(cat /sys/fs/cgroup/memory.swap.peak || echo unknown) bytes"
               return "$status"
             }
       - uses: actions/upload-artifact@v4
@@ -238,6 +257,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      # Same fat-LTO peak as the manylinux lanes above.
+      - name: Add swap for the fat-LTO link
+        run: |
+          sudo fallocate -l 16G /lto.swap
+          sudo chmod 600 /lto.swap
+          sudo mkswap /lto.swap
+          sudo swapon /lto.swap
+          free -h
+          df -h /
       - name: Build musllinux wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -265,6 +293,7 @@ jobs:
               local status=0
               command maturin "$@" || status=$?
               release_cache_verify || status=1
+              echo "Peak swap of this build: $(cat /sys/fs/cgroup/memory.swap.peak || echo unknown) bytes"
               return "$status"
             }
       - uses: actions/upload-artifact@v4
@@ -283,7 +312,7 @@ jobs:
       matrix:
         platform:
           - { runner: macos-15-intel, target: x86_64 }
-          - { runner: macos-14, target: aarch64 }
+          - { runner: macos-15, target: aarch64 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -543,6 +572,7 @@ jobs:
     if: >-
       ${{
         always() &&
+        inputs.publish &&
         needs.linux.result == 'success' &&
         needs.sdist.result == 'success' &&
         needs.smoke.result == 'success' &&
