@@ -803,13 +803,25 @@ pub fn build_rowwise_kronecker_psi_operator(
     )?))
 }
 
+/// Which ψ derivative of a design an action applies, by axis.
+#[derive(Clone, Copy)]
+pub(crate) enum PsiDerivativeLevel {
+    First(usize),
+    SecondDiag(usize),
+    SecondCross(usize, usize),
+}
+
+/// A first or second ψ derivative of a design, on a range of its rows.
 #[derive(Clone)]
 pub struct CustomFamilyPsiDesignAction {
-    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-    pub(crate) axis: usize,
-    pub(crate) row_range: Range<usize>,
-    pub(crate) p: usize,
+    operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
+    level: PsiDerivativeLevel,
+    row_range: Range<usize>,
+    p: usize,
 }
+
+/// The action of a second derivative.
+pub type CustomFamilyPsiSecondDesignAction = CustomFamilyPsiDesignAction;
 
 impl CustomFamilyPsiDesignAction {
     pub fn from_first_derivative(
@@ -826,7 +838,7 @@ impl CustomFamilyPsiDesignAction {
         {
             return Ok(Self {
                 operator: Arc::clone(op),
-                axis: deriv.implicit_axis,
+                level: PsiDerivativeLevel::First(deriv.implicit_axis),
                 row_range,
                 p,
             });
@@ -840,61 +852,45 @@ impl CustomFamilyPsiDesignAction {
         ) })
     }
 
-    pub fn nrows(&self) -> usize {
-        self.row_range.end - self.row_range.start
-    }
-
-    pub fn slice_rows(&self, row_range: Range<usize>) -> Result<Self, CustomFamilyError> {
-        if row_range.end > self.nrows() {
-            return Err(CustomFamilyError::DimensionMismatch {
+    /// `None` where the two axes share no operator ([`shared_psi_operator`]).
+    pub(crate) fn from_second_derivative(
+        deriv_i: &CustomFamilyBlockPsiDerivative,
+        deriv_j: &CustomFamilyBlockPsiDerivative,
+        total_rows: usize,
+        p: usize,
+        row_range: Range<usize>,
+        label: &str,
+    ) -> Result<Option<Self>, CustomFamilyError> {
+        check_psi_rows(&row_range, total_rows, label)?;
+        let Some(op) = shared_psi_operator(deriv_i, deriv_j) else {
+            return Ok(None);
+        };
+        if op.n_data() != total_rows || op.p_out() != p {
+            return Err(CustomFamilyError::UnsupportedConfiguration {
                 reason: format!(
-                    "psi design row range {}..{} exceeds available rows {}",
-                    row_range.start,
-                    row_range.end,
-                    self.nrows()
+                    "{label} is missing an implicit x_psi_psi operator with shape {total_rows}x{p}"
                 ),
             });
         }
-        Ok(Self {
-            operator: Arc::clone(&self.operator),
-            axis: self.axis,
-            row_range: (self.row_range.start + row_range.start)
-                ..(self.row_range.start + row_range.end),
-            p: self.p,
-        })
-    }
-
-    pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
-        assert_eq!(u.len(), self.p);
-        self.operator
-            .forward_mul(self.axis, &u)
-            .expect("radial scalar evaluation failed during implicit psi forward_mul")
-            .slice(ndarray::s![self.row_range.clone()])
-            .to_owned()
-    }
-
-    pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-        assert_eq!(v.len(), self.row_range.end - self.row_range.start);
-        if self.row_range.start == 0 && self.row_range.end == self.operator.n_data() {
-            self.operator
-                .transpose_mul(self.axis, &v)
-                .expect("radial scalar evaluation failed during implicit psi transpose_mul")
+        let level = if deriv_i.implicit_axis == deriv_j.implicit_axis {
+            PsiDerivativeLevel::SecondDiag(deriv_i.implicit_axis)
         } else {
-            let mut expanded = Array1::<f64>::zeros(self.operator.n_data());
-            expanded
-                .slice_mut(ndarray::s![self.row_range.clone()])
-                .assign(&v);
-            self.operator
-                .transpose_mul(self.axis, &expanded.view())
-                .expect("radial scalar evaluation failed during implicit psi transpose_mul")
-        }
+            PsiDerivativeLevel::SecondCross(deriv_i.implicit_axis, deriv_j.implicit_axis)
+        };
+        Ok(Some(Self {
+            operator: Arc::clone(op),
+            level,
+            row_range,
+            p,
+        }))
     }
 
-    pub(crate) fn absolute_rows(&self, rows: Range<usize>) -> Range<usize> {
-        (self.row_range.start + rows.start)..(self.row_range.start + rows.end)
+    pub fn nrows(&self) -> usize {
+        self.row_range.len()
     }
 
-    pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
+    /// The operator's rows behind `rows` of this action.
+    fn absolute_rows(&self, rows: Range<usize>) -> Result<Range<usize>, CustomFamilyError> {
         if rows.end > self.nrows() {
             return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
@@ -905,24 +901,74 @@ impl CustomFamilyPsiDesignAction {
                 ),
             });
         }
-        self.operator
-            .row_chunk_first(self.axis, self.absolute_rows(rows))
-            .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() })
+        Ok(self.row_range.start + rows.start..self.row_range.start + rows.end)
+    }
+
+    pub fn slice_rows(&self, rows: Range<usize>) -> Result<Self, CustomFamilyError> {
+        Ok(Self {
+            row_range: self.absolute_rows(rows)?,
+            ..self.clone()
+        })
+    }
+
+    pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
+        assert_eq!(u.len(), self.p);
+        match self.level {
+            PsiDerivativeLevel::First(axis) => self.operator.forward_mul(axis, &u),
+            PsiDerivativeLevel::SecondDiag(axis) => self.operator.forward_mul_second_diag(axis, &u),
+            PsiDerivativeLevel::SecondCross(axis_d, axis_e) => {
+                self.operator.forward_mul_second_cross(axis_d, axis_e, &u)
+            }
+        }
+        .expect("radial scalar evaluation failed during implicit psi forward_mul")
+        .slice(ndarray::s![self.row_range.clone()])
+        .to_owned()
+    }
+
+    pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
+        assert_eq!(v.len(), self.nrows());
+        let total_rows = self.operator.n_data();
+        let expanded = (self.row_range != (0..total_rows)).then(|| {
+            let mut expanded = Array1::<f64>::zeros(total_rows);
+            expanded
+                .slice_mut(ndarray::s![self.row_range.clone()])
+                .assign(&v);
+            expanded
+        });
+        let v = expanded.as_ref().map_or(v, |expanded| expanded.view());
+        match self.level {
+            PsiDerivativeLevel::First(axis) => self.operator.transpose_mul(axis, &v),
+            PsiDerivativeLevel::SecondDiag(axis) => {
+                self.operator.transpose_mul_second_diag(axis, &v)
+            }
+            PsiDerivativeLevel::SecondCross(axis_d, axis_e) => {
+                self.operator.transpose_mul_second_cross(axis_d, axis_e, &v)
+            }
+        }
+        .expect("radial scalar evaluation failed during implicit psi transpose_mul")
+    }
+
+    pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
+        let rows = self.absolute_rows(rows)?;
+        match self.level {
+            PsiDerivativeLevel::First(axis) => self.operator.row_chunk_first(axis, rows),
+            PsiDerivativeLevel::SecondDiag(axis) => self.operator.row_chunk_second_diag(axis, rows),
+            PsiDerivativeLevel::SecondCross(axis_d, axis_e) => {
+                self.operator.row_chunk_second_cross(axis_d, axis_e, rows)
+            }
+        }
+        .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() })
     }
 
     pub fn row_vector(&self, row: usize) -> Result<Array1<f64>, CustomFamilyError> {
-        if row >= self.nrows() {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "psi design row {row} exceeds available rows {}",
-                    self.nrows()
-                ),
-            });
-        }
-        let absolute_row = self.row_range.start + row;
+        let PsiDerivativeLevel::First(axis) = self.level else {
+            return self.row_chunk(row..row + 1).map(|chunk| chunk.row(0).to_owned());
+        };
+        // One row of a first derivative needs no temporary matrix.
+        let absolute_row = self.absolute_rows(row..row + 1)?.start;
         let mut out = Array1::<f64>::zeros(self.p);
         self.operator
-            .row_vector_first_into(self.axis, absolute_row, out.view_mut())
+            .row_vector_first_into(axis, absolute_row, out.view_mut())
             .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() })?;
         Ok(out)
     }
@@ -951,130 +997,6 @@ pub fn shared_psi_operator<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum CustomFamilyPsiSecondDesignLevel {
-    Diag(usize),
-    Cross(usize, usize),
-}
-
-#[derive(Clone)]
-pub struct CustomFamilyPsiSecondDesignAction {
-    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-    pub(crate) level: CustomFamilyPsiSecondDesignLevel,
-    pub(crate) row_range: Range<usize>,
-    pub(crate) p: usize,
-}
-
-impl CustomFamilyPsiSecondDesignAction {
-    pub(crate) fn from_second_derivative(
-        deriv_i: &CustomFamilyBlockPsiDerivative,
-        deriv_j: &CustomFamilyBlockPsiDerivative,
-        total_rows: usize,
-        p: usize,
-        row_range: Range<usize>,
-        label: &str,
-    ) -> Result<Option<Self>, CustomFamilyError> {
-        check_psi_rows(&row_range, total_rows, label)?;
-        let Some(op) = shared_psi_operator(deriv_i, deriv_j) else {
-            return Ok(None);
-        };
-        if op.n_data() != total_rows || op.p_out() != p {
-            return Err(CustomFamilyError::UnsupportedConfiguration {
-                reason: format!(
-                    "{label} is missing an implicit x_psi_psi operator with shape {}x{}",
-                    total_rows, p
-                ),
-            });
-        }
-        let level = if deriv_i.implicit_axis == deriv_j.implicit_axis {
-            CustomFamilyPsiSecondDesignLevel::Diag(deriv_i.implicit_axis)
-        } else {
-            CustomFamilyPsiSecondDesignLevel::Cross(deriv_i.implicit_axis, deriv_j.implicit_axis)
-        };
-        Ok(Some(Self {
-            operator: Arc::clone(op),
-            level,
-            row_range,
-            p,
-        }))
-    }
-
-    pub fn nrows(&self) -> usize {
-        self.row_range.end - self.row_range.start
-    }
-
-    pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
-        assert_eq!(u.len(), self.p);
-        let out = match self.level {
-            CustomFamilyPsiSecondDesignLevel::Diag(axis) => self
-                .operator
-                .forward_mul_second_diag(axis, &u)
-                .expect("radial scalar evaluation failed during implicit psi second forward_mul"),
-            CustomFamilyPsiSecondDesignLevel::Cross(axis_d, axis_e) => self
-                .operator
-                .forward_mul_second_cross(axis_d, axis_e, &u)
-                .expect("radial scalar evaluation failed during implicit psi second forward_mul"),
-        };
-        out.slice(ndarray::s![self.row_range.clone()]).to_owned()
-    }
-
-    pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-        assert_eq!(v.len(), self.nrows());
-        let expanded = if self.row_range.start == 0 && self.row_range.end == self.operator.n_data()
-        {
-            None
-        } else {
-            let mut expanded = Array1::<f64>::zeros(self.operator.n_data());
-            expanded
-                .slice_mut(ndarray::s![self.row_range.clone()])
-                .assign(&v);
-            Some(expanded)
-        };
-        let full_v = expanded.as_ref().map_or(v, |arr| arr.view());
-        match self.level {
-            CustomFamilyPsiSecondDesignLevel::Diag(axis) => self
-                .operator
-                .transpose_mul_second_diag(axis, &full_v)
-                .expect("radial scalar evaluation failed during implicit psi second transpose_mul"),
-            CustomFamilyPsiSecondDesignLevel::Cross(axis_d, axis_e) => self
-                .operator
-                .transpose_mul_second_cross(axis_d, axis_e, &full_v)
-                .expect("radial scalar evaluation failed during implicit psi second transpose_mul"),
-        }
-    }
-
-    pub(crate) fn absolute_rows(&self, rows: Range<usize>) -> Range<usize> {
-        (self.row_range.start + rows.start)..(self.row_range.start + rows.end)
-    }
-
-    pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
-        if rows.end > self.nrows() {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "psi second-design row range {}..{} exceeds available rows {}",
-                    rows.start,
-                    rows.end,
-                    self.nrows()
-                ),
-            });
-        }
-        match self.level {
-            CustomFamilyPsiSecondDesignLevel::Diag(axis) => self
-                .operator
-                .row_chunk_second_diag(axis, self.absolute_rows(rows))
-                .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() }),
-            CustomFamilyPsiSecondDesignLevel::Cross(axis_d, axis_e) => self
-                .operator
-                .row_chunk_second_cross(axis_d, axis_e, self.absolute_rows(rows))
-                .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() }),
-        }
-    }
-
-    pub fn row_vector(&self, row: usize) -> Result<Array1<f64>, CustomFamilyError> {
-        self.row_chunk(row..row + 1).map(|m| m.row(0).to_owned())
-    }
-}
-
-#[derive(Clone, Copy)]
 pub enum CustomFamilyPsiLinearMapRef<'a> {
     Dense(&'a Array2<f64>),
     First(&'a CustomFamilyPsiDesignAction),
@@ -1086,8 +1008,7 @@ impl CustomFamilyPsiLinearMapRef<'_> {
     pub fn nrows(&self) -> usize {
         match self {
             Self::Dense(mat) => mat.nrows(),
-            Self::First(action) => action.nrows(),
-            Self::Second(action) => action.nrows(),
+            Self::First(action) | Self::Second(action) => action.nrows(),
             Self::Zero { nrows, .. } => *nrows,
         }
     }
@@ -1095,8 +1016,7 @@ impl CustomFamilyPsiLinearMapRef<'_> {
     pub fn ncols(&self) -> usize {
         match self {
             Self::Dense(mat) => mat.ncols(),
-            Self::First(action) => action.p,
-            Self::Second(action) => action.p,
+            Self::First(action) | Self::Second(action) => action.p,
             Self::Zero { ncols, .. } => *ncols,
         }
     }
@@ -1104,8 +1024,7 @@ impl CustomFamilyPsiLinearMapRef<'_> {
     pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
             Self::Dense(mat) => mat.dot(&u),
-            Self::First(action) => action.forward_mul(u),
-            Self::Second(action) => action.forward_mul(u),
+            Self::First(action) | Self::Second(action) => action.forward_mul(u),
             Self::Zero { nrows, .. } => Array1::<f64>::zeros(*nrows),
         }
     }
@@ -1113,8 +1032,7 @@ impl CustomFamilyPsiLinearMapRef<'_> {
     pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
             Self::Dense(mat) => gam_linalg::faer_ndarray::fast_atv(mat, &v),
-            Self::First(action) => action.transpose_mul(v),
-            Self::Second(action) => action.transpose_mul(v),
+            Self::First(action) | Self::Second(action) => action.transpose_mul(v),
             Self::Zero { ncols, .. } => Array1::<f64>::zeros(*ncols),
         }
     }
@@ -1130,8 +1048,7 @@ impl CustomFamilyPsiLinearMapRef<'_> {
         }
         Ok(match self {
             Self::Dense(mat) => mat.row(row).to_owned(),
-            Self::First(action) => action.row_vector(row)?,
-            Self::Second(action) => action.row_vector(row)?,
+            Self::First(action) | Self::Second(action) => action.row_vector(row)?,
             Self::Zero { ncols, .. } => Array1::<f64>::zeros(*ncols),
         })
     }
@@ -1149,8 +1066,7 @@ impl CustomFamilyPsiLinearMapRef<'_> {
         }
         Ok(match self {
             Self::Dense(mat) => mat.slice(ndarray::s![rows, ..]).to_owned(),
-            Self::First(action) => action.row_chunk(rows)?,
-            Self::Second(action) => action.row_chunk(rows)?,
+            Self::First(action) | Self::Second(action) => action.row_chunk(rows)?,
             Self::Zero { ncols, .. } => Array2::<f64>::zeros((rows.end - rows.start, *ncols)),
         })
     }
