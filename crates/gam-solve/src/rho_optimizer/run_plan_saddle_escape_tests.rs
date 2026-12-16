@@ -1726,10 +1726,15 @@ fn a_curvature_the_criterion_cannot_resolve_certifies_when_no_trial_evaluates_30
         None,
         "an unresolvable verdict is not a PSD claim"
     );
+    // The adjudicator itself evaluates nothing here
+    // (`saddle_adjudication_unresolvable_3036_tests` pins that). The planted point is
+    // level in its only coordinate, so the certificate also asks whether it sits on a
+    // tail (`flat_tail`), and that walk ends at its first refused trial.
     assert_eq!(
         off_point.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "resolvability is decided from the eigenvalue and the resolution, before any trial"
+        1,
+        "resolvability is decided from the eigenvalue and the resolution, before any trial; \
+         only the tail walk may ask, once"
     );
 }
 
