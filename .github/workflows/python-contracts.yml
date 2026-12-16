@@ -63,7 +63,6 @@ jobs:
       - name: Setup Rust CI
         uses: ./.github/actions/setup-rust-ci
         with:
-          free-disk-space: 'true'
           cache-targets: 'true'
 
       - name: Set up Python 3.11
@@ -84,7 +83,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf dist
           maturin build --release -i python3 -o dist
           python -m pip install --force-reinstall dist/*.whl
 
@@ -142,7 +140,8 @@ jobs:
           # The thread method can stop a test inside a Rust call, by killing its
           # worker: a timeout reads as "worker crashed". faulthandler prints the
           # stack at 240 s, before that kill.
-          python -m pytest "$GITHUB_WORKSPACE/tests/" \
+          "$GITHUB_WORKSPACE/.github/scripts/with_memory_limit.sh" \
+            python -m pytest "$GITHUB_WORKSPACE/tests/" \
             -m "not slow and not static_typing" \
             -p no:cacheprovider \
             -n auto --timeout=300 --timeout-method=thread \

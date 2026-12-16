@@ -16,7 +16,7 @@
 use super::estimated_latent_law::conditional_law_evidence;
 use super::{ConditionalLawEvidence, kolmogorov_upper_quantile};
 use gam_test_support::calibration::{COVERAGE_FALSE_POSITIVE_RATE, CalibrationRng};
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView2};
 
 const N: usize = 2000;
 const MEAN_SLOPE: f64 = 0.5;
@@ -106,5 +106,30 @@ fn residual_moment_gates_are_calibrated_under_a_curved_mean_3335() {
              p-values must be U(0, 1); KS distance {ks:.4} exceeds the \
              level-{COVERAGE_FALSE_POSITIVE_RATE} critical value {ks_crit:.4}"
         );
+    }
+}
+
+/// A column that is zero on every row, such as a B-spline whose support holds no
+/// data, changes no p-value. Its pseudo-inverse entry overflowed and the
+/// propagated mean stage was `0·∞`.
+#[test]
+fn a_zero_column_does_not_change_the_conditional_law_tests() {
+    let n = 240;
+    let at = |i: usize| i as f64 / n as f64;
+    let span = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+        0 => at(i),
+        1 => (9.0 * at(i)).sin(),
+        _ => 0.0,
+    });
+    let z = Array1::from_shape_fn(n, |i| at((i * 101) % n) - 0.5 + 0.3 * at(i));
+    let weights = Array1::ones(n);
+    let evidence = |span: ArrayView2<'_, f64>| {
+        let evidence = conditional_law_evidence(&z, &weights, Some(span)).expect("finite tests");
+        [evidence.mean_p_value, evidence.variance_p_value, evidence.skewness_p_value]
+            .map(|p| p.expect("a usable direction"))
+    };
+    let without = evidence(span.slice(ndarray::s![.., ..2]));
+    for (with, without) in evidence(span.view()).into_iter().zip(without) {
+        assert!((with - without).abs() <= 1e-9 * without, "{with} vs {without}");
     }
 }
