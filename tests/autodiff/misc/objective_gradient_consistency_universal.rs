@@ -370,7 +370,7 @@ fn binomial_single_block(seed: u64) -> GlmFixture {
 ///
 /// NOT for integer-only families: the response here is `μ·(1 ± 0.2)`, a real
 /// number, which negative binomial refuses (the count families' support
-/// contract, `gam_spec::COUNT_RESPONSE_SUPPORT_REQUIREMENT`). The Poisson arm
+/// contract, `gam_problem::COUNT_RESPONSE_SUPPORT_REQUIREMENT`). The Poisson arm
 /// keeps [`count_response_single_block`] so it grades the Poisson objective on
 /// counts; since gam#4572 Poisson would also accept this real response,
 /// through the `ln Γ(y+1)` continuation.

@@ -2912,7 +2912,7 @@ impl TermCollectionDesign {
     pub fn realize_coefficient_groups(
         &self,
         groups: &[CoefficientGroupSpec],
-        base_prior: &gam_spec::RhoPrior,
+        base_prior: &gam_problem::RhoPrior,
     ) -> Result<RealizedCoefficientGroups, BasisError> {
         realize_coefficient_groups(self, groups, base_prior)
     }

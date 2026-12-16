@@ -21,6 +21,17 @@
 use ndarray::Array1;
 pub use opt::{HessianMaterialization, HessianOperator, HessianValue, ObjectiveEvalError};
 
+/// Highest derivative order requested from an outer REML/LAML evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OuterEvalOrder {
+    /// Compute only the objective value.
+    Value,
+    /// Compute value and gradient only.
+    ValueAndGradient,
+    /// Compute value, gradient, and analytic Hessian when available.
+    ValueGradientHessian,
+}
+
 /// Typed error for the outer-strategy Hessian-operator surface.
 ///
 /// All construction sites inside `outer_strategy` build one of these variants
@@ -32,7 +43,7 @@ pub enum OuterStrategyError {
     RhoBlockShape { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     OuterStrategyError {
         RhoBlockShape,
     }
