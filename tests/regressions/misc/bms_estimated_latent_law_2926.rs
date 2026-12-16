@@ -18,7 +18,7 @@ use gam_math::probability::normal_cdf;
 use ndarray::Array2;
 
 /// Root of an increasing function by bisection on `[-40, 40]`.
-pub(crate) fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
+fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
     let (mut low, mut high) = (-40.0_f64, 40.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (low + high);
@@ -33,7 +33,7 @@ pub(crate) fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
 
 /// Normal parts, each with a weight, a mean and a standard deviation. A single point is a
 /// part of width zero.
-struct Law(Vec<[f64; 3]>);
+pub(crate) struct Law(pub(crate) Vec<[f64; 3]>);
 
 impl Law {
     fn normal() -> Self {
@@ -78,7 +78,7 @@ impl Law {
         self.mean(|mean, sd| normal_cdf((alpha + b * mean) / (1.0 + (b * sd).powi(2)).sqrt()))
     }
 
-    fn anchor(&self, q: f64, b: f64) -> f64 {
+    pub(crate) fn anchor(&self, q: f64, b: f64) -> f64 {
         increasing_root(|alpha| self.probability(alpha, b), normal_cdf(q))
     }
 }
@@ -126,7 +126,10 @@ fn outcomes(
     dataset(&[("y", &y), ("z", &z), ("x", x)])
 }
 
-fn settings(latent_measure: Option<&str>, declared: Option<DeclaredLatentLaw>) -> FitConfig {
+pub(crate) fn settings(
+    latent_measure: Option<&str>,
+    declared: Option<DeclaredLatentLaw>,
+) -> FitConfig {
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     FitConfig {

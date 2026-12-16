@@ -1,250 +1,115 @@
-//! gam#2926 acceptance: where the conditional law of the score moves on the
-//! marginal-index span, the Bernoulli marginal-slope default fits the
-//! location-scale Gaussian law and certifies it against the Gaussian,
-//! location-scale empirical and local laws by their cross-fitted excess anchoring
-//! loss, taking the simplest law within one paired standard error of the lowest.
-//!
-//! The model is `P(Y = 1 | x, z) = Φ(α(x) + b·z)` with `α` defined by the
-//! anchoring equation on the TRUE law of `z | x`, `E[Φ(α(x) + b·z) | x] = Φ(q(x))`,
-//! which for a normal mixture is `Σ_j p_j Φ((α + b·μ_j)/√(1 + b²σ_j²)) = Φ(q)`.
-//!
-//! 1. **A law whose shape moves is certified local.** `z | x` is a two-normal
-//!    mixture whose weight on the upper component is `Φ(1.5·x)`: one normal at low
-//!    `x`, bimodal near zero, the other normal at high `x`. No location-scale law
-//!    follows that. At n = 10 000 the local law's exact risk under the true law is
-//!    32 times the location-scale laws' lower, and its cross-fitted loss 15 paired
-//!    standard errors lower (gam#2926 diag16), so the local law must clear the rule.
-//! 2. **A location-scale law is certified on its Gaussian residual.** `z | x` is
-//!    `N(0.5·x₁ + 0.3·x₂, 0.66)`, the law of synth_1e5_local; the local law is
-//!    worse there by about 6 standard errors (diag16), so no re-solve happens.
-//! 3. **The certificate does not depend on the worker pool.** The folds are fixed
-//!    by the data and every sum runs in row order, so two fits on different pool
-//!    sizes choose the same arm, and their losses differ by no more than the
-//!    fits' own coefficients do between pools (#1045 holds those to 1e-7 of their
-//!    scale): here at most 1e-6 of each difference's standard error.
+//! The law of the score can move with the covariates. The fit starts with a normal law that
+//! has a mean and a variance for each row, and compares it on data that were held out with
+//! the residuals of that law and with the scores of similar rows. It takes the simplest law
+//! that is within a standard error of the best (#2926).
 
-use super::bms_estimated_latent_law_2926::increasing_root;
-use csv::StringRecord;
+use super::bms_estimated_latent_law_2926::{Law, settings};
+use crate::common::dataset;
+use gam::data::EncodedDataset;
 use gam::families::bms::{LatentLawConsumed, LatentMeasureKind, MovingLawArm, MovingLawCertificate};
 use gam::test_support::rng::TestRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, fit_from_formula};
 use gam_math::probability::normal_cdf;
 
-/// The slope of the planted model on the raw score.
-const DRIVE: f64 = 0.8;
+const SLOPE: f64 = 0.8;
 
-/// `(weight, mean, sd)` of each normal component of `z | x`.
-type Components = Vec<(f64, f64, f64)>;
-
-/// The anchor `α` with `Σ_j p_j Φ((α + b·μ_j)/√(1 + b²σ_j²)) = Φ(q)`.
-fn anchor(components: &Components, q: f64) -> f64 {
-    increasing_root(
-        |alpha| {
-            components
-                .iter()
-                .map(|&(weight, mean, sd)| {
-                    weight * normal_cdf((alpha + DRIVE * mean) / (1.0 + DRIVE * DRIVE * sd * sd).sqrt())
-                })
-                .sum()
-        },
-        normal_cdf(q),
-    )
-}
-
-/// Draw `(x columns, z, y)` rows: `z | x` from `law(x)`, `y` from the anchored
-/// model at the marginal index `q(x)`.
-fn fixture(
+/// Rows of the model with this law of the score and this risk at the covariates.
+fn rows(
     n: usize,
     seed: u64,
-    covariates: usize,
-    law: impl Fn(&[f64]) -> Components,
-    index: impl Fn(&[f64]) -> f64,
-) -> gam::inference::data::EncodedDataset {
+    law: fn([f64; 2]) -> Law,
+    risk: fn([f64; 2]) -> f64,
+) -> EncodedDataset {
     let mut rng = TestRng::new(seed);
-    let mut rows = Vec::with_capacity(n);
+    let [mut x1, mut x2, mut z, mut y] = [(); 4].map(|()| Vec::with_capacity(n));
     for _ in 0..n {
-        let x: Vec<f64> = (0..covariates).map(|_| rng.normal()).collect();
-        let components = law(&x);
-        let pick = rng.unit();
-        let mut cumulative = 0.0;
-        let &(_, mean, sd) = components
-            .iter()
-            .find(|&&(weight, _, _)| {
-                cumulative += weight;
-                pick < cumulative
-            })
-            .unwrap_or_else(|| components.last().expect("a component"));
-        let z = mean + sd * rng.normal();
-        let eta = anchor(&components, index(&x)) + DRIVE * z;
-        let y = u8::from(rng.unit() < normal_cdf(eta));
-        let mut record = vec![y.to_string(), z.to_string()];
-        record.extend(x.iter().map(|v| v.to_string()));
-        rows.push(StringRecord::from(record));
+        let x = [rng.normal(), rng.normal()];
+        let law = law(x);
+        let part = usize::from(rng.unit() >= law.0[0][0]);
+        let [_, mean, sd] = law.0[part];
+        let score = mean + sd * rng.normal();
+        x1.push(x[0]);
+        x2.push(x[1]);
+        z.push(score);
+        let probability = normal_cdf(law.anchor(risk(x), SLOPE) + SLOPE * score);
+        y.push(f64::from(rng.unit() < probability));
     }
-    let mut headers = vec!["y".to_string(), "z".to_string()];
-    headers.extend((1..=covariates).map(|j| format!("x{j}")));
-    encode_recordswith_inferred_schema(headers, rows).expect("encode the #2926 moving-law fixture")
+    dataset(&[("y", &y), ("z", &z), ("x1", &x1), ("x2", &x2)])
 }
 
-/// The shape-moving mixture: upper weight `Φ(1.5·x)`, means `−0.8 + 0.2·x` and
-/// `1.3 + 0.2·x`, sds 0.45 and 0.35; `q(x) = −0.5 + 0.4·x`.
-fn shape_moving(n: usize) -> gam::inference::data::EncodedDataset {
-    fixture(
-        n,
-        0x2926_5A9E_0000_0001,
-        1,
-        |x| {
-            let upper = normal_cdf(1.5 * x[0]);
-            vec![
-                (1.0 - upper, -0.8 + 0.2 * x[0], 0.45),
-                (upper, 1.3 + 0.2 * x[0], 0.35),
-            ]
-        },
-        |x| -0.5 + 0.4 * x[0],
-    )
+fn normal_law(n: usize) -> EncodedDataset {
+    let law = |x: [f64; 2]| Law(vec![[1.0, 0.5 * x[0] + 0.3 * x[1], 0.66_f64.sqrt()]]);
+    rows(n, 0x2926_1055_0000_0001, law, |x| -0.5 + 0.4 * x[0] - 0.3 * x[1])
 }
 
-/// synth_1e5_local's law: `N(0.5·x₁ + 0.3·x₂, 0.66)`; `q = −0.5 + 0.4·x₁ − 0.3·x₂`.
-fn location_scale(n: usize) -> gam::inference::data::EncodedDataset {
-    fixture(
-        n,
-        0x2926_1055_0000_0001,
-        2,
-        |x| vec![(1.0, 0.5 * x[0] + 0.3 * x[1], 0.66_f64.sqrt())],
-        |x| -0.5 + 0.4 * x[0] - 0.3 * x[1],
-    )
-}
-
-fn config() -> FitConfig {
-    FitConfig {
-        family: Some("bernoulli-marginal-slope".to_string()),
-        z_column: Some("z".to_string()),
-        slope_formula: Some("1".to_string()),
-        ..FitConfig::default()
-    }
-}
-
-/// The fit's law label, its latent measure, and its moving-law certificate.
-fn certified(
+/// The name and the points of the law that the fit used, and the comparison.
+fn fit(
     formula: &str,
-    data: &gam::inference::data::EncodedDataset,
-) -> (&'static str, LatentMeasureKind, MovingLawArm, MovingLawCertificate) {
-    let result = fit_from_formula(formula, data, &config())
-        .unwrap_or_else(|e| panic!("bernoulli marginal-slope fit: {e}"));
-    let FitResult::BernoulliMarginalSlope(fit) = result else {
-        panic!("expected a BernoulliMarginalSlope fit");
+    data: &EncodedDataset,
+) -> (&'static str, LatentMeasureKind, MovingLawCertificate) {
+    let fit = match fit_from_formula(formula, data, &settings(None, None)) {
+        Ok(FitResult::BernoulliMarginalSlope(fit)) => fit,
+        Ok(_) => panic!("not a marginal-slope fit"),
+        Err(error) => panic!("{error}"),
     };
-    let label = fit.latent_law_consumed.label();
-    let LatentLawConsumed::EstimatedMovingLaw {
-        arm,
-        certificate: Some(certificate),
-        ..
-    } = fit.latent_law_consumed
-    else {
-        panic!("a moving conditional law must be certified; got {label}")
-    };
-    eprintln!(
-        "[2926 moving law] {formula}: {label} | {}",
-        certificate
-            .arms
-            .iter()
-            .map(|s| format!(
-                "{:?} loss={:.4e} d={:+.3e} row_se={:.3e} fold_se={:.3e}",
-                s.arm, s.loss, s.difference, s.row_se, s.fold_se
-            ))
-            .collect::<Vec<_>>()
-            .join(" | ")
-    );
-    (label, fit.latent_measure, arm, certificate)
+    let name = fit.latent_law_consumed.label();
+    match fit.latent_law_consumed {
+        LatentLawConsumed::EstimatedMovingLaw { arm, certificate: Some(certificate), .. } => {
+            assert_eq!(arm, certificate.chosen);
+            (name, fit.latent_measure, certificate)
+        }
+        _ => panic!("the law {name} has no comparison"),
+    }
 }
 
+/// One normal law for a low covariate, another for a high one, and both between them. The
+/// residuals are then not normal, so the fit does not start with the normal law.
 #[test]
 fn a_law_whose_shape_moves_is_certified_local_2926() {
-    init_parallelism();
-    gam_runtime::test_support::install_diagnostic_logger();
-    let (label, measure, arm, certificate) = certified("y ~ x1", &shape_moving(10_000));
-    assert_eq!(label, "estimated-local");
-    assert_eq!(arm, MovingLawArm::Local);
-    assert!(
-        matches!(measure, LatentMeasureKind::LocalEmpirical { .. }),
-        "the re-solve must anchor on the local law"
-    );
-    // gam#2926: a shape that moves leaves the pooled residual ζ a mixture, which fails
-    // the adequacy screen, so the location-scale Gaussian arm is not a candidate and
-    // the fit starts on the location-scale empirical arm.
-    let location_scale_gaussian = certificate
-        .arms
-        .iter()
-        .find(|score| score.arm == MovingLawArm::LocationScaleGaussian)
-        .expect("the location-scale Gaussian arm is scored");
-    assert!(
-        location_scale_gaussian.adequacy.is_some() && !location_scale_gaussian.admissible(),
-        "a moving shape's ζ must fail the screen: {location_scale_gaussian:?}"
-    );
+    let law = |x: [f64; 2]| {
+        let upper = normal_cdf(1.5 * x[0]);
+        Law(vec![[1.0 - upper, -0.8 + 0.2 * x[0], 0.45], [upper, 1.3 + 0.2 * x[0], 0.35]])
+    };
+    let data = rows(10_000, 0x2926_5A9E_0000_0001, law, |x| -0.5 + 0.4 * x[0]);
+    let (name, measure, certificate) = fit("y ~ x1", &data);
+    assert_eq!(name, "estimated-local");
+    assert!(matches!(measure, LatentMeasureKind::LocalEmpirical { .. }), "{measure:?}");
     assert_eq!(certificate.fitted, MovingLawArm::LocationScaleEmpirical);
-    assert_eq!(certificate.argmin, MovingLawArm::Local);
-    assert_eq!(certificate.chosen, MovingLawArm::Local);
-    for score in certificate.arms.iter().filter(|s| s.arm != MovingLawArm::Local) {
-        assert!(
-            score.difference > score.row_se,
-            "the local law must beat the {:?} law by more than one paired standard error: {score:?}",
-            score.arm
-        );
+    let best = (certificate.argmin, certificate.chosen);
+    assert_eq!(best, (MovingLawArm::Local, MovingLawArm::Local));
+    for score in &certificate.arms {
+        if score.arm == MovingLawArm::LocationScaleGaussian {
+            assert!(score.adequacy.is_some() && !score.admissible(), "{score:?}");
+        }
+        assert!(score.arm == MovingLawArm::Local || score.difference > score.row_se, "{score:?}");
     }
 }
 
 #[test]
 fn a_location_scale_law_is_certified_on_its_gaussian_residual_2926() {
-    init_parallelism();
-    gam_runtime::test_support::install_diagnostic_logger();
-    let (label, measure, arm, certificate) = certified("y ~ x1 + x2", &location_scale(10_000));
-    assert_eq!(label, "estimated-location-scale-gaussian");
-    assert_eq!(arm, MovingLawArm::LocationScaleGaussian);
-    assert!(matches!(measure, LatentMeasureKind::StandardNormal));
-    assert_eq!(certificate.fitted, MovingLawArm::LocationScaleGaussian);
-    assert_eq!(certificate.chosen, MovingLawArm::LocationScaleGaussian);
-    let local = certificate
-        .arms
-        .iter()
-        .find(|s| s.arm == MovingLawArm::Local)
-        .expect("the local arm is scored");
-    assert!(
-        local.difference > local.row_se,
-        "the local law must lose on a location-scale law: {local:?}"
-    );
+    let (name, measure, certificate) = fit("y ~ x1 + x2", &normal_law(10_000));
+    assert_eq!(name, "estimated-location-scale-gaussian");
+    assert!(matches!(measure, LatentMeasureKind::StandardNormal), "{measure:?}");
+    let normal = MovingLawArm::LocationScaleGaussian;
+    assert_eq!((certificate.fitted, certificate.chosen), (normal, normal));
+    let local = certificate.arms.iter().find(|score| score.arm == MovingLawArm::Local);
+    assert!(local.is_some_and(|score| score.difference > score.row_se), "{local:?}");
 }
 
+/// The rows decide which data are held out, and all sums go in their order (#1045).
 #[test]
 fn the_moving_law_certificate_does_not_depend_on_the_worker_pool_2926() {
-    init_parallelism();
-    let data = location_scale(3_000);
-    let on_pool = |threads: usize| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap_or_else(|e| panic!("failed to build a {threads}-thread pool: {e}"))
-            .install(|| certified("y ~ x1 + x2", &data).3)
-    };
-    let wide = on_pool(rayon::current_num_threads().clamp(4, 8));
-    let narrow = on_pool(2);
-    assert_eq!(
-        (wide.argmin, wide.chosen),
-        (narrow.argmin, narrow.chosen),
-        "the chosen arm must not depend on the pool"
-    );
-    assert_eq!(wide.rows, narrow.rows);
-    // The certificate's noise scale: the largest paired standard error in it.
-    let noise = wide.arms.iter().map(|s| s.row_se).fold(0.0_f64, f64::max);
-    let floor = 1e-6 * noise;
-    for (a, b) in wide.arms.iter().zip(narrow.arms.iter()) {
+    let data = normal_law(3_000);
+    let [wide, narrow] = [4, 2].map(|threads| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool");
+        pool.install(|| fit("y ~ x1 + x2", &data).2)
+    });
+    let result = |c: &MovingLawCertificate| (c.argmin, c.chosen, c.rows, c.arms.len());
+    assert_eq!(result(&wide), result(&narrow));
+    let noise = wide.arms.iter().map(|score| score.row_se).fold(0.0, f64::max);
+    for (a, b) in wide.arms.iter().zip(&narrow.arms) {
         assert_eq!(a.arm, b.arm);
-        assert!(
-            (a.loss - b.loss).abs() <= floor && (a.difference - b.difference).abs() <= floor,
-            "{:?}: the loss moved between pools by more than 1e-6 of its standard error: \
-             {a:?} vs {b:?}",
-            a.arm
-        );
+        let moved = (a.loss - b.loss).abs().max((a.difference - b.difference).abs());
+        assert!(moved <= 1e-6 * noise, "{a:?} is not {b:?}");
     }
 }
