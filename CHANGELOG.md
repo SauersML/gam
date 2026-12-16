@@ -3,9 +3,9 @@
 - **A survival marginal-slope fit on several scores needs less memory, and names a shape it does not
   follow** (gam#2949). The certificate that chooses the scores' law kept a covariance for every
   person, arm and fold; it now forms each when it reads it: 89 MB instead of 1,879 MB at the peak
-  for 50,000 people and 12 covariates, with the same laws. Where the third moment of a score still changes with the
-  covariates after its mean and variance are taken out, the fit is recorded uncertified with that
-  score's name, because no law of several scores follows a moving shape yet.
+  for 50,000 people and 12 scores, with the same laws. Where the third moment of a score still
+  changes with the covariates after its mean and variance are taken out, the fit is recorded
+  uncertified with that score's name, because no law of several scores follows a moving shape yet.
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
   carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
   `exp(x²/2)` towards the edge of the grid and is then exponentiated. At order 33 ordinary cohorts
@@ -465,7 +465,7 @@
   rule applies to it unchanged. The converged fit now certifies its arm, for the whole score
   vector, against the closed form on the scores as given, the closed form on the calibrated
   scores and the finite joint law of the calibrated scores, and re-solves where another arm is
-  preferred.
+  preferred. No arm follows a joint law whose shape moves with the covariates.
   Carrying the arm means carrying its map: `SurvivalJointLatentLaw` gains one
   `Option<LatentZConditionalCalibration>` per coordinate (`#[serde(default)]`, so every law
   written before this reads back as "no coordinate was calibrated"), prediction applies each
