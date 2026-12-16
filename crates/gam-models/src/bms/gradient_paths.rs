@@ -860,21 +860,10 @@ pub(super) fn rigid_pooled_probit_pilot_eta(
 pub(super) fn joint_rho_seed(
     marginal_penalties: usize,
     slope_penalties: usize,
-    absorber_rho0: Option<f64>,
     extra_rho0: &[f64],
 ) -> Array1<f64> {
     let rho_dim = marginal_penalties + slope_penalties + extra_rho0.len();
     let mut rho0vec = Array1::<f64>::zeros(rho_dim);
-    // The #461 influence-absorber ridge is the TRAILING marginal coordinate
-    // (see `marginal_penalties_with_influence_ridge`); it is REML-learned like
-    // every other penalty but seeds at the ln(n) leakage scale instead of 0.
-    if let Some(seed) = absorber_rho0 {
-        assert!(
-            marginal_penalties > 0,
-            "an absorber rho0 seed requires at least one marginal penalty to land in"
-        );
-        rho0vec[marginal_penalties - 1] = seed;
-    }
     for (idx, &value) in extra_rho0.iter().enumerate() {
         rho0vec[marginal_penalties + slope_penalties + idx] = value;
     }
