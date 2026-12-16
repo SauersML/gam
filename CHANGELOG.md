@@ -8,7 +8,7 @@
   that `summary()`, `predict()` and `sample()` use. Gone from Rust: `inference::rho_posterior`,
   `gam_problem::rho_posterior`, the option, the two `FitArtifacts` fields, and
   `psis::{shape_standard_error, reliable_sample_size}`. `WeightTailShape` lives in `gam_solve::psis`.
-  With it go the `general-mcmc` dependency and 0 of the 931 packages in the lock file. Models saved
+  With it go the `general-mcmc` dependency and 498 of the 931 packages in the lock file. Models saved
   before this version must be refitted.
 
 - **A debiased functional's standard error is that of the debiased estimate.** `debiased_functional`
