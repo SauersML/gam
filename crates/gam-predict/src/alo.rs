@@ -975,10 +975,19 @@ mod tests {
         let positive = |rank: usize, x: f64| {
             -(1.0 - (rank as f64 + 0.5) / 160.0).ln() * (1.0 + (4.0 * x).sin()).exp()
         };
+        // The link with two parameters of its own has the data another test fits it to.
+        let learned = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../gam-cli/tests/fixtures/bug_hunt_sas_link_cap_guard.csv"
+        );
+        let mut learned = csv::Reader::from_path(learned).expect("fixture");
+        let headers = learned.headers().expect("headers").iter().map(str::to_string).collect();
+        let records = learned.records().collect::<Result<Vec<_>, _>>().expect("records");
+        let learned = encode_recordswith_inferred_schema(headers, records).expect("table");
         for (family, link, table) in [
             ("binomial", "cloglog", table(&event)),
             ("binomial", "probit", table(&event)),
-            ("binomial", "sas", table(&event)),
+            ("binomial", "sas", learned),
             ("gamma", "log", table(&positive)),
         ] {
             let config = FitConfig {
