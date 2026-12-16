@@ -5821,6 +5821,54 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
     }
 }
 
+/// `gam generate` on a weighted Gaussian fit draws row `i` with variance `σ²/wᵢ`, read from the saved
+/// weight column of the new data.
+#[test]
+fn generate_reads_the_weight_column_of_a_weighted_fit() {
+    let dir = tempdir().expect("tempdir");
+    let train = dir.path().join("train.csv");
+    let model = dir.path().join("model.json");
+    let out = dir.path().join("draws.csv");
+    let mut csv = String::from("x,y,w\n");
+    for i in 0..60 {
+        let x = i as f64 / 60.0;
+        let wobble = [0.3, -0.5, 0.2, 0.4, -0.4][i % 5];
+        let w = if i % 2 == 0 { 1.0 } else { 100.0 };
+        csv.push_str(&format!("{x},{},{w}\n", 1.0 + x + wobble / f64::sqrt(w)));
+    }
+    fs::write(&train, csv).expect("write the weighted training table");
+    let mut args = location_scale_fit_args(train.clone(), model.clone(), "y ~ x", "1");
+    args.predict_noise = None;
+    args.weights_column = Some("w".to_string());
+    run_fit(args).expect("weighted Gaussian fit");
+    let draws = 400;
+    run_generate(GenerateArgs {
+        model,
+        data: train,
+        n_draws: draws,
+        seed: Some(7),
+        out: Some(out.clone()),
+    })
+    .expect("a weighted model generates from a table with its weight column");
+    let mut values = vec![Vec::new(); 2];
+    for record in csv::Reader::from_path(&out).expect("read draws").records() {
+        let record = record.expect("draw record");
+        let row: usize = record[1].parse().expect("row");
+        if row < 2 {
+            values[row].push(record[2].parse::<f64>().expect("value"));
+        }
+    }
+    let [light, heavy] = [0, 1].map(|row: usize| {
+        let mean = values[row].iter().sum::<f64>() / draws as f64;
+        (values[row].iter().map(|v| (v - mean).powi(2)).sum::<f64>() / draws as f64).sqrt()
+    });
+    // Each standard deviation has a relative standard error of `1/√(2·400)`.
+    assert!(
+        (light / heavy / 10.0 - 1.0).abs() < 0.2,
+        "a weight of 100 divides the standard deviation by 10: {light} against {heavy}"
+    );
+}
+
 #[test]
 fn parse_survival_time_basis_accepts_ispline() {
     let cfg = parse_survival_time_basis_config("ispline", 2, 6)
