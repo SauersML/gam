@@ -14,7 +14,9 @@
 //! was `+∞` at every ρ for every non-unit weight vector.
 
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
+use gam_solve::estimate::{
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 
@@ -58,20 +60,13 @@ fn firth_opts() -> ExternalOptimOptions {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![0, 0],
-        linear_constraints: None,
-        firth_bias_reduction: Some(true),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![0, 0],
+            firth_bias_reduction: true,
+            ..FitOptions::default()
+        },
     }
 }
 

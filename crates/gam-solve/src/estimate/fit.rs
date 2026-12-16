@@ -239,7 +239,7 @@ where
     // reports the routing problem instead of a secondary y-domain violation.
     super::external_options::resolve_external_family(
         &resolved_family,
-        Some(opts.firth_bias_reduction),
+        opts.firth_bias_reduction,
     )?;
     // Per-family response-support validation, owned by the family type.
     // Gamma `y > 0`, Poisson `y ≥ 0` (#4572), NegativeBinomial non-negative integer counts,
@@ -259,22 +259,11 @@ where
     validate_penalty_specs(&specs, x.ncols(), "fit_gam_with_penalty_specs")?;
     let ext_opts = ExternalOptimOptions {
         family: resolved_family,
-        latent_cloglog: opts.latent_cloglog,
-        mixture_link: opts.mixture_link.clone(),
-        optimize_mixture: opts.optimize_mixture,
-        sas_link: effective_sas_link,
-        optimize_sas: opts.optimize_sas,
-        compute_inference: opts.compute_inference,
-        skip_rho_posterior_inference: opts.skip_rho_posterior_inference,
-        max_iter: opts.max_iter,
-        tol: opts.tol,
-        nullspace_dims,
-        linear_constraints: opts.linear_constraints.clone(),
-        firth_bias_reduction: Some(opts.firth_bias_reduction),
-        // Propagate caller's rho_prior so inner outer-REML minimizes the
-        // same objective as paths that build ExternalOptimOptions directly.
-        rho_prior: opts.rho_prior.clone(),
-        persistent_warm_start_store: opts.persistent_warm_start_store.clone(),
+        fit: FitOptions {
+            sas_link: effective_sas_link,
+            nullspace_dims,
+            ..opts.clone()
+        },
     };
 
     let result = optimize_external_designwith_heuristic_log_lambdas_andwarm_start(

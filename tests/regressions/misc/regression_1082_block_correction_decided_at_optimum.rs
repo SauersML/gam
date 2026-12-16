@@ -41,7 +41,9 @@
 
 use csv::StringRecord;
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
-use gam::estimate::{ExternalOptimOptions, optimize_external_designwith_heuristic_log_lambdas};
+use gam::estimate::{
+    ExternalOptimOptions, FitOptions, optimize_external_designwith_heuristic_log_lambdas,
+};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitRequest, encode_recordswith_inferred_schema, init_parallelism};
@@ -102,20 +104,15 @@ fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str)
                 ResponseFamily::Poisson,
                 InverseLink::Standard(StandardLink::Log),
             ),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: false,
-            skip_rho_posterior_inference: true,
-            max_iter: 300,
-            tol: 1.0e-8,
-            nullspace_dims: design.nullspace_dims.clone(),
-            linear_constraints: design.linear_constraints.clone(),
-            firth_bias_reduction: Some(false),
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            fit: FitOptions {
+                compute_inference: false,
+                skip_rho_posterior_inference: true,
+                max_iter: 300,
+                tol: 1.0e-8,
+                nullspace_dims: design.nullspace_dims.clone(),
+                linear_constraints: design.linear_constraints.clone(),
+                ..FitOptions::default()
+            },
         },
     }
 }

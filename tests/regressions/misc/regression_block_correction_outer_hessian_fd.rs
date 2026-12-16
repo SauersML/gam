@@ -28,8 +28,8 @@ use csv::StringRecord;
 use gam::matrix::DesignMatrix;
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient, evaluate_externalhessian,
-    optimize_external_designwith_heuristic_log_lambdas,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+    evaluate_externalhessian, optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam::smooth::{BlockwisePenalty, build_term_collection_design};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -228,23 +228,15 @@ impl Criterion {
 fn standard_options(family: LikelihoodSpec) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family,
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        // The formula/CLI policy (`canonical_standard_fit_options`): the
-        // smoothing-corrected covariance comes from the outer Hessian, not
-        // from the Tier-1/Tier-2 rho-posterior escalation this flag gates.
-        skip_rho_posterior_inference: true,
-        max_iter: 300,
-        tol: 1.0e-10,
-        nullspace_dims: Vec::new(),
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            // The formula/CLI policy (`canonical_standard_fit_options`): the
+            // smoothing-corrected covariance comes from the outer Hessian, not
+            // from the Tier-1/Tier-2 rho-posterior escalation this flag gates.
+            skip_rho_posterior_inference: true,
+            max_iter: 300,
+            tol: 1.0e-10,
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -274,8 +266,8 @@ fn fitted_formula_criterion(
     let design = build_term_collection_design(request.data.view(), &request.spec)
         .expect("build the design");
     let mut opts = standard_options(request.family.clone());
-    opts.nullspace_dims = design.nullspace_dims.clone();
-    opts.linear_constraints = design.linear_constraints.clone();
+    opts.fit.nullspace_dims = design.nullspace_dims.clone();
+    opts.fit.linear_constraints = design.linear_constraints.clone();
     let offset = &*request.offset + &design.affine_offset;
     let fit = optimize_external_designwith_heuristic_log_lambdas(
         request.y.view(),
@@ -313,7 +305,7 @@ fn sparse_binomial_single_coefficient_block_hessian_matches_differences() {
     let mut y = Array1::<f64>::zeros(observations);
     y[0] = 1.0;
     let mut opts = standard_options(logit());
-    opts.nullspace_dims = vec![0];
+    opts.fit.nullspace_dims = vec![0];
     let criterion = Criterion {
         y,
         weights: Array1::ones(observations),

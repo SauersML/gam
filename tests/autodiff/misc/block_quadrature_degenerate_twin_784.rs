@@ -10,7 +10,7 @@
 //! m = 2 directions and the flagged eigenvalue's twin sits at gap 0 against a resolution of 6.3e-15. At ρ = [−2, −1]
 //! the same directions are flagged and nothing declines.
 
-use gam::estimate::{ExternalOptimOptions, evaluate_externalcost};
+use gam::estimate::{ExternalOptimOptions, FitOptions, evaluate_externalcost};
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam_problem::FailureCategory;
@@ -19,24 +19,18 @@ use ndarray::{Array1, Array2, array};
 
 fn logit_options() -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: false,
-        skip_rho_posterior_inference: true,
-        max_iter: 200,
-        tol: 1e-12,
-        nullspace_dims: vec![0, 0],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            compute_inference: false,
+            skip_rho_posterior_inference: true,
+            max_iter: 200,
+            tol: 1e-12,
+            nullspace_dims: vec![0, 0],
+            ..FitOptions::default()
+        },
     }
 }
 

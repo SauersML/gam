@@ -41,7 +41,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let options = FitOptions {
         nullspace_dims: serde_json::from_value(problem["nullspace_dims"].clone())?,
-        compute_inference: true,
         ..FitOptions::default()
     };
     let weights = Array1::ones(y.len());

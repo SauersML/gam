@@ -1474,7 +1474,7 @@ pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X
 where
     X: Into<DesignMatrix>,
 {
-    if opts.family.is_binomial_mixture() && opts.mixture_link.is_none() {
+    if opts.family.is_binomial_mixture() && opts.fit.mixture_link.is_none() {
         crate::bail_invalid_estim!("BinomialMixture requires mixture_link specification");
     }
     let x = x.into();
@@ -1486,14 +1486,14 @@ where
     validate_penalty_specs(&s_list, p, "external-design fit")?;
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
-        &opts.nullspace_dims,
+        &opts.fit.nullspace_dims,
         p,
         "external-design fit",
     )?;
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &s_list);
     let x_fit = conditioning.apply_to_design(&x);
     let fit_linear_constraints =
-        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
+        conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
     let k = canonical.len();
     if active_nullspace_dims.len() != k {
         crate::bail_invalid_estim!(
@@ -1531,7 +1531,7 @@ where
         opts.family,
         cfg.link_function(),
         design_kind,
-        opts.max_iter,
+        opts.fit.max_iter,
         cfg.firth_bias_reduction
     );
 
@@ -1561,7 +1561,7 @@ where
     let response_center = gaussian_identity_response_center(
         &cfg,
         &conditioning,
-        opts.linear_constraints.is_some(),
+        opts.fit.linear_constraints.is_some(),
         y_o.view(),
         w_o.view(),
         offset_o.view(),
@@ -1583,7 +1583,7 @@ where
     let response_scale = gaussian_identity_response_scale(
         &cfg,
         &conditioning,
-        opts.linear_constraints.is_some(),
+        opts.fit.linear_constraints.is_some(),
         response_center.unwrap_or(0.0),
         y_o.view(),
         w_o.view(),
@@ -1614,7 +1614,7 @@ where
         None,
         fit_linear_constraints.clone(),
     )?;
-    reml_state.set_rho_prior(opts.rho_prior.clone());
+    reml_state.set_rho_prior(opts.fit.rho_prior.clone());
     // #1082: this search decides the #784 block-local correction's admission
     // once, at its certified Laplace optimum, so no evaluation before that (the
     // canonical-key and nuisance anchors at ρ = 0, the prepass, every seed) can
@@ -1693,7 +1693,7 @@ where
         upper_is_limit: rho_upper_is_limit,
         ..
     } = rho_resolvability;
-    if let Some(store) = opts.persistent_warm_start_store.clone() {
+    if let Some(store) = opts.fit.persistent_warm_start_store.clone() {
         // Attach only after the canonical nuisance anchor so cache history
         // cannot influence the criterion frame.
         reml_state.attach_persistent_warm_start_store(store);
@@ -1709,14 +1709,14 @@ where
     let canon_keys = reml_state.canonical_rho_keys(k);
 
     let reml_tol = cfg.reml_convergence_tolerance;
-    let reml_max_iter = opts.max_iter;
+    let reml_max_iter = opts.fit.max_iter;
     let outer_eval_idx = AtomicUsize::new(0usize);
-    let mixture_optspec = if opts.optimize_mixture {
-        opts.mixture_link.clone()
+    let mixture_optspec = if opts.fit.optimize_mixture {
+        opts.fit.mixture_link.clone()
     } else {
         None
     };
-    let sas_optspec = if opts.optimize_sas {
+    let sas_optspec = if opts.fit.optimize_sas {
         effective_sas_link
     } else {
         None
@@ -2970,18 +2970,19 @@ where
     // fit. A refusal selects the factorized/diagonal path before any optional
     // covariance, influence, or smoothing-correction matrix is built.
     let dense_covariance_reservation = opts
+        .fit
         .compute_inference
         .then(|| reserve_dense_covariance_bundle(pirls_res.reparam_result.qs.nrows()))
         .flatten();
     let factorized_inference_reservation =
-        if opts.compute_inference && dense_covariance_reservation.is_none() {
+        if opts.fit.compute_inference && dense_covariance_reservation.is_none() {
             reserve_factorized_inference_state(pirls_res.reparam_result.qs.nrows())
         } else {
             None
         };
 
     let needs_constrained_posterior = fit_linear_constraints.is_some();
-    if opts.compute_inference || needs_constrained_posterior {
+    if opts.fit.compute_inference || needs_constrained_posterior {
         // EDF by block using stabilized H and penalty roots in transformed basis.
         let h = &pirls_res.stabilizedhessian_transformed;
         let p_dim = h.nrows();
@@ -3276,7 +3277,7 @@ where
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let profiled_gaussian_standard_deviation = match resolved_likelihood_scale {
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => {
-            let denom = if opts.compute_inference || needs_constrained_posterior {
+            let denom = if opts.fit.compute_inference || needs_constrained_posterior {
                 n - edf_total
             } else {
                 n
@@ -3708,10 +3709,10 @@ where
         _ => None,
     };
 
-    if opts.compute_inference || needs_constrained_posterior {
+    if opts.fit.compute_inference || needs_constrained_posterior {
         penalized_hessian = map_hessian_to_original_basis(&pirls_res)?;
     }
-    if opts.compute_inference {
+    if opts.fit.compute_inference {
         let qs = &pirls_res.reparam_result.qs;
 
         // Auto-select covariance strategy from the runtime resource policy.
@@ -4172,7 +4173,7 @@ where
         // `NotComputed(InferenceNotRequested)` set above. A requested run is not
         // charged to the search (#3010), so the fitted model, its search-work
         // counters included, is the same either way.
-        if !opts.skip_rho_posterior_inference {
+        if !opts.fit.skip_rho_posterior_inference {
             (rho_posterior, rho_posterior_escalation) =
                 reml_state.arena.without_charging_the_search(|| {
                     reml_state.rho_posterior_inference(
@@ -4556,7 +4557,7 @@ where
             &pirls_res.solveweights * &(&pirls_res.solveworking_response - &pirls_res.final_eta);
         WorkingResidual::of(pirls_res.solveweights.view(), scores.view())
     };
-    let inference = opts.compute_inference.then(|| FitInference {
+    let inference = opts.fit.compute_inference.then(|| FitInference {
         edf_by_block,
         penalty_block_trace,
         edf_rank_bound,
@@ -4745,7 +4746,7 @@ where
         used_device: pirls_res.used_device,
         max_abs_eta: pirls_res.max_abs_eta,
         constraint_kkt: pirls_res.constraint_kkt.clone(),
-        geometry: (opts.compute_inference || needs_constrained_posterior).then(|| FitGeometry {
+        geometry: (opts.fit.compute_inference || needs_constrained_posterior).then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta_orig_internal.len()]),
             penalized_hessian: penalized_hessian.into(),
             constrained_posterior,
@@ -4794,7 +4795,7 @@ where
                 state,
                 covariance: final_mixture_param_covariance,
             }
-        } else if let Some(state) = opts.latent_cloglog {
+        } else if let Some(state) = opts.fit.latent_cloglog {
             FittedLinkState::LatentCLogLog { state }
         } else if let Some(state) = final_sas_state {
             if opts.family.is_binomial_sas() {
