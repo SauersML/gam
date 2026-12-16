@@ -3229,8 +3229,8 @@ mod adaptive_spatial_resolution_tests {
         // Both ends are flat.
         let flat = "y ~ s(x, bc=clamped)";
         assert_eq!(wanted(flat, None, noise, |_, _| 1.0), [false]);
-        let turn = std::f64::consts::TAU;
-        assert_eq!(wanted(flat, None, noise, |x, _| (turn * 10.0 * x).cos()), [true]);
+        let waves = |x: f64, _: f64| (20.0 * std::f64::consts::PI * x).cos();
+        assert_eq!(wanted(flat, None, noise, waves), [true]);
     }
 
     /// The same for a tensor smooth, split by split: a wave along `z` asks for a
