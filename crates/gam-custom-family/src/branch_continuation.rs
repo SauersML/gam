@@ -559,8 +559,10 @@ fn continues_its_branch<F: CustomFamily + Clone + Send + Sync + 'static>(
 /// caller's own starting coefficients.
 #[derive(Clone, Copy)]
 pub(crate) struct ModeStarts<'a> {
-    /// The accepted incumbent's mode.
+    /// The accepted incumbent's mode, or the canonical seed after the cold switch (#2349).
     pub(crate) incumbent: Option<&'a ConstrainedWarmStart>,
+    /// The walk's own mode, where the canonical seed has the incumbent's place.
+    pub(crate) walk: Option<&'a ConstrainedWarmStart>,
     /// The fit's fixed starts, the same at every evaluation of one fit.
     pub(crate) fixed: &'a [Option<ConstrainedWarmStart>],
 }
@@ -628,11 +630,12 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
     };
     let incumbent_seed = SeedIdentity::of(starts.incumbent);
     let rivals: Vec<(usize, Option<&ConstrainedWarmStart>)> = starts
-        .fixed
-        .iter()
+        .walk
+        .map(Some)
+        .into_iter()
+        .chain(starts.fixed.iter().map(Option::as_ref))
         .enumerate()
-        .filter(|(_, seed)| SeedIdentity::of(seed.as_ref()) != incumbent_seed)
-        .map(|(index, seed)| (index, seed.as_ref()))
+        .filter(|(_, seed)| SeedIdentity::of(*seed) != incumbent_seed)
         .collect();
     let incumbent = match starts
         .incumbent

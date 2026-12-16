@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A smoothing search that starts over keeps the solution it had.** When such a search stalls
+  because its evaluations depend on the ones before them, it starts every later evaluation from
+  one fixed point. It then forgot the coefficients of the point it stood on, and where the fixed
+  point leads to a worse solution, no step from there was accepted and the fit was refused. Both
+  are tried now, and the better one counts.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
