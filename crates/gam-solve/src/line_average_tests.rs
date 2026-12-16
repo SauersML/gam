@@ -157,7 +157,7 @@ fn a_failed_fit_and_an_unusable_one_are_refused() {
 }
 
 #[test]
-fn the_covariance_holds_the_spread_within_and_between_the_nodes() {
+fn the_covariance_is_the_spread_between_the_nodes_plus_their_own() {
     let got = average_over_line(Line::Whole { centre: 0.0, scale: 1.0 }, 1e-4, |x, _| {
         let own = array![[1.0 + x * x, 0.5], [0.5, 2.0]];
         Ok::<_, Infallible>(LinePoint {
@@ -168,7 +168,10 @@ fn the_covariance_holds_the_spread_within_and_between_the_nodes() {
         })
     })
     .expect("a normal density has an average");
-    let covariance = got.covariance(|own| own.view());
+    let mut covariance = got.covariance_of_means();
+    for node in &got.nodes {
+        covariance.scaled_add(node.weight, &node.point.carried);
+    }
     let exact = array![[3.0, -1.5], [-1.5, 6.0]];
     let off = (&covariance - &exact).mapv(f64::abs).fold(0.0_f64, |top, value| top.max(*value));
     assert!(off < 1e-3, "{covariance}");

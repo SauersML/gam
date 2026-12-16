@@ -16,7 +16,7 @@
 //!
 //! A valley of `V` much narrower than the step and between two points is not seen.
 
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2};
 use std::collections::BTreeMap;
 
 /// The line and the length on which the fit changes along it. The length and the centre decide how
@@ -74,11 +74,11 @@ pub struct LineAverage<P> {
 }
 
 impl<P> LineAverage<P> {
-    /// The covariance of the coefficients, from the covariance `own` reads at each node.
-    pub fn covariance(&self, own: impl Fn(&P) -> ArrayView2<'_, f64>) -> Array2<f64> {
+    /// The covariance of the means between the nodes. The covariance of the coefficients is this
+    /// plus the weighted sum of the nodes' own.
+    pub fn covariance_of_means(&self) -> Array2<f64> {
         let mut total = Array2::zeros((self.mean.len(), self.mean.len()));
         for node in &self.nodes {
-            total.scaled_add(node.weight, &own(&node.point.carried));
             let away = &node.point.mean - &self.mean;
             for (mut row, &offset) in total.rows_mut().into_iter().zip(&away) {
                 row.scaled_add(node.weight * offset, &away);
