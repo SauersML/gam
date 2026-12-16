@@ -1,4 +1,5 @@
 use super::*;
+use gam_linalg::matrix::DenseDesignOperator;
 
 pub(crate) trait DriftDerivTraceExt {
     fn trace_logdet(&self, hop: &dyn HessianFactorization) -> f64;
@@ -571,6 +572,11 @@ impl DesignDriftOperator {
         cache: Option<&ProjectedFactorCache>,
     ) -> Array2<f64> {
         let energy = self.moved.len();
+        if self.moved.is_empty()
+            && let Some(energies) = self.x.structured_row_energy(factor.view())
+        {
+            return energies.insert_axis(ndarray::Axis(1));
+        }
         let columns = energy + 1 + usize::from(self.cross.is_some());
         let mut products = Array2::<f64>::zeros((self.x.nrows(), columns));
         self.for_each_projected_chunk(factor, cache, |rows, moved, xf| {

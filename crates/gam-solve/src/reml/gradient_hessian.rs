@@ -1149,6 +1149,7 @@ impl<'a> RemlState<'a> {
             warm_start_rho: RwLock::new(None),
             block_correction_admission: AtomicUsize::new(0),
             block_correction_value_band: std::sync::Mutex::new(None),
+            block_corrections: Default::default(),
             block_correction_decision: std::sync::Mutex::new(
                 BlockCorrectionDecision::AtFirstEngagedEvaluation,
             ),
@@ -1250,6 +1251,7 @@ impl<'a> RemlState<'a> {
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.p = p;
         self.nullspace_dims = nullspace_dims;
+        self.block_corrections = Default::default();
         self.coefficient_lower_bounds = coefficient_lower_bounds;
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
@@ -1372,6 +1374,7 @@ impl<'a> RemlState<'a> {
         self.reparam_invariant = reparam_invariant;
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.nullspace_dims = nullspace_dims;
+        self.block_corrections = Default::default();
         // The penalized Hessian / logdet depend on S(ψ); a new penalty
         // invalidates every memoized factorization and eval. The design-keyed
         // Gaussian Gram cache and its ψ-derivative are NOT cleared here: those
@@ -2942,11 +2945,18 @@ impl<'a> RemlState<'a> {
                 Ok(weights) => weights,
                 Err(_) => return None,
             };
-        let xtwx = match gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(
-            &self.x,
-            finite_weights,
-        ) {
-            Ok(m) => m,
+        // The sparse path keeps the product in sparse storage too, and one pass over
+        // the rows gives both.
+        let products = match self.x.as_sparse() {
+            Some(x) => x.xt_diag_x_upper(&weights_owned).map(|upper| {
+                let kept = Arc::new(upper.clone());
+                (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
+            }),
+            None => gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(&self.x, finite_weights)
+                .map(|dense| (dense, None)),
+        };
+        let (xtwx, xtwx_sparse_orig) = match products {
+            Ok(products) => products,
             Err(e) => {
                 log::debug!("[gaussian-fixed-cache] disabling cache: failed to build XᵀWX: {e}");
                 return None;
@@ -2954,32 +2964,6 @@ impl<'a> RemlState<'a> {
         };
         let xtwy = self.x.transpose_vector_multiply(&wz);
         let reference = self.gaussian_reference_fit(&xtwx, &xtwy)?;
-        // Build the matching sparse-path XᵀWX as well, when the design
-        // exposes a sparse form. The sparse REML path rebuilds
-        // H = XᵀWX + Sλ + δI per outer eval, so caching the constant
-        // XᵀWX contribution lets the inner assemble skip the SpGEMM.
-        let xtwx_sparse_orig = if let Some(sparse_design) = self.x.as_sparse() {
-            let sparse_start = std::time::Instant::now();
-            match crate::pirls::SparseXtwxPrecomputed::build(sparse_design.as_ref(), &weights_owned)
-            {
-                Ok(precomp) => {
-                    log::debug!(
-                        "[gaussian-fixed-cache] sparse XᵀWX nnz={} built in {:.3} ms",
-                        precomp.xtwxvalues.len(),
-                        sparse_start.elapsed().as_secs_f64() * 1e3
-                    );
-                    Some(Arc::new(precomp))
-                }
-                Err(e) => {
-                    log::debug!(
-                        "[gaussian-fixed-cache] sparse XᵀWX build failed; falling back: {e}"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let cache = Arc::new(crate::pirls::GaussianFixedCache {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
@@ -3113,7 +3097,6 @@ impl<'a> RemlState<'a> {
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
-            block_local_correction: Default::default(),
         })
     }
 
@@ -3165,22 +3148,14 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
-        // Gaussian-Identity fast path: reuse the per-RemlState `XᵀWX` cache
-        // built once from constant weights. The outer REML loop never
-        // mutates W for Gaussian, so the inner sparse assemble can scatter
-        // these values directly instead of re-running the SpGEMM.
+        // The weights of a Gaussian-identity fit never move, so its product is kept.
         let gaussian_cache = self.gaussian_fixed_cache_if_eligible();
-        let precomputed_xtwx = gaussian_cache
-            .as_ref()
-            .and_then(|c| c.xtwx_sparse_orig.as_ref().map(|arc| arc.as_ref()));
         let (hessian_weights, _, _) = self.hessian_surface_arrays(pirls_result.as_ref())?;
         let sparse_system = assemble_and_factor_sparse_penalized_system(
-            &mut workspace,
             x_sparse,
             &hessian_weights,
             &s_lambda,
-            precomputed_xtwx,
+            gaussian_cache.as_ref().and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
         )?;
         let lambdas_slice = lambdas.as_slice().ok_or_else(|| {
             EstimationError::InvalidInput(
@@ -3215,6 +3190,8 @@ impl<'a> RemlState<'a> {
             geometry: decision,
             h_total: Arc::new(Array2::zeros((0, 0))),
             sparse_exact: Some(Arc::new({
+                let logdet_h =
+                    gam_linalg::sparse_exact::logdet_from_factor(&sparse_system.factor)?;
                 let factor = Arc::new(sparse_system.factor);
                 // Takahashi selected inverse on the filled pattern of the factor
                 // already computed for log|H| (#3634): H^{-1} entries there make
@@ -3226,7 +3203,7 @@ impl<'a> RemlState<'a> {
                     factor,
                     takahashi,
                     hessian: Arc::new(sparse_system.h_sparse),
-                    logdet_h: sparse_system.logdet_h,
+                    logdet_h,
                     logdet_s_pos,
                     penalty_rank,
                     det1_values: Arc::new(det1_values),
@@ -3249,7 +3226,6 @@ impl<'a> RemlState<'a> {
                 cell
             },
             penalty_scores_at_mode: std::sync::OnceLock::new(),
-            block_local_correction: Default::default(),
         }))
     }
 

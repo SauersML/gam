@@ -215,16 +215,35 @@ fn closed_form_log_jets_agree_with_the_generic_construction_3317() {
     assert!(failures.is_empty(), "#3317:\n  {}", failures.join("\n  "));
 }
 
+/// `[W, W′, W″, W‴]` of the Bernoulli observed information from the generic
+/// variance and link program, which divides by `μ(1−μ)`.
+pub(super) fn bernoulli_ratio_tower(link: &InverseLink, eta: f64, y: f64, scale: f64) -> [f64; 4] {
+    use crate::mixture_link as links;
+    let jet = links::inverse_link_jet_for_inverse_link(link, eta).expect("inverse-link jet");
+    let h4 = links::inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("h4");
+    let h5 = links::inverse_link_pdffourth_derivative_for_inverse_link(link, eta).expect("h5");
+    let tower = gam_math::edm_row::EdmRow {
+        variance: gam_math::edm_row::EdmVariance::Bernoulli,
+        y,
+        scale,
+        eta,
+        link: [jet.mu, jet.d1, jet.d2, jet.d3, h4, h5],
+        one_minus_mu: links::inverse_link_complement_for_inverse_link(link, eta, jet.mu),
+    }
+    .observed_tower()
+    .expect("ratio tower");
+    [tower.w, tower.c, tower.d, tower.e]
+}
+
 #[test]
-fn observed_information_matches_dual_arithmetic_on_the_link_jet_3317() {
+fn observed_information_matches_the_ratio_tower_3317() {
     use gam_problem::{LinkComponent, MixtureLinkState, SasLinkState};
     use ndarray::array;
-    use num_dual::Dual3_64;
 
-    // `W = y·[(μ'/μ)² − μ''/μ] + (1−y)·[(μ'/(1−μ))² + μ''/(1−μ)]` in third-order dual numbers
-    // seeded with the inverse-link jet carries `W, W', W'', W'''`. Away from underflow that is a
-    // correct evaluation, so the two must agree to its error model on every link, including the
-    // flexible ones that go through the generic construction.
+    // Away from underflow the ratio tower is a correct evaluation of the same
+    // derivatives, so the two must agree to the tower's error model on every
+    // link, including the flexible ones that go through the generic
+    // construction.
     let sas = SasLinkState {
         epsilon: -0.3,
         log_delta: 0.25,
@@ -257,32 +276,15 @@ fn observed_information_matches_dual_arithmetic_on_the_link_jet_3317() {
     let mut failures = Vec::new();
     for link in &links {
         for eta in [-2.5, -0.7, 0.3, 1.8] {
-            let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(link, eta)
-                .expect("the inverse-link jet is defined");
-            let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                link, eta,
-            )
-            .expect("h4 is defined");
-            let h5 = crate::mixture_link::inverse_link_pdffourth_derivative_for_inverse_link(
-                link, eta,
-            )
-            .expect("h5 is defined");
-            let one_minus_mu =
-                crate::mixture_link::inverse_link_complement_for_inverse_link(link, eta, jet.mu);
-            let mu = Dual3_64::new(jet.mu, jet.d1, jet.d2, jet.d3);
-            let complement = Dual3_64::new(one_minus_mu, -jet.d1, -jet.d2, -jet.d3);
-            let slope = Dual3_64::new(jet.d1, jet.d2, jet.d3, h4);
-            let bend = Dual3_64::new(jet.d2, jet.d3, h4, h5);
-            let (up, down) = (slope / mu, slope / complement);
-            let (one_side, zero_side) = (up * up - bend / mu, down * down + bend / complement);
             for y in [0.0, 0.35, 1.0] {
-                let weight = (one_side * y + zero_side * (1.0 - y)) * (prior_weight / phi);
-                let reference = [weight.re, weight.v1, weight.v2, weight.v3];
+                let tower = bernoulli_ratio_tower(link, eta, y, prior_weight / phi);
                 let got = bernoulli_observed_information_jet(link, eta, y, phi, prior_weight)
                     .expect("the observed information is defined");
-                // Its terms are the same `~ρ^m` density ratios per side, so its error model is the
-                // one above, mixed by `y` and `1 − y` and scaled by `prior_weight/φ`; the log-jet
-                // route is the accurate one wherever the two differ.
+                // The tower's terms are the same `~ρ^m` density ratios per
+                // side, so its error model is the one above, mixed by `y` and
+                // `1 − y` and scaled by `prior_weight/φ`; the log-jet route is
+                // the accurate one wherever the two differ. Measured worst over
+                // this grid: 6.1 units (loglog `η = −2.5`, `μ = 5e-6`).
                 let exact = crate::mixture_link::bernoulli_log_jet6_for_inverse_link(link, eta)
                     .expect("the log jets are defined");
                 let rho_mu = 1.0 + exact.log_mu[0].abs();
@@ -294,12 +296,12 @@ fn observed_information_matches_dual_arithmetic_on_the_link_jet_3317() {
                             + prior_weight / phi
                                 * (y * rho_mu.powi(order)
                                     + (1.0 - y) * rho_complement.powi(order)));
-                    let ratio = (reference[k] - got[k]).abs() / model;
+                    let ratio = (tower[k] - got[k]).abs() / model;
                     if !(ratio <= 64.0) {
                         failures.push(format!(
-                            "{link:?} eta={eta} y={y} entry {k}: log-jet {:e} against dual \
+                            "{link:?} eta={eta} y={y} entry {k}: log-jet {:e} against tower \
                              {:e} ({ratio:.1} units of the error model)",
-                            got[k], reference[k],
+                            got[k], tower[k],
                         ));
                     }
                 }

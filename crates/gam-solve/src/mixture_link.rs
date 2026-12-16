@@ -2662,7 +2662,7 @@ fn log_inverse_link_jet_exact(eta: f64) -> InverseLinkJet {
 /// solver derivative seam accepts only its declared domain. For example,
 /// `eta = 705` remains a valid public prediction (`exp(705) ≈ 1.5e306`) but is
 /// a typed solver-domain refusal. Public predictions
-/// (`FamilyStrategy::inverse_link_jet`/`inverse_link_array`, the predict mean +
+/// (`ResolvedFamilyStrategy::inverse_link_jet`/`inverse_link_array`, the predict mean +
 /// delta-method SE path) therefore route here. Within the inclusive solver
 /// domain the two paths are byte-identical because both evaluate bare
 /// `exp(eta)` (issue #963).

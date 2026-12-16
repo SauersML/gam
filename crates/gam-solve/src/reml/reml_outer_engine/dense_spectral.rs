@@ -1,4 +1,5 @@
 use super::*;
+use gam_linalg::matrix::DenseDesignOperator;
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Dense spectral HessianFactorization implementation
@@ -1342,6 +1343,9 @@ impl HessianFactorization for DenseSpectralOperator {
             gam_gpu::linalg_dispatch::try_fast_spectral_leverage_diagonal(x, self.g_factor.view())
         {
             return gpu;
+        }
+        if let Some(energy) = x.structured_row_energy(self.g_factor.view()) {
+            return energy;
         }
         let chunk_rows = byte_balanced_row_chunk(p + rank, n);
         let mut start = 0usize;

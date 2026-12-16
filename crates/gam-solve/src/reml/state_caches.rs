@@ -1,5 +1,8 @@
+use super::canonical_rows::CanonicalRows;
 use super::*;
+use gam_math::branch_free::{Row, RowKernel, sweep_rows};
 use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
+use ndarray::ShapeBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 /// Ratio between the outer REML tolerance and the inner P-IRLS KKT tolerance
@@ -843,8 +846,10 @@ pub(crate) fn reml_fixed_glm_dispersion(
 /// penalty-score form instead left out `∇J·δ`, a first-order term, and
 /// measured `Δ_b ≈ 9.3` on the same fold's Firth retry.
 ///
-/// `D/2` and its η-score come from one fallible family row oracle; `φ = 1` for
-/// families whose reported deviance already carries the likelihood scale
+/// A canonical one-parameter family's rows are read in closed form
+/// ([`CanonicalRows`]). Every other family's `D/2` and η-score come from one
+/// fallible row oracle, as do the rows of a node that leaves the closed form's
+/// range; `φ = 1` for families whose reported deviance already carries the likelihood scale
 /// (including fixed-scale Gaussian and Beta), and is the EDM dispersion for
 /// unscaled Gamma/Tweedie deviance. With δ held fixed in coefficient space ρ
 /// does not appear in `ΔF` explicitly: it enters only through the mode `β̂(ρ)`
@@ -874,6 +879,7 @@ pub(crate) struct Gam784BlockTarget<'t> {
     /// The prior weights on the likelihood scale `-ln φ`, formed once for the
     /// node sweeps that evaluate every row at every quadrature node.
     pub(crate) row_measures: Vec<crate::pirls::DevianceRowMeasure>,
+    pub(crate) canonical_rows: Option<Arc<CanonicalRows>>,
     /// Family/link spec for the deviance and the inverse link.
     pub(crate) likelihood: GlmLikelihoodSpec,
     pub(crate) inverse_link: InverseLink,
@@ -913,21 +919,55 @@ pub(crate) struct Gam784BlockTarget<'t> {
 /// `(γ_p + γ_m(1 + γ_p))·(|X_t|·|V_b|·|t|)_i ≤ γ_{p+m}·(|X_t|·|V_b|·|t|)_i` (Higham,
 /// *ASNA* 2nd ed., §3.5, for the two products in turn), the same bound the other
 /// association carries, so the excess's rounding band reads the magnitude here.
+///
+/// Both are column-major: most nodes move few axes, and an unmoved axis's
+/// column is not read.
 #[derive(Clone)]
 pub(crate) struct Gam784BlockDesign {
     pub(crate) product: Array2<f64>,
     pub(crate) absolute: Array2<f64>,
 }
 
+/// `s = A t` for a column-major `A`, the moved axes in order. Every path (one
+/// node, the node batch, the rounding band, the second-order pass) forms `s`
+/// here, so the same `t` gives the bit-identical `s` on each.
+fn displacement_into(design: &Array2<f64>, t: ArrayView1<'_, f64>, s: &mut [f64]) {
+    assert_eq!(
+        t.len(),
+        design.ncols(),
+        "#784 block displacement length must match the block dimension"
+    );
+    s.fill(0.0);
+    for (column, &step) in design.columns().into_iter().zip(t) {
+        if step != 0.0 {
+            let column = column.to_slice().expect("the block design is column-major");
+            sweep_rows::<AddScaled, 1, 1, 1, 0>([step], [column], [&mut *s]);
+        }
+    }
+}
+
+struct AddScaled;
+impl RowKernel<1, 1, 1, 0> for AddScaled {
+    #[inline(always)]
+    fn at(row: Row<1, 1, 1>) -> ([f64; 1], [f64; 0]) {
+        ([row.parameters[0].mul_add(row.inputs[0], row.outputs[0])], [])
+    }
+}
+
 impl Gam784BlockDesign {
     pub(crate) fn new(x_transformed: &Array2<f64>, block_vecs: &Array2<f64>) -> Self {
-        Self {
-            product: gam_linalg::faer_ndarray::fast_ab(x_transformed, block_vecs),
-            absolute: gam_linalg::faer_ndarray::fast_ab(
-                &x_transformed.mapv(f64::abs),
-                &block_vecs.mapv(f64::abs),
-            ),
-        }
+        let shape = (x_transformed.nrows(), block_vecs.ncols()).f();
+        let mut design = Self {
+            product: Array2::zeros(shape),
+            absolute: Array2::zeros(shape),
+        };
+        gam_linalg::faer_ndarray::fast_ab_into(x_transformed, block_vecs, &mut design.product);
+        gam_linalg::faer_ndarray::fast_ab_into(
+            &x_transformed.mapv(f64::abs),
+            &block_vecs.mapv(f64::abs),
+            &mut design.absolute,
+        );
+        design
     }
 
     /// The design of the block's axis `r` alone.
@@ -945,110 +985,102 @@ impl Gam784BlockDesign {
     }
 }
 
+fn contiguous(rows: &Array1<f64>) -> &[f64] {
+    rows.as_slice().expect("the block target owns its rows")
+}
+
+/// One worker's row buffers for [`Gam784BlockTarget::node`].
+struct NodeScratch {
+    displacement: Vec<f64>,
+    score: Vec<f64>,
+    /// The half-deviances of an oracle node; `|X_t|·|V_b|·|t|` for the band of a
+    /// closed-form one.
+    rows: Vec<f64>,
+}
+
+impl NodeScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            displacement: vec![0.0; n],
+            score: vec![0.0; n],
+            rows: vec![0.0; n],
+        }
+    }
+}
+
 impl Gam784BlockTarget<'_> {
     /// The per-row displacement `s = X_t V_b t = A t` of a whitened block
     /// displacement `t`.
-    pub(crate) fn displacement(&self, t: &Array1<f64>) -> Array1<f64> {
-        let mut s = Array1::<f64>::zeros(self.block_design.product.nrows());
-        self.displacement_into(
-            t.view(),
-            s.as_slice_mut()
-                .expect("a freshly allocated displacement is contiguous"),
-        );
+    pub(crate) fn displacement(&self, t: ArrayView1<'_, f64>) -> Vec<f64> {
+        let mut s = vec![0.0; self.eta_hat.len()];
+        displacement_into(&self.block_design.product, t, &mut s);
         s
     }
 
-    /// [`Self::displacement`] into `s`: one sequential sum over the `m` block
-    /// axes per row. Every path (one node, the node batch, the rounding band)
-    /// forms `s` here, so the same `t` gives the bit-identical `s` on each.
-    fn displacement_into(&self, t: ndarray::ArrayView1<'_, f64>, s: &mut [f64]) {
-        let design = &self.block_design.product;
-        assert_eq!(
-            t.len(),
-            design.ncols(),
-            "#784 block displacement length must match the block dimension"
-        );
-        assert_eq!(
-            s.len(),
-            design.nrows(),
-            "#784 row displacement length must match the row count"
-        );
-        for (row, out) in design.rows().into_iter().zip(s.iter_mut()) {
-            let mut sum = 0.0_f64;
-            for (&a, &t_r) in row.iter().zip(t.iter()) {
-                sum += a * t_r;
-            }
-            *out = sum;
-        }
-    }
-
-    /// Evaluate `D(eta)/(2 phi)` and its full per-row eta gradient atomically.
-    /// The row oracle owns both channels, including canonical logit tails and
-    /// log-coordinate Bregman algebra for every log-link family.  An invalid
-    /// row therefore invalidates the entire draw; no zero-score surrogate is
-    /// ever paired with a different objective value.
-    pub(crate) fn likelihood_surface_at(
+    /// The excess, the displaced score and the rounding band at `t`. A row that
+    /// does not evaluate makes the whole node infeasible.
+    fn node(
         &self,
-        eta: &Array1<f64>,
-    ) -> Result<(f64, Array1<f64>), EstimationError> {
-        if !(self.phi.is_finite() && self.phi > 0.0) {
-            return Err(EstimationError::InvalidInput(format!(
-                "#784 likelihood scale must be finite and positive; got {}",
-                self.phi
-            )));
+        t: ArrayView1<'_, f64>,
+        scratch: &mut NodeScratch,
+        keep_score: bool,
+        with_band: bool,
+    ) -> BlockNodeEvaluation {
+        displacement_into(&self.block_design.product, t, &mut scratch.displacement);
+        let evaluated = self
+            .canonical_node(t, scratch, with_band)
+            .or_else(|| self.oracle_node(t, scratch, with_band).ok())
+            .filter(|(excess, _)| excess.is_finite());
+        match evaluated {
+            Some((excess, rounding_band)) => BlockNodeEvaluation {
+                excess,
+                rounding_band,
+                displaced_neg_score: keep_score.then(|| Array1::from_vec(scratch.score.clone())),
+            },
+            None => BlockNodeEvaluation {
+                excess: f64::INFINITY,
+                rounding_band: 0.0,
+                displaced_neg_score: None,
+            },
         }
-        let rows = crate::pirls::deviance_eta_rows_with_log_measure_scale(
-            self.y.view(),
-            eta,
-            &self.likelihood,
-            &self.inverse_link,
-            self.prior_weights.view(),
-            -self.phi.ln(),
-        )?;
-        let half_values: Vec<f64> = rows.iter().map(|row| row.half_deviance).collect();
-        let half_deviance =
-            crate::pirls::stable_finite_signed_sum(&half_values, "#784 scaled half-deviance")?;
-        let mut score = Array1::<f64>::zeros(rows.len());
-        for (i, row) in rows.into_iter().enumerate() {
-            let value = row.eta_score;
-            if !value.is_finite() {
-                return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                    row: i,
-                    quantity: "scaled deviance eta score",
-                    eta: eta[i],
-                    value,
-                });
-            }
-            score[i] = value;
-        }
-        Ok((half_deviance, score))
     }
 
-    pub(crate) fn neg_score_at(&self, eta: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        self.likelihood_surface_at(eta).map(|(_, score)| score)
-    }
-
-    /// The excess at one node of the batched sweeps, from its row displacement
-    /// `s = A t` ([`Self::displacement_into`]), with the displaced η-score
-    /// written into `score` when one is given. `half` is the calling worker's
-    /// half-deviance scratch.
-    ///
-    /// The same arithmetic as [`Self::excess_with_displaced_neg_score`], on the
-    /// serial row sweep: the batch parallelises over nodes, and a node that
-    /// forked again into its own rows would pay a fork/join round and a row
-    /// allocation per node for a sweep that is itself only arithmetic.
-    fn node_excess(
+    /// [`Self::node`]'s excess and band from the closed form, with the displaced
+    /// score left in the scratch.
+    fn canonical_node(
         &self,
-        s: ndarray::ArrayView1<'_, f64>,
-        half: &mut [f64],
-        mut score: Option<&mut [f64]>,
-    ) -> Result<f64, EstimationError> {
-        if !(self.phi.is_finite() && self.phi > 0.0) {
-            return Err(EstimationError::InvalidInput(format!(
-                "#784 likelihood scale must be finite and positive; got {}",
-                self.phi
-            )));
+        t: ArrayView1<'_, f64>,
+        scratch: &mut NodeScratch,
+        with_band: bool,
+    ) -> Option<(f64, f64)> {
+        let rows = self.canonical_rows.as_ref()?;
+        let NodeScratch { displacement: s, score, rows: moved } = scratch;
+        let weights = contiguous(&self.weights_obs);
+        let excess = rows.excess(s, weights, contiguous(&self.base_neg_score_at_mode), score);
+        if !excess.is_finite() {
+            return None;
         }
+        if !with_band {
+            return Some((excess, 0.0));
+        }
+        displacement_into(&self.block_design.absolute, t.mapv(f64::abs).view(), moved);
+        Some((excess, rows.excess_band(s, weights, moved, self.displacement_growth())))
+    }
+
+    /// The relative rounding of `s` against `|X_t|·|V_b|·|t|`.
+    fn displacement_growth(&self) -> f64 {
+        gam_linalg::roundoff::accumulation_growth(self.block_vecs.nrows() + self.block_vecs.ncols())
+    }
+
+    /// [`Self::canonical_node`] from the family's row oracle.
+    fn oracle_node(
+        &self,
+        t: ArrayView1<'_, f64>,
+        scratch: &mut NodeScratch,
+        with_band: bool,
+    ) -> Result<(f64, f64), EstimationError> {
+        let NodeScratch { displacement, score, rows: half } = scratch;
+        let s = ArrayView1::from(displacement.as_slice());
         crate::pirls::deviance_eta_rows_on_measures_into(
             self.y.view(),
             self.eta_hat.view(),
@@ -1057,125 +1089,70 @@ impl Gam784BlockTarget<'_> {
             &self.inverse_link,
             &self.row_measures,
             half,
-            score.as_deref_mut(),
+            Some(score.as_mut_slice()),
         )?;
         let scaled_half_deviance =
             crate::pirls::stable_finite_signed_sum(half, "#784 scaled half-deviance")?;
-        if let Some(score) = score {
-            if let Some(i) = score.iter().position(|value| !value.is_finite()) {
-                return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-                    row: i,
-                    quantity: "scaled deviance eta score",
-                    eta: self.eta_hat[i] + s[i],
-                    value: score[i],
-                });
-            }
+        if let Some(i) = score.iter().position(|value| !value.is_finite()) {
+            return Err(EstimationError::PirlsRowGeometryUnrepresentable {
+                row: i,
+                quantity: "scaled deviance eta score",
+                eta: self.eta_hat[i] + s[i],
+                value: score[i],
+            });
         }
-        self.remainder_at(scaled_half_deviance, s)
+        let excess = self.remainder_at(scaled_half_deviance, s)?;
+        let band = if with_band { self.oracle_band(t, s, half, score) } else { 0.0 };
+        Ok((excess, band))
     }
 
-    /// [`BlockExcessTarget::excess_band_and_displaced_neg_score_batch`] and the two
-    /// batches it extends, which differ only in whether each node's displaced score
-    /// is kept and its rounding band formed.
+    /// Every column of `draws` as a node. The nodes run in parallel and each
+    /// sweeps its rows serially: a row sweep is arithmetic, and splitting it
+    /// costs the same order as doing it (measured on 960 binomial rows, a serial
+    /// node loop over parallel row sweeps took 205 s on 1 core and 556 s on 32).
     fn node_batch(
         &self,
         draws: &Array2<f64>,
         keep_score: bool,
         with_band: bool,
     ) -> Vec<BlockNodeEvaluation> {
-        let m = self.block_lambdas.len();
-        let n = self.eta_hat.len();
-        let n_draws = draws.ncols();
-        assert_eq!(
-            draws.nrows(),
-            m,
-            "posterior displacement draw rows must match smoothing block count"
-        );
-
-        // Each node's rows move by `s = A t` with `A = X_t·V_b` formed once per
-        // target: `n·m` per node, into the worker's own `n`-row scratch. No
-        // `n × n_draws` displacement matrix is held, so a node's working set
-        // is its scratch rows and its kept score, whatever the chunk.
-        //
-        // Parallelise over nodes, which is where the independent work is, and
-        // sweep each node's rows serially (`node_excess`): a row sweep is
-        // arithmetic, and splitting it costs the same order as doing it.
-        //
-        // Measured on the geo_latlon fuzz family (n=960, p=11, binomial-logit),
-        // where this sampler was 45% of the profile, a serial node loop over a
-        // parallel row sweep got SLOWER with cores -- 205.0s at 1 core, 264.3s
-        // at 4, 304.3s at 16, 555.9s at 32 -- every additional worker another
-        // thief splitting a sweep too small to be worth splitting.
-        //
-        // Order is preserved: this is an indexed map into a `Vec`, so node `s`
-        // still lands at position `s` and the result is bit-identical to the
-        // serial loop. Each worker holds one half-deviance scratch and one
-        // row-displacement scratch of `n` rows, and a score scratch when a band
-        // is formed from a score it does not keep.
-        let infeasible = |excess: f64| BlockNodeEvaluation {
-            excess,
-            rounding_band: 0.0,
-            displaced_neg_score: None,
-        };
-        (0..n_draws)
+        (0..draws.ncols())
             .into_par_iter()
             .map_init(
-                || {
-                    let scratch = if with_band && !keep_score { n } else { 0 };
-                    (vec![0.0_f64; n], vec![0.0_f64; n], vec![0.0_f64; scratch])
-                },
-                |(half, rows, score_scratch), sidx| {
-                    self.displacement_into(draws.column(sidx), rows);
-                    let s = ndarray::ArrayView1::from(rows.as_slice());
-                    let mut kept = keep_score.then(|| Array1::<f64>::zeros(n));
-                    let score = match kept.as_mut() {
-                        Some(score) => Some(
-                            score
-                                .as_slice_mut()
-                                .expect("a freshly allocated score is contiguous"),
-                        ),
-                        None if with_band => Some(score_scratch.as_mut_slice()),
-                        None => None,
-                    };
-                    let excess = match self.node_excess(s, half, score) {
-                        Ok(excess) if excess.is_finite() => excess,
-                        Ok(excess) => return infeasible(excess),
-                        Err(_) => return infeasible(f64::INFINITY),
-                    };
-                    let rounding_band = if with_band {
-                        let score = match kept.as_ref() {
-                            Some(score) => score
-                                .as_slice()
-                                .expect("a freshly allocated score is contiguous"),
-                            None => score_scratch.as_slice(),
-                        };
-                        self.rounding_band_on_rows(draws.column(sidx), s, half, score)
-                    } else {
-                        0.0
-                    };
-                    BlockNodeEvaluation {
-                        excess,
-                        rounding_band,
-                        displaced_neg_score: kept,
-                    }
-                },
+                || NodeScratch::new(self.eta_hat.len()),
+                |scratch, node| self.node(draws.column(node), scratch, keep_score, with_band),
             )
             .collect()
     }
 
-    /// [`BlockExcessTarget::excess_rounding_band`] at `t` from the node's row sweep:
-    /// its displacement `s`, displaced scaled half-deviance rows `half` and displaced
-    /// η-scores `score`. One pass over the rows; see that method for the terms.
-    fn rounding_band_on_rows(
+    fn single_node(&self, t: &Array1<f64>, keep_score: bool, with_band: bool) -> BlockNodeEvaluation {
+        self.node(t.view(), &mut NodeScratch::new(self.eta_hat.len()), keep_score, with_band)
+    }
+
+    /// The rounding band of an oracle node, from what its sums accumulate:
+    /// - the displaced and base scaled half-deviances. Each is a compensated
+    ///   sum ([`crate::pirls::stable_finite_signed_sum`]: one division per
+    ///   term, a Neumaier pass, one rescaling product), within
+    ///   `compensated_band(2, Σ|row|)` at any row count, plus the rounding each
+    ///   row oracle commits forming its row: within
+    ///   `γ_{ROW_ORACLE_FORMATION_ROUNDINGS}·(|row| + |ψ'_i|)` (see that count).
+    /// - the displaced rows' argument `η̂_i + s_i`, one rounding, which moves
+    ///   row `i` by at most `u·|η_i|·|ψ'(η_i)|`.
+    /// - the linear Taylor term `ψ'(η̂)·s` and the observed quadratic
+    ///   `Σ_i W_i s_i²`, compensated sums of terms formed in one and two
+    ///   roundings.
+    /// - the three subtractions that combine those four sums.
+    /// - the displacement ([`BlockExcessTarget::excess_rounding_band`]).
+    fn oracle_band(
         &self,
-        t: ndarray::ArrayView1<'_, f64>,
-        s: ndarray::ArrayView1<'_, f64>,
+        t: ArrayView1<'_, f64>,
+        s: ArrayView1<'_, f64>,
         half: &[f64],
         score: &[f64],
     ) -> f64 {
         use gam_linalg::roundoff::{accumulation_growth, compensated_band, UNIT_ROUNDOFF};
         let absolute_t: Vec<f64> = t.iter().map(|value| value.abs()).collect();
-        let design_growth = accumulation_growth(self.block_vecs.nrows() + t.len());
+        let design_growth = self.displacement_growth();
         let sensitivity_growth = accumulation_growth(ROW_ORACLE_FORMATION_ROUNDINGS + 3);
         let (mut displaced_absolute, mut absolute_row_score) = (0.0_f64, 0.0_f64);
         let (mut argument_absolute, mut linear_absolute) = (0.0_f64, 0.0_f64);
@@ -1371,62 +1348,26 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     }
 
     fn excess(&self, t: &Array1<f64>) -> f64 {
-        let s = self.displacement(t);
-        let eta_disp = &self.eta_hat + &s;
-        let Ok((scaled_half_deviance, _score)) = self.likelihood_surface_at(&eta_disp) else {
-            return f64::INFINITY;
-        };
-        self.remainder_at(scaled_half_deviance, s.view())
-            .unwrap_or(f64::INFINITY)
+        self.single_node(t, false, false).excess
     }
 
-    /// The rounding band of [`Self::excess`] at `t`, from what its sums accumulate:
-    /// - the displaced and base scaled half-deviances. Each is a compensated
-    ///   sum ([`crate::pirls::stable_finite_signed_sum`]: one division per
-    ///   term, a Neumaier pass, one rescaling product), within
-    ///   `compensated_band(2, Σ|row|)` at any row count, plus the rounding each
-    ///   row oracle commits forming its row: within
-    ///   `γ_{ROW_ORACLE_FORMATION_ROUNDINGS}·(|row| + |ψ'_i|)` (see that count).
-    /// - the displaced rows' argument `η̂_i + s_i`, one rounding, which moves
-    ///   row `i` by at most `u·|η_i|·|ψ'(η_i)|`.
-    /// - the linear Taylor term `ψ'(η̂)·s` and the observed quadratic
-    ///   `Σ_i W_i s_i²`, compensated sums of terms formed in one and two
-    ///   roundings.
-    /// - the three subtractions that combine those four sums.
-    /// - the design product `s = (X_t V_b) t`, whose entries round within
-    ///   `γ_{p+m}·(|X_t|·|V_b|·|t|)_i` (Higham, *ASNA* 2nd ed., §3.5, for the two
-    ///   products in turn). The same computed `s` enters the displaced surface,
-    ///   the linear term and the quadratic, so a move `ε_i` in `s_i` moves the
-    ///   excess by `∂ΔF/∂s_i = ψ'(η̂_i + s_i) − ψ'(η̂_i) − W_i s_i` times it, to
-    ///   first order in `ε_i`. The three pieces cancel to `O(s_i²)` near the mode;
-    ///   the computed sensitivity carries the row oracle's rounding of
-    ///   `ψ'(η̂_i + s_i)` and the three operations that combine the pieces.
-    ///   Bounding the three moves apart, at `|ψ'(η̂_i + s_i)| + |ψ'(η̂_i)| +
-    ///   |W_i s_i|` against `γ_{p(m+1)}·Σ_j |x_ij|·‖δ‖∞`, made this term 99.7% of
-    ///   the composite rule's rounding floor on the log-capital-gain axis of the
-    ///   adult census fit (p = 96): a floor of 2.5e-7 against a paired error of
-    ///   5.4e-9 and a target of 1.5e-9, so the rule refused.
+    /// What the row surface rounds ([`CanonicalRows::excess_band`],
+    /// `Gam784BlockTarget::oracle_band`), and what the displacement
+    /// `s = (X_t V_b) t` does: its entries round within `γ_{p+m}·(|X_t|·|V_b|·|t|)_i`
+    /// (Higham, *ASNA* 2nd ed., §3.5, for the two products in turn). The same
+    /// computed `s` enters every term, so a move `ε_i` in `s_i` moves the excess by
+    /// `∂ΔF/∂s_i = ψ'(η̂_i + s_i) − ψ'(η̂_i) − W_i s_i` times it, to first order in
+    /// `ε_i`. The three pieces cancel to `O(s_i²)` near the mode; the computed
+    /// sensitivity carries their own rounding. Bounding the three moves apart, at
+    /// `|ψ'(η̂_i + s_i)| + |ψ'(η̂_i)| + |W_i s_i|` against
+    /// `γ_{p(m+1)}·Σ_j |x_ij|·‖δ‖∞`, made this term 99.7% of the composite rule's
+    /// rounding floor on the log-capital-gain axis of the adult census fit
+    /// (p = 96), and the rule refused.
     ///
     /// A row surface that does not evaluate returns `+∞`, which no bar passes.
     fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-        let s = self.displacement(t);
-        let n = s.len();
-        let (mut half, mut score) = (vec![0.0_f64; n], vec![0.0_f64; n]);
-        if crate::pirls::deviance_eta_rows_on_measures_into(
-            self.y.view(),
-            self.eta_hat.view(),
-            s.view(),
-            &self.likelihood,
-            &self.inverse_link,
-            &self.row_measures,
-            &mut half,
-            Some(&mut score),
-        )
-        .is_err()
-        {
-            return f64::INFINITY;
-        }
-        self.rounding_band_on_rows(t.view(), s.view(), &half, &score)
+        let node = self.single_node(t, false, true);
+        if node.excess.is_finite() { node.rounding_band } else { f64::INFINITY }
     }
 
     /// Zero: with `δ` held fixed in coefficient space, ρ reaches `ΔF` only
@@ -1442,21 +1383,18 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     }
 
     fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-        let s = self.displacement(t);
-        self.neg_score_at(&(&self.eta_hat + &s))
-            .map_err(|error| error.to_string())
+        self.single_node(t, true, false)
+            .displaced_neg_score
+            .ok_or_else(|| format!("#784 displaced score: a row does not evaluate at t = {t}"))
     }
 
     fn base_neg_score(&self) -> Result<Array1<f64>, String> {
         Ok(self.base_neg_score_at_mode.clone())
     }
 
-    /// One node of [`Self::excess_band_and_displaced_neg_score_batch`] (and of the
-    /// two batches it extends) holds its result entry and displaced score (n), plus a
-    /// row-displacement, a half-deviance and a score scratch of `n` rows each. The
-    /// scratches are one per worker, not per node, but a node is charged whole ones so
-    /// the bound holds for any split of the batch. The product `A = X_t·V_b` the nodes
-    /// read is the target's, formed once, not a node's.
+    /// A node's result entry and displaced score, and a whole [`NodeScratch`]:
+    /// the scratches are one per worker, but charging each node its own bounds
+    /// any split of the batch.
     fn node_working_bytes(&self) -> Option<usize> {
         let n = self.eta_hat.len();
         n.checked_mul(4)?
@@ -1465,33 +1403,11 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
             .checked_add(std::mem::size_of::<BlockNodeEvaluation>())
     }
 
-    /// Fused excess + displaced score sharing one row displacement `s = A t`
-    /// and one atomic row-oracle sweep at `η̂ + s`. Each row's value and score
-    /// are evaluated together on the same unprojected surface (#784, #1082).
     fn excess_with_displaced_neg_score(&self, t: &Array1<f64>) -> (f64, Option<Array1<f64>>) {
-        let s = self.displacement(t);
-        let eta_disp = &self.eta_hat + &s;
-        let Ok((scaled_half_deviance, ngs)) = self.likelihood_surface_at(&eta_disp) else {
-            return (f64::INFINITY, None);
-        };
-        let Ok(excess) = self.remainder_at(scaled_half_deviance, s.view()) else {
-            return (f64::INFINITY, None);
-        };
-        if excess.is_finite() {
-            (excess, Some(ngs))
-        } else {
-            (excess, None)
-        }
+        let node = self.single_node(t, true, false);
+        (node.excess, node.displaced_neg_score)
     }
 
-    /// Batched excess + displaced score over all importance draws (#784/#1082
-    /// hot path). A node's row displacement is `s = A t` with `A = X_t·V_b`
-    /// formed once per target, so a node costs `n·m` for its displacement where
-    /// re-forming `X_t·(V_b t)` cost `n·p`, and no `n × n_draws` displacement
-    /// matrix is held. Each node's `s` comes from [`Self::displacement_into`],
-    /// the same arithmetic as the one-node
-    /// [`Self::excess_with_displaced_neg_score`], so both see the bit-identical
-    /// `s`; the nodes run in parallel, each with its own serial row sweep.
     fn excess_with_displaced_neg_score_batch(
         &self,
         draws: &Array2<f64>,
@@ -1503,16 +1419,12 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     }
 
     fn excess_batch(&self, nodes: &Array2<f64>) -> Vec<f64> {
-        // The same BLAS-3 displacement path, with no score kept per node.
         self.node_batch(nodes, false, false)
             .into_iter()
             .map(|node| node.excess)
             .collect()
     }
 
-    /// The band from the same row sweep as the excess and score: the displaced rows'
-    /// half-deviances and scores are what [`Self::excess_rounding_band`] reads, so a
-    /// node is swept once.
     fn excess_band_and_displaced_neg_score_batch(
         &self,
         draws: &Array2<f64>,
@@ -1647,6 +1559,8 @@ mod exact_deviance_state_cache_tests {
             block_vecs,
             weights_obs,
             weights_obs_log_abs,
+            canonical_rows: CanonicalRows::new(&likelihood, &inverse_link, eta_hat.view(), prior_weights.view(), 1.0)
+                .map(Arc::new),
             row_measures: crate::pirls::DevianceRowMeasure::rows(prior_weights.view(), 0.0),
             y,
             prior_weights,
@@ -1708,6 +1622,41 @@ mod exact_deviance_state_cache_tests {
         assert!(target.observed_quadratic(non_finite.view()).is_err());
     }
 
+    /// The closed-form rows and the family's row oracle are one surface: each
+    /// reads within the two routes' own bands of the other.
+    #[test]
+    fn closed_form_rows_match_the_row_oracle() {
+        for response in [ResponseFamily::Binomial, ResponseFamily::Poisson] {
+            let (x, eta_hat, logit_weights, y) = replicated_logit_rows(3);
+            let (link, weights_obs) = match response {
+                ResponseFamily::Binomial => (StandardLink::Logit, logit_weights),
+                _ => (StandardLink::Log, eta_hat.mapv(f64::exp)),
+            };
+            let likelihood =
+                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, InverseLink::Standard(link)));
+            let block_vecs = array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]];
+            let mut target = target(&x, block_vecs, eta_hat, weights_obs, y, likelihood);
+            let nodes = array![[0.0, 0.4, -1.1, 2.0, 1e-4], [0.0, -0.7, 0.3, 1.5, -3e-4]];
+            let closed = target.excess_band_and_displaced_neg_score_batch(&nodes);
+            assert!(target.canonical_rows.take().is_some());
+            let oracle = target.excess_band_and_displaced_neg_score_batch(&nodes);
+            for (closed, oracle) in closed.iter().zip(&oracle) {
+                assert!(
+                    (closed.excess - oracle.excess).abs() <= closed.rounding_band + oracle.rounding_band,
+                    "{:e} against the oracle's {:e} ± {:e}",
+                    closed.excess,
+                    oracle.excess,
+                    oracle.rounding_band
+                );
+                assert!(closed.rounding_band <= oracle.rounding_band);
+                let scores = |node: &BlockNodeEvaluation| node.displaced_neg_score.clone().expect("a score");
+                for (closed, oracle) in scores(closed).iter().zip(&scores(oracle)) {
+                    approx::assert_abs_diff_eq!(closed, oracle, epsilon = 1e-13 * oracle.abs().max(1.0));
+                }
+            }
+        }
+    }
+
     #[test]
     fn node_batch_matches_the_single_node_excess_and_score() {
         // Binomial-logit rows at a real mode: the batched node sweep must give
@@ -1754,8 +1703,7 @@ mod exact_deviance_state_cache_tests {
                 approx::assert_abs_diff_eq!(*batched, *single, epsilon = 1.0e-14);
             }
         }
-        // At the mode the excess is exactly the base's cancellation.
-        approx::assert_abs_diff_eq!(batch[0].0, 0.0, epsilon = 1.0e-12);
+        assert_eq!(batch[0].0, 0.0);
 
         // One sweep of the rows gives each node the excess and score above and the
         // band the one-node path derives from its own sweep.
@@ -1766,10 +1714,9 @@ mod exact_deviance_state_cache_tests {
             assert_eq!(node.excess, *excess);
             assert_eq!(node.displaced_neg_score.as_ref(), score.as_ref());
             let band = target.excess_rounding_band(&t);
-            assert!(band.is_finite() && band > 0.0, "band {band:e} at t = {t}");
-            // The batch forms `s` by one product over every node, the single path by
-            // one dot product; the two round differently in the last bits.
-            approx::assert_relative_eq!(node.rounding_band, band, max_relative = 1.0e-10);
+            // At the mode every closed-form row is exactly zero.
+            assert!(band.is_finite() && (band > 0.0) == (col > 0), "band {band:e} at t = {t}");
+            assert_eq!(node.rounding_band, band);
         }
     }
 
@@ -1969,6 +1916,8 @@ mod exact_deviance_state_cache_tests {
             weights_obs,
             weights_obs_log_abs,
             y: y.clone(),
+            canonical_rows: CanonicalRows::new(&likelihood, &inverse_link, eta_hat.view(), prior_weights.view(), 1.0)
+                .map(Arc::new),
             row_measures: crate::pirls::DevianceRowMeasure::rows(prior_weights.view(), 0.0),
             prior_weights,
             likelihood,

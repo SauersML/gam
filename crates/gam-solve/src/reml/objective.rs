@@ -1384,18 +1384,13 @@ impl<'a> RemlState<'a> {
             self.build_prior(rho, mode),
         )
         .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
-        let own_value_band = super::block_quadrature_correction::laplace_value_band(
-            &result.criterion_components,
-            result.ift_residual_energy,
-            self.y.len(),
-            solution.beta.len(),
-        );
+        let laplace = LaplaceValue::of(&result, self.y.len(), solution.beta.len());
         let block = self.block_local_quadrature_correction(
             rho,
             bundle,
             ext_len,
             mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
-            own_value_band,
+            laplace,
         )?;
         let mut result = self.add_correction(result, "block quadrature", &block)?;
         // A latched correction whose `Δ_b` has no closed-form ρ-Hessian: the

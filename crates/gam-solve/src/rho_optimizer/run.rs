@@ -4034,6 +4034,17 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // with outward pull (`grad_norm` above the stationarity bound) and an analytic
     // Hessian: a well-conditioned interior fit, or a coordinate merely resting near a
     // bound with a vanishing gradient, probes nothing and keeps its ordinary verdict.
+    // #3331: the Newton decrement bounds the decrease left to the minimum; no other rung
+    // bounds the criterion value, so only it records one.
+    let decrement_bound = decrement_decided
+        .as_ref()
+        .and_then(|(decision, _)| match &decision.verdict {
+            opt::DecrementVerdict::Certified(evidence) => Some(CriterionErrorBound {
+                decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
+                value_band: decision.objective_band.total(),
+            }),
+            _ => None,
+        });
     let asymptote_objective_tol = point_resolution;
     let rail_outcome = match analytic_hessian.as_ref() {
         Some(hessian) if !certificate_railed.is_empty() && grad_norm > stationarity_bound => {
@@ -4097,6 +4108,15 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                         .sqrt(),
                 );
                 result.record_measurement_at_rho(restored.cost, restored.gradient);
+                // The decrement bounds what the free coordinates have left, and a rail's gap
+                // what running on to its limit would still gain. A growing basis is compared
+                // with the next larger one by this bound, so without it a basis fitted at a
+                // limit never grew.
+                let criterion_error = decrement_bound.map(|free| CriterionErrorBound {
+                    decrease_left: free.decrease_left
+                        + rails.iter().map(|rail| rail.value_gap).sum::<f64>(),
+                    ..free
+                });
                 let certificate = OuterCriterionCertificate {
                     stationarity: OuterStationarityCertificate::AsymptoteRail {
                         interior_projected_grad_norm,
@@ -4118,8 +4138,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     ),
                     newton_polish: None,
                     curvature_floor: None,
-                    criterion_error: None,
-                    value_band: None,
+                    criterion_error,
+                    value_band: Some(point_band),
                 };
                 // Move the certified curvature onto the result; the mint path returns
                 // immediately, so the fall-through below never observes the move.
@@ -4357,18 +4377,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 criterion_invariance.as_ref(),
             )
         }),
-        // #3331: the Newton decrement bounds the decrease left to the minimum;
-        // no other rung bounds the criterion value, so only it records one.
-        criterion_error: decrement_decided
-            .as_ref()
-            .filter(|_| !flatness_moved_face)
-            .and_then(|(decision, _)| match &decision.verdict {
-                opt::DecrementVerdict::Certified(evidence) => Some(CriterionErrorBound {
-                    decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
-                    value_band: decision.objective_band.total(),
-                }),
-                _ => None,
-            }),
+        criterion_error: decrement_bound.filter(|_| !flatness_moved_face),
         value_band: Some(point_band),
     };
     // Install the measured evidence before deciding its verdict.  A rejected

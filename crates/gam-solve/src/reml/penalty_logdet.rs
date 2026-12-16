@@ -104,27 +104,10 @@ enum SpectrumScale {
 /// Squaring the residual instead of carrying it linearly is the whole point —
 /// see [`PenaltyPseudologdet::rho_derivatives`] (#2644).
 fn psd_component_root(s: ndarray::ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
-    let dim = s.nrows();
-    if dim == 0 {
-        return Ok(Array2::zeros((0, 0)));
-    }
-    let (evals, evecs) = s
-        .eigh(Side::Lower)
-        .map_err(|e| format!("penalty component root eigendecomposition failed: {e}"))?;
-    let threshold = super::reml_outer_engine::positive_eigenvalue_threshold(
-        evals
-            .as_slice()
-            .expect("eigh returns a freshly allocated contiguous eigenvalue array"),
-    );
-    let kept: Vec<usize> = (0..dim).filter(|&i| evals[i] > threshold).collect();
-    let mut root = Array2::<f64>::zeros((kept.len(), dim));
-    for (r, &i) in kept.iter().enumerate() {
-        let scale = evals[i].sqrt();
-        for c in 0..dim {
-            root[[r, c]] = scale * evecs[[c, i]];
-        }
-    }
-    Ok(root)
+    let root = UnitRoot::of(s)?;
+    Ok(Array2::from_shape_fn((root.evals.len(), s.nrows()), |(mode, column)| {
+        root.evals[mode].sqrt() * root.evecs[[column, mode]]
+    }))
 }
 
 /// Check whether penalty ranges decompose into independent exact blocks.
@@ -260,7 +243,7 @@ fn active_components(indices: impl Iterator<Item = usize>, lambdas: &[f64]) -> V
 }
 
 /// A penalty component's λ-free square root: the eigenpairs of its UNIT block
-/// above that block's own positive threshold. `S_k ≈ Σ_j ev_j v_j v_jᵀ` over
+/// that its structural rank counts. `S_k ≈ Σ_j ev_j v_j v_jᵀ` over
 /// these pairs, so `λ S_k` contributes the rows `√(λ·ev_j)·v_jᵀ` to the stacked
 /// roots of [`PenaltyPseudologdet::eigensystem_from_scaled_roots`].
 #[derive(Clone, Debug)]
@@ -272,25 +255,9 @@ pub(crate) struct UnitRoot {
 
 impl UnitRoot {
     fn of(local: ndarray::ArrayView2<'_, f64>) -> Result<Self, String> {
-        let (unit_evals, unit_evecs) = local
-            .eigh(Side::Lower)
-            .map_err(|e| format!("PenaltyPseudologdet component eigendecomposition failed: {e}"))?;
-        let unit_threshold = super::reml_outer_engine::positive_eigenvalue_threshold(
-            unit_evals
-                .as_slice()
-                .expect("eigh returns a freshly allocated contiguous eigenvalue array"),
-        );
-        let kept: Vec<usize> = (0..unit_evals.len())
-            .filter(|&idx| unit_evals[idx] > unit_threshold)
-            .collect();
-        let mut evecs = Array2::<f64>::zeros((local.nrows(), kept.len()));
-        for (j, &idx) in kept.iter().enumerate() {
-            evecs.column_mut(j).assign(&unit_evecs.column(idx));
-        }
-        Ok(Self {
-            evals: kept.iter().map(|&idx| unit_evals[idx]).collect(),
-            evecs,
-        })
+        let (evals, evecs) = gam_terms::construction::resolved_penalty_eigenpairs(local)
+            .map_err(|e| format!("PenaltyPseudologdet component root: {e}"))?;
+        Ok(Self { evals, evecs })
     }
 }
 
@@ -992,7 +959,7 @@ impl PenaltyPseudologdet {
     /// plugs into the same [`Self::from_eigensystem`] tail.
     ///
     /// Each component root is taken from the eigh of its UNIT matrix (a
-    /// λ-free, well-scaled problem thresholded on its own spectrum), placed
+    /// λ-free, well-scaled problem cut where its structural rank is), placed
     /// into the stacked matrix at `col_range`.
     /// `unit_roots`, when given, supplies those roots precomputed (see
     /// [`PenaltyUnitSpectra`]); the rows built from them are the same bits.
@@ -1127,11 +1094,10 @@ impl PenaltyPseudologdet {
     /// levels). `Σ λ_k S_k + rI` is then diagonal: its eigenvalues are its
     /// diagonal entries, exact, and its eigenvectors the coordinate vectors,
     /// so the per-component eigendecompositions and the stacked-root SVD
-    /// (O(p³) each) reduce to per-coordinate arithmetic. Each component's
-    /// entries are thresholded on its own spectrum exactly as
-    /// [`Self::eigensystem_from_scaled_roots`] thresholds its eigenvalues, and
-    /// the positive/null split, value and W-factor follow
-    /// [`Self::from_eigensystem`] on the ascending spectrum.
+    /// (O(p³) each) reduce to per-coordinate arithmetic. Each component keeps the
+    /// entries its structural rank counts, as [`UnitRoot`] does, and the
+    /// positive/null split, value and W-factor follow [`Self::from_eigensystem`]
+    /// on the ascending spectrum.
     fn from_diagonal_components(
         components: &[(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)],
         ridge: Option<f64>,
@@ -1155,11 +1121,9 @@ impl PenaltyPseudologdet {
                     local.ncols()
                 ));
             }
-            let unit_evals = local.diag().to_vec();
-            let unit_threshold =
-                super::reml_outer_engine::positive_eigenvalue_threshold(&unit_evals);
-            for (li, &ev) in unit_evals.iter().enumerate() {
-                if ev > unit_threshold {
+            let resolved = gam_terms::construction::resolved_diagonal_entries(local.diag());
+            for (li, &ev) in local.diag().iter().enumerate() {
+                if resolved[li] {
                     diag[col_range.start + li] += lambda * ev;
                 }
             }
@@ -2856,6 +2820,29 @@ mod tests {
         m += &mt;
         m *= 0.5;
         m
+    }
+
+    /// A mode the structural rank counts must reach the stacked root. The two read different
+    /// bands, `p·ε` and `100·p·ε`, and a mode between them came back as an exact zero, which
+    /// ended the fit.
+    #[test]
+    fn a_counted_mode_keeps_its_eigenvalue() {
+        let (weak, lambda) = (3e-14_f64, 2.0_f64);
+        let spectrum = [0.0, weak, 1.0, 1.0, 1.0, 1.0];
+        let dense = rotated_penalty(&dense_orthogonal(6), &spectrum);
+        let diagonal = Array2::from_diag(&Array1::from_vec(spectrum.to_vec()));
+        let expected = 5.0 * lambda.ln() + weak.ln();
+        for (penalty, tolerance) in [(dense, 0.1), (diagonal, 1e-12)] {
+            let pld = PenaltyPseudologdet::from_components(&[penalty], &[lambda], 0.0)
+                .expect("a counted mode is a positive mode");
+            assert_eq!(pld.rank(), 5);
+            // The dense matrix holds the weak eigenvalue only to its own rounding, about 3%.
+            assert!(
+                (pld.value() - expected).abs() <= tolerance,
+                "log-determinant {} against {expected}",
+                pld.value()
+            );
+        }
     }
 
     /// #2644 ROOT CAUSE. `log|S_λ|₊` must be priced at ROOT scale, not from any

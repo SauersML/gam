@@ -29,8 +29,8 @@ struct ConeCoordinate {
     order: ConeLaplaceFirstOrder,
     /// `ℓ`, zero at a fixed scale.
     scale_rate: f64,
-    /// `Ṁδ̄` and `ġ`, before the profiled scale divides them.
-    precision_rate_on_mean: Array1<f64>,
+    /// `Ṁ` on the term's pair loads and `ġ`, before the profiled scale divides them.
+    precision_rate_on_loads: Array2<f64>,
     gradient_rate: Array1<f64>,
 }
 
@@ -38,6 +38,8 @@ struct ConeCoordinate {
 pub(crate) struct ConeDerivatives<'a> {
     first: &'a OuterFirstOrder<'a>,
     term: &'a ConeNormalizerTerm,
+    /// The vectors a pair's second precision drift is read on, `δ̄` first.
+    loads: Vec<Array1<f64>>,
     coordinates: Vec<ConeCoordinate>,
     pub(crate) gradient: Array1<f64>,
 }
@@ -62,8 +64,14 @@ impl<'a> ConeDerivatives<'a> {
         term: &'a ConeNormalizerTerm,
     ) -> Result<Self, RemlLamlError> {
         let total = first.scores.len();
-        let mut cone =
-            Self { first, term, coordinates: Vec::new(), gradient: Array1::zeros(total) };
+        let loads = term.laplace.pair_loads();
+        let mut cone = Self {
+            first,
+            term,
+            loads: loads.columns().into_iter().map(|load| load.to_owned()).collect(),
+            coordinates: Vec::new(),
+            gradient: Array1::zeros(total),
+        };
         for idx in 0..total {
             let (coordinate, rate) = cone.coordinate(idx)?;
             cone.coordinates.push(coordinate);
@@ -87,6 +95,15 @@ impl<'a> ConeDerivatives<'a> {
         rate / self.first.solution.rho_curvature_scale
     }
 
+    /// `apply` on every pair load, one column each.
+    fn on_loads(&self, apply: impl Fn(&Array1<f64>) -> Array1<f64>) -> Array2<f64> {
+        let mut image = Array2::<f64>::zeros((self.loads[0].len(), self.loads.len()));
+        for (mut column, load) in image.columns_mut().into_iter().zip(&self.loads) {
+            column.assign(&apply(load));
+        }
+        image
+    }
+
     fn coordinate(&self, idx: usize) -> Result<(ConeCoordinate, f64), RemlLamlError> {
         let first = self.first;
         let laplace = &self.term.laplace;
@@ -94,7 +111,7 @@ impl<'a> ConeDerivatives<'a> {
         let drift = first.drift(idx);
         let mode_response = -&first.mode_responses[idx];
         let gradient_rate = self.gradient_rate(&mode_response, first.operator_score(idx));
-        let precision_rate_on_mean = drift.apply(laplace.mean_offset()) / units;
+        let precision_rate_on_loads = self.on_loads(|load| drift.apply(load) / units);
         let mut precision_rate_on_normals = Array2::<f64>::zeros(laplace.normal_solves().raw_dim());
         for (mut image, normal) in precision_rate_on_normals
             .columns_mut()
@@ -114,7 +131,7 @@ impl<'a> ConeDerivatives<'a> {
         let mut motion = ConeLaplaceMotion {
             mode_response,
             gradient_rate: gradient_rate.clone(),
-            precision_rate_on_mean: precision_rate_on_mean.clone(),
+            precision_rate_on_mean: precision_rate_on_loads.column(0).to_owned(),
             precision_rate_on_normals,
             constraint_rate,
         };
@@ -125,27 +142,26 @@ impl<'a> ConeDerivatives<'a> {
             motion.gradient_rate =
                 motion.gradient_rate / profile.scale - &state.gradient * scale_rate;
             motion.precision_rate_on_mean = motion.precision_rate_on_mean / profile.scale
-                - &state.precision_on_mean * scale_rate;
+                - &state.precision_on_loads.column(0) * scale_rate;
             motion.precision_rate_on_normals = motion.precision_rate_on_normals / profile.scale
                 - &state.precision_on_normals * scale_rate;
             scale_share = 0.5 * scale_rate * state.trace_deficit;
         }
         let order = laplace.first_order(&motion).map_err(RemlLamlError::ConeNormalizer)?;
         let rate = order.derivative + scale_share;
-        Ok((ConeCoordinate { order, scale_rate, precision_rate_on_mean, gradient_rate }, rate))
+        Ok((ConeCoordinate { order, scale_rate, precision_rate_on_loads, gradient_rate }, rate))
     }
 
     /// The term's exact outer Hessian.
     ///
-    /// `M̈ᵢⱼ = ∂²M|_β + D_β(∂M)[β̇] + D²_βM[β̇ᵢ, β̇ⱼ] + D_βM[β̈ᵢⱼ]` is read only through its product with
-    /// the mean offset `δ̄`.
+    /// `M̈ᵢⱼ = ∂²M|_β + D_β(∂M)[β̇] + D²_βM[β̇ᵢ, β̇ⱼ] + D_βM[β̈ᵢⱼ]` is read only on the term's pair
+    /// loads: the mean offset `δ̄`, and one more for every normal the lift acts on.
     pub(crate) fn hessian(&self) -> Result<Array2<f64>, RemlLamlError> {
         let first = self.first;
         let total = first.scores.len();
-        let mean_offset = self.term.laplace.mean_offset();
         let pairs = self.pairs()?;
         let deriv = &*first.solution.deriv_provider;
-        let response_shares = if deriv.has_corrections() {
+        let response_shares: Vec<Vec<Option<Array1<f64>>>> = if deriv.has_corrections() {
             let triples: Vec<_> = pairs
                 .iter()
                 .map(|pair| {
@@ -153,15 +169,16 @@ impl<'a> ConeDerivatives<'a> {
                     (v_i.clone(), v_j.clone(), pair.second_response.clone())
                 })
                 .collect();
-            deriv.hessian_second_derivative_corrections_applied(&triples, mean_offset)?
+            self.loads
+                .iter()
+                .map(|load| deriv.hessian_second_derivative_corrections_applied(&triples, load))
+                .collect::<Result<_, _>>()?
         } else {
-            vec![None; pairs.len()]
+            Vec::new()
         };
-        let moving_drifts: Vec<Array1<f64>> = pairs
+        let second_drifts: Vec<Array2<f64>> = pairs
             .par_iter()
-            .map(|pair| {
-                gam_problem::with_nested_parallel(|| self.moving_drifts_on_mean(pair.i, pair.j))
-            })
+            .map(|pair| gam_problem::with_nested_parallel(|| self.second_drift_on_loads(pair)))
             .collect::<Result<_, String>>()?;
         // `tr(Λ̃⁻¹Ṁ(I − B))` of every coordinate and `tr(B(I − B))`, `B = Λ̃⁻¹M`.
         let scale_traces = self.profiled().map(|(state, profile)| {
@@ -183,13 +200,18 @@ impl<'a> ConeDerivatives<'a> {
         });
 
         let mut hessian = Array2::<f64>::zeros((total, total));
-        for ((pair, moving), share) in pairs.iter().zip(moving_drifts).zip(response_shares) {
+        for (index, (pair, mut precision_rate_on_loads)) in
+            pairs.iter().zip(second_drifts).enumerate()
+        {
             let (i, j) = (pair.i, pair.j);
-            let mut precision_rate_on_mean = moving + &self.fixed_beta_drift_on_mean(pair);
-            if let Some(share) = share {
-                precision_rate_on_mean += &share;
+            for (mut column, shares) in
+                precision_rate_on_loads.columns_mut().into_iter().zip(&response_shares)
+            {
+                if let Some(share) = &shares[index] {
+                    column += share;
+                }
             }
-            precision_rate_on_mean /= first.solution.rho_curvature_scale;
+            precision_rate_on_loads /= first.solution.rho_curvature_scale;
             let mut gradient_rate = self.gradient_rate(&pair.second_response, -&pair.rhs);
             let mut scale_share = 0.0;
             if let (Some((state, profile)), Some((deficits, curvature))) =
@@ -200,11 +222,11 @@ impl<'a> ConeDerivatives<'a> {
                 let second_rate = 2.0 * self.data_fit_second_rate(pair, profile)
                     / profile.residual_dof;
                 let shift = second_rate - rate_i * rate_j;
-                precision_rate_on_mean = (precision_rate_on_mean
-                    - &a.precision_rate_on_mean * rate_j
-                    - &b.precision_rate_on_mean * rate_i)
+                precision_rate_on_loads = (precision_rate_on_loads
+                    - &a.precision_rate_on_loads * rate_j
+                    - &b.precision_rate_on_loads * rate_i)
                     / profile.scale
-                    - &state.precision_on_mean * shift;
+                    - &state.precision_on_loads * shift;
                 gradient_rate =
                     (gradient_rate - &a.gradient_rate * rate_j - &b.gradient_rate * rate_i)
                         / profile.scale
@@ -228,7 +250,7 @@ impl<'a> ConeDerivatives<'a> {
             let motion = ConeLaplacePairMotion {
                 mode_response: pair.second_response.clone(),
                 gradient_rate,
-                precision_rate_on_mean,
+                precision_rate_on_loads,
                 constraint_rate,
             };
             let (order_i, order_j) = (&self.coordinates[i].order, &self.coordinates[j].order);
@@ -294,26 +316,19 @@ impl<'a> ConeDerivatives<'a> {
             .collect()
     }
 
-    /// `∂²M|_β δ̄`.
-    fn fixed_beta_drift_on_mean(&self, pair: &ConePair) -> Array1<f64> {
-        let mean_offset = self.term.laplace.mean_offset();
-        match &pair.fixed_beta {
+    /// `∂²M|_β + D_β(∂ᵢM)[β̇ⱼ] + D_β(∂ⱼM)[β̇ᵢ]` on the pair loads.
+    fn second_drift_on_loads(&self, pair: &ConePair) -> Result<Array2<f64>, String> {
+        let mut image = self.on_loads(|load| match &pair.fixed_beta {
             Some(fixed_beta) => match &fixed_beta.b_operator {
-                Some(operator) => operator.mul_vec(mean_offset),
-                None => fixed_beta.b_mat.dot(mean_offset),
+                Some(operator) => operator.mul_vec(load),
+                None => fixed_beta.b_mat.dot(load),
             },
             None if pair.i == pair.j => self.first.solution.penalty_coords[pair.i]
-                .scaled_matvec(mean_offset, self.first.curvature_lambdas[pair.i]),
-            None => Array1::zeros(mean_offset.len()),
-        }
-    }
-
-    /// `(D_β(∂ᵢM)[β̇ⱼ] + D_β(∂ⱼM)[β̇ᵢ]) δ̄`.
-    fn moving_drifts_on_mean(&self, i: usize, j: usize) -> Result<Array1<f64>, String> {
-        let mean_offset = self.term.laplace.mean_offset();
-        let mut image = Array1::<f64>::zeros(mean_offset.len());
-        self.first.visit_moving_drifts(i, j, |count, drift| {
-            image.scaled_add(count, &drift.apply(mean_offset));
+                .scaled_matvec(load, self.first.curvature_lambdas[pair.i]),
+            None => Array1::zeros(load.len()),
+        });
+        self.first.visit_moving_drifts(pair.i, pair.j, |count, drift| {
+            image.scaled_add(count, &self.on_loads(|load| drift.apply(load)));
         })?;
         Ok(image)
     }

@@ -354,6 +354,22 @@ impl SmoothBasisSpec {
         )
     }
 
+    /// Whether the smooth is a random curve for every level, with a prior on all of it: `re`,
+    /// and `fs` unless its null space is left free. The average over the levels is a part of
+    /// the draw. `x` or `s(x)` beside it must not take that part over: they would get the
+    /// standard error for these levels, not the one for the levels they were drawn from.
+    pub(crate) fn is_random_curve(&self) -> bool {
+        match self {
+            Self::ByVariable { inner, .. } => inner.is_random_curve(),
+            Self::FactorSmooth { spec } => match spec.flavour {
+                FactorSmoothFlavour::Re => true,
+                FactorSmoothFlavour::Fs { .. } => spec.marginal.double_penalty,
+                FactorSmoothFlavour::Sz | FactorSmoothFlavour::LevelSlopes => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Feature columns this basis consumes, used alongside `structural_kind`
     /// to disambiguate two same-kind smooths on different axes. Wrapper
     /// variants delegate to their inner basis.
@@ -570,11 +586,12 @@ pub struct ParametricResidualizationChart {
     /// `R`, `q × k`, stated against the RAW constraint columns.
     pub correction: Array2<f64>,
     /// Whether `correction` has stopped being the value of the fixed projection
-    /// on this term's design: set when an outer search moves the term's own
-    /// basis parameters (its length scale or anisotropy) on a frozen spec.
+    /// on this term's design: set when an outer search moves, on a frozen spec,
+    /// the basis parameters of the term or of a smooth whose columns are in `C`
+    /// ([`TermCollectionSpec::basis_moved`]).
     ///
-    /// `R` is a function of the realized design, so it moves with those
-    /// parameters while `C` and `T` do not (the gauge's own contract,
+    /// `R` is a function of the realized design and of `C`, so it moves with
+    /// those parameters while `T` does not (the gauge's own contract,
     /// `X_g(ψ) = P_C·X_local(ψ)·T0`). A frozen `R` replayed at a moved ψ forms
     /// `X(ψ)·T0 − C·R(ψ₀)`, which is not orthogonal to `C` and is not the design
     /// the outer search's incremental realizer or its ψ-derivatives describe
@@ -1428,6 +1445,26 @@ pub(crate) fn validate_smooth_basis_frozen(
 }
 
 impl TermCollectionSpec {
+    /// To be called after a change to the basis parameters of a smooth. The frozen `R` of the
+    /// smooth has to follow its design, and so has that of every smooth that gave up columns to
+    /// it, directly or through another one
+    /// (see [`ParametricResidualizationChart::correction_is_stale`]).
+    pub(crate) fn basis_moved(&mut self, term_idx: usize) {
+        let mut moved = vec![term_idx];
+        while let Some(owner) = moved.pop() {
+            for (index, smooth) in self.smooth_terms.iter_mut().enumerate() {
+                let Some(chart) = &mut smooth.frozen_parametric_residualization else {
+                    continue;
+                };
+                if index == owner {
+                    chart.correction_is_stale = true;
+                } else if !chart.correction_is_stale && chart.owner_terms.contains(&owner) {
+                    moved.push(index);
+                }
+            }
+        }
+    }
+
     /// Whether any linear term carries the bounded coefficient geometry (an
     /// exact interval transform), which routes the fit through the latent
     /// bounded-coefficient path and disables the closed forms that assume an
@@ -2261,24 +2298,22 @@ impl BlockwisePenalty {
         }
     }
 
-    /// Attach the energy factor `A` of this accumulated penalty, `AᵀA = local`.
+    /// The block of a smooth's realized penalty: its matrix, with the operator and the factor that
+    /// describe this same matrix.
     ///
-    /// `None` leaves the hint alone, so a block whose factory has no factor
-    /// keeps whatever closed-form hint it already carries.
-    pub(crate) fn with_energy_factor(mut self, factor: Option<Array2<f64>>) -> Self {
-        if let Some(factor) = factor {
-            self.structure_hint = Some(PenaltyStructureHint::EnergyFactor(factor));
+    /// A trial of a length-scale search replaces the block as a whole through this. The solver
+    /// takes a penalty's rank and root from its factor, so a factor kept from another length scale
+    /// would be priced instead of the new matrix.
+    pub fn from_active(col_range: Range<usize>, active: &ActivePenalty) -> Self {
+        let info = &active.info;
+        Self {
+            structure_hint: match &info.kronecker_factors {
+                Some(factors) => Some(PenaltyStructureHint::Kronecker(factors.clone())),
+                None => info.energy_factor.clone().map(PenaltyStructureHint::EnergyFactor),
+            },
+            op: active.op.clone(),
+            ..Self::new(col_range, active.matrix.clone())
         }
-        self
-    }
-
-    /// Attach an op-form penalty handle bit-equivalent to `local`.
-    pub(crate) fn with_op(
-        mut self,
-        op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
-    ) -> Self {
-        self.op = op;
-        self
     }
 
     pub fn ridge(col_range: Range<usize>, scale: f64) -> Self {
@@ -2291,21 +2326,6 @@ impl BlockwisePenalty {
             col_range,
             local,
             structure_hint: Some(PenaltyStructureHint::Ridge(scale)),
-            op: None,
-        }
-    }
-
-    pub fn kronecker(
-        col_range: Range<usize>,
-        local: Array2<f64>,
-        factors: Vec<Array2<f64>>,
-    ) -> Self {
-        assert_eq!(col_range.len(), local.nrows());
-        assert_eq!(col_range.len(), local.ncols());
-        Self {
-            col_range,
-            local,
-            structure_hint: Some(PenaltyStructureHint::Kronecker(factors)),
             op: None,
         }
     }
@@ -2545,6 +2565,9 @@ pub struct TermCollectionDesign {
     /// instead of recomputing.
     pub linear_function_masses: Vec<Option<f64>>,
     pub random_effect_ranges: Vec<(String, Range<usize>)>,
+    /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
+    /// the curves of `fs` and the lines of `re`, but not a fixed factor.
+    pub exchangeable_ranges: Vec<Range<usize>>,
     pub random_effect_levels: Vec<(String, Vec<u64>)>,
     pub smooth: SmoothDesign,
 }
@@ -3384,15 +3407,12 @@ pub fn set_spatial_length_scale(
     term_idx: usize,
     length_scale: f64,
 ) -> Result<(), EstimationError> {
-    let moved = get_spatial_length_scale(spec, term_idx) != Some(length_scale);
+    if get_spatial_length_scale(spec, term_idx) != Some(length_scale) {
+        spec.basis_moved(term_idx);
+    }
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
-    // The term's design moves with its length scale, and its frozen row-space
-    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
-    if moved && let Some(chart) = term.frozen_parametric_residualization.as_mut() {
-        chart.correction_is_stale = true;
-    }
     match &mut term.basis {
         SmoothBasisSpec::ThinPlate { spec, .. } => {
             spec.length_scale = length_scale;
@@ -3699,7 +3719,11 @@ pub fn set_constant_curvature_kappa(
             "constant-curvature κ write-back: term index {term_idx} out of range"
         );
     };
-    set_single_term_constant_curvature_kappa(term, psi)
+    let moved = set_single_term_constant_curvature_kappa(term, psi)?;
+    if moved {
+        spec.basis_moved(term_idx);
+    }
+    Ok(moved)
 }
 
 /// Single-term κ write-back: the shared validate+apply core, also used directly
@@ -3727,12 +3751,7 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    if cc.kappa != next_kappa {
-        cc.kappa = next_kappa;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(std::mem::replace(&mut cc.kappa, next_kappa) != next_kappa)
 }
 
 pub(crate) fn spatial_identifiability_policy(
@@ -4090,21 +4109,12 @@ pub fn set_spatial_aniso_log_scales(
             "spatial aniso_log_scales contrast {bad} has no representable metric weight exp(2ψ)"
         );
     }
+    if get_spatial_aniso_log_scales(spec, term_idx).as_ref() != Some(&eta) {
+        spec.basis_moved(term_idx);
+    }
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial aniso_log_scales term index {term_idx} out of range");
     };
-    let current = match &term.basis {
-        SmoothBasisSpec::Matern { spec, .. } => spec.aniso_log_scales.as_ref(),
-        SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.as_ref(),
-        _ => None,
-    };
-    // The term's design moves with its anisotropy, and its frozen row-space
-    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
-    if current != Some(&eta)
-        && let Some(chart) = term.frozen_parametric_residualization.as_mut()
-    {
-        chart.correction_is_stale = true;
-    }
     match &mut term.basis {
         SmoothBasisSpec::Matern { spec, .. } => {
             spec.aniso_log_scales = Some(eta);
@@ -5062,8 +5072,11 @@ impl LinearFitConditioning {
                 }
             }
         }
+        // The intercept takes up the means of the centred columns. Without one no column may be
+        // centred: the fit would miss that part of the linear predictor.
+        let has_intercept = !design.intercept_range.is_empty();
         for (k, &col_idx) in selected_cols.iter().enumerate() {
-            let mean = means[k];
+            let mean = if has_intercept { means[k] } else { 0.0 };
             let var = sq_devs[k] * inv_n;
             // A spread inside the column mean's rounding band `γ_n·max|x|` is
             // arithmetic, not variation.
@@ -5389,16 +5402,11 @@ fn charted_operator(operator: &Array2<f64>) -> Array2<f64> {
 /// isotropic-scale-compensated, standardized-frame scale the design's kernel was built
 /// against (NOT the original-coordinate `length_scale` stored in metadata).
 ///
-/// This is the SINGLE source of truth for the Matérn penalty topology. Two
-/// callers route through it and must therefore stay byte-for-byte consistent:
-///   * the cold/slow design rebuild (`matern_operator_penalty_triplet_from_metadata`,
-///     compensating the frozen metadata `length_scale`), and
-///   * the n-free κ-optimizer re-key (`FrozenTermCollectionIncrementalRealizer::
-///     canonical_penalties_at_psi`, compensating the trial `ψ → exp(-ψ)` scale).
-///
-/// Sharing the body makes the penalty BLOCK COUNT and the per-block numerics
-/// one deterministic function of `(geometry, ν, η, ℓ_eff)`. The active-operator
-/// gate is `m = ν + d/2`, which is independent of ℓ.
+/// This is the single source of truth for the Matérn penalty topology; the design
+/// build reaches it through `matern_operator_penalty_triplet_from_metadata`, which
+/// compensates the frozen metadata `length_scale`. The penalty block count and the
+/// per-block numerics are one deterministic function of `(geometry, ν, η, ℓ_eff)`.
+/// The active-operator gate is `m = ν + d/2`, which is independent of ℓ.
 ///
 /// That gate being ℓ-free made the block count ψ-stable in exact arithmetic
 /// only, and the difference was not academic (#3430): an operator whose entries
@@ -9641,11 +9649,8 @@ pub(crate) fn build_smooth_design_from_planned_terms(
 
         for active_penalty in &built.active_penalties {
             let global_index = penalties_global.len();
-            penalties_global.push(
-                BlockwisePenalty::new(col_start..col_end, active_penalty.matrix.clone())
-                    .with_op(active_penalty.op.clone())
-                    .with_energy_factor(active_penalty.info.energy_factor.clone()),
-            );
+            penalties_global
+                .push(BlockwisePenalty::from_active(col_start..col_end, active_penalty));
             nullspace_dims_global.push(active_penalty.nullity);
             penaltyinfo_global.push(PenaltyBlockInfo {
                 global_index,
