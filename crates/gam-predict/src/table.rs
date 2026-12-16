@@ -134,9 +134,6 @@ pub fn predict_table(
                 .to_string(),
         );
     }
-    if model.predict_model_class() == PredictModelClass::Survival {
-        return Err("a survival model predicts surfaces, not one value per row".to_string());
-    }
     let col_map = table.column_map();
     // A prior-weighted fit's fresh response has variance `φ/wᵢ`, so its band needs the row's own
     // weight (gam#2077).

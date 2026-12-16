@@ -45,7 +45,6 @@ use crate::linalg::{
     PredictionCovarianceBackend, design_row_chunk, rowwise_local_covariances_parallel,
 };
 pub(crate) use crate::standard::StandardPredictor;
-use crate::survival::SurvivalPredictor;
 use crate::transformation_normal::TransformationNormalPredictor;
 use gam_inference::probability::{
     beta_moment_matched_interval, binomial_proportion_interval, gamma_moment_matched_interval,
@@ -1153,37 +1152,9 @@ impl FittedModelPredictExt for FittedModel {
                     link_wiggle: runtime.link_wiggle,
                 }))
             }
-            PredictModelClass::Survival => {
-                if matches!(
-                    self.family_state,
-                    FittedFamily::Survival {
-                        survival_likelihood: Some(ref survival_likelihood),
-                        ..
-                    } if survival_likelihood == "marginal-slope"
-                ) {
-                    return Err(
-                        "survival marginal-slope models have no generic predictor".to_string()
-                    );
-                }
-                // `resolved_inverse_link` is `None` for every survival family, so
-                // the fitted survival link lives only in the saved `link` (the
-                // same source `resolve_survival_inverse_link_from_saved` reads).
-                // `SurvivalPredictor` evaluates the bare link and cannot replay a
-                // fitted link wiggle, so a wiggled survival fit has no generic
-                // predictor rather than one on the wrong link.
-                if runtime.link_wiggle.is_some() {
-                    return Err("survival predictor cannot replay a fitted link wiggle".to_string());
-                }
-                let unified = self
-                    .unified()
-                    .ok_or_else(|| "survival predictor requires a unified fit".to_string())?;
-                let inverse_link = self.payload().link.clone().ok_or_else(|| {
-                    "survival predictor requires the saved fitted link".to_string()
-                })?;
-                SurvivalPredictor::from_unified(unified, inverse_link)
-                    .map(|p| Box::new(p) as Box<dyn PredictableModel>)
-                    .map_err(|err| format!("survival predictor: {err}"))
-            }
+            PredictModelClass::Survival => Err(
+                "a survival model predicts surfaces, not one value per row".to_string(),
+            ),
             PredictModelClass::BinomialLocationScale => {
                 let inverse_link = runtime.inverse_link.clone().ok_or_else(|| {
                     "binomial location-scale predictor requires a resolved inverse link".to_string()
@@ -1469,7 +1440,6 @@ pub mod binomial_location_scale;
 pub mod dispersion_location_scale;
 pub mod gaussian_location_scale;
 pub mod standard;
-pub mod survival;
 pub mod transformation_normal;
 
 /// Compute eta standard errors from a design matrix and covariance/precision backend.
@@ -4393,110 +4363,6 @@ mod tests {
         assert!((posterior_conditional - expected_half_over_z(0.1)).abs() <= 1e-12);
     }
 
-    #[test]
-    fn survival_eta_se_pads_log_sigma_block() {
-        let predictor = SurvivalPredictor {
-            beta_threshold: array![0.5],
-            beta_log_sigma: array![0.0],
-            inverse_link: InverseLink::Standard(StandardLink::Probit),
-            covariance: Some(array![[9.0, 0.0], [0.0, 16.0]]),
-        };
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0]]),
-            offset: array![0.0],
-            design_noise: Some(DesignMatrix::from(array![[1.0]])),
-            offset_noise: Some(array![0.0]),
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-
-        let out = predictor
-            .predict_with_uncertainty(&input)
-            .expect("survival uncertainty");
-        let eta_se = out.eta_se.expect("eta_se should be present");
-        assert!((eta_se[0] - 3.0).abs() <= 1e-12);
-    }
-
-    #[test]
-    fn survival_predictor_cloglog_point_and_se_use_upper_tail_at_q0() {
-        let predictor = SurvivalPredictor {
-            beta_threshold: array![-1.0],
-            beta_log_sigma: array![0.0],
-            inverse_link: InverseLink::Standard(StandardLink::CLogLog),
-            covariance: Some(array![[4.0, 0.0], [0.0, 0.0]]),
-        };
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0]]),
-            offset: array![0.0],
-            design_noise: Some(DesignMatrix::from(array![[1.0]])),
-            offset_noise: Some(array![0.0]),
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-
-        let out = predictor
-            .predict_with_uncertainty(&input)
-            .expect("cloglog survival prediction");
-        let q0 = 1.0_f64;
-        let expected_survival = (-(q0.exp())).exp();
-        let expected_mean_se = 2.0 * (q0 - q0.exp()).exp();
-
-        assert!((out.mean[0] - expected_survival).abs() <= 1e-12);
-        assert!(
-            (out.mean_se.expect("mean_se should be present")[0] - expected_mean_se).abs() <= 1e-12
-        );
-    }
-
-    #[test]
-    fn survival_predictor_cloglog_posterior_mean_zero_covariance_matches_point_prediction() {
-        let predictor = SurvivalPredictor {
-            beta_threshold: array![-1.0],
-            beta_log_sigma: array![0.0],
-            inverse_link: InverseLink::Standard(StandardLink::CLogLog),
-            covariance: Some(Array2::zeros((2, 2))),
-        };
-        let fit = survival_fit_with_covariance(array![-1.0], array![0.0], Array2::zeros((2, 2)));
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0]]),
-            offset: array![0.0],
-            design_noise: Some(DesignMatrix::from(array![[1.0]])),
-            offset_noise: Some(array![0.0]),
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-
-        let point = predictor
-            .predict_plugin_response(&input)
-            .expect("cloglog survival point prediction");
-        let posterior = predictor
-            .predict_posterior_mean(&input, &fit, &PosteriorMeanOptions::point_only())
-            .expect("cloglog survival posterior mean");
-
-        assert!((posterior.mean[0] - point.mean[0]).abs() <= 1e-12);
-    }
-
-    fn saved_survival_location_scale_model(link: Option<InverseLink>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
-        let mut payload = FittedModelPayload::new(
-            "Surv(t0, t1, event) ~ 1".to_string(),
-            ModelKind::Survival,
-            FittedFamily::Survival {
-                likelihood: gam_spec::LikelihoodSpec::royston_parmar(),
-                survival_likelihood: Some("location-scale".to_string()),
-                survival_distribution: None,
-                frailty: gam_models::survival::lognormal_kernel::FrailtySpec::None,
-            },
-            "survival".to_string(),
-        );
-        payload.fit_result = Some(survival_fit_with_covariance(
-            array![-1.0],
-            array![0.0],
-            Array2::zeros((2, 2)),
-        ));
-        payload.link = link;
-        FittedModel::from_payload(payload)
-    }
-
     fn saved_standard_predictor_fixture(fit: Option<UnifiedFitResult>) -> FittedModel {
         use gam_models::inference::model::{FittedModelPayload, ModelKind};
         let mut payload = FittedModelPayload::new(
@@ -4546,11 +4412,9 @@ mod tests {
     }
 
     #[test]
-    fn saved_predictor_preserves_missing_fit_and_link_reasons() {
+    fn saved_predictor_names_a_missing_fit() {
         let reason = predictor_failure(&saved_standard_predictor_fixture(None));
         assert!(reason.contains("saved fit result"), "{reason}");
-        let reason = predictor_failure(&saved_survival_location_scale_model(None));
-        assert!(reason.contains("saved fitted link"), "{reason}");
     }
 
     #[test]
@@ -4575,64 +4439,6 @@ mod tests {
         };
         let prediction = predictor.predict_plugin_response(&input).unwrap();
         assert_eq!(prediction.mean, array![2.5, 5.5]);
-    }
-
-    #[test]
-    fn saved_survival_predictor_uses_the_saved_fitted_link_not_probit() {
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0]]),
-            offset: array![0.0],
-            design_noise: Some(DesignMatrix::from(array![[1.0]])),
-            offset_noise: Some(array![0.0]),
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-        let model =
-            saved_survival_location_scale_model(Some(InverseLink::Standard(StandardLink::CLogLog)));
-        assert_eq!(model.predict_model_class(), PredictModelClass::Survival);
-        let point = model
-            .predictor()
-            .expect("saved survival location-scale predictor")
-            .predict_plugin_response(&input)
-            .expect("saved survival point prediction");
-        // q0 = -eta_threshold * exp(-eta_log_sigma) = 1; cloglog S(q0) = exp(-e^q0).
-        let expected_cloglog = (-(1.0_f64.exp())).exp();
-        let probit = 1.0 - normal_cdf(1.0);
-        assert!((point.mean[0] - expected_cloglog).abs() <= 1e-12);
-        assert!((point.mean[0] - probit).abs() > 1e-3);
-
-        assert!(
-            saved_survival_location_scale_model(None)
-                .predictor()
-                .is_err(),
-            "a survival payload without its fitted link must not predict on a substitute link"
-        );
-    }
-
-    #[test]
-    fn survival_predictor_zero_threshold_with_tiny_sigma_stays_finite() {
-        let predictor = SurvivalPredictor {
-            beta_threshold: array![0.0],
-            beta_log_sigma: array![0.0],
-            inverse_link: InverseLink::Standard(StandardLink::CLogLog),
-            covariance: None,
-        };
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0]]),
-            offset: array![0.0],
-            design_noise: Some(DesignMatrix::from(array![[1.0]])),
-            offset_noise: Some(array![-1000.0]),
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-
-        let point = predictor
-            .predict_plugin_response(&input)
-            .expect("cloglog survival point prediction");
-        let expected = (-1.0_f64).exp();
-
-        assert!(point.mean[0].is_finite());
-        assert!((point.mean[0] - expected).abs() <= 1e-12);
     }
 
     // ─── prediction fixtures ──────────────────────────────────────────────
@@ -5443,7 +5249,6 @@ mod tests {
                 eta_se: Some(Array1::from_elem(n, 0.01)),
                 mean_se: Some(Array1::from_elem(n, 0.01)),
                 covariance_source: InferenceCovarianceMode::Conditional,
-                response_index: None,
             })
         }
 
@@ -5495,42 +5300,6 @@ mod tests {
         fn response_family(&self) -> ResponseFamily {
             ResponseFamily::RoystonParmar
         }
-    }
-
-    #[test]
-    fn generic_full_uncertainty_emits_royston_parmar_indicator_band() {
-        let input = PredictInput {
-            design: DesignMatrix::from(Array2::<f64>::ones((3, 1))),
-            offset: Array1::zeros(3),
-            design_noise: None,
-            offset_noise: None,
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-        let fit = test_fit_with_covariance(array![0.0], Array2::eye(1));
-        let options = PredictUncertaintyOptions {
-            confidence_level: 0.95,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            includeobservation_interval: true,
-            ..PredictUncertaintyOptions::default()
-        };
-        let result =
-            predict_full_uncertainty_generic(&FixedRoystonParmarTransform, &input, &fit, &options)
-                .expect("generic survival prediction must build its family observation band");
-        assert_eq!(
-            result.mean,
-            array![0.5, 0.999, 0.001],
-            "full survival prediction must use E[S(t)|D], not the plug-in S(t; beta_hat)"
-        );
-        let lower = result
-            .observation_lower
-            .expect("Royston-Parmar full prediction must emit a lower endpoint");
-        let upper = result
-            .observation_upper
-            .expect("Royston-Parmar full prediction must emit an upper endpoint");
-        assert_eq!((lower[0], upper[0]), (0.0, 1.0));
-        assert_eq!((lower[1], upper[1]), (1.0, 1.0));
-        assert_eq!((lower[2], upper[2]), (0.0, 0.0));
     }
 
     /// The posterior moments of a logit-Beta mean at `eta` with SE `se`: its mean,

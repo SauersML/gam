@@ -246,22 +246,6 @@ where
     Ok((mean_lower, mean_upper))
 }
 
-/// A two-block family's response index `u` and its posterior SD, the argument
-/// its mean band is formed on.
-///
-/// A two-block response `μ = h(u(η₁, η₂))` is a monotone map of one scalar
-/// index `u` built from both linear predictors (survival: the standardized
-/// threshold `q0 = −η_t·e^{−η_σ}`, with `S = 1 − F(q0)`). Its band is the image
-/// of `u ± z·SD(u)` under `h`, which lies in `h`'s range; no single linear
-/// predictor's interval maps onto the response.
-#[derive(Clone, Debug)]
-pub struct ResponseIndex {
-    /// The index `u` per row.
-    pub index: Array1<f64>,
-    /// Posterior SD of `u` per row, under the pass's covariance.
-    pub index_se: Array1<f64>,
-}
-
 /// How a predictor maps its interval onto the response scale.
 ///
 /// Every variant forms the band as the image of an index interval under the
@@ -274,12 +258,6 @@ pub(crate) enum MeanBoundMethod<'a> {
         domain: EtaDomain,
         response_map: &'a (dyn Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError> + 'a),
     },
-    /// The image of the response index interval `u ± z·SD(u)` under the
-    /// supplied monotone response map of `u`.
-    TransformIndex {
-        index: &'a ResponseIndex,
-        response_map: &'a (dyn Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError> + 'a),
-    },
     /// The response equals the linear predictor (identity link); the response
     /// bounds are exactly the η bounds.
     IdentityEta,
@@ -289,7 +267,6 @@ pub(crate) enum MeanBoundMethod<'a> {
 pub(crate) fn mean_bounds(
     eta_lower: &Array1<f64>,
     eta_upper: &Array1<f64>,
-    z: f64,
     method: MeanBoundMethod<'_>,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     match method {
@@ -297,18 +274,6 @@ pub(crate) fn mean_bounds(
             domain,
             response_map,
         } => transform_eta_interval(eta_lower, eta_upper, domain, response_map),
-        MeanBoundMethod::TransformIndex {
-            index,
-            response_map,
-        } => {
-            let (index_lower, index_upper) = symmetric_interval(&index.index, &index.index_se, z);
-            transform_eta_interval(
-                &index_lower,
-                &index_upper,
-                EtaDomain::Unrestricted,
-                response_map,
-            )
-        }
         MeanBoundMethod::IdentityEta => Ok((eta_lower.clone(), eta_upper.clone())),
     }
 }
@@ -406,7 +371,7 @@ pub(crate) fn assemble_uncertainty_result(
 ) -> Result<PredictUncertaintyResult, EstimationError> {
     let z = reference.central_multiplier(confidence_level)?;
     let (eta_lower, eta_upper) = symmetric_interval(&eta, &eta_standard_error, z);
-    let (mean_lower, mean_upper) = mean_bounds(&eta_lower, &eta_upper, z, method)?;
+    let (mean_lower, mean_upper) = mean_bounds(&eta_lower, &eta_upper, method)?;
     let (observation_lower, observation_upper, observation_content) = match observation {
         // A skew-aware predictor (dispersion location-scale) supplies its
         // equal-tailed band directly; use it verbatim (already support-clamped).
@@ -458,7 +423,7 @@ pub(crate) fn assemble_posterior_mean_bounds(
     };
     let z = reference.central_multiplier(level)?;
     let (eta_lower, eta_upper) = symmetric_interval(&result.eta, &result.eta_standard_error, z);
-    let (mean_lower, mean_upper) = mean_bounds(&eta_lower, &eta_upper, z, method)?;
+    let (mean_lower, mean_upper) = mean_bounds(&eta_lower, &eta_upper, method)?;
     result.mean_lower = Some(mean_lower);
     result.mean_upper = Some(mean_upper);
     Ok(())
@@ -553,12 +518,6 @@ pub enum ResponseInterval {
     /// Identity link: the response equals the linear predictor, so the response
     /// interval is exactly the η interval (Gaussian location-scale, PIT).
     IdentityEta,
-    /// The image of the response index interval `u ± z·SD(u)` under the
-    /// monotone [`PredictionTransform::response`] of `u`, with `u` carried in
-    /// [`LinearState::response_index`]. Used by two-block families whose
-    /// response is a map of an index built from both linear predictors
-    /// (survival tail).
-    TransformIndex,
 }
 
 /// The η-scale state a [`PredictionTransform`] produces for one prediction
@@ -584,10 +543,6 @@ pub struct LinearState {
     /// full-uncertainty driver propagates it into the public result. Point-state
     /// and posterior-mean construction use conditional covariance.
     pub covariance_source: InferenceCovarianceMode,
-    /// The response index and its SD under the same covariance as `eta_se`,
-    /// for a [`ResponseInterval::TransformIndex`] transform; `None` for every
-    /// other policy and whenever no covariance is available.
-    pub response_index: Option<ResponseIndex>,
     /// The posterior-mean point's derivative in the model's score column,
     /// integrated at the same posterior nodes as `mean`. `None` for every
     /// predictor without a score column and for every pass that does not
@@ -666,9 +621,8 @@ pub trait PredictionTransform {
         }
     }
 
-    /// The monotone response map whose image of the index interval is the
-    /// mean band: `μ = T(η)` for [`ResponseInterval::TransformEta`], and the
-    /// map of the response index `u` for [`ResponseInterval::TransformIndex`].
+    /// The monotone response map `μ = T(η)` whose image of the η interval is the
+    /// mean band.
     fn response(&self, argument: &Array1<f64>) -> Result<Array1<f64>, EstimationError>;
 
     /// Which [`ResponseInterval`] policy maps the index interval onto the
@@ -765,30 +719,18 @@ pub trait PredictionTransform {
     }
 }
 
-/// Build the `MeanBoundMethod` selected by a transform's [`ResponseInterval`]
-/// policy, borrowing the response closure and the response index as needed.
+/// The [`MeanBoundMethod`] of a transform's [`ResponseInterval`] policy.
 fn mean_bound_method_for<'a>(
     policy: &ResponseInterval,
     response_map: &'a (dyn Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError> + 'a),
-    response_index: Option<&'a ResponseIndex>,
-) -> Result<MeanBoundMethod<'a>, EstimationError> {
-    Ok(match policy {
+) -> MeanBoundMethod<'a> {
+    match policy {
         ResponseInterval::TransformEta(domain) => MeanBoundMethod::TransformEta {
             domain: *domain,
             response_map,
         },
         ResponseInterval::IdentityEta => MeanBoundMethod::IdentityEta,
-        ResponseInterval::TransformIndex => MeanBoundMethod::TransformIndex {
-            index: response_index.ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "response-scale interval: the transform bands its response index but \
-                     supplied none for this pass"
-                        .to_string(),
-                )
-            })?,
-            response_map,
-        },
-    })
+    }
 }
 
 /// Refuse a measure-jet extrapolation variance a generic driver cannot carry.
@@ -822,27 +764,12 @@ pub(crate) fn predict_full_uncertainty_generic<T: PredictionTransform>(
 ) -> Result<PredictUncertaintyResult, EstimationError> {
     refuse_unfused_extrapolation_variance(options.extrapolation_variance.as_ref())?;
     let response_family = transform.response_family();
-    let mut state = transform.linear_state(
+    let state = transform.linear_state(
         input,
         fit,
         PredictPass::FullUncertainty,
         options.covariance_mode,
     )?;
-    // Royston–Parmar's reported point is the survival probability S(t).  The
-    // default estimand is its conditional-posterior mean E[S(t) | D], not the
-    // plug-in S(t; β̂).  Keep the requested covariance mode for the attached
-    // uncertainty, but source the point itself from the transform's conditional
-    // posterior-mean pass so full prediction and conformal calibration target
-    // the same marginal Bernoulli law as posterior-mean prediction.
-    if matches!(&response_family, ResponseFamily::RoystonParmar) {
-        let posterior_state = transform.linear_state(
-            input,
-            fit,
-            PredictPass::PosteriorMean,
-            InferenceCovarianceMode::Conditional,
-        )?;
-        state.mean = posterior_state.mean;
-    }
     let covariance_source = state.covariance_source;
     let eta_se = state.eta_se.ok_or_else(|| {
         EstimationError::InvalidInput(
@@ -855,7 +782,6 @@ pub(crate) fn predict_full_uncertainty_generic<T: PredictionTransform>(
         )
     })?;
     let policy = transform.response_jacobian_rows()?;
-    let response_index = state.response_index;
     let response_map = move |argument: &Array1<f64>| transform.response(argument);
     let reference = IntervalReference::of_fit(fit)?;
     // The observation hooks read the covariance `linear_state` built the SEs
@@ -930,7 +856,7 @@ pub(crate) fn predict_full_uncertainty_generic<T: PredictionTransform>(
         state.mean,
         eta_se,
         mean_se,
-        mean_bound_method_for(&policy, &response_map, response_index.as_ref())?,
+        mean_bound_method_for(&policy, &response_map),
         observation_interval,
         UncertaintyProvenance { covariance_source },
     )
@@ -983,7 +909,6 @@ pub(crate) fn predict_posterior_mean_generic<T: PredictionTransform>(
             ));
         }
     };
-    let cond_response_index = state.response_index;
     let mut result = PredictPosteriorMeanResult {
         eta: state.eta,
         eta_standard_error: cond_eta_se.clone(),
@@ -1017,11 +942,10 @@ pub(crate) fn predict_posterior_mean_generic<T: PredictionTransform>(
     //
     // The observation hooks receive the pass that produced these SEs, so the
     // band's noise term integrates the same covariance as `Var(μ̂)` (#4326).
-    let (eta_se, mean_se, response_index, pass_covariance) = match options.covariance_mode {
+    let (eta_se, mean_se, pass_covariance) = match options.covariance_mode {
         InferenceCovarianceMode::Conditional => (
             cond_eta_se,
             cond_mean_se,
-            cond_response_index,
             PassCovariance {
                 fit,
                 pass: PredictPass::PosteriorMean,
@@ -1062,7 +986,6 @@ pub(crate) fn predict_posterior_mean_generic<T: PredictionTransform>(
             (
                 eta_se,
                 mean_se,
-                unc.response_index,
                 PassCovariance {
                     fit,
                     pass: PredictPass::FullUncertainty,
@@ -1085,7 +1008,7 @@ pub(crate) fn predict_posterior_mean_generic<T: PredictionTransform>(
             &mut result,
             Some(level),
             reference,
-            mean_bound_method_for(&policy, &response_map, response_index.as_ref())?,
+            mean_bound_method_for(&policy, &response_map),
         )?;
     }
 
@@ -1442,64 +1365,6 @@ mod parity_tests {
         }
     }
 
-    /// SurvivalPredictor shape: a symmetric η interval, and the response band
-    /// is the image of the response-index interval `u ± z·SD(u)` under the
-    /// decreasing survival tail, so its endpoints swap and it lies in `[0, 1]`.
-    #[test]
-    fn transform_index_decreasing_map_matches_inline() {
-        let eta = array![0.2, -0.5, 1.3];
-        let eta_se = array![0.1, 0.2, 0.15];
-        let index = ResponseIndex {
-            index: array![-1.0, 0.4, 2.5],
-            index_se: array![0.3, 0.5, 0.2],
-        };
-        let tail = |q: &Array1<f64>| -> Result<Array1<f64>, EstimationError> {
-            Ok(q.mapv(|x| 1.0 / (1.0 + x.exp())))
-        };
-        let mean = tail(&index.index).unwrap();
-        let mean_se = array![0.04, 0.06, 0.05];
-        let z = z95();
-
-        let ref_eta_lower = &eta - &eta_se.mapv(|s| z * s);
-        let ref_eta_upper = &eta + &eta_se.mapv(|s| z * s);
-        let ref_mean_lower = tail(&(&index.index + &index.index_se.mapv(|s| z * s))).unwrap();
-        let ref_mean_upper = tail(&(&index.index - &index.index_se.mapv(|s| z * s))).unwrap();
-
-        let out = assemble_uncertainty_result(
-            LEVEL,
-            IntervalReference::Normal,
-            eta.clone(),
-            mean.clone(),
-            eta_se.clone(),
-            mean_se.clone(),
-            MeanBoundMethod::TransformIndex {
-                index: &index,
-                response_map: &tail,
-            },
-            None,
-            UncertaintyProvenance {
-                covariance_source: InferenceCovarianceMode::Conditional,
-            },
-        )
-        .expect("engine assembly");
-
-        assert_close(&out.eta, &eta, "eta point");
-        assert_close(&out.mean, &mean, "mean point");
-        assert_close(&out.eta_standard_error, &eta_se, "eta SE");
-        assert_close(&out.mean_standard_error, &mean_se, "mean SE");
-        assert_close(&out.eta_lower, &ref_eta_lower, "eta lower");
-        assert_close(&out.eta_upper, &ref_eta_upper, "eta upper");
-        assert_close(&out.mean_lower, &ref_mean_lower, "mean lower");
-        assert_close(&out.mean_upper, &ref_mean_upper, "mean upper");
-        for i in 0..mean.len() {
-            assert!(0.0 < out.mean_lower[i] && out.mean_lower[i] <= mean[i]);
-            assert!(mean[i] <= out.mean_upper[i] && out.mean_upper[i] < 1.0);
-        }
-        assert!(out.observation_lower.is_none());
-        assert!(out.observation_upper.is_none());
-        assert_eq!(out.covariance_source, InferenceCovarianceMode::Conditional);
-    }
-
     /// BernoulliMarginalSlopePredictor shape: symmetric η interval, response
     /// interval by transforming the η endpoints through the inverse link. Here
     /// the response map is the logistic, which is monotone increasing, so the
@@ -1635,7 +1500,6 @@ mod parity_tests {
         let (lower, upper) = mean_bounds(
             &eta_lower,
             &eta_upper,
-            z,
             MeanBoundMethod::TransformEta {
                 domain: EtaDomain::Unrestricted,
                 response_map: &logistic,

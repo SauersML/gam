@@ -183,7 +183,6 @@ impl StandardPredictor {
             mean,
             eta_se: Some(eta_se),
             mean_se: Some(mean_se),
-            response_index: None,
             // Posterior-mean integration always uses the conditional posterior.
             covariance_source: InferenceCovarianceMode::Conditional,
         })
@@ -205,7 +204,6 @@ impl PredictionTransform for StandardPredictor {
             mean: with_se.mean,
             eta_se: with_se.eta_se,
             mean_se: with_se.mean_se,
-            response_index: None,
             // Point state is built from the predictor's stored conditional
             // covariance.
             covariance_source: InferenceCovarianceMode::Conditional,
@@ -248,7 +246,6 @@ impl PredictionTransform for StandardPredictor {
                     mean,
                     eta_se: Some(eta_se),
                     mean_se: Some(mean_se),
-                    response_index: None,
                     covariance_source,
                 })
             }

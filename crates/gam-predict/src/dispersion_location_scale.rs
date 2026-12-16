@@ -248,7 +248,6 @@ impl PredictionTransform for DispersionLocationScalePredictor {
             mean,
             eta_se,
             mean_se,
-            response_index: None,
             covariance_source: InferenceCovarianceMode::Conditional,
         })
     }
@@ -288,7 +287,6 @@ impl PredictionTransform for DispersionLocationScalePredictor {
             mean,
             eta_se: Some(eta_se),
             mean_se: Some(mean_se),
-            response_index: None,
             covariance_source,
         })
     }

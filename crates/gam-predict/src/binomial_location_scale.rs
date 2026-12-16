@@ -116,7 +116,6 @@ impl BinomialLocationScalePredictor {
                     mean: prob,
                     eta_se: None,
                     mean_se: None,
-                    response_index: None,
                     covariance_source: InferenceCovarianceMode::Conditional,
                 })
             }
@@ -141,7 +140,6 @@ impl BinomialLocationScalePredictor {
             mean: prob,
             eta_se: Some(eta_se),
             mean_se: Some(mean_se),
-            response_index: None,
             covariance_source,
         })
     }
@@ -453,7 +451,6 @@ impl BinomialLocationScalePredictor {
             mean,
             eta_se: Some(eta_se),
             mean_se: Some(mean_se),
-            response_index: None,
             covariance_source: InferenceCovarianceMode::Conditional,
         })
     }

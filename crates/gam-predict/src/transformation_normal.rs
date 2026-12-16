@@ -176,7 +176,6 @@ impl PredictionTransform for TransformationNormalPredictor {
             mean: h,
             eta_se: None,
             mean_se: None,
-            response_index: None,
             covariance_source: InferenceCovarianceMode::Conditional,
         })
     }
