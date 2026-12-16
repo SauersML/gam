@@ -2359,6 +2359,14 @@ fn finish_adaptive_spatial_fit(
             {
                 continue;
             }
+            if let [single] = attempt.as_slice()
+                && single.splits_several_margins()
+                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
+            {
+                log_refinements(&attempt, "not tried, the residuals show nothing");
+                open[single.term_index] = false;
+                continue;
+            }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
             // A refit that does not converge certifies nothing, which is the
             // same state as one that converges and certifies no criterion gain:
@@ -2422,6 +2430,17 @@ fn finish_adaptive_spatial_fit(
             None => return Ok(with_declined_refinements(current, &mut declined)),
         }
     }
+}
+
+/// Whether the residuals of a fit show, or were not tested for, structure that
+/// the basis of `term` cannot represent.
+fn may_lack_fit(
+    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+    term: usize,
+) -> bool {
+    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
+    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
+    !tested || lacking.any(|row| row.term_idx == term)
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -2642,13 +2661,27 @@ struct AdaptiveRefinement {
     last: bool,
 }
 
+impl AdaptiveRefinement {
+    fn splits_several_margins(&self) -> bool {
+        let resolutions = (&self.current, &self.proposed);
+        let (AdaptiveResolution::TensorIntervals(from), AdaptiveResolution::TensorIntervals(to)) =
+            resolutions
+        else {
+            return false;
+        };
+        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
+    }
+}
+
 /// The supports the next level of a term is looked for in, in their order.
 ///
 /// Splitting every interval of a tensor smooth multiplies its coefficients by
 /// two for each margin, and a surface is often rough along one covariate only.
 /// So each margin is split alone first, the finest one before the others, since
-/// it is the one the data have asked for so far. All margins together come last:
-/// a ridge across both covariates shows in neither margin alone.
+/// it is the one the data have asked for so far. All margins together come last,
+/// for a ridge across the covariates, which no margin shows alone. That is the
+/// largest refit of all and usually declined, so it is made only when the
+/// residuals show such structure ([`may_lack_fit`]).
 fn growth_directions(
     current: &AdaptiveResolution,
     support: AdaptiveResolution,
