@@ -86,34 +86,57 @@ pub(super) struct AcceptedFit<'a, 'data> {
 }
 
 /// The feasible point nearest to `β − H⁻¹g`, with `g` the penalized score of a fit at its
-/// `β` and `H` its penalized Hessian the metric, and the constraints, in the transformed
-/// basis. It is the mode of a fit that solved under them.
+/// `β` and `H` its penalized Hessian the metric. It is the mode of a fit that solved under
+/// the constraints.
 pub(super) struct NearestFeasible {
+    /// In the conditioned original basis.
     mode: Array1<f64>,
-    constraints: pirls::LinearInequalityConstraints,
+    /// The constraint rows that hold it, each of norm one, in the transformed basis.
+    active: Array2<f64>,
 }
 
 impl NearestFeasible {
+    /// `hessian` is `H` in the conditioned original basis, as the constraints are.
     pub(super) fn to(
         fit: &PirlsResult,
+        hessian: &Array2<f64>,
         constraints: &pirls::LinearInequalityConstraints,
     ) -> Result<Self, EstimationError> {
-        let constraints = pirls::LinearInequalityConstraints::new(
-            constraints.a.dot(&fit.reparam_result.qs),
-            constraints.b.clone(),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        let hessian = fit.stabilizedhessian_transformed.to_dense();
+        let qs = &fit.reparam_result.qs;
+        let units = coefficient_units(fit, hessian);
+        let scaled = Array2::from_shape_fn(hessian.dim(), |(row, column)| {
+            units[row] * hessian[[row, column]] * units[column]
+        });
         let start: &Array1<f64> = fit.beta_transformed.as_ref();
-        let (mode, _) = crate::active_set::solve_quadratic_with_linear_constraints(
-            &hessian,
-            &(hessian.dot(start) - &fit.penalized_gradient_transformed),
-            start,
-            &constraints,
+        let start = qs.dot(start) / &units;
+        let gradient = qs.dot(&fit.penalized_gradient_transformed) * &units;
+        let (mode, rows) = crate::active_set::solve_quadratic_with_linear_constraints(
+            &scaled,
+            &(scaled.dot(&start) - gradient),
+            &start,
+            &pirls::LinearInequalityConstraints::new(&constraints.a * &units, constraints.b.clone())
+                .map_err(EstimationError::InvalidInput)?,
             None,
         )?;
-        Ok(Self { mode, constraints })
+        let mut active = constraints.a.select(Axis(0), &rows).dot(qs);
+        for mut row in active.rows_mut() {
+            let norm = row.dot(&row).sqrt();
+            row /= norm;
+        }
+        Ok(Self { mode: mode * units, active })
     }
+}
+
+/// The change of each coefficient that moves the linear predictor by a root mean square of one,
+/// and at most one. The solver's tolerance is absolute, and the coefficient of a base-pair
+/// position may lie many standard errors from its bound at a distance of 1e-9.
+fn coefficient_units(fit: &PirlsResult, hessian: &Array2<f64>) -> Array1<f64> {
+    let qs = &fit.reparam_result.qs;
+    let penalty = (qs.dot(&fit.reparam_result.s_transformed) * qs).sum_axis(Axis(1));
+    let weight = fit.finalweights.sum();
+    Array1::from_shape_fn(penalty.len(), |j| {
+        ((hessian[[j, j]] - penalty[j]) / weight).max(1.0).sqrt().recip()
+    })
 }
 
 /// The factors of the accepted Hessian and the degrees of freedom read off them.
@@ -162,13 +185,9 @@ impl<'h> ModeFactors<'h> {
             None
         };
         let face = match fit.nearest {
-            Some(nearest) => ActiveFace::at_mode(
-                &nearest.mode,
-                &nearest.constraints,
-                h,
-                joint_root.nrows(),
-                observations,
-            )?,
+            Some(nearest) => crate::active_set::free_basis_of_rows(&nearest.active)?
+                .map(|free| ActiveFace::along(free, h, joint_root.nrows(), observations))
+                .transpose()?,
             None => None,
         };
         let edf = if let Some(face) = &face {
@@ -345,7 +364,7 @@ pub(super) fn constrained_posterior(
     constraints: &pirls::LinearInequalityConstraints,
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
     let qs = &pirls.reparam_result.qs;
-    let mode = qs.dot(&nearest.mode);
+    let mode = nearest.mode.clone();
     let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
     let center = if dispersion.is_zero {
         mode.clone()

@@ -298,13 +298,21 @@ pub(crate) fn free_basis_of_active_rows(
             beta.len()
         ))
     })?;
-    if face.active_idx.is_empty() {
+    free_basis_of_rows(&face.a_active)
+}
+
+/// Orthonormal basis of the directions that `rows`, each of norm one, leave free, or `None`
+/// without a row.
+pub(crate) fn free_basis_of_rows(
+    rows: &Array2<f64>,
+) -> Result<Option<Array2<f64>>, EstimationError> {
+    if rows.nrows() == 0 {
         return Ok(None);
     }
-    let (rank, free) = null_space_of_rows(&face.a_active).ok_or_else(|| {
+    let (rank, free) = null_space_of_rows(rows).ok_or_else(|| {
         EstimationError::RemlOptimizationFailed(format!(
             "the null space of {} active constraint rows could not be computed",
-            face.active_idx.len()
+            rows.nrows()
         ))
     })?;
     Ok((rank > 0).then_some(free))
