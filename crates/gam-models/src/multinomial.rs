@@ -77,8 +77,7 @@ use crate::fit_orchestration::{
     FitConfig, build_termspec_with_geometry_and_overrides,
 };
 use crate::model_types::EstimationError;
-use crate::multinomial_posterior::softmax_with_reference;
-use crate::multinomial_reml::MultinomialFamily;
+use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
 use crate::penalized_vector_glm::{
     PenalizedVectorGlmInputs, VectorGlmResume, VectorGlmSolve, fit_penalized_vector_glm,
 };
@@ -727,9 +726,6 @@ pub struct MultinomialFitOutputs {
     /// covariance `(XᵀWX + A(λ)⊗S)⁻¹`. For the Firth-penalized objective it is
     /// `(I(β̂) + A(λ)⊗S)⁻¹`, the inverse of the scoring matrix that objective's
     /// Newton iteration uses; it leaves out the curvature of the Jeffreys term.
-    /// The logistic-normal moment integrator
-    /// (`crate::multinomial_posterior::integrate_multinomial_design_moments`)
-    /// contracts it on the fixed-λ inner-solve path.
     pub coefficient_covariance: Array2<f64>,
 }
 
@@ -2592,6 +2588,7 @@ impl MultinomialSavedModel {
         let mut gram = Array2::<f64>::zeros((m, m));
         // `C x_b` for each active block `b`, reused across `a` and across classes.
         let mut correction_times_x = Array2::<f64>::zeros((m, d));
+        let mut probabilities = vec![0.0_f64; k];
         for row in 0..rows {
             let x = x_new.row(row);
             for b in 0..m {
@@ -2615,7 +2612,7 @@ impl MultinomialSavedModel {
             let eta: Vec<f64> = (0..m)
                 .map(|a| (0..p).map(|i| x[i] * coefficients[[i, a]]).sum::<f64>())
                 .collect();
-            let probabilities = softmax_with_reference(&eta)?;
+            multinomial_logit_probabilities_into(&eta, &mut probabilities);
             for class in 0..k {
                 let jacobian: Vec<f64> = (0..m)
                     .map(|a| {
@@ -4907,10 +4904,9 @@ pub struct MultinomialPredictionIntervals {
     pub declined: Vec<Option<MultinomialIntervalDecline>>,
 }
 
-/// Build a central posterior interval around the integrated logistic-normal
-/// posterior mean class probability. Both centre and spread come from the same
-/// deterministic posterior integral; no plug-in/delta quantity enters the
-/// centre.
+/// Build a central posterior interval around the posterior mean class
+/// probability. Centre and spread come from the same posterior
+/// ([`crate::multinomial_predictive`]); no plug-in quantity enters the centre.
 ///
 /// # The band is built on the log-odds scale, not on the probability scale
 ///
@@ -5740,20 +5736,11 @@ mod fisher_override_tests {
         assert!(differs, "scaled curvature must change the first step");
     }
 
-    /// #1101 regression: the fixed-λ inner solve now surfaces the joint Laplace
-    /// coefficient covariance `H⁻¹`, and the multinomial predictor derives
-    /// finite delta-method per-class probability standard errors from it. Before
-    /// this change `MultinomialFitOutputs` carried NO covariance at all, so the
-    /// covariance-dimension / predictor assertions below could not even compile
-    /// (fail-before). Asserts, with un-weakened bounds:
-    ///   1. covariance is `(P·(K−1))²`, all-finite, symmetric, and PSD (every
-    ///      diagonal ≥ 0 and `vᵀΣv ≥ 0` on probe vectors);
-    ///   2. the delta-method per-class probability SEs are finite and within
-    ///      `[0, 1]` (a probability SE can never exceed the unit interval);
-    ///   3. predicted probabilities are finite, in `[0, 1]`, and each row sums
-    ///      to 1 (simplex).
+    /// #1101: the fixed-λ fit publishes the joint Laplace coefficient covariance
+    /// `H⁻¹`. It is `(P·(K−1))²`, all-finite, symmetric, and PSD (every diagonal
+    /// ≥ 0 and `vᵀΣv ≥ 0` on probe vectors).
     #[test]
-    fn covariance_and_delta_method_se_are_finite_and_wellformed_1101() {
+    fn coefficient_covariance_is_finite_symmetric_and_psd_1101() {
         let (design, y, penalty, lambdas) = toy();
         let p = design.ncols();
         let k = y.ncols();
@@ -5772,7 +5759,6 @@ mod fisher_override_tests {
             resume_from: None,
         })
         .expect("fit must succeed");
-        // (1) Covariance shape, finiteness, symmetry.
         let cov = &fit.coefficient_covariance;
         assert_eq!(
             cov.dim(),
@@ -5817,44 +5803,6 @@ mod fisher_override_tests {
                 }
             }
             assert!(q >= -1e-9, "covariance must be PSD: vᵀΣv = {q:.3e} < 0");
-        }
-
-        // (2) & (3) Delta-method SEs and simplex probabilities on the training
-        // design (any P-column matrix in the fitted basis works).
-        let moments = crate::multinomial_posterior::integrate_multinomial_design_moments(
-            fit.coefficients_active.view(),
-            fit.coefficient_covariance.view(),
-            design.view(),
-            &crate::multinomial_posterior::MultinomialPosteriorIntegrationControl::default(),
-        )
-        .expect("logistic-normal softmax moments must succeed");
-        let (probs, prob_se) = (moments.class_mean, moments.class_standard_deviation);
-        let n = design.nrows();
-        assert_eq!(probs.dim(), (n, k));
-        assert_eq!(prob_se.dim(), (n, k));
-        for row in 0..n {
-            let mut rowsum = 0.0_f64;
-            for c in 0..k {
-                let pc = probs[[row, c]];
-                assert!(
-                    pc.is_finite() && (0.0..=1.0).contains(&pc),
-                    "prob[{row},{c}]={pc}"
-                );
-                rowsum += pc;
-                let se = prob_se[[row, c]];
-                assert!(
-                    se.is_finite(),
-                    "prob_se[{row},{c}] must be finite (got {se})"
-                );
-                assert!(
-                    (0.0..=1.0).contains(&se),
-                    "prob_se[{row},{c}] must be in [0,1] (got {se})"
-                );
-            }
-            assert!(
-                (rowsum - 1.0).abs() < 1e-9,
-                "row {row} probabilities must sum to 1 (got {rowsum})"
-            );
         }
     }
 }
