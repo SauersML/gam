@@ -126,7 +126,6 @@ nav:
     - Difference smooths: difference-smooths.md
     - Families and link functions: families-and-links.md
     - Manifold smooths gallery: manifold-smooths.md
-    - Manifold SAE dictionary: manifold-sae.md
     - Survival models: survival.md
     - Event histories: event-history.md
     - Marginal-slope models: marginal-slope.md
@@ -139,7 +138,6 @@ nav:
     - Diagnostics, summaries, reports: diagnostics.md
     - p-values and calibration: pvalues.md
     - scikit-learn integration: sklearn.md
-    - PyTorch integration: torch.md
     - Save and load: persistence.md
   - Reference:
     - API reference: api-reference.md
@@ -148,5 +146,4 @@ nav:
     - Benchmarks against pyGAM: benchmarks.md
     - GPU acceleration: gpu_acceleration.md
     - Threads: threads.md
-    - REML scaling: reml_scaling.md
   - Changelog: changelog.md

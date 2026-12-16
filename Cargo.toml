@@ -79,7 +79,6 @@ gam-models = { path = "crates/gam-models", version = "=0.3.157" }
 gam-event-history = { path = "crates/gam-event-history", version = "=0.3.157" }
 gam-inference = { path = "crates/gam-inference", version = "=0.3.157" }
 gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
-gam-sae = { path = "crates/gam-sae", version = "=0.3.157" }
 # `gam::test_support`: the helpers the integration tests share.
 gam-test-support = { path = "crates/gam-test-support", version = "=0.3.157" }
 
@@ -108,11 +107,6 @@ general-mcmc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cudarc.workspace = true
-
-[[bench]]
-name = "sparse_dict_router_topk"
-path = "bench/cargo_benches/sparse_dict_router_topk.rs"
-harness = false
 
 [[bench]]
 name = "closed_form_criterion"
@@ -172,16 +166,6 @@ harness = false
 [[bench]]
 name = "pirls_gpu_bench"
 path = "bench/cargo_benches/pirls_gpu_bench.rs"
-harness = false
-
-[[bench]]
-name = "sae_arrow_schur_bench"
-path = "bench/cargo_benches/sae_arrow_schur_bench.rs"
-harness = false
-
-[[bench]]
-name = "sae_decoder_refresh_scaling"
-path = "bench/cargo_benches/sae_decoder_refresh_scaling.rs"
 harness = false
 
 [[bench]]

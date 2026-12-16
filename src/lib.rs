@@ -123,10 +123,8 @@ pub mod solver {
     pub use gam_models::fit_orchestration;
     pub use gam_solve::*;
 }
-/// Smooth-term construction plus the sparse-autoencoder term extension.
+/// Smooth-term construction.
 pub mod terms {
-    /// Sparse-autoencoder smooth and model-building APIs.
-    pub use gam_sae as sae;
     pub use gam_terms::*;
 }
 /// Finite-difference harness, fixtures and reference-tool runners for the tests.

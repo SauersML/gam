@@ -14,19 +14,12 @@ name: Validate One
 # One NEVER rebuilds or relinks Rust tests. If no exact archive exists, it fails
 # immediately and tells the caller to dispatch Rust CI.
 #
-# Python and torch filters consume an exact-SHA manylinux wheel from
+# Python filters consume an exact-SHA manylinux wheel from
 # wheel-nightly.yml. If that immutable artifact does not exist, Validate One
 # commissions precisely that commit and waits only for the synchronously returned
 # run ID. Tests run from runner.temp so the checked-out source package cannot
 # shadow the installed wheel. Validate One itself therefore compiles nothing:
 # Rust uses a nextest archive; Python uses the exact commissioned runtime.
-#
-# TORCH PATH (opt-in): torch is NOT installed by any CI workflow, so the
-# tests/torch/ suite (#1890/#1891/#1893/#1939/#1942/#2011/#2015/#2021/#2022/#2023
-# cluster) has no validation path. Set `torch_filter` to pip-install the CPU
-# torch wheel and run tests/torch. It is OFF by default (the wheel is a heavy
-# ~200MB download) so the normal fast path stays lean — only torch-cluster
-# validations pay the cost.
 
 on:
   workflow_dispatch:
@@ -54,10 +47,6 @@ on:
       py_timeout_seconds:
         description: "Execution-only Python test budget; excludes runtime build/install."
         default: "600"
-        required: false
-      torch_filter:
-        description: "pytest -k expr over tests/torch (pip-installs CPU torch). Empty = skip torch."
-        default: ""
         required: false
       issue:
         description: "Issue number, for labeling / concurrency keying only."
@@ -120,9 +109,9 @@ jobs:
 
       # The prebuilt gam-pyffi test binary embeds Python, and some tests exercise
       # the NumPy C API. Establish that runtime interpreter explicitly; the
-      # Python/torch paths below reuse it.
+      # Python path below reuses it.
       - name: Set up Python 3.11
-        if: ${{ (github.event.inputs.rust_filter != '' && github.event.inputs.rust_package == 'gam-pyffi') || github.event.inputs.py_filter != '' || github.event.inputs.torch_filter != '' }}
+        if: ${{ (github.event.inputs.rust_filter != '' && github.event.inputs.rust_package == 'gam-pyffi') || github.event.inputs.py_filter != '' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -137,7 +126,7 @@ jobs:
       # ---- Python runtime: exact-SHA prebuilt wheel only ------------------
       - name: Download or commission exact-SHA runtime
         id: runtime
-        if: ${{ github.event.inputs.py_filter != '' || github.event.inputs.torch_filter != '' }}
+        if: ${{ github.event.inputs.py_filter != '' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -413,7 +402,7 @@ jobs:
           done
 
       - name: Install Python test extras
-        if: ${{ github.event.inputs.py_filter != '' || github.event.inputs.torch_filter != '' }}
+        if: ${{ github.event.inputs.py_filter != '' }}
         run: |
           python -m pip install \
             'pytest>=8' 'numpy>=1.26' 'pandas>=2.0' 'scipy>=1.11' \
@@ -434,18 +423,8 @@ jobs:
             python -m pytest "$GITHUB_WORKSPACE/$TEST_PATH" -k "$TEST_FILTER" \
             -p no:cacheprovider -x -q --tb=short
 
-      # ---- torch path (opt-in; only when a torch_filter was given) ----------
-      - name: Install CPU torch wheel
-        if: ${{ github.event.inputs.torch_filter != '' }}
-        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-      - name: Run torch tests (filtered, fail-fast)
-        if: ${{ github.event.inputs.torch_filter != '' }}
-        working-directory: ${{ runner.temp }}
-        run: python -m pytest "${{ github.workspace }}/tests/torch" -k "${{ github.event.inputs.torch_filter }}" -p no:cacheprovider -x -q --tb=short
-
       - name: Guard against an empty request
-        if: ${{ github.event.inputs.rust_filter == '' && github.event.inputs.py_filter == '' && github.event.inputs.torch_filter == '' }}
+        if: ${{ github.event.inputs.rust_filter == '' && github.event.inputs.py_filter == '' }}
         run: |
-          echo "::error::None of rust_filter / py_filter / torch_filter was provided; nothing to validate."
+          echo "::error::Neither rust_filter nor py_filter was provided; nothing to validate."
           exit 1

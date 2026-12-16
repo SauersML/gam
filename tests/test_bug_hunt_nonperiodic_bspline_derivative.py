@@ -5,7 +5,7 @@ knot vector (``np.linspace(a, b, m)`` with no repeated boundary knots) used to
 evaluate the analytic derivative at a *wrapped* point in the two boundary spans,
 so the derivative was supported on disjoint columns from the value and disagreed
 with the central difference of the value basis by O(1). The differentiable
-``gamfit.torch`` B-spline basis backprops into input coordinates through exactly
+torch B-spline basis backprops into input coordinates through exactly
 this kernel, so the bug silently corrupted input-coordinate gradients near the
 data boundary.
 
