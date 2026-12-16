@@ -1,5 +1,5 @@
 use crate::estimate::EstimationError;
-use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::matrix::{DesignMatrix, symmetrize_in_place};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::utils::{
     CertifiedSpdFactor, certified_spd_factorize, validate_finite_symmetric_matrix,
@@ -213,7 +213,7 @@ fn validate_multiblock_alo_input(input: &MultiBlockAloInput<'_>) -> Result<(), E
     Ok(())
 }
 
-/// The likelihood of row `index`, once its `b` coordinates are aligned, finite and symmetric.
+/// The likelihood of row `index`, once its `b` coordinates are aligned and finite.
 fn alo_row_geometry(
     input: &MultiBlockAloInput<'_>,
     index: usize,
@@ -222,13 +222,25 @@ fn alo_row_geometry(
     let invalid = |reason: String| {
         EstimationError::InvalidInput(format!("multi-block ALO row {index}: {reason}"))
     };
-    let row = (input.row)(index).map_err(invalid)?;
+    let mut row = (input.row)(index).map_err(invalid)?;
     let shape = (row.observed_hessian.dim(), row.nll_score.len(), row.coordinate_values.len());
     if shape != ((b, b), b, b) {
         return Err(invalid(format!(
             "Hessian, score and coordinate values have shapes {shape:?}, expected {b} coordinates"
         )));
     }
+    // Many row programs round the two halves on their own, and the solver takes one. Halves that
+    // agree in fewer than half of their digits come from a wrong program.
+    let hessian = &mut row.observed_hessian;
+    let halves = hessian.iter().zip(hessian.t());
+    let gap = halves.fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+    let largest = hessian.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    if gap > f64::EPSILON.sqrt() * largest {
+        return Err(invalid(format!(
+            "the two halves of the Hessian differ by {gap:e}, where its largest entry is {largest:e}"
+        )));
+    }
+    symmetrize_in_place(hessian);
     validate_finite_symmetric_matrix(
         &row.observed_hessian,
         SymmetricAssembly::Mirrored,
@@ -834,6 +846,37 @@ mod tests {
         }
         assert!((result.leverage[0] - expected_leverage).abs() < 2e-12);
         assert!((result.cook_distance[0] - expected_cook).abs() < 2e-12);
+    }
+
+    /// One unit in the last place between the halves once refused the whole model. A larger gap is no
+    /// rounding.
+    #[test]
+    fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
+        let coordinate_designs = [(); 2].map(|()| DesignMatrix::from(Array2::ones((1, 1))));
+        let penalized_hessian = Array2::eye(2);
+        let leverage_with = |lower: f64| {
+            let found = compute_multiblock_alo(&MultiBlockAloInput {
+                n_obs: 1,
+                coordinate_designs: &coordinate_designs,
+                coordinate_coefficient_ranges: &[0..1, 1..2],
+                penalized_hessian: &penalized_hessian,
+                row: &|_| {
+                    Ok(AloRowGeometry {
+                        nll_score: Array1::from_vec(vec![0.2, -0.1]),
+                        observed_hessian: ndarray::array![[0.3, 0.1], [lower, 0.2]],
+                        coordinate_values: Array1::zeros(2),
+                    })
+                },
+            });
+            found.map(|found| found.leverage[0])
+        };
+        for lower in [0.1, 0.1_f64.next_up()] {
+            // The precision is the identity, so the leverage is the trace of the Hessian.
+            let leverage = leverage_with(lower).expect("the leave-one-out shortcut");
+            assert!((leverage - 0.5).abs() < 1e-15);
+        }
+        let error = leverage_with(0.1 + 1e-6).expect_err("another second derivative");
+        assert!(error.to_string().contains("the two halves of the Hessian differ"), "{error}");
     }
 
     #[test]
