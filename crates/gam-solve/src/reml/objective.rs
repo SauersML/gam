@@ -1911,32 +1911,30 @@ impl<'a> RemlState<'a> {
                         "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
                     ))
                 };
-                let op = match assembled {
-                    Ok(op) => op,
-                    // `XᵀWX + S_λ` is PSD by construction. When the identified-subspace
-                    // route refuses it as materially indefinite, either a term outside
-                    // that sum is present or the assembled spectrum carries error beyond
-                    // the band it is judged at. A root that reproduces this `H` and
-                    // resolves every mode shows it is the second case (gam#2735). A
-                    // Firth term lies outside the sum, so a refusal with one present
-                    // stands.
-                    Err(e) if structural_rank.is_none() => {
-                        return bundle
-                            .root_scale_hessian_operator
-                            .get_or_init(|| {
-                                super::laml_logdet::root_scale_hessian_operator_for_refused_assembly(
-                                    &root_inputs,
-                                    &h_total_original,
-                                    PseudoLogdetMode::PositiveDefinite,
-                                )
-                                .map(std::sync::Arc::new)
-                            })
-                            .as_ref()
-                            .map(std::sync::Arc::clone)
-                            .ok_or_else(|| refused(e));
-                    }
-                    Err(e) => return Err(refused(e)),
+                // `XᵀWX + S_λ` is PSD by construction, and its assembled spectrum resolves a
+                // mode only above `p·ε·‖H‖₂`. A mode below that comes back negative, and `H` is
+                // refused, or it is masked, and `½·ln σ` is missing from the criterion: 14 for a
+                // mode of 5e-13 that the penalty alone holds up. A root that reproduces this `H`
+                // and resolves every mode shows that the mode is there (gam#2735). Where the root
+                // declines, the assembled answer stands, and so it does beside a Firth term,
+                // which lies outside the sum.
+                let every_mode = |op: &DenseSpectralOperator| {
+                    op.logdet_regularization_lift().is_some()
                 };
+                if structural_rank.is_none()
+                    && !assembled.as_ref().is_ok_and(every_mode)
+                    && let Some(exact) = bundle.root_scale_hessian_operator.get_or_init(|| {
+                        super::laml_logdet::root_scale_hessian_operator_for_refused_assembly(
+                            &root_inputs,
+                            &h_total_original,
+                            PseudoLogdetMode::PositiveDefinite,
+                        )
+                        .map(std::sync::Arc::new)
+                    })
+                {
+                    return Ok(std::sync::Arc::clone(exact));
+                }
+                let op = assembled.map_err(refused)?;
                 if let Some(lift) = op.logdet_regularization_lift()
                     && lift.abs() <= f64::EPSILON.sqrt() * (1.0 + op.logdet().abs())
                     && let Some(exact) = bundle.root_scale_hessian_operator.get_or_init(|| {

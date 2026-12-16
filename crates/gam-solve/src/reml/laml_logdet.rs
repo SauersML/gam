@@ -253,7 +253,8 @@ pub(crate) fn root_scale_hessian_operator(
 }
 
 /// The root-scale operator for an `H` that the assembled identified-subspace
-/// route REFUSED as materially indefinite (gam#2735).
+/// route REFUSED as materially indefinite (gam#2735), or priced without a mode
+/// it could not resolve.
 ///
 /// `XᵀWX + Σ_k λ_k S_k` is PSD by construction. An assembled eigenvalue below
 /// `−p·ε·‖H‖₂` is therefore either curvature from a term outside that sum or
@@ -268,8 +269,8 @@ pub(crate) fn root_scale_hessian_operator(
 /// The root settles which case it is. If `B` reproduces the caller's `H` to
 /// roundoff and resolves every singular value, then `H = BᵀB` is positive
 /// definite, the refusal came from the assembly's error, and the operator is
-/// priced from `B`. Otherwise this returns `None` and the refusal stands. A
-/// refused assembly priced no log-determinant, so there is none to agree with.
+/// priced from `B`. Otherwise this returns `None` and the assembled answer stands.
+/// That answer is no log-determinant of the whole `H`, so there is none to agree with.
 pub(crate) fn root_scale_hessian_operator_for_refused_assembly(
     inputs: &HessianRootInputs<'_>,
     h_assembled: &Array2<f64>,

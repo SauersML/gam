@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The smoothing criterion keeps a coefficient direction that only the penalty holds.** With a very
+  small smoothing parameter such a direction fell below the rounding of the largest eigenvalue and
+  was left out, which raised the criterion. On 300 rows with one outlier at x = 1e6, `s(x)` with 12
+  coefficients was 14 too high at a log smoothing parameter of -21, compared with a 90-digit value.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
