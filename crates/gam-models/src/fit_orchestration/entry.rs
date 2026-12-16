@@ -2616,32 +2616,35 @@ fn finish_adaptive_spatial_fit(
 /// working model, the other terms held where the fit left them
 /// ([`gam_terms::smooth::needed_internal_knots`]). For a tensor smooth the
 /// residuals have to follow the columns that `proposed` adds. A term that
-/// neither question covers is always worth a refit.
+/// neither question covers is always worth a refit, and so is one whose larger
+/// basis cannot be built: the refit then says why and `result` stands.
 fn wants_refinement(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
     proposed: &AdaptiveResolution,
-) -> Result<bool, WorkflowError> {
+) -> bool {
     let next = match proposed {
         AdaptiveResolution::InternalKnots(next) => *next,
         AdaptiveResolution::TensorIntervals(_) => {
-            let finer = finer_design(result, basis, term, data, proposed)?;
+            let Some(finer) = finer_design(result, basis, term, data, proposed) else {
+                return true;
+            };
             let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
                 &result.design.design,
                 &finer.design,
                 &result.fit,
             );
             let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
-            return Ok(p_value.is_none_or(|p_value| p_value < level));
+            return p_value.is_none_or(|p_value| p_value < level);
         }
         AdaptiveResolution::Centers(_)
         | AdaptiveResolution::PeriodicBasis(_)
-        | AdaptiveResolution::HarmonicDegree(_) => return Ok(true),
+        | AdaptiveResolution::HarmonicDegree(_) => return true,
     };
     let Some(mode) = result.fit.artifacts.pirls.as_ref() else {
-        return Ok(true);
+        return true;
     };
     let columns = result.design.column_layout().smooth_ranges[term].1.clone();
     let mut own = Array1::<f64>::zeros(result.fit.beta.len());
@@ -2655,24 +2658,22 @@ fn wants_refinement(
         // every size profiles its own. The weights' own estimate is a constant factor.
         scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
     };
-    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working)
-        .map(|needed| needed.is_none_or(|needed| needed == next))
-        .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
+    let needed =
+        gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working);
+    !matches!(needed, Ok(Some(needed)) if needed != next)
 }
 
-/// Smooth `term` alone, built at the size `proposed`.
+/// Smooth `term` alone, built at the size `proposed`, or `None` where that fails.
 fn finer_design(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
     proposed: &AdaptiveResolution,
-) -> Result<TermCollectionDesign, WorkflowError> {
-    let invariant = |reason: String| raised_fit_failure(FailureCategory::Invariant, reason);
+) -> Option<TermCollectionDesign> {
     let values = data.values.view();
     let mut basis = basis.clone();
-    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed)
-        .map_err(invariant)?;
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed).ok()?;
     let finer = TermCollectionSpec {
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),
@@ -2684,7 +2685,7 @@ fn finer_design(
         }],
         level: result.resolvedspec.level.clone(),
     };
-    build_term_collection_design(values, &finer).map_err(|error| invariant(error.to_string()))
+    build_term_collection_design(values, &finer).ok()
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -3053,7 +3054,7 @@ fn adaptive_refinements(
                 term_index,
                 term_name: term_name.clone(),
                 current: current.clone(),
-                wanted: wants_refinement(result, basis, term_index, data, &proposed)?,
+                wanted: wants_refinement(result, basis, term_index, data, &proposed),
                 proposed,
                 added_width,
                 only: count == 1,
