@@ -125,24 +125,6 @@ def test_fast_waves_are_not_taken_for_noise(quality: Quality) -> None:
     quality.bar("largest_error_share_of_signal", max(errors) / float(truth.std()), most=0.5)
 
 
-def test_default_tensor_refines_its_margins(quality: Quality) -> None:
-    """The first margins are too coarse for this surface: they leave a third of its spread.
-
-    This looks at the middle one of five data sets. Whether every single one is
-    refined is asked above, by `te(x, z)`.
-    """
-    ranges = {"x": (-5.0, 5.0), "z": (-5.0, 5.0)}
-    grid = sample(ranges, np.random.default_rng(1), 400)
-    truth = (grid.x * np.sin(grid.z)).to_numpy()
-
-    def simulate(rng: np.random.Generator) -> Split:
-        train = sample(ranges, rng, 1500)
-        return Split(train.assign(y=train.x * np.sin(train.z) + rng.normal(0, 0.1, 1500)), grid)
-
-    errors = [rmse(predict(fit(s, "y ~ te(x, z)"), grid)["eta"], truth) for s in replicates(simulate, 5, seed=43)]
-    quality.bar("median_error_share_of_signal", float(np.median(errors)) / float(truth.std()), most=0.05)
-
-
 def test_flat_function_stays_flat(quality: Quality) -> None:
     """Pure noise costs a smooth almost no degrees of freedom on average."""
     rng = np.random.default_rng(30)

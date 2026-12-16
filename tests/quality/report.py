@@ -5,15 +5,15 @@
 A lost comparison is a failure in every report until it is won. The exit code
 says what the run adds to that list:
 
-    0  every case was measured, and none fails that passed in the earlier run
-    3  every case was measured, and one started to fail
+    0  every case was measured, and no check fails that passed in the earlier run
+    3  every case was measured, and a check started to fail, be it in a case that
+       failed before because of another one
     2  something was not measured: the run was cut short, or a case failed for
        another reason than gam, such as a missing package. The next run must not
        be compared with this one.
 
-With an earlier run at hand, the report opens with the cases that started to fail,
-those that stopped, and the numbers that got worse. The last list also covers cases
-that failed before, where a new fault would not show.
+With an earlier run at hand, the report opens with the checks that started to fail,
+those that stopped, and the numbers that got worse without crossing a limit.
 """
 
 from __future__ import annotations
@@ -51,6 +51,25 @@ def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
     return [f"{case} {metric}{f' against {tool}' if tool else ''} ({change:+.2f})" for change, (case, metric, tool, slack) in changes if change > slack]
 
 
+def verdicts(run: dict[str, Any]) -> dict[tuple[str, str], bool]:
+    """What passed: every case as a whole, under the name "", and each of its checks."""
+    found = {}
+    for case in run["cases"]:
+        name = case["case"].split("::", 1)[-1]
+        found[name, ""] = case["outcome"] == "passed"
+        for r in case["records"]:
+            key = name, f"{r['metric']} against {r['tool']}" if r["kind"] == "versus" else r["metric"]
+            found[key] = r["ok"] and found.get(key, True)
+    return found
+
+
+def changed(now: dict[tuple[str, str], bool], then: dict[tuple[str, str], bool], *, to: bool) -> list[str]:
+    """What is `to` now and was not before. A new case that fails counts, a new check of a case that failed before does not."""
+    keys = [key for key, ok in now.items() if ok == to and then.get(key, not key[1] or to) != to]
+    whole = {name for name, check in keys if not check}
+    return sorted(whole) + [f"{name}: {check}" for name, check in keys if check and name not in whole]
+
+
 def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[list[str], int]:
     cases = run["cases"]
     failed = [case for case in cases if case["outcome"] != "passed"]
@@ -62,13 +81,13 @@ def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[
     if not measured:
         lines.append(f"**Not measured:** {', '.join(unmeasured) or 'unknown'}.\n")
     if earlier is not None:
-        now, then = ({case["case"]: case["outcome"] == "passed" for case in one["cases"]} for one in (run, earlier))
-        started = [name for name, ok in now.items() if not ok and then.get(name, True)]
+        now, then = verdicts(run), verdicts(earlier)
+        started = changed(now, then, to=False)
         if measured and started:
             code = 3
         for what, names in (
             ("Started to fail", started),
-            ("Stopped failing", [name for name, ok in now.items() if ok and not then.get(name, True)]),
+            ("Stopped failing", changed(now, then, to=True)),
         ):
             lines.append(f"{what} since the engine of {earlier['engine'] or 'an unknown commit'}: {', '.join(names) or 'none'}.\n")
         lines.append(f"Got worse, also among the failing: {', '.join(worsened(run, earlier)) or 'none'}.\n")

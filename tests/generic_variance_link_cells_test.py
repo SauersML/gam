@@ -184,7 +184,7 @@ _Z_GATE = 4.0
 def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, middle, half_range, phi, n) -> None:
     grid = np.linspace(0.02, 0.98, 97)
     mean = _INVERSE_LINK[link][0]
-    per_rep = []
+    per_rep, leans = [], []
     for rep in range(_N_REP):
         rng = np.random.default_rng(101 + rep)
         curve = _random_curve(rng)
@@ -204,6 +204,7 @@ def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, middle
         assert explained > 0.95, f"{family}/{link} rep {rep}: explained share {explained:.4f}"
 
         per_rep.append(np.mean((lower <= mu_grid) & (mu_grid <= upper)))
+        leans.append(np.mean(mu_grid > upper) - np.mean(mu_grid < lower))
 
     # A credible band has nominal coverage on average over truths from the prior,
     # not for each single truth: one smooth sine is covered more often. It also
@@ -220,6 +221,14 @@ def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, middle
     assert abs(cover - _NOMINAL) <= _Z_GATE * mcse, (
         f"{family}/{link}: band coverage {cover:.4f} is outside {_NOMINAL} +/- "
         f"{_Z_GATE}*MCSE (MCSE {mcse:.4f} over {hits.size} replicates)"
+    )
+    # A shifted band can keep its coverage, but it misses on one side. Smoothing
+    # bias alone lets the numpy fit lean by up to 0.013, and gam leans by the
+    # same amount on the same data, to within 0.002.
+    lean = float(np.mean(leans))
+    lean_se = float(np.std(leans, ddof=1) / np.sqrt(len(leans)))
+    assert abs(lean) <= 0.01 + _Z_GATE * lean_se, (
+        f"{family}/{link}: the truth lies above the band {lean:+.4f} more often than below it (MCSE {lean_se:.4f})"
     )
 
 

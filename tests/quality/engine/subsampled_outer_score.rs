@@ -75,8 +75,7 @@ fn a_subsample_for_outer_derivatives_leaves_the_coefficients_alone() {
             .all(|(all, half)| same(*all, *half))
     );
     assert!(
-        beta
-            .iter()
+        beta.iter()
             .zip(&half_beta)
             .all(|(all, half)| same(*all, *half))
     );

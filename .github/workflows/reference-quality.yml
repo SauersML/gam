@@ -2,7 +2,7 @@ name: Reference Quality Suite
 
 # gam against mgcv, gamlss, survival and other reference software, through the
 # public Python API and the newest wheel built from main. The summary lists every
-# case that fails. The run is red if a case fails that passed in the last published
+# case that fails. The run is red if a check fails that passed in the last published
 # run, a tool is missing, or a case was not measured.
 #
 # One case, locally or here:
@@ -83,7 +83,7 @@ jobs:
             -n 4 --timeout=180 --timeout-method=thread --tb=short -k "$SELECT" \
             "$GITHUB_WORKSPACE"/tests/quality/quality_*.py || true
 
-      - name: Report, and fail if a case started to fail or was not measured
+      - name: Report, and fail if a check started to fail or a case was not measured
         id: report
         if: ${{ !cancelled() }}
         run: |
