@@ -1337,7 +1337,6 @@ dependencies = [
  "log",
  "ndarray",
  "num-dual",
- "opt",
  "rand 0.10.2",
  "rand_distr 0.6.0",
  "rayon",
@@ -1469,7 +1468,6 @@ dependencies = [
  "gam-runtime",
  "gam-workspace-hack",
  "libloading",
- "libm",
  "log",
  "ndarray",
  "objc2",
@@ -1564,7 +1562,6 @@ dependencies = [
  "gam-workspace-hack",
  "libm",
  "statrs",
- "wide 1.5.0",
 ]
 
 [[package]]
@@ -1781,7 +1778,6 @@ dependencies = [
  "gam-terms",
  "gam-workspace-hack",
  "ndarray",
- "npyz 0.9.1",
  "rand 0.10.2",
  "statrs",
 ]

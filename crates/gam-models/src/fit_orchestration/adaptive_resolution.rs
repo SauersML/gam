@@ -512,9 +512,8 @@ fn refinement_declined_note(refinements: &[&AdaptiveRefinement], reason: &str) -
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Adaptive resolution: kept the certified basis and closed the refinement {proposals} \
-         because that refit did not converge, so it is no evidence that the larger basis is \
-         better. The refit reported: {reason}"
+        "A larger basis was tried ({proposals}), but that fit did not converge, so the smaller one is \
+         kept. The basis check shows whether it is large enough. The larger fit reported: {reason}"
     )
 }
 

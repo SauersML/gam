@@ -79,8 +79,8 @@ fn table(n: usize) -> EncodedDataset {
         .expect("encode the fixture")
 }
 
-/// The unified fit behind a result; `None` for the exact fast paths, which keep
-/// their own state.
+/// The unified fit behind a result; `None` for the routes that keep their own
+/// state.
 fn unified(result: &FitResult) -> Option<&UnifiedFitResult> {
     match result {
         FitResult::Standard(fit) => Some(&fit.fit),
@@ -95,7 +95,7 @@ fn unified(result: &FitResult) -> Option<&UnifiedFitResult> {
         FitResult::LatentSurvival(fit) => Some(&fit.fit),
         FitResult::LatentBinary(fit) => Some(&fit.fit),
         FitResult::TransformationNormal(fit) => Some(&fit.fit),
-        FitResult::Ctn(_) | FitResult::SplineScan(_) | FitResult::ResidualCascade(_) => None,
+        FitResult::Ctn(_) | FitResult::ResidualCascade(_) => None,
     }
 }
 
@@ -149,8 +149,8 @@ fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
             assert!(gap <= tolerance, "{case}: coefficients differ by {gap:e}");
         }
         None => assert!(
-            payload.spline_scan.is_some() || payload.residual_cascade.is_some(),
-            "{case}: an exact fast path saves its own state"
+            payload.residual_cascade.is_some(),
+            "{case}: the residual cascade saves its own state"
         ),
     }
 }
@@ -204,11 +204,6 @@ fn gaussian_smooths() {
 #[test]
 fn one_dense_smooth() {
     check("one-smooth", "y ~ s(x)", 160, weighted(family("gaussian")));
-}
-
-#[test]
-fn spline_scan() {
-    check("spline-scan", "y ~ s(x, double_penalty=false)", 160, weighted(family("gaussian")));
 }
 
 #[test]

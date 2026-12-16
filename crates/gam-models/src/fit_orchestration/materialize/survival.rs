@@ -221,7 +221,7 @@ pub(crate) fn materialize_survival<'a>(
         };
         return Err(WorkflowError::InvalidConfig {
             reason: format!(
-                "{mode_label} requires at least one target event with positive weight; every event-coded row is absent or zero-weighted, so the weighted likelihood has no event score and cannot identify the hazard"
+                "{mode_label} requires at least one target event with positive weight, and the event column has none. Code an event as 1 (or its cause number) and censoring as 0"
             ),
         });
     }
@@ -362,7 +362,7 @@ pub(crate) fn materialize_survival<'a>(
         Some(z_column) => Some(z_column),
         None => {
             return Err(WorkflowError::InvalidConfig {
-                reason: "marginal-slope survival materialization requires z_column".to_string(),
+                reason: "a survival marginal-slope model needs z_column, the name of the score column".to_string(),
             });
         }
     };
@@ -798,22 +798,12 @@ pub(crate) fn materialize_survival<'a>(
     if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
         if marginal_slope_link_dev.is_some() {
             inference_notes.inform(
-                "survival marginal-slope routes its link deviation (formula-level linkwiggle(...) or a flexible link) into its anchored internal link-deviation block while keeping the probit survival base link".to_string(),
+                "linkwiggle(...) or a flexible link bends the link; its base stays probit".to_string(),
             );
         }
         if marginal_slope_score_warp.is_some() {
             inference_notes.inform(
-                "survival marginal-slope routes slope_formula linkwiggle(...) into its anchored internal score-warp block while keeping the probit survival base link".to_string(),
-            );
-        }
-        if marginal_slope_link_dev.is_none() && marginal_slope_score_warp.is_none() {
-            inference_notes.inform(
-                "survival marginal-slope rigid mode is algebraic closed-form exact".to_string(),
-            );
-        } else {
-            inference_notes.inform(
-                "survival marginal-slope flexible score/link mode uses calibrated de-nested cubic transport cells with analytic value evaluation and calibrated survival normalization"
-                    .to_string(),
+                "linkwiggle(...) in slope_formula bends the score; the base link stays probit".to_string(),
             );
         }
     }
