@@ -5,8 +5,6 @@ the fit. The exact statistical invariants are asserted here instead:
 
 * integer Poisson weights are the same likelihood as duplicated rows, so the
   weighted fit equals the fit on the expanded data;
-* multiplying every Gaussian weight by a constant is absorbed by the profiled
-  dispersion, so the posterior mean and its standard error do not move;
 * a log-exposure offset enters the Poisson predictor additively, so adding
   log(2) to the prediction offset doubles the predicted mean.
 
@@ -46,30 +44,6 @@ def test_integer_poisson_weights_equal_row_duplication() -> None:
     )
     assert float(weighted.summary().edf_total) == pytest.approx(
         float(expanded.summary().edf_total), rel=1e-4
-    )
-
-
-@pytest.mark.parametrize("factor", [1e-3, 7.0, 1e3])
-def test_gaussian_weight_rescaling_is_absorbed_by_the_dispersion(factor: float) -> None:
-    rng = np.random.default_rng(81)
-    n = 300
-    x = rng.uniform(0.0, 1.0, n)
-    w = rng.uniform(0.5, 2.0, n)
-    y = np.sin(6.0 * x) + rng.normal(0.0, 0.3, n) / np.sqrt(w)
-    base = gamfit.fit({"x": x, "y": y, "w": w}, "y ~ s(x)", weights="w")
-    scaled = gamfit.fit({"x": x, "y": y, "w": factor * w}, "y ~ s(x)", weights="w")
-    grid = {"x": np.linspace(0.02, 0.98, 40)}
-    p1 = base.predict(grid, interval=0.9)
-    p2 = scaled.predict(grid, interval=0.9)
-    np.testing.assert_allclose(
-        np.asarray(p2["posterior_mean"], float),
-        np.asarray(p1["posterior_mean"], float),
-        rtol=1e-6,
-    )
-    np.testing.assert_allclose(
-        np.asarray(p2["posterior_mean_standard_error"], float),
-        np.asarray(p1["posterior_mean_standard_error"], float),
-        rtol=1e-5,
     )
 
 

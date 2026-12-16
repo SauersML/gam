@@ -9,7 +9,7 @@ use gam::estimate::{BlockRole, UnifiedFitResult};
 use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::{FRAC_PI_3, TAU};
 use std::path::Path;
@@ -312,7 +312,7 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
     let expected = variances(reference);
     let correction = expected[0].iter().zip(&expected[1]).map(|(a, b)| (b / a - 1.0).abs());
     assert!(correction.fold(0.0, f64::max) > 1e-6, "there is no correction to check");
-    for unit in [1e8, 1e4, 1e2, 1e-2, 1e-4, 1e-5, 1e-6, 1e-8] {
+    for unit in [1e8, 1e4, 1e2, 1e-2, 1e-4, 1e-5, 1e-6, 1e-8, 1e-13] {
         let scaled = fit(unit, 0.0);
         assert_same(&format!("{unit} y"), &base, &scaled, [1e-3, 1e-2]);
         let result = scaled.fit();
@@ -327,6 +327,7 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
         }
     }
     assert_same("y + 1e4", &base, &fit(1.0, 1e4), [1e-6, 1e-4]);
+    assert_same("1 + 1e-6 y", &base, &fit(1e-6, 1.0), [1e-3, 1e-2]);
 }
 
 /// The exact search for a quintic spline refused half of such samples, and took them again after
@@ -343,6 +344,77 @@ fn an_exact_quintic_fit_moves_with_its_response() {
             Curve { values: each(&values, |value| value - level), fit }
         };
         assert_same(&format!("sample {seed}"), &fit(0.0), &fit(1000.0), [1e-3, 0.0]);
+    }
+}
+
+/// The variance of a row is the dispersion over its weight. A constant times every weight once
+/// changed the smoothing parameter (#877).
+#[test]
+fn a_constant_times_every_weight_goes_into_the_dispersion() {
+    let [x, noise] = noisy_curve(300, 81, 0.3, |_| 0.0);
+    let mut rng = TestRng::new(877);
+    let weights: Vec<f64> = x.iter().map(|_| 0.5 + 1.5 * rng.unit()).collect();
+    let y: Vec<f64> =
+        (0..300).map(|i| (TAU * x[i]).sin() + noise[i] / weights[i].sqrt()).collect();
+    let config = FitConfig { weight_column: Some("w".to_string()), ..config("gaussian") };
+    let fit = |factor: f64| {
+        let data = dataset(&[("x", &x), ("y", &y), ("w", &each(&weights, |w| factor * w))]);
+        let fit = fit_standard("y ~ s(x)", &data, &config);
+        Curve { values: eta_at(&fit, 3, &[(0, &grid(40))]), fit: Some(fit) }
+    };
+    let errors = |curve: &Curve| curve.fit().beta_standard_errors().expect("standard errors");
+    let base = fit(1.0);
+    for factor in [1e-3, 7.0, 1e3] {
+        let other = fit(factor);
+        assert_same(&format!("{factor} w"), &base, &other, [1e-5, 1e-3]);
+        for (one, scaled) in base.fit().lambdas.iter().zip(&other.fit().lambdas) {
+            let off = (scaled / (factor * one)).ln().abs();
+            assert!(off < 1e-2, "{factor} w: λ is {scaled}, not {factor} times {one}");
+        }
+        for (one, scaled) in errors(&base).iter().zip(&errors(&other)) {
+            assert!((scaled / one - 1.0).abs() < 1e-4, "{factor} w: the error {scaled}, not {one}");
+        }
+    }
+}
+
+/// A weight of three is three equal rows if the dispersion is known. The weighted fit was once
+/// smoother. A dispersion that is estimated counts the rows, so only the errors differ then
+/// (#1617, #1618).
+#[test]
+fn a_weight_of_three_is_three_rows_except_for_an_estimated_dispersion() {
+    let mut rng = TestRng::new(80);
+    let x: Vec<f64> = (0..300).map(|_| rng.unit()).collect();
+    let copies: Vec<usize> = (0..300).map(|i| 1 + i % 3).collect();
+    let weights: Vec<f64> = copies.iter().map(|&n| n as f64).collect();
+    let repeated = |values: &[f64]| -> Vec<f64> {
+        values.iter().zip(&copies).flat_map(|(&value, &n)| vec![value; n]).collect()
+    };
+    let mut both = |family: &str, terms: &str, draw: &dyn Fn(&mut TestRng, f64) -> f64| {
+        let y: Vec<f64> = x.iter().map(|&x| draw(&mut rng, x)).collect();
+        let weighted = FitConfig { weight_column: Some("w".to_string()), ..config(family) };
+        let formula = format!("y ~ {terms}");
+        [
+            (dataset(&[("x", &x), ("y", &y), ("w", &weights)]), weighted),
+            (dataset(&[("x", &repeated(&x)), ("y", &repeated(&y))]), config(family)),
+        ]
+        .map(|(data, config)| {
+            let fit = fit_standard(&formula, &data, &config);
+            Curve { values: eta_at(&fit, data.values.ncols(), &[(0, &grid(40))]), fit: Some(fit) }
+        })
+    };
+    let [weighted, rows] = both("poisson", "s(x, k=20)", &|rng, x| {
+        rng.poisson((1.0 + (6.0 * x).sin()).exp()) as f64
+    });
+    assert_same("counts", &weighted, &rows, [2e-5, 1e-3]);
+
+    let line = "linear(x, double_penalty=false)";
+    let [weighted, rows] = both("gaussian", line, &|rng, x| 2.0 + 1.5 * x + 0.7 * rng.normal());
+    assert_same("a line", &weighted, &rows, [1e-9, 1e-9]);
+    let [one, other] = [&weighted, &rows]
+        .map(|curve| curve.fit().beta_standard_errors().expect("standard errors"));
+    let expected = ((weights.iter().sum::<f64>() - 2.0) / 298.0).sqrt();
+    for ratio in &one / &other {
+        assert!((ratio - expected).abs() < 1e-6, "the errors differ by {ratio}, not {expected}");
     }
 }
 

@@ -1,7 +1,7 @@
 //! Fits of a few rows, and of data that break one assumption each. A refusal is a good
 //! answer to most of them; a panic or a number that is not finite never is.
 
-use crate::common::{config, dataset, eta_at, fit_standard, numbers, table};
+use crate::common::{config, dataset, eta_at, fit_standard, grid, numbers, table};
 use gam::families::fit_orchestration::WorkflowError;
 use gam::test_support::rng::TestRng;
 use gam::{FitResult, StandardFitResult, fit_from_formula};
@@ -171,6 +171,25 @@ fn smooths_over_few_values_recover_the_mean_at_each() {
         let miss = (0..900).fold(0.0, |worst: f64, i| worst.max((fitted[i] - truth(i)).abs()));
         eprintln!("{formula}: {miss:.3}");
         assert!(miss < 0.12, "{formula} misses a mean by {miss}");
+    }
+}
+
+/// Such a fit was refused unless it had just one penalty (#2254).
+#[test]
+fn a_constant_response_is_fitted_by_the_constant() {
+    let x = grid(200);
+    for terms in ["1", "x", "s(x, k=10)", "duchon(x, centers=8)", "matern(x, centers=8)"] {
+        for level in [3.7, 0.0, -2.5] {
+            let data = dataset(&[("x", &x), ("y", &[level; 200])]);
+            let fit = fit_standard(&format!("y ~ {terms}"), &data, &config("gaussian"));
+            let fitted = fit.design.design.dot(&fit.fit.beta);
+            let miss = fitted.iter().fold(0.0, |worst: f64, v| worst.max((v - level).abs()));
+            assert!(miss <= 1e-6, "{terms}: the fit misses {level} by {miss}");
+            let edf = fit.fit.edf_total().expect("degrees of freedom");
+            let all = fit.fit.beta.len() as f64;
+            assert!((0.0..=all + 1e-6).contains(&edf), "{terms}: {edf} degrees of freedom");
+            assert!(fit.fit.lambdas.is_empty() || edf < all - 1e-6, "{terms}: no shrinkage");
+        }
     }
 }
 

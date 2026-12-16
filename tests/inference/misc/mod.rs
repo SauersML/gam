@@ -10,3 +10,4 @@ mod interval_coverage;
 mod term_p_values;
 mod corrected_covariance;
 mod leave_one_out;
+mod debiased_functional;

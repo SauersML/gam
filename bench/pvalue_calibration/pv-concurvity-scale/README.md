@@ -154,7 +154,7 @@ Regression tests:
 
 For the Gaussian family a weight is an inverse-variance prior weight, and σ̂²
 uses the row count (#1617 / #1618,
-`tests/weighted_gaussian_is_prior_weight_not_frequency_weight_test.py`). So a
+`tests/basis_smooth/smooths/fit_symmetries.rs`). So a
 weighted Gaussian fit deliberately does *not* reproduce the duplicated-rows
 standard errors. The exact weights-equal-duplicates identity is therefore
 asserted only for the fixed-dispersion families (Poisson, binomial).
