@@ -250,4 +250,6 @@ def test_prediction_plot_refuses_multi_feature_data():
     model = gamfit.fit(frame, "y ~ s(x) + g")
     with pytest.raises(ValueError, match="plot_terms"):
         model.plot(frame, kind="prediction")
+    with pytest.raises(ValueError, match="'residual'"):
+        model.plot(frame, kind="residual")
     plt.close("all")

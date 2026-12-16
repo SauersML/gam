@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ._binding import rust_module
-from ._tables import normalize_table
+from ._tables import model_table
 from .errors import FormulaError
+
+if TYPE_CHECKING:
+    from ._rust import _MultinomialModel
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -46,16 +49,15 @@ class MultinomialModel:
     REML chooses all of them together. The classes are the sorted values of the response.
     """
 
-    __slots__ = ("_model", "_model_bytes")
+    __slots__ = ("_model",)
 
-    def __init__(self, *, _model_bytes: bytes) -> None:
-        self._model_bytes = _model_bytes
-        self._model = rust_module()._MultinomialModel(_model_bytes)
+    def __init__(self, native: _MultinomialModel) -> None:
+        self._model = native
 
     def __reduce__(self) -> tuple[Any, tuple[bytes]]:
         from ._api import loads  # local import avoids cycle
 
-        return (loads, (self._model_bytes,))
+        return (loads, (self.dumps(),))
 
     @property
     def classes_(self) -> list[str]:
@@ -81,14 +83,14 @@ class MultinomialModel:
 
     def save(self, path: str | Path) -> None:
         """Write the model to a file that :func:`gamfit.load` reads."""
-        rust_module().write_saved_model_file(path, self._model_bytes)
+        rust_module().write_saved_model_file(path, self.dumps())
 
     def dumps(self) -> bytes:
         """The content of that file, which :func:`gamfit.loads` reads."""
-        return self._model_bytes
+        return self._model.saved()
 
     def _table(self, data: Any) -> Any:
-        return normalize_table(data, columns=self._model.training_headers)[0]
+        return model_table(self._model, data)[0]
 
     def predict(
         self, data: Any, *, interval: float | None = None

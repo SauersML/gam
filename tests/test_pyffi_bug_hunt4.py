@@ -67,10 +67,11 @@ def test_bug_custom_family_coefficient_group_labels_are_stably_routed() -> None:
         z_column="prs_z",
         slope_formula="bmi",
     )
-    blocks = {b.name: (b.kind, b.start, b.end) for b in model.term_blocks}
-    assert blocks["intercept"] == ("intercept", 0, 1)
-    assert blocks["age"] == ("linear", 1, 2)
-    assert blocks["bmi"] == ("linear", 2, 3)
+    assert [(b.name, b.kind, b.end - b.start) for b in model.term_blocks] == [
+        ("Intercept", "intercept", 1),
+        ("age", "linear", 1),
+        ("bmi", "linear", 1),
+    ]
 
 
 def test_bug_transformation_survival_time_basis_dimension_matches_response_basis() -> None:

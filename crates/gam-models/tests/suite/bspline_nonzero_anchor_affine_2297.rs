@@ -290,7 +290,6 @@ fn competing_risks_data(lift: Option<&Array1<f64>>) -> EncodedDataset {
 fn a_competing_risks_fit_carries_the_fixed_part_of_an_anchored_smooth() {
     let fit = |data: &EncodedDataset, anchor: &str, offset: Option<&str>| {
         let config = FitConfig {
-            survival_time_anchor: Some(2.0),
             offset_column: offset.map(str::to_string),
             ..FitConfig::default()
         };

@@ -121,7 +121,77 @@ pub struct EncodedDataset {
     pub column_kinds: Vec<ColumnKindTag>,
 }
 
+/// A table has columns, and no two of one name.
+pub(crate) fn check_names(names: &[String]) -> Result<(), DataError> {
+    if names.is_empty() {
+        return Err(DataError::EmptyInput {
+            reason: "the table has no columns".to_string(),
+        });
+    }
+    let mut seen = HashSet::with_capacity(names.len());
+    match names.iter().find(|name| !seen.insert(name.as_str())) {
+        Some(name) => Err(DataError::DegenerateColumn {
+            column: name.clone(),
+            problem: "has a duplicate name".to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 impl EncodedDataset {
+    /// The table whose column `j` is described by `columns[j]`.
+    pub fn new(columns: Vec<SchemaColumn>, values: Array2<f64>) -> Self {
+        Self {
+            headers: columns.iter().map(|column| column.name.clone()).collect(),
+            column_kinds: columns.iter().map(|column| column.kind).collect(),
+            schema: DataSchema { columns },
+            values,
+        }
+    }
+
+    /// The table of columns that were encoded one by one.
+    pub fn from_columns(columns: Vec<(SchemaColumn, Vec<f64>)>) -> Result<Self, DataError> {
+        let rows = columns.first().map_or(0, |(_, cells)| cells.len());
+        let mut values = Array2::zeros((rows, columns.len()));
+        let mut described = Vec::with_capacity(columns.len());
+        for ((column, cells), mut out) in columns.into_iter().zip(values.columns_mut()) {
+            if cells.len() != rows {
+                return Err(DataError::SchemaMismatch {
+                    reason: format!(
+                        "column '{}' has {} rows and the first column has {rows}",
+                        column.name,
+                        cells.len()
+                    ),
+                });
+            }
+            out.assign(&ndarray::ArrayView1::from(&cells));
+            described.push(column);
+        }
+        let table = Self::new(described, values);
+        table.check_shape()?;
+        Ok(table)
+    }
+
+    /// Whether the table has rows, and one column per name.
+    fn check_shape(&self) -> Result<(), DataError> {
+        check_names(&self.headers)?;
+        if self.values.nrows() == 0 {
+            return Err(DataError::EmptyInput {
+                reason: "the table has no rows".to_string(),
+            });
+        }
+        if self.values.ncols() != self.headers.len() {
+            return Err(DataError::SchemaMismatch {
+                reason: format!(
+                    "table has {} headers but {} value columns",
+                    self.headers.len(),
+                    self.values.ncols()
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate the table at the common formula-fit boundary.
     ///
     /// This deliberately lives below formula materialization: library, CLI,
@@ -149,36 +219,7 @@ impl EncodedDataset {
         &self,
         consumed: &std::collections::BTreeSet<String>,
     ) -> Result<(), DataError> {
-        if self.headers.is_empty() {
-            return Err(DataError::DegenerateColumn {
-                column: "<table>".to_string(),
-                problem: "has no columns".to_string(),
-            });
-        }
-        let mut seen = HashSet::with_capacity(self.headers.len());
-        for name in &self.headers {
-            if !seen.insert(name.as_str()) {
-                return Err(DataError::DegenerateColumn {
-                    column: name.clone(),
-                    problem: "has a duplicate name".to_string(),
-                });
-            }
-        }
-        if self.values.nrows() == 0 {
-            return Err(DataError::DegenerateColumn {
-                column: "<table>".to_string(),
-                problem: "has no observations".to_string(),
-            });
-        }
-        if self.values.ncols() != self.headers.len() {
-            return Err(DataError::SchemaMismatch {
-                reason: format!(
-                    "table has {} headers but {} value columns",
-                    self.headers.len(),
-                    self.values.ncols()
-                ),
-            });
-        }
+        self.check_shape()?;
         let finite_counts = self.scan_columns(
             0,
             |count, value| *count += usize::from(value.is_finite()),
@@ -434,20 +475,17 @@ pub fn project_encoded_to_schema(
     let n = inferred.values.nrows();
     let schema_byname = schema.by_name();
 
-    let mut column_kinds = Vec::<ColumnKindTag>::with_capacity(p);
-    let mut schema_cols = Vec::<SchemaColumn>::with_capacity(p);
+    let mut columns = Vec::<SchemaColumn>::with_capacity(p);
     let mut values = inferred.values;
 
     for j in 0..p {
         let name = &inferred.headers[j];
         let inferred_kind = inferred.column_kinds[j];
         let Some(sc) = schema_byname.get(name.as_str()) else {
-            column_kinds.push(inferred_kind);
-            schema_cols.push(inferred.schema.columns[j].clone());
+            columns.push(inferred.schema.columns[j].clone());
             continue;
         };
-        column_kinds.push(sc.kind);
-        schema_cols.push((*sc).clone());
+        columns.push((*sc).clone());
         match (sc.kind, inferred_kind) {
             (ColumnKindTag::Continuous | ColumnKindTag::Binary, ColumnKindTag::Categorical) => {
                 return Err(DataError::SchemaMismatch {
@@ -507,12 +545,5 @@ pub fn project_encoded_to_schema(
         }
     }
 
-    Ok(EncodedDataset {
-        headers: inferred.headers,
-        values,
-        schema: DataSchema {
-            columns: schema_cols,
-        },
-        column_kinds,
-    })
+    Ok(EncodedDataset::new(columns, values))
 }
