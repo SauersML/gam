@@ -8,11 +8,9 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
 pub(crate) use gam::estimate::{
-    BlockRole, ContinuousSmoothnessOrderStatus, SummaryBlockOffset, UnifiedFitResult,
+    ContinuousSmoothnessOrderStatus, SummaryBlockOffset, UnifiedFitResult,
     smooth_term_summary_rows,
 };
-
-pub(crate) use gam::families::survival::latent::fixed_latent_hazard_frailty;
 
 pub(crate) use gam::sample::NutsConfig;
 
@@ -29,8 +27,7 @@ pub(crate) use gam::inference::formula_dsl::{
 };
 
 pub(crate) use gam::inference::model::{
-    FittedFamily, FittedModel as SavedModel, FittedModelPayload, PredictModelClass,
-    load_survival_time_basis_config_from_model,
+    FittedModel as SavedModel, FittedModelPayload, PredictModelClass,
 };
 
 pub(crate) use gam::inference::model_payload_builders::{
@@ -43,13 +40,10 @@ pub(crate) use gam_predict::input::{
     build_predict_input_for_model, build_transformation_normal_observed_scores,
 };
 
-pub(crate) use gam::matrix::DesignMatrix;
-
 pub(crate) use gam_predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PredictInput, PredictOptions, PredictableModel,
-    Prediction,
-    conformal_routes::{full_conformal_prediction, split_conformal_prediction},
-    predict_gam, predict_table, resolve_prediction_offsets,
+    FittedModelPredictExt, InferenceCovarianceMode, PredictOptions, PredictableModel, Prediction,
+    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_gam,
+    predict_table, resolve_prediction_offsets,
 };
 
 pub(crate) use gam::report;
@@ -57,33 +51,16 @@ pub(crate) use gam::report;
 pub(crate) use gam::probability::{inverse_gaussian_cdf, standard_normal_quantile};
 
 pub(crate) use gam::smooth::{SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec};
-// #1521: relocated DOWN into gam_terms::smooth (was families::...::drivers).
 pub(crate) use gam::terms::smooth::build_term_collection_design;
 
-pub(crate) use gam::families::survival::survival_event_code_from_value;
-
 pub(crate) use gam::families::survival::{
-    SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
-    add_survival_time_derivative_guard_offset, build_survival_time_basis, build_survival_time_offsets_for_likelihood,
-    build_survival_timewiggle_derivative_design, center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
-    normalize_survival_time_pair,
-    parse_survival_likelihood_mode, parse_survival_time_basis_config,
-    require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build, survival_derivative_guard_for_likelihood,
-};
-
-pub(crate) use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
-
-pub(crate) use gam::families::survival::location_scale::{
-    SurvivalLocationScaleTimeParameterization, replay_survival_covariate_channels,
+    SurvivalLikelihoodMode, parse_survival_likelihood_mode, parse_survival_time_basis_config,
 };
 
 pub(crate) use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
     predict_latent_window_posterior, predict_survival, predict_survival_with_band,
-    require_saved_survival_likelihood_mode,
-    resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
-    resolve_termspec_for_prediction, saved_baseline_timewiggle_components,
-    saved_survival_runtime_baseline_config,
+    require_saved_survival_likelihood_mode, resolve_termspec_for_prediction,
 };
 
 pub(crate) use gam::term_builder::{
@@ -96,11 +73,9 @@ pub(crate) use gam::types::{
 };
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitResult,
-    WorkflowError,
-    drop_zero_weight_rows, fit_from_formula_with_notes, fit_required_columns, formula_columns,
-    is_binary_response,
-    prepare_survival_time_stack, resolve_offset_column, resolve_weight_column,
+    FitConfig, FitResult, WorkflowError, drop_zero_weight_rows, fit_from_formula_with_notes,
+    fit_required_columns, formula_columns, is_binary_response, resolve_offset_column,
+    resolve_weight_column,
 };
 
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};

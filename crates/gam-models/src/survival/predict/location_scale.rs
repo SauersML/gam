@@ -25,7 +25,8 @@ use crate::survival::construction::{
 };
 use crate::survival::location_scale::{
     SurvivalLocationScaleTimeParameterization, inverse_link_log_survival_checked,
-    inverse_link_survival_prob_checked, survival_q0_from_eta, validate_predict_inverse_link,
+    inverse_link_survival_prob_checked, replay_survival_covariate_channels, survival_q0_from_eta,
+    validate_predict_inverse_link,
 };
 
 /// A monotone wiggle and its place in the joint coefficient vector.
@@ -137,6 +138,29 @@ impl Channel {
         Ok(ChannelRows {
             design: design_rows(&self.design, rows.clone())?,
             offset: self.offset.slice(s![rows]).to_owned(),
+        })
+    }
+
+    /// The channel over one window per row.
+    fn window(&self, entry: &Array1<f64>, exit: &Array1<f64>) -> Result<EntryExitBlock, String> {
+        let replay = replay_survival_covariate_channels(
+            &self.design,
+            &self.offset,
+            entry,
+            exit,
+            self.margin.as_ref(),
+            "saved location-scale survival",
+        )?;
+        let rows = exit.len();
+        Ok(EntryExitBlock {
+            entry: replay.design_entry.unwrap_or_else(|| replay.design_exit.clone()),
+            exit_rate: replay
+                .design_derivative_exit
+                .unwrap_or_else(|| Array2::<f64>::zeros((rows, replay.design_exit.ncols())).into()),
+            exit: replay.design_exit,
+            entry_offset: replay.offset.clone(),
+            exit_offset: replay.offset,
+            exit_rate_offset: Array1::zeros(rows),
         })
     }
 
@@ -356,11 +380,47 @@ impl LocationScaleModel {
             location,
             log_scale,
             link_wiggle,
-            exit: exit_times(req)?,
+            exit: window_times(req)?.1,
             reported: ReportedTimes::OwnExit,
         };
         model.reported = ReportedTimes::new(req.time_grid, |times| model.times(times))?;
         Ok(model)
+    }
+
+    /// The time transform before its wiggle, the location and the log scale.
+    pub(super) fn fitted_rows(
+        &self,
+        entry: &Array1<f64>,
+        exit: &Array1<f64>,
+    ) -> Result<LocationScaleRows, SurvivalPredictError> {
+        let mut location = self.location.window(entry, exit)?;
+        let time = match &self.transform {
+            Some((design, _)) => design.window(entry, exit)?,
+            None => {
+                let floored = |time: &f64| time.max(SURVIVAL_TIME_FLOOR);
+                location.entry_offset.zip_mut_with(entry, |m, time| *m -= floored(time).ln());
+                location.exit_offset.zip_mut_with(exit, |m, time| *m -= floored(time).ln());
+                location.exit_rate_offset = exit.map(|time| -1.0 / floored(time));
+                let time = self.fit.block_by_role(BlockRole::Time);
+                let still = DesignMatrix::from(Array2::<f64>::zeros((
+                    exit.len(),
+                    time.map_or(0, |block| block.beta.len()),
+                )));
+                EntryExitBlock {
+                    entry: still.clone(),
+                    exit: still.clone(),
+                    exit_rate: still,
+                    entry_offset: Array1::zeros(exit.len()),
+                    exit_offset: Array1::zeros(exit.len()),
+                    exit_rate_offset: Array1::zeros(exit.len()),
+                }
+            }
+        };
+        Ok(LocationScaleRows {
+            time,
+            location,
+            log_scale: self.log_scale.window(entry, exit)?,
+        })
     }
 
     fn times(&self, times: &[f64]) -> Result<Times, SurvivalPredictError> {

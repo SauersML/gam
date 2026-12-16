@@ -1,9 +1,8 @@
 use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
-    BlockRole, CliError, CliFirthValidation,
-    FittedFamily, LikelihoodSpec, LinkChoice, LinkMode,
-    ResponseFamily, SavedModel, SurvivalBaselineTarget,
-    SurvivalLikelihoodMode, build_survival_time_basis,
+    CliError, CliFirthValidation,
+    LikelihoodSpec, LinkChoice, LinkMode,
+    ResponseFamily, SavedModel, SurvivalLikelihoodMode,
     compact_fit_result_for_batch,
     fit_required_columns, formula_columns, IdColumn, load_datasetwith_model_schema_extra, parse_formula,
     parse_surv_response, parse_survival_time_basis_config, predict_gam,
@@ -42,20 +41,24 @@ use csv::StringRecord;
 use gam::MatrixMaterializationError;
 use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, BasisOptions, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec};
 use gam::estimate::{
-    FitGeometry, FitInference, FittedBlock, FittedLinkState, UnifiedFitResultParts,
+    BlockRole, FitGeometry, FitInference, FittedBlock, FittedLinkState, UnifiedFitResultParts,
 };
 use gam::families::bms::LatentMeasureKind;
 use gam::families::cubic_cell_kernel as exact_kernel;
 use gam::families::survival::construction::build_survival_baseline_offsets;
 use gam::families::survival::construction::build_survival_timewiggle_from_baseline;
 use gam::families::survival::construction::parse_survival_baseline_config;
-use gam::families::survival::construction::{SurvivalBaselineConfig, evaluate_survival_baseline};
-use gam::families::survival::construction::SurvivalTimeBasisConfig;
+use gam::families::survival::construction::{
+    SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalTimeBasisConfig,
+    build_survival_time_basis, evaluate_survival_baseline, normalize_survival_time_pair,
+    require_structural_survival_time_basis,
+};
 use gam::families::survival::location_scale::{
     ResidualDistribution, SurvivalLocationScaleTimeParameterization,
     project_onto_linear_constraints,
 };
 use gam::families::survival::lognormal_kernel::FrailtyScale;
+use gam::families::survival::predict::saved_baseline_timewiggle_components;
 use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
 use gam::generative::sampleobservation_seeded_replicates;
 use gam::inference::data::{
@@ -66,8 +69,9 @@ use gam::inference::formula_dsl::{
     ParsedTerm, effectivelinkwiggle_formulaspec, parse_link_choice, parse_linkwiggle_formulaspec,
 };
 use gam::inference::model::{
-    ColumnKindTag, FittedModelPayload, ModelKind, SavedCompiledFlexBlock,
+    ColumnKindTag, FittedFamily, FittedModelPayload, ModelKind, SavedCompiledFlexBlock,
     SavedLatentZNormalization, SavedSurvivalLocationScaleStructure, SchemaColumn,
+    load_survival_time_basis_config_from_model,
 };
 use gam::inference::model_payload_builders::{
     BernoulliMarginalSlopeInputs, SavedModelSourceMetadata,
@@ -5892,7 +5896,7 @@ fn parse_survival_time_basis_rejects_nonstructural_bases() {
 
 #[test]
 fn structural_survival_basis_error_explainswhy_bspline_is_rejected() {
-    let err = super::require_structural_survival_time_basis("bspline", "survival benchmark")
+    let err = require_structural_survival_time_basis("bspline", "survival benchmark")
         .expect_err("bspline should be rejected");
     assert!(err.contains("survival benchmark"));
     assert!(err.contains("Only `ispline` is accepted"));
@@ -5927,11 +5931,11 @@ fn structural_survival_basis_detection_is_ispline_only() {
 
 #[test]
 fn normalize_survival_time_pair_rejects_invalid_raw_times() {
-    let err = super::normalize_survival_time_pair(1.0, f64::NAN, 2)
+    let err = normalize_survival_time_pair(1.0, f64::NAN, 2)
         .expect_err("non-finite exit time should fail");
     assert!(err.contains("non-finite survival times at row 3"));
 
-    let err = super::normalize_survival_time_pair(-1.0, 2.0, 4)
+    let err = normalize_survival_time_pair(-1.0, 2.0, 4)
         .expect_err("negative entry time should fail");
     assert!(err.contains("negative survival times at row 5"));
 }
@@ -5961,7 +5965,7 @@ fn saved_survival_model_requires_time_basis_metadata() {
     payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     let model = SavedModel::from_payload(payload);
 
-    let err = super::load_survival_time_basis_config_from_model(&model)
+    let err = load_survival_time_basis_config_from_model(&model)
         .expect_err("survival model without basis metadata should fail");
     assert!(err.to_string().contains("missing survival_time_basis"));
 }
@@ -6721,7 +6725,7 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     payload.set_training_feature_metadata(vec![], vec![]);
     payload.resolved_termspec = Some(empty_termspec());
     let model = SavedModel::from_payload(payload);
-    let got = super::saved_baseline_timewiggle_components(&eta, &eta, &deriv, &model)
+    let got = saved_baseline_timewiggle_components(&eta, &eta, &deriv, &model)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline-timewiggle metadata check", e));
     assert!(got.is_none());
 }
@@ -6852,7 +6856,7 @@ fn run_predict_survival_supports_saved_baseline_timewiggle_model() {
         &Array1::zeros(data.nrows()),
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "survival predict with timewiggle", e));
-    let (_, exit_w, _) = super::saved_baseline_timewiggle_components(
+    let (_, exit_w, _) = saved_baseline_timewiggle_components(
         &eta_entry,
         &eta_exit,
         &derivative_exit,

@@ -45,12 +45,14 @@ pub struct LatentWindowBand {
 }
 
 /// A saved latent-window model on a request's rows.
-struct LatentWindows {
+pub(super) struct LatentWindows {
     mode: SurvivalLikelihoodMode,
     fit: UnifiedFitResult,
     /// The coefficients of the covariate and the time block.
     mean: Range<usize>,
     time: Range<usize>,
+    /// The coefficient `log σ` of a fit that learned the hazard multiplier's scale.
+    log_sigma: Option<usize>,
     covariates: DesignMatrix,
     offset: Array1<f64>,
     raw_entry: Array1<f64>,
@@ -65,7 +67,7 @@ struct LatentWindows {
 }
 
 impl LatentWindows {
-    fn new(req: &SurvivalPredictRequest<'_>) -> Result<Self, SurvivalPredictError> {
+    pub(super) fn new(req: &SurvivalPredictRequest<'_>) -> Result<Self, SurvivalPredictError> {
         let (model, data) = (req.model, req.data);
         let missing = |reason: &str| SurvivalPredictError::MissingFitMetadata {
             reason: format!("saved latent-window model is missing its {reason}"),
@@ -89,50 +91,20 @@ impl LatentWindows {
                         .to_string(),
             });
         }
-        let n = data.nrows();
-        if req.primary_offset.len() != n || req.noise_offset.len() != n {
-            return Err(SurvivalPredictError::InvalidInput {
-                reason: format!(
-                    "latent-window offset length mismatch: rows={n}, primary={}, noise={}",
-                    req.primary_offset.len(),
-                    req.noise_offset.len()
-                ),
-            });
-        }
         if req.noise_offset.iter().any(|value| *value != 0.0) {
             return Err(SurvivalPredictError::InvalidInput {
                 reason: "latent-window survival has no secondary offset coordinate".to_string(),
             });
         }
 
-        let termspec = resolve_termspec_for_prediction(
+        let (covariates, offset) = covariate_block(
+            req,
             &model.resolved_termspec,
-            req.training_headers,
-            req.col_map,
             "resolved_termspec",
+            req.primary_offset,
         )?;
-        let clipped = model.axis_clip_to_training_ranges(data, req.col_map);
-        let covariates = build_term_collection_design(
-            clipped.as_ref().map_or(data, |array| array.view()),
-            &termspec,
-        )
-        .map_err(|error| format!("failed to build latent-window covariate design: {error}"))?;
-        let offset = covariates
-            .compose_offset(req.primary_offset.view(), "latent-window covariate block")
-            .map_err(|error| error.to_string())?;
-
-        let time_columns = resolve_saved_survival_time_columns(model, req.col_map)?;
-        let mut raw_entry = Array1::<f64>::zeros(n);
-        let mut entry = Array1::<f64>::zeros(n);
-        let mut exit = Array1::<f64>::zeros(n);
-        for row in 0..n {
-            raw_entry[row] = time_columns.row_entry_time(data, row);
-            (entry[row], exit[row]) = normalize_survival_time_pair(
-                raw_entry[row],
-                data[[row, time_columns.exit_col]],
-                row,
-            )?;
-        }
+        let columns = resolve_saved_survival_time_columns(model, req.col_map)?;
+        let (entry, exit) = window_times(req)?;
 
         let frailty = model
             .family_state
@@ -142,25 +114,23 @@ impl LatentWindows {
             fixed_latent_hazard_frailty(frailty, "saved latent-window prediction")
                 .map_err(|reason| SurvivalPredictError::MissingFitMetadata { reason })?;
         let fit = fit_result_from_saved_model_for_prediction(model)?;
-        let block = |role: BlockRole, name: &str| {
+        let block = |role: BlockRole| {
             let mut start = 0;
-            for block in &fit.blocks {
-                let end = start + block.beta.len();
-                if block.role == role {
-                    return Ok(start..end);
-                }
-                start = end;
-            }
-            Err(missing(&format!("{name} coefficient block")))
+            fit.blocks.iter().find_map(|block| {
+                let range = start..start + block.beta.len();
+                start = range.end;
+                (block.role == role).then_some(range)
+            })
         };
-        let mean = block(BlockRole::Mean, "mean")?;
-        let time = block(BlockRole::Time, "time")?;
-        if mean.len() != covariates.design.ncols() {
+        let mean = block(BlockRole::Mean).ok_or_else(|| missing("mean coefficient block"))?;
+        let time = block(BlockRole::Time).ok_or_else(|| missing("time coefficient block"))?;
+        let log_sigma = block(BlockRole::Scale).map(|range| range.start);
+        if mean.len() != covariates.ncols() {
             return Err(SurvivalPredictError::IncompatibleSchema {
                 reason: format!(
                     "latent-window mean/design mismatch: beta has {} coefficients but design has {} columns",
                     mean.len(),
-                    covariates.design.ncols()
+                    covariates.ncols()
                 ),
             });
         }
@@ -168,11 +138,14 @@ impl LatentWindows {
             mode,
             mean,
             time,
-            covariates: covariates.design,
+            log_sigma,
+            covariates,
             offset,
-            raw_entry,
-            entry,
-            exit,
+            raw_entry: (0..data.nrows())
+                .map(|row| columns.row_entry_time(data, row))
+                .collect(),
+            entry: entry.into(),
+            exit: exit.into(),
             basis: load_survival_time_basis_config_from_model(model)?,
             baseline: saved_survival_runtime_baseline_config(model)?,
             anchor: model
@@ -232,6 +205,26 @@ impl LatentWindows {
         Ok(stack)
     }
 
+    /// The baseline and covariate blocks of the fitted rows.
+    pub(super) fn fitted_rows(self) -> Result<LatentWindowRows, SurvivalPredictError> {
+        let stack = self.time_stack(&self.entry, &self.exit)?;
+        Ok(LatentWindowRows {
+            time: EntryExitBlock {
+                entry: stack.time_design_entry,
+                exit: stack.time_design_exit,
+                exit_rate: stack.time_design_derivative_exit,
+                entry_offset: stack.eta_offset_entry,
+                exit_offset: stack.eta_offset_exit,
+                exit_rate_offset: stack.derivative_offset_exit,
+            },
+            covariates: self.covariates,
+            offset: self.offset,
+            unloaded_mass_entry: stack.unloaded_mass_entry,
+            unloaded_mass_exit: stack.unloaded_mass_exit,
+            unloaded_hazard_exit: stack.unloaded_hazard_exit,
+        })
+    }
+
     fn linear_predictor(&self) -> Array1<f64> {
         let beta = self.fit.beta.slice(s![self.mean.clone()]).to_owned();
         self.covariates.dot(&beta) + &self.offset
@@ -243,9 +236,8 @@ impl LatentWindows {
         &self,
         stack: &PreparedSurvivalTimeStack,
         row: usize,
-        eta: f64,
-        q_entry: f64,
-        q_exit: f64,
+        [eta, q_entry, q_exit]: [f64; 3],
+        sigma: f64,
     ) -> Result<f64, SurvivalPredictError> {
         let window = LatentSurvivalRow::right_censored(
             q_entry.exp(),
@@ -253,7 +245,7 @@ impl LatentWindows {
             stack.unloaded_mass_entry[row],
             stack.unloaded_mass_exit[row],
         );
-        let value = LatentSurvivalRowJet::evaluate(&self.quadrature, &window, eta, self.sigma)
+        let value = LatentSurvivalRowJet::evaluate(&self.quadrature, &window, eta, sigma)
             .map_err(|error| SurvivalPredictError::NumericalFailure {
                 reason: format!("latent-window row {row} evaluation failed: {error}"),
             })?
@@ -278,7 +270,9 @@ impl LatentWindows {
         let q_entry = stack.time_design_entry.dot(&beta) + &stack.eta_offset_entry;
         let q_exit = stack.time_design_exit.dot(&beta) + &stack.eta_offset_exit;
         (0..eta.len())
-            .map(|row| self.survival(stack, row, eta[row], q_entry[row], q_exit[row]))
+            .map(|row| {
+                self.survival(stack, row, [eta[row], q_entry[row], q_exit[row]], self.sigma)
+            })
             .collect()
     }
 
@@ -316,16 +310,26 @@ impl LatentWindows {
                 chunk.len(),
                 &functionals,
                 &|nodes| {
-                    Ok(indices.each_ref().map(|(design, offset, block)| {
+                    let indices = indices.each_ref().map(|(design, offset, block)| {
                         design.dot(&nodes.slice(s![.., block.clone()]).t()) + offset
-                    }))
+                    });
+                    let sigma = match self.log_sigma {
+                        Some(column) => nodes.column(column).mapv(f64::exp),
+                        None => Array1::from_elem(nodes.nrows(), self.sigma),
+                    };
+                    Ok((indices, sigma))
                 },
-                &|indices: &[Array2<f64>; 3], node, row, values| {
+                &|(indices, sigma): &([Array2<f64>; 3], Array1<f64>), node, row, values| {
                     let [eta, q_entry, q_exit] = indices.each_ref().map(|index| index[[row, node]]);
                     // A fit on no constraint has a normal law, whose far tail lets the cumulative
                     // hazard fall: such a window holds no event.
                     values[0] = self
-                        .survival(stack, start + row, eta, q_entry, q_exit.max(q_entry))
+                        .survival(
+                            stack,
+                            start + row,
+                            [eta, q_entry, q_exit.max(q_entry)],
+                            sigma[node],
+                        )
                         .unwrap_or(f64::NAN);
                 },
             )?);

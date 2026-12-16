@@ -82,36 +82,60 @@ impl TimeColumns {
             return Ok(TimeRows::zeros(0, self.width()));
         }
         let mut rows = self.design.rows(times)?;
-        if let Some((knots, degree, width)) = &self.wiggle {
-            let value = monotone_wiggle_basis_with_derivative_order(
-                rows.level_offset.view(),
-                knots,
-                *degree,
-                0,
-            )?;
-            let slope = build_survival_timewiggle_derivative_design(
-                &rows.level_offset,
-                &rows.rate_offset,
-                knots,
-                *degree,
-            )?;
-            if value.ncols() != *width || slope.ncols() != *width {
-                return Err(SurvivalPredictError::IncompatibleSchema {
-                    reason: format!(
-                        "survival time wiggle design has {} columns but the saved wiggle has \
-                         {width} coefficients",
-                        value.ncols()
-                    ),
-                });
-            }
-            let join = |left: &Array2<f64>, right: &Array2<f64>| {
-                concatenate(Axis(1), &[left.view(), right.view()])
-                    .map_err(|error| format!("survival time wiggle layout: {error}"))
-            };
+        let join = |left: &Array2<f64>, right: &Array2<f64>| {
+            concatenate(Axis(1), &[left.view(), right.view()])
+                .map_err(|error| format!("survival time wiggle layout: {error}"))
+        };
+        if let Some(value) = self.wiggle_columns(&rows.level_offset, None)? {
             rows.level = join(&rows.level, &value)?;
+        }
+        if let Some(slope) = self.wiggle_columns(&rows.level_offset, Some(&rows.rate_offset))? {
             rows.rate = join(&rows.rate, &slope)?;
         }
         Ok(rows)
+    }
+
+    /// The block over one window per row.
+    fn window(
+        &self,
+        entry: &Array1<f64>,
+        exit: &Array1<f64>,
+    ) -> Result<EntryExitBlock, SurvivalPredictError> {
+        let mut block = self.design.window(entry, exit)?;
+        if let (Some(entry), Some(exit), Some(exit_rate)) = (
+            self.wiggle_columns(&block.entry_offset, None)?,
+            self.wiggle_columns(&block.exit_offset, None)?,
+            self.wiggle_columns(&block.exit_offset, Some(&block.exit_rate_offset))?,
+        ) {
+            block.append(entry.into(), exit.into(), exit_rate.into())?;
+        }
+        Ok(block)
+    }
+
+    /// The wiggle's basis where the parametric baseline is `level`, or its time derivative where the
+    /// baseline also moves at `rate`.
+    fn wiggle_columns(
+        &self,
+        level: &Array1<f64>,
+        rate: Option<&Array1<f64>>,
+    ) -> Result<Option<Array2<f64>>, SurvivalPredictError> {
+        let Some((knots, degree, width)) = &self.wiggle else {
+            return Ok(None);
+        };
+        let columns = match rate {
+            None => monotone_wiggle_basis_with_derivative_order(level.view(), knots, *degree, 0)?,
+            Some(rate) => build_survival_timewiggle_derivative_design(level, rate, knots, *degree)?,
+        };
+        if columns.ncols() != *width {
+            return Err(SurvivalPredictError::IncompatibleSchema {
+                reason: format!(
+                    "survival time wiggle design has {} columns but the saved wiggle has {width} \
+                     coefficients",
+                    columns.ncols()
+                ),
+            });
+        }
+        Ok(Some(columns))
     }
 }
 
@@ -217,8 +241,25 @@ impl<'a> LogHazardModel<'a> {
             time,
             covariates,
             offset,
-            exit: exit_times(req)?,
+            exit: window_times(req)?.1,
             reported,
+        })
+    }
+
+    /// The log cumulative hazard block every cause has its own coefficients on.
+    pub(super) fn fitted_rows(
+        &self,
+        entry: &Array1<f64>,
+        exit: &Array1<f64>,
+    ) -> Result<LogHazardRows, SurvivalPredictError> {
+        let mut log_hazard = self.time.window(entry, exit)?;
+        let constant = Array2::<f64>::zeros((self.covariates.nrows(), self.covariates.ncols()));
+        log_hazard.append(self.covariates.clone(), self.covariates.clone(), constant.into())?;
+        log_hazard.entry_offset += &self.offset;
+        log_hazard.exit_offset += &self.offset;
+        Ok(LogHazardRows {
+            causes: self.blocks.clone(),
+            log_hazard,
         })
     }
 

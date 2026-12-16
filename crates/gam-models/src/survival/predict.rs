@@ -43,6 +43,7 @@ use gam_terms::smooth::build_term_collection_design;
 use gam_terms::term_builder::resolve_role_col;
 
 mod bands;
+mod fitted_rows;
 mod latent_window;
 mod location_scale;
 mod log_hazard;
@@ -52,6 +53,10 @@ use location_scale::LocationScaleModel;
 use log_hazard::*;
 use surface::*;
 pub use bands::CompetingRisksBands;
+pub use fitted_rows::{
+    EntryExitBlock, FittedSurvivalBlocks, FittedSurvivalRows, LatentWindowRows, LocationScaleRows,
+    LogHazardRows, MarginalSlopeRows, fitted_survival_rows,
+};
 pub use latent_window::{
     LatentWindowBand, LatentWindowPosterior, LatentWindowSurvivalResult,
     predict_latent_window_posterior, predict_latent_window_survival,

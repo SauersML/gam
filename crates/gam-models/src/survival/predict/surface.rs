@@ -105,17 +105,17 @@ impl TimeDesign {
         })
     }
 
-    /// The rows at strictly positive `times`.
-    pub(super) fn rows(&self, times: &[f64]) -> Result<TimeRows, SurvivalPredictError> {
-        if times.is_empty() {
-            return Ok(TimeRows::zeros(0, self.width));
-        }
-        let times = Array1::from(times.to_vec());
-        let mut build = build_survival_time_basis(&times, &times, self.basis.clone(), None)?;
-        let (mut entry_offset, mut level_offset, mut rate_offset) =
+    /// The block over one window per row, each ending at a strictly positive time.
+    pub(super) fn window(
+        &self,
+        entry: &Array1<f64>,
+        exit: &Array1<f64>,
+    ) -> Result<EntryExitBlock, SurvivalPredictError> {
+        let mut build = build_survival_time_basis(entry, exit, self.basis.clone(), None)?;
+        let (mut entry_offset, mut exit_offset, mut exit_rate_offset) =
             build_survival_time_offsets_for_likelihood(
-                &times,
-                &times,
+                entry,
+                exit,
                 &self.baseline,
                 self.likelihood_mode,
                 self.inverse_link.as_ref(),
@@ -127,20 +127,37 @@ impl TimeDesign {
                 anchor_row,
             )?;
             add_survival_time_derivative_guard_offset(
-                &times,
-                &times,
+                entry,
+                exit,
                 *anchor_time,
                 survival_derivative_guard_for_likelihood(self.likelihood_mode),
                 &mut entry_offset,
-                &mut level_offset,
-                &mut rate_offset,
+                &mut exit_offset,
+                &mut exit_rate_offset,
             )?;
         }
+        Ok(EntryExitBlock {
+            entry: build.x_entry_time,
+            exit: build.x_exit_time,
+            exit_rate: build.x_derivative_time,
+            entry_offset,
+            exit_offset,
+            exit_rate_offset,
+        })
+    }
+
+    /// The rows at strictly positive `times`.
+    pub(super) fn rows(&self, times: &[f64]) -> Result<TimeRows, SurvivalPredictError> {
+        if times.is_empty() {
+            return Ok(TimeRows::zeros(0, self.width));
+        }
+        let times = Array1::from(times.to_vec());
+        let block = self.window(&times, &times)?;
         Ok(TimeRows {
-            level: build.x_exit_time.to_dense(),
-            rate: build.x_derivative_time.to_dense(),
-            level_offset,
-            rate_offset,
+            level: block.exit.to_dense(),
+            rate: block.exit_rate.to_dense(),
+            level_offset: block.exit_offset,
+            rate_offset: block.exit_rate_offset,
         })
     }
 }
@@ -253,12 +270,12 @@ impl TimeIndex {
     }
 }
 
-/// Every row's exit time, read from the caller's own frame.
-pub(super) fn exit_times(
+/// Every row's entry and exit time, read from the caller's own frame.
+pub(super) fn window_times(
     req: &SurvivalPredictRequest<'_>,
-) -> Result<Vec<f64>, SurvivalPredictError> {
+) -> Result<(Vec<f64>, Vec<f64>), SurvivalPredictError> {
     let columns = resolve_saved_survival_time_columns(req.model, req.col_map)?;
-    (0..req.data.nrows())
+    let windows = (0..req.data.nrows())
         .into_par_iter()
         .map(|row| {
             normalize_survival_time_pair(
@@ -266,10 +283,9 @@ pub(super) fn exit_times(
                 req.data[[row, columns.exit_col]],
                 row,
             )
-            .map(|(_, exit)| exit)
         })
-        .collect::<Result<Vec<f64>, String>>()
-        .map_err(SurvivalPredictError::from)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(windows.into_iter().unzip())
 }
 
 /// The design of a saved covariate block on the caller's rows, and its whole offset. Covariates

@@ -81,15 +81,8 @@ pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
             CliError::from(error).context("failed to resolve saved diagnose weights")
         })?;
     let (offset, noise_offset) = report_offset_for(&model, &ds, &col_map)?;
-    let input = build_saved_alo_predict_input(
-        &model,
-        ds.values.view(),
-        &col_map,
-        model.training_headers.as_ref(),
-        &offset,
-        &noise_offset,
-        model.payload().noise_offset_column.is_some(),
-    )?;
+    let input =
+        gam_predict::saved_alo_input(&model, ds.values.view(), &col_map, &offset, &noise_offset)?;
     let alo = gam_predict::compute_saved_model_alo(
         &model,
         &input,

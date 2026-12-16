@@ -405,14 +405,12 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                         format!("failed to resolve saved report prior weights: {error}")
                     })?;
             let (alo_offset, alo_noise_offset) = report_offset_for(&model, &ds, &col_map)?;
-            let alo_result = build_saved_alo_predict_input(
+            let alo_result = gam_predict::saved_alo_input(
                 &model,
                 ds.values.view(),
                 &col_map,
-                training_headers,
                 &alo_offset,
                 &alo_noise_offset,
-                saved_noise_offset_column.is_some(),
             )
             .and_then(|alo_input| {
                 gam_predict::compute_saved_model_alo(

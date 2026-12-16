@@ -26,10 +26,8 @@ use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::resolve_termspec_for_prediction;
 use gam::gam_binary;
 use gam::inference::model::FittedModel;
-use gam::predict::input::build_predict_input_for_model;
 use gam::predict::{
-    PredictInput, SavedAloObservations, SavedModelAloDiagnostics, SavedModelAloInput,
-    compute_saved_model_alo,
+    SavedAloObservations, SavedModelAloDiagnostics, compute_saved_model_alo, saved_alo_input,
 };
 use gam::smooth::build_term_collection_design;
 use gam::test_support::cli_harness::run_or_panic;
@@ -170,7 +168,7 @@ fn diagnose_alo_supports_location_scale_and_survival_2301() {
 // Both sides are driven through PRODUCTION code and stay in the identical
 // coordinate frame by construction:
 //   * production ALO      = `gam_predict::compute_saved_model_alo` over the
-//     input built by the same `build_predict_input_for_model` the CLI uses;
+//     input built by the same `saved_alo_input` the CLI uses;
 //   * brute-force LOO      = refit via the `gam` CLI, then the leading
 //     coordinate is `design(i) · beta[0..design.ncols()]`, where `design` is
 //     the very coordinate-0 design that production ALO consumes.
@@ -223,12 +221,6 @@ fn leading_coordinate_design(
 }
 
 /// Production saved-model ALO over the full fit.
-///
-/// Marginal-slope routes through the exact CLI input builder (which also
-/// assembles the slope and latent-score channels). Transformation-normal
-/// cannot: its predict input carries the response-scale conditional mean, not
-/// the covariate design ALO needs, so we assemble the covariate-design affine
-/// carrier here exactly as `gam diagnose --alo` does.
 fn production_saved_alo(
     model: &FittedModel,
     data: &Array2<f64>,
@@ -237,44 +229,9 @@ fn production_saved_alo(
 ) -> SavedModelAloDiagnostics {
     let n = data.nrows();
     let weights = Array1::<f64>::ones(n);
-    let training_headers = model.payload().training_headers.as_ref();
-    let input = if model.predict_model_class().name() == "transformation-normal" {
-        let spec = resolve_termspec_for_prediction(
-            &model.payload().resolved_termspec,
-            training_headers,
-            col_map,
-            "resolved_termspec",
-        )
-        .expect("resolve transformation-normal covariate termspec");
-        let design = build_term_collection_design(data.view(), &spec)
-            .expect("build transformation-normal covariate design");
-        let base = Array1::<f64>::zeros(n);
-        let offset = design
-            .compose_offset(base.view(), "saved transformation-normal ALO design")
-            .expect("compose transformation-normal ALO offset");
-        SavedModelAloInput::affine(PredictInput {
-            design: design.design,
-            offset,
-            design_noise: None,
-            offset_noise: None,
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        })
-    } else {
-        let offset = Array1::<f64>::zeros(n);
-        let offset_noise = Array1::<f64>::zeros(n);
-        let predict_input = build_predict_input_for_model(
-            model,
-            data.view(),
-            col_map,
-            training_headers,
-            &offset,
-            &offset_noise,
-            false,
-        )
-        .expect("build production saved-model ALO predict input");
-        SavedModelAloInput::affine(predict_input)
-    };
+    let offset = Array1::<f64>::zeros(n);
+    let input = saved_alo_input(model, data.view(), col_map, &offset, &offset)
+        .expect("rebuild the fitted rows");
     compute_saved_model_alo(
         model,
         &input,
