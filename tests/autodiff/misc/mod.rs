@@ -1,12 +1,5 @@
 mod block_orthogonality_hvp_correctness;
 mod block_quadrature_degenerate_twin_784;
-mod contract_gradient_gates;
-mod derivative_consistency_fd;
-mod exact_oracle_tests;
-mod external_gradient_trend;
-mod gradient_decompose_test;
-mod gradient_isolation;
-mod ground_truth_gradient;
+mod external_gradient;
 mod inverse_link_jets;
-mod objective_gradient_consistency_universal;
 mod zero_gradient_proposes_zero_step;

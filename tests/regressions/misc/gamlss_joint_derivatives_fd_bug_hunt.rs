@@ -1,5 +1,7 @@
 use gam::ResourcePolicy;
-use gam::custom_family::{CustomFamily, ParameterBlockSpec, ParameterBlockState};
+use gam::custom_family::{
+    BlockWorkingSet, CustomFamily, ParameterBlockSpec, ParameterBlockState,
+};
 use gam::families::gamlss::{
     BinomialLocationScaleFamily, BinomialMeanWiggleFamily, GaussianLocationScaleFamily,
 };
@@ -202,6 +204,23 @@ fn gamlss_joint_derivatives_match_finite_difference() {
             .unwrap()
             .unwrap()
             .gradient;
+        // The working sets the inner solver uses must carry the same score.
+        let working_sets = fam.evaluate(&states).unwrap().blockworking_sets;
+        for (i, (set, design)) in working_sets.iter().zip([&x, &z]).enumerate() {
+            let score = match set {
+                BlockWorkingSet::Diagonal { working_response, working_weights } => design
+                    .t()
+                    .dot(&(working_weights * &(working_response - &states[i].eta))),
+                BlockWorkingSet::NaturalDiagonal { score, .. } => design.t().dot(score),
+                BlockWorkingSet::ExactNewton { gradient, .. } => gradient.clone(),
+            };
+            assert!(
+                (score[0] - analytic_grad[i]).abs() <= 1e-7,
+                "block {i}: working-set score {} against joint score {}",
+                score[0],
+                analytic_grad[i]
+            );
+        }
         let h_pos = fam
             .exact_newton_joint_hessian_with_specs(&states, &specs)
             .unwrap()

@@ -205,6 +205,84 @@ fn coupled_blocks_hessian_matches_autodiff() {
     }
 }
 
+/// `½|β - target|²` with a diagonal penalty of the given strengths.
+#[derive(Clone)]
+struct PenalizedQuadratic {
+    target: [f64; 4],
+    strengths: [f64; 4],
+}
+
+impl PenalizedQuadratic {
+    fn criterion<D: DualNum<f64> + Copy>(&self, rho: D) -> D {
+        let mut total = D::from(0.0);
+        for (target, strength) in self.target.into_iter().zip(self.strengths) {
+            let pull = rho.exp() * strength;
+            let curvature = pull + 1.0;
+            total += pull / curvature * (0.5 * target * target);
+            total += (curvature.ln() - pull.ln()) * 0.5;
+        }
+        total
+    }
+}
+
+impl CustomFamily for PenalizedQuadratic {
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let residual = &states[0].beta - &Array1::from(self.target.to_vec());
+        Ok(FamilyEvaluation {
+            log_likelihood: -0.5 * residual.dot(&residual),
+            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
+                gradient: -residual,
+                hessian: SymmetricMatrix::Dense(Array2::eye(4)),
+            }],
+        })
+    }
+
+    fn exact_newton_joint_hessian(&self, states: &[ParameterBlockState]) -> Matrix {
+        Ok(Some(Array2::eye(states[0].beta.len())))
+    }
+
+    fn has_explicit_joint_hessian(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_hessian_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        block: usize,
+        direction: &Array1<f64>,
+    ) -> Matrix {
+        assert_eq!(states[block].beta.len(), direction.len());
+        Ok(Some(Array2::zeros((4, 4))))
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Matrix {
+        self.exact_newton_hessian_directional_derivative(states, 0, direction)
+    }
+}
+
+/// Well separated and near-equal penalty eigenvalues, from a small `λ` to one that
+/// dominates the likelihood.
+#[test]
+fn penalized_quadratic_gradient_matches_autodiff() {
+    for strengths in [[1.0, 2.0, 3.0, 4.0], [2.0, 2.0 + 1e-7, 5.0, 6.0]] {
+        let family = PenalizedQuadratic { target: [0.5, -0.3, 0.8, 0.1], strengths };
+        let diagonal = Array2::from_diag(&Array1::from(strengths.to_vec()));
+        let mut spec = block("quadratic", 4, true, 0.0);
+        spec.penalties = vec![PenaltyMatrix::Dense(diagonal)];
+        for rho in [-0.8, 0.0, 0.4, 0.7, 1.5, 4.0, 6.0, 8.0] {
+            let specs = std::slice::from_ref(&spec);
+            let result = evaluate(&family, specs, &[rho], None, 1e-10, GRADIENT);
+            let exact = first_derivative(|rho| family.criterion(rho), rho);
+            let case = format!("rho={rho} strengths={strengths:?}");
+            assert_value_and_gradient(&result, exact, (5e-10, 5e-10), &case);
+        }
+    }
+}
+
 /// `½(β - target)²` with `β >= lower`, where the bound is active at the mode.
 #[derive(Clone)]
 struct LowerBounded {
