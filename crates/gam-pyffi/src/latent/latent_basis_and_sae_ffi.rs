@@ -660,7 +660,14 @@ fn multinomial_model_metadata_pyfunc<'py>(
     )?;
     out.set_item("p_per_class", envelope.saved.p_per_class)?;
     out.set_item("n_active_classes", envelope.saved.n_active_classes)?;
-    out.set_item("training_headers", envelope.saved.training_headers.clone())?;
+    let training_headers: Vec<&str> = envelope
+        .saved
+        .training_schema
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    out.set_item("training_headers", training_headers)?;
     out.set_item("training_table_kind", &envelope.saved.training_table_kind)?;
     out.set_item("lambdas", envelope.saved.lambdas.clone())?;
     out.set_item(
