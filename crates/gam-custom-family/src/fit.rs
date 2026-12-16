@@ -245,7 +245,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
 
     if rho0.is_empty() {
         let physical_rho0 = expand_labeled_log_lambdas(&rho0, &label_layout)?;
-        let per_block = split_labeled_log_lambdas(&rho0, &label_layout)?;
         let OuterObjectiveEvalResult {
             objective: penalized_objective,
             inner,
@@ -273,7 +272,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 raw_specs,
                 canonical: &canonical,
                 specs,
-                per_block: &per_block,
                 options,
                 log_lambdas: physical_rho0,
                 penalized_objective,
@@ -548,7 +546,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         inner,
         ..
     } = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
-    let per_block = split_labeled_log_lambdas(&rho_star, &label_layout)?;
     let final_options = labeled_options_for_rho(options, specs, &label_layout, &rho_star)?;
     let final_warm_start = constrained_warm_start_from_inner(&rho_star, &inner);
     store_persistent_custom_family_warm_start(
@@ -572,7 +569,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             raw_specs,
             canonical: &canonical,
             specs,
-            per_block: &per_block,
             options: &final_options,
             log_lambdas: expand_labeled_log_lambdas(&rho_star, &label_layout)?,
             penalized_objective,
@@ -697,7 +693,6 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     let rho = flatten_log_lambdas(specs);
-    let per_block = split_log_lambdas(&rho, &penalty_counts)?;
     // A joint penalty's given strength is its `initial_log_lambda`.
     let reduced_total: usize = specs.iter().map(|s| s.design.ncols()).sum();
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
@@ -734,7 +729,6 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
             raw_specs,
             canonical: &canonical,
             specs,
-            per_block: &per_block,
             options,
             log_lambdas: rho,
             penalized_objective,
@@ -811,8 +805,7 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
                 .to_string(),
         ));
     }
-    let penalty_counts = validate_blockspecs(specs)?;
-    let per_block = split_log_lambdas(&rho, &penalty_counts)?;
+    validate_blockspecs(specs)?;
     // Audit the geometry the outer entry audits: a family's declared output
     // channels are installed first (#558). Without them the latent survival
     // family's constant log-σ column reads as an alias of the mean intercept and
@@ -836,7 +829,6 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
             raw_specs,
             canonical: &canonical,
             specs,
-            per_block: &per_block,
             options,
             log_lambdas: rho.clone(),
             penalized_objective: objective,

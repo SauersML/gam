@@ -900,13 +900,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     let include_logdet_h = include_exact_newton_logdet_h(family, options);
     let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
-    let mut inner = inner_blockwise_fit(
-        family,
-        specs,
-        &per_block,
-        options,
-        warm_start,
-    )?;
+    let inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
     if !inner.converged {
         let theta_dim = rho_dim + psi_dim;
         log::debug!(

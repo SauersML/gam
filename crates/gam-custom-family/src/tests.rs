@@ -6827,8 +6827,8 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         EvalMode::ValueAndGradient,
     )
     .expect("tied labeled outer evaluation");
-    let physical = split_labeled_log_lambdas(&theta, &layout).expect("physical expansion");
-    assert_eq!(physical, vec![array![-0.375, -0.375]]);
+    let physical = expand_labeled_log_lambdas(&theta, &layout).expect("physical expansion");
+    assert_eq!(physical, array![-0.375, -0.375]);
     assert_eq!(
         eval.warm_start.rho, theta,
         "pullback must restore the semantic labeled coordinate on the warm cache",

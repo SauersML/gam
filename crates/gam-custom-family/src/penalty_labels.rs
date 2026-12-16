@@ -242,13 +242,6 @@ pub(crate) fn expand_labeled_log_lambdas(
     Ok(expanded)
 }
 
-pub(crate) fn split_labeled_log_lambdas(
-    rho: &Array1<f64>,
-    layout: &PenaltyLabelLayout,
-) -> Result<Vec<Array1<f64>>, CustomFamilyError> {
-    let expanded = expand_labeled_log_lambdas(rho, layout)?;
-    split_log_lambdas(&expanded, &layout.penalty_counts)
-}
 
 pub(crate) fn aggregate_labeled_gradient(
     gradient: &Array1<f64>,

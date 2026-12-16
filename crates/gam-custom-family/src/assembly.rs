@@ -552,7 +552,7 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
     let include_logdet_h = include_exact_newton_logdet_h(family, options);
     let include_logdet_s = include_exact_newton_logdet_s(family, options);
     let per_block = split_log_lambdas(rho, penalty_counts)?;
-    let mut inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
+    let inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
     if !inner.converged {
         log::debug!(
             "[OUTER] custom-family EFS inner solve did not converge after {} cycle(s); \

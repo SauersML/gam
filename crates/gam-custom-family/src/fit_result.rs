@@ -68,7 +68,6 @@ pub(crate) struct FitAtMode<'a> {
     pub(crate) raw_specs: &'a [ParameterBlockSpec],
     pub(crate) canonical: &'a gam_identifiability::canonical::CanonicalSpecs,
     pub(crate) specs: &'a [ParameterBlockSpec],
-    pub(crate) per_block: &'a [Array1<f64>],
     pub(crate) options: &'a BlockwiseFitOptions,
     /// One log strength per per-block penalty.
     pub(crate) log_lambdas: Array1<f64>,
@@ -148,7 +147,6 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         raw_specs,
         canonical,
         specs,
-        per_block,
         options,
         log_lambdas,
         penalized_objective,

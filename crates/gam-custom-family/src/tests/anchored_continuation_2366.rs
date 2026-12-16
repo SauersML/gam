@@ -52,6 +52,8 @@ struct TiltedDoubleWellFamily {
     /// wants: the seed tries the objective homotopy BEFORE the anchored continuation.
     homotopy_builds: Option<Arc<AtomicUsize>>,
     homotopy_zero_builds: Option<Arc<AtomicUsize>>,
+    /// Whether the family publishes `d⁴w/dβ⁴`, which the outer Hessian needs.
+    publishes_second_curvature_derivative: bool,
 }
 
 /// The convexifier a homotopy member blends the double well into, so the zero
@@ -68,6 +70,7 @@ impl TiltedDoubleWellFamily {
             homotopy_progress: None,
             homotopy_builds: None,
             homotopy_zero_builds: None,
+            publishes_second_curvature_derivative: true,
         }
     }
 
@@ -177,6 +180,18 @@ impl CustomFamily for TiltedDoubleWellFamily {
             return Ok(Some(array![[quartic * 24.0 * beta * step]]));
         }
         Ok(Some(array![[24.0 * beta * step]]))
+    }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        _: &[ParameterBlockState],
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        let quartic = self.homotopy_weights().map_or(1.0, |(quartic, _)| quartic);
+        Ok(self
+            .publishes_second_curvature_derivative
+            .then(|| array![[quartic * 24.0 * u[0] * v[0]]]))
     }
 
     fn exact_newton_outer_curvature(
@@ -497,6 +512,34 @@ fn a_custom_family_fit_publishes_its_likelihood_curvature() {
         curvature[[0, 0]]
     );
     assert!(curvature[[0, 0]] < 0.0, "the double well's data curvature is negative at its mode");
+}
+
+/// Without the second derivative of its curvature a family has no complete outer Hessian. Its fit
+/// says so, and takes no covariance correction from the incomplete one.
+#[test]
+fn a_missing_second_curvature_derivative_is_named() {
+    use gam_solve::model_types::CurvatureEvidence;
+    let fit = |publishes_second_curvature_derivative| {
+        let family = TiltedDoubleWellFamily {
+            publishes_second_curvature_derivative,
+            ..TiltedDoubleWellFamily::new(TILT)
+        };
+        let options = BlockwiseFitOptions {
+            use_outer_hessian: true,
+            compute_covariance: true,
+            ..double_well_options()
+        };
+        fit_custom_family(&family, &[double_well_spec(2.0)], &options)
+            .expect("the gradient alone decides stationarity where the curvature is incomplete")
+    };
+    let curvature = |fit: &gam_solve::model_types::UnifiedFitResult| {
+        let certificate = fit.artifacts.criterion_certificate.as_ref();
+        certificate.expect("a searched fit carries its certificate").curvature
+    };
+    assert!(matches!(curvature(&fit(true)), CurvatureEvidence::Measured { psd: true }));
+    let incomplete = fit(false);
+    assert!(matches!(curvature(&incomplete), CurvatureEvidence::Incomplete { .. }));
+    assert!(incomplete.covariance_corrected.is_none());
 }
 
 /// The end-to-end property: a whole production fit is a function of the model

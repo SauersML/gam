@@ -105,7 +105,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
                 states: states.to_vec(),
                 specs: specs.to_vec(),
                 strength,
-                total: plan.coefficient_dim(),
+                total: specs.iter().map(|spec| spec.design.ncols()).sum(),
                 plan,
                 base,
                 trace_snapshot: OnceLock::new(),
