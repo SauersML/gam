@@ -9,57 +9,54 @@
 //! s = X_jᵀ W (z − X_o β̃_o),        Q = sᵀ K s / φ̂,
 //! ```
 //!
-//! where `o` is every other coefficient, `z` the working response and `β̃_o`
-//! the fit of `z` on the other columns at their own penalties. `s` is linear in
-//! `z`, so under the null it is exactly Gaussian for a Gaussian response, with
-//! covariance `φ·C`, and `Q` is exactly `Σ w_i χ²₁` with `w = eig(K^½ C K^½)`.
+//! where `o` is every other coefficient and `z` the working response.
 //!
-//! When `φ` is estimated, `φ̂ = D′/ν` is read off the residual of the full model
-//! fit UNPENALIZED, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`, and not off
-//! the penalized fit. The unpenalized residual is `W`-orthogonal to `span(X)`,
-//! which holds the score (`s = L·XᵀWz` for a fixed `L`), so `s` and `D′` are
-//! independent and `D′/φ ~ χ²_ν` exactly; `Q ≥ q` is `Σ w_i χ²₁ ≥ q·χ²_ν/ν`
-//! and the tail is the signed weighted chi-square `P(Σ w_i χ²₁ − (q/ν)·χ²_ν > 0)`.
-//! The penalized fit's residual has neither property: it is biased low by the
-//! directions the penalty only partly shrinks, it is not `χ²` on `n − edf`, and
-//! it is correlated with the score through the part of the score direction the
-//! shrunk fit absorbs, all three of which make the test anti-conservative
-//! (gam#3832; `random_effect_test` refers its score to the same `D′`).
+//! `β̃_o` is the UNPENALIZED fit of `z` on the other columns, so `s` is blind to
+//! them: whatever the other terms' true curves are, they move `s` by nothing.
+//! Their fitted smoothing parameters must not enter. A penalized `β̃_o` leaves
+//! the shrinkage bias of the other curves in `s`, and that bias correlates with
+//! `X_j` as soon as the covariates do. Worse, the full fit chooses `λ_o` with the
+//! tested term present, so in some samples the null term absorbs a real
+//! neighbour, `λ_o` runs to its rail, and the score then rejects with certainty
+//! (at latent correlation 0.9 the size at the 5% level was about 15%).
 //!
-//! `D′` needs no rows. The unpenalized fit is one Newton step from `β̂` in the
-//! same `W`: with `d = XᵀW(z − Xβ̂) = S(λ)β̂ = Hβ̂ − Gβ̂` it is
-//! `β̂ + G⁺d`, and `D′ = ‖z − Xβ̂‖²_W − dᵀG⁺d`, for any generalized inverse
-//! `G⁺` since `d ∈ range(G)`. `rank(G)` is decided on the Jacobi-equilibrated
-//! Gram, so neither `D′` nor `ν` depends on the units of a column. The fit
-//! supplies the penalized working residual `‖z − Xβ̂‖²_W` and its row count `n⁺`
-//! ([`WorkingResidual`]); the ratio `Q` does not depend on the units of `W`, so
-//! the same construction serves a family whose `W` already carries `1/φ̂`.
+//! The one exception is a genuine random effect (`group(g)`). Its levels are
+//! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior
+//! `P` on them and `C` below carries their variance. Projecting them out would
+//! leave no score for any covariate that is constant within a group.
 //!
-//! Beyond the Gaussian the row norm is the Pearson term `u_i²/W_F,i` in the
-//! expected (Fisher) weight, whose null mean is `φ` per row whatever the
-//! link, and not `u_i²/W_H,i` in the observed curvature of `G`: for a
-//! non-canonical link the two differ, and the observed form is biased (a Gamma
-//! log link has `W_H = y/μ`, so `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)`), which
-//! overstates `φ̂` and makes the test conservative. For a canonical link the
-//! two weights coincide.
-//!
-//! Everything is read off the one full fit. `b = Hβ̂` equals `XᵀWz` at
-//! convergence (the penalized score vanishes, so `XᵀW(z − Xβ̂) = S(λ)β̂`), so
-//! `s = b_j − G_jo·H_oo⁻¹·b_o` with `G = XᵀWX` and `H = G + S(λ)`, and
+//! With `G = XᵀWX`, `b = XᵀWz` and `A = (G_oo + P)⁻ G_oj`,
 //!
 //! ```text
-//! C = G_jj − G_jo A − Aᵀ G_oj + Aᵀ G_oo A,        A = H_oo⁻¹ G_oj,
+//! s = b_j − Aᵀ b_o,        C = Var(s)/φ = G_jj − G_jo A,
 //! ```
 //!
-//! Why a score test rather than a Wald test on `β̂_j`: the Wald statistic is a
-//! function of the term's OWN fitted smoothing parameter. Under the null that
-//! parameter goes to its boundary in a large share of replicates, which puts an
-//! atom of `β̂_j ≈ 0` (and `p ≈ 1`) in the statistic's null law, and in the rest
-//! the data-driven `λ_j` selects the directions the statistic is spread over.
-//! No reference law of fixed shape is right under both. The score test never
-//! looks at `λ_j`: `s` fits the other terms only, and `K` is the term's
-//! structural penalty, fixed by the basis. Its reference law is therefore exact
-//! at the fitted `λ_o`, across the whole unit interval.
+//! and under the null `Q` is exactly `Σ w_i χ²₁` with `w = eig(K^½ C K^½)` for a
+//! Gaussian response.
+//!
+//! When `φ` is estimated, `φ̂ = D′/ν` is read off the residual of the full model
+//! fit unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual
+//! is `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
+//! independent, `D′/φ ~ χ²_ν`, and the tail is the signed weighted chi-square
+//! `P(Σ w_i χ²₁ − (q/ν)·χ²_ν > 0)`. The penalized fit's residual has neither
+//! property and makes the test anti-conservative (gam#3832).
+//!
+//! `D′` needs no rows. The unpenalized fit is one Newton step from `β̂` in the
+//! same `W`: with `d = XᵀW(z − Xβ̂)` it is `β̂ + G⁻d`, and
+//! `D′ = ‖z − Xβ̂‖²_W − dᵀG⁻d`. The fit supplies `‖z − Xβ̂‖²_W` and `n⁺`
+//! ([`WorkingResidual`]). `b = Hβ̂` at convergence, where the penalized score
+//! vanishes.
+//!
+//! Beyond the Gaussian the row norm is the Pearson term `u_i²/W_F,i` in the
+//! expected (Fisher) weight, whose null mean is `φ` per row whatever the link,
+//! and not `u_i²/W_H,i` in the observed curvature of `G`: for a Gamma log link
+//! `W_H = y/μ`, so `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)` overstates `φ̂`.
+//!
+//! Why a score test rather than a Wald test on `β̂_j`: under the null the term's
+//! own `λ_j` goes to its boundary in a large share of samples, which puts an
+//! atom at `p ≈ 1` in the Wald statistic's law and no fixed reference fits. The
+//! score test looks at no smoothing parameter of a smooth, so its law holds
+//! across the whole unit interval.
 //!
 //! `K` is the covariance direction of the linear variance-component model
 //! `β_j = Σ_l β_l`, one independent component `β_l ~ N(0, φ·τ_l·K_l)` per
@@ -115,7 +112,7 @@
 //! in rounding against `tr(K_l G_jj)` lies inside the span of the other terms;
 //! it carries no score and is left out of `K`.
 
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
+use gam_linalg::faer_ndarray::FaerEigh;
 use gam_math::probability::{WeightedChiSquareTerm, signed_weighted_chi_square_sf};
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
@@ -127,7 +124,9 @@ use crate::inference::smooth_test::SmoothTestResult;
 /// Inputs to [`smooth_score_test`]. `beta`, `penalized_hessian` (`H = G + S(λ)`)
 /// and `weighted_gram` (`G = XᵀWX`) are the full fit in one coefficient layout;
 /// the term is `coeff_range`. `structural_penalties` are the term-local
-/// structural penalties `S_l`, each `m × m`, at any scale.
+/// structural penalties `S_l`, each `m × m`, at any scale. `random_effects` are
+/// the coefficient ranges of genuine random effects, which keep the prior
+/// `H − G` the fit gave them; every other coefficient is projected out.
 #[derive(Debug, Clone)]
 pub struct SmoothScoreTestInput<'a> {
     pub beta: ArrayView1<'a, f64>,
@@ -135,6 +134,7 @@ pub struct SmoothScoreTestInput<'a> {
     pub weighted_gram: &'a Array2<f64>,
     pub coeff_range: Range<usize>,
     pub structural_penalties: &'a [Array2<f64>],
+    pub random_effects: &'a [Range<usize>],
     pub scale: ScoreTestScale,
 }
 
@@ -201,9 +201,8 @@ pub enum SmoothScoreTestRefusal {
     /// so the term has directions that no penalty shrinks and that `τ = 0` does
     /// not remove.
     UnpenalizedDirection,
-    /// The other coefficients' penalized Hessian is not positive definite, or
-    /// the term's score has no variance left once they are fitted: the term is
-    /// not identified apart from the rest of the model.
+    /// The term's score has no variance left once the other columns are
+    /// projected out: the term is not identified apart from the rest of the model.
     NotIdentified,
     /// The likelihood curvature `G` leaves the term's score an indefinite
     /// covariance, so the score has no variance law to refer it to.
@@ -282,31 +281,50 @@ pub fn smooth_score_test_at_working_score(
     let (score, score_cov) = if other.is_empty() {
         (b_j, g_jj.clone())
     } else {
-        let h_oo = select(h, &other, &other);
-        let g_oo = select(g, &other, &other);
+        let random = |i: usize| input.random_effects.iter().position(|range| range.contains(&i));
+        let nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
+            let (i, k) = (other[r], other[c]);
+            if random(i).is_some() && random(i) == random(k) { h[[i, k]] } else { g[[i, k]] }
+        });
         let g_oj = select(g, &other, &term);
-        let factor = h_oo
-            .cholesky(faer::Side::Lower)
-            .map_err(|_| SmoothScoreTestRefusal::NotIdentified)?;
-        // A = H_oo⁻¹ G_oj; s = b_j − A'b_o; C = G_jj − G_jo A − A'G_oj + A'G_oo A.
-        let a = factor.solve_mat(&g_oj);
-        let b_o = select_vector(&b, &other);
-        let score = &b_j - &a.t().dot(&b_o);
+        let inverse = equilibrated_pseudo_inverse(&nuisance)
+            .ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
+        if inverse.indefinite {
+            return Err(SmoothScoreTestRefusal::IndefiniteCurvature);
+        }
+        let a = inverse.inverse.dot(&g_oj);
+        let score = &b_j - &a.t().dot(&select_vector(&b, &other));
+        // `G_jj − G_jo A`, written as the congruence it is so that rounding in
+        // `A` enters only to second order.
         let cross = g_oj.t().dot(&a);
-        let cov = &g_jj - &cross - &cross.t() + &a.t().dot(&g_oo.dot(&a));
+        let cov = &g_jj - &cross - &cross.t() + &a.t().dot(&nuisance.dot(&a));
         (score, symmetrized(&cov))
     };
-    // `C = MᵀGM` is a covariance whenever `G` is; a likelihood curvature that is
-    // not (an observed information away from a likelihood maximum) gives the
-    // score no variance law, and testing on the positive part of `C` would
-    // test a different statistic.
-    let (score_cov_evals, _) = score_cov
+    // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
+    // observed information away from a likelihood maximum) gives the score no
+    // variance law, and testing on the positive part of `C` would test a
+    // different statistic.
+    let (score_cov_evals, score_cov_evecs) = score_cov
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let score_cov_tolerance = crate::basis::spectral_noise_tolerance(&score_cov_evals);
-    if score_cov_evals.iter().any(|&e| e < -score_cov_tolerance) {
+    // `C` is a difference of quantities of the size of `G_jj`, so a direction the
+    // other columns span leaves the rounding of that difference, not zero. It
+    // carries no score: `s` and `C` are both restricted to the resolved ones.
+    let resolution = p as f64 * f64::EPSILON * g_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
+    if score_cov_evals.iter().any(|&e| e < -score_cov_tolerance.max(resolution)) {
         return Err(SmoothScoreTestRefusal::IndefiniteCurvature);
     }
+    let resolved: Vec<usize> = (0..m).filter(|&i| score_cov_evals[i] > resolution).collect();
+    let directions = score_cov_evecs.select(ndarray::Axis(1), &resolved);
+    let score = directions.dot(&directions.t().dot(&score));
+    let score_cov = {
+        let mut scaled = directions.clone();
+        for (mut column, &i) in scaled.columns_mut().into_iter().zip(resolved.iter()) {
+            column *= score_cov_evals[i];
+        }
+        symmetrized(&scaled.dot(&directions.t()))
+    };
 
     // K = Σ_l K_l / tr(K_l C) over the components the other terms leave
     // identified; the ranges of all S_l must cover the block.
@@ -505,6 +523,7 @@ fn select_vector(vector: &Array1<f64>, rows: &[usize]) -> Array1<f64> {
 mod tests {
     use super::*;
     use crate::inference::smooth_test::SmoothTestScale;
+    use gam_linalg::faer_ndarray::FaerCholesky;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
@@ -527,12 +546,17 @@ mod tests {
         wiggle: Array2<f64>,
         null_space: Array2<f64>,
         term: Range<usize>,
+        random_effects: Vec<Range<usize>>,
     }
 
     fn design(n: usize) -> Design {
-        let x1 = Array1::from_shape_fn(n, |i| i as f64 / (n - 1) as f64);
         // A full-period permutation of the grid, so x2 is not a function of x1.
-        let x2 = Array1::from_shape_fn(n, |i| ((i * 37) % n) as f64 / (n - 1) as f64);
+        design_at(&Array1::from_shape_fn(n, |i| ((i * 37) % n) as f64 / (n - 1) as f64))
+    }
+
+    fn design_at(x2: &Array1<f64>) -> Design {
+        let n = x2.len();
+        let x1 = Array1::from_shape_fn(n, |i| i as f64 / (n - 1) as f64);
         let term = 4..14;
         let m = term.len();
         let mut x = Array2::<f64>::zeros((n, 4 + m));
@@ -574,7 +598,7 @@ mod tests {
             }
         }
         let weights = Array1::from_shape_fn(n, |i| 1.0 + (i % 3) as f64);
-        Design { x, weights, penalty, wiggle, null_space, term }
+        Design { x, weights, penalty, wiggle, null_space, term, random_effects: Vec::new() }
     }
 
     /// An orthonormal basis `(constant, centered index)` of the
@@ -627,6 +651,7 @@ mod tests {
             weighted_gram: &fit.gram,
             coeff_range: design.term.clone(),
             structural_penalties,
+            random_effects: &design.random_effects,
             scale,
         })
     }
@@ -654,6 +679,83 @@ mod tests {
                 .collect();
             assert_uniform(&format!("{scale:?}"), p_values);
         }
+    }
+
+    /// Another smooth's curve is not evidence for this one, however strongly the
+    /// covariates are correlated and however hard the fit shrinks that curve.
+    /// Here `x2` is `x1` plus a tenth of an unrelated grid, the truth is all in
+    /// the other smooth's penalized columns, and its `λ` sits at a rail, as when
+    /// the tested term absorbs the effect. A score that leaves the other term
+    /// penalized rejects essentially always.
+    #[test]
+    fn a_shrunk_correlated_neighbour_does_not_reject_the_null() {
+        let n = 120;
+        let mut design = design_at(&Array1::from_shape_fn(n, |i| {
+            (0.9 * i as f64 + 0.1 * ((i * 37) % n) as f64) / (n - 1) as f64
+        }));
+        design.penalty[[2, 2]] = 1e6;
+        design.penalty[[3, 3]] = 1e6;
+        for scale in [SmoothTestScale::Known, SmoothTestScale::Estimated] {
+            let mut rng = StdRng::seed_from_u64(0xc0c);
+            let p_values: Vec<f64> = (0..2000)
+                .map(|_| {
+                    let y = null_response(&design, &mut rng)
+                        + &(&design.x.column(2) * 2.0)
+                        + &(&design.x.column(3) * 1.5);
+                    test(&design, &fit(&design, &y), scale).p_value
+                })
+                .collect();
+            assert_uniform(&format!("correlated neighbour, {scale:?}"), p_values);
+        }
+    }
+
+    /// A covariate that is constant within the groups of a random intercept is
+    /// tested against the between-group variation: with the group effects drawn
+    /// from the prior the fit holds, its p-value is uniform. As fixed effects the
+    /// group columns span it, and it has no score.
+    #[test]
+    fn a_between_group_covariate_is_tested_beside_a_random_intercept() {
+        let (groups, per_group) = (40, 4);
+        let n = groups * per_group;
+        let source = design_at(&Array1::from_shape_fn(n, |i| {
+            (((i / per_group) * 17) % groups) as f64 / (groups - 1) as f64
+        }));
+        let m = source.term.len();
+        let term = 1 + groups..1 + groups + m;
+        let mut x = Array2::<f64>::zeros((n, term.end));
+        x.column_mut(0).fill(1.0);
+        for i in 0..n {
+            x[[i, 1 + i / per_group]] = 1.0;
+        }
+        x.slice_mut(ndarray::s![.., term.clone()]).assign(&source.x.slice(ndarray::s![.., source.term.clone()]));
+        let group_sd = 0.7_f64;
+        let mut penalty = Array2::<f64>::zeros((term.end, term.end));
+        for k in 1..=groups {
+            penalty[[k, k]] = group_sd.powi(-2);
+        }
+        let block = source.penalty.slice(ndarray::s![source.term.clone(), source.term.clone()]).to_owned();
+        penalty.slice_mut(ndarray::s![term.clone(), term.clone()]).assign(&block);
+        let mut design = Design { x, penalty, term, random_effects: vec![1..1 + groups], ..source };
+        let mut rng = StdRng::seed_from_u64(0x6e57);
+        let mut draw = |design: &Design| {
+            let effects: Vec<f64> = (0..groups).map(|_| group_sd * standard_normal(&mut rng)).collect();
+            Array1::from_shape_fn(n, |i| {
+                1.0 + effects[i / per_group] + standard_normal(&mut rng) / design.weights[i].sqrt()
+            })
+        };
+        let p_values: Vec<f64> = (0..2000)
+            .map(|_| {
+                let y = draw(&design);
+                test(&design, &fit(&design, &y), SmoothTestScale::Known).p_value
+            })
+            .collect();
+        assert_uniform("between-group covariate", p_values);
+
+        let fitted = fit(&design, &draw(&design));
+        design.random_effects.clear();
+        let penalties = [design.wiggle.clone(), design.null_space.clone()];
+        let refused = test_with(&design, &fitted, SmoothTestScale::Known, &penalties);
+        assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::NotIdentified);
     }
 
     /// A real smooth effect of `x2` is detected.
@@ -923,6 +1025,7 @@ mod tests {
             weighted_gram: &fitted.gram,
             coeff_range: design.term.clone(),
             structural_penalties: &[design.wiggle.clone(), design.null_space.clone()],
+            random_effects: &[],
             scale: ScoreTestScale::Estimated { residual: None },
         });
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::ResidualDfUnavailable);
@@ -1068,6 +1171,7 @@ mod tests {
             wiggle: padded.wiggle.clone(),
             null_space: padded.null_space.clone(),
             term: padded.term.clone(),
+            random_effects: Vec::new(),
         };
         let mut rng = StdRng::seed_from_u64(0x3832_0002);
         let mut y = null_response(&padded, &mut rng);

@@ -6,8 +6,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -49,7 +48,6 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod riemannian_retraction;
 pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
@@ -73,7 +71,6 @@ pub mod test_support;
 pub mod topology_certificates;
 pub mod types;
 
-pub use riemannian_retraction::LatentRetractionRegistry;
 pub use row_measure::RowSubsampleMask;
 
 pub use basis_error::{BasisError, CovariateSpan};
@@ -225,11 +222,6 @@ pub use solver_contract::{
     OuterStrategyError,
 };
 pub use types::*;
-
-#[cold]
-fn reml_contract_panic(message: impl Into<String>) -> ! {
-    std::panic::panic_any(message.into())
-}
 
 /// Evaluation mode for the unified evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,26 +500,25 @@ pub struct ProjectedFactorCache {
 
 pub(crate) struct ProjectedFactorCacheInner {
     pub(crate) entries: HashMap<ProjectedFactorKey, ProjectedFactorEntry>,
-    pub(crate) in_progress: HashMap<ProjectedFactorKey, Arc<ProjectedFactorInProgress>>,
     pub(crate) next_seq: u64,
     pub(crate) total_bytes: usize,
     pub(crate) budget_bytes: usize,
-}
-
-pub(crate) struct ProjectedFactorInProgress {
-    pub(crate) state: Mutex<Option<ProjectedFactorInProgressState>>,
-    pub(crate) ready: Condvar,
-}
-
-pub(crate) enum ProjectedFactorInProgressState {
-    Ready(Arc<Array2<f64>>),
-    Failed,
 }
 
 pub(crate) struct ProjectedFactorEntry {
     pub(crate) value: Arc<Array2<f64>>,
     pub(crate) bytes: usize,
     pub(crate) last_used: u64,
+}
+
+impl ProjectedFactorCacheInner {
+    /// The entry of `key`, marked as the one used last.
+    fn touch(&mut self, key: &ProjectedFactorKey) -> Option<Arc<Array2<f64>>> {
+        self.next_seq += 1;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = self.next_seq;
+        Some(Arc::clone(&entry.value))
+    }
 }
 
 impl Default for ProjectedFactorCache {
@@ -543,7 +534,6 @@ impl ProjectedFactorCache {
         Self {
             inner: Mutex::new(ProjectedFactorCacheInner {
                 entries: HashMap::new(),
-                in_progress: HashMap::new(),
                 next_seq: 0,
                 total_bytes: 0,
                 budget_bytes,
@@ -551,136 +541,48 @@ impl ProjectedFactorCache {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, ProjectedFactorCacheInner> {
+        self.inner.lock().expect("projected factor cache lock poisoned")
+    }
+
+    /// The product of `key`, computed if it is absent.
+    ///
+    /// `compute` runs outside the lock, and no caller waits for another one's result. The
+    /// products run on the rayon pool, so while a producer waits for a piece of its product the
+    /// pool can hand it a task that asks for the same key, and that task would wait for the
+    /// producer suspended below it on its own stack. Callers that race compute the product twice
+    /// and share the first result; a parallel loop over one key forms it before it fans out.
     pub fn get_or_insert_with(
         &self,
         key: ProjectedFactorKey,
         compute: impl FnOnce() -> Array2<f64>,
     ) -> Arc<Array2<f64>> {
-        enum CacheLookup {
-            Hit(Arc<Array2<f64>>),
-            Wait(Arc<ProjectedFactorInProgress>),
-            Compute(Arc<ProjectedFactorInProgress>),
+        if let Some(value) = self.lock().touch(&key) {
+            return value;
         }
-
-        let lookup = {
-            let mut inner = self
-                .inner
-                .lock()
-                .expect("projected factor cache lock poisoned");
-            inner.next_seq += 1;
-            let now = inner.next_seq;
-            if let Some(entry) = inner.entries.get_mut(&key) {
-                entry.last_used = now;
-                CacheLookup::Hit(entry.value.clone())
-            } else if let Some(waiter) = inner.in_progress.get(&key) {
-                CacheLookup::Wait(waiter.clone())
-            } else {
-                let marker = Arc::new(ProjectedFactorInProgress {
-                    state: Mutex::new(None),
-                    ready: Condvar::new(),
-                });
-                inner.in_progress.insert(key, marker.clone());
-                CacheLookup::Compute(marker)
+        let value = Arc::new(compute());
+        let bytes = value.len().saturating_mul(std::mem::size_of::<f64>());
+        let mut inner = self.lock();
+        if let Some(first) = inner.touch(&key) {
+            return first;
+        }
+        if bytes <= inner.budget_bytes {
+            while inner.total_bytes.saturating_add(bytes) > inner.budget_bytes {
+                let oldest = inner.entries.iter().min_by_key(|(_, entry)| entry.last_used);
+                let Some(oldest) = oldest.map(|(key, _)| *key) else { break };
+                if let Some(removed) = inner.entries.remove(&oldest) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+                }
             }
+        }
+        let entry = ProjectedFactorEntry {
+            value: Arc::clone(&value),
+            bytes,
+            last_used: inner.next_seq,
         };
-
-        match lookup {
-            CacheLookup::Hit(value) => value,
-            CacheLookup::Wait(marker) => {
-                let mut guard = marker
-                    .state
-                    .lock()
-                    .expect("projected factor in-progress lock poisoned");
-                loop {
-                    match guard.as_ref() {
-                        Some(ProjectedFactorInProgressState::Ready(value)) => {
-                            break value.clone();
-                        }
-                        Some(ProjectedFactorInProgressState::Failed) => {
-                            reml_contract_panic("projected factor cache producer panicked")
-                        }
-                        None => {
-                            guard = marker
-                                .ready
-                                .wait(guard)
-                                .expect("projected factor in-progress wait poisoned");
-                        }
-                    }
-                }
-            }
-            CacheLookup::Compute(marker) => {
-                let computed = match catch_unwind(AssertUnwindSafe(|| Arc::new(compute()))) {
-                    Ok(value) => value,
-                    Err(payload) => {
-                        let mut inner = self
-                            .inner
-                            .lock()
-                            .expect("projected factor cache lock poisoned");
-                        inner.in_progress.remove(&key);
-                        drop(inner);
-
-                        let mut guard = marker
-                            .state
-                            .lock()
-                            .expect("projected factor in-progress lock poisoned");
-                        *guard = Some(ProjectedFactorInProgressState::Failed);
-                        marker.ready.notify_all();
-                        resume_unwind(payload);
-                    }
-                };
-                let bytes = computed.len().saturating_mul(std::mem::size_of::<f64>());
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .expect("projected factor cache lock poisoned");
-                inner.next_seq += 1;
-                let now = inner.next_seq;
-
-                if inner.budget_bytes > 0 && bytes <= inner.budget_bytes {
-                    while inner.total_bytes.saturating_add(bytes) > inner.budget_bytes
-                        && !inner.entries.is_empty()
-                    {
-                        let Some(oldest_key) = inner
-                            .entries
-                            .iter()
-                            .min_by_key(|(_, e)| e.last_used)
-                            .map(|(k, _)| *k)
-                        else {
-                            break;
-                        };
-                        if let Some(removed) = inner.entries.remove(&oldest_key) {
-                            inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
-                        }
-                    }
-                }
-
-                let value = if let Some(entry) = inner.entries.get_mut(&key) {
-                    entry.last_used = now;
-                    entry.value.clone()
-                } else {
-                    inner.entries.insert(
-                        key,
-                        ProjectedFactorEntry {
-                            value: computed.clone(),
-                            bytes,
-                            last_used: now,
-                        },
-                    );
-                    inner.total_bytes = inner.total_bytes.saturating_add(bytes);
-                    computed
-                };
-                inner.in_progress.remove(&key);
-                drop(inner);
-
-                let mut guard = marker
-                    .state
-                    .lock()
-                    .expect("projected factor in-progress lock poisoned");
-                *guard = Some(ProjectedFactorInProgressState::Ready(value.clone()));
-                marker.ready.notify_all();
-                value
-            }
-        }
+        inner.entries.insert(key, entry);
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
+        value
     }
 
     pub fn len(&self) -> usize {
