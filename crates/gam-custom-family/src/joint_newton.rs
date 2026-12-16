@@ -231,8 +231,8 @@ impl ModeCurvature {
 /// so the caller withholds the workspace. Every direction is the perturbation `δβ` itself;
 /// [`JointDerivProvider`] owns the sign of the mode response.
 ///
-/// A family whose curvature moves with β and that publishes no second derivative of it gives an
-/// outer Hessian without that term. The certificate then says that the curvature was not checked.
+/// A family whose curvature moves with β and that publishes no second derivative of it has no
+/// outer Hessian. It says so in `outer_hyper_hessian_dense_available`.
 pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &Arc<Vec<ParameterBlockState>>,
@@ -246,7 +246,6 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
     };
     let (first_point, first_workspace) = (Arc::clone(&point), workspace.cloned());
     let (second_point, second_workspace) = (point, workspace.cloned());
-    let missing = gam_solve::estimate::outer_eval_capture::missing_curvature_record();
     let compute_dh: DriftFn = Arc::new(move |direction: &Array1<f64>| {
         if let Some(workspace) = first_workspace.as_ref()
             && let Some(operator) = workspace.directional_derivative_operator(direction)?
@@ -271,14 +270,21 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
         let drift = family.exact_newton_joint_hessian_second_directional_derivative_with_specs(
             states, specs, u, v,
         )?;
-        if drift.is_none() && family.exact_newton_joint_hessian_beta_dependent() {
-            missing.get_or_init(|| "the second derivative of its curvature in the coefficients");
-        }
-        dense(
-            drift.unwrap_or_else(|| Array2::zeros((total, total))),
-            "joint exact-newton d2H shape mismatch",
-        )
-        .map(Some)
+        let drift = match drift {
+            Some(drift) => drift,
+            None if family.exact_newton_joint_hessian_beta_dependent() => {
+                return Err(CustomFamilyError::UnsupportedConfiguration {
+                    reason: "the outer Hessian needs the second derivative of the family's \
+                             curvature: implement \
+                             `exact_newton_joint_hessiansecond_directional_derivative`, or \
+                             return false from `outer_hyper_hessian_dense_available` to search on \
+                             the gradient"
+                        .to_string(),
+                });
+            }
+            None => Array2::zeros((total, total)),
+        };
+        dense(drift, "joint exact-newton d2H shape mismatch").map(Some)
     });
     // An operator a batch does not have is asked for on its own, so its drift comes from the
     // family and is not dropped.
