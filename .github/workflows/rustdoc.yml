@@ -1,8 +1,9 @@
 name: Rustdoc and doctests
 
-# `cargo doc` and `cargo test --doc` over the workspace, with a bar of zero
-# errors. Both scripts exit 2 when the scan did not run to completion: that says
-# nothing about the docs, and is not a pass.
+# `cargo doc` and `cargo test --doc` over the workspace. The workspace denies
+# warnings, for rustdoc too, so one broken link fails the job. gam-pyffi needs a
+# configured Python; the program of gam-cli and the library share the name `gam`
+# and with it their documentation folder, so they are built one after the other.
 
 on:
   schedule:
@@ -26,18 +27,24 @@ jobs:
   docs:
     needs: changed
     if: needs.changed.outputs.run == 'true'
-    name: ${{ matrix.gate }}
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { gate: rustdoc_gate, kinds: check }
-          - { gate: doctest_gate, kinds: test }
+          - name: rustdoc
+            kinds: check
+            run: |
+              cargo doc --locked --workspace --exclude gam-pyffi --exclude gam-cli --no-deps --keep-going
+              cargo doc --locked -p gam-cli --no-deps
+          - name: doctests
+            kinds: test
+            run: cargo test --doc --locked --workspace --exclude gam-pyffi
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/warm-target
         with:
           kinds: ${{ matrix.kinds }}
-      - run: scripts/${{ matrix.gate }}.sh
+      - run: ${{ matrix.run }}
