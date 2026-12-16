@@ -75,5 +75,5 @@ def test_gamfit_load_reads_a_saved_joint_model_by_its_envelope_kind_3053(tmp_pat
     with pytest.raises(gamfit.errors.GamfitError, match="refit"):
         gamfit.loads(json.dumps(document).encode())
     document["kind"] = "not-a-model-kind"
-    with pytest.raises(gamfit.errors.SchemaMismatchError, match="not-a-model-kind"):
+    with pytest.raises(gamfit.errors.DataError, match="not-a-model-kind"):
         gamfit.loads(json.dumps(document).encode())
