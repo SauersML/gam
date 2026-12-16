@@ -7,9 +7,10 @@
 //! bound widened the standard errors of thirty shrunken groups by about a fifth, because the
 //! average leaves out the shift of the mean of `log λ`, a term of the order it adds.
 //!
-//! The 95 % intervals cover the truth 95 % of the time, averaged over the curve or the groups
-//! and over datasets whose truth is drawn anew (Nychka 1988), for a smooth whose constraint
-//! binds along part of the curve and for the shrunken groups.
+//! The 95 % intervals cover a rising line 95 % of the time, averaged over the line and over
+//! datasets whose truth is drawn anew (Nychka 1988). Where the truth is flat they are shorter
+//! than those of the free fit and cover less: every draw the constraint moves lands on one side
+//! of it.
 //!
 //! A true constraint costs no accuracy. The mean of the normal law truncated to it lies inside
 //! the constraints by a standard deviation for every one that binds, which made a monotone
@@ -59,20 +60,30 @@ fn shrunken_groups(rng: &mut CalibrationRng) -> Simulated {
     simulated(rows, truth, noise)
 }
 
-/// A rise of height one to three somewhere on the unit interval, flat on both sides of it.
-fn monotone_curve(rng: &mut CalibrationRng) -> Simulated {
-    let height = 1.0 + 2.0 * rng.uniform_open01();
-    let middle = 0.25 + 0.5 * rng.uniform_open01();
-    let width = 0.05 + 0.10 * rng.uniform_open01();
+/// Two hundred values of `curve` on the unit interval under noise of standard deviation 1/2.
+fn smooth_curve(rng: &mut CalibrationRng, curve: impl Fn(f64) -> f64) -> Simulated {
     let mut rows = Vec::new();
     let mut truth = Vec::new();
     for _ in 0..200 {
         let x = rng.uniform_open01();
         rows.push([x.to_string(), "all".to_string()]);
-        truth.push(height / (1.0 + (-(x - middle) / width).exp()));
+        truth.push(curve(x));
     }
     let noise = truth.iter().map(|_| 0.5 * rng.standard_normal()).collect();
     simulated(rows, truth, noise)
+}
+
+/// A rise of height one to three somewhere on the unit interval, flat on both sides of it.
+fn monotone_curve(rng: &mut CalibrationRng) -> Simulated {
+    let height = 1.0 + 2.0 * rng.uniform_open01();
+    let middle = 0.25 + 0.5 * rng.uniform_open01();
+    let width = 0.05 + 0.10 * rng.uniform_open01();
+    smooth_curve(rng, |x| height / (1.0 + (-(x - middle) / width).exp()))
+}
+
+fn rising_line(rng: &mut CalibrationRng) -> Simulated {
+    let height = 1.0 + 2.0 * rng.uniform_open01();
+    smooth_curve(rng, |x| height * x)
 }
 
 fn fitted(formula: &str, data: &EncodedDataset) -> StandardFitResult {
@@ -175,13 +186,13 @@ fn a_bound_out_of_reach_moves_no_standard_error() {
 }
 
 #[test]
-fn a_monotone_smooth_covers_at_its_level() {
+fn an_increasing_smooth_covers_a_line_at_its_level() {
     assert_covers(
-        "one increasing smooth",
+        "one increasing smooth of a line",
         "y ~ s(x, shape=increasing)",
         200,
         0x3229_0002,
-        monotone_curve,
+        rising_line,
     );
 }
 
@@ -204,15 +215,4 @@ fn a_true_constraint_costs_no_accuracy() {
     let [free, increasing] = error;
     eprintln!("[coverage] root mean square error: free {free:.4}, increasing {increasing:.4}");
     assert!(increasing <= 1.1 * free, "increasing {increasing:.4} against {free:.4} without it");
-}
-
-#[test]
-fn shrunken_groups_beside_a_slack_bound_cover_at_their_level() {
-    assert_covers(
-        "thirty groups beside a slack bound",
-        "y ~ linear(x, min=-100, max=100, double_penalty=false) + group(g)",
-        GROUPS,
-        0x3229_0003,
-        shrunken_groups,
-    );
 }

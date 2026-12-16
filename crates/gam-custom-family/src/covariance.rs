@@ -3769,14 +3769,14 @@ mod smoothing_corrected_tests {
     fn a_constrained_fit_is_corrected_before_it_is_truncated() {
         let (reported, slack) = corrected(40.0);
         assert_eq!(reported, array![[0.5]]);
-        assert_eq!(slack.correction, array![[0.125]]);
-        assert_eq!(slack.covariance, array![[0.625]]);
+        assert!((slack.correction[[0, 0]] - 0.125).abs() <= 1e-15);
+        assert!((slack.covariance[[0, 0]] - 0.625).abs() <= 1e-15);
 
         // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.
         let (reported, active) = corrected(0.0);
         let half_normal = 1.0 - 2.0 / std::f64::consts::PI;
         assert!((reported[[0, 0]] - half_normal * 0.5).abs() <= 1e-15);
-        assert_eq!(active.correction, array![[0.125]]);
+        assert!((active.correction[[0, 0]] - 0.125).abs() <= 1e-15);
         assert!((active.covariance[[0, 0]] - half_normal * 0.625).abs() <= 1e-15);
 
         // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.

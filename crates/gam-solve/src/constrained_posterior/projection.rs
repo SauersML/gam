@@ -26,7 +26,7 @@
 
 use super::orthant_rule::{OrthantRule, certified_orthant_moments};
 use super::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw,
+    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw, GaussianOnFace,
     scalar_truncated_quantile,
 };
 use gam_math::probability::{normal_cdf_and_pdf, standard_normal_quantile};
