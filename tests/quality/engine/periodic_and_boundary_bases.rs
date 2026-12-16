@@ -229,9 +229,14 @@ fn harmonics_have_the_right_columns_and_only_the_zonal_ones_reach_the_pole() {
 #[test]
 fn sphere_bases_do_not_depend_on_the_unit_or_the_zero_meridian() {
     let points = globe(20);
-    let build = |points: &Array2<f64>, degree, radians, centers| {
+    fn build(
+        points: &Array2<f64>,
+        degree: usize,
+        radians: bool,
+        centers: Option<&Array2<f64>>,
+    ) -> Array2<f64> {
         sphere(points, degree, radians, centers).expect("the basis builds")
-    };
+    }
     for degree in 1..=5 {
         let radians = build(&points.mapv(f64::to_radians), degree, true, None);
         assert_close(
