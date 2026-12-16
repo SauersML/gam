@@ -5486,7 +5486,6 @@ mod tests {
         );
     }
 
-    /// A duplicated constraint row must not make `W` singular.
     /// A row fifty deviations outside its wall, anti-correlated with one ten
     /// deviations inside its own: truncating the first drags the second to
     /// `10 − 0.9·50 = −35`, far outside. The second is negligible only under the
@@ -5551,6 +5550,7 @@ mod tests {
         }
     }
 
+    /// A duplicated constraint row must not make `W` singular.
     #[test]
     fn redundant_rows_are_dropped_by_the_rank_filter() {
         let covariance = array![[1.0, 0.2], [0.2, 1.0]];
