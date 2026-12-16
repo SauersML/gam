@@ -721,30 +721,6 @@ impl TransformationNormalFamily {
         self.covariate_design.ncols()
     }
 
-    /// Response value basis evaluated at the finite lower support endpoint
-    /// (row-independent; `[1, I_1(y_min), …, I_K(y_min)]`).
-    pub(crate) fn response_lower_basis(&self) -> &Array1<f64> {
-        &self.response_lower_basis
-    }
-
-    /// Response value basis evaluated at the finite upper support endpoint
-    /// (row-independent; `[1, I_1(y_max), …, I_K(y_max)]`).
-    pub(crate) fn response_upper_basis(&self) -> &Array1<f64> {
-        &self.response_upper_basis
-    }
-
-    /// Monotonicity floor offset applied to the lower-endpoint score
-    /// `ε·(y_min − median_y)`.
-    pub(crate) fn response_lower_floor_offset(&self) -> f64 {
-        self.response_lower_floor_offset
-    }
-
-    /// Monotonicity floor offset applied to the upper-endpoint score
-    /// `ε·(y_max − median_y)`.
-    pub(crate) fn response_upper_floor_offset(&self) -> f64 {
-        self.response_upper_floor_offset
-    }
-
     /// Per-row weight array used by every row-streaming SCOP assembly site.
     ///
     /// Returns the masked HT weights when an outer-score subsample is active
@@ -763,48 +739,6 @@ impl TransformationNormalFamily {
             Some(w) => w.as_ref(),
             None => self.weights.as_ref(),
         }
-    }
-
-    /// Evaluate the response value / derivative bases `[1, I_k(y)]` and
-    /// `[0, M_k(y)]` (both n × p_resp) at arbitrary response values using the
-    /// *fitted* clamped knots and degree.
-    ///
-    /// This is the out-of-sample analogue of the in-sample `response_val_basis` /
-    /// `response_deriv_basis`, and it goes through the same
-    /// [`ctn_response_bases_at`] the fit's own basis build uses, so the location
-    /// column is prepended identically and `I_k(y)` on held-out rows is the same
-    /// function `h` was assembled from during the fit (gam#2680). Knots are taken
-    /// from the family, never re-derived from `response`.
-    pub(crate) fn evaluate_response_bases(
-        &self,
-        response: ArrayView1<'_, f64>,
-    ) -> Result<(Array2<f64>, Array2<f64>), String> {
-        for (i, &v) in response.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(TransformationNormalError::NonFinite {
-                    reason: format!("evaluate_response_bases: response[{i}] is not finite: {v}"),
-                }
-                .into());
-            }
-        }
-        let (value, derivative) = ctn_response_bases_at(
-            response,
-            self.response_knots.view(),
-            self.response_degree,
-            None,
-        )?;
-        let p_resp = self.response_val_basis.ncols();
-        if value.ncols() != p_resp {
-            return Err(TransformationNormalError::InvalidInput {
-                reason: format!(
-                    "evaluate_response_bases: rebuilt basis has {} columns but the fitted basis \
-                     has {p_resp}",
-                    value.ncols()
-                ),
-            }
-            .into());
-        }
-        Ok((value, derivative))
     }
 
     /// Clone the family with an outer-score Horvitz-Thompson mask installed.
