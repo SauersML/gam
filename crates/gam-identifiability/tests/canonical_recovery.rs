@@ -89,6 +89,7 @@ fn canonicalize(
         specs,
         coordinates,
         Some(Arc::new(Point::Pilot)),
+        &[],
     )
     .expect("the pilot canonicalizes")
 }
@@ -100,6 +101,7 @@ fn check_mode(
     check_converged_identifiability(
         specs,
         canonical,
+        &[],
         &FamilyLinearizationState {
             beta: &[],
             family_scalars: Some(Arc::new(Point::Mode)),
@@ -181,6 +183,7 @@ fn an_unevaluable_jacobian_refuses_4561() {
         &specs,
         &[CoefficientCoordinate::Spanning],
         None,
+        &[],
     )
     .expect_err("no operating point");
     let CustomFamilyError::DimensionMismatch { reason } = error else {
@@ -209,6 +212,7 @@ fn penalty_covered_aliases_are_kept_1590() {
         &specs,
         &[CoefficientCoordinate::Spanning; 2],
         Some(Arc::new(Point::Pilot)),
+        &[],
     );
     assert!(matches!(unpenalized, Err(CustomFamilyError::IdentifiabilityFailure { .. })));
     for spec in &mut specs {

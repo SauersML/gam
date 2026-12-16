@@ -28,118 +28,76 @@ pub fn fit_custom_family<F: CustomFamily + Clone + Send + Sync + 'static>(
     fit_custom_family_with_rho_prior(family, specs, options, gam_problem::RhoPrior::Flat)
 }
 
-/// Operating-point `family_scalars` for the PRE-fit identifiability audit, built
-/// from each block spec's warm-start `initial_beta` (the pilot β the family
-/// seeded; zeros where it seeded none).
-///
-/// A family whose effective channel weights depend on β — survival marginal-slope,
-/// `c_i = √(1+(s·g_i)²)` — collapses to its raw design when linearized at β = 0,
-/// aliasing structurally-identical blocks that are only distinguished by that
-/// weighting and producing a FALSE identifiability refusal before the fit even
-/// starts. Linearizing the pre-fit audit at the pilot operating point (the same
-/// geometry `audit_converged_identifiability` uses post-convergence) ranks the
-/// design the fit actually sees. Static families return `None` (the trait
-/// default) and the audit linearizes at the zero/init point exactly as before.
-///
-/// `eta` is unused by `current_identifiability_family_scalars` (it reads β only),
-/// so a zero placeholder keeps each synthetic state well-formed.
-fn pre_fit_operating_scalars<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, CustomFamilyError> {
-    let states: Vec<ParameterBlockState> = specs
+/// The blocks at the coefficients the caller seeded, zeros where it seeded none, at raw
+/// width. The predictors are placeholders: what is asked here reads coefficients only.
+fn pilot_states(specs: &[ParameterBlockSpec]) -> Vec<ParameterBlockState> {
+    specs
         .iter()
-        .map(|spec| {
-            let beta = spec
+        .map(|spec| ParameterBlockState {
+            beta: spec
                 .initial_beta
                 .clone()
-                .unwrap_or_else(|| Array1::zeros(spec.design.ncols()));
-            let eta = Array1::zeros(spec.design.nrows());
-            ParameterBlockState { beta, eta }
+                .unwrap_or_else(|| Array1::zeros(spec.design.ncols())),
+            eta: Array1::zeros(spec.design.nrows()),
         })
-        .collect();
-    family
-        .current_identifiability_family_scalars(&states)
-        .map_err(|reason| CustomFamilyError::Optimization {
-            context: "pre-fit identifiability operating scalars",
-            reason,
-        })
+        .collect()
 }
 
-/// Ask the family, block by block, whether that block's COEFFICIENT COORDINATE
-/// is model content or only its column space is (#2748).
+/// Remove the directions that neither data nor penalty identify, judged at the seeded
+/// coefficients.
 ///
-/// The identifiability canonicaliser decides whether it may reparameterise a
-/// block — `β ↦ Vᵀβ`, penalties pulled back as `VᵀSV` — and that is exact only
-/// when any basis of the block's column space is the same model. It is not for a
-/// monotone link-wiggle warp, whose family imposes `β_w ≥ 0` componentwise on
-/// those very coefficients and rebuilds its design at that exact width. The
-/// canonicaliser takes only specs, so the family has to be asked here, at the
-/// one site that holds both.
-///
-/// The probe state mirrors [`pre_fit_operating_scalars`]: the warm start when
-/// there is one, zeros otherwise, at RAW block width — which is what every
-/// implementor of `block_linear_constraints` validates its index and width
-/// against, so the derived default in
-/// [`CustomFamily::block_coefficient_coordinate`] can answer for every family
-/// instead of panicking on an empty state slice.
-fn pre_fit_coefficient_coordinates<F: CustomFamily + ?Sized>(
+/// Channel weights that move with the coefficients can tell two blocks apart that coincide
+/// at zero (survival marginal-slope's `√(1 + (s·g)²)`). A block whose coefficients are
+/// themselves model content keeps them, such as a warp whose family bounds each one
+/// (#2748). A family may state its penalties on the stacked coefficients of all blocks and
+/// none on the blocks (gam#1587), and those identify directions as well.
+fn canonicalize_at_pilot<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
-) -> Vec<CoefficientCoordinate> {
-    let states: Vec<ParameterBlockState> = specs
-        .iter()
-        .map(|spec| {
-            let beta = spec
-                .initial_beta
-                .clone()
-                .unwrap_or_else(|| Array1::zeros(spec.design.ncols()));
-            let eta = Array1::zeros(spec.design.nrows());
-            ParameterBlockState { beta, eta }
-        })
-        .collect();
+) -> Result<gam_identifiability::canonical::CanonicalSpecs, CustomFamilyError> {
+    let states = pilot_states(specs);
     let coordinates: Vec<CoefficientCoordinate> = specs
         .iter()
         .enumerate()
         .map(|(index, spec)| family.block_coefficient_coordinate(&states, index, spec))
         .collect();
-    let structural: Vec<&str> = specs
-        .iter()
-        .zip(coordinates.iter())
-        .filter(|(_, coordinate)| coordinate.is_structural())
-        .map(|(spec, _)| spec.name.as_str())
-        .collect();
-    if !structural.is_empty() {
-        log::debug!(
-            "[CANON] structural coefficient coordinate(s) declared: [{}] — these blocks keep \
-             their basis AND their width through canonicalisation (#2748)",
-            structural.join(", "),
-        );
-    }
-    coordinates
+    let operating_scalars = family
+        .current_identifiability_family_scalars(&states)
+        .map_err(|reason| CustomFamilyError::Optimization {
+            context: "pre-fit identifiability operating scalars",
+            reason,
+        })?;
+    gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
+        specs,
+        &coordinates,
+        operating_scalars,
+        &raw_joint_penalties(family)?,
+    )
+}
+
+/// The family's joint penalties on the raw stacked coefficients.
+pub(crate) fn raw_joint_penalties<F: CustomFamily + ?Sized>(
+    family: &F,
+) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
+    family
+        .joint_penalty_specs()
+        .map_err(|reason| CustomFamilyError::Optimization {
+            context: "joint penalty specs",
+            reason,
+        })
 }
 
 /// Does the family declare a linear inequality on any block (gam#2765)?
 ///
 /// Such a family's criterion prices the constrained Laplace normalizer, which the EFS fixed point
-/// does not model, so its outer search takes the gradient route. The probe state is
-/// [`pre_fit_coefficient_coordinates`]'s. A family that cannot answer there is treated as
-/// constrained: the gradient route is valid for every family, the fixed point is not.
+/// does not model, so its outer search takes the gradient route. A family that cannot answer
+/// at the seeded coefficients is treated as constrained: the gradient route is valid for every
+/// family, the fixed point is not.
 fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
 ) -> bool {
-    let states: Vec<ParameterBlockState> = specs
-        .iter()
-        .map(|spec| {
-            let beta = spec
-                .initial_beta
-                .clone()
-                .unwrap_or_else(|| Array1::zeros(spec.design.ncols()));
-            let eta = Array1::zeros(spec.design.nrows());
-            ParameterBlockState { beta, eta }
-        })
-        .collect();
+    let states = pilot_states(specs);
     specs.iter().enumerate().any(|(index, spec)| {
         !matches!(family.block_linear_constraints(&states, index, spec), Ok(None))
     })
@@ -231,13 +189,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // Every blockwise fit passes here, so this is the one place where directions
     // that neither data nor penalty identify are removed. The solve runs in the
     // reduced coordinates, and the fit is lifted back when it is assembled.
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
-    log::debug!("{}", canonical.audit.summary);
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
@@ -742,32 +694,11 @@ fn pulled_back_joint_penalty_specs<F: CustomFamily + Clone + Send + Sync + 'stat
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
     reduced_total: usize,
 ) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
-    let raw_specs_joint =
-        family
-            .joint_penalty_specs()
-            .map_err(|reason| CustomFamilyError::Optimization {
-                context: "fit_custom_family joint penalty specs",
-                reason,
-            })?;
     let t_full = &canonical.gauge.t_full;
-    let gauge_is_identity = t_full.nrows() == t_full.ncols()
-        && t_full
-            .indexed_iter()
-            .all(|((i, j), &v)| v == if i == j { 1.0 } else { 0.0 });
-    raw_specs_joint
+    let gauge_is_identity = canonical.gauge.is_identity();
+    raw_joint_penalties(family)?
         .into_iter()
         .map(|spec| {
-            if spec.matrix.nrows() != t_full.nrows() {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "joint penalty '{}' has dim {} but the trait contract requires the \
-                         raw stacked total {} (pre-canonicalisation coordinates)",
-                        spec.label.as_deref().unwrap_or("<unlabeled>"),
-                        spec.matrix.nrows(),
-                        t_full.nrows(),
-                    ),
-                });
-            }
             let (pulled, nullspace_dim) = if gauge_is_identity {
                 (spec.matrix, spec.nullspace_dim)
             } else {
@@ -829,12 +760,7 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     // multi-output family's shared constant columns read as cross-block aliases.
     let wired = wire_output_channels(family, raw_specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(raw_specs);
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
@@ -935,6 +861,7 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
     let context = "fit_custom_family_fixed_log_lambdas_from_owned_mode";
     let refused = |reason: String| CustomFamilyError::InvalidInput { context, reason };
+    let uncertified = |reason: String| CustomFamilyError::Optimization { context, reason };
     let CustomFamilyOwnedMode {
         objective,
         rho,
@@ -943,7 +870,7 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
         psi_scores,
     } = mode;
     if !inner.converged {
-        return Err(refused("the selected coefficient branch was not converged".to_string()));
+        return Err(uncertified("the selected coefficient branch was not converged".to_string()));
     }
     if let Some((selected_theta, outer)) = certified {
         if !same_bits(selected_theta, outer.rho()) {
@@ -954,7 +881,7 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
             ));
         }
         if objective.to_bits() != outer.final_value().to_bits() {
-            return Err(refused(format!(
+            return Err(uncertified(format!(
                 "selected profile objective does not belong to the certified outer optimum: \
                  selected={objective:.17e}, certified={:.17e}",
                 outer.final_value()
@@ -984,12 +911,7 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     // a certified mode is refused as still needing reduction (#2714).
     let wired = wire_output_channels(family, specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
     if !canonical.gauge.is_identity() {
         return Err(refused(
             "the terminal outer evaluator returned a mode in a coefficient geometry that still \
@@ -1141,12 +1063,7 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     // The same channel wiring the outer entry installs (#558).
     let wired = wire_output_channels(family, raw_specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(raw_specs);
-    let canonical =
-        gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            raw_specs,
-            &pre_fit_coefficient_coordinates(family, raw_specs),
-            pre_fit_operating_scalars(family, raw_specs)?,
-        )?;
+    let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;

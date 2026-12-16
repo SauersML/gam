@@ -1,10 +1,12 @@
 //! Which coefficient directions the data and the penalties identify.
 //!
-//! The solver factors `JᵀJ`-type information plus penalties, so a direction is
-//! identified exactly when that matrix, at unit scale, carries curvature there
-//! that its own formation resolves. [`Information`] is that matrix, streamed
-//! once from the blocks' effective Jacobians, and every verdict is read off its
-//! spectrum: the rank, the columns that yield, and whether to refuse.
+//! A direction is identified when the rows of the joint effective Jacobian
+//! resolve it, or a penalty does where they do not. The rows are read through
+//! their QR factor and not through `JᵀJ`: the Gram squares the singular values,
+//! so a calendar year beside its square would count as redundant although every
+//! row tells the two apart. [`Information`] holds that factor and the
+//! penalties, and every verdict is read off its [`Relations`]: the rank, the
+//! columns that yield, and whether to refuse.
 //!
 //! For a null vector `v`, `β` and `β + t·v` give every row the same predictor
 //! and every penalty the same value. Fixing any one coefficient in `v`'s support
@@ -15,11 +17,16 @@
 use std::ops::Range;
 
 use faer::Side;
-use gam_linalg::decision::equilibrate_gram;
-use gam_linalg::faer_ndarray::{FaerEigh, fast_ata};
-use gam_linalg::roundoff::{resolved_eigenvalue_band, weighted_gram_assembly_band};
-use gam_problem::{CustomFamilyError, FamilyLinearizationState, ParameterBlockSpec};
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use gam_linalg::decompose::{QrMode, qr};
+use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::roundoff::{
+    factor_rank_partition, factor_singular_band, resolved_eigenvalue_band,
+    symmetric_spectrum_rounding_band_at_dim,
+};
+use gam_problem::{
+    CustomFamilyError, FamilyLinearizationState, JointPenaltySpec, ParameterBlockSpec,
+};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 pub use gam_problem::{BlockIdentity, DroppedColumn, IdentifiabilityAudit};
@@ -27,27 +34,30 @@ pub use gam_problem::{BlockIdentity, DroppedColumn, IdentifiabilityAudit};
 /// Observations assembled at a time.
 const ROW_CHUNK: usize = 4096;
 
-/// Roundings behind one summand of an information entry: the product, two
-/// equilibrations of two operations each, and the penalty's addition.
-const FORMATION_ROUNDINGS: usize = 6;
-
-/// The joint penalized information at unit scale, with a unit diagonal except
-/// where a column has neither data nor penalty.
-///
-/// Each penalty is scaled to unit size in the coordinates where every live
-/// Jacobian column has unit norm, so no verdict depends on the units of a
-/// covariate or of a penalty.
+/// The data and the penalties of a joint model at unit scale: each column with
+/// data has unit norm, and each penalty has unit size in those coordinates, so no
+/// verdict depends on the units of a covariate or of a penalty.
 pub(crate) struct Information {
-    matrix: Array2<f64>,
+    /// `R` of the joint effective Jacobian's QR.
+    factor: Array2<f64>,
+    penalty: Array2<f64>,
     /// First joint column of each block, then the joint width.
     offsets: Vec<usize>,
     observations: usize,
     /// Predictor channels per observation.
     outputs: usize,
-    /// Additions behind one entry of `matrix`.
-    terms: usize,
     /// Columns that no row of the effective Jacobian reads.
     pub(crate) dead: Vec<bool>,
+}
+
+/// The directions that neither the data nor a penalty resolves.
+struct Relations {
+    /// An orthonormal basis of them, one per column.
+    basis: Array2<f64>,
+    /// How far a neighbouring resolved direction can lean into `basis`: the
+    /// rounding of the decomposition over the gap to that direction. A smaller
+    /// weight in a relation says nothing.
+    resolution: f64,
 }
 
 pub(crate) struct Verdict {
@@ -57,10 +67,12 @@ pub(crate) struct Verdict {
 }
 
 impl Information {
+    /// `joint_penalties` act on the stacked coefficients of all blocks.
     /// `state.beta` is the joint coefficient vector, or empty for callbacks that
     /// linearize at their own origin.
     pub(crate) fn assemble(
         specs: &[ParameterBlockSpec],
+        joint_penalties: &[JointPenaltySpec],
         state: &FamilyLinearizationState<'_>,
     ) -> Result<Self, CustomFamilyError> {
         let mut offsets = vec![0];
@@ -78,7 +90,17 @@ impl Information {
         }
         let outputs = specs.iter().map(output_count).max().unwrap_or(1);
         let observations = specs.iter().map(|spec| spec.design.nrows()).max().unwrap_or(0);
-        let mut gram = Array2::<f64>::zeros((width, width));
+        let unusable = |column: usize| {
+            let (block, local) = locate(&offsets, column);
+            CustomFamilyError::NumericalFailure {
+                reason: format!(
+                    "identifiability audit: effective Jacobian column {local} of block '{}' has \
+                     no finite norm",
+                    specs[block].name
+                ),
+            }
+        };
+        let mut factor = Array2::<f64>::zeros((0, width));
         for start in (0..observations).step_by(ROW_CHUNK) {
             let rows = start..(start + ROW_CHUNK).min(observations);
             let blocks = (0..specs.len())
@@ -104,94 +126,124 @@ impl Information {
                         .assign(&values.slice(s![channel * local..(channel + 1) * local, ..]));
                 }
             }
-            gram += &fast_ata(&joint);
+            if let Some(((_, column), _)) =
+                joint.indexed_iter().find(|(_, value)| !value.is_finite())
+            {
+                return Err(unusable(column));
+            }
+            let stacked = concatenate![Axis(0), factor, joint];
+            factor = qr(stacked.view(), QrMode::R).map_err(undecided)?.r;
         }
-        if let Some(column) = gram.diag().iter().position(|energy| !energy.is_finite()) {
-            let (block, local) = locate(&offsets, column);
-            return Err(CustomFamilyError::NumericalFailure {
-                reason: format!(
-                    "identifiability audit: effective Jacobian column {local} of block '{}' has \
-                     no finite norm",
-                    specs[block].name
-                ),
-            });
+        let norms = factor.map_axis(Axis(0), |column| {
+            column.iter().fold(0.0_f64, |norm, value| norm.hypot(*value))
+        });
+        // The solver squares them.
+        if let Some(column) = norms.iter().position(|norm| !(norm * norm).is_finite()) {
+            return Err(unusable(column));
         }
-        let dead = gram.diag().iter().map(|&energy| energy == 0.0).collect();
-        let (mut matrix, scale) = equilibrate_gram(&gram);
-        for (block, spec) in specs.iter().enumerate() {
-            let columns = offsets[block]..offsets[block + 1];
-            for (index, penalty) in spec.penalties.iter().enumerate() {
-                let dense = penalty.as_dense_cow();
-                if dense.dim() != (columns.len(), columns.len()) {
-                    return Err(CustomFamilyError::DimensionMismatch {
-                        reason: format!(
-                            "identifiability audit: penalty {index} of block '{}' is {:?}, the \
-                             block has {} columns",
-                            spec.name,
-                            dense.dim(),
-                            columns.len()
-                        ),
-                    });
-                }
-                let scaled = Array2::from_shape_fn(dense.dim(), |(i, j)| {
-                    0.5 * (dense[[i, j]] + dense[[j, i]])
-                        / (scale[columns.start + i] * scale[columns.start + j])
+        let dead: Vec<bool> = norms.iter().map(|&norm| norm == 0.0).collect();
+        let scale = norms.mapv(|norm| if norm == 0.0 { 1.0 } else { norm });
+        factor /= &scale;
+
+        let mut penalty = Array2::<f64>::zeros((width, width));
+        let mut add = |name: &str, columns: Range<usize>, matrix: ArrayView2<'_, f64>| {
+            if matrix.dim() != (columns.len(), columns.len()) {
+                return Err(CustomFamilyError::DimensionMismatch {
+                    reason: format!(
+                        "identifiability audit: {name} is {:?} on {} columns",
+                        matrix.dim(),
+                        columns.len()
+                    ),
                 });
-                if scaled.iter().any(|value| !value.is_finite()) {
-                    return Err(CustomFamilyError::NumericalFailure {
-                        reason: format!(
-                            "identifiability audit: penalty {index} of block '{}' is not finite",
-                            spec.name
-                        ),
-                    });
-                }
-                let largest = scaled.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
-                if largest > 0.0 {
-                    let mut target = matrix.slice_mut(s![columns.clone(), columns.clone()]);
-                    target += &(scaled / largest);
-                }
+            }
+            let scaled = Array2::from_shape_fn(matrix.dim(), |(i, j)| {
+                0.5 * (matrix[[i, j]] + matrix[[j, i]])
+                    / (scale[columns.start + i] * scale[columns.start + j])
+            });
+            if scaled.iter().any(|value| !value.is_finite()) {
+                return Err(CustomFamilyError::NumericalFailure {
+                    reason: format!("identifiability audit: {name} is not finite"),
+                });
+            }
+            let largest = scaled.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+            if largest > 0.0 {
+                let mut target = penalty.slice_mut(s![columns.clone(), columns]);
+                target += &(scaled / largest);
+            }
+            Ok(())
+        };
+        for (block, spec) in specs.iter().enumerate() {
+            for (index, matrix) in spec.penalties.iter().enumerate() {
+                add(
+                    &format!("penalty {index} of block '{}'", spec.name),
+                    offsets[block]..offsets[block + 1],
+                    matrix.as_dense_cow().view(),
+                )?;
             }
         }
+        for (index, joint) in joint_penalties.iter().enumerate() {
+            add(&format!("joint penalty {index}"), 0..width, joint.matrix.view())?;
+        }
         Ok(Self {
-            matrix: equilibrate_gram(&matrix).0,
+            factor,
+            penalty,
             offsets,
             observations,
             outputs,
-            terms: outputs * observations.min(ROW_CHUNK) + observations.div_ceil(ROW_CHUNK),
             dead,
         })
     }
 
     pub(crate) fn width(&self) -> usize {
-        self.matrix.ncols()
+        self.factor.ncols()
     }
 
-    /// The eigensystem of `matrix` and the band an eigenvalue must exceed to be
-    /// resolved from zero.
-    fn spectrum(
-        &self,
-        matrix: &Array2<f64>,
-    ) -> Result<(Array1<f64>, Array2<f64>, f64), CustomFamilyError> {
-        if matrix.is_empty() {
-            return Ok((Array1::zeros(0), Array2::zeros((0, 0)), 0.0));
+    fn relations(&self, columns: &[usize]) -> Result<Relations, CustomFamilyError> {
+        let width = columns.len();
+        // The factor stands for every row, so it is resolved as the whole
+        // Jacobian is and not as a matrix of its own size.
+        let formation = factor_singular_band(
+            self.outputs * self.observations,
+            width,
+            (width as f64).sqrt(),
+        );
+        let data = factor_rank_partition(&self.factor.select(Axis(1), columns), formation)
+            .map_err(undecided)?;
+        let free = data.right_vectors.slice(s![data.rank.., ..]).t().to_owned();
+        if free.is_empty() {
+            return Ok(Relations {
+                basis: free,
+                resolution: 0.0,
+            });
         }
-        let (values, vectors) =
-            matrix
-                .eigh(Side::Lower)
-                .map_err(|error| CustomFamilyError::NumericalFailure {
-                    reason: format!("identifiability audit: information spectrum: {error}"),
-                })?;
-        let assembly =
-            weighted_gram_assembly_band(self.terms, FORMATION_ROUNDINGS, matrix.diag().sum());
-        let band = resolved_eigenvalue_band(&values.to_vec(), assembly);
-        Ok((values, vectors, band))
+        let penalty = self.penalty.select(Axis(0), columns).select(Axis(1), columns);
+        let size = penalty.iter().fold(0.0_f64, |norm, value| norm.hypot(*value));
+        let (curvatures, directions) = free
+            .t()
+            .dot(&penalty)
+            .dot(&free)
+            .eigh(Side::Lower)
+            .map_err(undecided)?;
+        let band = resolved_eigenvalue_band(
+            &curvatures.to_vec(),
+            symmetric_spectrum_rounding_band_at_dim(width, &[size]),
+        );
+        let null: Vec<usize> =
+            (0..curvatures.len()).filter(|&index| curvatures[index] <= band).collect();
+        let softest = curvatures
+            .iter()
+            .filter(|&&curvature| curvature > band)
+            .fold(f64::INFINITY, |softest, &curvature| softest.min(curvature));
+        let weakest = data.singular_values[..data.rank].last().copied().unwrap_or(f64::INFINITY);
+        Ok(Relations {
+            basis: free.dot(&directions.select(Axis(1), &null)),
+            resolution: (band / softest).max(data.band / weakest),
+        })
     }
 
     /// Identified directions among `columns` alone.
     pub(crate) fn rank_of(&self, columns: &[usize]) -> Result<usize, CustomFamilyError> {
-        let block = self.matrix.select(Axis(0), columns).select(Axis(1), columns);
-        let (values, _, band) = self.spectrum(&block)?;
-        Ok(values.iter().filter(|&&value| value > band).count())
+        Ok(columns.len() - self.relations(columns)?.basis.ncols())
     }
 
     /// Which columns yield, and whether the model decides that.
@@ -200,16 +252,14 @@ impl Information {
         specs: &[ParameterBlockSpec],
     ) -> Result<Verdict, CustomFamilyError> {
         let width = self.width();
-        let (values, vectors, band) = self.spectrum(&self.matrix)?;
-        let null: Vec<usize> = (0..width).filter(|&index| values[index] <= band).collect();
-        let mut relations = vectors.select(Axis(1), &null);
+        let every_column: Vec<usize> = (0..width).collect();
+        let Relations {
+            basis: mut relations,
+            resolution,
+        } = self.relations(&every_column)?;
         let block_of: Vec<usize> = (0..width).map(|column| locate(&self.offsets, column).0).collect();
         let priority: Vec<u8> =
             block_of.iter().map(|&block| specs[block].gauge_priority).collect();
-        // Without a column that enters a relation with weight `t`, the remaining
-        // columns have curvature of order `t²` along it. So `t` counts exactly
-        // when that curvature would be resolved.
-        let resolution = band.sqrt();
         let solved = solve_for_lowest_priority(&mut relations, &priority, resolution);
 
         let name = |column: usize| {
@@ -315,7 +365,13 @@ pub fn audit_identifiability(
         family_scalars: None,
         probit_frailty_scale: 1.0,
     };
-    Ok(Information::assemble(specs, &origin)?.verdict(specs)?.audit)
+    Ok(Information::assemble(specs, &[], &origin)?.verdict(specs)?.audit)
+}
+
+fn undecided(error: impl std::fmt::Display) -> CustomFamilyError {
+    CustomFamilyError::NumericalFailure {
+        reason: format!("identifiability audit: {error}"),
+    }
 }
 
 fn output_count(spec: &ParameterBlockSpec) -> usize {
@@ -492,6 +548,52 @@ mod tests {
             spec_from_dense("x", base.slice(s![.., ..1]).to_owned()),
             spec_from_dense("near_x", near.insert_axis(Axis(1))),
         ]);
+    }
+
+    /// A calendar year and its square differ by three parts in a million of
+    /// their size. Every row still tells them apart, on one output or two, and in
+    /// a Gram matrix they do not differ.
+    #[test]
+    fn a_year_and_its_square_are_both_kept() {
+        let mut state = 7_u64;
+        let rows = ROW_CHUNK + 904;
+        let design = Array2::from_shape_fn((rows, 40), |(row, column)| {
+            let year = 2000.0 + 20.0 * row as f64 / rows as f64;
+            match column {
+                0 => 1.0,
+                1 => year,
+                2 => year * year,
+                _ => gam_linalg::utils::splitmix64(&mut state) as f64 / u64::MAX as f64 - 0.5,
+            }
+        });
+        for outputs in [1, 2] {
+            let mut spec = spec_from_dense("year", design.clone());
+            spec.jacobian_callback = Some(Arc::new(AdditiveBlockJacobian {
+                design: Arc::new(design.clone()),
+                own_output: 0,
+                n_family_outputs: outputs,
+            }));
+            assert_clean(&[spec]);
+        }
+    }
+
+    /// Two nearly equal columns lean into the relation of an exact alias beside
+    /// them. Neither is part of it, whatever their priority.
+    #[test]
+    fn a_nearly_redundant_column_does_not_yield_for_an_exact_alias() {
+        let x = legendre(500, &[1, 2, 3]);
+        for closeness in [1e-3, 1e-5, 1e-7] {
+            let near = &x.column(1) + &(closeness * &x.column(2));
+            let pair = ndarray::stack![Axis(1), x.column(1), near];
+            let audit = audit_identifiability(&[
+                spec_from_dense_with_priority("owner", x.slice(s![.., ..1]).to_owned(), 200),
+                spec_from_dense_with_priority("copy", x.slice(s![.., ..1]).to_owned(), 150),
+                spec_from_dense_with_priority("pair", pair, 60),
+            ])
+            .expect("audit");
+            assert_eq!(drops(&audit), vec![("copy", 0)], "{closeness:e}: {}", audit.summary);
+            assert!(!audit.fatal, "{closeness:e}: {}", audit.summary);
+        }
     }
 
     #[test]
@@ -711,6 +813,7 @@ mod tests {
                     &[covered],
                     &[gam_problem::CoefficientCoordinate::Spanning],
                     None,
+                    &[],
                 )
                 .expect("every direction is identified");
             assert_eq!(canonical.reduced_specs[0].design.ncols(), 3);

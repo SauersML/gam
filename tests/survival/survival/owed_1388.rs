@@ -103,6 +103,7 @@ fn assert_underdetermined_joint_canonicalizes(n: usize, n_levels: usize, stack_b
                 &specs,
                 &spanning_coordinates(&specs),
                 None,
+                &[],
             )
         })
         .expect("spawn bounded-stack canonicalisation worker");
@@ -208,6 +209,7 @@ fn owed_1388_flat_underdetermined_joint_canonicalizes_min_target() {
         &specs,
         &spanning_coordinates(&specs),
         None,
+        &[],
     ) {
         Ok(c) => c,
         Err(e) => panic!(

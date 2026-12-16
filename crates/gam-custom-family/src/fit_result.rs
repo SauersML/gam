@@ -46,6 +46,7 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     gam_identifiability::canonical::check_converged_identifiability(
         raw_specs,
         canonical,
+        &raw_joint_penalties(family)?,
         &gam_problem::FamilyLinearizationState {
             beta: &beta.to_vec(),
             family_scalars: Some(family_scalars),
@@ -128,7 +129,6 @@ fn certified_smoothing_correction(
         outer_hessian,
         result.final_gradient().unwrap_or(&no_gradient),
         &excluded,
-        inner.active_constraints.is_none(),
         geometry,
     )?;
     Ok(correction.map(|(correction, active_rank)| {

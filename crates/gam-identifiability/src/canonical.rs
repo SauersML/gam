@@ -11,7 +11,7 @@ use std::sync::Arc;
 use gam_linalg::matrix::{CoefficientTransformOperator, DenseDesignMatrix, DesignMatrix};
 use gam_problem::{
     BlockEffectiveJacobian, CoefficientCoordinate, CustomFamilyError, FamilyLinearizationState,
-    Gauge, GaugeComposedJacobian, ParameterBlockSpec, PenaltyMatrix,
+    Gauge, GaugeComposedJacobian, JointPenaltySpec, ParameterBlockSpec, PenaltyMatrix,
 };
 use ndarray::{Array2, Axis};
 
@@ -30,12 +30,13 @@ pub struct CanonicalSpecs {
 /// Audit `specs` at the pilot operating point and drop the columns that yield.
 ///
 /// `coordinates[b]` says whether block `b`'s coefficients may be reduced at all
-/// (#2748). Returns [`CustomFamilyError::IdentifiabilityFailure`] when a
+/// (#2748), and `joint_penalties` act on the stacked raw coefficients. Returns [`CustomFamilyError::IdentifiabilityFailure`] when a
 /// redundancy has no owner.
 pub fn canonicalize_for_identifiability_with_operating_scalars(
     specs: &[ParameterBlockSpec],
     coordinates: &[CoefficientCoordinate],
     operating_scalars: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    joint_penalties: &[JointPenaltySpec],
 ) -> Result<CanonicalSpecs, CustomFamilyError> {
     if coordinates.len() != specs.len() {
         return Err(CustomFamilyError::DimensionMismatch {
@@ -49,6 +50,7 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
     }
     let information = Information::assemble(
         specs,
+        joint_penalties,
         &FamilyLinearizationState {
             beta: &[],
             family_scalars: operating_scalars,
@@ -89,6 +91,8 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
              its raw width: {}",
             verdict.audit.summary
         );
+    } else if !verdict.yielding.is_empty() {
+        log::info!("{}", verdict.audit.summary);
     }
 
     let mut kept = Vec::with_capacity(start);
@@ -124,9 +128,10 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
 pub fn check_converged_identifiability(
     raw_specs: &[ParameterBlockSpec],
     canonical: &CanonicalSpecs,
+    joint_penalties: &[JointPenaltySpec],
     mode: &FamilyLinearizationState<'_>,
 ) -> Result<(), CustomFamilyError> {
-    let information = Information::assemble(raw_specs, mode)?;
+    let information = Information::assemble(raw_specs, joint_penalties, mode)?;
     let pilot: usize = canonical.audit.blocks.iter().map(|block| block.effective_dim).sum();
     let every_column: Vec<usize> = (0..information.width()).collect();
     let raw = information.rank_of(&every_column)?;
@@ -293,6 +298,7 @@ mod tests {
                 &mean_and_warp(mean, warp),
                 &coordinates,
                 None,
+                &[],
             )
             .expect("an owned redundancy canonicalizes");
             let reduced: Vec<usize> =
@@ -311,6 +317,7 @@ mod tests {
             &specs,
             &[Spanning, Spanning],
             None,
+            &[],
         )
         .expect("an owned redundancy canonicalizes");
         let (eta, wiggle) = (&canonical.reduced_specs[0], &canonical.reduced_specs[1]);
@@ -326,6 +333,33 @@ mod tests {
         assert_eq!(lifted[1], ndarray::array![0.0, 5.0, 6.0, 7.0]);
     }
 
+    /// A smooth and a grouping factor both reproduce the constant. A family may
+    /// state their penalties on the stacked coefficients and none on its blocks.
+    #[test]
+    fn a_joint_penalty_identifies_what_the_blocks_do_not() {
+        let design = Array2::from_shape_fn((60, 4), |(row, column)| match column {
+            0 => 1.0,
+            1 => row as f64 / 60.0 - 0.5,
+            _ => f64::from(row % 2 == column % 2),
+        });
+        let specs = [spec_from_dense_with_priority("eta", design, 100)];
+        let joint = JointPenaltySpec {
+            label: None,
+            matrix: Array2::from_diag(&ndarray::array![0.0, 0.0, 1.0, 1.0]),
+            initial_log_lambda: 0.0,
+            nullspace_dim: 2,
+            group: None,
+        };
+        let canonicalize = |joint: &[JointPenaltySpec]| {
+            canonicalize_for_identifiability_with_operating_scalars(&specs, &[Spanning], None, joint)
+        };
+        assert!(matches!(
+            canonicalize(&[]),
+            Err(CustomFamilyError::IdentifiabilityFailure { .. })
+        ));
+        assert_eq!(canonicalize(&[joint]).expect("identified").reduced_specs[0].design.ncols(), 4);
+    }
+
     #[test]
     fn a_mismatched_coordinate_list_is_refused_2748() {
         for coordinates in [vec![], vec![Spanning], vec![Spanning; 3]] {
@@ -333,6 +367,7 @@ mod tests {
                 &mean_and_warp(100, 80),
                 &coordinates,
                 None,
+                &[],
             )
             .expect_err("every block needs one declaration");
             assert!(error.to_string().contains("coefficient-coordinate declaration"), "{error}");

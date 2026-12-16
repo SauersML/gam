@@ -5442,6 +5442,7 @@ mod tests {
                 &specs,
                 &vec![gam_problem::CoefficientCoordinate::Spanning; specs.len()],
                 None,
+                &[],
             )
             .expect("a rank-deficient shared design must canonicalise, not fail closed");
 

@@ -1369,12 +1369,6 @@ pub(crate) struct OuterCoordinates<'a> {
 /// The implicit function theorem at the mode gives `∂β̂/∂θ_o = −V U[:, o]` with
 /// `U = [D_k β̂ | g_j]`, `D_k = Σ λ S` over the penalties tied to `ρ_k`
 /// ([`outer_precision_drifts`]).
-///
-/// The curvature half `½ tr(V'' V_ρ)` is of the same order as `J V_ρ Jᵀ` and is
-/// carried where the reported covariance is the penalized precision's inverse: an
-/// interior mode over ρ coordinates alone. At a constrained mode the reported
-/// covariance is a truncated one, and a ψ axis's second precision derivative is
-/// published nowhere, so there it is named in the log and left out (gam#3229).
 pub(crate) fn smoothing_correction_at_mode(
     v_cond: &Array2<f64>,
     specs: &[ParameterBlockSpec],
@@ -1383,7 +1377,6 @@ pub(crate) fn smoothing_correction_at_mode(
     outer_hessian: &Array2<f64>,
     outer_gradient: &Array1<f64>,
     excluded_outer: &[usize],
-    mode_is_interior: bool,
     geometry: &mut FitGeometry,
 ) -> Result<
     Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>,
@@ -1418,22 +1411,12 @@ pub(crate) fn smoothing_correction_at_mode(
             .slice_mut(ndarray::s![.., k_rho..])
             .assign(psi_scores);
     }
-    let curvature_drifts: &[Array2<f64>] = if mode_is_interior && psi_dimension == 0 {
-        &drifts
-    } else {
-        log::debug!(
-            "[smoothing-correction] curvature=absent interior={mode_is_interior} \
-             psi_dimension={psi_dimension} (gam#3229)"
-        );
-        &[]
-    };
     let correction = match first_order_smoothing_correction(
         v_cond,
         &scores,
         outer_hessian,
         outer_gradient,
         excluded_outer,
-        curvature_drifts,
     )
     .map_err(CustomFamilyError::trial_point)?
     {
@@ -1458,8 +1441,7 @@ pub(crate) fn smoothing_correction_at_mode(
 /// The precision's drift along every ρ coordinate `o`,
 /// `D_o = Σ_{slots tied to o} λ_slot S_slot`, in the stacked coefficient frame
 /// (gam#3229), with per-block penalties on their block slice and joint penalties
-/// on the full stacked space. The penalties carry no ρ, so `D_o` is exact, and it
-/// is also the precision's own second derivative along `ρ_o`. Fixed (untied) slots
+/// on the full stacked space. Fixed (untied) slots
 /// carry no coordinate and no drift.
 fn outer_precision_drifts(
     specs: &[ParameterBlockSpec],
@@ -1678,7 +1660,12 @@ pub fn attach_smoothing_mixture(
 /// is dropped from `V_ρ`; a curvature the certificate could not have passed is
 /// refused, logged, and returned as the typed absence
 /// `SmoothingCorrectionAbsence::InteriorRhoHessianRefused`. With every coordinate excluded
-/// the correction is exactly zero at identified rank 0. Returns the correction
+/// the correction is exactly zero at identified rank 0.
+///
+/// The second-order Taylor term `½ tr(V'' V_ρ)` of the conditional covariance is of the same
+/// order in `V_ρ` and is left out. At an optimum `V_ρ` grows like `(1 − u)⁻²` for a term
+/// shrunk by `u = λ/(h + λ)`, so the term exceeds the variance of the unpenalized fit without
+/// bound, while the covariance averaged over ρ never does. Returns the correction
 /// together with the identified interior rank. Both the custom-family joint
 /// mint and the single-cause survival transformation fit mint through here
 /// (#2346, #2912).
@@ -1688,7 +1675,6 @@ pub fn first_order_smoothing_correction(
     outer_hessian: &Array2<f64>,
     outer_gradient: &Array1<f64>,
     excluded_outer: &[usize],
-    precision_drifts: &[Array2<f64>],
 ) -> Result<Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>, String>
 {
     let (p_total, k_outer) = u_mat.dim();
@@ -1738,32 +1724,6 @@ pub fn first_order_smoothing_correction(
     let a_mat = v_cond.dot(&u_inc);
     let mut correction = a_mat.dot(&inverted.inverse).dot(&a_mat.t());
 
-    // gam#3229: `J V_ρ Jᵀ` is one of TWO terms of the θ-mixture variance at first order in
-    // `V_ρ`. The other, `½ tr(V'' V_ρ)`, is the same order, not a remainder: on the issue's
-    // one-dimensional witness they are `2.77e-5` and `−1.99e-5` at `V_ρ = 0.005`, and their
-    // sum is the exact mixture's `7.84e-6` while the first alone is off by three and a half.
-    // A caller that supplies the precision's ρ-drifts `D_k = λ_k S̃_k` carries it; an empty
-    // slice is a caller whose reported `V` is not the penalized precision's inverse, where
-    // the identity does not hold and the term must be named rather than priced (see
-    // `gam_solve::estimate::smoothing_curvature`).
-    if !precision_drifts.is_empty() {
-        if precision_drifts.len() != k_outer {
-            return Err(format!(
-                "smoothing correction: {} precision drift(s) for {k_outer} outer coordinate(s)",
-                precision_drifts.len()
-            ));
-        }
-        let included_drifts: Vec<Array2<f64>> = included
-            .iter()
-            .map(|&o| precision_drifts[o].clone())
-            .collect();
-        let curvature = gam_solve::estimate::laplace_covariance_curvature_term(
-            v_cond.view(),
-            &included_drifts,
-            inverted.inverse.view(),
-        )?;
-        correction += &curvature;
-    }
     symmetrize_dense_in_place(&mut correction);
     Ok(Ok((correction, inverted.active_rank)))
 }
@@ -1905,7 +1865,7 @@ mod required_covariance_tests {
         let gradient = array![0.0_f64, 1.0e-6];
         let saturated = array![[2.0_f64, 0.0], [0.0, -1.0e-7]];
         let (correction, active_rank) =
-            first_order_smoothing_correction(&v_cond, &u, &saturated, &gradient, &[], &[])
+            first_order_smoothing_correction(&v_cond, &u, &saturated, &gradient, &[])
                 .expect("well-formed inputs")
                 .expect("a direction under the gradient floor is dropped, not refused");
         assert_eq!(active_rank, 1);
@@ -1915,7 +1875,7 @@ mod required_covariance_tests {
 
         let contradicted = array![[2.0_f64, 0.0], [0.0, -1.0e-3]];
         let absence =
-            first_order_smoothing_correction(&v_cond, &u, &contradicted, &gradient, &[], &[])
+            first_order_smoothing_correction(&v_cond, &u, &contradicted, &gradient, &[])
             .expect("well-formed inputs");
         assert!(
             matches!(
@@ -1992,7 +1952,6 @@ mod required_covariance_tests {
             &outer_hessian,
             &no_gradient,
             &[],
-            true,
             &mut unconstrained_geometry(),
         )
         .expect("well-formed inputs")
@@ -2011,7 +1970,6 @@ mod required_covariance_tests {
             &outer_hessian,
             &no_gradient,
             &[1],
-            true,
             &mut unconstrained_geometry(),
         )
         .expect("well-formed inputs")
@@ -2031,7 +1989,6 @@ mod required_covariance_tests {
             &outer_hessian,
             &no_gradient,
             &[],
-            true,
             &mut unconstrained_geometry(),
         )
             .is_err(),
@@ -2039,93 +1996,49 @@ mod required_covariance_tests {
         );
     }
 
-    /// gam#3229. At an interior mode over rho coordinates alone the mint carries
-    /// `1/2 tr(V'' V_rho)` beside `A V_rho A'`, and the difference between that correction
-    /// and the same mode declared constrained is EXACTLY the published curvature term. This
-    /// pins the wiring -- the interior gate, the drift order, and the identified-subspace
-    /// restriction -- against the derivation, whose own oracle lives beside it in
-    /// `gam_solve::estimate::smoothing_curvature`.
+    /// Balanced random intercepts at their REML optimum: `p` groups of data precision `h`,
+    /// shrunk by `u = λ/(h + λ)`, have `V = (1 − u)/h`, `V_ρ = 2/(p(1 − u)²)` and
+    /// `∂β̂/∂ρ = −uβ̂` with `β̂² = (1 − u)²/(hu)`, so the corrected variance is
+    /// `(1 − u)/h + 2u/(ph)`. It never exceeds the `1/h` of the groups on their own, however
+    /// strong the shrinkage.
     #[test]
-    fn an_interior_rho_only_mode_carries_the_covariance_curvature_3229() {
-        let specs = vec![ParameterBlockSpec {
-            name: "interior-rho-only".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 2)),
-            )),
-            offset: Array1::zeros(1),
-            penalties: vec![PenaltyMatrix::Dense(array![[2.0_f64, 0.0], [0.0, 1.0]])],
-            nullspace_dims: vec![0],
-            initial_log_lambdas: array![0.0],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        }];
-        let states = vec![ParameterBlockState {
-            beta: array![1.0_f64, -1.0],
-            eta: array![0.0],
-        }];
-        let v_cond = array![[2.0_f64, 0.5], [0.5, 1.0]];
-        let rho = array![3.0_f64.ln()];
-        let outer_hessian = array![[4.0_f64]];
-        let no_gradient = Array1::<f64>::zeros(0);
-
-        let (interior, interior_rank) = smoothing_correction_at_mode(
-            &v_cond,
-            &specs,
-            &states,
-            &coordinates(&rho, None, 0),
-            &outer_hessian,
-            &no_gradient,
-            &[],
-            true,
-            &mut unconstrained_geometry(),
-        )
-        .expect("well-formed inputs")
-        .expect("a positive-definite outer Hessian mints the correction");
-        let (constrained, constrained_rank) = smoothing_correction_at_mode(
-            &v_cond,
-            &specs,
-            &states,
-            &coordinates(&rho, None, 0),
-            &outer_hessian,
-            &no_gradient,
-            &[],
-            false,
-            &mut unconstrained_geometry(),
-        )
-        .expect("well-formed inputs")
-        .expect("a constrained mode still mints the first-order correction");
-        assert_eq!(interior_rank, constrained_rank);
-
-        let lambda = 3.0_f64;
-        let drift = specs[0].penalties[0].to_dense().mapv(|value| value * lambda);
-        let expected = gam_solve::estimate::laplace_covariance_curvature_term(
-            v_cond.view(),
-            std::slice::from_ref(&drift),
-            array![[0.25_f64]].view(),
-        )
-        .expect("the published curvature term");
-        let difference = &interior - &constrained;
-        let magnitude = expected
-            .iter()
-            .chain(difference.iter())
-            .fold(0.0_f64, |worst, value| worst.max(value.abs()));
-        // Both sides are the same three products of the same operands; the only difference
-        // is the addition and the symmetrization the mint applies, so the band is those two
-        // roundings at half an ulp of the result's own magnitude.
-        let band = 4.0 * f64::EPSILON * magnitude;
-        for (index, (carried, want)) in difference.iter().zip(expected.iter()).enumerate() {
-            assert!(
-                (carried - want).abs() <= band,
-                "entry {index}: the mint carried {carried:e} against the published {want:e}"
+    fn strong_shrinkage_keeps_the_corrected_variance_below_the_unpenalized_one() {
+        let (groups, precision) = (8_usize, 10.0_f64);
+        for shrinkage in [0.5_f64, 0.95, 0.999] {
+            let kept = 1.0 - shrinkage;
+            let strength = precision * shrinkage / kept;
+            let size = kept / (precision * shrinkage).sqrt();
+            let mut spec = gam_problem::test_support::spec_from_dense(
+                "groups",
+                Array2::zeros((1, groups)),
             );
+            spec.penalties = vec![PenaltyMatrix::Dense(Array2::eye(groups))];
+            spec.initial_log_lambdas = array![0.0];
+            spec.nullspace_dims = vec![0];
+            let state = ParameterBlockState {
+                beta: Array1::from_shape_fn(groups, |group| {
+                    if group % 2 == 0 { size } else { -size }
+                }),
+                eta: array![0.0],
+            };
+            let v_cond = Array2::<f64>::eye(groups) * (kept / precision);
+            let (correction, _) = smoothing_correction_at_mode(
+                &v_cond,
+                &[spec],
+                &[state],
+                &coordinates(&array![strength.ln()], None, 0),
+                &array![[0.5 * groups as f64 * kept * kept]],
+                &Array1::zeros(0),
+                &[],
+                &mut unconstrained_geometry(),
+            )
+            .expect("well-formed inputs")
+            .expect("an interior optimum");
+            let corrected = v_cond[[0, 0]] + correction[[0, 0]];
+            let expected = kept / precision + 2.0 * shrinkage / (groups as f64 * precision);
+            assert!((corrected - expected).abs() <= 1e-10 * expected, "{shrinkage}: {corrected}");
+            assert!(corrected < 1.0 / precision, "{shrinkage}: {corrected}");
         }
-        assert!(
-            magnitude > 0.0,
-            "the fixture's curvature term is non-zero, so the comparison is not vacuous"
-        );
     }
 
     #[test]
