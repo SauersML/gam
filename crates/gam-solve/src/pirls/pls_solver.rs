@@ -157,11 +157,10 @@ pub struct GaussianFixedCache {
     /// `XᵀW(y − offset)` in the original basis. Length p.
     pub xtwy_orig: Array1<f64>,
     /// `(y − offset)ᵀW(y − offset)`.
-    ///
-    /// Together with `xtwx_orig` and `xtwy_orig`, this is the last scalar
-    /// sufficient statistic needed to evaluate the Gaussian penalized RSS
-    /// exactly at any λ without re-streaming the rows.
     pub centered_weighted_y_sq: f64,
+    /// A fit whose residual was summed over the rows. `None` for a design that moves without its
+    /// rows, where no residual is at hand.
+    pub reference: Option<GaussianReferenceFit>,
     /// When true, the caller is deliberately serving a design-moving trial from
     /// sufficient statistics and the `DesignMatrix` rows on the current REML
     /// surface may be a stale reference surface. Consumers must not apply those
@@ -179,6 +178,34 @@ pub struct GaussianFixedCache {
     /// derivatives per trial. `None` on the exact (non-stale) path, where the
     /// rows are freshly realised from the design.
     pub frozen_rows: Option<Arc<GaussianFrozenRows>>,
+}
+
+/// A coefficient vector near every penalized fit, with its residual `r = y − offset − Xβ`.
+#[derive(Debug)]
+pub struct GaussianReferenceFit {
+    pub beta: Array1<f64>,
+    /// `XᵀWr`.
+    pub score: Array1<f64>,
+    /// `rᵀWr`.
+    pub weighted_rss: f64,
+}
+
+impl GaussianFixedCache {
+    /// `XᵀWXβ − XᵀW(y − offset)` and the weighted residual sum of squares at `beta`, in the
+    /// original basis and without the rows.
+    ///
+    /// Both are taken as differences to the reference fit. Without one the residual sum is what is
+    /// left of `(y − offset)ᵀW(y − offset)`, and it loses the digits by which that is larger.
+    pub fn score_and_weighted_rss(&self, beta: &Array1<f64>) -> (Array1<f64>, f64) {
+        let (step, score_at_start, rss_at_start) = match &self.reference {
+            Some(fit) => (beta - &fit.beta, &fit.score, fit.weighted_rss),
+            None => (beta.clone(), &self.xtwy_orig, self.centered_weighted_y_sq),
+        };
+        let mut score = self.xtwx_orig.dot(&step);
+        score -= score_at_start;
+        let rss = rss_at_start - step.dot(score_at_start) + step.dot(&score);
+        (score, rss.max(0.0))
+    }
 }
 
 /// Identity-link solver that operates in original or QS-transformed coordinates

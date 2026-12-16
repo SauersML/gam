@@ -2917,10 +2917,9 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     )
 }
 
-/// Certify a solved coefficient mode as a mode of the trial point's posterior, and refresh its
-/// block predictors: the solve converged, and the family does not prove the converged point is no
-/// mode of this posterior (gam#3003). Every published mode passes this one certificate, whichever
-/// start it was solved from (gam#3173).
+/// Certify that a coefficient mode's solve converged, and refresh its block predictors. Every mode
+/// a trial point is priced at passes this one certificate, whichever start it was solved from
+/// (gam#3173). The mode a fit publishes also passes [`crate::fit::refuse_unidentified_mode`].
 pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -2971,24 +2970,6 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     }
 
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    // gam#3003: a converged mode the family proves is not a mode of this trial
-    // point's posterior refuses the trial point, as an unconverged one does.
-    if let Some(refusal) = family
-        .coefficient_mode_refusal(
-            specs,
-            &inner.block_states,
-            inner.log_likelihood,
-            inner.penalty_value,
-            &inner.s_lambdas,
-        )
-        .map_err(CustomFamilyError::from)?
-    {
-        return Err(match refusal {
-            CoefficientModeRefusal::NotIdentified { reason } => {
-                CustomFamilyError::ModeNotIdentified { reason }
-            }
-        });
-    }
     Ok(())
 }
 
@@ -3153,29 +3134,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             )
         };
 
-        // Build the exact pseudologdet eigenspace for each penalty block so
-        // the value, ψ gradient, ψψ Hessian, and ρψ mixed block all
-        // differentiate the same log|S|_+ objective.
         let s_logdet_blocks = if include_logdet_s {
-            use rayon::iter::{IntoParallelIterator, ParallelIterator};
-            let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs
-                .len())
-                .into_par_iter()
-                .map(|b| {
-                    let spec = &specs[b];
-                    // The block curvature every other consumer reads, on the
-                    // roots (#2954).
-                    let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                    // No metadata-based structural-nullity hint: the
-                    // PenaltyPseudologdet classifier derives the positive
-                    // eigenspace from the assembled spectrum alone (issues
-                    // #192/#318).
-                    PenaltyPseudologdet::from_assembled(s_lambda, None)
-                        .map_err(CustomFamilyError::trial_point)
-                })
-                .collect();
-            let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-            Some(blocks?)
+            Some(penalty_pseudologdets(specs, &per_block)?)
         } else {
             None
         };
@@ -5293,24 +5253,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     };
 
     let s_logdet_blocks = if include_logdet_s {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs.len())
-            .into_par_iter()
-            .map(|b| {
-                let spec = &specs[b];
-                // The block curvature every other consumer reads, on the roots
-                // (#2954).
-                let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                // No metadata-based structural-nullity hint: the
-                // PenaltyPseudologdet classifier derives the positive
-                // eigenspace from the assembled spectrum alone (issues
-                // #192/#318).
-                PenaltyPseudologdet::from_assembled(s_lambda, None)
-                    .map_err(CustomFamilyError::trial_point)
-            })
-            .collect();
-        let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-        Some(blocks?)
+        Some(penalty_pseudologdets(specs, &per_block)?)
     } else {
         None
     };
