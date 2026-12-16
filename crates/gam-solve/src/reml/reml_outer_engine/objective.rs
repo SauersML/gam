@@ -1332,8 +1332,8 @@ pub(crate) fn reml_laml_evaluate(
                 } else {
                     (0.0, 0.0)
                 };
-            let block_quadratic = if capture_rho_parts && idx < penalty_quad_atom.lambdas.len() {
-                penalty_quad_atom.block_quadratics[idx]
+            let block_quadratic = if capture_rho_parts {
+                coord.shifted_quadratic(&solution.beta, 1.0)
             } else {
                 0.0
             };
