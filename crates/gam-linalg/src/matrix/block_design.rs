@@ -103,7 +103,7 @@ impl DesignBlock {
         }
     }
 
-    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
+    pub(super) fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         certify_signed_weights("DesignBlock::diag_xtw_x", weights, self.nrows())?;
         match self {
             Self::Dense(d) => d.diag_xtw_x(weights),
@@ -122,7 +122,7 @@ impl DesignBlock {
         }
     }
 
-    fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
+    pub(super) fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
         certify_signed_weights("DesignBlock::diag_gram", weights, self.nrows())?;
         match self {
             Self::Dense(d) => d.diag_gram(weights),

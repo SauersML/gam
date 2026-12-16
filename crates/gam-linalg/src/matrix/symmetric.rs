@@ -3,7 +3,7 @@
 use crate::faer_ndarray::{FaerCholesky, fast_ab, fast_av};
 use super::design::DesignMatrix;
 use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, filled_sparse_gram};
-use super::operator::FactorizedSystem;
+use super::operator::{FactorizedSystem, LinearOperator};
 use super::sparse_hessian::SparseHessianAccumulator;
 use super::weights::FiniteSignedWeightsView;
 use faer::sparse::{SparseColMat, Triplet};

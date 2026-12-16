@@ -510,7 +510,6 @@ pub fn symmetric_extreme_lanczos_eigenpairs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
 
     fn no_reortho() -> SymmetricLanczosOptions {
         SymmetricLanczosOptions {

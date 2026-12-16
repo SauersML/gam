@@ -932,7 +932,7 @@ mod tests {
         // exists to catch rather than something a test should step around.
         // The supported way to obtain the dense image is the row-chunked path
         // every legitimate consumer takes, so the reference is built with it.
-        let rowwise_dense = crate::matrix::dense_operator_to_dense_by_chunks(&rowwise)
+        let rowwise_dense = crate::matrix::materialize::dense_operator_to_dense_by_chunks(&rowwise)
             .expect("row-chunked materialization of the rowwise Kronecker operator");
         let expected = rowwise_dense
             .t()
