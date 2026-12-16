@@ -3002,19 +3002,6 @@ where
     }
 }
 
-/// Adaptive 2D GHQ expectation for correlated Gaussian latents with a fallible integrand.
-pub fn normal_expectation_2d_adaptive_result<F, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; 2],
-    cov: [[f64; 2]; 2],
-    f: F,
-) -> Result<f64, E>
-where
-    F: Fn(f64, f64) -> Result<f64, E>,
-{
-    normal_expectation_nd_adaptive_result::<2, _, _, E>(ctx, mu, cov, 51, |x| f(x[0], x[1]))
-}
-
 /// Where a bivariate normal `N(mu, cov)` puts its mass when `cov` may be
 /// singular in floating point, as [`normal_expectation_2d_projected_result`]
 /// integrates it.

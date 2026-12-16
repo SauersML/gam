@@ -16,7 +16,6 @@ use crate::marginal_slope_shared::{
 };
 use crate::survival::lognormal_kernel::FrailtySpec;
 use gam_linalg::matrix::DesignMatrix;
-use gam_math::probability::{normal_cdf, normal_pdf};
 use gam_problem::types::{InverseLink, LikelihoodSpec};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::estimate::{EstimationError, UnifiedFitResult};
@@ -632,17 +631,6 @@ impl BernoulliMarginalSlopePredictor {
 
     pub fn likelihood_family(&self) -> LikelihoodSpec {
         LikelihoodSpec::binomial_probit()
-    }
-
-    pub fn mean_from_eta(&self, eta: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        Ok(eta.mapv(normal_cdf))
-    }
-
-    pub fn mean_derivative_from_eta(
-        &self,
-        eta: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        Ok(eta.mapv(normal_pdf))
     }
 
     pub(crate) fn probit_frailty_scale(&self) -> f64 {

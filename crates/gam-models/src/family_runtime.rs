@@ -83,37 +83,7 @@ pub struct ResolvedFamilyStrategy {
     spec: LikelihoodSpec,
 }
 
-/// Build a `LikelihoodSpec` from a response/link spec plus an optional
-/// fitted `InverseLink` state. The supplied `InverseLink` is preferred;
-/// when absent the original spec is retained unchanged.
-fn spec_from_family(family: LikelihoodSpec, inverse_link: Option<&InverseLink>) -> LikelihoodSpec {
-    if let Some(link) = inverse_link {
-        return LikelihoodSpec {
-            response: family.response,
-            link: link.clone(),
-        };
-    }
-    family
-}
-
-/// Construct a `ResolvedFamilyStrategy` from a family identifier and an
-/// optional inverse-link state (cloned).  No validation is performed —
-/// the strategy methods will return `EstimationError::InvalidInput`
-/// later if they need state that this constructor did not supply.
-#[inline]
-pub fn strategy_for_family(
-    family: LikelihoodSpec,
-    inverse_link: Option<&InverseLink>,
-) -> ResolvedFamilyStrategy {
-    ResolvedFamilyStrategy {
-        spec: spec_from_family(family, inverse_link),
-    }
-}
-
-/// Construct a `ResolvedFamilyStrategy` directly from a `LikelihoodSpec`.
-/// Mirrors `strategy_for_family` but takes the modern (response, link)
-/// representation without any legacy-enum round-trip. The spec is cloned
-/// into the resulting strategy.
+/// The strategy of a (response, link) pair.
 #[inline]
 pub fn strategy_for_spec(spec: &LikelihoodSpec) -> ResolvedFamilyStrategy {
     ResolvedFamilyStrategy { spec: spec.clone() }

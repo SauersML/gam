@@ -395,7 +395,7 @@ fn delete_row(
     let largest = root.mapv(f64::abs);
     let largest = largest.t().dot(&hessian.mapv(f64::abs).dot(&largest)).sum_axis(Axis(1));
     let rounding = growth * (1.0 + largest.fold(0.0_f64, |most, &sum| most.max(sum)));
-    let system = lower_root(&(Array2::eye(size) - &taken), |_| rounding);
+    let system = lower_root(&(Array2::<f64>::eye(size) - &taken), |_| rounding);
     if !system.diag().iter().all(|&pivot| pivot > 0.0) {
         return None;
     }
