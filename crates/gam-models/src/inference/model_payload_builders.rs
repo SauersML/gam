@@ -1765,6 +1765,7 @@ fn fit_expanded_formula_to_payload(
             let base_link = ms_request.spec.base_link.clone();
             let frailty = ms_request.spec.frailty.clone();
             let fit_result = fit_model(FitRequest::BernoulliMarginalSlope(ms_request))?;
+            inference_notes.advisories.extend(fit_result.advisories());
             let ms_result = match fit_result {
                 FitResult::BernoulliMarginalSlope(result) => result,
                 _ => {

@@ -21,6 +21,7 @@ pub mod gpu;
 pub mod gpu_kernels;
 pub mod inference;
 pub mod inner_status;
+pub mod line_average;
 pub mod loop_guard;
 pub mod mixture_link;
 pub mod model_types;

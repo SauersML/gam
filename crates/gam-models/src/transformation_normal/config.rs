@@ -38,15 +38,6 @@ pub(crate) const LARGE_SAMPLE_TRANSFORMATION_TENSOR_WIDTH: usize = 320;
 /// projections on the standard-normal scale.
 pub(crate) const STANDARD_NORMAL_MEAN_LOG_ABS: f64 = -0.635_181_422_730_739_1;
 
-/// Strict-feasibility margin for `h' > 0` on the monotonicity grid. Used
-/// both by the fit-time fraction-to-boundary line search (so accepted β
-/// keeps `h'(grid) ≥ EPS`) and by the predict-time monotonicity check
-/// in `inference::predict_input` (which rejects predictions whose minimum
-/// `h'` on the response grid drops below this threshold). Keeping these
-/// in sync prevents the predict path from rejecting fits that the
-/// optimizer accepted as feasible — and vice versa.
-pub const TRANSFORMATION_MONOTONICITY_EPS: f64 = 1.0e-8;
-
 /// Absolute bound for feasible transformation scores on the standard-normal
 /// scale. The CTN likelihood targets `h(Y|x) ~ N(0,1)`; accepting exact-Newton
 /// iterates with finite positive `h'` but astronomical `|h|` lets curvature

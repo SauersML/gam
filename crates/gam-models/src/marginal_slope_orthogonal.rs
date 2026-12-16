@@ -175,7 +175,8 @@ pub fn score_influence_jacobian(
             alpha.row(i),
             resp_val.row(i),
             resp_slope.row(i),
-            effective_offset[i] + chart.floor(response[i]),
+            effective_offset[i],
+            chart.floor(response[i]),
         )
         .h
     });

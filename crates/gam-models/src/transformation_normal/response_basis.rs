@@ -174,7 +174,7 @@ pub(crate) fn build_response_basis(
         value: Arc::new(resp_val),
         slope: resp_deriv,
         penalties: resp_penalties,
-        floor_offset: response.mapv(|y| chart.floor(y)),
+        floor_offset: response.mapv(|y| chart.floor(y)[0]),
         response: response.clone(),
         chart,
     })

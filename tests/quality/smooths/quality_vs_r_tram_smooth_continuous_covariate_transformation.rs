@@ -99,7 +99,7 @@ fn fitted_transform(
     y.iter()
         .enumerate()
         .map(|(i, &y)| {
-            let row = ctn_row_geometry(alpha.row(i), value.row(i), slope.row(i), chart.floor(y));
+            let row = ctn_row_geometry(alpha.row(i), value.row(i), slope.row(i), 0.0, chart.floor(y));
             (row.h, row.h_prime)
         })
         .unzip()

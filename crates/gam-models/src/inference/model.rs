@@ -56,7 +56,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-pub const MODEL_PAYLOAD_VERSION: u32 = 43;
+/// Since 43 a file states each fact once, and an unknown field is refused. Since 44 a constrained
+/// fit stores one smoothing-corrected covariance in place of a mixture of truncated laws.
+pub const MODEL_PAYLOAD_VERSION: u32 = 44;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -1812,6 +1814,9 @@ impl SavedBaselineTimeWiggleRuntime {
 }
 
 impl SavedCompiledFlexBlock {
+    /// The contract every evaluation below relies on. It walks the whole span table,
+    /// so it runs once where a block enters: when a model is loaded or saved and when
+    /// a predictor is built, never per evaluated value.
     pub(crate) fn validate_exact_replay_contract(&self) -> Result<(), FittedModelError> {
         if self.kernel.is_empty() {
             return Err(FittedModelError::SchemaMismatch {
@@ -2010,7 +2015,6 @@ impl SavedCompiledFlexBlock {
         values: &Array1<f64>,
         derivative_order: usize,
     ) -> Result<Array2<f64>, FittedModelError> {
-        self.validate_exact_replay_contract()?;
         let (left_ep, right_ep) = self.support_interval()?;
         let mut out = Array2::<f64>::zeros((values.len(), self.basis_dim));
         for (row_idx, &value) in values.iter().enumerate() {
@@ -2061,11 +2065,6 @@ impl SavedCompiledFlexBlock {
             }
         }
         Ok(out)
-    }
-
-    pub fn breakpoints(&self) -> Result<Vec<f64>, FittedModelError> {
-        self.validate_exact_replay_contract()?;
-        Ok(self.breakpoints.clone())
     }
 
     /// The span holding `value`; an interior breakpoint belongs to the span on
@@ -2152,7 +2151,6 @@ impl SavedCompiledFlexBlock {
         basis_idx: usize,
         value: f64,
     ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        self.validate_exact_replay_contract()?;
         if basis_idx >= self.basis_dim {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2191,7 +2189,6 @@ impl SavedCompiledFlexBlock {
         beta: ArrayView1<'_, f64>,
         value: f64,
     ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        self.validate_exact_replay_contract()?;
         if beta.len() != self.basis_dim {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2233,8 +2230,7 @@ impl SavedCompiledFlexBlock {
     }
 
     fn support_interval(&self) -> Result<(f64, f64), FittedModelError> {
-        let points = self.breakpoints()?;
-        match (points.first(), points.last()) {
+        match (self.breakpoints.first(), self.breakpoints.last()) {
             (Some(&left), Some(&right)) => Ok((left, right)),
             _ => Err(FittedModelError::MissingField {
                 reason: "saved anchored deviation runtime is missing support breakpoints"
@@ -4968,7 +4964,7 @@ impl FittedModel {
             });
         }
         let defines_time_wiggle = is_survival_location_scale
-            || self.survival_likelihood.as_deref() == Some("marginal-slope");
+            || self.survival_likelihood() == Some("marginal-slope");
         if self.saved_baseline_time_wiggle()?.is_some() && !defines_time_wiggle {
             return Err(FittedModelError::IncompatibleConfig {
                 reason: "saved model carries a timewiggle(...), which only the marginal-slope and \
@@ -6614,7 +6610,6 @@ mod tests {
         if let FittedFamily::Survival { survival_likelihood, .. } = &mut payload.family_state {
             *survival_likelihood = Some("transformation".to_string());
         }
-        payload.survival_likelihood = Some("transformation".to_string());
         payload.survival_time_basis = Some("ispline".to_string());
         payload.survival_time_anchor = Some(0.25);
         payload.baseline_timewiggle_knots = Some(vec![0.0, 0.0, 1.0, 1.0]);

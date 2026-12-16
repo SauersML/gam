@@ -200,11 +200,6 @@ impl ConformalCertificate {
             ConformalCertificate::Refused(reason) => reason.code(),
         }
     }
-
-    /// Whether the set carries the finite-sample coverage guarantee.
-    pub fn is_guaranteed(self) -> bool {
-        !matches!(self, ConformalCertificate::Refused(_))
-    }
 }
 
 /// Work one row's set cost.

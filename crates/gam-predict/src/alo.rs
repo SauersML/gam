@@ -794,7 +794,8 @@ fn compute_saved_transformation_normal_alo(
             alpha.row(row),
             value.row(row),
             slope.row(row),
-            additive_offset[row] + chart.floor(observations.response[row]),
+            additive_offset[row],
+            chart.floor(observations.response[row]),
             observations.prior_weights[row],
         )
         .map_err(|reason| format!("saved transformation-normal ALO row {row}: {reason}"))?;

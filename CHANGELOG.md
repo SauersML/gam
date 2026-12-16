@@ -176,8 +176,7 @@
   density has at the mode, so the centre moves with the width. The predictor, the summary and the
   survival location-scale response moments read the same law. Constrained custom-family fits with a design
   hyperparameter get a corrected covariance too. Their correction also reads the covariance before
-  the truncation now; it read the truncated one. Saved models have to be fitted again (payload
-  v42).
+  the truncation now; it read the truncated one. Saved models have to be fitted again.
 
   A projection's residual variance is floored at the rounding band of its two quadratic forms, not
   at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
@@ -192,6 +191,20 @@
   `theta` is the LAML estimate, which charges for the degrees of freedom the mean uses, as
   mgcv's `nb()` does under REML. The likelihood-ratio test of a smooth scores the model without
   it at the same `theta`. The error `NegativeBinomialAlternationDidNotConverge` is gone.
+- **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
+  The saved deviation block was checked again for every evaluated value, which took 94 % of the
+  time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
+  predicted on one core and now uses all of them. No predicted value changes.
+- **A fit searched from several starts publishes the same result on every run.** Which searches
+  were released early depended on which finished first, and so could the published fit. The runs
+  are now read in the order of their starts, and a confirmed optimum is replaced only by a value
+  below it by more than the certificate's tolerance. A warm start from other data is searched last.
+- **A binary marginal-slope fit says when it drops a requested deviation block.** A score warp or
+  link deviation that the other terms already reproduce is left out of the fit. Since the fit moved
+  into the library nothing reported that, so the fitted model was smaller than the requested one
+  without a word. The fit's advisories now name the block and the reason, in the program's output,
+  in the saved model and in its summary.
+
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 
@@ -503,6 +516,15 @@
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
+- **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
+  distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
+  deviations' full width at every node of that distribution. A node now adds to a few sums whose
+  size does not depend on the width, and the columns are filled once per span of a deviation. Two
+  small fits with deviations in both formulas went from 96 s to 3 s (64 rows) and from 24 s to
+  0.9 s (50 rows), three runs each on the same 16 cores, with the same objective and the same mean
+  fitted risk to the digits printed.
+
+
 - **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
   that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
   and over the whole link, and its notes name the ranges, those inside the data apart from those
@@ -568,6 +590,28 @@
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **Every saved model keeps the weight column of its fit.** Only standard models and spline scans
+  did. A weighted survival, location-scale, marginal-slope, transformation-normal or residual-cascade
+  model was read back as unweighted, so its observation bands, leave-one-out diagnostics and
+  generated data treated every row as having weight one. `gam generate` now reads that column;
+  before, it failed for every weighted model.
+
+- **A transformation-normal fit no longer depends on the unit of the response.** The slope of the
+  transformation had a floor of 1e-8 per unit of the response, the knots reached at least 1e-3 units
+  past the data, and a response with a span below 1e-8 got knots on [-3, 3]. All three are now
+  relative to the span of the response. With a standard deviation of 1e9 the floor had dominated
+  the fit.
+- **Transformation-normal observation intervals no longer end at a level.** They were read from a
+  closed form of the predictive distribution that treats the slope of the transformation as
+  Gaussian. Where that slope is uncertain it reaches no level past a limit, or does not increase,
+  and the prediction was refused. The limits now use the expansion the posterior mean uses, which
+  agrees with the closed form to the order of the Laplace approximation. Where the slope is
+  uncertain, intervals that existed before are slightly narrower. A row is still refused when its
+  quantiles do not increase, which takes a covariate far outside the data.
+
+- **Saved models have to be fitted again** (format 43). The format states each fact once, and a
+  document with a field the reader does not know is refused.
 
 - **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
   800 rows could end after 200 iterations without its certificate. When the signs of the residuals

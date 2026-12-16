@@ -125,12 +125,12 @@ fn gaussian_exact_full_conformal_covers_under_misspecification_and_is_efficient(
     for j in 1..p {
         s_lambda[[j, j]] = 1.0;
     }
-    let xtx = train_design.t().dot(&train_design);
-    let m0 = &xtx + &s_lambda;
+    let gram = train_design.t().dot(&train_design);
+    let m0 = &gram + &s_lambda;
     // The penalty is fixed, never selected: no strength to re-select.
-    let substrate = ExactFullConformalPenalty::from_gram_and_normal_matrix(&xtx, &m0, 0)
+    let substrate = ExactFullConformalPenalty::from_gram_and_normal_matrix(&gram, &m0, 0)
         .and_then(|penalty| penalty.with_labeled_rows(train_design.clone(), y_train.clone()))
-        .expect("exact full-conformal substrate from the stored penalty");
+        .expect("the frozen penalty joined to the training rows");
 
     // Parametric mean + predictive SD for the delta-method Wald baseline: μ̂ =
     // x_*ᵀβ̂, β̂ = M₀⁻¹Xᵀy, Var(μ̂) = σ̂²·x_*ᵀM₀⁻¹XᵀX M₀⁻¹x_* (sandwich), and the
@@ -174,7 +174,7 @@ fn gaussian_exact_full_conformal_covers_under_misspecification_and_is_efficient(
         // Parametric delta-method (Wald) predictive band μ̂ ± z·√(Var(μ̂)+σ̂²).
         let mu = x_star.dot(&beta);
         let minv_xstar = m0_chol.solvevec(&x_star);
-        let var_mu = sigma2 * minv_xstar.dot(&xtx.dot(&minv_xstar));
+        let var_mu = sigma2 * minv_xstar.dot(&gram.dot(&minv_xstar));
         let pred_sd = (var_mu + sigma2).max(0.0).sqrt();
         let (wlo, whi) = (mu - Z_90 * pred_sd, mu + Z_90 * pred_sd);
         if y_test[i] >= wlo && y_test[i] <= whi {

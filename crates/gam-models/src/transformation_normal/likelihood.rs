@@ -75,10 +75,11 @@ pub fn ctn_row_nll_derivatives(
     alpha: ArrayView1<'_, f64>,
     value: ArrayView1<'_, f64>,
     slope: ArrayView1<'_, f64>,
-    additive: f64,
+    offset: f64,
+    floor: [f64; 2],
     weight: f64,
 ) -> Result<(Array1<f64>, Array2<f64>), String> {
-    let row = ctn_row_geometry(alpha, value, slope, additive);
+    let row = ctn_row_geometry(alpha, value, slope, offset, floor);
     if !(row.h.is_finite() && row.h_prime > 0.0) {
         return Err(format!(
             "the transformation is not finite and increasing: h = {}, h' = {}",

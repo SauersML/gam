@@ -136,7 +136,8 @@ impl<'a> CtnRows<'a> {
             self.alpha.row(i),
             at.value.row(k),
             at.slope.row(k),
-            self.offset[i] + self.chart.floor(at.y[k]),
+            self.offset[i],
+            self.chart.floor(at.y[k]),
         )
     }
 
@@ -321,17 +322,22 @@ impl<'a> CtnRows<'a> {
         z_nodes: &Array1<f64>,
         mut ladder: ndarray::ArrayViewMut1<'_, f64>,
     ) -> Result<(), PredictInputError> {
-        let plug_in: Vec<(f64, f64)> = z_nodes
-            .iter()
-            .map(|&z| table.invert_with_slope(i, z))
-            .collect();
-        let at = self.bases_at(plug_in.iter().map(|&(y, _)| y).collect())?;
-        let sigma_value = at.value.dot(alpha_covariance);
+        let mut levels: Vec<(f64, f64)> = z_nodes.iter().map(|&z| (z, 1.0)).collect();
+        for _ in 0..2 {
+            let inverse: Vec<(f64, f64)> = levels
+                .iter()
+                .map(|&(level, _)| table.invert_with_slope(i, level))
+                .collect();
+            let at = self.bases_at(inverse.iter().map(|&(y, _)| y).collect())?;
+            let sigma_value = at.value.dot(alpha_covariance);
+            for (j, (level, &z)) in levels.iter_mut().zip(z_nodes).enumerate() {
+                let variance = at.value.row(j).dot(&sigma_value.row(j));
+                let cross = at.slope.row(j).dot(&sigma_value.row(j));
+                *level = predictive_level(z, variance, cross * inverse[j].1 * level.1);
+            }
+        }
         let mut previous = f64::NEG_INFINITY;
-        for (j, (&z, &(_, inverse_slope))) in z_nodes.iter().zip(&plug_in).enumerate() {
-            let variance = at.value.row(j).dot(&sigma_value.row(j));
-            let cross = at.slope.row(j).dot(&sigma_value.row(j));
-            let (level, rate) = predictive_level(z, variance, cross * inverse_slope);
+        for (j, (level, rate)) in levels.into_iter().enumerate() {
             let (value, slope) = table.invert_with_slope(i, level);
             if !(rate > 0.0 && value > previous) {
                 ladder.fill(f64::NAN);
@@ -351,7 +357,9 @@ impl<'a> CtnRows<'a> {
 /// With `h(t) = ĥ(t) + δ`, `δ` of mean zero and variance `s²(t)`,
 /// `E Φ(h) = Φ(ĥ) − ½s²ĥφ(ĥ) + …`, so the level is `z(1 + ½s²)` to that order, `s²`
 /// read at the plug-in quantile of `z`. The form `z√(1 + s²)` is exact where `s²` is
-/// constant, it is never inside `z`, and it is finite at every level.
+/// constant, it is never inside `z`, and it is finite at every level. The ladder then
+/// reads `s²` once more, at the quantile of that level, and so agrees with the closed
+/// form `z = ĥ/√(1 + s²)` to second order in the covariance.
 ///
 /// `half_rate` is half the derivative of `s²` along `z`.
 fn predictive_level(z: f64, variance: f64, half_rate: f64) -> (f64, f64) {
@@ -527,15 +535,17 @@ mod tests {
 
     /// On an affine transformation `ĥ(t) = b + γt` with `s²(t) = ε(v₀ + 2ct + vt²)`.
     #[test]
-    fn predictive_levels_follow_the_closed_form_to_the_laplace_order() {
+    fn predictive_levels_follow_the_closed_form_to_second_order() {
         let (b, gamma, v0, c, v) = (0.4, 1.5, 0.6, -0.2, 0.9);
         let level = |z: f64, eps: f64| {
-            let t = (z - b) / gamma;
-            predictive_level(
-                z,
-                eps * (v0 + 2.0 * c * t + v * t * t),
-                eps * (c + v * t) / gamma,
-            )
+            (0..2).fold((z, 1.0), |(level, rate), _| {
+                let t = (level - b) / gamma;
+                predictive_level(
+                    z,
+                    eps * (v0 + 2.0 * c * t + v * t * t),
+                    eps * (c + v * t) / gamma * rate,
+                )
+            })
         };
         // The level `ĥ` at which `ĥ/√(1 + s²) = z`, by bisection.
         let closed_form = |z: f64, eps: f64| {
@@ -558,8 +568,8 @@ mod tests {
         for z in [-3.0, -1.0, 0.5, 2.0, 4.0] {
             let error = |eps: f64| (level(z, eps).0 - closed_form(z, eps)).abs();
             assert!(
-                error(5e-4) <= 0.3 * error(1e-3),
-                "z={z}: the difference must be of second order in the covariance: {} at 1e-3, \
+                error(5e-4) <= 0.15 * error(1e-3),
+                "z={z}: the difference must be of third order in the covariance: {} at 1e-3, \
                  {} at 5e-4",
                 error(1e-3),
                 error(5e-4)

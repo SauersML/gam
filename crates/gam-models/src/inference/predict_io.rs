@@ -1121,21 +1121,19 @@ impl BernoulliMarginalSlopePredictor {
         score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
         link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<Vec<crate::cubic_cell_kernel::DenestedPartitionCell>, EstimationError> {
-        let score_breaks = if let Some(runtime) = self.score_warp_runtime.as_ref() {
-            runtime.breakpoints().map_err(EstimationError::from)?
-        } else {
-            Vec::new()
-        };
-        let link_breaks = if let Some(runtime) = self.link_deviation_runtime.as_ref() {
-            runtime.breakpoints().map_err(EstimationError::from)?
-        } else {
-            Vec::new()
-        };
+        let score_breaks = self
+            .score_warp_runtime
+            .as_ref()
+            .map_or(&[][..], |runtime| runtime.breakpoints.as_slice());
+        let link_breaks = self
+            .link_deviation_runtime
+            .as_ref()
+            .map_or(&[][..], |runtime| runtime.breakpoints.as_slice());
         let mut cells = crate::cubic_cell_kernel::build_denested_partition_cells_with_tails(
             a,
             b,
-            &score_breaks,
-            &link_breaks,
+            score_breaks,
+            link_breaks,
             |z| {
                 if let (Some(runtime), Some(beta)) =
                     (self.score_warp_runtime.as_ref(), beta_score_warp)
@@ -1699,7 +1697,6 @@ impl BernoulliMarginalSlopePredictor {
         link_dev_beta: Option<&Array1<f64>>,
         score_warp_beta: Option<&Array1<f64>>,
         empirical_grid: Option<&EmpiricalZGrid>,
-        warm_start_buf: &mut Array1<f64>,
         score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
         link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<f64, EstimationError> {
@@ -1709,8 +1706,7 @@ impl BernoulliMarginalSlopePredictor {
         let a_rigid = self.rigid_intercept_from_marginal(marginal.q, slope);
         let mut intercept = a_rigid;
         if let (Some(_), Some(beta)) = (self.link_deviation_runtime.as_ref(), link_dev_beta) {
-            warm_start_buf[0] = a_rigid;
-            let one_pt = warm_start_buf.slice(ndarray::s![0..1]).to_owned();
+            let one_pt = Array1::from_elem(1, a_rigid);
             let (l_val, l_d1) =
                 self.link_terms_value_d1(&one_pt, Some(beta), link_dev_correction_for_row)?;
             let ell1 = l_d1[0];
@@ -1834,7 +1830,6 @@ impl BernoulliMarginalSlopePredictor {
         let score_warp_offset = slope_offset + slope_dim;
         let link_dev_offset = score_warp_offset + score_warp_dim;
         let chunk_size = prediction_chunk_rows(theta.len(), 1, n);
-        let num_chunks = n.div_ceil(chunk_size);
         let scale = self.probit_frailty_scale();
         // Cross-block anchor corrections: when either runtime carries an
         // anchor residual, precompute the per-row correction matrices
@@ -1943,6 +1938,11 @@ impl BernoulliMarginalSlopePredictor {
         }
 
         // ── Flexible path: per-row intercept solve, chunked Jacobians ──
+        // A row's solve is far dearer than its Jacobian, so the chunks are also small
+        // enough to keep every worker busy. No row reads another, so the chunk size
+        // changes no value.
+        let chunk_size = chunk_size.min(crate::bms::bms_row_chunk_size(n));
+        let num_chunks = n.div_ceil(chunk_size);
         let score_warp_obs_design = self
             .score_warp_runtime
             .as_ref()
@@ -2092,7 +2092,6 @@ impl BernoulliMarginalSlopePredictor {
                 let mut a_b = sink.a_b.as_mut();
                 let mut a_h = sink.a_h.as_mut();
                 let mut a_w = sink.a_w.as_mut();
-                let mut warm_start_buf = Array1::<f64>::zeros(1);
                 let mut f_h_row = vec![0.0; score_warp_dim];
                 let mut f_w_row = vec![0.0; link_dev_dim];
 
@@ -2109,7 +2108,6 @@ impl BernoulliMarginalSlopePredictor {
                         link_dev_beta_owned.as_ref(),
                         score_warp_beta_owned.as_ref(),
                         empirical_grid.as_ref(),
-                        &mut warm_start_buf,
                         score_corr_row,
                         link_corr_row,
                     )?;
@@ -2628,82 +2626,78 @@ impl BernoulliMarginalSlopePredictor {
         let z = &rows.score;
         let anchors = (0..z.len())
             .into_par_iter()
-            .map_init(
-                || Array1::<f64>::zeros(1),
-                |warm_start, row| {
-                    let (q, b, grid) = (q[row], b[row], rows.grids[row].as_ref());
-                    let score_correction = rows.corrections.score_warp_row(row);
-                    let link_correction = rows.corrections.link_dev_row(row);
-                    let intercept = self.solve_intercept_scalar(
-                        q,
-                        b,
-                        link_deviation,
-                        score_warp,
-                        grid,
-                        warm_start,
-                        score_correction,
-                        link_correction,
-                    )?;
-                    let marginal = bernoulli_marginal_link_map(&self.base_link, q)
-                        .map_err(EstimationError::InvalidInput)?;
-                    let (unit, by_intercept, by_q) = self.prediction_intercept_slopes(
-                        row,
-                        q,
-                        marginal.mu1,
-                        intercept,
-                        b,
-                        score_warp,
-                        link_deviation,
-                        grid,
-                        score_correction,
-                        link_correction,
-                    )?;
-                    let mut by_b = 0.0;
-                    if let (Some(grid), Some(unit)) = (grid, unit) {
-                        for (node, weight) in grid.pairs() {
-                            let cell = self.observed_denested_cell_partials_at_z(
-                                node,
-                                intercept,
-                                b,
-                                score_warp,
-                                link_deviation,
-                                score_correction,
-                                link_correction,
-                            )?;
-                            by_b += weight
-                                * unit.density(eval_coeff4_at(&cell.coeff, node))
-                                * eval_coeff4_at(&cell.dc_db, node);
-                        }
-                    } else {
-                        for part in self.denested_partition_cells(
+            .map(|row| {
+                let (q, b, grid) = (q[row], b[row], rows.grids[row].as_ref());
+                let score_correction = rows.corrections.score_warp_row(row);
+                let link_correction = rows.corrections.link_dev_row(row);
+                let intercept = self.solve_intercept_scalar(
+                    q,
+                    b,
+                    link_deviation,
+                    score_warp,
+                    grid,
+                    score_correction,
+                    link_correction,
+                )?;
+                let marginal = bernoulli_marginal_link_map(&self.base_link, q)
+                    .map_err(EstimationError::InvalidInput)?;
+                let (unit, by_intercept, by_q) = self.prediction_intercept_slopes(
+                    row,
+                    q,
+                    marginal.mu1,
+                    intercept,
+                    b,
+                    score_warp,
+                    link_deviation,
+                    grid,
+                    score_correction,
+                    link_correction,
+                )?;
+                let mut by_b = 0.0;
+                if let (Some(grid), Some(unit)) = (grid, unit) {
+                    for (node, weight) in grid.pairs() {
+                        let cell = self.observed_denested_cell_partials_at_z(
+                            node,
                             intercept,
                             b,
                             score_warp,
                             link_deviation,
                             score_correction,
                             link_correction,
-                        )? {
-                            let moments =
-                                crate::cubic_cell_kernel::evaluate_cell_moments(part.cell, 9)
-                                    .map_err(EstimationError::InvalidInput)?
-                                    .moments;
-                            let (_, slope_partial) =
-                                crate::cubic_cell_kernel::denested_cell_coefficient_partials(
-                                    part.score_span,
-                                    part.link_span,
-                                    intercept,
-                                    b,
-                                );
-                            by_b += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                                &scale_coeff4(slope_partial, scale),
-                                &moments,
-                            )
-                            .map_err(EstimationError::InvalidInput)?;
-                        }
+                        )?;
+                        by_b += weight
+                            * unit.density(eval_coeff4_at(&cell.coeff, node))
+                            * eval_coeff4_at(&cell.dc_db, node);
                     }
-                    Ok([intercept, by_q / by_intercept, -by_b / by_intercept])
-                },
-            )
+                } else {
+                    for part in self.denested_partition_cells(
+                        intercept,
+                        b,
+                        score_warp,
+                        link_deviation,
+                        score_correction,
+                        link_correction,
+                    )? {
+                        let moments =
+                            crate::cubic_cell_kernel::evaluate_cell_moments(part.cell, 9)
+                                .map_err(EstimationError::InvalidInput)?
+                                .moments;
+                        let (_, slope_partial) =
+                            crate::cubic_cell_kernel::denested_cell_coefficient_partials(
+                                part.score_span,
+                                part.link_span,
+                                intercept,
+                                b,
+                            );
+                        by_b += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
+                            &scale_coeff4(slope_partial, scale),
+                            &moments,
+                        )
+                        .map_err(EstimationError::InvalidInput)?;
+                    }
+                }
+                Ok([intercept, by_q / by_intercept, -by_b / by_intercept])
+            })
             .collect::<Result<Vec<_>, EstimationError>>()?;
 
         let warp = match (&rows.score_basis, score_warp) {
