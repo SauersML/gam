@@ -997,23 +997,22 @@ impl ResidualDriveKernel {
 
         let mut out = vec![0.0_f64; n * p];
         let (sums, node_blocks) = if m == 0 {
-            let sums = out
+            let rows = out
                 .par_chunks_mut(p)
                 .enumerate()
-                .map(|(row, out_row)| row_pass(row, out_row, None))
-                .try_reduce(|| RowZetaSums::zeros(p, 0), |a, b| Ok(a.merge(b)))?;
-            (sums, None)
+                .map(|(row, out_row)| row_pass(row, out_row, None));
+            (RowZetaSums::over_rows(p, 0, rows)?, None)
         } else {
             let mut c_m = vec![0.0_f64; n * m];
             let mut c_s = vec![0.0_f64; n * m];
             let mut c_r = vec![0.0_f64; n * m];
-            let sums = out
+            let rows = out
                 .par_chunks_mut(p)
                 .zip(c_m.par_chunks_mut(m))
                 .zip(c_s.par_chunks_mut(m).zip(c_r.par_chunks_mut(m)))
                 .enumerate()
-                .map(|(row, ((out_row, c_m), (c_s, c_r)))| row_pass(row, out_row, Some([c_m, c_s, c_r])))
-                .try_reduce(|| RowZetaSums::zeros(p, m), |a, b| Ok(a.merge(b)))?;
+                .map(|(row, ((out_row, c_m), (c_s, c_r)))| row_pass(row, out_row, Some([c_m, c_s, c_r])));
+            let sums = RowZetaSums::over_rows(p, m, rows)?;
             (sums, Some([c_m, c_s, c_r]))
         };
         let mut out = Array2::from_shape_vec((n, p), out).map_err(|e| e.to_string())?;
@@ -1133,6 +1132,23 @@ impl RowZetaSums {
             node_u: vec![0.0; m],
             node_v: vec![0.0; m],
         }
+    }
+
+    /// The sum over all rows. Blocks of a fixed number of rows are added in row
+    /// order, so no digit depends on the number of threads.
+    fn over_rows(
+        p: usize,
+        m: usize,
+        rows: impl IndexedParallelIterator<Item = Result<Self, String>>,
+    ) -> Result<Self, String> {
+        rows.fold_chunks(
+            gam_linalg::pairwise_reduce::BASE_CHUNK,
+            || Ok(Self::zeros(p, m)),
+            |sum: Result<Self, String>, row| Ok(sum?.merge(row?)),
+        )
+        .collect::<Vec<_>>()
+        .into_iter()
+        .try_fold(Self::zeros(p, m), |sum, block| Ok(sum.merge(block?)))
     }
 
     fn merge(mut self, other: Self) -> Self {
