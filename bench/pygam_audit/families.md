@@ -139,8 +139,7 @@ accuracy (not strict domination) and its bands under-cover at extreme tau.
   crates/gam-models/src/fit_orchestration/materialize/family.rs (name
   resolver, default link), crates/gam-solve/src/pirls/{working_model_trait.rs,
   log_link_working_state.rs, deviance.rs, dispersion.rs, curvature.rs},
-  crates/gam-solve/src/gpu_kernels/pirls_row.rs (or explicit CPU-only
-  routing), crates/gam-models/src/family_runtime.rs,
+  crates/gam-models/src/family_runtime.rs,
   crates/gam-models/src/inference/model.rs (persistence),
   crates/gam-predict/src/{lib.rs, generative.rs},
   crates/gam-inference/src/hmc_io.rs, crates/gam-cli/src/main/{cli_args.rs,
@@ -188,8 +187,7 @@ accuracy (not strict domination) and its bands under-cover at extreme tau.
   (parse_linkname ~L3472), crates/gam-models/src/fit_orchestration/materialize/family.rs,
   crates/gam-solve/src/pirls/{working_model_trait.rs, glm_update.rs,
   family_state.rs, deviance.rs, curvature.rs}, crates/gam-math/src/jet_tower.rs
-  (new row programs), crates/gam-solve/src/gpu_kernels/pirls_row.rs (route
-  non-canonical cells to CPU explicitly), crates/gam-predict/src/lib.rs,
+  (new row programs), crates/gam-predict/src/lib.rs,
   crates/gam-inference/src/hmc_io.rs, docs/families-and-links.md.
 - size: L.
 
