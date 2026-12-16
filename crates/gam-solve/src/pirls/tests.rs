@@ -2573,8 +2573,8 @@ mod tests {
                     .eta_score
             };
             // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
-            // rounding over `h`.
-            let h = 0.01;
+            // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
+            let h = 0.001;
             let slope = (8.0 * (score(eta + h) - score(eta - h))
                 - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
                 / (12.0 * h);
