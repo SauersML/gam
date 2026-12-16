@@ -248,8 +248,8 @@ class Model:
             Posterior covariance source for the interval (CLI<->Python parity
             with ``gam predict --covariance-mode``). ``"conditional"`` uses the
             conditional posterior ``H^{-1}`` only; ``"smoothing"`` requires the
-            first-order smoothing-corrected covariance
-            ``H^{-1} + J Var(rho_hat) J^T`` and errors if it cannot be formed.
+            covariance that also holds the uncertainty of the smoothing
+            parameters, and errors if it cannot be formed.
             ``None`` (the default) uses the covariance the fit *publishes* —
             the one ``summary()`` prices its standard errors from: the
             smoothing-corrected matrix whenever the fit carries it, otherwise

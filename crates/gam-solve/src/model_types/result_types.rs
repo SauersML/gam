@@ -2451,9 +2451,10 @@ pub enum InferenceCovarianceMode {
     /// Use conditional posterior covariance only:
     ///   Var(beta | lambda_hat) ~= H_{rho_hat}^{-1}.
     Conditional,
-    /// Require first-order smoothing-corrected covariance:
-    ///   Var(beta) ~= H_{rho_hat}^{-1} + J Var(rho_hat) J^T.
-    /// Absence is an error; this mode never substitutes conditional covariance.
+    /// Require the covariance that also holds the uncertainty of the smoothing parameters:
+    ///   Var(beta) ~= H_{rho_hat}^{-1} + C,
+    /// with `C` from [`SmoothingCorrectionMethod`]. Absence is an error; this mode never
+    /// substitutes conditional covariance.
     SmoothingCorrected,
 }
 
