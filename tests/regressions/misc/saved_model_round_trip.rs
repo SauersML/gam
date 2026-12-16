@@ -23,6 +23,7 @@ use gam::solver::residual_cascade::fit_residual_cascade;
 use gam::test_support::synthetic::SplitMixNormalRng;
 use gam::{FitConfig, encode_recordswith_inferred_schema};
 use ndarray::Array1;
+use std::f64::consts::TAU;
 
 const N: usize = 160;
 
@@ -226,25 +227,48 @@ fn survival_marginal_slope() {
     round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
 }
 
-#[test]
-fn latent_survival() {
-    for likelihood in ["latent", "latent-binary"] {
-        let config = FitConfig {
-            baseline_target: "weibull".to_string(),
-            frailty: FrailtySpec::HazardMultiplier {
-                scale: FrailtyScale::Fixed { sigma: 0.5 },
-                loading: HazardLoading::Full,
-            },
-            ..survival(likelihood)
-        };
-        round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
-    }
+/// The fit's cost grows with the time basis, and what is saved does not depend on its size.
+fn latent_round_trips(likelihood: &str) {
+    let config = FitConfig {
+        baseline_target: "weibull".to_string(),
+        time_degree: 2,
+        time_num_internal_knots: 1,
+        frailty: FrailtySpec::HazardMultiplier {
+            scale: FrailtyScale::Fixed { sigma: 0.5 },
+            loading: HazardLoading::Full,
+        },
+        ..survival(likelihood)
+    };
+    round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
 }
 
-/// A formula reaches this estimator only past the size a dense design fits in.
+#[test]
+fn latent_survival() {
+    latent_round_trips("latent");
+}
+
+#[test]
+fn latent_binary() {
+    latent_round_trips("latent-binary");
+}
+
+/// A formula reaches this estimator only past the size a dense design fits in. It refines a
+/// surface until another level gains nothing, which takes more points than the shared table has.
 #[test]
 fn residual_cascade() {
-    let data = table();
+    let mut rng = SplitMixNormalRng::new(0x5A7E_CA5C);
+    let rows = (0..800)
+        .map(|i| {
+            // The additive recurrence that spreads points evenly over the unit square.
+            let [x, z] = [0.754_877_666_2, 0.569_840_291_0].map(|step| (0.5 + step * i as f64).fract());
+            let surface = (TAU * x).sin() * (TAU * z).sin();
+            let y = surface + 0.1 * rng.standard_normal();
+            let w = if i % 7 == 0 { 0.5 } else { 1.0 };
+            StringRecord::from([x, z, w, y].map(|value: f64| value.to_string()).to_vec())
+        })
+        .collect();
+    let headers = ["x", "z", "w", "y"].map(str::to_string).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode the surface");
     let columns = data.column_map();
     let [x, z, w, y] =
         ["x", "z", "w", "y"].map(|name| data.values.column(columns[name]).to_vec());
