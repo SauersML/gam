@@ -928,17 +928,15 @@ pub enum EstimationError {
     /// The plan runner declines such an optimum and continues the search from the state
     /// that beats it (#2596, #2627): a certificate says a point is stationary, not that it
     /// is the best point the search measured. When no plan attempt and no continuation of
-    /// the terminal certificate certifies, no fit is published. A multistart declines its
-    /// lowest certified optimum the same way when another start ended uncertified below
-    /// it. The declined optimum is not
+    /// the terminal certificate certifies, no fit is published. The declined optimum is not
     /// the best point measured and the better checkpoint is not stationary, so this refusal
     /// carries both.
     #[error(
         "Outer smoothing-parameter optimization declined a certified optimum that an \
          evaluated state beats, and certified nothing in its place ({context}): {kind}. The \
          declined optimum has objective {plateau_value:.6e} at rho {plateau_rho:?}; a state \
-         {gap:.3e} below it, beyond the dominance band {band:.3e}, was evaluated too, and \
-         the search from there {continuation}. The best checkpoint has objective \
+         {gap:.3e} below it, beyond the dominance band {band:.3e}, resumed the \
+         search, and that continuation {continuation}. The best checkpoint has objective \
          {incumbent_value:.6e} and projected gradient norm {}; resume by seeding the outer \
          search at rho_checkpoint = {incumbent_rho:?}. Its terminal certificate refused: \
          {terminal_refusal}",
