@@ -1586,19 +1586,6 @@ pub fn inverse_link_pdffourth_derivative_for_inverse_link(
     inverse_link_derivatives::<5>(link, eta).map(|derivatives| derivatives[4])
 }
 
-/// Sixth derivative of the inverse-link CDF (= fifth derivative of the PDF).
-///
-/// Extends [`inverse_link_pdffourth_derivative_for_inverse_link`] by one order.
-/// It is the top order of the Bernoulli log-probability jet the Firth
-/// observed-information tower differentiates, so the TK outer ρ-Hessian's
-/// `d⁴W/dη⁴` term is analytic for every Firth link.
-pub fn inverse_link_pdffifth_derivative_for_inverse_link(
-    link: &InverseLink,
-    eta: f64,
-) -> Result<f64, EstimationError> {
-    inverse_link_derivatives::<6>(link, eta).map(|derivatives| derivatives[5])
-}
-
 /// θ-partials of the inverse-link density's third derivative `f‴ = ∂⁴μ/∂η⁴`,
 /// the quantity [`inverse_link_pdfthird_derivative_for_inverse_link`] returns,
 /// one per free shape parameter in [`LinkParamPartials`] order: `(ε, log δ)` for
@@ -4019,8 +4006,7 @@ mod tests {
                     inverse_link_pdffourth_derivative_for_inverse_link(link, x).expect("mu^(5)")
                 };
                 let fd = (fifth(eta + h) - fifth(eta - h)) / (2.0 * h);
-                let sixth = inverse_link_pdffifth_derivative_for_inverse_link(link, eta)
-                    .expect("mu^(6)");
+                let sixth = inverse_link_derivatives::<6>(link, eta).expect("mu^(6)")[5];
                 if !((sixth - fd).abs() <= 1e-6 * (1.0 + sixth.abs())) {
                     failures.push(format!("{link:?} eta={eta}: analytic {sixth:e}, fd {fd:e}"));
                 }
