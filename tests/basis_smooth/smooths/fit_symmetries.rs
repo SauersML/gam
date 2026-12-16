@@ -329,6 +329,23 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
     assert_same("y + 1e4", &base, &fit(1.0, 1e4), [1e-6, 1e-4]);
 }
 
+/// The exact search for a quintic spline refused half of such samples, and took them again after
+/// a constant was added.
+#[test]
+fn an_exact_quintic_fit_moves_with_its_response() {
+    for seed in 0..3 {
+        let [x, y] = noisy_curve(100, seed, 0.2, |x| (TAU * x).sin());
+        let fit = |level: f64| {
+            let terms = "s(x, degree=5, penalty_order=3, double_penalty=false)";
+            let Curve { values, fit } =
+                curve(terms, &[x.clone()], &each(&y, |y| level + y), &[grid(60)]);
+            assert!(fit.is_none(), "this was not the exact solver");
+            Curve { values: each(&values, |value| value - level), fit }
+        };
+        assert_same(&format!("sample {seed}"), &fit(0.0), &fit(1000.0), [1e-3, 0.0]);
+    }
+}
+
 /// The conditions for a minimum under a constraint have the units of the response. They were
 /// once compared with a fixed number, and a large response was refused.
 #[test]
