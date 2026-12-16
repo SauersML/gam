@@ -3443,6 +3443,49 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
     assert!(survival_mean(65, elapsed[0]) < (-1.0_f64).exp() && survival_mean(65, elapsed[1]) > (-4.0_f64).exp());
 }
 
+/// Constant rates against their exact posterior, with one mark nobody had.
+///
+/// The exact model gives every rate the prior `Exponential(c)` at the strength
+/// `c` that maximises the evidence. All marks share the exposure `E` here, so
+/// `c = DE/Y` for `D` marks with `Y` events between them, and a rate with `y`
+/// events is Gamma(`y + 1`, `E + c`) afterwards. The mark without events has no
+/// finite likelihood estimate: Jeffreys' prior fits it at half an event. The two
+/// priors differ by half an event, so the means have to agree within half a
+/// posterior standard deviation.
+#[test]
+fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
+    install_diagnostic_logger();
+    let mut cohort = competing_risks_cohort(66);
+    for subject in &mut cohort.subjects {
+        subject.events.retain(|event| event.mark != 2);
+    }
+    let exposure: f64 = cohort.subjects.iter().map(|subject| subject.exit - subject.entry).sum();
+    let events = |mark: usize| {
+        cohort.subjects.iter().flat_map(|subject| &subject.events).filter(|event| event.mark == mark).count() as f64
+    };
+    let counts = [events(0), events(1), events(2)];
+    let strength = 3.0 * exposure / counts.iter().sum::<f64>();
+    let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
+    assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
+    let expected = [counts[0], counts[1], 0.5];
+    for d in 0..3 {
+        let fitted = fit.mark_coefficients(d)[0].exp() * exposure;
+        assert!((fitted / expected[d] - 1.0).abs() < 1e-3, "mark {d}: fitted at {fitted} events for {}", expected[d]);
+    }
+    let predictor = predictor_of(&fit, &cohort);
+    let rates = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
+    for d in 0..3 {
+        let (shape, rate) = (counts[d] + 1.0, exposure + strength);
+        let (mean, sd) = (shape / rate, shape.sqrt() / rate);
+        emit(&format!("[exact rates] mark {d}, {} events: {:.4}/E, exact {:.4} ± {:.4}", counts[d], rates[[0, d]] * exposure, mean * exposure, sd * exposure));
+        assert!((rates[[0, d]] - mean).abs() < 0.5 * sd, "mark {d}: mean rate {} for {mean} ± {sd}", rates[[0, d]]);
+    }
+    let f = constant_hazard_population(&predictor, &[1.0]);
+    let (count, sd) = (f.expected_counts[[0, 2]], f.expected_count_sds[[0, 2]]);
+    assert!(count > 0.0 && count < rates[[0, 2]], "the unseen mark is expected {count} times");
+    assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
+}
+
 /// A rare mark's forecast has the mean of the rate's own posterior, which is
 /// not Gaussian on the log scale.
 ///
