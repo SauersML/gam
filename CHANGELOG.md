@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A low-rank Duchon smooth keeps all of its leading functions when its centres form a grid.**
+  `duchon(x1, x2, rank=6)` on a 6 x 6 grid of centres kept 94% of the linear trend in one variable
+  and 6% of it in the other. On a grid the kernel has repeated eigenvalues, and the search for them
+  started from one vector, which finds one function of each repeated pair.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
