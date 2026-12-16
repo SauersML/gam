@@ -173,8 +173,7 @@ row <- function(name, seed, arm, eta = NA, mu = NA, sec = NA, error = "") data.f
   error = substr(gsub("[\t\r\n]+", " ", error), 1, 900))
 
 fit_gam <- function(name, seed, arm, bin, formula, family, dir, eta, mu) {
-  model <- file.path(dir, "m.gam"); pred <- file.path(dir, "p.csv"); log <- file.path(dir, "log")
-  unlink(c(model, pred))
+  model <- file.path(dir, paste0(arm, ".gam")); pred <- file.path(dir, paste0(arm, ".csv")); log <- file.path(dir, "log")
   t0 <- proc.time()[["elapsed"]]
   rc <- system2("timeout", c("300", shQuote(bin), "fit", file.path(dir, "train.csv"), shQuote(formula),
                              "--family", shQuote(family), "--out", model), stdout = log, stderr = log)
@@ -209,7 +208,7 @@ one_draw <- function(job) {
   train <- s$covariates(s$n); test <- s$covariates(s$test)
   train$y <- family$draw(truth(train), noise)
   eta <- truth(test); mu <- family$inv(eta)
-  dir <- tempfile("draw"); dir.create(dir); on.exit(unlink(dir, recursive = TRUE))
+  dir <- tempfile("draw"); dir.create(dir)
   write.csv(train, file.path(dir, "train.csv"), row.names = FALSE, quote = FALSE)
   write.csv(test, file.path(dir, "test.csv"), row.names = FALSE, quote = FALSE)
   ours <- fit_gam(job$name, job$seed, "gam", gam_bin, s$gam, family$gam, dir, eta, mu)
