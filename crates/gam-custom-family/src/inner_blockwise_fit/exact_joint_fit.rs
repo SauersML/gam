@@ -398,6 +398,18 @@ mod descending_ray_reading_4592_tests {
         }
     }
 
+    /// Two readings of one convex solve, sixteen cycles apart. The trust radius cut half of the
+    /// steps between them, and the residual hardly moved. By the residual the solve would need
+    /// 1,188 more cycles, by the decrement 60. A decrement that stands still is no progress,
+    /// whatever the residual does: so it is on `−log β`, which has no mode.
+    #[test]
+    fn a_falling_decrement_is_progress_while_the_residual_stands_still_4592() {
+        let now = [1.703e3, 1.142, 5.552];
+        let targets = [1.704e-3, 1.947e-6, 6.447e-5];
+        assert!(!contracts_too_slowly(&[2.051e3, 40.68, 17.35], &now, &targets, 1150));
+        assert!(contracts_too_slowly(&[2.051e9, now[1], now[2]], &now, &targets, 1150));
+    }
+
     /// Newton on `n·h + ½S·exp(−2h)`, the log scale of `n` residuals, from far
     /// below the scale: the gradient falls by `e²` per cycle for longer than a
     /// window before the root is near. That is progress, a flat gradient is not.
@@ -494,6 +506,21 @@ fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
     excess(reading[0], targets[0]).max(decrements.sqrt())
 }
 
+/// How far the solve was from `targets` at `oldest` and is at `reading`, each at least one.
+///
+/// The decrements estimate what the objective still has to lose, so they measure the way until
+/// they are within target, and the residual measures the rest. Far from a mode the residual can
+/// stand still while the decrement falls fortyfold (#4592).
+fn remaining_distances(oldest: &[f64; 3], reading: &[f64; 3], targets: &[f64; 3]) -> (f64, f64) {
+    let decrement = |at: &[f64; 3]| excess(at[1], targets[1]).max(excess(at[2], targets[2])).sqrt();
+    let now = decrement(reading);
+    if now > 1.0 {
+        (decrement(oldest), now)
+    } else {
+        (excess(oldest[0], targets[0]), excess(reading[0], targets[0]))
+    }
+}
+
 /// Whether a solve that read `oldest` one window ago cannot meet `targets` in the
 /// cycles left at the rate it held since. The targets scale with the gradient and the
 /// objective, so both ends are measured against the current ones: against its own, an
@@ -504,8 +531,7 @@ fn contracts_too_slowly(
     targets: &[f64; 3],
     remaining_cycles: usize,
 ) -> bool {
-    let now = certificate_distance(reading, targets);
-    let then = certificate_distance(oldest, targets);
+    let (then, now) = remaining_distances(oldest, reading, targets);
     if !now.is_finite() || now <= 1.0 {
         return false;
     }
@@ -1092,9 +1118,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     step.decrease,
                     inner_tol * (1.0 + objective.abs()),
                 );
-                let distance = certificate_distance(&reading, &targets);
-                let rate = (distance / certificate_distance(oldest, &targets))
-                    .powf(1.0 / RATE_WINDOW as f64);
+                let (then, distance) = remaining_distances(oldest, &reading, &targets);
+                let rate = (distance / then).powf(1.0 / RATE_WINDOW as f64);
                 reason = stalled_reason(ray, rate, distance, nullity, cycle, residual, residual_tol);
                 break;
             }
