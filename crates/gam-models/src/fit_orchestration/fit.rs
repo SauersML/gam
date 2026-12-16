@@ -1970,13 +1970,12 @@ fn survival_edf_from_dense_hessian(
 /// time blocks' outer lower bound was then floored at the seed `ρ` under left
 /// truncation, a hand box that let the selector only hold or over-smooth.
 ///
-/// That box guarded a criterion that no longer exists. The criterion prices the
-/// posterior on the monotonicity cone, where the multiplier of a binding bound
-/// holds the direction the entry term curves the wrong way, and it refuses a
-/// saddle (a `TrialPointRefused` the outer engine retreats from) instead of
-/// converting it into a positive-subspace pseudo-objective. The inner loop no
-/// longer returns a saddle step on an indefinite curvature
-/// (`newton_solve::descent_curvature`). So the ρ domain is
+/// That box guarded a criterion that no longer exists: an indefinite observed
+/// `H` at a trial ρ is not a Laplace mode and is REFUSED by
+/// `unified_lamlobjective_and_rhogradient` (a `TrialPointRefused` the outer
+/// engine retreats from), never converted into a positive-subspace
+/// pseudo-objective; and the inner loop no longer returns a saddle step on an
+/// indefinite curvature (`newton_solve::descent_curvature`). So the ρ domain is
 /// the outer engine's own for every block, left-truncated or not; the
 /// heterogeneous-entry cohort of #2814 selects `ρ̂ = 10.5` for its time block
 /// through this window with the same certificate as before.
@@ -2020,7 +2019,7 @@ struct SurvivalSmoothingSelection {
 /// where the intercept carries the level of the cumulative hazard and the time
 /// block collapses. On the #2814 cohort it converges along that branch to a
 /// mode with three binding faces and an indefinite Hessian, 3.46 nats above
-/// the interior mode at the same ρ.
+/// the interior mode at the same ρ, and the LAML refuses it.
 ///
 /// So under delayed entry the seed ρ is solved from both structural starts,
 /// the cold one and the exponential baseline. A solve that fails or does not
@@ -2371,7 +2370,7 @@ fn optimize_survival_transformation_smoothing(
             OuterEvalOrder::ValueAndGradient => gam_problem::EvalMode::ValueAndGradient,
             OuterEvalOrder::ValueGradientHessian => gam_problem::EvalMode::ValueGradientHessian,
         };
-        let (cost, grad_full, hessian) = candidate
+        let (cost, grad_full, hessian, _resolution) = candidate
             .unified_lamlobjective_and_rhogradient(&beta, &state, rho_smooth, mode)
             // Adding context must not change the verdict. Re-rendering the
             // source into `InvalidInput` overwrote the producer's "this trial
@@ -4326,7 +4325,7 @@ pub(crate) fn fit_survival_transformation_model(
     // likelihood. A fit with no smoothing coordinate has the same criterion. A
     // stationary point where it has no value is a saddle, or leaves a coefficient
     // direction unidentified, and is not a fit.
-    let (reml_score, _, _) = model
+    let (reml_score, _, _, _) = model
         .unified_lamlobjective_and_rhogradient(
             &beta,
             &state,

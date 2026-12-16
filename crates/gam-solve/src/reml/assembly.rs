@@ -332,10 +332,7 @@ impl<'dp> InnerAssembly<'dp> {
                 "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
                  definite operator: {error} (gam#2765)"
             ))
-        })?
-        // A large smoothing strength grades `Λ` by orders of magnitude, where the
-        // eigensolver moves the log-determinant by more than the LLT does (#1561).
-        .with_cholesky_logdet(&lambda);
+        })?;
         let installed: Arc<dyn HessianFactorization> = Arc::new(lambda_op);
         let displaced = std::mem::replace(&mut self.hessian_op, installed);
         if self.mode_response_op.is_none() {

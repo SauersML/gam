@@ -3176,31 +3176,22 @@ impl WorkingModelSurvival {
     ///
     /// Evaluate the survival outer objective and gradient via the unified REML/LAML
     /// evaluator, using the canonical assembly module.
-    /// Returns `(cost, ∂cost/∂ρ, ∂²cost/∂ρ²)`. The ρ-Hessian is the evaluator's
-    /// analytic one when `mode` requests it, assembled from the provider's
-    /// second-order drift (#2912).
-    ///
-    /// A model with monotonicity rows `Aβ ≥ b` has its posterior on that cone, so
-    /// its criterion is the Laplace log-normalizer of the cone's integral,
-    /// `L = ½ln|M| + C` (#2765), as on the standard and custom-family routes. A
-    /// time coefficient on its bound with a multiplier `μ` contributes the
-    /// integral of `exp(−μt − σt²/2)` over `t ≥ 0`, which continues smoothly to a
-    /// curvature `σ ≤ 0` that is small against `μ²`. The full-space `½ln|M|`
-    /// prices a Gaussian over both sides of the bound instead, jumps when a bound
-    /// starts to bind, and does not exist at `σ ≤ 0`. A mode whose multiplier is
-    /// too small to hold a negative curvature has no Laplace value in either form
-    /// and is refused.
+    /// Returns `(cost, ∂cost/∂ρ, ∂²cost/∂ρ², resolution)`, where the resolution
+    /// is the criterion's round-off band — machine precision times the sum of
+    /// the magnitudes of its four additive terms (#2812). The ρ-Hessian is the
+    /// evaluator's analytic one when `mode` requests it, assembled from the
+    /// provider's second-order drift (#2912).
     pub(crate) fn unified_lamlobjective_and_rhogradient(
         &self,
         beta: &Array1<f64>,
         state: &WorkingState,
         rho: &Array1<f64>,
         mode: gam_problem::EvalMode,
-    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue, f64), EstimationError> {
         use gam_problem::PseudoLogdetMode;
         use gam_solve::estimate::reml::assembly::InnerAssembly;
         use gam_solve::estimate::reml::reml_outer_engine::{
-            ConeGradientMotion, ConeNormalizerInput, DenseSpectralOperator, DispersionHandling,
+            DenseSpectralOperator, DispersionHandling, HessianFactorization,
         };
         use gam_solve::estimate::reml::reparameterized_inner::{
             RawInnerReparamContext, assemble_reparameterized_inner,
@@ -3355,7 +3346,16 @@ impl WorkingModelSurvival {
         // normalizer and the Wood reparameterization below.
         let lambdas: Vec<f64> = rho.iter().map(|&r| r.exp()).collect();
 
+        // --- Raw penalized Hessian + its LAML logdet mode -------------------
+        // Survival LAML is a Laplace approximation at the fitted inner mode.
+        // Its observed penalized Hessian must therefore be positive definite on
+        // the fitted coefficient space. Delayed entry can make trial Hessians
+        // indefinite; such a trial is not a Laplace mode and is refused instead
+        // of being converted into a positive-subspace pseudo-objective. The
+        // exact positive spectrum is also the full IFT system for beta_rho, so
+        // value, trace, and mode response now use one Hessian (#2491).
         let h_dense = state.hessian.to_dense();
+        let hessian_logdet_mode = PseudoLogdetMode::PositiveDefinite;
 
         // --- Raw per-block penalties, embedded p×p, in ρ order --------------
         // Feeds the joint pseudo-logdet `log|Σ_k λ_k S_k|₊` (frame-invariant,
@@ -3480,28 +3480,29 @@ impl WorkingModelSurvival {
             None => None,
         };
 
-        // The penalized Hessian `M` on the transformed frame. Orthogonal similarity
-        // preserves its exact spectrum.
+        // Hessian operator on the transformed H′. Orthogonal similarity
+        // preserves strict positive definiteness and the exact spectrum.
+        // An indefinite inner Hessian here is a property of THIS rho, not of the
+        // problem: `H_pen = H + S(lambda)`, so a neighbouring lambda adds PSD
+        // curvature on a penalized offending direction and the same design
+        // evaluates fine. `InvalidInput` is classified FATAL by `is_trial_point_infeasible`,
+        // so raising it aborted the entire fit at the first indefinite trial
+        // instead of letting the outer lambda-search mark the point infeasible
+        // and step away -- on a 6-row delayed-entry design that is the whole
+        // difference between a fit and
         //
-        // With a binding face, `M` is only the system the mode response is read
-        // from, restricted to the face's tangent, and the cone term below decides
-        // whether the mode is a strict minimum on the cone. `M` may then be
-        // indefinite along the face's normals. Without one, `M` is the curvature
-        // of an interior mode in every direction. A mode with an indefinite `M`
-        // is a saddle and has no Laplace approximation, so it is refused rather
-        // than turned into a positive-subspace pseudo-objective (#2491).
+        //   positive-definite Hessian required for Laplace evaluation:
+        //   eigenvalue 0 is -1.034960e-2
         //
-        // The refusal is of THIS rho: a neighbouring lambda adds curvature on a
-        // penalized direction, and the search can step away. `InvalidInput` would
-        // be fatal to the whole fit (#2531).
-        let hop = if active_constraints.is_some() {
-            DenseSpectralOperator::from_symmetric(&reparam_inner.hessian_transformed)
-        } else {
-            DenseSpectralOperator::from_symmetric_with_mode(
-                &reparam_inner.hessian_transformed,
-                PseudoLogdetMode::PositiveDefinite,
-            )
-        }
+        // The sibling refusal 130 lines above already draws this distinction for
+        // exactly the same reason (#2531); this call site was left behind. The
+        // positive-definiteness REQUIREMENT is unchanged -- a saddle is still not
+        // a Laplace mode and is still refused. Only the blast radius of the
+        // refusal is corrected.
+        let hop = DenseSpectralOperator::from_symmetric_with_mode(
+            &reparam_inner.hessian_transformed,
+            hessian_logdet_mode,
+        )
         .map_err(|reason| EstimationError::TrialPointRefused {
             reason: format!(
                 "survival LAML requires a positive-definite inner Hessian at this rho: {reason}"
@@ -3511,21 +3512,7 @@ impl WorkingModelSurvival {
         // eigensolver's normwise error then moves `log|H'|` by up to 1e-7 at a
         // fixed mode, which the LLT's componentwise error does not (#1561).
         .with_cholesky_logdet(&reparam_inner.hessian_transformed);
-        // The whole constraint system enters, not the binding rows: a row the mode
-        // is close to truncates the posterior too, and a term that named an active
-        // set would jump where that set changes.
-        let cone_normalizer = monotonicity_constraints.as_ref().map(|constraints| {
-            std::sync::Arc::new(ConeNormalizerInput {
-                rows: constraints.a.dot(&reparam_inner.qs),
-                bounds: constraints.b.clone(),
-                gradient: reparam_inner.qs.t().dot(&state.gradient),
-                // The evaluator reads the motion off the binding face it resolves
-                // from `active_constraints`.
-                gradient_motion: ConeGradientMotion::Stationary,
-                constraint_motion: None,
-                profiled_scale: None,
-            })
-        });
+        let logdet_forward_error = hop.logdet_forward_error();
 
         // Penalty coordinates: the per-block TRANSFORMED roots (Q_s frame), the
         // single source of truth for penalty roots there. One coordinate per ρ
@@ -3546,7 +3533,7 @@ impl WorkingModelSurvival {
         let penalty_quadratic = state.penalty_term;
 
         let mut result = InnerAssembly {
-            cone_normalizer,
+            cone_normalizer: None,
             log_likelihood: state.log_likelihood,
             penalty_quadratic,
             beta: reparam_inner.beta_transformed,
@@ -3603,8 +3590,18 @@ impl WorkingModelSurvival {
         let gradient = result
             .gradient_for_mode(mode, rho.len())
             .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-        Ok((result.cost, gradient, result.hessian))
+        // The value's resolution: the rounding of the summed components, plus
+        // the forward error of the `½·log|H'|` term the operator certifies.
+        let resolution = f64::EPSILON
+            * (1.0
+                + result.criterion_components.fixed_beta.abs()
+                + result.criterion_components.logdet_h.abs()
+                + result.criterion_components.logdet_s.abs()
+                + result.criterion_components.kkt.abs())
+            + 0.5 * logdet_forward_error.unwrap_or(f64::INFINITY);
+        Ok((result.cost, gradient, result.hessian, resolution))
     }
+
 }
 
 /// Derivative provider that adapts survival third-derivative Hessian corrections
@@ -5402,7 +5399,7 @@ mod tests {
                 .expect("survival LAML")
         };
         let rho = array![0.3_f64, -0.4];
-        let (_, _, hessian) = laml(&rho, gam_problem::EvalMode::ValueGradientHessian);
+        let (_, _, hessian, _) = laml(&rho, gam_problem::EvalMode::ValueGradientHessian);
         let hessian = hessian
             .materialize_dense()
             .expect("rho-Hessian materializes")
@@ -5417,8 +5414,8 @@ mod tests {
             let mut minus = rho.clone();
             plus[j] += h;
             minus[j] -= h;
-            let (_, gradient_plus, _) = laml(&plus, gam_problem::EvalMode::ValueAndGradient);
-            let (_, gradient_minus, _) = laml(&minus, gam_problem::EvalMode::ValueAndGradient);
+            let (_, gradient_plus, _, _) = laml(&plus, gam_problem::EvalMode::ValueAndGradient);
+            let (_, gradient_minus, _, _) = laml(&minus, gam_problem::EvalMode::ValueAndGradient);
             let fd = (gradient_plus - gradient_minus) / (2.0 * h);
             for k in 0..rho.len() {
                 assert!(
@@ -5426,131 +5423,6 @@ mod tests {
                     "∂²LAML/∂ρ[{k}]∂ρ[{j}]: analytic={:.9e} fd={:.9e}",
                     hessian[[k, j]],
                     fd[k]
-                );
-            }
-        }
-    }
-
-    /// Three delayed-entry events with a mode at `ρ = 0` that has its second time
-    /// coefficient on its bound and an indefinite Hessian. The mode is a strict
-    /// minimum on the cone and a saddle off it. Its multiplier is `μ = 0.81` and
-    /// the curvature along the bound's normal is `σ = −0.13`, so `μ²` is five times
-    /// `|σ|` and the boundary term is defined. The criterion has a value there, and
-    /// its analytic ρ-gradient and ρ-Hessian are the derivatives of that value and of
-    /// that gradient (#4589, #2765).
-    #[test]
-    fn survival_laml_differentiates_at_a_bound_with_an_indefinite_hessian_4589() {
-        use gam_linalg::faer_ndarray::FaerCholesky;
-        let age_entry = array![2.8_f64, 3.2, 1.3];
-        let age_exit = array![3.2_f64, 5.4, 1.5];
-        let covariate = array![-1.4_f64, -0.4, -0.1];
-        let row = |t: f64, x: f64| array![(t / (1.0 + t)).ln(), t.ln_1p(), 1.0, x];
-        let mut x_entry = Array2::<f64>::zeros((3, 4));
-        let mut x_exit = Array2::<f64>::zeros((3, 4));
-        let mut x_derivative = Array2::<f64>::zeros((3, 4));
-        for i in 0..3 {
-            x_entry.row_mut(i).assign(&row(age_entry[i], covariate[i]));
-            x_exit.row_mut(i).assign(&row(age_exit[i], covariate[i]));
-            x_derivative[[i, 0]] = 1.0 / (age_exit[i] * (1.0 + age_exit[i]));
-            x_derivative[[i, 1]] = 1.0 / (1.0 + age_exit[i]);
-        }
-        let o_entry = age_entry.mapv(|t| 0.1 * t.ln());
-        let o_exit = age_exit.mapv(|t| 0.1 * t.ln());
-        let o_deriv = age_exit.mapv(|t| 0.1 / t);
-        let ridge = |range: std::ops::Range<usize>| PenaltyBlock {
-            matrix: Array2::eye(range.len()),
-            lambda: 1.0,
-            range,
-            nullspace_dim: 0,
-        };
-        let mut model = survival_model_with_offsets(
-            survival_inputs(
-                &age_entry,
-                &age_exit,
-                &array![1u8, 1, 1],
-                &Array1::<u8>::zeros(3),
-                &Array1::<f64>::ones(3),
-                &x_entry,
-                &x_exit,
-                &x_derivative,
-            ),
-            Some(SurvivalBaselineOffsets {
-                eta_entry: o_entry.view(),
-                eta_exit: o_exit.view(),
-                derivative_exit: o_deriv.view(),
-            }),
-            PenaltyBlocks::new(vec![ridge(0..2), ridge(3..4)]),
-            SurvivalMonotonicityPenalty { tolerance: 0.0 },
-            SurvivalSpec::Net,
-        )
-        .expect("model build");
-        model
-            .set_structural_monotonicity(true, 2)
-            .expect("structural monotonicity");
-        let options = gam_solve::pirls::WorkingModelPirlsOptions {
-            max_iterations: 400,
-            convergence_tolerance: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
-            max_step_halving: 40,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: Some(array![0.0, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY]),
-            linear_constraints: None,
-            initial_lm_lambda: None,
-        };
-        let laml = |rho: &Array1<f64>, mode: gam_problem::EvalMode| {
-            let mut candidate = model.clone();
-            candidate
-                .set_penalty_lambdas(&[rho[0].exp(), rho[1].exp()])
-                .expect("penalty lambdas");
-            let summary = gam_solve::pirls::runworking_model_pirls(
-                &mut candidate,
-                gam_problem::Coefficients::new(array![0.16, 0.01, 3.1, -0.24]),
-                &options,
-                None,
-            )
-            .expect("inner solve");
-            assert!(summary.status.is_converged(), "inner solve at rho={rho:?}");
-            let beta = summary.beta.as_ref().to_owned();
-            let state = candidate.update_state(&beta).expect("state");
-            assert_eq!(beta[1], 0.0, "the second time coefficient is on its bound");
-            assert!(state.gradient[1] > 0.5, "and the bound carries a multiplier");
-            assert!(
-                state.hessian.to_dense().cholesky(faer::Side::Lower).is_err(),
-                "the fixture must have an indefinite Hessian at its mode"
-            );
-            let (cost, gradient, hessian) = candidate
-                .unified_lamlobjective_and_rhogradient(&beta, &state, rho, mode)
-                .expect("the criterion has a value at a strict minimum on the cone");
-            assert!(cost.is_finite());
-            (cost, gradient, hessian)
-        };
-        let rho = array![0.0_f64, 0.0];
-        let (_, gradient, hessian) = laml(&rho, gam_problem::EvalMode::ValueGradientHessian);
-        let hessian = hessian
-            .materialize_dense()
-            .expect("rho-Hessian materializes")
-            .expect("the rho-Hessian was requested");
-        let h = 1e-3;
-        for j in 0..rho.len() {
-            let at = |shift: f64| {
-                let mut moved = rho.clone();
-                moved[j] += shift;
-                laml(&moved, gam_problem::EvalMode::ValueAndGradient)
-            };
-            let (cost_plus, gradient_plus, _) = at(h);
-            let (cost_minus, gradient_minus, _) = at(-h);
-            let slope = (cost_plus - cost_minus) / (2.0 * h);
-            assert!(
-                (slope - gradient[j]).abs() <= 1e-5 * (1.0 + gradient[j].abs()),
-                "gradient {j}: analytic {:.9e}, central difference {slope:.9e}",
-                gradient[j]
-            );
-            let curvature = (gradient_plus - gradient_minus) / (2.0 * h);
-            for k in 0..rho.len() {
-                assert!(
-                    (curvature[k] - hessian[[k, j]]).abs() <= 1e-5 * (1.0 + hessian[[k, j]].abs()),
-                    "Hessian ({k}, {j}): analytic {:.9e}, central difference {:.9e}",
-                    hessian[[k, j]],
-                    curvature[k]
                 );
             }
         }
