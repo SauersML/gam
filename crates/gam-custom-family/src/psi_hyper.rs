@@ -276,7 +276,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     // The batched gradient contracts its traces through the family's smooth pseudo-logdet, so the
     // value beside it takes the same convention; the projected generalized determinant (#752)
     // belongs to the evaluator's own gradient.
-    let project_hessian_logdet = batched_gradient.is_none() && family.use_projected_penalty_logdet();
+    let project_hessian_logdet = batched_gradient.is_none();
     // Decided before the derivative order is looked at, so value screening and derivative
     // assembly price one criterion (gam#2930).
     let completion_priced = criterion_is_projected(
@@ -934,7 +934,6 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         mode.likelihood,
         drifts,
         &ranges,
-        family.use_projected_penalty_logdet(),
         options,
         gam_problem::RhoPrior::Flat,
         family.pseudo_logdet_mode(),

@@ -389,7 +389,6 @@ pub(crate) fn joint_outer_evaluate_efs(
     likelihood: LikelihoodCurvature,
     drifts: JointDerivProvider,
     ranges: &[(usize, usize)],
-    project_hessian_logdet: bool,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
@@ -399,11 +398,7 @@ pub(crate) fn joint_outer_evaluate_efs(
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
     let hessian_op = joint_operator(&precision, pseudo_logdet_mode)?;
-    let kernel = if criterion_is_projected(
-        inner,
-        project_hessian_logdet,
-        pseudo_logdet_mode,
-    ) {
+    let kernel = if criterion_is_projected(inner, true, pseudo_logdet_mode) {
         projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
     } else {
         None
@@ -526,7 +521,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
         mode.likelihood,
         drifts,
         &ranges,
-        family.use_projected_penalty_logdet(),
         options,
         rho_prior,
         family.pseudo_logdet_mode(),
