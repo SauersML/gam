@@ -3747,9 +3747,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                         rho,
                         state.mode_starts_for(rho),
                         &rho_prior,
-                        EvalMode::ValueAndGradient,
+                        if need_outer_hessian { EvalMode::ValueGradientHessian } else { EvalMode::ValueAndGradient },
                     )
-                    .map(|evaluation| (evaluation.objective, evaluation.gradient))
+                    .map(|evaluation| (evaluation.objective, evaluation.gradient, evaluation.outer_hessian))
                     .map_err(|refusal| EstimationError::CustomFamily(refusal.into_trial_point()))
                 });
                 let rho = match next {

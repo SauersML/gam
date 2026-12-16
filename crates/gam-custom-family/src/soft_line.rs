@@ -18,7 +18,8 @@
 //! another; they cancel in part, for counts in whole. So the one without the other would take an
 //! ordinary fit farther from its marginal likelihood than Laplace. To first order `e^{b f′}` moves
 //! the density back by `b`, which is the slope of `L` over the curvature of `f`. What `L` differs
-//! by between two solutions stays, and decides their shares.
+//! by between two solutions stays, and decides their shares. Not all of it does, as `b` is one
+//! number for both: in small models with an `L` that differed by 7, `T` was up to 0.6 off.
 //!
 //! # Derivatives
 //! Under the density `q` of `T`, with `U = f + L − b f′`, `T_i = E[U_i]` and
@@ -622,7 +623,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Surroundings<'_, F> {
 /// Where a search that ended as `found` goes on, along the line taken there; `None` where its end
 /// stands ([`gam_problem::SearchedLine::settles`]). A search refused on the Laplace criterion goes
 /// on from its best point: the hole it may have run into is not in the criterion along a line.
-/// `evaluate` gives value and gradient of the criterion, which is over `rows` rows, at a point.
+/// `evaluate` gives value, gradient and Hessian of the criterion, which is over `rows` rows, at a
+/// point.
+///
+/// What is left to the averaged criterion is measured with its own Hessian. The Laplace criterion's
+/// is no measure of it: in a hole its curvature is so large that nothing seems to be left. Without a
+/// Hessian the first end is never taken for the last.
 ///
 /// An end that stands is ranked by its average, so that all ends of a multistart are, whether a
 /// search went on or not. Two ends at one point can still differ by up to ln 2, where one line
@@ -632,7 +638,7 @@ pub fn next_search(
     line: &gam_problem::SearchedLine,
     found: &mut Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
     rows: usize,
-    evaluate: impl FnOnce(&Array1<f64>) -> Result<(f64, Array1<f64>), EstimationError>,
+    evaluate: impl FnOnce(&Array1<f64>) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError>,
 ) -> Result<Option<Array1<f64>>, EstimationError> {
     let end = match &*found {
         Ok(certified) => certified.rho().clone(),
@@ -653,9 +659,13 @@ pub fn next_search(
     });
     let left = match (found, evaluated) {
         (Ok(certified), evaluated) => {
-            let (value, gradient) = evaluated?;
+            let (value, gradient, hessian) = evaluated?;
             certified.compare_by(value, line.error());
-            certified.decrease_left(&gradient)
+            // An average has its Hessian as a matrix or not at all.
+            match hessian {
+                gam_problem::HessianValue::Dense(hessian) => certified.decrease_left(&gradient, &hessian),
+                _ => f64::INFINITY,
+            }
         }
         (Err(_), Ok(_)) => f64::INFINITY,
         // The refusal of the search says more than that of its best point.
@@ -668,7 +678,7 @@ pub fn next_search(
          (tolerance {tolerance:.3e}); {}",
         if stands { "the end stands" } else { "searching on from there" }
     );
-    if stands && left > tolerance {
+    if stands && left > tolerance && left.is_finite() {
         log::warn!(
             "the smoothing criterion could still fall by {left:.1e} at the selected point, more than \
              its resolution {tolerance:.1e}: it depends on the direction it is averaged along"

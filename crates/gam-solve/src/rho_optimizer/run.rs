@@ -1929,10 +1929,10 @@ impl CertifiedOuterResult {
         self.result.final_hessian.as_ref()
     }
 
-    /// The decrease `½gᵀ|H|⁻¹g` left here to a criterion with the gradient `gradient` and this
-    /// result's Hessian. A coordinate at a bound counts only where it would move inward. Infinite
-    /// without a Hessian.
-    pub fn decrease_left(&self, gradient: &Array1<f64>) -> f64 {
+    /// The decrease `½gᵀ|H|⁻¹g` left here to another criterion with this gradient and Hessian. A
+    /// coordinate at a bound counts only where it would move inward. Infinite where the Hessian has
+    /// no eigenvalues.
+    pub fn decrease_left(&self, gradient: &Array1<f64>, hessian: &Array2<f64>) -> f64 {
         use gam_linalg::faer_ndarray::FaerEigh;
         let railed = &self.criterion_certificate().railed_facts;
         let free: Vec<usize> = (0..gradient.len())
@@ -1950,9 +1950,8 @@ impl CertifiedOuterResult {
         if free.is_empty() {
             return 0.0;
         }
-        let Some(Ok((curvatures, directions))) = self.final_hessian().map(|hessian| {
-            hessian.select(ndarray::Axis(0), &free).select(ndarray::Axis(1), &free).eigh(faer::Side::Lower)
-        }) else {
+        let among_free = hessian.select(ndarray::Axis(0), &free).select(ndarray::Axis(1), &free);
+        let Ok((curvatures, directions)) = among_free.eigh(faer::Side::Lower) else {
             return f64::INFINITY;
         };
         let along = directions.t().dot(&gradient.select(ndarray::Axis(0), &free));

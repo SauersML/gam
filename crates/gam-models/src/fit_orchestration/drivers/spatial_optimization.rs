@@ -4489,15 +4489,16 @@ where
         // An end that stands keeps the terminal evaluation it was certified with.
         let terminal_mode = state.terminal_mode.take();
         let next = gam_custom_family::next_search(line, &mut found, n_total, |theta| {
+            use gam_solve::estimate::reml::reml_outer_engine::EvalMode;
             state.ensure_theta(theta)?;
             (*exact_fn_cell.borrow_mut())(
                 theta,
                 &collect_specs(&state.cache),
                 &collect_designs(&state.cache),
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient,
+                if analytic_outer_hessian_available { EvalMode::ValueGradientHessian } else { EvalMode::ValueAndGradient },
                 None,
             )
-            .map(|evaluation| (evaluation.objective, evaluation.gradient))
+            .map(|evaluation| (evaluation.objective, evaluation.gradient, evaluation.hessian))
             .map_err(|error| error.into_trial_error("the end of the search along a new line"))
         })?;
         let Some(theta) = next else {

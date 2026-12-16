@@ -2428,11 +2428,15 @@ fn double_well_over_rows(initial_beta: f64) -> ParameterBlockSpec {
     }
 }
 
-/// `−ln ∫ e^{−f(β; ρ)} dβ + ½ln 2π`, which the Laplace value `f(β̂) + ½ln f″(β̂)` stands for.
-fn double_well_marginal(rho: f64) -> f64 {
+/// `−ln ∫ e^{−f(β; ρ)} dβ + ½ln 2π` of the wells tilted by `tilt`, which the Laplace value
+/// `f(β̂) + ½ln f″(β̂)` stands for.
+fn double_well_marginal(tilt: f64, rho: f64) -> f64 {
     let step = 1e-3;
     let integral: f64 = (-6_000..=6_000)
-        .map(|k| (-double_well_penalized_objective_3173(rho, f64::from(k) * step)).exp())
+        .map(|k| {
+            let beta = f64::from(k) * step;
+            ((TILT - tilt) * beta - double_well_penalized_objective_3173(rho, beta)).exp()
+        })
         .sum::<f64>()
         * step;
     0.5 * std::f64::consts::TAU.ln() - integral.ln()
@@ -2598,7 +2602,7 @@ fn an_averaged_evaluation_prices_the_marginal_likelihood_from_either_well() {
         let convention = laplace.result.objective
             - double_well_penalized_objective_3173(rho, beta)
             - 0.5 * curvature.ln();
-        (double_well_marginal(rho) + convention, beta)
+        (double_well_marginal(TILT, rho) + convention, beta)
     };
 
     let mut worst_laplace = 0.0_f64;
@@ -2656,4 +2660,27 @@ fn an_averaged_evaluation_prices_the_marginal_likelihood_from_either_well() {
     let joint = evaluate(-2.0, &options, 0.9, EvalMode::ValueAndGradient).result;
     assert!((on_branch.objective - joint.objective).abs() < 1e-7);
     assert!((on_branch.gradient[0] - joint.gradient[0]).abs() < 1e-6);
+}
+
+/// Between two wells that are nearly even the softest curvature all but vanishes at `λ = 4`, and a
+/// search on the Laplace criterion ends there. That is not where the marginal likelihood is best,
+/// though the curvature of the Laplace criterion would say that nothing is left to gain. With a line
+/// the search goes on from there to the best marginal likelihood.
+#[test]
+fn a_search_that_ends_in_a_hole_goes_on_to_the_best_marginal_likelihood() {
+    let tilt = 0.01;
+    let family = TwiceMovedDoubleWellFamily { wells: TiltedDoubleWellFamily::new(tilt), lower: None };
+    let criterion = |rho: f64| double_well_marginal(tilt, rho) - 0.5 * rho;
+    let least = (-200..=300).map(|k| criterion(f64::from(k) * 0.01)).fold(f64::INFINITY, f64::min);
+    let missed = |soft_line| {
+        let options = BlockwiseFitOptions { soft_line, use_outer_hessian: true, ..double_well_options() };
+        let fit = fit_custom_family(&family, &[double_well_over_rows(-2.0)], &options).expect("a fit");
+        let rho = fit.lambdas[0].ln();
+        eprintln!("lambda {:.6}, {:.3e} above the least", fit.lambdas[0], criterion(rho) - least);
+        criterion(rho) - least
+    };
+    let by_laplace = missed(None);
+    assert!(by_laplace > 1e-2, "the search on the Laplace criterion misses {by_laplace:.3e}");
+    let averaged = missed(Some(Arc::default()));
+    assert!(averaged < 1e-4, "the search along a line misses {averaged:.3e}");
 }
