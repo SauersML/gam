@@ -227,3 +227,43 @@ fn royston_parmar_draws_stay_in_the_fitted_cone() {
     }
     assert_eq!(sample().samples, draws.samples, "a seed must reproduce its draws");
 }
+
+#[test]
+fn competing_risks_draws_stay_in_the_fitted_cone() {
+    init_parallelism();
+    let mut rows = rows(300);
+    for (i, row) in rows.iter_mut().enumerate() {
+        if row.event > 0.0 && i % 3 == 0 {
+            row.event = 2.0;
+        }
+    }
+    let dataset = encode(&rows);
+    let model = fit("Surv(entry, exit, event) ~ x", "transformation", &dataset);
+    let coefficients = model.unified().expect("a saved fit").beta.len();
+    let per_cause = coefficients / 2;
+    let draws = sample_saved_model(
+        &model,
+        dataset.values.view(),
+        &dataset.column_map(),
+        Some(&dataset.headers),
+        &NutsConfig {
+            n_samples: 500,
+            seed: 13,
+        },
+    )
+    .expect("sample the competing-risks posterior");
+    assert_eq!(draws.samples.ncols(), coefficients);
+    for cause in 0..2 {
+        let start = cause * per_cause;
+        let lowest = draws
+            .samples
+            .slice(ndarray::s![.., start..start + per_cause - 2])
+            .iter()
+            .fold(f64::INFINITY, |low, &value| low.min(value));
+        assert!(
+            lowest >= -1e-9,
+            "cause {}: a time coefficient was drawn at {lowest}",
+            cause + 1
+        );
+    }
+}
