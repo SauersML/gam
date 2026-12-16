@@ -147,3 +147,21 @@ fn growth_ends_where_the_next_size_is_the_same_curve() {
     assert!(next < 0.02, "growth ended at {columns} columns, {next} short of the next size");
     assert!(columns < 100, "growth went on to {columns} columns");
 }
+
+/// Neither the starting size nor the next can carry this tone, so a loop that
+/// asks only whether the next size gains something returns a flat line. The
+/// size is chosen over every size the rows identify.
+#[test]
+fn a_tone_beyond_the_next_size_is_resolved() {
+    let mut rng = StdRng::seed_from_u64(4595);
+    let x = covariate(1000, &mut rng);
+    let noise = Uniform::new(-1.0, 1.0).expect("noise");
+    let truth: Vec<f64> = x.iter().map(|&x| (2.0 * PI * 30.0 * x).sin()).collect();
+    let y: Vec<f64> = truth.iter().map(|truth| truth + noise.sample(&mut rng)).collect();
+    let grown = standard_fit("y ~ s(x)", "gaussian", &dataset(&x, &y));
+    let fitted = grown.design.design.apply(&grown.fit.beta);
+    let error = fitted.iter().zip(&truth).map(|(fit, truth)| (fit - truth).powi(2)).sum::<f64>();
+    let rmse = (error / truth.len() as f64).sqrt();
+    let columns = grown.design.smooth.terms[0].coeff_range.len();
+    assert!(rmse < 0.3, "{columns} columns leave an error of {rmse}; the tone's own size is 0.71");
+}

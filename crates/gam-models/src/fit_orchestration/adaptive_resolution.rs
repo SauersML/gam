@@ -9,8 +9,11 @@ use gam_terms::smooth::AdaptiveResolution;
 /// Grow every formula-default smooth basis while the converged fits' own
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
 ///
-/// Every open adaptive term proposes the next level of its NESTED refinement
-/// chain ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
+/// Every open adaptive term proposes a level of its NESTED refinement chain: a
+/// one-dimensional B-spline the size that the working model of the current fit
+/// needs, chosen over every size its data identify ([`needed_resolution`]), and
+/// any other basis the next one
+/// ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
 /// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
 /// statistic decides whether to try. The refit's REML/LAML evidence decides
 /// whether to keep it, and only through a comparison that is valid:
@@ -27,9 +30,6 @@ use gam_terms::smooth::AdaptiveResolution;
 ///   decrement verdict of its own to win (its unfinished decrease only helps
 ///   it), but it needs one to be compared against in turn, so growth stops at
 ///   an accepted candidate that has none;
-/// * a larger basis that is certified better and leaves the curve where it was
-///   ([`NEGLIGIBLE_MOVE`]) is the same fit at a higher cost, so growth ends at
-///   the smaller one;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
@@ -209,73 +209,58 @@ fn certified_refinement(
         let ceiling = criterion_ceiling(candidate_standard)?;
         let improves =
             ceiling.is_some_and(|ceiling| certified_evidence_gain(current_evidence, ceiling));
-        let moves = attempt
-            .iter()
-            .map(|refinement| {
-                term_move(current_standard, candidate_standard, refinement.term_index)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let grows = |moved: &Option<f64>| moved.is_none_or(|moved| moved > NEGLIGIBLE_MOVE);
-        // One term that moved is enough to keep the larger basis. A term that
-        // stayed where it was grows no further.
-        let kept = improves && moves.iter().any(grows);
-        for (refinement, moved) in attempt.iter().zip(&moves) {
-            if (improves && !grows(moved)) || (!improves && attempt.len() == 1) {
-                open[refinement.term_index] = false;
-            }
+        for refinement in &attempt {
             log::debug!(
-                "[growth] '{}' {} -> {}: {} coefficients in the model, gain {:.6}, certified {improves}, \
-                 moved {:.6} of its posterior variance, {}",
+                "[growth] '{}' {} -> {}: {} coefficients in the model, gain {:.6}, certified {improves}",
                 refinement.term_name,
                 refinement.current,
                 refinement.proposed,
                 candidate_standard.design.design.ncols(),
                 ceiling.map_or(f64::NAN, |ceiling| current_evidence.score - ceiling),
-                moved.unwrap_or(f64::NAN),
-                if kept { "kept" } else { "rejected" },
             );
         }
-        if kept {
+        if improves {
             return Ok(Some((candidate_config, candidate)));
+        }
+        if let [single] = attempt.as_slice() {
+            open[single.term_index] = false;
         }
     }
     Ok(None)
 }
 
-/// How far smooth term `term` moves from `current` to `candidate`, as a share of
-/// its mean posterior variance: `Σᵢ wᵢ (f_candidate,i − f_current,i)² / (φ̂·edf)`,
-/// with the weights, the scale and the term's degrees of freedom of the
-/// candidate. `None` for a fit without row weights.
-fn term_move(
-    current: &StandardFitResult,
-    candidate: &StandardFitResult,
+/// The size smooth term `term` needs by the evidence of the working model at
+/// `result` ([`gam_terms::smooth::needed_internal_knots`]), the other terms held
+/// where the fit left them, or `None` for a term that score does not cover.
+fn needed_resolution(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
-) -> Result<Option<f64>, WorkflowError> {
-    let invariant = |error: String| raised_fit_failure(FailureCategory::Invariant, error);
-    let geometry = candidate.fit.geometry.as_ref();
-    let Some(working) = geometry.and_then(|geometry| geometry.working.as_ref()) else {
+    data: &Dataset,
+    limit: &AdaptiveResolution,
+) -> Result<Option<AdaptiveResolution>, WorkflowError> {
+    let (Some(mode), AdaptiveResolution::InternalKnots(limit)) =
+        (result.fit.artifacts.pirls.as_ref(), limit)
+    else {
         return Ok(None);
     };
-    let columns = |result: &StandardFitResult| {
-        result.design.column_layout().smooth_ranges[term].1.clone()
+    let columns = result.design.column_layout().smooth_ranges[term].1.clone();
+    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+    own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
+    let response =
+        result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
+    let profiled = matches!(
+        result.fit.likelihood_scale,
+        gam_problem::types::LikelihoodScaleMetadata::ProfiledGaussian
+    );
+    let working = gam_terms::smooth::WorkingData {
+        response: response.view(),
+        weights: mode.solveweights.view(),
+        scale: (!profiled).then_some(1.0),
     };
-    let values = |result: &StandardFitResult| {
-        let mut own = Array1::<f64>::zeros(result.fit.beta.len());
-        own.slice_mut(s![columns(result)]).assign(&result.fit.beta.slice(s![columns(result)]));
-        result.design.design.apply(&own)
-    };
-    let penalties = candidate.design.smooth_term_penalty_range(term).map_err(invariant)?.unwrap_or(0..0);
-    let edf = candidate.fit.per_term_edf(columns(candidate), penalties.start, penalties.len());
-    let scale = candidate
-        .fit
-        .coefficient_covariance_scale()
-        .map_err(|error| invariant(error.to_string()))?;
-    let moved: f64 = (values(candidate) - values(current))
-        .iter()
-        .zip(&working.weights)
-        .map(|(step, weight)| weight * step * step)
-        .sum();
-    Ok(Some(moved / (scale * edf)))
+    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), *limit, &working, NEGLIGIBLE_MOVE)
+        .map(|needed| needed.map(AdaptiveResolution::InternalKnots))
+        .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
 }
 
 /// A fit's comparable REML/LAML criterion (lower is better) together with the
@@ -607,9 +592,31 @@ fn adaptive_refinements(
                 .unwrap_or(0),
             _ => 0,
         };
-        match chain_proposal(&current, &support, directions, spare_rank, |resolution| {
+        let width = |resolution: &AdaptiveResolution| {
             gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
-        }) {
+        };
+        let limit = match (&current, &support) {
+            (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
+                AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank)))
+            }
+            _ => support.clone(),
+        };
+        if let Some(proposed) = needed_resolution(result, basis, term_index, data, &limit)? {
+            // The term stays open where it needs no more: another term's
+            // growth can uncover what this one is short of.
+            if proposed.exceeds(&current) {
+                let added_width = width(&proposed).saturating_sub(width(&current));
+                refinements.push(AdaptiveRefinement {
+                    term_index,
+                    term_name: term_name.clone(),
+                    current,
+                    proposed,
+                    added_width,
+                });
+            }
+            continue;
+        }
+        match chain_proposal(&current, &support, directions, spare_rank, width) {
             Some((proposed, added_width)) => refinements.push(AdaptiveRefinement {
                 term_index,
                 term_name: term_name.clone(),
