@@ -18,6 +18,9 @@
   the penalized negative log-likelihood, which does not compare models with different smoothing.
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
 
+- **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
+  where survival is one. It used to read survival one all the way up to its first knot.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
