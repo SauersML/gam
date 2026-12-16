@@ -50,7 +50,8 @@ pub(crate) trait Directional: JetField + Send + Sync {
 }
 
 impl Directional for f64 {
-    fn seeded(value: f64, _: f64, _: f64) -> Self {
+    fn seeded(value: f64, u: f64, v: f64) -> Self {
+        assert!(u == 0.0 && v == 0.0, "a plain value carries no direction");
         value
     }
     fn eps(&self) -> f64 {
@@ -66,7 +67,8 @@ fn scalar0(value: f64) -> Order2<0> {
 }
 
 impl Directional for OneSeed<0> {
-    fn seeded(value: f64, u: f64, _: f64) -> Self {
+    fn seeded(value: f64, u: f64, v: f64) -> Self {
+        assert!(v == 0.0, "a one-seed dual carries one direction");
         OneSeed {
             base: scalar0(value),
             eps: scalar0(u),
