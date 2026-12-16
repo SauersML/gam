@@ -1750,9 +1750,8 @@ include!("row_kernel_jets.rs");
 
 #[cfg(test)]
 mod tests_multidir_row {
-    use super::tests_multidir_kernel::latent_kernel_sum_log_jet;
+    use super::tests_multidir_kernel::{LatentMultiDirJet, latent_kernel_sum_log_jet};
     use super::*;
-    use gam_math::jet_partitions::MultiDirJet as LatentMultiDirJet;
 
     pub(super) fn latent_survival_row_primary_log_jet_multidir_reference(
         quadctx: &QuadratureContext,
@@ -1963,9 +1962,9 @@ mod tests_multidir_row {
             "latent survival interval right boundary",
         )?;
 
-        // `MultiDirJet` is the runtime-width test oracle rather than a
-        // `JetField`, so spell out the same log-domain identity while sharing
-        // the certified unary derivative stack with production.
+        // `LatentMultiDirJet` is not a `JetField`, so spell out the same
+        // log-domain identity while sharing the certified unary derivative
+        // stack with production.
         let weighted_left = log_left.add(&LatentMultiDirJet::constant(
             directions.len(),
             -row.mass_unloaded_left,
