@@ -1066,17 +1066,13 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             // exact Jeffreys coefficient Hessian. The factor is built in the
             // correct (transformed) coefficient basis.
             let factor = self.ensure_firth_design_factor()?;
-            let (hat_diag, jeffreys_logdet, jeffreys_eta_score, firth_hessian) =
+            let (jeffreys_logdet, eta_score, firth_hessian) =
                 jeffreys_pirls_diagnostics_and_hessian_from_factor(
                     &factor,
                     &self.link_kind,
                     self.workspace.eta_buf.view(),
                 )?;
             self.last_firth_hessian = Some(firth_hessian);
-            firth = FirthDiagnostics::Active {
-                jeffreys_logdet,
-                hat_diag: hat_diag.clone(),
-            };
             // Turn the Jeffreys linear-predictor score `g_i = ∂Φ/∂η_i =
             // ½ w'_i h_diag_i` into a working-response shift. PIRLS forms its
             // score as `Xᵀ W (η − z)` with the SAME score weights
@@ -1097,7 +1093,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             // historical `h_i (½ − μ_i)/w_i`; for probit / cloglog it carries
             // the non-canonical `w'_i/w_i`.
             ndarray::Zip::from(&mut self.lastz)
-                .and(&jeffreys_eta_score)
+                .and(&eta_score)
                 .and(&self.lastweights)
                 .into_par_iter()
                 .with_min_len(PRODUCT_ROWS_PER_TASK)
@@ -1106,6 +1102,10 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                         *zi += score_i / wi;
                     }
                 });
+            firth = FirthDiagnostics::Active {
+                jeffreys_logdet,
+                eta_score,
+            };
         }
 
         let z = &self.lastz;
