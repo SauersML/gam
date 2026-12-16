@@ -363,7 +363,8 @@ pub(crate) fn first_order_correction(
     // `∂β̂/∂ρ_k = −H⁻¹·λ_k S̃_k β̂` through the stationarity system the fit solved: `H` is
     // `XᵀWX + S`, less the curvature of the Jeffreys term under Firth.
     let hessian = reml_state.objective_innerhessian(rho).map_err(|error| error.to_string())?;
-    let p = hessian.nrows();
+    let beta = fit.beta_transformed.as_ref();
+    let p = beta.len();
     let (cholesky, identified);
     let sensitivity = match hessian.cholesky(faer::Side::Lower) {
         Ok(factor) => {
@@ -386,7 +387,6 @@ pub(crate) fn first_order_correction(
             identified.sensitivity()
         }
     };
-    let beta = fit.beta_transformed.as_ref();
     let mut slopes = Array2::<f64>::zeros((p, rho.len()));
     let mut supports = Vec::with_capacity(rho.len());
     for (index, penalty) in penalties.iter().enumerate() {

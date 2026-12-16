@@ -2533,7 +2533,7 @@ pub enum SmoothingCorrectionAbsence {
     FamilyHyperScoresUnrecorded { psi_dimension: usize },
 }
 
-/// Why a custom-family outer search declares no analytic ρ-Hessian.
+/// Why an outer search has no analytic ρ-Hessian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
@@ -2544,7 +2544,8 @@ pub enum OuterHessianAbsence {
     FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
     ArmedJeffreysWithoutThirdInformationDerivative,
-    /// The smoothing selector published no analytic ρ-Hessian at its terminal point.
+    /// The smoothing selector published no analytic ρ-Hessian at its terminal point, or its
+    /// criterion has none.
     NotPublished,
 }
 

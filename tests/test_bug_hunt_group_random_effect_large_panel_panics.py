@@ -1,45 +1,9 @@
 """Regression test: a ``group()`` random-effect fit must not panic on large panels.
 
-Fitting a Gaussian random-intercept model ``y ~ group(site)`` aborts inside the
-Rust boundary as soon as the coefficient count reaches ``p >= 256`` (i.e. >= 255
-groups), or whenever ``n_obs * p`` exceeds the small-problem budget. A 255-group
-panel is an entirely ordinary mixed-model size, so this forecloses a common use
-case.
-
-Observed (with 300 groups):
-
-    GamfitError: fit_table panicked inside Rust boundary: Assertion failed at
-    faer-0.24.0/.../cholesky/llt/solve.rs:20
-    Assertion failed: rhs.nrows() == n
-    - rhs.nrows() = 301
-    - n = 0
-
-Root cause (chain), from reading the source:
-
-* ``select_reml_geometry`` (``src/solver/reml/inner_strategy.rs:106``) routes to
-  the dense backend only when ``p < 256 && n_obs * p < SMALL_NP_DENSE_BUDGET``
-  (4_000_000). Otherwise it picks ``RemlGeometry::SparseExactSpd``. Random-
-  intercept Gram matrices are extremely sparse, so the sparse-exact path fires
-  readily for moderate group counts.
-* The sparse-exact bundle stores a *placeholder* empty dense Hessian
-  (``Array2::zeros((0, 0))``); ``RemlState::objective_innerhessian``
-  (``src/solver/reml/runtime.rs:4735``) returns that 0x0 matrix verbatim, with
-  no geometry awareness.
-* ``compute_smoothing_correction`` (``src/solver/estimate.rs:1379``) feeds that
-  0x0 matrix into ``h_trans.cholesky(Side::Lower)`` (line 1424). faer happily
-  returns an ``n = 0`` factor for an empty matrix, so the ``Err`` guard never
-  fires, and the subsequent ``ift_dbeta_drho_from_solver`` closure calls
-  ``h_chol.solvevec(rhs)`` (line 1468) with ``rhs`` of length ``p``. faer's
-  Cholesky solve then asserts ``rhs.nrows() == n`` (n = 0), aborting the fit.
-
-The crash boundary is exact: 254 groups (p = 255) fits; 255 groups (p = 256)
-panics. The fix (materialize a real Hessian for the sparse-exact geometry, or
-detect the placeholder and skip / route the correction) is not prescribed here;
-this test only asserts that a large random-intercept model fits and recovers
-the group means it was generated from.
-
-Related: #792, #674 (unseen-level prediction for ``group()``); this is a
-distinct failure in the REML sparse-exact geometry path, not the predict path.
+From 256 coefficients on, a random-intercept model ``y ~ group(site)`` takes the sparse exact
+solver. Its smoothing correction once read an empty placeholder instead of the penalized Hessian,
+and the fit aborted. A panel of 255 groups is an ordinary size, so the test fits one and compares
+the group means with those that the data were drawn from.
 """
 from __future__ import annotations
 
