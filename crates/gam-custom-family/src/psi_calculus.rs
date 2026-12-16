@@ -20,7 +20,7 @@ struct PsiRow {
     ld_s: f64,
 }
 
-pub(crate) struct PsiCalculus<F> {
+pub struct PsiCalculus<F> {
     family: F,
     states: Vec<ParameterBlockState>,
     specs: Vec<ParameterBlockSpec>,
@@ -128,7 +128,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
     /// The coordinates at the mode `states`, with their callbacks when `eval_mode` asks for the
     /// Hessian. `completion_priced` states whether the criterion's curvature carries the
     /// completion of `jeffreys`.
-    pub(crate) fn coordinates(
+    pub fn coordinates(
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],

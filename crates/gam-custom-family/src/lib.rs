@@ -193,8 +193,8 @@ pub use jeffreys_arming::{
     fit_custom_family_arming_on_evidence_with_rho_prior,
 };
 pub(crate) use jeffreys::*;
-pub(crate) use jeffreys_calculus::*;
-pub(crate) use joint_derivatives::*;
+pub use jeffreys_calculus::*;
+pub use joint_derivatives::*;
 pub use joint_newton::*;
 pub(crate) use mode_selection::*;
 pub(crate) use outer_objective::*;
@@ -206,7 +206,7 @@ pub(crate) use penalty_labels::*;
 // `gam_custom_family::*` (and thence `crate::custom_family::*` in
 // gam-models via the facade glob).
 pub use self::psi_design::*;
-pub(crate) use psi_calculus::*;
+pub use psi_calculus::*;
 pub use psi_hyper::*;
 pub use rho_domain::*;
 pub use warm_start::*;

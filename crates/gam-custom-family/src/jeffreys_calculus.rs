@@ -55,13 +55,13 @@ pub(crate) trait JeffreysDrifts: Send + Sync {
 /// the objective the mode minimizes, so the mode response is always solved on it (gam#979). The
 /// criterion prices it too where the family supplies the completion's derivatives (gam#2894);
 /// elsewhere its log-determinant keeps `H_Φ`, whose drift is exact.
-pub(crate) struct OuterJeffreys<F> {
-    pub(crate) value: f64,
-    pub(crate) curvature: Array2<f64>,
+pub struct OuterJeffreys<F> {
+    pub value: f64,
+    pub curvature: Array2<f64>,
     /// `C`, or `None` while the conditioning gate holds the term at zero.
-    pub(crate) completion: Option<Array2<f64>>,
+    pub completion: Option<Array2<f64>>,
     /// `Some` with `completion`.
-    pub(crate) calculus: Option<Arc<JeffreysCalculus<F>>>,
+    pub calculus: Option<Arc<JeffreysCalculus<F>>>,
 }
 
 impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
@@ -69,7 +69,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
     ///
     /// The completion is formed at every derivative order, so value screening and derivatives
     /// price one objective (#2460).
-    pub(crate) fn at(
+    pub fn at(
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
@@ -248,7 +248,7 @@ pub(crate) struct PsiDirection {
     along: Arc<Along>,
 }
 
-pub(crate) struct JeffreysCalculus<F> {
+pub struct JeffreysCalculus<F> {
     family: F,
     states: Vec<ParameterBlockState>,
     specs: Vec<ParameterBlockSpec>,

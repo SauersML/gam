@@ -1771,27 +1771,25 @@ fn bernoulli_contracted_psi_second_order_matches_per_pair_contraction() {
     }
 }
 
-/// #740: the GENERIC ψψ penalty fold inside `build_contracted_psi_hook` must
+/// #740: the GENERIC ψψ penalty fold of the contracted ψψ hook must
 /// reproduce the per-pair `ext_ext` penalty contraction exactly, ON A FIXTURE
 /// WHERE PENALTY AND LIKELIHOOD ψψ ARE BOTH NONZERO.
 ///
-/// The operator's ψψ block is supplied by `build_contracted_psi_hook` =
+/// The operator's ψψ block is supplied by the hook =
 /// family likelihood contraction (the workspace kernel, gated elsewhere) PLUS
 /// the generic penalty motion (½βᵀS_ψψβ → objective, S_ψψβ → score, S_ψψ
 /// BlockLocalDrift → hessian, τ-Hessian → ld_s). The per-pair `ext_ext(i, j)`
 /// folds the IDENTICAL penalty, so it is the exact oracle:
-///   `build_contracted_psi_hook(α).row(i) == Σ_j α_j · ext_ext(i, j)`.
+///   `hook(α).row(i) == Σ_j α_j · ext_ext(i, j)`.
 /// The fixture puts a real penalty on the marginal block AND ψ axes that carry
 /// nonzero `x_psi` (likelihood) AND nonzero `s_psi`/`s_psi_psi` (penalty moves),
 /// so a bug in EITHER the generic penalty contraction OR the likelihood
 /// contraction — or a double-count between them — breaks the equality.
 #[test]
 fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
-    use crate::custom_family::CustomFamilyBlockPsiDerivative;
-    use gam_custom_family::{
-        JeffreysPsiWorkspace, build_contracted_psi_hook, build_psi_pair_callbacks,
-    };
-    use gam_problem::DriftDerivResult;
+    use crate::custom_family::{CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout};
+    use gam_custom_family::PsiCalculus;
+    use gam_problem::{DriftDerivResult, EvalMode};
     use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 
     let n = 40usize;
@@ -1838,8 +1836,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     let mut marginal_spec = dummy_blockspec(2, n);
     marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
     let specs = vec![marginal_spec, dummy_blockspec(1, n)];
-    let penalty_counts = vec![1usize, 0usize];
-    let rho = array![0.15_f64]; // one ρ on the marginal block penalty
+    let per_block = [array![0.15_f64], Array1::zeros(0)]; // one ρ on the marginal block penalty
 
     // Two ψ axes on the marginal block: each carries a distinct likelihood
     // design-derivative `x_psi` AND moves the penalty (`s_psi` + `s_psi_psi`),
@@ -1893,51 +1890,30 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     ));
 
     let opts = BlockwiseFitOptions::default();
-    let psi_workspace = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
-        .expect("psi workspace")
-        .expect("psi workspace some");
-
-    // Build the exact pseudologdet eigenspace exactly as the evaluator does
-    // (custom_family.rs), so the τ-Hessian leg is live in BOTH paths.
-    let lambda0 = rho[0].exp();
-    let s_lambda = s_pen.mapv(|v| lambda0 * v);
-    let pld = PenaltyPseudologdet::from_assembled(s_lambda, None).expect("pseudologdet");
-    let s_logdet_blocks = vec![pld];
-
+    let lambda0 = per_block[0][0].exp();
     let beta_flat = array![0.3_f64, -0.2, 0.25];
-    let rho_slice = rho.as_slice().unwrap();
-
-    let (ext_ext, _rho_ext) = build_psi_pair_callbacks(
-        &family,
-        &states,
-        &specs,
-        std::sync::Arc::clone(&hyper_layout),
-        &beta_flat,
-        rho_slice,
-        &penalty_counts,
-        Some(&s_logdet_blocks),
-        Some(std::sync::Arc::clone(&psi_workspace)),
-        JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
-    )
-    .expect("per-pair callbacks");
-
-    let hook = build_contracted_psi_hook(
-        &specs,
-        std::sync::Arc::clone(&hyper_layout),
-        &beta_flat,
-        rho_slice,
-        &penalty_counts,
-        Some(&s_logdet_blocks),
-        Some(std::sync::Arc::clone(&psi_workspace)),
-        JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
-    )
-    .expect("contracted hook build")
-    .expect("contracted hook some (likelihood kernel available)");
+    let coordinates = |layout: &std::sync::Arc<CustomFamilyHyperLayout>| {
+        let pld = PenaltyPseudologdet::from_assembled(s_pen.mapv(|v| lambda0 * v), None)
+            .expect("pseudologdet");
+        PsiCalculus::coordinates(
+            &family,
+            &states,
+            &specs,
+            &opts,
+            layout,
+            &per_block,
+            Some(vec![pld]),
+            None,
+            false,
+            EvalMode::ValueGradientHessian,
+        )
+        .expect("psi coordinates")
+    };
+    let bundle = coordinates(&hyper_layout);
+    let ext_ext = bundle.ext_ext_fn.expect("per-pair callbacks");
+    let hook = bundle
+        .contracted_psi_fn
+        .expect("contracted hook some (likelihood kernel available)");
 
     let psi_dim = 2usize;
     let alpha = [0.7_f64, -1.3_f64];
@@ -2015,7 +1991,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     // vacuous. Compare against a GENUINELY penalty-free baseline — derivative
     // blocks with the SAME x_psi (identical likelihood) but ZERO s_psi/s_psi_psi
     // (no penalty motion at all). Passing `None` for s_logdet_blocks is NOT
-    // sufficient: build_contracted_psi_hook still adds the ½βᵀS_ψψβ objective and
+    // sufficient: the hook still adds the ½βᵀS_ψψβ objective and
     // S_ψψβ score terms from s_psi_psi regardless of s_logdet (only the
     // τ-Hessian ld_s is gated on it), so a same-derivative-blocks baseline would
     // be identical in objective/score and the guard would falsely fire.
@@ -2045,20 +2021,9 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
         ],
         Array1::zeros(2),
     ));
-    let hook_no_pen = build_contracted_psi_hook(
-        &specs,
-        std::sync::Arc::clone(&hyper_layout_no_pen),
-        &beta_flat,
-        rho_slice,
-        &penalty_counts,
-        Some(&s_logdet_blocks),
-        Some(std::sync::Arc::clone(&psi_workspace)),
-        JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
-    )
-    .expect("no-penalty hook build")
-    .expect("no-penalty hook some");
+    let hook_no_pen = coordinates(&hyper_layout_no_pen)
+        .contracted_psi_fn
+        .expect("no-penalty hook some");
     let contracted_no_pen = hook_no_pen(&alpha).expect("call").expect("some");
     let ld_total: f64 = contracted.ld_s.iter().map(|v| v.abs()).sum();
     assert!(
@@ -2079,7 +2044,8 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
 
 #[test]
 fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
-    use gam_custom_family::{JeffreysPsiWorkspace, build_psi_hyper_coords};
+    use gam_custom_family::{OuterJeffreys, PsiCalculus};
+    use gam_problem::EvalMode;
     use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
     use gam_solve::estimate::reml::reml_outer_engine::{
         DenseSpectralOperator, HessianFactorization,
@@ -2127,7 +2093,6 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
     let mut marginal_spec = dummy_blockspec(2, n);
     marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
     let specs = vec![marginal_spec, dummy_blockspec(1, n)];
-    let penalty_counts = vec![1usize, 0usize];
     let rho = array![0.15_f64];
 
     let x_psi_0 = Array2::from_shape_fn((n, 2), |(r, c)| {
@@ -2146,7 +2111,7 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
         array![[0.45_f64, -0.18], [-0.18, 0.55]],
         array![[0.95_f64, 0.20], [0.20, 0.65]],
     ];
-    let hyper_layout = bms_test_design_hyper_layout(
+    let hyper_layout = std::sync::Arc::new(bms_test_design_hyper_layout(
         vec![
             vec![
                 crate::custom_family::CustomFamilyBlockPsiDerivative::new(
@@ -2171,15 +2136,11 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
             Vec::new(),
         ],
         Array1::zeros(2),
-    );
+    ));
     let psi_dim = hyper_layout.len();
     assert_eq!(psi_dim, 2, "fixture should expose two ψ coordinates");
 
     let opts = BlockwiseFitOptions::default();
-    let workspace = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
-        .expect("psi workspace")
-        .expect("psi workspace some");
     // gam#979: the fast path DECLINES where it cannot form the explicit
     // Jeffreys ψ-curvature `∂²_ψΦ` the reference carries in `drift.dense`,
     // rather than returning a `trace_h_inv_hdot` short by that term. A decline
@@ -2282,21 +2243,23 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
         penalty_cursor += spec.penalties.len();
     }
 
-    let rho_slice = rho.as_slice().expect("rho contiguous");
-    let psi_coords = build_psi_hyper_coords(
+    let jeffreys = OuterJeffreys::at(&family, &states, &specs, &ranges)
+        .expect("Jeffreys term")
+        .and_then(|jeffreys| jeffreys.calculus);
+    let psi_coords = PsiCalculus::coordinates(
         &family,
         &states,
         &specs,
+        &opts,
         &hyper_layout,
-        &beta,
-        rho_slice,
-        &penalty_counts,
-        Some(&penalty_logdet_blocks),
-        !family.exact_newton_joint_hessian_beta_dependent(),
-        Some(workspace),
-        &JeffreysPsiWorkspace::Likelihood,
+        &[rho.clone(), Array1::zeros(0)],
+        Some(penalty_logdet_blocks),
+        jeffreys.as_ref(),
+        false,
+        EvalMode::ValueAndGradient,
     )
-    .expect("psi hyper coords");
+    .expect("psi coordinates")
+    .coords;
     assert_eq!(psi_coords.len(), psi_dim);
     // #2597: a psi coordinate's H-side trace is the ONLY quantity here assembled
     // by SUMMING three separate spectral routes; a rho coordinate uses just

@@ -894,25 +894,6 @@ impl HyperCoordDrift {
         }
     }
 
-    pub fn from_block_local_and_operator(
-        local: Array2<f64>,
-        start: usize,
-        end: usize,
-        total_dim: usize,
-        operator: Option<Arc<dyn HyperOperator>>,
-    ) -> Self {
-        Self {
-            dense: None,
-            block_local: Some(BlockLocalDrift {
-                local,
-                start,
-                end,
-                total_dim,
-            }),
-            operator,
-        }
-    }
-
     pub fn uses_operator_fast_path(&self) -> bool {
         self.operator.is_some() || self.block_local.is_some()
     }

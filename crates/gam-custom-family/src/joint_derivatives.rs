@@ -534,18 +534,18 @@ impl JeffreysAwareJointDerivatives<'_> {
     }
 }
 
-pub(crate) type PsiPairFn =
+pub type PsiPairFn =
     Box<dyn Fn(usize, usize) -> Result<HyperCoordPair, CustomFamilyError> + Send + Sync>;
 
 /// The ψ coordinates of a gradient or Hessian evaluation, and for a Hessian their callbacks.
-pub(crate) struct ExtCoordBundle {
-    pub(crate) coords: Vec<HyperCoord>,
-    pub(crate) ext_ext_fn: Option<PsiPairFn>,
-    pub(crate) rho_ext_fn: Option<PsiPairFn>,
-    pub(crate) drift_fn: Option<FixedDriftDerivFn>,
+pub struct ExtCoordBundle {
+    pub coords: Vec<HyperCoord>,
+    pub ext_ext_fn: Option<PsiPairFn>,
+    pub rho_ext_fn: Option<PsiPairFn>,
+    pub drift_fn: Option<FixedDriftDerivFn>,
     /// The ψψ block applied to one direction in one row pass (#740). Without it the evaluator
     /// assembles every pair through `ext_ext_fn`.
-    pub(crate) contracted_psi_fn: Option<ContractedPsiSecondOrderFn>,
+    pub contracted_psi_fn: Option<ContractedPsiSecondOrderFn>,
 }
 
 pub(crate) struct ScaledHyperOperator {
