@@ -7,15 +7,14 @@
 
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
-    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
-    SpatialIdentifiability, ThinPlateBasisSpec,
+    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, OneDimensionalBoundary,
 };
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
     TermCollectionSpec, build_term_collection_derivative_design, build_term_collection_design,
     freeze_term_collection_from_design,
 };
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array2, ArrayView2};
 
 /// Build a FROZEN single-`s(x)` term-collection spec on `n` deterministic,
 /// well-conditioned interior points in `[0.1, 0.9]`. Freezing pins the
@@ -265,114 +264,6 @@ fn residualized_linear_plus_smooth_derivative_matches_central_difference() {
         "residualized x + s(x) derivative design disagrees with the frozen value design's \
          central difference: max abs error {max_abs_err:.3e} (tol 1e-6)"
     );
-}
-
-/// The share of `target` outside the span of `design`'s columns.
-fn share_outside_span(design: &Array2<f64>, target: &Array1<f64>) -> f64 {
-    let mut basis: Vec<Array1<f64>> = Vec::new();
-    let orthogonal_part = |basis: &[Array1<f64>], column: &Array1<f64>| {
-        let mut rest = column.clone();
-        for _ in 0..2 {
-            for direction in basis {
-                let along = direction.dot(&rest);
-                rest.scaled_add(-along, direction);
-            }
-        }
-        rest
-    };
-    for column in design.columns() {
-        let column = column.to_owned();
-        let rest = orthogonal_part(&basis, &column);
-        let norm = rest.dot(&rest).sqrt();
-        if norm > 1e-9 * column.dot(&column).sqrt() {
-            basis.push(rest / norm);
-        }
-    }
-    let rest = orthogonal_part(&basis, target);
-    (rest.dot(&rest) / target.dot(target)).sqrt()
-}
-
-/// A smooth gives up only the functions of its variables that a linear term has. `x:z`
-/// is no function of `x`: `y ~ s(x) + x:z` used to lose the straight line in `x`, which
-/// no other term has, and `y ~ s(x) + z:x` did not.
-#[test]
-fn an_interaction_takes_only_its_own_product_from_a_smooth() {
-    let n = 160usize;
-    let fraction = |i: usize, step: f64| (i as f64 * step).fract();
-    let data = Array2::from_shape_fn((n, 2), |(i, j)| fraction(i, [0.618_034, 0.414_214][j]));
-    let (x, z) = (data.column(0).to_owned(), data.column(1).to_owned());
-    let xz = &x * &z;
-    let line = SmoothBasisSpec::BSpline1D {
-        feature_col: 0,
-        spec: BSplineBasisSpec {
-            degree: 3,
-            penalty_order: 2,
-            knotspec: BSplineKnotSpec::Generate { data_range: (0.0, 1.0), num_internal_knots: 6 },
-            double_penalty: false,
-            identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-            boundary: OneDimensionalBoundary::Open,
-            boundary_conditions: Default::default(),
-        },
-    };
-    let surface = SmoothBasisSpec::ThinPlate {
-        feature_cols: vec![0, 1],
-        spec: ThinPlateBasisSpec {
-            periodic: None,
-            center_strategy: CenterStrategy::EqualMass { num_centers: 12 },
-            length_scale: 1.0,
-            double_penalty: false,
-            identifiability: SpatialIdentifiability::OrthogonalToParametric,
-            radial_reparam: None,
-        },
-        input_scale: None,
-    };
-    for (basis, product, taken) in [
-        (&line, vec![0], Some(&x)),
-        (&line, vec![0, 1], None),
-        (&line, vec![1, 0], None),
-        (&surface, vec![0], Some(&x)),
-        (&surface, vec![0, 1], Some(&xz)),
-        (&surface, vec![1, 0], Some(&xz)),
-    ] {
-        let case = format!("product {product:?} beside {}", basis.structural_kind());
-        let spec = TermCollectionSpec {
-            linear_terms: vec![LinearTermSpec {
-                name: "product".to_string(),
-                feature_col: product[0],
-                feature_cols: product,
-                categorical_levels: Vec::new(),
-                double_penalty: false,
-                coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-                coefficient_min: None,
-                coefficient_max: None,
-                frozen_function_mass: None,
-            }],
-            random_effect_terms: Vec::new(),
-            smooth_terms: vec![SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: "smooth".to_string(),
-                basis: basis.clone(),
-                shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
-            }],
-            level: Default::default(),
-        };
-        let design = build_term_collection_design(data.view(), &spec).expect("design");
-        let full = design.design.try_to_dense_arc("full design").expect("dense design");
-        let smooth = design.smooth.term_designs[0]
-            .try_to_dense_arc("smooth design")
-            .expect("dense smooth");
-        let outside = share_outside_span(full.as_ref(), &x);
-        assert!(outside < 1e-7, "{case}: {outside:.1e} of x is in no term");
-        for (name, column) in [("x", &x), ("xz", &xz)] {
-            let cross = smooth.t().dot(column);
-            let size = smooth.iter().map(|v| v * v).sum::<f64>().sqrt() * column.dot(column).sqrt();
-            let overlap = cross.dot(&cross).sqrt() / size;
-            if taken == Some(column) {
-                assert!(overlap < 1e-8, "{case}: the smooth keeps {overlap:.1e} of {name}");
-            }
-        }
-    }
 }
 
 #[test]

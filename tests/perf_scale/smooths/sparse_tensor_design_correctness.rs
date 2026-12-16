@@ -4,7 +4,7 @@
 //!
 //!   * `design.to_dense()` (entrywise equality)
 //!   * `design.apply(beta)` i.e. X·β across random βs
-//!   * full `Xᵀ W X` Gram (consumed by PIRLS)
+//!   * full `Xᵀ W X` Gram (consumed by `SparseXtWxCache` / PIRLS)
 //!
 //! Two cases are exercised:
 //!

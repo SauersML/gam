@@ -22,7 +22,7 @@
 //! [`GpuRuntime`]: crate::GpuRuntime
 
 use crate::gpu_error::GpuError;
-use crate::{GpuDecision, GpuEligibility, GpuKernel, GpuPolicy, decide_under};
+use crate::{GpuDecision, GpuEligibility, GpuKernel, GpuPolicy, decide_under, global_policy};
 use std::sync::OnceLock;
 
 /// A Metal device as the probe described it.
@@ -236,6 +236,14 @@ pub const fn metal_compiled() -> bool {
 /// (capability and build, then size, then the device) and the same policy
 /// semantics, consulting the Metal runtime. The CPU is never probed for, and
 /// the device is probed only when the answer still depends on it.
+pub fn decide_metal(
+    kernel: MetalKernel,
+    eligibility: GpuEligibility,
+) -> Result<MetalDecision, GpuError> {
+    decide_metal_under_policy(global_policy(), kernel, eligibility)
+}
+
+/// [`decide_metal`] under an explicit policy.
 pub fn decide_metal_under_policy(
     policy: GpuPolicy,
     kernel: MetalKernel,
@@ -319,6 +327,18 @@ impl MetalDecision {
         }
         Ok(())
     }
+}
+
+/// The refusal `gpu=required` gets on macOS for a float64 kernel: the Apple
+/// GPU cannot run float64 arithmetic, so no float64 kernel ever reaches it.
+#[must_use]
+pub fn float64_kernel_refusal(kernel: GpuKernel) -> String {
+    format!(
+        "gpu=required requested float64 kernel '{}', and the Apple GPU (Metal) has no \
+         float64 arithmetic; this kernel runs only on CUDA or the CPU. Use gpu=\"auto\" or \
+         gpu=\"off\"",
+        kernel.as_str()
+    )
 }
 
 #[cfg(test)]
@@ -409,6 +429,8 @@ mod tests {
                 assert!(refusal.is_ok());
             }
         }
+        let text = float64_kernel_refusal(GpuKernel::DenseXtWX);
+        assert!(text.contains("dense-xtwx") && text.contains("float64"), "{text}");
     }
 
     /// Off never selects the device, whatever the workload.

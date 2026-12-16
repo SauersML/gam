@@ -3230,7 +3230,7 @@ fn enforce_tower_seed_matcher_invariants() {
 /// frame per nesting level. A caller's closure called in its body is the inliner's to
 /// place in that frame: gnomon's release build reserved 77,824 to 98,304 bytes per
 /// split frame through `chunked_row_reduction`, and 32,768 bytes per recursion level of
-/// `try_block_fold_range`. So in these bodies a closure parameter may be passed on,
+/// `par_try_block_fold_range`. So in these bodies a closure parameter may be passed on,
 /// never called; the call happens in an owner below.
 const RAYON_SPLIT_LEVEL_RULES: &[(&str, &str, &[&str])] = &[
     (
@@ -3245,7 +3245,12 @@ const RAYON_SPLIT_LEVEL_RULES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "crates/gam-linalg/src/pairwise_reduce.rs",
-        "try_block_fold_range",
+        "par_try_block_fold_range",
+        &["base", "combine"],
+    ),
+    (
+        "crates/gam-linalg/src/pairwise_reduce.rs",
+        "par_block_fold_range",
         &["base", "combine"],
     ),
     (

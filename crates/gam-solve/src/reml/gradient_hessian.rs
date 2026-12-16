@@ -3849,14 +3849,15 @@ impl<'a> RemlState<'a> {
     }
 
     /// The magnitude the profiled Gaussian deviance is accumulated from
-    /// ([`crate::estimate::smooth_floor_dp`]): `(γ_n/u)·Σ wᵢ(zᵢ − z̄_w)²` with `z = y − offset`, so
-    /// that its unit roundoff is the forward error of a sum over the `n` rows.
+    /// ([`crate::estimate::smooth_floor_dp`]): `Σ wᵢ(zᵢ − z̄_w)²` with `z = y − offset`.
+    ///
+    /// It carries no factor for the number of rows. One unit roundoff of it keeps `log D_p` finite;
+    /// more would flatten a residual that both ways of forming `D_p` still resolve.
     ///
     /// It reads `z` because the variation an offset explains is not in the deviance. It is fixed
     /// by the data, so one pass serves the whole fit (#1033). A constant `z` has no magnitude of
     /// its own and takes 1.
     pub(crate) fn gaussian_dp_floor_scale(&self) -> f64 {
-        use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
         *self.gaussian_dp_floor_scale_cache.get_or_init(|| {
             let rows = || {
                 self.y
@@ -3870,10 +3871,7 @@ impl<'a> RemlState<'a> {
                 (weight + w, total + w * z)
             });
             let center: f64 = total / weight;
-            let spread: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
-            let scale = accumulation_growth(self.positive_weight_observation_count())
-                / UNIT_ROUNDOFF
-                * spread;
+            let scale: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
     }
@@ -6755,24 +6753,43 @@ impl<'a> RemlState<'a> {
                 Ok(weights) => weights,
                 Err(_) => return None,
             };
-        // The sparse path keeps the product in sparse storage too, and one pass over
-        // the rows gives both.
-        let products = match self.x.as_sparse() {
-            Some(x) => x.xt_diag_x_upper(&weights_owned).map(|upper| {
-                let kept = Arc::new(upper.clone());
-                (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
-            }),
-            None => gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(&self.x, finite_weights)
-                .map(|dense| (dense, None)),
-        };
-        let (xtwx, xtwx_sparse_orig) = match products {
-            Ok(products) => products,
+        let xtwx = match gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(
+            &self.x,
+            finite_weights,
+        ) {
+            Ok(m) => m,
             Err(e) => {
                 log::debug!("[gaussian-fixed-cache] disabling cache: failed to build XᵀWX: {e}");
                 return None;
             }
         };
         let xtwy = self.x.transpose_vector_multiply(&wz);
+        // Build the matching sparse-path XᵀWX as well, when the design
+        // exposes a sparse form. The sparse REML path rebuilds
+        // H = XᵀWX + Sλ + δI per outer eval, so caching the constant
+        // XᵀWX contribution lets the inner assemble skip the SpGEMM.
+        let xtwx_sparse_orig = if let Some(sparse_design) = self.x.as_sparse() {
+            let sparse_start = std::time::Instant::now();
+            match crate::pirls::SparseXtwxPrecomputed::build(sparse_design.as_ref(), &weights_owned)
+            {
+                Ok(precomp) => {
+                    log::debug!(
+                        "[gaussian-fixed-cache] sparse XᵀWX nnz={} built in {:.3} ms",
+                        precomp.xtwxvalues.len(),
+                        sparse_start.elapsed().as_secs_f64() * 1e3
+                    );
+                    Some(Arc::new(precomp))
+                }
+                Err(e) => {
+                    log::debug!(
+                        "[gaussian-fixed-cache] sparse XᵀWX build failed; falling back: {e}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let cache = Arc::new(crate::pirls::GaussianFixedCache {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
@@ -6990,14 +7007,22 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        // The weights of a Gaussian-identity fit never move, so its product is kept.
+        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
+        // Gaussian-Identity fast path: reuse the per-RemlState `XᵀWX` cache
+        // built once from constant weights. The outer REML loop never
+        // mutates W for Gaussian, so the inner sparse assemble can scatter
+        // these values directly instead of re-running the SpGEMM.
         let gaussian_cache = self.gaussian_fixed_cache_if_eligible();
+        let precomputed_xtwx = gaussian_cache
+            .as_ref()
+            .and_then(|c| c.xtwx_sparse_orig.as_ref().map(|arc| arc.as_ref()));
         let (hessian_weights, _, _) = self.hessian_surface_arrays(pirls_result.as_ref())?;
         let sparse_system = assemble_and_factor_sparse_penalized_system(
+            &mut workspace,
             x_sparse,
             &hessian_weights,
             &s_lambda,
-            gaussian_cache.as_ref().and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
+            precomputed_xtwx,
         )?;
         let lambdas_slice = lambdas.as_slice().ok_or_else(|| {
             EstimationError::InvalidInput(
@@ -7049,8 +7074,6 @@ impl<'a> RemlState<'a> {
             geometry: decision,
             h_total: Arc::new(Array2::zeros((0, 0))),
             sparse_exact: Some(Arc::new({
-                let logdet_h =
-                    gam_linalg::sparse_exact::logdet_from_factor(&sparse_system.factor)?;
                 let factor = Arc::new(sparse_system.factor);
                 // Takahashi selected inverse on the filled pattern of the factor
                 // already computed for log|H| (#3634): H^{-1} entries there make
@@ -7062,7 +7085,7 @@ impl<'a> RemlState<'a> {
                     factor,
                     takahashi,
                     hessian: Arc::new(sparse_system.h_sparse),
-                    logdet_h,
+                    logdet_h: sparse_system.logdet_h,
                     logdet_s_pos,
                     penalty_rank,
                     det1_values: Arc::new(det1_values),
