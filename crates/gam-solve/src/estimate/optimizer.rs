@@ -1583,7 +1583,6 @@ where
         let (sigma, nu) = student_t_outer_point(scale, 0.0, 0.0);
         cfg.likelihood = cfg.likelihood.clone().with_student_t(sigma, nu);
     }
-    reject_prefit_unpenalized_rank_deficiency(w, &x_fit, &canonical)?;
     let jeffreys_arming_evidence =
         arm_jeffreys_on_prefit_binomial_separation(&mut cfg, opts, y, w, &x_fit, &canonical)?;
 
@@ -1681,6 +1680,15 @@ where
         Some(active_nullspace_dims.clone()),
         None,
         fit_linear_constraints.clone(),
+    )?;
+    reject_prefit_unpenalized_rank_deficiency(
+        w,
+        reml_state.x(),
+        reml_state
+            .gaussian_fixed_cache_if_eligible()
+            .as_ref()
+            .map(|cache| &cache.xtwx_orig),
+        reml_state.canonical_penalties(),
     )?;
     reml_state.set_rho_prior(opts.rho_prior.clone());
     // #1082: this search decides the #784 block-local correction's admission
