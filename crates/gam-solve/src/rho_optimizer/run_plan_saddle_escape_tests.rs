@@ -617,6 +617,13 @@ fn criterion_contradicts_a_lying_hessian_and_the_point_certifies_2612() {
 fn audit_with_a_missing_term(
     eval: fn(&Array1<f64>) -> OuterEval,
 ) -> Result<OuterResult, OuterStationaryPointRejection> {
+    audit_with_curvature(eval, true)
+}
+
+fn audit_with_curvature(
+    eval: fn(&Array1<f64>) -> OuterEval,
+    lacks_a_term: bool,
+) -> Result<OuterResult, OuterStationaryPointRejection> {
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Dense)
@@ -625,8 +632,10 @@ fn audit_with_a_missing_term(
         (),
         move |_: &mut (), rho: &Array1<f64>| Ok(eval(rho).cost),
         move |_: &mut (), rho: &Array1<f64>| {
-            crate::estimate::outer_eval_capture::missing_curvature_record()
-                .get_or_init(|| "one second derivative");
+            if lacks_a_term {
+                crate::estimate::outer_eval_capture::missing_curvature_record()
+                    .get_or_init(|| "one second derivative");
+            }
             Ok(eval(rho))
         },
         None::<fn(&mut ())>,
@@ -675,6 +684,20 @@ fn an_incomplete_hessian_is_reported_as_not_checked() {
     let rejection = audit_with_a_missing_term(saddle_eval)
         .expect_err("the criterion falls along the saddle's axis");
     assert!(rejection.result.saddle_escape_reseed.is_some());
+}
+
+/// A gradient above the first-order band is admitted by the Newton decrease that is left, which a
+/// Hessian without all its terms does not bound.
+#[test]
+fn an_incomplete_hessian_bounds_no_gradient() {
+    let tilted_bowl: fn(&Array1<f64>) -> OuterEval = |rho| OuterEval {
+        cost: 0.5 * rho.dot(rho) + 1.0e-4 * rho[0],
+        gradient: rho + &array![1.0e-4, 0.0],
+        hessian: HessianValue::Dense(ndarray::Array2::eye(2)),
+        inner_beta_hint: None,
+    };
+    assert!(audit_with_curvature(tilted_bowl, false).is_ok());
+    assert!(audit_with_curvature(tilted_bowl, true).is_err());
 }
 
 // A saddle whose descent is real but lives BELOW the old fixed ladder's last

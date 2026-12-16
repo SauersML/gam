@@ -3953,9 +3953,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // bound, ρ and non-ρ alike. See `certificate_railed_coordinates` for why
     // the λ-block report cannot be used here.
     let certificate_railed = certificate_railed_coordinates(&result.rho, config);
-    let decrement_decided = analytic_hessian
+    // A Hessian that lacks terms bounds nothing, so the first-order ladder decides there.
+    let bounding_hessian = analytic_hessian
         .as_ref()
         .or(screening_bound_curvature.as_ref())
+        .filter(|_| terminal_evidence.missing_curvature.get().is_none());
+    let decrement_decided = bounding_hessian
         .and_then(|hessian| {
             match outer_decrement_verdict(
                 config,
@@ -4002,9 +4005,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         );
         stationarity_bound = *bound;
         bound_source = *source;
-    } else if let Some(hessian) = analytic_hessian
-        .as_ref()
-        .or(screening_bound_curvature.as_ref())
+    } else if let Some(hessian) = bounding_hessian
         // At the criterion's curvature resolution, the same standard the ARC
         // bridge's in-loop stop takes its decrement at (#2817). A negative
         // eigenvalue below that resolution is withdrawn by the adjudication, not
@@ -4489,13 +4490,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             )
         }),
         // #3331: the Newton decrement bounds the decrease left to the minimum;
-        // no other rung bounds the criterion value, so only it records one. A Hessian that
-        // lacks terms bounds nothing.
+        // no other rung bounds the criterion value, so only it records one.
         criterion_error: decrement_decided
             .as_ref()
-            .filter(|_| {
-                !flatness_moved_face && terminal_evidence.missing_curvature.get().is_none()
-            })
+            .filter(|_| !flatness_moved_face)
             .and_then(|(decision, _)| match &decision.verdict {
                 opt::DecrementVerdict::Certified(evidence) => Some(CriterionErrorBound {
                     decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
@@ -4709,17 +4707,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             }
         }
     }
-    // A Hessian that lacks terms settles nothing by itself: a positive one shows no minimum and a
-    // negative one refuses no point. A descent the criterion itself resolved still refuses.
-    if let Some(&missing) = terminal_evidence.missing_curvature.get()
-        && !criterion_descends
+    if !criterion_descends
+        && super::decrement_bands::withhold_unchecked_curvature(
+            context,
+            &terminal_evidence,
+            &mut certificate,
+        )
     {
-        log::warn!(
-            "{context}: the curvature at the optimum was not checked, because the model does not \
-             publish {missing}"
-        );
-        certificate.curvature = CurvatureEvidence::Incomplete { missing };
-        certificate.curvature_floor = None;
         result.criterion_certificate = Some(certificate.clone());
         curvature_requirement_met = certificate_meets_curvature_requirement(
             &certificate,

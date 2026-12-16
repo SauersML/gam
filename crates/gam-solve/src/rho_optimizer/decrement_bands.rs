@@ -3,6 +3,7 @@
 
 use super::run::{OuterConfig, StationarityBoundSource};
 use crate::estimate::outer_eval_capture::CertificateEvidence;
+use crate::model_types::{CurvatureEvidence, OuterCriterionCertificate};
 use ndarray::{Array1, Array2};
 
 /// The error bands of a Newton-decrement stationarity certificate at a point
@@ -459,4 +460,25 @@ pub(crate) fn decrement_stationarity_bound(
         opt::DecrementVerdict::NotPositiveDefinite { .. } => None,
         _ => Some((0.0, StationarityBoundSource::NewtonDecrementUndecided)),
     }
+}
+
+/// Mark the curvature of a certificate as not checked where the outer Hessian lacks terms the
+/// model does not publish, and say whether it was marked. Such a Hessian settles nothing by
+/// itself: a positive one shows no minimum and a negative one refuses no point. The caller keeps
+/// the verdict where the criterion itself fell along the negative direction.
+pub(crate) fn withhold_unchecked_curvature(
+    context: &str,
+    evidence: &CertificateEvidence,
+    certificate: &mut OuterCriterionCertificate,
+) -> bool {
+    let Some(&missing) = evidence.missing_curvature.get() else {
+        return false;
+    };
+    log::warn!(
+        "{context}: the curvature at the optimum was not checked, because the model does not \
+         publish {missing}"
+    );
+    certificate.curvature = CurvatureEvidence::Incomplete { missing };
+    certificate.curvature_floor = None;
+    true
 }

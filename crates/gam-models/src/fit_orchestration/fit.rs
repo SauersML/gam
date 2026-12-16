@@ -2870,10 +2870,9 @@ fn survival_unified_fit_result(
     // compute. The sibling conditional covariance right above was persisted for
     // the same reason under #2373; this is the other half of that fix.
     //
-    // A fit whose lambda WAS selected publishes the covariance averaged over the
-    // uncertainty of rho, from the analytic LAML rho-Hessian the certificate judged
-    // (#2912), through the function the custom-family routes publish theirs with. The
-    // ambient law is corrected and then truncated to the cone, node by node (gam#3229).
+    // A fit whose lambda WAS selected publishes the covariance with the uncertainty of
+    // rho, from the analytic LAML rho-Hessian the certificate judged (#2912), through the
+    // function the custom-family routes publish theirs with.
     // A refused interior keeps the typed absence: handing back `Vb` under a corrected
     // request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
