@@ -11,9 +11,6 @@ use gam_math::special::binomial_coefficient_f64 as binomial_f64;
 use statrs::function::gamma::{gamma as gamma_fn, ln_gamma};
 use std::sync::OnceLock;
 
-/// Gauss-Legendre nodes and weights on `[-1, 1]`; the canonical
-/// implementation lives in `gam-math` (previously triplicated across
-/// gam-terms / gam-model-kernels / gam-models).
 pub(crate) use gam_math::special::gauss_legendre as compute_gauss_legendre;
 
 pub(crate) fn gauss_legendre_64() -> &'static (Vec<f64>, Vec<f64>) {

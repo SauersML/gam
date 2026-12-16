@@ -410,7 +410,7 @@ fn record_null_deviance(
     let nested = design.intercept_range.len() == 1 && offset.iter().all(|&o| o == 0.0);
     fit.artifacts.null_deviance = nested
         .then(|| {
-            let likelihood = gam_spec::GlmLikelihoodSpec {
+            let likelihood = gam_problem::GlmLikelihoodSpec {
                 spec: fit
                     .likelihood_family
                     .clone()
@@ -1491,7 +1491,7 @@ fn publish_raw_gaussian_location_scale_predictors(
                 degree,
                 penalty_metadata: None,
                 beta: beta.clone(),
-                index_shift: None,
+                frozen_index_beta: None,
             };
             let share = runtime
                 .contribution(&eta_location)

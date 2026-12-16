@@ -507,9 +507,8 @@ fn score_row_state(fit: &UnifiedFitResult, n_rows: usize) -> Option<ScoreRowStat
     {
         return None;
     }
-    // The working score `s = W_F ⊙ (z − η̂)`: the same object the outer
-    // REML/LAML gradient calls its working residual (`reml/hyper.rs`), so the
-    // score this test differentiates is the score the fit itself solved to zero.
+    // The working score `s = W_F ⊙ (z − η̂)`, which the fit itself solved to zero. For a Firth
+    // fit it carries the Jeffreys score, unlike `PirlsResult::likelihood_score`.
     let score = &pirls.solveweights * &(&pirls.solveworking_response - &pirls.final_eta);
     let hessian_weights = pirls.finalweights.to_owned();
     let score_weights = pirls.solveweights.to_owned();
@@ -556,10 +555,10 @@ pub fn basis_adequacy_canonical_family(
         return None;
     }
     match (&likelihood.response, &likelihood.link) {
-        (ResponseFamily::Binomial, InverseLink::Standard(gam_spec::StandardLink::Logit)) => {
+        (ResponseFamily::Binomial, InverseLink::Standard(gam_problem::StandardLink::Logit)) => {
             Some(CanonicalExponentialFamily::BinomialLogit)
         }
-        (ResponseFamily::Poisson, InverseLink::Standard(gam_spec::StandardLink::Log)) => {
+        (ResponseFamily::Poisson, InverseLink::Standard(gam_problem::StandardLink::Log)) => {
             Some(CanonicalExponentialFamily::PoissonLog)
         }
         _ => None,

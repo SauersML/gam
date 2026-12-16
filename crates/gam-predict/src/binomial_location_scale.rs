@@ -564,7 +564,7 @@ impl PredictableModel for BinomialLocationScalePredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_spec::StandardLink;
+    use gam_problem::StandardLink;
     use ndarray::array;
 
     /// The reported η is the standardized threshold `q0 = -η_t/σ`, so its SE
@@ -660,7 +660,7 @@ mod tests {
             inverse_link: InverseLink::Standard(StandardLink::Probit),
             link_wiggle: Some(SavedLinkWiggleRuntime {
                 knots: knots.to_vec(), degree: 3, penalty_metadata: None,
-                beta: beta.iter().skip(2).copied().collect(), index_shift: None,
+                beta: beta.iter().skip(2).copied().collect(), frozen_index_beta: None,
             }),
         };
         let input = PredictInput {

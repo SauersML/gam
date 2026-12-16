@@ -77,7 +77,7 @@ use gam_solve::mixture_link::{
 };
 use gam_solve::model_types::{FitGeometry, FittedLinkState, UnifiedFitResult};
 use gam_solve::quadrature::QuadratureContext;
-use gam_spec::{InverseLink, LikelihoodSpec, ResponseFamily};
+use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -857,102 +857,20 @@ where
     Ok(local[0][0].mapv(|v| v.max(0.0).sqrt()))
 }
 
-#[derive(Clone, Copy)]
-struct LinkWiggleGradientLayout {
-    p_main: usize,
-    p_total: usize,
-    wiggle_col_start: usize,
-}
-
-/// Rows of `∂η/∂β` for a fitted link-wiggle predictor, in the joint
+/// `[X, B(u)]`: the design of a standard link-wiggle fit in its joint
 /// `[Mean, LinkWiggle]` coefficient frame.
 ///
-/// The fitted predictor is `η = X·β_m + offset + B(u)·β_w`, and the warp index
-/// is `u = X·β_m + offset + X·s` (#2141) — so `u` itself moves with `β_m` and
-/// the chain rule gives
-///
-/// ```text
-/// ∂η/∂β_m = diag(1 + B'(u)·β_w) · X = diag(dq/dq0) · X
-/// ∂η/∂β_w = B(u)
-/// ```
-///
-/// The joint VALUE operator `[X, B(u)]` reproduces `η̂` exactly at the fitted
-/// coefficients but is NOT this derivative: its Mean block is missing the warp
-/// slope `dq/dq0`. Pairing the value operator with a coefficient covariance
-/// therefore mis-states `Var(η)` by exactly that factor, so the standard-error
-/// path and the public affine export must share ONE gradient authority — this
-/// function. `runtime.design` and `runtime.derivative_q0` are both evaluated at
-/// the frozen index, so the value block returned here is bit-identical to the
-/// `B(u)` the value operator carries.
-fn link_wiggle_eta_gradient_rows(
-    design_rows: &Array2<f64>,
-    warp_index_rows: &Array1<f64>,
+/// The fit held the warp index `u` fixed (#2141), so its predictor
+/// `η = X·β + offset + B(u)·β_w` is linear in the joint coefficients. This one
+/// matrix is therefore its value operator and its derivative, and the operator
+/// the fit's covariances belong to.
+fn frozen_warp_design(
     runtime: &SavedLinkWiggleRuntime,
-    layout: LinkWiggleGradientLayout,
-) -> Result<Array2<f64>, String> {
-    let p_w = runtime.beta.len();
-    let rows_in_chunk = warp_index_rows.len();
-    if design_rows.nrows() != rows_in_chunk {
-        return Err(format!(
-            "link-wiggle eta gradient: mean design has {} rows but the warp index has {rows_in_chunk}",
-            design_rows.nrows()
-        ));
-    }
-    if design_rows.ncols() != layout.p_main {
-        return Err(format!(
-            "link-wiggle eta gradient: mean design has {} columns but the Mean block has {}",
-            design_rows.ncols(),
-            layout.p_main
-        ));
-    }
-    if layout.wiggle_col_start + p_w != layout.p_total {
-        return Err(format!(
-            "link-wiggle eta gradient: wiggle block [{}, {}) does not fill the {}-wide joint frame",
-            layout.wiggle_col_start,
-            layout.wiggle_col_start + p_w,
-            layout.p_total
-        ));
-    }
-    let wiggle_design = runtime.design(warp_index_rows)?;
-    let dq_dq0 = runtime.derivative_q0(warp_index_rows)?;
-    let mut grad = Array2::<f64>::zeros((rows_in_chunk, layout.p_total));
-    for i in 0..rows_in_chunk {
-        let dqi = dq_dq0[i];
-        for j in 0..layout.p_main {
-            grad[[i, j]] = dqi * design_rows[[i, j]];
-        }
-    }
-    grad.slice_mut(ndarray::s![
-        ..,
-        layout.wiggle_col_start..layout.wiggle_col_start + p_w
-    ])
-    .assign(&wiggle_design);
-    Ok(grad)
-}
-
-fn link_wiggle_eta_se_from_backend(
-    backend: &PredictionCovarianceBackend<'_>,
-    n_rows: usize,
-    design: &DesignMatrix,
-    q0_base: &Array1<f64>,
-    runtime: &SavedLinkWiggleRuntime,
-    layout: LinkWiggleGradientLayout,
-    dimension_label: &str,
-) -> Result<Array1<f64>, EstimationError> {
-    if backend.nrows() != layout.p_total {
-        return Err(EstimationError::InvalidInput(format!(
-            "{dimension_label}: expected parameter dimension {}, got {}",
-            layout.p_total,
-            backend.nrows()
-        )));
-    }
-    linear_predictor_se_from_backend(backend, n_rows, |rows| {
-        let q0_chunk = q0_base.slice(ndarray::s![rows.clone()]).to_owned();
-        let x_main = design_row_chunk(design, rows)?;
-        Ok(vec![link_wiggle_eta_gradient_rows(
-            &x_main, &q0_chunk, runtime, layout,
-        )?])
-    })
+    input: &PredictInput,
+) -> Result<DesignMatrix, EstimationError> {
+    let index = runtime.frozen_index(&input.design, &input.offset)?;
+    let warp = DesignMatrix::from(runtime.design(&index)?);
+    DesignMatrix::hstack(vec![input.design.clone(), warp]).map_err(EstimationError::InvalidInput)
 }
 
 fn padded_design_standard_errors_from_backend(
@@ -1609,7 +1527,7 @@ pub(crate) fn enrich_posterior_mean_bounds(
     result: &mut PredictPosteriorMeanResult,
     confidence_level: f64,
     reference: IntervalReference,
-    family: gam_spec::LikelihoodSpec,
+    family: gam_problem::LikelihoodSpec,
     link_kind: Option<&InverseLink>,
     mean_standard_error: Array1<f64>,
 ) -> Result<(), EstimationError> {
@@ -3323,7 +3241,7 @@ mod tests {
         UnifiedFitResult, UnifiedFitResultParts,
     };
     use gam_solve::pirls::PirlsStatus;
-    use gam_spec::StandardLink;
+    use gam_problem::StandardLink;
     use ndarray::{Array1, Array2, array};
 
     fn expect_estimation_error<T>(
@@ -3349,7 +3267,7 @@ mod tests {
             ..PredictUncertaintyOptions::default()
         };
 
-        let beta_seed = gam_spec::LikelihoodSpec::new(
+        let beta_seed = gam_problem::LikelihoodSpec::new(
             ResponseFamily::Beta { phi: 1.0 },
             InverseLink::Standard(StandardLink::Logit),
         );
@@ -3367,7 +3285,7 @@ mod tests {
             "bare Vb must not build a Beta observation interval from the seed phi"
         );
 
-        let nb_seed = gam_spec::LikelihoodSpec::new(
+        let nb_seed = gam_problem::LikelihoodSpec::new(
             ResponseFamily::NegativeBinomial {
                 theta: 1.0,
                 theta_fixed: false,
@@ -3388,7 +3306,7 @@ mod tests {
             "bare Vb must not build an estimated-NB observation interval from the seed theta"
         );
     
-        let gaussian = gam_spec::LikelihoodSpec::gaussian_identity();
+        let gaussian = gam_problem::LikelihoodSpec::gaussian_identity();
         let output = predict_gamwith_uncertainty(x.view(), beta.view(), offset.view(), gaussian.clone(), &covariance, &options).unwrap();
         assert!(output.observation_lower.is_none() && output.observation_upper.is_none());
         let error = predictive_standard_error(&gaussian, &array![0.0], &array![0.1], &covariance).expect_err("raw covariance has no Gaussian residual scale");
@@ -3407,7 +3325,7 @@ mod tests {
         let state = gam_solve::mixture_link::sas_link_state_from_raw(0.7, -0.4)
             .expect("valid SAS link state");
         let family =
-            gam_spec::LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(state));
+            gam_problem::LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(state));
         let options = PredictUncertaintyOptions {
             confidence_level: 0.95,
             covariance_mode: InferenceCovarianceMode::Conditional,
@@ -3451,12 +3369,12 @@ mod tests {
             training_response_fingerprint: None,
             log_lambdas: Array1::zeros(0),
             lambdas: Array1::zeros(0),
-            likelihood_family: Some(gam_spec::LikelihoodSpec::gaussian_identity()),
+            likelihood_family: Some(gam_problem::LikelihoodSpec::gaussian_identity()),
             // A known unit scale (`σ = 1` below): this fixture carries a bare
             // covariance and no inference, so there is no `n − edf` a
             // profiled scale could be referred to.
-            likelihood_scale: gam_spec::LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-            log_likelihood_normalization: gam_spec::LogLikelihoodNormalization::Full,
+            likelihood_scale: gam_problem::LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
+            log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
             log_likelihood: 0.0,
             deviance: 0.0,
             reml_score: Some(0.0),
@@ -3654,7 +3572,7 @@ mod tests {
             array![[1.0]].view(),
             fit.beta.view(),
             array![0.0].view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &options,
         )
@@ -3685,7 +3603,7 @@ mod tests {
             design.view(),
             fit.beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &options,
         )
@@ -3733,9 +3651,9 @@ mod tests {
             training_response_fingerprint: None,
             log_lambdas: Array1::zeros(0),
             lambdas: Array1::zeros(0),
-            likelihood_family: Some(gam_spec::LikelihoodSpec::gaussian_identity()),
-            likelihood_scale: gam_spec::LikelihoodScaleMetadata::ProfiledGaussian,
-            log_likelihood_normalization: gam_spec::LogLikelihoodNormalization::Full,
+            likelihood_family: Some(gam_problem::LikelihoodSpec::gaussian_identity()),
+            likelihood_scale: gam_problem::LikelihoodScaleMetadata::ProfiledGaussian,
+            log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
             log_likelihood: 0.0,
             deviance: 0.0,
             reml_score: Some(0.0),
@@ -3788,15 +3706,15 @@ mod tests {
             training_response_fingerprint: None,
             log_lambdas: Array1::zeros(0),
             lambdas: Array1::zeros(0),
-            likelihood_family: Some(gam_spec::LikelihoodSpec::royston_parmar()),
+            likelihood_family: Some(gam_problem::LikelihoodSpec::royston_parmar()),
             // Royston-Parmar carries no scalar GLM dispersion, so a `phi` is not
             // a value this family owns. `LikelihoodSpec::default_scale_metadata`
             // maps RoystonParmar -> Unspecified, and `resolved_scale` rejects any
             // other pairing atomically inside `try_from_parts` -- so the fixture
             // never built a fit at all and died at `.expect("survival fit")`,
             // long before reaching the posterior-mean assertion it exists to make.
-            likelihood_scale: gam_spec::LikelihoodScaleMetadata::Unspecified,
-            log_likelihood_normalization: gam_spec::LogLikelihoodNormalization::Full,
+            likelihood_scale: gam_problem::LikelihoodScaleMetadata::Unspecified,
+            log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
             log_likelihood: 0.0,
             deviance: 0.0,
             reml_score: Some(0.0),
@@ -3840,7 +3758,7 @@ mod tests {
             beta_slope: array![-0.4],
             beta_score_warp: None,
             beta_link_dev: None,
-            base_link: InverseLink::Standard(gam_spec::StandardLink::Probit),
+            base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
             z_column: "z".to_string(),
             latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
             latent_measure: LatentMeasureKind::StandardNormal,
@@ -3940,7 +3858,7 @@ mod tests {
             x,
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::royston_parmar(),
+            gam_problem::LikelihoodSpec::royston_parmar(),
         )
         .expect("royston-parmar point prediction");
         let expected_eta = array![0.4, 1.2];
@@ -3975,7 +3893,7 @@ mod tests {
             x,
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::royston_parmar(),
+            gam_problem::LikelihoodSpec::royston_parmar(),
             &fit,
             &options,
         )
@@ -4021,7 +3939,7 @@ mod tests {
             x.clone(),
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &base_options,
         )
@@ -4030,7 +3948,7 @@ mod tests {
             x.clone(),
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &options_fused,
         )
@@ -4058,7 +3976,7 @@ mod tests {
             x,
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &options_mismatched,
         )
@@ -4409,7 +4327,7 @@ mod tests {
             "Surv(t0, t1, event) ~ 1".to_string(),
             ModelKind::Survival,
             FittedFamily::Survival {
-                likelihood: gam_spec::LikelihoodSpec::royston_parmar(),
+                likelihood: gam_problem::LikelihoodSpec::royston_parmar(),
                 survival_likelihood: Some("location-scale".to_string()),
                 survival_distribution: None,
                 frailty: gam_models::survival::lognormal_kernel::FrailtySpec::None,
@@ -4430,7 +4348,7 @@ mod tests {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(), ModelKind::Standard,
             FittedFamily::Standard {
-                likelihood: gam_spec::LikelihoodSpec::gaussian_identity(),
+                likelihood: gam_problem::LikelihoodSpec::gaussian_identity(),
                 link: Some(StandardLink::Identity),
                 latent_cloglog_state: None, mixture_state: None, sas_state: None,
             },
@@ -4454,7 +4372,7 @@ mod tests {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(), ModelKind::LocationScale,
             FittedFamily::LocationScale {
-                likelihood: gam_spec::LikelihoodSpec::gaussian_identity(), base_link: None,
+                likelihood: gam_problem::LikelihoodSpec::gaussian_identity(), base_link: None,
             },
             "gaussian-location-scale".to_string(),
         );
@@ -4602,9 +4520,9 @@ mod tests {
             training_response_fingerprint: None,
             log_lambdas: Array1::zeros(0),
             lambdas: Array1::zeros(0),
-            likelihood_family: Some(gam_spec::LikelihoodSpec::gaussian_identity()),
-            likelihood_scale: gam_spec::LikelihoodScaleMetadata::ProfiledGaussian,
-            log_likelihood_normalization: gam_spec::LogLikelihoodNormalization::Full,
+            likelihood_family: Some(gam_problem::LikelihoodSpec::gaussian_identity()),
+            likelihood_scale: gam_problem::LikelihoodScaleMetadata::ProfiledGaussian,
+            log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
             log_likelihood: 0.0,
             deviance: 0.0,
             reml_score: Some(0.0),
@@ -4636,7 +4554,7 @@ mod tests {
     #[test]
     fn test_posterior_mean_eta_is_uncorrected_plugin_for_curved_link() {
         // Poisson log link (curved inverse link → uses_posterior_mean == true).
-        let spec = gam_spec::LikelihoodSpec::poisson_log();
+        let spec = gam_problem::LikelihoodSpec::poisson_log();
         let strategy = strategy_for_spec(&spec);
 
         let beta = array![0.5_f64, -0.3, 0.8];
@@ -4709,7 +4627,7 @@ mod tests {
             x.view(),
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &opts,
         )
@@ -4765,7 +4683,7 @@ mod tests {
             x.view(),
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &fit,
             &conditional_eta_options(),
         )
@@ -4782,7 +4700,7 @@ mod tests {
         }
 
         let mut known = fit.clone();
-        known.likelihood_scale = gam_spec::LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 };
+        known.likelihood_scale = gam_problem::LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 };
         assert_eq!(
             IntervalReference::of_fit(&known).expect("known-scale reference"),
             IntervalReference::Normal
@@ -4792,7 +4710,7 @@ mod tests {
             x.view(),
             beta.view(),
             offset.view(),
-            gam_spec::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodSpec::gaussian_identity(),
             &known,
             &conditional_eta_options(),
         )
@@ -5465,7 +5383,7 @@ mod tests {
     fn beta_logit_moments(eta: f64, se: f64) -> (f64, f64, f64) {
         let strategy = strategy_for_spec(&LikelihoodSpec::new(
             ResponseFamily::Beta { phi: 1.0 },
-            InverseLink::Standard(gam_spec::StandardLink::Logit),
+            InverseLink::Standard(gam_problem::StandardLink::Logit),
         ));
         let quadctx = gam_solve::quadrature::QuadratureContext::new();
         let (mean, variance) = strategy
@@ -5538,7 +5456,7 @@ mod tests {
         let fit = test_fit_with_covariance(array![0.0], Array2::eye(1));
         let strategy = strategy_for_spec(&LikelihoodSpec::new(
             ResponseFamily::Binomial,
-            InverseLink::Standard(gam_spec::StandardLink::Logit),
+            InverseLink::Standard(gam_problem::StandardLink::Logit),
         ));
         let quadctx = gam_solve::quadrature::QuadratureContext::new();
         let (eta, se) = (150.0, 1.0e-3);

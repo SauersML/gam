@@ -1,6 +1,6 @@
 use crate::cubic_cell_kernel as exact_kernel;
 use crate::custom_family::{
-    BatchedOuterGradientTerms, BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
+    BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
@@ -46,7 +46,6 @@ use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
     HyperOperator, InverseLink, StandardLink, WigglePenaltyConfig,
 };
-use gam_solve::estimate::reml::reml_outer_engine::{DenseSpectralOperator, HessianFactorization};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
@@ -2650,8 +2649,14 @@ pub(crate) fn preconditioned_normal_pseudoinverse(
     }
     let mut m_sym = normal_matrix.clone();
     gam_linalg::matrix::symmetrize_in_place(&mut m_sym);
+    // A column that is zero on every row is no direction: its diagonal holds at
+    // most the ridge on its floored penalty, below the normal range, and `1/M_jj`
+    // is infinite.
     let scale: Vec<f64> = (0..p)
-        .map(|j| 1.0 / m_sym[[j, j]].max(f64::MIN_POSITIVE).sqrt())
+        .map(|j| match m_sym[[j, j]] {
+            mass if mass > f64::MIN_POSITIVE => 1.0 / mass.sqrt(),
+            _ => 0.0,
+        })
         .collect();
     let mut m_scaled = m_sym;
     for i in 0..p {

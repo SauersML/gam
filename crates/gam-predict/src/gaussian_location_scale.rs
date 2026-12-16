@@ -7,7 +7,7 @@ use super::*;
 ///
 /// `sigma_floor` is the standardized-response σ floor saved with the fit (the
 /// response's recording-grid bound `δ/√12`, see
-/// `gam_model_kernels::sigma_link::gaussian_resolution_sigma_floor`) and
+/// `gam_models::sigma_link::gaussian_resolution_sigma_floor`) and
 /// `response_scale` maps it back to raw response units. The `exp(η)` term is
 /// already in raw units (the persisted log-σ intercept is shifted by
 /// `+ln(response_scale)` at fit time), so only the floor is scaled here — see
@@ -19,6 +19,25 @@ pub struct GaussianLocationScalePredictor {
     pub response_scale: f64,
     pub covariance: Option<Array2<f64>>,
     pub link_wiggle: Option<SavedLinkWiggleRuntime>,
+}
+
+/// Rows of `∂η/∂[β_μ, β_σ, β_w]` for `η = q + B(q)·β_w`, `q = X·β_μ + offset`.
+///
+/// This fit moves the warp index `q` with the location coefficients, so their
+/// columns carry the warp slope `dη/dq = 1 + B'(q)·β_w`.
+fn warped_location_gradient_rows(
+    x: &Array2<f64>,
+    index: &Array1<f64>,
+    runtime: &SavedLinkWiggleRuntime,
+    p_sigma: usize,
+) -> Result<Array2<f64>, String> {
+    let warp = runtime.design(index)?;
+    let slope = runtime.derivative_q0(index)?.insert_axis(ndarray::Axis(1));
+    let p_mu = x.ncols();
+    let mut gradient = Array2::zeros((x.nrows(), p_mu + p_sigma + warp.ncols()));
+    gradient.slice_mut(ndarray::s![.., ..p_mu]).assign(&(x * &slope));
+    gradient.slice_mut(ndarray::s![.., p_mu + p_sigma..]).assign(&warp);
+    Ok(gradient)
 }
 
 /// `sqrt(E[(floor + exp(Z))²])` for `Z ~ N(mean, variance)`. Form square
@@ -64,7 +83,7 @@ impl GaussianLocationScalePredictor {
         let eta_noise = self.eta_noise(design_noise, offset_noise)?;
         let scaled_floor = self.response_scale * self.sigma_floor;
         Ok(eta_noise.mapv(|eta| {
-            gam_model_kernels::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta)
+            gam_models::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta)
         }))
     }
 
@@ -141,7 +160,7 @@ impl GaussianLocationScalePredictor {
         let (eta_noise, log_sigma_var) = self.log_sigma_posterior(input, &backend)?;
         let scaled_floor = self.response_scale * self.sigma_floor;
         Ok(Array1::from_shape_fn(eta_noise.len(), |i| {
-            gam_model_kernels::sigma_link::logb_sigma_posterior_mean_with_floor_scalar(
+            gam_models::sigma_link::logb_sigma_posterior_mean_with_floor_scalar(
                 scaled_floor,
                 eta_noise[i],
                 log_sigma_var[i],
@@ -196,20 +215,12 @@ impl GaussianLocationScalePredictor {
             )));
         }
         if let Some(runtime) = self.link_wiggle.as_ref() {
-            let eta_base = input.design.dot(&self.beta_mu) + &input.offset;
-            link_wiggle_eta_se_from_backend(
-                backend,
-                eta_len,
-                &input.design,
-                &eta_base,
-                runtime,
-                LinkWiggleGradientLayout {
-                    p_main: p_mu,
-                    p_total,
-                    wiggle_col_start: p_mu + p_sigma,
-                },
-                "gaussian location-scale covariance mismatch",
-            )
+            let index = input.design.dot(&self.beta_mu) + &input.offset;
+            linear_predictor_se_from_backend(backend, eta_len, |rows| {
+                let x = design_row_chunk(&input.design, rows.clone())?;
+                let index = index.slice(ndarray::s![rows]).to_owned();
+                Ok(vec![warped_location_gradient_rows(&x, &index, runtime, p_sigma)?])
+            })
         } else {
             padded_design_standard_errors_from_backend(
                 &input.design,
@@ -413,8 +424,46 @@ impl PredictableModel for GaussianLocationScalePredictor {
 }
 
 #[cfg(test)]
-mod noise_moment_tests {
-    use super::shifted_lognormal_root_second_moment;
+mod tests {
+    use super::*;
+    use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
+    use ndarray::array;
+
+    /// The warp index moves with the location coefficients in this model, so
+    /// `∂η/∂β_μ` is not the bare design. Checked against central differences of
+    /// the predictor rebuilt at each perturbed coefficient.
+    #[test]
+    fn warped_location_gradient_is_the_predictors_derivative() {
+        let knots = array![-1.6, -1.6, -1.6, -1.6, -0.88, 0.04, 1.48, 2.4, 2.4, 2.4, 2.4];
+        let width = monotone_wiggle_basis_with_derivative_order(array![0.0].view(), &knots, 3, 0)
+            .expect("warp basis")
+            .ncols();
+        let runtime = SavedLinkWiggleRuntime {
+            knots: knots.to_vec(),
+            degree: 3,
+            penalty_metadata: None,
+            beta: (0..width).map(|j| 0.35 + 0.11 * j as f64).collect(),
+            frozen_index_beta: None,
+        };
+        let x = array![[1.0, -0.60], [1.0, -0.20], [1.0, 0.15], [1.0, 0.55], [1.0, 0.90]];
+        let offset = array![0.05, -0.10, 0.00, 0.20, -0.15];
+        let beta = array![0.30, 0.85];
+        let eta = |beta: &Array1<f64>| runtime.apply(&(x.dot(beta) + &offset)).expect("predictor");
+        let index = x.dot(&beta) + &offset;
+        let gradient = warped_location_gradient_rows(&x, &index, &runtime, 3).expect("gradient");
+        assert_eq!(gradient.dim(), (5, 2 + 3 + width));
+        assert!(gradient.slice(ndarray::s![.., 2..5]).iter().all(|&v| v == 0.0));
+        let h = 1e-6;
+        for column in 0..2 {
+            let mut step = Array1::zeros(2);
+            step[column] = h;
+            let central = (eta(&(&beta + &step)) - eta(&(&beta - &step))) / (2.0 * h);
+            for row in 0..5 {
+                let error = (gradient[[row, column]] - central[row]).abs();
+                assert!(error < 1e-6, "row {row} column {column}: off by {error:.3e}");
+            }
+        }
+    }
 
     #[test]
     fn gaussian_noise_sd_retains_extreme_finite_standard_deviations() {

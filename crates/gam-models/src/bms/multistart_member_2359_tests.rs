@@ -14,10 +14,10 @@ use super::row_kernel::{
 use super::*;
 use crate::custom_family::{BlockwiseFitOptions, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-use gam_model_api::families::custom_family::IndependentOuterSearch;
+use gam_problem::custom_family::IndependentOuterSearch;
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A rigid probit family on 24 rows and a β-state for it.
 pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
@@ -60,9 +60,7 @@ pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlo
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),
         ),
-        auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         outer_start_levels: None,
-        auto_subsample_last_rho: Arc::new(Mutex::new(None)),
     };
     let marginal_beta = Array1::from_vec(vec![-0.2, 0.3, -0.15]);
     let slope_beta = Array1::from_vec(vec![0.4, -0.25]);
@@ -198,9 +196,7 @@ fn flex_fixture() -> (BernoulliMarginalSlopeFamily, Array2<f64>, Array2<f64>, us
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),
         ),
-        auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         outer_start_levels: None,
-        auto_subsample_last_rho: Arc::new(Mutex::new(None)),
     };
     (family, marginal_x, slope_x, link_width)
 }
