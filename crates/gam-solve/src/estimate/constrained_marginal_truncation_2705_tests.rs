@@ -260,7 +260,7 @@ fn a_slack_constraint_leaves_the_corrected_covariance_alone() {
         .smoothing_corrected(&conditional_covariance(), &smoothing_increment(), &Array1::zeros(2))
         .expect("available moments");
     assert_eq!(ambient, &conditional_covariance() + &smoothing_increment());
-    assert_eq!(law.truncated_covariance(&ambient), Ok(ambient));
+    assert_eq!(law.covariance(&ambient), Ok(ambient));
 }
 
 /// Beside an active bound the corrected law agrees with the average over the smoothing parameter.
@@ -302,7 +302,7 @@ fn the_corrected_law_is_the_average_over_log_lambda_beside_an_active_bound() {
     };
     let first_moments = |ambient: &Array2<f64>, law: &ConstrainedPosteriorGeometry| {
         let mean = law.posterior_mean().expect("available moments")[0];
-        let covariance = law.truncated_covariance(ambient).expect("a covariance");
+        let covariance = law.covariance(ambient).expect("a covariance");
         (mean, covariance[[0, 0]])
     };
 

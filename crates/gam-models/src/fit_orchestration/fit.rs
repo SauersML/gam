@@ -2808,7 +2808,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
     {
-        (Some(geometry), Some(ambient)) => Some(geometry.truncated_covariance(ambient)?),
+        (Some(geometry), Some(ambient)) => Some(geometry.covariance(ambient)?),
         _ => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
@@ -2935,7 +2935,7 @@ fn survival_unified_fit_result(
                 let truncated = geometry
                     .slope_at_mode(penalized_hessian.as_array(), 1.0)
                     .and_then(|slope| geometry.smoothing_corrected(conditional, correction, &slope))
-                    .and_then(|(ambient, law)| law.truncated_covariance(&ambient));
+                    .and_then(|(ambient, law)| law.covariance(&ambient));
                 match truncated {
                     Ok(truncated) => Some(truncated),
                     Err(detail) => {

@@ -2438,7 +2438,7 @@ pub(crate) fn smoothing_corrected(
         Some(posterior) => posterior
             .slope_at_mode(geometry.penalized_hessian.as_array(), 1.0)
             .and_then(|slope| posterior.smoothing_corrected(&ambient, &correction, &slope))
-            .and_then(|(ambient, law)| law.truncated_covariance(&ambient)),
+            .and_then(|(ambient, law)| law.covariance(&ambient)),
         None => Ok(ambient + &correction),
     };
     Ok(truncated
@@ -3739,7 +3739,7 @@ mod smoothing_corrected_tests {
             truncation,
         );
         let reported = posterior
-            .truncated_covariance(&ambient)
+            .covariance(&ambient)
             .expect("the reported covariance");
         let geometry = FitGeometry {
             coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
