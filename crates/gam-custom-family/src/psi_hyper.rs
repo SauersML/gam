@@ -292,8 +292,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             specs,
             options,
             &hyper_layout,
-            &per_block,
-            inner.penalties.s_lambdas(),
+            &inner.penalties,
             jeffreys
                 .as_ref()
                 .map(|jeffreys| &jeffreys.calculus),
@@ -905,8 +904,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         specs,
         options,
         &hyper_layout,
-        &per_block,
-        inner.penalties.s_lambdas(),
+        &inner.penalties,
         None,
         false,
         EvalMode::ValueAndGradient,

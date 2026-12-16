@@ -20,7 +20,7 @@ struct PsiRow {
     ld_s: f64,
 }
 
-pub struct PsiCalculus<F> {
+pub(crate) struct PsiCalculus<F> {
     family: F,
     states: Vec<ParameterBlockState>,
     specs: Vec<ParameterBlockSpec>,
@@ -38,19 +38,6 @@ pub struct PsiCalculus<F> {
     completion_priced: bool,
     /// Where the certificate reads which second-order terms the family does not publish.
     missing: Arc<std::sync::OnceLock<&'static str>>,
-}
-
-/// The pseudo-determinant of each block's penalty, which its value and every derivative in
-/// ρ and ψ read, from the eigenspace of the assembled matrix (#192, #318, #2954).
-fn penalty_logdet_blocks(
-    s_lambdas: &[Array2<f64>],
-) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
-    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    s_lambdas
-        .par_iter()
-        .map(|s_lambda| PenaltyPseudologdet::from_assembled(s_lambda.clone(), None))
-        .collect::<Result<_, String>>()
-        .map_err(CustomFamilyError::trial_point)
 }
 
 /// Whether the axis moves its block's design. The likelihood does not depend on a design axis
@@ -161,14 +148,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
     /// The coordinates at the mode `states`, with their callbacks when `eval_mode` asks for the
     /// Hessian. `completion_priced` states whether the criterion's curvature carries the
     /// completion of `jeffreys`.
-    pub fn coordinates(
+    pub(crate) fn coordinates(
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         options: &BlockwiseFitOptions,
         layout: &SharedCustomFamilyHyperLayout,
-        per_block: &[Array1<f64>],
-        s_lambdas: &[Array2<f64>],
+        roots: &BlockPenaltyRoots,
         jeffreys: Option<&Arc<JeffreysCalculus<F>>>,
         completion_priced: bool,
         eval_mode: EvalMode,
@@ -193,8 +179,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             states,
             specs,
             layout,
-            per_block,
-            s_lambdas,
+            roots,
             workspace,
             jeffreys_rows,
             jeffreys,
@@ -209,15 +194,16 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         layout: &SharedCustomFamilyHyperLayout,
-        per_block: &[Array1<f64>],
-        s_lambdas: &[Array2<f64>],
+        roots: &BlockPenaltyRoots,
         workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
         jeffreys_rows: JeffreysPsiWorkspace,
         jeffreys: Option<&Arc<JeffreysCalculus<F>>>,
         completion_priced: bool,
         second_order: bool,
     ) -> Result<ExtCoordBundle, CustomFamilyError> {
-        let lambdas = exact_lambdas_by_block(per_block, "psi hyper log strength")?;
+        let lambdas: Vec<Array1<f64>> = (0..specs.len())
+            .map(|block| roots.block_terms(block).map(|term| term.lambda).collect())
+            .collect();
         let ranges = block_param_ranges(specs);
         let penalties = (0..layout.len())
             .map(|psi| {
@@ -240,7 +226,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             beta: flatten_state_betas(states, specs),
             ranges,
             lambdas,
-            logdet_s: penalty_logdet_blocks(s_lambdas)?,
+            logdet_s: roots.pseudologdets()?,
             penalties,
             workspace,
             jeffreys_rows,

@@ -23,16 +23,13 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
     let jeffreys = OuterJeffreys::at(family, states, specs)?
         .map(|jeffreys| jeffreys.calculus);
-    let unpenalized: Vec<Array2<f64>> = specs
-        .iter()
-        .map(|spec| Array2::zeros((spec.design.ncols(), spec.design.ncols())))
-        .collect();
+    let unpenalized =
+        BlockPenaltyRoots::new(specs, &vec![Array1::zeros(0); specs.len()], None)?;
     PsiCalculus::with_workspace(
         family,
         states,
         specs,
         &Arc::new(layout),
-        &vec![Array1::zeros(0); specs.len()],
         &unpenalized,
         Some(likelihood),
         jeffreys_rows,
