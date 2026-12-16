@@ -131,9 +131,9 @@ pub struct EventHistoryFamily {
     /// The reference population's grid and designs, when the baselines are
     /// the risk sets' marginal rates.
     reference: Option<Arc<ReferenceTables>>,
-    /// The blocks' penalties, whose kernel within the mark blocks is what
-    /// Jeffreys' prior may act on ([`jeffreys::aggregate_penalty`]).
-    penalty: Option<Arc<Array2<f64>>>,
+    /// What penalties and events bound; Jeffreys' prior may act on its kernel
+    /// ([`Self::with_penalties`]).
+    bounded: Option<Arc<Array2<f64>>>,
     jeffreys_armed: bool,
     /// The last joint evaluation, keyed on the exact state it was made at.
     cache: Arc<Mutex<Option<(Vec<f64>, Arc<JointEvaluation>)>>>,
@@ -417,7 +417,7 @@ impl EventHistoryFamily {
             quadrature_tolerance,
             time_scale,
             reference: None,
-            penalty: None,
+            bounded: None,
             jeffreys_armed: false,
             cache: Arc::new(Mutex::new(None)),
             reference_refusal: Arc::new(Mutex::new(None)),
@@ -430,12 +430,6 @@ impl EventHistoryFamily {
         self.reference = reference;
         self.cache = Arc::new(Mutex::new(None));
         self.reference_refusal = Arc::new(Mutex::new(None));
-        self
-    }
-
-    /// Let Jeffreys' prior reach what the penalties of these blocks do not.
-    fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
-        self.penalty = Some(Arc::new(jeffreys::aggregate_penalty(specs, |block| block < self.marks())));
         self
     }
 
@@ -1101,7 +1095,7 @@ impl CustomFamily for EventHistoryFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        self.check_blocks(block_states, specs)?;
+        self.check_blocks(block_states, specs.len())?;
         let joint = self.joint_evaluation(block_states)?;
         Ok(Some(ExactNewtonJointGradientEvaluation {
             log_likelihood: joint.log_likelihood,
@@ -1135,7 +1129,7 @@ impl CustomFamily for EventHistoryFamily {
     }
 
     fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(self.penalty.as_deref().cloned())
+        Ok(self.bounded.as_deref().cloned())
     }
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
@@ -1147,7 +1141,7 @@ impl CustomFamily for EventHistoryFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, None, &[]).map(Some)
+        self.mark_information(block_states, specs.len(), None, &[]).map(Some)
     }
 
     fn joint_jeffreys_information_directional_derivative_with_specs(
@@ -1156,7 +1150,7 @@ impl CustomFamily for EventHistoryFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, None, &[d_beta_flat]).map(Some)
+        self.mark_information(block_states, specs.len(), None, &[d_beta_flat]).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -1166,7 +1160,7 @@ impl CustomFamily for EventHistoryFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
+        self.mark_information(block_states, specs.len(), None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
     }
 
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
@@ -1175,7 +1169,7 @@ impl CustomFamily for EventHistoryFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, Some(weight), &[]).map(Some)
+        self.mark_information(block_states, specs.len(), Some(weight), &[]).map(Some)
     }
 
     fn jeffreys_third_information_derivative(&self) -> Option<&dyn JeffreysThirdInformationDerivative> {

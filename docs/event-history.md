@@ -129,10 +129,11 @@ failure is not evidence against an additional factor.
 
 A mark nobody had, or a level of a covariate at which nobody had it, has no
 finite fitted rate: the likelihood only rises as the rate falls to zero. If the
-fit proves that, Jeffreys' prior is added on the coefficients no smoothing
-penalty reaches. It counts half an event for each, so the fitted rate of a mark
-without events is `1 / (2 E)` after an exposure `E`, and its forecasts have a
-standard deviation of about their own size. Other fits are not changed.
+fit proves that, Jeffreys' prior is added on the coefficients that neither a
+smoothing penalty nor an event of the mark reaches. It counts half an event for
+each, so the fitted rate of a mark without events is `1 / (2 E)` after an
+exposure `E`, and its forecasts have a standard deviation somewhat above their
+own size. The marks and levels that have events keep their own estimates.
 
 ### Quadrature
 
@@ -202,10 +203,12 @@ fitted values or at averaged ones. The gap is largest for sparse outcomes and
 weakly identified effects.
 
 The draws come in pairs on either side of the fitted coefficients, spread as the
-fit's Gaussian posterior is. The log-rate of a rare mark has a skewed posterior,
-so the two draws of a pair carry the weights its third derivative gives them.
-Without them the mean rate of a mark seen five times would come out a tenth too
-high.
+fit's Gaussian posterior is. The log-rate of a rare mark has a skewed posterior:
+after `y` events the rate itself is Gamma distributed, and the Gaussian's mean
+rate is a factor `exp(1 / (2 y))` too high. So every mark's draws are bent along
+a curve that its third derivative gives. For one rate that is the Wilson-Hilferty
+cube-root law, which has the Gamma's mean and standard deviation to within half a
+percent from one event on.
 
 Beside each survival and expected count stands its posterior standard deviation
 (`survival_sd`, `expected_count_sd`). It is also the unit of accuracy. The time
