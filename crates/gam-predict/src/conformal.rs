@@ -110,7 +110,8 @@ fn effective_scale(scale: f64, idx: usize, role: &str) -> Result<f64, Estimation
 /// Validates that the two slices have equal length, that every raw scale is
 /// finite and nonnegative, and that every residual is finite. Zero raw scales
 /// are mapped to `f64::MIN_POSITIVE` by the same effective-scale transform used
-/// at prediction time. Returns an `EstimationError::InvalidInput` otherwise —
+/// at prediction time, so a residual of 4 or more there overflows to an infinite
+/// score: the row conforms worse than every finite one and ranks last. Returns an `EstimationError::InvalidInput` otherwise —
 /// never a silently degenerate score vector.
 pub(crate) fn nonconformity_scores(
     residuals: ArrayView1<'_, f64>,
@@ -146,8 +147,8 @@ pub(crate) fn nonconformity_scores(
 ///
 /// `q̂` is the `⌈(n+1)(1−α)⌉`-th smallest score (1-based rank). When that rank
 /// exceeds `n` the calibration set is too small to certify `1 − α` coverage,
-/// and the only honest multiplier is `+∞` (the unbounded interval). Uses the
-/// exact order statistic — no interpolation — so the finite-sample coverage
+/// and the only honest multiplier is `+∞` (the unbounded interval), as it is when
+/// the score at that rank is itself infinite. Uses the exact order statistic — no interpolation — so the finite-sample coverage
 /// guarantee is preserved.
 pub(crate) fn conformal_multiplier(
     scores: ArrayView1<'_, f64>,
@@ -165,9 +166,9 @@ pub(crate) fn conformal_multiplier(
         ));
     }
     for (idx, &e) in scores.iter().enumerate() {
-        if !e.is_finite() {
+        if e.is_nan() {
             return Err(EstimationError::InvalidInput(format!(
-                "conformal score[{idx}] must be finite, got {e}"
+                "conformal score[{idx}] is not a number"
             )));
         }
     }
@@ -320,6 +321,33 @@ mod tests {
         assert!(nonconformity_scores(r.view(), negative.view()).is_err());
         let nonfinite = array![1.0, f64::NAN];
         assert!(nonconformity_scores(r.view(), nonfinite.view()).is_err());
+    }
+
+    #[test]
+    fn a_zero_scale_calibration_row_ranks_last_instead_of_refusing_the_fold() {
+        // Nine unit-scale rows and one with no scale and residual 5, whose score
+        // overflows. The rank at level 0.8 is 9 of 10: the largest finite score.
+        // At level 0.9 it is 10, the infinite score, so nothing is certified.
+        let mut residuals: Vec<f64> = (1..=9).map(f64::from).collect();
+        residuals.push(5.0);
+        let mut scales = vec![1.0; 9];
+        scales.push(0.0);
+        let (residuals, scales) = (Array1::from(residuals), Array1::from(scales));
+        let scores = nonconformity_scores(residuals.view(), scales.view()).expect("scores");
+        assert_eq!(scores[9], f64::INFINITY);
+        let interval = |level: f64| {
+            ConformalCalibrator::from_residuals_and_scales(
+                residuals.view(),
+                scales.view(),
+                1.0 - level,
+            )
+            .expect("the fold calibrates")
+            .calibrated_interval(&array![2.0], &array![1.0], ResponseBounds::UNBOUNDED)
+            .expect("interval")
+        };
+        assert_eq!(interval(0.8), (array![-7.0], array![11.0]));
+        assert_eq!(interval(0.9), (array![f64::NEG_INFINITY], array![f64::INFINITY]));
+        assert!(conformal_multiplier(array![1.0, f64::NAN].view(), 0.5).is_err());
     }
 
     #[test]

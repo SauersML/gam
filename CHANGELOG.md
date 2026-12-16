@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A calibration row with no predicted spread no longer refuses the whole conformal fold.** Its
+  score `|y − μ| / s` overflows to infinity once the residual reaches 4, and an infinite score was
+  an error. It now ranks last, which is what it means; the band is unbounded only when the
+  conformal rank falls on such a row.
+
 - **Competing-risks predictions integrate the posterior the fit reports** (gam#3575). A monotone
   baseline with a coefficient on its bound has a truncated posterior. Single-event prediction
   already integrated it; competing-risks prediction still shrank its nodes toward the bound, which
