@@ -83,7 +83,8 @@ impl BernoulliMarginalSlopeFamily {
         // Warm the lazily built caches serially, before the row fan-out, exactly
         // as the per-pair operator builder does (a lazy cache first filled under
         // Rayon can deadlock).
-        if self.effective_flex_active(block_states)? {
+        let flex = self.effective_flex_active(block_states)?;
+        if flex {
             self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         } else {
             let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
@@ -156,23 +157,35 @@ impl BernoulliMarginalSlopeFamily {
                                 )
                             })
                             .collect::<Result<Vec<_>, String>>()?;
-                        let mut contracted = Array2::<f64>::zeros((r, r));
-                        for column in 0..seed_rank {
-                            for (axis, value) in seed.iter_mut().enumerate() {
-                                *value = seeds[axis * seed_rank + column];
+                        let traced = if flex {
+                            self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+                                lowered.fourth_trace(seeds, seed_rank)
+                            })?
+                        } else {
+                            None
+                        };
+                        let contracted = if let Some(traced) = traced {
+                            traced
+                        } else {
+                            let mut contracted = Array2::<f64>::zeros((r, r));
+                            for column in 0..seed_rank {
+                                for (axis, value) in seed.iter_mut().enumerate() {
+                                    *value = seeds[axis * seed_rank + column];
+                                }
+                                if seed.iter().all(|value| *value == 0.0) {
+                                    continue;
+                                }
+                                contracted += &self.row_primary_fourth_contracted_ordered(
+                                    row,
+                                    block_states,
+                                    cache,
+                                    row_ctx,
+                                    &seed,
+                                    &seed,
+                                )?;
                             }
-                            if seed.iter().all(|value| *value == 0.0) {
-                                continue;
-                            }
-                            contracted += &self.row_primary_fourth_contracted_ordered(
-                                row,
-                                block_states,
-                                cache,
-                                row_ctx,
-                                &seed,
-                                &seed,
-                            )?;
-                        }
+                            contracted
+                        };
                         let applied: Vec<Array1<f64>> = row_directions
                             .iter()
                             .map(|direction| contracted.dot(direction))

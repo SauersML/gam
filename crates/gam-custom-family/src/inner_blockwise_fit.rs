@@ -2575,13 +2575,7 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         Some(likelihood_gradient) if likelihood_gradient.len() == total_p => {
             let beta = flatten_state_betas(states, specs);
             let mut rhs = &likelihood_gradient
-                - &crate::covariance::apply_joint_block_penalty(
-                    ranges,
-                    s_lambdas,
-                    &beta,
-                    0.0,
-                    joint_bundle,
-                );
+                - &crate::covariance::joint_penalty_gradient(ranges, s_lambdas, &beta, joint_bundle);
             if let Some(score) = folded_jeffreys_score.map(|(score, _)| score) {
                 rhs += score;
             }

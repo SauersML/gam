@@ -47,9 +47,11 @@ impl Line {
         }
     }
 
-    fn must_cover(self, place: f64) -> bool {
+    /// Whether a walk towards `side` still has places to cover at `place`.
+    fn must_pass(self, place: f64, side: i64) -> bool {
         match self {
-            Self::Whole { reach, .. } => (reach[0]..=reach[1]).contains(&place),
+            Self::Whole { reach, .. } if side > 0 => place <= reach[1],
+            Self::Whole { reach, .. } => place >= reach[0],
             Self::Half { .. } => false,
         }
     }
@@ -251,7 +253,7 @@ pub fn average_over_line<P, E>(
                     points.insert(at, Priced { place, height, point });
                 }
                 let share = shares(&points, step)[points.range(..at).count()];
-                light = if share < negligible && !line.must_cover(place) { light + 1 } else { 0 };
+                light = if share < negligible && !line.must_pass(place, side) { light + 1 } else { 0 };
                 at += side;
             }
             *end = at - side;
