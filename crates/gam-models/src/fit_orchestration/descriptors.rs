@@ -124,33 +124,24 @@ impl TryFrom<Vec<Matrix>> for Matrices {
     }
 }
 
-/// A latent block of `n` rows and `d` axes.
-struct LatentBlock {
+/// The points of one latent, `n` rows of `d` coordinates.
+pub struct LatentBlock {
     name: String,
     n: usize,
     d: usize,
     len: usize,
 }
 
-fn latent_blocks(latents: Option<&JsonValue>) -> Result<Vec<LatentBlock>, String> {
-    let Some(raw) = latents.filter(|value| !value.is_null()) else {
-        return Ok(Vec::new());
-    };
-    let map = raw
-        .as_object()
-        .ok_or("latents must be a JSON object keyed by formula symbol")?;
-    map.iter()
-        .map(|(key, block)| {
-            let mut fields = Fields::new(block, format!("latents['{key}']"))?;
-            let name = fields.read("name")?.unwrap_or_else(|| key.clone());
-            let n = fields.count("n")?.ok_or_else(|| fields.error("n", "is required"))?;
-            let d = fields.count("d")?.ok_or_else(|| fields.error("d", "is required"))?;
-            let len = n
-                .checked_mul(d)
-                .ok_or_else(|| format!("{}: n * d overflows", fields.path))?;
-            Ok(LatentBlock { name, n, d, len })
-        })
-        .collect()
+impl LatentBlock {
+    pub fn new(name: String, n: usize, d: usize) -> Result<Self, String> {
+        match n.checked_mul(d) {
+            None => Err(format!("latents['{name}'] has too many coordinates: {n} x {d}")),
+            Some(0) => Err(format!(
+                "latents['{name}'] must have at least one coordinate; it has {n} rows of {d}"
+            )),
+            Some(len) => Ok(Self { name, n, d, len }),
+        }
+    }
 }
 
 /// The block that `target` names, or the only block when there is no `target`.
@@ -168,23 +159,15 @@ fn target_block<'b>(
     }
 }
 
-/// Builds the penalties of a fit on its latent blocks.
-pub fn build_analytic_penalty_registry_from_descriptors(
-    latents: Option<&JsonValue>,
-    penalties: Option<&JsonValue>,
+/// Builds the penalties of a fit on its latent `blocks`.
+pub fn build_analytic_penalties(
+    blocks: &[LatentBlock],
+    penalties: &[JsonValue],
 ) -> Result<AnalyticPenaltyRegistry, String> {
     let mut registry = AnalyticPenaltyRegistry::new();
-    let Some(raw) = penalties.filter(|value| !value.is_null()) else {
-        return Ok(registry);
-    };
-    let items = raw.as_array().ok_or("penalties must be a list of analytic penalties")?;
-    let blocks = latent_blocks(latents)?;
-    if !items.is_empty() && blocks.is_empty() {
-        return Err("penalties requires latents with at least one latent block".to_string());
-    }
-    for (index, item) in items.iter().enumerate() {
+    for (index, item) in penalties.iter().enumerate() {
         let mut fields = Fields::new(item, format!("penalties[{index}]"))?;
-        let block = target_block(&mut fields, &blocks)?;
+        let block = target_block(&mut fields, blocks)?;
         registry.push(read_penalty(&mut fields, block)?);
         fields.finish()?;
     }
@@ -521,11 +504,9 @@ mod tests {
     use serde_json::json;
 
     fn build(penalties: JsonValue) -> Result<AnalyticPenaltyRegistry, String> {
-        let latents = json!({
-            "z": { "name": "z", "n": 4, "d": 3 },
-            "w": { "name": "w", "n": 5, "d": 2 },
-        });
-        build_analytic_penalty_registry_from_descriptors(Some(&latents), Some(&penalties))
+        let blocks = [("w", 5, 2), ("z", 4, 3)]
+            .map(|(name, n, d)| LatentBlock::new(name.to_string(), n, d).expect("a block"));
+        build_analytic_penalties(&blocks, penalties.as_array().expect("a list"))
     }
 
     fn reject(mut penalty: JsonValue) -> String {
@@ -621,26 +602,14 @@ mod tests {
             build(json!([{ "kind": "ard", "target": "missing" }])).err().as_deref(),
             Some("penalties[0].target is \"missing\", but latents declares [w, z]")
         );
-        let ard = json!([{ "kind": "ard" }]);
-        let build = |latents| build_analytic_penalty_registry_from_descriptors(latents, Some(&ard));
-        let one = json!({ "z": { "n": 4, "d": 3 } });
-        assert!(build(Some(&one)).is_ok());
-        assert_eq!(
-            build(None).err().as_deref(),
-            Some("penalties requires latents with at least one latent block")
-        );
-        let misnamed = json!({ "z": { "name": 7, "n": 4, "d": 3 } });
         assert!(
-            build(Some(&misnamed))
-                .is_err_and(|error| error.starts_with("latents['z'].name cannot be read"))
+            build(json!([{ "kind": "ard", "target": 0 }]))
+                .is_err_and(|error| error.starts_with("penalties[0].target cannot be read"))
         );
-    }
-
-    #[test]
-    fn no_penalties_build_an_empty_registry() {
-        for penalties in [json!([]), json!(null)] {
-            assert!(build(penalties).is_ok_and(|registry| registry.penalties.is_empty()));
-        }
+        let only = LatentBlock::new("z".to_string(), 4, 3).expect("a block");
+        assert!(build_analytic_penalties(&[only], &[json!({ "kind": "ard" })]).is_ok());
+        assert!(LatentBlock::new("z".to_string(), 4, 0).is_err());
+        assert!(LatentBlock::new("z".to_string(), usize::MAX, 2).is_err());
     }
 
     /// A field is refused by name when nothing reads it (#3689), and one of the wrong type is

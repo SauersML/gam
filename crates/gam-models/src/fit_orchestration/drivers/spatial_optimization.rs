@@ -6449,29 +6449,20 @@ where
 /// rounding. An axis the seed leaves identically zero carries no scale of its
 /// own and takes the unit one. The reach is proportional to the seed, so the
 /// domain does not depend on the units of the latent.
-///
-/// **Behavioral-head coefficients** — `η[n, c] = a_c + t_n · w_c` reaches the
-/// head's likelihood only through a logistic or softmax link, so `η` is
-/// exponentiated and the supported strength domain is its face. The intercept
-/// multiplies a column of ones and takes `±LOG_STRENGTH_MAX`; the loading on
-/// axis `j` multiplies that axis and takes the same face divided by the axis's
-/// realized scale. The slots are `n_eta_channels` blocks of `1 + latent_dim`
-/// in that order, the layout `BehavioralHead::n_coeffs` counts.
 fn latent_joint_auxiliary_domain(
     auxiliary_seed: ndarray::ArrayView1<'_, f64>,
     latent_flat_dim: usize,
     latent_dim: usize,
     registry: Option<&gam_terms::AnalyticPenaltyRegistry>,
-    direct_slots: &[LatentDirectHyperSlot],
+    prior_count: usize,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     let analytic_rho_count = registry.map_or(0, |registry| registry.total_rho_count());
-    let dim = latent_flat_dim + analytic_rho_count + direct_slots.len();
+    let dim = latent_flat_dim + analytic_rho_count + prior_count;
     if auxiliary_seed.len() != dim {
         crate::bail_invalid_estim!(
             "latent joint auxiliary seed has length {} for {latent_flat_dim} latent, \
-             {analytic_rho_count} analytic and {} direct coordinates",
-            auxiliary_seed.len(),
-            direct_slots.len()
+             {analytic_rho_count} analytic and {prior_count} prior coordinates",
+            auxiliary_seed.len()
         );
     }
     if latent_dim == 0 || !latent_flat_dim.is_multiple_of(latent_dim) {
@@ -6532,32 +6523,9 @@ fn latent_joint_auxiliary_domain(
         }
     }
 
-    let direct_start = latent_flat_dim + analytic_rho_count;
-    let head_start = direct_slots
-        .iter()
-        .position(|slot| *slot == LatentDirectHyperSlot::HeadCoefficient);
-    let head_block = 1 + latent_dim;
-    for (slot_index, slot) in direct_slots.iter().enumerate() {
-        let index = direct_start + slot_index;
-        match *slot {
-            LatentDirectHyperSlot::LogPrecision => {
-                lower[index] = log_strength_domain.0;
-                upper[index] = log_strength_domain.1;
-            }
-            LatentDirectHyperSlot::HeadCoefficient => {
-                let start = head_start.expect("a head slot exists once one was found");
-                let within = (slot_index - start) % head_block;
-                let column_scale = if within == 0 {
-                    1.0
-                } else {
-                    axis_scale[within - 1]
-                };
-                let reach = gam_problem::LOG_STRENGTH_MAX / column_scale;
-                lower[index] = -reach;
-                upper[index] = reach;
-            }
-        }
-    }
+    let prior_start = latent_flat_dim + analytic_rho_count;
+    lower.slice_mut(s![prior_start..]).fill(log_strength_domain.0);
+    upper.slice_mut(s![prior_start..]).fill(log_strength_domain.1);
     Ok((lower, upper))
 }
 
@@ -6570,27 +6538,6 @@ mod latent_joint_auxiliary_domain_tests {
     };
     use std::sync::Arc;
 
-    #[test]
-    fn direct_hyper_slots_match_the_seed_layout_4266() {
-        use gam_terms::latent::LatentIdMode;
-        for mode in [
-            LatentIdMode::None,
-            LatentIdMode::DimSelection {
-                init_log_precision: None,
-            },
-        ] {
-            let slots = latent_coord_direct_hyper_slots(&mode, 3);
-            let seeds = latent_coord_initial_direct_hypers(&mode, 3).unwrap();
-            assert_eq!(slots.len(), seeds.len());
-            assert_eq!(slots.len(), latent_coord_direct_hyper_count(&mode, 3));
-            assert!(
-                slots
-                    .iter()
-                    .all(|slot| *slot == LatentDirectHyperSlot::LogPrecision)
-            );
-        }
-    }
-
     /// A user ARD seed past the old `±12` box started infeasible. Every
     /// log-precision now searches the precision box and its seed is projected.
     /// A Euclidean latent axis searches the same box read in its own units, so
@@ -6598,18 +6545,14 @@ mod latent_joint_auxiliary_domain_tests {
     /// property `±(max|t₀| + 10)` did not have.
     #[test]
     fn ard_log_precisions_search_the_precision_box_and_seeds_are_feasible_4266() {
-        let mode = gam_terms::latent::LatentIdMode::DimSelection {
-            init_log_precision: Some(ndarray::array![15.0, -30.0]),
-        };
-        let slots = latent_coord_direct_hyper_slots(&mode, 2);
-        let direct = latent_coord_initial_direct_hypers(&mode, 2).unwrap();
+        let direct = ndarray::array![15.0, -30.0];
         let latent = ndarray::array![0.5, -2.0, 1.0, 0.25];
         let mut seed = Array1::<f64>::zeros(latent.len() + direct.len());
         seed.slice_mut(s![..latent.len()]).assign(&latent);
         seed.slice_mut(s![latent.len()..]).assign(&direct);
 
         let (lower, upper) =
-            latent_joint_auxiliary_domain(seed.view(), latent.len(), 2, None, &slots).unwrap();
+            latent_joint_auxiliary_domain(seed.view(), latent.len(), 2, None, 2).unwrap();
         let (box_lo, box_hi) = gam_solve::estimate::rho_domain::precision_box();
         assert!(box_hi > 12.0 && box_lo < -12.0);
         for axis in latent.len()..seed.len() {
@@ -6641,68 +6584,11 @@ mod latent_joint_auxiliary_domain_tests {
                 *value *= c;
             }
             let (scaled_lower, scaled_upper) =
-                latent_joint_auxiliary_domain(scaled.view(), latent.len(), 2, None, &slots)
-                    .unwrap();
+                latent_joint_auxiliary_domain(scaled.view(), latent.len(), 2, None, 2).unwrap();
             for axis in 0..latent.len() {
                 assert_eq!(scaled_lower[axis], c * lower[axis], "axis {axis} at c={c}");
                 assert_eq!(scaled_upper[axis], c * upper[axis], "axis {axis} at c={c}");
             }
-        }
-    }
-
-    /// A latent coordinate has no edge; a behavioral-head coefficient takes the
-    /// face on which its contribution to η is still a representable strength.
-    #[test]
-    fn latent_axes_reach_far_and_head_coefficients_take_the_link_face_4266() {
-        let latent_dim = 5;
-        let rows = 2;
-        let latent_flat_dim = rows * latent_dim;
-        let latent = ndarray::array![0.5, 0.3, 0.6, 0.0, 0.8, -1.0, -0.2, 0.0, 1.0, 0.0];
-        // Two η-channels of `1 + latent_dim` head coefficients, then one ARD
-        // log-precision per axis — the `AuxOutcome` slot order.
-        let head_block = 1 + latent_dim;
-        let mut slots = vec![LatentDirectHyperSlot::HeadCoefficient; 2 * head_block];
-        slots.extend(std::iter::repeat_n(
-            LatentDirectHyperSlot::LogPrecision,
-            latent_dim,
-        ));
-        let mut seed = Array1::<f64>::zeros(latent_flat_dim + slots.len());
-        seed.slice_mut(s![..latent_flat_dim]).assign(&latent);
-
-        let (lower, upper) =
-            latent_joint_auxiliary_domain(seed.view(), latent_flat_dim, latent_dim, None, &slots)
-                .unwrap();
-
-        // Realized scales, per axis, over both rows.
-        let axis_scale = [1.0_f64, 0.3, 0.6, 1.0, 0.8];
-        let (box_lo, box_hi) = gam_solve::estimate::rho_domain::precision_box();
-        for index in 0..latent_flat_dim {
-            let reach = axis_scale[index % latent_dim] * box_hi.exp();
-            assert_eq!((lower[index], upper[index]), (-reach, reach));
-        }
-        for channel in 0..2 {
-            let intercept = latent_flat_dim + channel * head_block;
-            assert_eq!(
-                (lower[intercept], upper[intercept]),
-                (
-                    -gam_problem::LOG_STRENGTH_MAX,
-                    gam_problem::LOG_STRENGTH_MAX
-                )
-            );
-            for axis in 0..latent_dim {
-                let index = intercept + 1 + axis;
-                let reach = gam_problem::LOG_STRENGTH_MAX / axis_scale[axis];
-                assert_eq!((lower[index], upper[index]), (-reach, reach));
-            }
-        }
-        for axis in 0..latent_dim {
-            let index = latent_flat_dim + 2 * head_block + axis;
-            assert_eq!((lower[index], upper[index]), (box_lo, box_hi));
-        }
-
-        // Nothing in the whole domain is the retired hand box.
-        for index in 0..seed.len() {
-            assert!(lower[index] != -12.0 && upper[index] != 12.0);
         }
     }
 
@@ -6739,7 +6625,7 @@ mod latent_joint_auxiliary_domain_tests {
             latent_flat_dim,
             2,
             Some(&registry),
-            &[],
+            0,
         )
         .unwrap();
         let (box_lo, box_hi) = gam_solve::estimate::rho_domain::precision_box();
@@ -6773,104 +6659,60 @@ mod latent_joint_auxiliary_domain_tests {
     }
 }
 
-/// Whether the latent-coordinate joint criterion carries objective terms the
-/// driver adds on top of the base REML/LAML evaluation: the identifiability
-/// objective of every gauge mode except `None` (the auxiliary or isometry
-/// prior with its log-precision normalizer, ARD, the behavioral head) and the
-/// analytic latent penalties.
-///
-/// The HybridEFS fixed point cannot optimize such a criterion. Its ρ and ψ
-/// steps are built inside the REML evaluator from the base gradient alone
-/// (`compute_hybrid_efs_update`), so the driver terms never reach a step: the
-/// latent coordinates move without their prior, and the direct hyperparameters
-/// and analytic-penalty ρ, whose design drift is zero, never move at all. Its
-/// cost line search also compares a full-criterion trial (`eval_cost`) against
-/// a current cost that lacks them. Such a criterion runs on the gradient lane,
-/// whose `eval_full` carries every term.
-fn latent_joint_criterion_has_driver_terms(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    has_analytic_penalties: bool,
-) -> bool {
-    has_analytic_penalties || !matches!(id_mode, gam_terms::latent::LatentIdMode::None)
-}
-
 #[cfg(test)]
-mod latent_joint_efs_criterion_tests {
+mod latent_prior_tests {
     use super::*;
-    use gam_terms::latent::{AuxPriorStrength, LatentCoordValues, LatentIdMode};
+    use gam_terms::latent::{AuxPrior, LatentCoordValues, LatentPrior};
 
-    fn latent_block(id_mode: LatentIdMode) -> LatentCoordValues {
-        let t = ndarray::array![[0.4, -1.1], [1.3, 0.2], [-0.7, 0.9]];
-        LatentCoordValues::new(t.view(), id_mode).expect("a latent")
-    }
-
-    /// Only the bare `None` gauge without analytic penalties leaves the base
-    /// REML criterion whole, so only it may take the fixed point.
+    /// The gradient of the prior is the slope of its cost in every outer coordinate, for an
+    /// estimated and a given precision, with and without a precision for each axis.
     #[test]
-    fn only_a_bare_criterion_admits_the_fixed_point() {
-        let reference = Array2::<f64>::zeros((3, 2));
-        assert!(!latent_joint_criterion_has_driver_terms(&LatentIdMode::None, false));
-        assert!(latent_joint_criterion_has_driver_terms(&LatentIdMode::None, true));
-        for strength in [AuxPriorStrength::Auto, AuxPriorStrength::Fixed(2.0)] {
-            let mode = LatentIdMode::IsometryToReference {
-                reference: reference.clone(),
-                strength,
+    fn the_prior_term_has_the_gradient_of_its_cost() {
+        let points = ndarray::array![[0.4, -1.1], [1.3, 0.2], [-0.7, 0.9], [0.1, 0.5]];
+        let u = ndarray::array![[1.0], [0.3], [-0.6], [2.0]];
+        for (strength, dim_selection) in
+            [(None, false), (None, true), (Some(2.0), false), (Some(2.0), true)]
+        {
+            let aux = AuxPrior { u: u.clone(), strength };
+            let latent =
+                LatentCoordValues::new(points.view(), Some(LatentPrior { aux, dim_selection }));
+            let count = latent_prior_hyper_count(&latent);
+            assert_eq!(count, usize::from(strength.is_none()) + if dim_selection { 2 } else { 0 });
+            // One smoothing coordinate before the points and one of a penalty after them.
+            let theta: Array1<f64> = std::iter::once(0.3)
+                .chain(points.iter().copied())
+                .chain(std::iter::once(0.2))
+                .chain((0..count).map(|index| 0.5 - 0.4 * index as f64))
+                .collect();
+            let term = |theta: &Array1<f64>| {
+                let moved = latent.moved_to(theta.slice(s![1..1 + points.len()]).to_owned());
+                latent_prior_term(theta, 1, 1, &moved).expect("a term")
             };
-            assert!(latent_joint_criterion_has_driver_terms(&mode, false));
+            let gradient = term(&theta).gradient;
+            assert_eq!((gradient[0], gradient[1 + points.len()]), (0.0, 0.0));
+            let step = 1e-5;
+            for at in 0..theta.len() {
+                let cost = |by: f64| {
+                    let mut moved = theta.clone();
+                    moved[at] += by;
+                    term(&moved).cost
+                };
+                let slope = (cost(step) - cost(-step)) / (2.0 * step);
+                assert!(
+                    (gradient[at] - slope).abs() <= 1e-8 * (1.0 + slope.abs()),
+                    "{strength:?} {dim_selection} {at}: {} but the slope is {slope}",
+                    gradient[at]
+                );
+            }
+            assert!(latent_prior_term(&theta, 1, 0, &latent).is_err());
         }
-        assert!(latent_joint_criterion_has_driver_terms(
-            &LatentIdMode::DimSelection {
-                init_log_precision: None
-            },
-            false
-        ));
     }
 
-    /// The terms the fixed point cannot see are live: an isometry anchor with a
-    /// REML-selected log-μ adds `½ μ ‖t − ref‖² − ½ K log μ` to the cost and a
-    /// nonzero gradient on the latent block and on its log-μ slot, a slot whose
-    /// zero design drift gives the base-REML EFS step nothing to move. The
-    /// `None` gauge adds exactly nothing.
     #[test]
-    fn the_isometry_anchor_moves_cost_and_its_direct_slot() {
-        let reference = Array2::<f64>::zeros((3, 2));
-        let latent = latent_block(LatentIdMode::IsometryToReference {
-            reference,
-            strength: AuxPriorStrength::Auto,
-        });
-        let rho_dim = 1;
-        let log_mu = 0.5_f64;
-        let mut theta = Array1::<f64>::zeros(rho_dim + latent.len() + 1);
-        theta
-            .slice_mut(s![rho_dim..rho_dim + latent.len()])
-            .assign(latent.as_flat());
-        theta[rho_dim + latent.len()] = log_mu;
-        let contribution = latent_id_objective_contribution(&theta, rho_dim, 0, &latent)
-            .expect("isometry contribution");
-        let q: f64 = latent.as_flat().iter().map(|v| v * v).sum();
-        let mu = log_mu.exp();
-        let k = latent.len() as f64;
-        let expected_cost = 0.5 * mu * q - 0.5 * k * log_mu;
-        assert!((contribution.cost - expected_cost).abs() <= 1e-12 * (1.0 + expected_cost.abs()));
-        let expected_slot = 0.5 * mu * q - 0.5 * k;
-        let slot = contribution.gradient[rho_dim + latent.len()];
-        assert!((slot - expected_slot).abs() <= 1e-12 * (1.0 + expected_slot.abs()));
-        assert!(slot.abs() > 0.1, "the log-mu slot carries a live gradient: {slot}");
-        for (idx, &value) in latent.as_flat().iter().enumerate() {
-            let grad = contribution.gradient[rho_dim + idx];
-            assert!((grad - mu * value).abs() <= 1e-12 * (1.0 + (mu * value).abs()));
-        }
-        assert_eq!(contribution.gradient[0], 0.0);
-
-        let bare = latent_block(LatentIdMode::None);
-        let mut bare_theta = Array1::<f64>::zeros(rho_dim + bare.len());
-        bare_theta
-            .slice_mut(s![rho_dim..rho_dim + bare.len()])
-            .assign(bare.as_flat());
-        let none = latent_id_objective_contribution(&bare_theta, rho_dim, 0, &bare)
-            .expect("bare contribution");
-        assert_eq!(none.cost, 0.0);
-        assert!(none.gradient.iter().all(|&g| g == 0.0));
+    fn a_latent_without_a_prior_adds_nothing() {
+        let latent = LatentCoordValues::new(ndarray::array![[0.4], [1.3]].view(), None);
+        let term = latent_prior_term(&ndarray::array![0.3, 0.4, 1.3], 1, 0, &latent).expect("a term");
+        assert_eq!((term.cost, term.gradient), (0.0, Array1::zeros(3)));
     }
 }
 
@@ -6895,13 +6737,12 @@ fn try_exact_joint_latent_coord_optimization(
             "latent-coordinate optimization requires a non-empty latent block"
         );
     }
-    let direct_hypers =
-        latent_coord_initial_direct_hypers(latent.values.id_mode(), latent.values.latent_dim())?;
+    let prior_count = latent_prior_hyper_count(&latent.values);
     let analytic_rho_count = latent
         .analytic_penalties
         .as_ref()
         .map_or(0, |registry| registry.total_rho_count());
-    let latent_coord_ext_dim = latent_flat_dim + analytic_rho_count + direct_hypers.len();
+    let latent_coord_ext_dim = latent_flat_dim + analytic_rho_count + prior_count;
 
     let mut theta0 = Array1::<f64>::zeros(rho_dim + latent_coord_ext_dim);
     theta0
@@ -6910,12 +6751,6 @@ fn try_exact_joint_latent_coord_optimization(
     theta0
         .slice_mut(s![rho_dim..rho_dim + latent_flat_dim])
         .assign(latent.values.as_flat());
-    if !direct_hypers.is_empty() {
-        let direct_start = rho_dim + latent_flat_dim + analytic_rho_count;
-        theta0
-            .slice_mut(s![direct_start..direct_start + direct_hypers.len()])
-            .assign(&direct_hypers);
-    }
 
     let mut lower = Array1::<f64>::zeros(theta0.len());
     let mut upper = Array1::<f64>::zeros(theta0.len());
@@ -6933,18 +6768,9 @@ fn try_exact_joint_latent_coord_optimization(
     theta0.slice_mut(s![..rho_dim]).assign(&rho_seed);
     lower.slice_mut(s![..rho_dim]).assign(&rho_lower);
     upper.slice_mut(s![..rho_dim]).assign(&rho_upper);
-    // The rest of theta, `[t | analytic rho | direct hypers]`, is domained
+    // The rest of theta, `[t | analytic rho | prior precisions]`, is domained
     // below, once the persistent latent cache has placed the latent seed the
     // search actually starts from.
-    let direct_slots =
-        latent_coord_direct_hyper_slots(latent.values.id_mode(), latent.values.latent_dim());
-    if direct_slots.len() != direct_hypers.len() {
-        crate::bail_invalid_estim!(
-            "latent direct-hyperparameter layout has {} slots for {} initial values",
-            direct_slots.len(),
-            direct_hypers.len()
-        );
-    }
 
     struct LatentJointContext<'d> {
         rho_dim: usize,
@@ -6988,62 +6814,23 @@ fn try_exact_joint_latent_coord_optimization(
             )?;
             let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
             if let Some(registry) = registry_for_key {
-                add_analytic_penalty_objective_to_eval(
+                analytic_penalty_objective_contribution(
                     theta,
                     self.rho_dim,
                     latent.as_ref(),
                     registry.as_ref(),
-                    &mut eval,
-                )?;
+                )?
+                .add_to(&mut eval)?;
             }
-            add_latent_id_objective_to_eval(
+            latent_prior_term(
                 theta,
                 self.rho_dim,
                 self.cache.analytic_penalty_rho_count(),
                 latent.as_ref(),
-                &mut eval,
-            )?;
+            )?
+            .add_to(&mut eval)?;
             self.cache.store_eval(eval.clone());
             Ok(eval)
-        }
-
-        fn eval_efs(
-            &mut self,
-            theta: &Array1<f64>,
-        ) -> Result<gam_problem::EfsEval, EstimationError> {
-            self.cache
-                .ensure_theta(theta)
-                .map_err(EstimationError::InvalidInput)?;
-            let registry_for_key = self.cache.analytic_penalties();
-            let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-            if latent_joint_criterion_has_driver_terms(
-                latent.id_mode(),
-                registry_for_key.is_some(),
-            ) {
-                // The outer problem disables the fixed point for this
-                // criterion (see `latent_joint_criterion_has_driver_terms`),
-                // so reaching here is a construction defect, not a trial point.
-                crate::bail_invalid_estim!(
-                    "latent-coordinate joint EFS was asked to step a criterion carrying \
-                     driver-side identifiability or analytic-penalty terms, which its \
-                     base-REML steps cannot see"
-                );
-            }
-            let hyper_dirs = self
-                .cache
-                .hyper_dirs()
-                .map_err(EstimationError::InvalidInput)?;
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
-            evaluate_joint_reml_efs_at_theta(
-                &mut self.evaluator,
-                self.cache.design(),
-                theta,
-                self.rho_dim,
-                hyper_dirs,
-                None,
-                Some(self.cache.design_revision()),
-            )
         }
 
         fn eval_cost(&mut self, theta: &Array1<f64>) -> f64 {
@@ -7077,7 +6864,7 @@ fn try_exact_joint_latent_coord_optimization(
                         Ok(latent) => latent,
                         Err(_) => return f64::INFINITY,
                     };
-                    let contribution = match latent_id_objective_contribution(
+                    let contribution = match latent_prior_term(
                         theta,
                         self.rho_dim,
                         self.cache.analytic_penalty_rho_count(),
@@ -7136,7 +6923,7 @@ fn try_exact_joint_latent_coord_optimization(
     ctx.evaluator
         .set_analytic_penalty_registry(registry_for_key.as_deref());
     ctx.evaluator
-        .set_persistent_latent_values_fingerprint(latent.values.id_mode());
+        .set_persistent_latent_values_fingerprint(latent.values.prior());
     if let Some(cached_t) = ctx
         .evaluator
         .load_persistent_latent_values(latent.values.n_obs(), latent.values.latent_dim())
@@ -7155,7 +6942,7 @@ fn try_exact_joint_latent_coord_optimization(
         latent_flat_dim,
         latent.values.latent_dim(),
         latent.analytic_penalties.as_deref(),
-        &direct_slots,
+        prior_count,
     )?;
     let auxiliary_seed = ExactJointHyperSetup::project_rho_seed(
         theta0.slice(s![rho_dim..]).to_owned(),
@@ -7175,13 +6962,9 @@ fn try_exact_joint_latent_coord_optimization(
         theta0.len(),
         Derivative::Analytic,
         DeclaredHessianForm::Unavailable,
-        // The HybridEFS fixed point steps only the base REML criterion; a
-        // criterion with driver-side terms runs on the gradient lane, whose
-        // `eval_full` carries them.
-        latent_joint_criterion_has_driver_terms(
-            latent.values.id_mode(),
-            latent.analytic_penalties.is_some(),
-        ),
+        // A fixed-point step reads the REML criterion alone, without the prior and the
+        // penalties on the points.
+        true,
         options.tol,
         options.max_iter.max(1),
         // n-scaled profiled-criterion calibration (same absolute-gradient-floor
@@ -7215,7 +6998,12 @@ fn try_exact_joint_latent_coord_optimization(
             Some(|ctx: &mut &mut LatentJointContext<'_>| {
                 ctx.cache.reset();
             }),
-            Some(|ctx: &mut &mut LatentJointContext<'_>, theta: &Array1<f64>| ctx.eval_efs(theta)),
+            None::<
+                fn(
+                    &mut &mut LatentJointContext<'_>,
+                    &Array1<f64>,
+                ) -> Result<gam_problem::EfsEval, EstimationError>,
+            >,
         );
         // #2676: same invariance hook as the iso-kappa arm — this route also
         // runs through `exact_joint_outer_problem`, which sets
@@ -7227,21 +7015,16 @@ fn try_exact_joint_latent_coord_optimization(
             },
         );
 
-        problem
-            .run(&mut obj, "latent-coordinate joint REML")
-            .map_err(|e| {
-                EstimationError::InvalidInput(format!(
-                    "latent-coordinate joint optimization failed after exhausting strategy fallbacks: {e}"
-                ))
-            })?
+        problem.run(&mut obj, "latent-coordinate joint REML")?
     };
     if !result.converged() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate joint optimization did not converge after {} iterations (final_objective={:.6e}, final_grad_norm={})",
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "the search of the latent coordinates stopped after {} iterations at criterion {:.6e} \
+             and gradient norm {}",
             result.iterations,
             result.final_value,
             result.final_grad_norm_report(),
-        );
+        )));
     }
 
     let theta_star = result.rho;

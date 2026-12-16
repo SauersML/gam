@@ -1,4 +1,5 @@
 use super::*;
+use crate::fit_request::LatentCoordinateDocument;
 
 #[derive(Clone, Debug)]
 pub struct LinkWiggleConfig {
@@ -596,15 +597,10 @@ pub struct FitConfig {
     /// user-defined coefficient group.
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
 
-    /// Python `gamfit.fit(..., latents={...})` configuration. This reaches
-    /// the standard formula workflow as an owned latent-coordinate block:
-    /// the named smooth's synthetic covariates are rebuilt from `t`, and
-    /// joint REML optimizes `[rho, vec(t)]` through latent design hyper-dirs.
-    pub latents: Option<JsonValue>,
-    /// Python `gamfit.fit(..., penalties=[...])` analytic-penalty descriptors,
-    /// validated against the declared latent-coordinate blocks before a
-    /// standard latent fit starts.
-    pub analytic_penalties: Option<JsonValue>,
+    /// The covariates that the fit estimates, by their name in the formula.
+    pub latents: BTreeMap<String, LatentCoordinateDocument>,
+    /// Penalties on the points of the latents, as `gamfit.penalties` describes them.
+    pub analytic_penalties: Vec<JsonValue>,
     /// Settings for smooths of the main, noise and slope formulas, by the columns of the term.
     pub smooths: Vec<SmoothOverride>,
     /// Explicit cross-process warm-start capability.
@@ -704,8 +700,8 @@ impl Default for FitConfig {
             training_table_kind: "unknown".to_string(),
             coefficient_groups: Vec::new(),
             penalty_block_gamma_priors: Vec::new(),
-            latents: None,
-            analytic_penalties: None,
+            latents: BTreeMap::new(),
+            analytic_penalties: Vec::new(),
             smooths: Vec::new(),
             persistent_warm_start_store: None,
             adaptive_resolution: None,

@@ -489,10 +489,9 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
 
     pub fn set_persistent_latent_values_fingerprint(
         &mut self,
-        id_mode: &gam_terms::latent::LatentIdMode,
+        prior: Option<&gam_terms::latent::LatentPrior>,
     ) {
-        let fingerprint =
-            crate::estimate::reml::outer_eval::latent_id_mode_cache_fingerprint(id_mode);
+        let fingerprint = crate::estimate::reml::outer_eval::latent_prior_fingerprint(prior);
         crate::estimate::reml::RemlState::set_persistent_latent_values_fingerprint(
             &mut self.reml_state,
             fingerprint,

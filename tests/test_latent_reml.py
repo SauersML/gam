@@ -118,7 +118,6 @@ def test_a_wrong_start_or_space_is_refused() -> None:
         ({"t": np.zeros((30, 1))}, "same point"),
         ({"manifold": "sphere"}, "two coordinates"),
         ({"manifold": "plane"}, "unknown latent manifold"),
-        ({"aux_u": t[:, None], "aux_family": "lasso"}, "lasso"),
     ]:
         with pytest.raises(GamfitError, match=message):
             gaussian_reml_optimize_latent(y, CENTERS, **options)

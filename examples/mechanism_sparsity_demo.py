@@ -29,7 +29,7 @@ def main() -> None:
         {"y": y},
         "y ~ s(t, bs='duchon', centers=24)",
         latents={
-            "t": gamfit.smooth.LatentCoord(n=n, d=2, init=aux[:, :2], aux_prior={"u": aux}),
+            "t": gamfit.smooth.LatentCoord(d=2, init=aux[:, :2], aux_u=aux),
         },
         penalties=[penalty],
     )

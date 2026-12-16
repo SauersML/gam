@@ -125,24 +125,27 @@ fn report_html_impl(model: &FittedModel) -> Result<String, String> {
     render_html(&report_input)
 }
 
-/// The analytic penalties of `penalties_json` on the latent blocks of `latents_json`.
+/// The analytic penalties of `penalties_json`, whose targets are positions in `blocks`, the rows
+/// and coordinates of the points that each reads.
 fn read_analytic_penalties(
-    latents_json: &str,
+    blocks: Vec<(usize, usize)>,
     penalties_json: &str,
 ) -> Result<AnalyticPenaltyRegistry, String> {
-    let parse = |json: &str| serde_json::from_str(json).map_err(|error| error.to_string());
-    build_analytic_penalty_registry_from_descriptors(
-        Some(&parse(latents_json)?),
-        Some(&parse(penalties_json)?),
-    )
+    let penalties: Vec<serde_json::Value> =
+        serde_json::from_str(penalties_json).map_err(|error| error.to_string())?;
+    let blocks = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(position, (n, d))| LatentBlock::new(position.to_string(), n, d))
+        .collect::<Result<Vec<_>, _>>()?;
+    build_analytic_penalties(&blocks, &penalties)
 }
 
 /// How many independent sections a sheaf consistency penalty leaves free: the dimension of
 /// its null space.
 #[pyfunction]
-fn sheaf_harmonic_modes(latents_json: &str, penalties_json: &str) -> PyResult<usize> {
-    let registry =
-        read_analytic_penalties(latents_json, penalties_json).map_err(py_value_error)?;
+fn sheaf_harmonic_modes(blocks: Vec<(usize, usize)>, penalties_json: &str) -> PyResult<usize> {
+    let registry = read_analytic_penalties(blocks, penalties_json).map_err(py_value_error)?;
     match registry.penalties.as_slice() {
         [AnalyticPenaltyKind::SheafConsistency(penalty)] => {
             penalty.harmonic_modes().map_err(py_value_error)
@@ -154,12 +157,11 @@ fn sheaf_harmonic_modes(latents_json: &str, penalties_json: &str) -> PyResult<us
 /// Calls `visit` with every penalty and its outer coordinates, which are all zero: the strength
 /// that its descriptor gives.
 fn each_analytic_penalty(
-    latents_json: &str,
+    blocks: Vec<(usize, usize)>,
     penalties_json: &str,
     mut visit: impl FnMut(&AnalyticPenaltyKind, ArrayView1<'_, f64>),
 ) -> PyResult<()> {
-    let registry =
-        read_analytic_penalties(latents_json, penalties_json).map_err(py_value_error)?;
+    let registry = read_analytic_penalties(blocks, penalties_json).map_err(py_value_error)?;
     let rho = Array1::<f64>::zeros(registry.total_rho_count());
     registry.validate_rho(rho.view()).map_err(py_value_error)?;
     for (penalty, (range, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
@@ -172,14 +174,14 @@ fn each_analytic_penalty(
 #[pyfunction]
 fn analytic_penalty_value_grad<'py>(
     py: Python<'py>,
-    latents_json: &str,
+    blocks: Vec<(usize, usize)>,
     penalties_json: &str,
     target: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
     let target = target.as_array();
     let mut value = 0.0;
     let mut grad = Array1::<f64>::zeros(target.len());
-    each_analytic_penalty(latents_json, penalties_json, |penalty, rho| {
+    each_analytic_penalty(blocks, penalties_json, |penalty, rho| {
         value += penalty.value(target, rho);
         grad += &penalty.grad_target(target, rho);
     })?;
@@ -190,14 +192,14 @@ fn analytic_penalty_value_grad<'py>(
 #[pyfunction]
 fn analytic_penalty_hvp<'py>(
     py: Python<'py>,
-    latents_json: &str,
+    blocks: Vec<(usize, usize)>,
     penalties_json: &str,
     target: PyReadonlyArray1<'py, f64>,
     v: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let (target, v) = (target.as_array(), v.as_array());
     let mut product = Array1::<f64>::zeros(target.len());
-    each_analytic_penalty(latents_json, penalties_json, |penalty, rho| {
+    each_analytic_penalty(blocks, penalties_json, |penalty, rho| {
         product += &penalty.hvp(target, rho, v);
     })?;
     Ok(product.into_pyarray(py))

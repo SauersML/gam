@@ -18,20 +18,10 @@ def main() -> None:
         ]
     )
     y = np.sin(theta) + 0.15 * rng.normal(size=n)
-    data = pd.DataFrame({"y": y})
-    data.rgb_array = rgb
-
     model = gamfit.fit(
-        data,
+        pd.DataFrame({"y": y}),
         "y ~ s(t, bs='duchon', centers=32)",
-        latents={
-            "t": gamfit.smooth.LatentCoord(
-                n=len(data),
-                d=2,
-                init="pca",
-                aux_prior={"u": data.rgb_array},
-            )
-        },
+        latents={"t": gamfit.smooth.LatentCoord(d=2, aux_u=rgb)},
     )
     summary = model.summary()
     print(f"family={summary.family_name} reml={summary.reml_score:.6g}")

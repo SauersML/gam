@@ -37,15 +37,6 @@ import gamfit
 from gamfit._fit_request import FitOptions, fit_request
 
 
-class _Latent:
-    """Minimal duck-type accepted as a latent."""
-
-    def __init__(self) -> None:
-        self.name = "u"
-        self.n = 8
-        self.d = 2
-
-
 _UNKNOWN_PROBE_KEY = "zz_not_a_wire_config_field"
 
 
@@ -119,7 +110,7 @@ def _fully_populated_payload() -> dict[str, typing.Any]:
         "noise_offset": "logvar",
         "flexible_link": True,
         "precision_hyperpriors": {"block": {"shape": 2.0, "rate": 1.0}},
-        "latents": {"u": _Latent()},
+        "latents": {"u": gamfit.smooth.LatentCoord(d=2)},
         "penalties": [{"kind": "ard", "target": "u"}],
         "smooths": {"x": _bspline_descriptor()},
         "residual_columns": ["r"],

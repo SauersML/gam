@@ -39,10 +39,9 @@ def _fixture() -> tuple[Any, Any, Any]:
 def _fit(formula: str, d: int) -> Any:
     data, theta, rgb = _fixture()
     latent = gamfit.smooth.LatentCoord(
-        n=N,
         d=d,
-        init="pca" if d == 2 else theta[:, None],
-        aux_prior={"u": rgb if d == 2 else theta[:, None]},
+        init=None if d == 2 else theta,
+        aux_u=rgb if d == 2 else theta,
     )
     return gamfit.fit(data, formula, latents={"t": latent})
 
@@ -69,9 +68,7 @@ def test_a_cone_point_latent_kernel_is_refused_by_name_not_by_a_panic() -> None:
 def test_a_latent_of_two_smooths_is_refused(terms: str) -> None:
     # The search followed the gradient of the first smooth and moved the points of both.
     data, theta, _ = _fixture()
-    latent = gamfit.smooth.LatentCoord(
-        n=N, d=1, init=theta[:, None], aux_prior={"u": theta[:, None]}
-    )
+    latent = gamfit.smooth.LatentCoord(d=1, init=theta, aux_u=theta)
     with pytest.raises(ValueError, match="moves the points of one smooth .* has 2"):
         gamfit.fit(data.assign(w=1.0 + theta), f"y ~ {terms}", latents={"t": latent})
 
@@ -81,8 +78,31 @@ def test_a_latent_smooth_with_a_by_variable_is_refused(by: str) -> None:
     # The gradient left out the factor `w`, or came from the curve of the first level alone.
     data, theta, _ = _fixture()
     data = data.assign(w=1.0 + theta, g=np.where(theta < 3.0, "a", "b"))
-    latent = gamfit.smooth.LatentCoord(
-        n=N, d=1, init=theta[:, None], aux_prior={"u": theta[:, None]}
-    )
+    latent = gamfit.smooth.LatentCoord(d=1, init=theta, aux_u=theta)
     with pytest.raises(ValueError, match="cannot have a by= variable"):
         gamfit.fit(data, f"y ~ s(t, by={by}, bs='duchon')", latents={"t": latent})
+
+
+def test_a_latent_that_nothing_fixes_is_refused_and_a_penalty_fixes_it() -> None:
+    # The refusal told users to pass an option that LatentCoord does not have.
+    data, theta, _ = _fixture()
+    latents = {"t": gamfit.smooth.LatentCoord(d=1, init=theta - np.pi)}
+    formula = "y ~ s(t, bs='duchon', centers=12)"
+    with pytest.raises(ValueError, match=r"latents\['t'\] needs aux_u or a penalty"):
+        gamfit.fit(data, formula, latents=latents)
+    model = gamfit.fit(data, formula, latents=latents, penalties=[gamfit.penalties.ARDPenalty()])
+    assert np.isfinite(model.summary().reml_score)
+
+
+def test_only_the_standard_fit_takes_a_latent() -> None:
+    # A column of the same name was fitted instead, without a word about the latent.
+    data, theta, _ = _fixture()
+    latents = {"t": gamfit.smooth.LatentCoord(d=1, init=theta, aux_u=theta)}
+    with pytest.raises(ValueError, match="latents is not supported for noise_formula"):
+        gamfit.fit(data.assign(t=theta), "y ~ s(t)", latents=latents, noise_formula="1")
+
+
+def test_a_latent_is_a_latent_coord() -> None:
+    data, theta, _ = _fixture()
+    with pytest.raises(TypeError, match=r"latents\['t'\] is a dict"):
+        gamfit.fit(data, "y ~ s(t)", latents={"t": {"d": 1, "aux_u": theta}})

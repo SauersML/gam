@@ -154,17 +154,29 @@ def _expectile_levels(value: Any) -> float | list[float]:
 
 
 def _latent_documents(latents: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+    import numpy as np
+
+    from .smooth import LatentCoord
+
+    def rows(columns: Any) -> Any:
+        return None if columns is None else np.column_stack([columns])
+
+    out = {}
     for name, latent in latents.items():
-        raw = {
-            "name": getattr(latent, "name", None) or str(name),
-            "n": int(latent.n),
-            "d": int(latent.d),
-            "init": jsonable(getattr(latent, "init", "pca")),
-            "aux_prior": jsonable(getattr(latent, "aux_prior", None)),
-            "dim_selection": bool(getattr(latent, "dim_selection", False)),
+        if not isinstance(latent, LatentCoord):
+            raise TypeError(
+                f"latents[{name!r}] is a {type(latent).__name__}, not a gamfit.smooth.LatentCoord"
+            )
+        document = {
+            "d": latent.d,
+            "init": rows(latent.init),
+            "aux_u": rows(latent.aux_u),
+            "aux_strength": latent.aux_strength,
+            "dim_selection": latent.dim_selection,
         }
-        out[str(name)] = {k: v for k, v in raw.items() if v is not None}
+        out[name] = {
+            field: jsonable(value) for field, value in document.items() if value is not None
+        }
     return out
 
 

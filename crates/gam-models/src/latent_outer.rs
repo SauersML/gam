@@ -16,7 +16,7 @@ use gam_solve::gaussian_reml::{
 use gam_terms::basis::FixedDuchonBasis;
 use gam_terms::basis::input_loc_derivatives::contract_input_loc_gradient;
 use gam_terms::latent::{
-    AuxPriorFamily, LatentAuxStrengthState, ValidatedDimSelectionPrecisions, aux_prior_targets,
+    AuxPrior, LatentAuxStrengthState, ValidatedDimSelectionPrecisions, aux_prior_targets,
     latent_aux_prior_stats,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
@@ -63,14 +63,6 @@ impl LatentSpace {
         };
         manifold.build()
     }
-}
-
-/// A Gaussian prior that pulls `t` towards its regression on observed covariates.
-pub struct AuxPrior {
-    pub u: Array2<f64>,
-    pub family: AuxPriorFamily,
-    /// The prior precision; its REML value at every `t` when absent.
-    pub strength: Option<f64>,
 }
 
 pub struct LatentGaussianReml {
@@ -181,11 +173,11 @@ impl LatentGaussianReml {
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
         let mut aux_strength = None;
         if let Some(aux) = &self.aux {
-            let prior = latent_aux_prior_stats(t, aux.u.view(), aux.family, aux.strength)
+            let prior = latent_aux_prior_stats(t, aux.u.view(), aux.strength)
                 .map_err(EstimationError::InvalidInput)?;
             // The targets are a linear projection of `t`, so the gradient projects the residual.
             let residual = &t - &prior.targets;
-            let projected = aux_prior_targets(residual.view(), aux.u.view(), aux.family)
+            let projected = aux_prior_targets(residual.view(), aux.u.view())
                 .map_err(EstimationError::InvalidInput)?;
             gradient.scaled_add(prior.strength.mu, &(residual - projected));
             fit.reml_score += prior.score;
@@ -478,7 +470,6 @@ mod tests {
                         u: Array2::from_shape_fn((rows, 2), |(i, a)| {
                             ((i * 2 + a) as f64 * 0.77).cos()
                         }),
-                        family: AuxPriorFamily::Ridge,
                         strength: None,
                     }),
                     dim_selection: with_priors.then(|| {

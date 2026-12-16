@@ -5,9 +5,7 @@
 //! fit; its `backward` maps gradients of the outputs to gradients of the inputs.
 
 use crate::*;
-use gam::families::latent_outer::{
-    AuxPrior, LatentGaussianReml, LatentOptimizeError, LatentSpace,
-};
+use gam::families::latent_outer::{LatentGaussianReml, LatentOptimizeError, LatentSpace};
 use gam::geometry::RiemannianTrustRegion;
 use gam::linalg::utils::{
     gaussian_weighted_ridge as weighted_ridge, gaussian_weighted_ridge_batch as weighted_ridge_batch,
@@ -24,7 +22,7 @@ use gam::solver::gaussian_reml::{
 };
 use gam::solver::pirls::LinearInequalityConstraints;
 use gam::solver::segmented_gaussian_reml::{Gate, SegmentCotangents, SegmentedGaussianReml};
-use gam::terms::latent::{AuxPriorFamily, ValidatedDimSelectionPrecisions};
+use gam::terms::latent::{AuxPrior, ValidatedDimSelectionPrecisions};
 use numpy::ToPyArray;
 
 fn optional_vector(values: Option<Numbers>, name: &str) -> PyResult<Option<Array1<f64>>> {
@@ -636,7 +634,6 @@ pub(crate) fn gaussian_reml_fit_blocks_orthogonal<'py>(
     manifold = "euclidean",
     weights = None,
     aux_u = None,
-    aux_family = "ridge",
     aux_strength = None,
     dim_selection_log_precision = None,
     max_iter = 200,
@@ -652,7 +649,6 @@ pub(crate) fn gaussian_reml_optimize_latent<'py>(
     manifold: &str,
     weights: Option<Numbers>,
     aux_u: Option<Numbers>,
-    aux_family: &str,
     aux_strength: Option<f64>,
     dim_selection_log_precision: Option<Numbers>,
     max_iter: usize,
@@ -667,11 +663,9 @@ pub(crate) fn gaussian_reml_optimize_latent<'py>(
     let (y, centers) = (y.matrix("y")?, centers.matrix("centers")?);
     let dim = centers.ncols();
     let space = LatentSpace::from_name(manifold, dim).map_err(estimation_error_to_pyerr)?;
-    let family = AuxPriorFamily::from_name(aux_family).map_err(py_value_error)?;
     let weights = optional_vector(weights, "weights")?;
     let aux = optional_matrix(aux_u, "aux_u")?.map(|u| AuxPrior {
         u,
-        family,
         strength: aux_strength,
     });
     let dim_selection = optional_vector(dim_selection_log_precision, "dim_selection_log_precision")?

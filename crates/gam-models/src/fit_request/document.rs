@@ -120,7 +120,7 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hazard_loading: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub latent_coordinates: Option<LatentCoordinatesDocument>,
+    pub latent_coordinates: Option<BTreeMap<String, LatentCoordinateDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,7 +134,7 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub analytic_penalties: Option<AnalyticPenaltiesDocument>,
+    pub analytic_penalties: Option<Vec<JsonValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision_hyperpriors: Option<BTreeMap<String, PrecisionHyperpriorDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,74 +231,23 @@ pub struct PrecisionHyperpriorDocument {
     pub rate: f64,
 }
 
+/// A covariate that the fit estimates: a point of `d` coordinates for each row of the table.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct LatentCoordinatesDocument(pub BTreeMap<String, LatentCoordinateDocument>);
-
-impl LatentCoordinatesDocument {
-    pub(crate) fn to_json_value(&self) -> Result<JsonValue, String> {
-        for (symbol, coordinate) in &self.0 {
-            if symbol.trim().is_empty() {
-                return Err("latent_coordinates keys must be non-empty symbols".to_string());
-            }
-            if coordinate.n == 0 || coordinate.d == 0 {
-                return Err(format!(
-                    "latent_coordinates['{symbol}'] requires positive n and d"
-                ));
-            }
-            if coordinate
-                .name
-                .as_deref()
-                .is_some_and(|name| name.trim().is_empty())
-            {
-                return Err(format!(
-                    "latent_coordinates['{symbol}'].name must be non-empty"
-                ));
-            }
-        }
-        serde_json::to_value(self)
-            .map_err(|error| format!("failed to serialize latent coordinates: {error}"))
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LatentCoordinateDocument {
-    pub n: usize,
     pub d: usize,
+    /// Where the points start, row by row; by default at the standardized response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub init: Option<Vec<Vec<f64>>>,
+    /// Observed columns, row by row: a normal prior holds the points near their regression on them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub init: Option<JsonValue>,
+    pub aux_u: Option<Vec<Vec<f64>>>,
+    /// The precision of that prior; REML selects it when it is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aux_prior: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dim_selection: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aux_outcome: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id_mode: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct AnalyticPenaltiesDocument(pub Vec<JsonValue>);
-
-impl AnalyticPenaltiesDocument {
-    pub(crate) fn to_json_value(&self) -> Result<JsonValue, String> {
-        for (index, descriptor) in self.0.iter().enumerate() {
-            let descriptor = descriptor
-                .as_object()
-                .ok_or_else(|| format!("analytic_penalties[{index}] must be an object"))?;
-            if !descriptor.get("target").is_some_and(JsonValue::is_string) {
-                return Err(format!(
-                    "analytic_penalties[{index}].target must be a latent-coordinate name"
-                ));
-            }
-        }
-        serde_json::to_value(self)
-            .map_err(|error| format!("failed to serialize analytic penalties: {error}"))
-    }
+    pub aux_strength: Option<f64>,
+    /// Give each coordinate a precision of its own, which shrinks those that are not needed.
+    #[serde(default)]
+    pub dim_selection: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

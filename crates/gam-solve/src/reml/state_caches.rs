@@ -251,77 +251,21 @@ pub(crate) fn hash_array2<S: ndarray::Data<Elem = f64>>(
     }
 }
 
-pub(crate) fn hash_aux_prior_strength(
-    hasher: &mut Fingerprinter,
-    strength: gam_terms::latent::AuxPriorStrength,
-) {
-    use gam_terms::latent::AuxPriorStrength;
-    match strength {
-        AuxPriorStrength::Auto => hasher.write_str("auto"),
-        AuxPriorStrength::Fixed(value) => {
-            hasher.write_str("fixed");
-            hasher.write_f64(value);
-        }
-    }
-}
-
-pub(in crate::estimate) fn latent_id_mode_cache_fingerprint(
-    id_mode: &gam_terms::latent::LatentIdMode,
+pub(in crate::estimate) fn latent_prior_fingerprint(
+    prior: Option<&gam_terms::latent::LatentPrior>,
 ) -> u64 {
-    use gam_terms::latent::{AuxPriorFamily, LatentIdMode};
     let mut hasher = Fingerprinter::new();
-    hasher.write_str("latent-id-mode-cache-v1");
-    match id_mode {
-        LatentIdMode::AuxPrior {
-            u,
-            family,
-            strength,
-        } => {
-            hasher.write_str("aux-prior");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
+    hasher.write_str("latent-prior-v1");
+    if let Some(prior) = prior {
+        hash_array2(&mut hasher, &prior.aux.u);
+        match prior.aux.strength {
+            None => hasher.write_str("auto"),
+            Some(strength) => {
+                hasher.write_str("fixed");
+                hasher.write_f64(strength);
             }
-            hash_aux_prior_strength(&mut hasher, *strength);
         }
-        LatentIdMode::AuxPriorDimSelection {
-            u,
-            family,
-            strength,
-            ..
-        } => {
-            hasher.write_str("aux-prior-dim-selection");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::DimSelection { .. } => hasher.write_str("dim-selection"),
-        LatentIdMode::IsometryToReference {
-            reference,
-            strength,
-        } => {
-            hasher.write_str("isometry-to-reference");
-            hash_array2(&mut hasher, reference);
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxOutcome { head, .. } => {
-            use gam_terms::decoders::behavioral_head::AuxOutcomeFamily;
-            hasher.write_str("aux-outcome");
-            match head.family() {
-                AuxOutcomeFamily::Binomial => hasher.write_str("binomial"),
-                AuxOutcomeFamily::Multinomial { n_classes } => {
-                    hasher.write_str("multinomial");
-                    hasher.write_usize(n_classes);
-                }
-            }
-            hasher.write_usize(head.n_obs());
-            hasher.write_f64(head.effective_labeled_count());
-        }
-        LatentIdMode::None => hasher.write_str("none"),
+        hasher.write_usize(usize::from(prior.dim_selection));
     }
     hasher.finish_u64()
 }

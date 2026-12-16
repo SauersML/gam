@@ -111,15 +111,13 @@ class Penalty:
         )
         return product.reshape(t.shape)
 
-    def _documents_on(self, shape: tuple[int, ...]) -> tuple[str, str]:
-        """The latent blocks and the penalties as JSON, each part on a block of ``shape``."""
-        blocks = {}
-        documents = []
-        for index, part in enumerate(self._parts()):
-            n, d = part._block(shape)
-            blocks[str(index)] = {"n": n, "d": d}
-            documents.append({**part.to_rust_descriptor(), "target": str(index)})
-        return json.dumps(blocks), json.dumps(documents)
+    def _documents_on(self, shape: tuple[int, ...]) -> tuple[list[tuple[int, int]], str]:
+        """The block of ``shape`` that each part reads, and the parts as JSON."""
+        parts = self._parts()
+        documents = [
+            {**part.to_rust_descriptor(), "target": str(index)} for index, part in enumerate(parts)
+        ]
+        return [part._block(shape) for part in parts], json.dumps(documents)
 
 
 @dataclass(frozen=True)

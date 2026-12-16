@@ -449,11 +449,11 @@ impl SingleBlockLatentCoordDesignCache {
         }
         let seed = &self.config.values;
         let analytic_rho_count = self.analytic_penalty_rho_count();
-        let direct_hyper_count = latent_coord_direct_hyper_count(seed.id_mode(), seed.latent_dim());
-        let expected = self.rho_dim + seed.len() + analytic_rho_count + direct_hyper_count;
+        let prior_count = latent_prior_hyper_count(seed);
+        let expected = self.rho_dim + seed.len() + analytic_rho_count + prior_count;
         if theta.len() != expected {
             return Err(SmoothError::dimension_mismatch(format!(
-                "latent-coordinate theta length mismatch: got {}, expected {expected} (rho_dim={}, n={}, d={}, analytic_rhos={analytic_rho_count}, direct_hypers={direct_hyper_count})",
+                "latent-coordinate theta length mismatch: got {}, expected {expected} (rho_dim={}, n={}, d={}, analytic_rhos={analytic_rho_count}, prior_precisions={prior_count})",
                 theta.len(),
                 self.rho_dim,
                 seed.n_obs(),

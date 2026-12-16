@@ -4381,19 +4381,21 @@ pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> boo
         == Some("transformation-normal")
 }
 
-/// Refuse `firth=true` on a route whose fit reads no Firth setting.
-///
-/// Only the standard route passes `config.firth` to the solver; the survival,
-/// transformation-normal and location-scale fits run with Firth off. The CLI
-/// refused `--firth` on those routes itself, so `gamfit.fit(..., firth=True)`
-/// and a Rust caller got a fit without Firth instead of the refusal.
-fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
-    if config.firth {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!("firth is not supported for {model}; that fit reads no Firth setting"),
-        });
-    }
-    Ok(())
+/// Refuse the settings that only the standard fit reads: `firth`, latents and the penalties on
+/// their points.
+fn refuse_unread_settings(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
+    let unread = if config.firth {
+        "firth"
+    } else if !config.latents.is_empty() {
+        "latents"
+    } else if !config.analytic_penalties.is_empty() {
+        "penalties"
+    } else {
+        return Ok(());
+    };
+    Err(WorkflowError::InvalidConfig {
+        reason: format!("{unread} is not supported for {model}; that fit does not read it"),
+    })
 }
 
 /// Build the design/request geometry for a formula against a dataset. This is the
@@ -4464,7 +4466,7 @@ fn materialize_impl<'a>(
                 conflict: TransformationNormalConflict::SurvIntervalResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_unread_settings(effective_config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
         // `log[S(L) − S(R)]` interval contribution. Route the left boundary `L`
@@ -4489,7 +4491,7 @@ fn materialize_impl<'a>(
                 conflict: TransformationNormalConflict::SurvResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_unread_settings(effective_config, "survival models")?;
         if !effective_config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
                 reason: "residual_columns is a Bernoulli marginal-slope block (gam#2924); the \
@@ -4542,7 +4544,7 @@ fn materialize_impl<'a>(
                     conflict: TransformationNormalConflict::NoiseFormula,
                 });
             }
-            refuse_unread_firth(effective_config, "the transformation-normal family")?;
+            refuse_unread_settings(effective_config, "the transformation-normal family")?;
             // The transformation-normal fit has its own likelihood and reads no
             // other family, so `transformation_normal=true` beside another family
             // is a conflict, not a family to drop.
@@ -4558,9 +4560,10 @@ fn materialize_impl<'a>(
             }
             materialize_transformation_normal(&parsed, data, &col_map, effective_config)
         } else if requests_bernoulli_marginal_slope(effective_config) {
+            refuse_unread_settings(effective_config, "marginal-slope fits")?;
             materialize_bernoulli_marginal_slope(&parsed, data, &col_map, effective_config)
         } else if effective_config.noise_formula.is_some() {
-            refuse_unread_firth(effective_config, "noise_formula location-scale fits")?;
+            refuse_unread_settings(effective_config, "noise_formula location-scale fits")?;
             materialize_location_scale(&parsed, data, &col_map, effective_config)
         } else {
             materialize_standard(&parsed, data, &col_map, effective_config)

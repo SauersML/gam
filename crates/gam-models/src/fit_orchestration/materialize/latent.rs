@@ -1,457 +1,15 @@
 use super::*;
 
-#[derive(Clone)]
-enum LatentInitSpec {
-    Pca,
-    Random,
-    Explicit(Array2<f64>),
-}
-
-#[derive(Clone)]
-struct LatentAuxPriorSpec {
-    u: Array2<f64>,
-    family: AuxPriorFamily,
-    strength: AuxPriorStrength,
-}
-
-#[derive(Clone)]
-struct LatentDimSelectionSpec {
-    init_log_precision: Option<Array1<f64>>,
-}
-
-#[derive(Clone)]
-struct LatentAuxOutcomeSpec {
-    family: gam_terms::decoders::behavioral_head::AuxOutcomeFamily,
-    /// Behavioral labels, length `n`. Binomial: 0/1; Multinomial: class index.
-    y: Array1<f64>,
-    /// Optional per-row head weight (semi-supervised); `None` ⇒ all rows
-    /// labeled with unit weight. `0.0` on a row excludes it from the head
-    /// channel — the missing-label seam.
-    row_weights: Option<Array1<f64>>,
-    /// ARD log-precision seed composed with the head (length `d`).
-    init_log_precision: Option<Array1<f64>>,
-}
-
-#[derive(Clone)]
-struct LatentSpec {
-    target: String,
-    n: usize,
-    d: usize,
-    init: LatentInitSpec,
-    aux_prior: Option<LatentAuxPriorSpec>,
-    dim_selection: Option<LatentDimSelectionSpec>,
-    aux_outcome: Option<LatentAuxOutcomeSpec>,
-    explicit_none_mode: bool,
-}
-
-fn json_array2(value: &JsonValue, context: &str) -> Result<Array2<f64>, String> {
-    let rows = value
-        .as_array()
-        .ok_or_else(|| format!("{context} must be a two-dimensional numeric array"))?;
-    let n = rows.len();
-    let first = rows
-        .first()
-        .and_then(|row| row.as_array())
-        .ok_or_else(|| format!("{context} must contain array rows"))?;
-    let d = first.len();
-    let mut out = Array2::<f64>::zeros((n, d));
-    for (i, row_value) in rows.iter().enumerate() {
-        let row = row_value
-            .as_array()
-            .ok_or_else(|| format!("{context} row {i} must be an array"))?;
-        if row.len() != d {
-            return Err(format!(
-                "{context} row {i} has length {}, expected {d}",
-                row.len()
-            ));
-        }
-        for (j, cell) in row.iter().enumerate() {
-            let value = cell
-                .as_f64()
-                .ok_or_else(|| format!("{context}[{i}][{j}] must be a finite number"))?;
-            if !value.is_finite() {
-                return Err(format!("{context}[{i}][{j}] must be finite"));
-            }
-            out[[i, j]] = value;
-        }
-    }
-    Ok(out)
-}
-
-fn json_array1(value: &JsonValue, context: &str) -> Result<Array1<f64>, String> {
-    let values = value
-        .as_array()
-        .ok_or_else(|| format!("{context} must be a numeric array"))?;
-    let mut out = Array1::<f64>::zeros(values.len());
-    for (idx, cell) in values.iter().enumerate() {
-        let value = cell
-            .as_f64()
-            .ok_or_else(|| format!("{context}[{idx}] must be a finite number"))?;
-        if !value.is_finite() {
-            return Err(format!("{context}[{idx}] must be finite"));
-        }
-        out[idx] = value;
-    }
-    Ok(out)
-}
-
-fn parse_latent_specs(payload: Option<&JsonValue>) -> Result<Vec<LatentSpec>, String> {
-    let Some(payload) = payload.filter(|value| !value.is_null()) else {
-        return Ok(Vec::new());
-    };
-    let map = payload
-        .as_object()
-        .ok_or_else(|| "latents must be a JSON object keyed by formula symbol".to_string())?;
-    let mut specs = Vec::with_capacity(map.len());
-    for (key, raw) in map {
-        let obj = raw
-            .as_object()
-            .ok_or_else(|| format!("latents['{key}'] must be an object"))?;
-        let target = obj
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(key)
-            .to_string();
-        let n = obj
-            .get("n")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| format!("latents['{key}'].n is required"))? as usize;
-        let d = obj
-            .get("d")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| format!("latents['{key}'].d is required"))? as usize;
-        if n == 0 || d == 0 {
-            return Err(format!("latents['{key}'] requires positive n and d"));
-        }
-        let init = match obj.get("init") {
-            None => LatentInitSpec::Pca,
-            Some(value)
-                if value
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("pca")) =>
-            {
-                LatentInitSpec::Pca
-            }
-            Some(value)
-                if value
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("random")) =>
-            {
-                LatentInitSpec::Random
-            }
-            Some(value) => {
-                LatentInitSpec::Explicit(json_array2(value, &format!("latents['{key}'].init"))?)
-            }
-        };
-        let aux_prior = match obj.get("aux_prior").filter(|value| !value.is_null()) {
-            None => None,
-            Some(value) => {
-                let aux = value
-                    .as_object()
-                    .ok_or_else(|| format!("latents['{key}'].aux_prior must be an object"))?;
-                let u = json_array2(
-                    aux.get("u")
-                        .ok_or_else(|| format!("latents['{key}'].aux_prior.u is required"))?,
-                    &format!("latents['{key}'].aux_prior.u"),
-                )?;
-                let family = AuxPriorFamily::from_name(
-                    aux.get("family").and_then(JsonValue::as_str).unwrap_or("ridge"),
-                )
-                .map_err(|err| format!("latents['{key}'].aux_prior: {err}"))?;
-                // An unset strength is REML-selected, the same default as the
-                // direct latent-fit entry points (`aux_strength=None` ⇒ auto)
-                // and the `LatentCoord` contract: a fixed μ is a user choice.
-                let strength = match aux.get("strength") {
-                    None | Some(JsonValue::Null) => AuxPriorStrength::Auto,
-                    Some(value)
-                        if value
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("auto")) =>
-                    {
-                        AuxPriorStrength::Auto
-                    }
-                    Some(value) => {
-                        let mu = value.as_f64().ok_or_else(|| {
-                            format!(
-                                "latents['{key}'].aux_prior.strength must be positive or 'auto'"
-                            )
-                        })?;
-                        if !mu.is_finite() || mu <= 0.0 {
-                            return Err(format!(
-                                "latents['{key}'].aux_prior.strength must be positive"
-                            ));
-                        }
-                        AuxPriorStrength::Fixed(mu)
-                    }
-                };
-                Some(LatentAuxPriorSpec {
-                    u,
-                    family,
-                    strength,
-                })
-            }
-        };
-        let dim_selection = match obj.get("dim_selection") {
-            None | Some(JsonValue::Bool(false)) => None,
-            Some(JsonValue::Bool(true)) => Some(LatentDimSelectionSpec {
-                init_log_precision: None,
-            }),
-            Some(value) => {
-                let dim = value.as_object().ok_or_else(|| {
-                    format!("latents['{key}'].dim_selection must be a bool or object")
-                })?;
-                let init_log_precision = dim
-                    .get("init_log_precision")
-                    .map(|value| {
-                        json_array1(
-                            value,
-                            &format!("latents['{key}'].dim_selection.init_log_precision"),
-                        )
-                    })
-                    .transpose()?;
-                Some(LatentDimSelectionSpec { init_log_precision })
-            }
-        };
-        let aux_outcome = match obj.get("aux_outcome").filter(|value| !value.is_null()) {
-            None => None,
-            Some(value) => {
-                use gam_terms::decoders::behavioral_head::AuxOutcomeFamily;
-                let ao = value
-                    .as_object()
-                    .ok_or_else(|| format!("latents['{key}'].aux_outcome must be an object"))?;
-                let family = match ao
-                    .get("family")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("binomial")
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "binomial" => AuxOutcomeFamily::Binomial,
-                    "multinomial" => {
-                        let n_classes = ao
-                            .get("n_classes")
-                            .and_then(JsonValue::as_u64)
-                            .ok_or_else(|| {
-                                format!(
-                                    "latents['{key}'].aux_outcome.n_classes is required for multinomial"
-                                )
-                            })? as usize;
-                        AuxOutcomeFamily::Multinomial { n_classes }
-                    }
-                    other => {
-                        return Err(format!(
-                            "latents['{key}'].aux_outcome.family must be 'binomial' or 'multinomial', got '{other}'"
-                        ));
-                    }
-                };
-                let y = json_array1(
-                    ao.get("y")
-                        .ok_or_else(|| format!("latents['{key}'].aux_outcome.y is required"))?,
-                    &format!("latents['{key}'].aux_outcome.y"),
-                )?;
-                if y.len() != n {
-                    return Err(format!(
-                        "latents['{key}'].aux_outcome.y has length {}, expected n = {n}",
-                        y.len()
-                    ));
-                }
-                let row_weights = ao
-                    .get("row_weights")
-                    .filter(|value| !value.is_null())
-                    .map(|value| {
-                        json_array1(value, &format!("latents['{key}'].aux_outcome.row_weights"))
-                    })
-                    .transpose()?;
-                if let Some(w) = row_weights.as_ref()
-                    && w.len() != n
-                {
-                    return Err(format!(
-                        "latents['{key}'].aux_outcome.row_weights has length {}, expected n = {n}",
-                        w.len()
-                    ));
-                }
-                let init_log_precision = ao
-                    .get("init_log_precision")
-                    .map(|value| {
-                        json_array1(
-                            value,
-                            &format!("latents['{key}'].aux_outcome.init_log_precision"),
-                        )
-                    })
-                    .transpose()?;
-                Some(LatentAuxOutcomeSpec {
-                    family,
-                    y,
-                    row_weights,
-                    init_log_precision,
-                })
-            }
-        };
-        if dim_selection.is_some() && aux_prior.is_none() && aux_outcome.is_none() {
-            return Err(format!(
-                "latents['{key}'] uses dim_selection without aux_prior or aux_outcome; ARD alone is not an identifiable latent-coordinate gauge"
-            ));
-        }
-        if aux_outcome.is_some() && aux_prior.is_some() {
-            return Err(format!(
-                "latents['{key}'] specifies both aux_prior and aux_outcome; the auxiliary signal is either a prior (gauge-pin covariate) or a modeled outcome (behavioral head), not both"
-            ));
-        }
-        if aux_outcome.is_some()
-            && dim_selection
-                .as_ref()
-                .is_some_and(|dim| dim.init_log_precision.is_some())
-        {
-            // The behavioral head always composes its own ARD block, seeded by
-            // `aux_outcome.init_log_precision`; a `dim_selection` seed would be
-            // dropped without a word.
-            return Err(format!(
-                "latents['{key}'] sets dim_selection.init_log_precision with aux_outcome; the aux_outcome head always carries ARD, seed it with aux_outcome.init_log_precision"
-            ));
-        }
-        // `none` is the only identification mode named explicitly; every
-        // other mode is implied by the gauge fields present. Any other value,
-        // or `none` next to a gauge field, would otherwise be ignored.
-        let explicit_none_mode = match obj
-            .get("id_mode")
-            .or_else(|| obj.get("mode"))
-            .filter(|value| !value.is_null())
-        {
-            None => false,
-            Some(value)
-                if value
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("none")) =>
-            {
-                if aux_prior.is_some() || dim_selection.is_some() || aux_outcome.is_some() {
-                    return Err(format!(
-                        "latents['{key}'] sets id_mode='none' together with aux_prior, aux_outcome or dim_selection; drop id_mode or the gauge fields"
-                    ));
-                }
-                true
-            }
-            Some(other) => {
-                return Err(format!(
-                    "latents['{key}'].id_mode must be 'none' (other modes follow from aux_prior, aux_outcome and dim_selection); got {other}"
-                ));
-            }
-        };
-        if aux_prior.is_none()
-            && dim_selection.is_none()
-            && aux_outcome.is_none()
-            && !explicit_none_mode
-        {
-            return Err(format!(
-                "latents['{key}'] requires aux_prior or aux_outcome for identifiable joint REML; pass id_mode='none' only when a separate gauge fix is supplied"
-            ));
-        }
-        specs.push(LatentSpec {
-            target,
-            n,
-            d,
-            init,
-            aux_prior,
-            dim_selection,
-            aux_outcome,
-            explicit_none_mode,
-        });
-    }
-    Ok(specs)
-}
-
-#[cfg(test)]
-mod aux_prior_strength_default_tests {
-    use super::*;
-
-    fn strength_of(aux_prior: JsonValue) -> AuxPriorStrength {
-        let payload = serde_json::json!({
-            "t": {"n": 3, "d": 1, "aux_prior": aux_prior}
-        });
-        let specs = parse_latent_specs(Some(&payload)).expect("latent spec parses");
-        specs[0]
-            .aux_prior
-            .as_ref()
-            .expect("aux_prior is carried")
-            .strength
-    }
-
-    /// An omitted (or null) aux-prior strength is REML-selected, matching the
-    /// direct latent-fit entry points; an explicit value stays fixed.
-    #[test]
-    fn unset_aux_prior_strength_is_reml_selected() {
-        let u = serde_json::json!([[0.0], [1.0], [2.0]]);
-        assert!(matches!(
-            strength_of(serde_json::json!({"u": u})),
-            AuxPriorStrength::Auto
-        ));
-        assert!(matches!(
-            strength_of(serde_json::json!({"u": u, "strength": null})),
-            AuxPriorStrength::Auto
-        ));
-        assert!(matches!(
-            strength_of(serde_json::json!({"u": u, "strength": "auto"})),
-            AuxPriorStrength::Auto
-        ));
-        assert!(matches!(
-            strength_of(serde_json::json!({"u": u, "strength": 2.5})),
-            AuxPriorStrength::Fixed(mu) if mu == 2.5
+/// The `rows` of a latent's `field` as a matrix with one row for each of the `n` rows of the table.
+fn latent_matrix(field: &str, rows: &[Vec<f64>], n: usize) -> Result<Array2<f64>, String> {
+    let columns = rows.first().map_or(0, Vec::len);
+    if rows.len() != n || columns == 0 || rows.iter().any(|row| row.len() != columns) {
+        return Err(format!(
+            "{field} must have one row for each of the {n} rows of the table, all of one length"
         ));
     }
-}
-
-#[cfg(test)]
-mod latent_gauge_field_tests {
-    use super::*;
-
-    fn parse(latent: JsonValue) -> Result<Vec<LatentSpec>, String> {
-        parse_latent_specs(Some(&serde_json::json!({ "t": latent })))
-    }
-
-    /// Gauge fields that the id-mode resolution would drop are refused by name
-    /// instead of being ignored.
-    #[test]
-    fn dropped_gauge_fields_are_refused() {
-        let u = serde_json::json!([[0.0], [1.0], [2.0]]);
-        let outcome = serde_json::json!({"family": "binomial", "y": [0.0, 1.0, 0.0]});
-
-        let seeded_ard_with_head = parse(serde_json::json!({
-            "n": 3, "d": 1, "aux_outcome": outcome,
-            "dim_selection": {"init_log_precision": [0.5]}
-        }));
-        assert!(
-            seeded_ard_with_head
-                .as_ref()
-                .is_err_and(|error| error.contains("aux_outcome.init_log_precision")),
-            "{:?}",
-            seeded_ard_with_head.err()
-        );
-
-        let none_with_prior = parse(serde_json::json!({
-            "n": 3, "d": 1, "aux_prior": {"u": u}, "id_mode": "none"
-        }));
-        assert!(none_with_prior.is_err_and(|error| error.contains("id_mode='none'")));
-
-        let unknown_mode = parse(serde_json::json!({
-            "n": 3, "d": 1, "aux_prior": {"u": u}, "id_mode": "isometry"
-        }));
-        assert!(unknown_mode.is_err_and(|error| error.contains("id_mode must be 'none'")));
-    }
-
-    /// The accepted spellings still parse: `none` alone, ARD switched on next to
-    /// the head (which carries ARD anyway), and the head's own seed.
-    #[test]
-    fn consistent_gauge_fields_still_parse() {
-        let outcome = serde_json::json!({
-            "family": "binomial", "y": [0.0, 1.0, 0.0], "init_log_precision": [0.5]
-        });
-        let none = parse(serde_json::json!({"n": 3, "d": 1, "id_mode": "none"}))
-            .expect("id_mode='none' alone parses");
-        assert!(none[0].explicit_none_mode);
-        parse(serde_json::json!({
-            "n": 3, "d": 1, "aux_outcome": outcome, "dim_selection": true
-        }))
-        .expect("dim_selection=true beside aux_outcome parses");
-    }
+    Array2::from_shape_vec((n, columns), rows.concat())
+        .map_err(|error| format!("{field}: {error}"))
 }
 
 fn deterministic_unit(seed: &mut u64) -> f64 {
@@ -461,120 +19,25 @@ fn deterministic_unit(seed: &mut u64) -> f64 {
     ((*seed >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
 }
 
-fn initial_latent_matrix(spec: &LatentSpec, y: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-    match &spec.init {
-        LatentInitSpec::Explicit(matrix) => {
-            if matrix.nrows() != spec.n || matrix.ncols() != spec.d {
-                return Err(format!(
-                    "latent '{}' explicit init has shape {}x{}, expected {}x{}",
-                    spec.target,
-                    matrix.nrows(),
-                    matrix.ncols(),
-                    spec.n,
-                    spec.d
-                ));
-            }
-            Ok(matrix.clone())
+/// Where the points start by default: their first coordinate at the standardized response, the
+/// others at fixed draws from `[-0.5, 0.5)`.
+fn default_start(y: ArrayView1<'_, f64>, d: usize) -> Array2<f64> {
+    let n = y.len();
+    let mean = y.sum() / n as f64;
+    let sd = (y.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+    // A response whose spread is within the rounding of its mean has no axis to follow.
+    let magnitude = y.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let resolvable = sd > gam_linalg::roundoff::accumulation_growth(n + 1) * magnitude;
+    let mut seed = 0xD1B54A32D192ED03_u64 ^ ((n as u64) << 16) ^ d as u64;
+    Array2::from_shape_fn((n, d), |(row, axis)| {
+        if axis > 0 {
+            deterministic_unit(&mut seed) - 0.5
+        } else if resolvable {
+            (y[row] - mean) / sd
+        } else {
+            0.0
         }
-        LatentInitSpec::Random => {
-            let mut seed = 0x9E3779B97F4A7C15_u64 ^ ((spec.n as u64) << 32) ^ spec.d as u64;
-            let mut out = Array2::<f64>::zeros((spec.n, spec.d));
-            for value in out.iter_mut() {
-                *value = deterministic_unit(&mut seed);
-            }
-            Ok(out)
-        }
-        LatentInitSpec::Pca => {
-            let mut out = Array2::<f64>::zeros((spec.n, spec.d));
-            let mean = y.iter().sum::<f64>() / y.len().max(1) as f64;
-            let var = y
-                .iter()
-                .map(|v| {
-                    let centered = *v - mean;
-                    centered * centered
-                })
-                .sum::<f64>()
-                / y.len().max(1) as f64;
-            let sd = var.sqrt();
-            // A response whose spread sits inside its mean's rounding band
-            // `γ_{n+1}·max|y|` is constant to working precision: it has no axis to
-            // standardize along, so the leading coordinate starts at zero.
-            let magnitude = y.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            let resolvable =
-                sd > gam_linalg::roundoff::accumulation_growth(y.len() + 1) * magnitude;
-            for n in 0..spec.n {
-                out[[n, 0]] = if resolvable { (y[n] - mean) / sd } else { 0.0 };
-            }
-            if spec.d > 1 {
-                let mut seed = 0xD1B54A32D192ED03_u64 ^ ((spec.n as u64) << 16) ^ spec.d as u64;
-                for n in 0..spec.n {
-                    for axis in 1..spec.d {
-                        out[[n, axis]] = deterministic_unit(&mut seed) - 0.5;
-                    }
-                }
-            }
-            Ok(out)
-        }
-    }
-}
-
-fn latent_id_mode(spec: &LatentSpec) -> Result<LatentIdMode, String> {
-    if let Some(ao) = spec.aux_outcome.as_ref() {
-        use gam_terms::decoders::behavioral_head::BehavioralHead;
-        if let Some(init) = ao.init_log_precision.as_ref()
-            && init.len() != spec.d
-        {
-            return Err(format!(
-                "latent '{}' aux_outcome.init_log_precision has length {}, expected {}",
-                spec.target,
-                init.len(),
-                spec.d
-            ));
-        }
-        let head = match ao.row_weights.as_ref() {
-            Some(w) => BehavioralHead::new(ao.family, ao.y.clone(), w.clone()),
-            None => BehavioralHead::fully_supervised(ao.family, ao.y.clone()),
-        }
-        .map_err(|e| format!("latent '{}' aux_outcome head: {e}", spec.target))?;
-        return Ok(LatentIdMode::AuxOutcome {
-            head,
-            init_log_precision: ao.init_log_precision.clone(),
-        });
-    }
-    match (&spec.aux_prior, &spec.dim_selection) {
-        (Some(aux), Some(dim)) => {
-            if let Some(init) = dim.init_log_precision.as_ref()
-                && init.len() != spec.d
-            {
-                return Err(format!(
-                    "latent '{}' dim_selection.init_log_precision has length {}, expected {}",
-                    spec.target,
-                    init.len(),
-                    spec.d
-                ));
-            }
-            Ok(LatentIdMode::AuxPriorDimSelection {
-                u: aux.u.clone(),
-                family: aux.family,
-                strength: aux.strength,
-                init_log_precision: dim.init_log_precision.clone(),
-            })
-        }
-        (Some(aux), None) => Ok(LatentIdMode::AuxPrior {
-            u: aux.u.clone(),
-            family: aux.family,
-            strength: aux.strength,
-        }),
-        (None, None) if spec.explicit_none_mode => Ok(LatentIdMode::None),
-        (None, None) => Err(format!(
-            "latent '{}' requires aux_prior for identifiable joint REML; pass id_mode='none' only when a separate gauge fix is supplied",
-            spec.target
-        )),
-        (None, Some(_)) => Err(format!(
-            "latent '{}' dim_selection requires aux_prior for identifiability",
-            spec.target
-        )),
-    }
+    })
 }
 
 pub(super) fn prepare_standard_latent_coord(
@@ -583,85 +46,86 @@ pub(super) fn prepare_standard_latent_coord(
     y: ArrayView1<'_, f64>,
     config: &FitConfig,
 ) -> Result<Option<(Dataset, ParsedFormula, StandardLatentCoordConfig)>, String> {
-    let specs = parse_latent_specs(config.latents.as_ref())?;
-    let analytic_penalties = descriptors::build_analytic_penalty_registry_from_descriptors(
-        config.latents.as_ref(),
-        config.analytic_penalties.as_ref(),
-    )?;
-    if specs.is_empty() {
-        return Ok(None);
-    }
-    if specs.len() != 1 {
-        return Err(
-            "standard latent-coordinate REML currently accepts exactly one latent smooth term"
-                .to_string(),
-        );
-    }
-    let Some(spec) = specs.into_iter().next() else {
-        return Err(
-            "standard latent-coordinate REML found no latent smooth term to materialize"
-                .to_string(),
-        );
+    let mut latents = config.latents.iter();
+    let Some((name, latent)) = latents.next() else {
+        if config.analytic_penalties.is_empty() {
+            return Ok(None);
+        }
+        return Err("penalties act on the points of a latent, and latents names none".to_string());
     };
-    if spec.n != data.values.nrows() || spec.n != y.len() {
+    if let Some((other, _)) = latents.next() {
         return Err(format!(
-            "latent '{}' row count {} does not match data rows {}",
-            spec.target,
-            spec.n,
-            data.values.nrows()
+            "a fit estimates the points of one latent, but latents has '{name}' and '{other}'"
         ));
     }
-    if let Some(aux) = spec.aux_prior.as_ref()
-        && aux.u.nrows() != spec.n
-    {
+    let (n, d) = (data.values.nrows(), latent.d);
+    let field = |field: &str| format!("latents['{name}'].{field}");
+    let block = descriptors::LatentBlock::new(name.clone(), n, d)?;
+    let start = match &latent.init {
+        Some(rows) => latent_matrix(&field("init"), rows, n)?,
+        None => default_start(y, d),
+    };
+    if start.ncols() != d {
+        return Err(format!("{} has {} columns, but d is {d}", field("init"), start.ncols()));
+    }
+    if latent.aux_strength.is_some_and(|strength| !(strength.is_finite() && strength > 0.0)) {
+        return Err(format!("{} must be a positive number", field("aux_strength")));
+    }
+    let prior = match &latent.aux_u {
+        Some(rows) => Some(LatentPrior {
+            aux: AuxPrior {
+                u: latent_matrix(&field("aux_u"), rows, n)?,
+                strength: latent.aux_strength,
+            },
+            dim_selection: latent.dim_selection,
+        }),
+        None if latent.aux_strength.is_some() => {
+            return Err(format!("{} needs aux_u", field("aux_strength")));
+        }
+        None if latent.dim_selection => {
+            return Err(format!(
+                "{} needs aux_u: alone it leaves the points free to rotate",
+                field("dim_selection")
+            ));
+        }
+        None => None,
+    };
+    let analytic_penalties =
+        descriptors::build_analytic_penalties(&[block], &config.analytic_penalties)?;
+    if prior.is_none() && analytic_penalties.penalties.is_empty() {
         return Err(format!(
-            "latent '{}' aux_prior.u has {} rows, expected {}",
-            spec.target,
-            aux.u.nrows(),
-            spec.n
+            "latents['{name}'] needs aux_u or a penalty: the smooth can absorb any change of the \
+             coordinates, so the data alone cannot fix the points"
         ));
     }
     // This route evaluates the analytic penalties on the latent coordinates alone
     // and installs no decoder jets, so an isometry penalty, a function of the
     // decoder Jacobian, has no value here and is refused by name.
     analytic_penalties
-        .isometry_evaluation_precondition(
-            gam_terms::IsometryEvaluationOrder::Hessian,
-            spec.n * spec.d,
-        )
+        .isometry_evaluation_precondition(gam_terms::IsometryEvaluationOrder::Hessian, n * d)
         .map_err(|reason| {
             format!(
-                "latent '{}': the latent-coordinate REML route supplies no decoder jets for an \
-                 isometry penalty ({reason})",
-                spec.target
+                "latent '{name}': the latent-coordinate REML route supplies no decoder jets for an \
+                 isometry penalty ({reason})"
             )
         })?;
 
-    let matrix = initial_latent_matrix(&spec, y)?;
-    let id_mode = latent_id_mode(&spec)?;
-    let latent_values = Arc::new(LatentCoordValues::new(matrix.view(), id_mode)?);
-
     let base_cols = data.values.ncols();
-    let mut values = Array2::<f64>::zeros((data.values.nrows(), base_cols + spec.d));
+    let mut values = Array2::<f64>::zeros((n, base_cols + d));
     values.slice_mut(s![.., ..base_cols]).assign(&data.values);
+    values.slice_mut(s![.., base_cols..]).assign(&start);
     let mut headers = data.headers.clone();
     let mut columns = data.schema.columns.clone();
     let mut column_kinds = data.column_kinds.clone();
-    let mut synthetic_vars = Vec::with_capacity(spec.d);
-    let mut feature_cols = Vec::with_capacity(spec.d);
-    for axis in 0..spec.d {
-        let name = format!("{}__latent{}", spec.target, axis);
-        let col = base_cols + axis;
-        values.column_mut(col).assign(&matrix.column(axis));
-        headers.push(name.clone());
+    let axes: Vec<String> = (0..d).map(|axis| format!("{name}__latent{axis}")).collect();
+    for axis in &axes {
+        headers.push(axis.clone());
         columns.push(SchemaColumn {
-            name: name.clone(),
+            name: axis.clone(),
             kind: ColumnKindTag::Continuous,
             levels: Vec::new(),
         });
         column_kinds.push(ColumnKindTag::Continuous);
-        synthetic_vars.push(name);
-        feature_cols.push(col);
     }
     let augmented = Dataset {
         headers,
@@ -675,17 +139,16 @@ pub(super) fn prepare_standard_latent_coord(
     for term in &mut rewritten.terms {
         if let ParsedTerm::Smooth { vars, .. } = term
             && vars.len() == 1
-            && vars[0] == spec.target
+            && vars[0] == *name
         {
-            *vars = synthetic_vars.clone();
+            *vars = axes.clone();
             smooths += 1;
         }
     }
     // The search moves the points along the gradient of one term.
     if smooths != 1 {
         return Err(format!(
-            "latents['{0}'] moves the points of one smooth s({0}, ...), and the formula has {smooths}",
-            spec.target
+            "latents['{name}'] moves the points of one smooth s({name}, ...), and the formula has {smooths}"
         ));
     }
 
@@ -693,13 +156,101 @@ pub(super) fn prepare_standard_latent_coord(
         augmented,
         rewritten,
         StandardLatentCoordConfig {
-            values: latent_values,
+            values: Arc::new(LatentCoordValues::new(start.view(), prior)),
             term_index: gam_problem::SmoothTermIdx::placeholder(),
-            feature_cols,
+            feature_cols: (base_cols..base_cols + d).collect(),
             analytic_penalties: (!analytic_penalties.penalties.is_empty())
                 .then(|| Arc::new(analytic_penalties)),
         },
     )))
+}
+
+#[cfg(test)]
+mod latent_request_tests {
+    use super::*;
+    use crate::fit_request::LatentCoordinateDocument;
+
+    fn prepare(
+        latents: serde_json::Value,
+        penalties: serde_json::Value,
+    ) -> Result<StandardLatentCoordConfig, String> {
+        let data = Dataset {
+            headers: vec!["y".to_string()],
+            values: ndarray::array![[1.0], [3.0], [2.0]],
+            schema: DataSchema {
+                columns: vec![SchemaColumn {
+                    name: "y".to_string(),
+                    kind: ColumnKindTag::Continuous,
+                    levels: Vec::new(),
+                }],
+            },
+            column_kinds: vec![ColumnKindTag::Continuous],
+        };
+        let config = FitConfig {
+            latents: serde_json::from_value(latents).expect("latent documents"),
+            analytic_penalties: serde_json::from_value(penalties).expect("a list"),
+            ..FitConfig::default()
+        };
+        let parsed = parse_formula("y ~ s(t)").expect("a formula");
+        prepare_standard_latent_coord(&parsed, &data, data.values.column(0), &config)
+            .map(|prepared| prepared.expect("a latent").2)
+    }
+
+    #[test]
+    fn a_latent_reads_its_prior_and_starts_at_the_response() {
+        let latents = serde_json::json!({
+            "t": { "d": 2, "aux_u": [[0.0], [1.0], [2.0]], "dim_selection": true }
+        });
+        let config = prepare(latents, serde_json::json!([])).expect("a latent");
+        let prior = config.values.prior().expect("a prior");
+        assert_eq!((prior.aux.strength, prior.dim_selection), (None, true));
+        assert_eq!(prior.aux.u, ndarray::array![[0.0], [1.0], [2.0]]);
+        let start = config.values.as_matrix();
+        let sd = (2.0_f64 / 3.0).sqrt();
+        for (&point, y) in start.column(0).iter().zip([1.0, 3.0, 2.0]) {
+            assert!((point - (y - 2.0) / sd).abs() < 1e-14);
+        }
+        assert!(start.column(1).iter().all(|point| (-0.5..0.5).contains(point)));
+        assert_eq!(config.feature_cols, [1, 2]);
+        assert!(config.analytic_penalties.is_none());
+    }
+
+    #[test]
+    fn a_penalty_on_the_points_stands_in_for_the_prior() {
+        let latents = serde_json::json!({ "t": { "d": 1, "init": [[0.0], [1.0], [2.0]] } });
+        let config = prepare(latents, serde_json::json!([{ "kind": "ard" }])).expect("a latent");
+        assert!(config.values.prior().is_none());
+        assert!(config.analytic_penalties.is_some());
+        assert_eq!(config.values.as_flat().to_vec(), [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_latent_that_cannot_be_fitted_is_refused_with_its_reason() {
+        let u = serde_json::json!([[0.0], [1.0], [2.0]]);
+        for (latent, reason) in [
+            (serde_json::json!({ "d": 1 }), "needs aux_u or a penalty"),
+            (serde_json::json!({ "d": 0, "aux_u": u }), "must have at least one coordinate"),
+            (serde_json::json!({ "d": 1, "aux_u": [[0.0], [1.0]] }), "each of the 3 rows"),
+            (serde_json::json!({ "d": 1, "aux_u": [[0.0], [1.0, 2.0], [3.0]] }), "all of one length"),
+            (serde_json::json!({ "d": 2, "aux_u": u, "init": u }), "has 1 columns, but d is 2"),
+            (serde_json::json!({ "d": 1, "aux_u": u, "aux_strength": 0.0 }), "a positive number"),
+            (serde_json::json!({ "d": 1, "aux_strength": 1.0 }), "aux_strength needs aux_u"),
+            (serde_json::json!({ "d": 1, "dim_selection": true }), "free to rotate"),
+        ] {
+            let error = prepare(serde_json::json!({ "t": latent }), serde_json::json!([]))
+                .err()
+                .expect("the latent must be refused");
+            assert!(error.starts_with("latents['t']") && error.contains(reason), "{error}");
+        }
+        let two = serde_json::json!({ "t": { "d": 1, "aux_u": u }, "v": { "d": 1, "aux_u": u } });
+        let error = prepare(two, serde_json::json!([])).err().expect("two latents");
+        assert!(error.contains("'t' and 'v'"), "{error}");
+        let error = prepare(serde_json::json!({}), serde_json::json!([{ "kind": "ard" }]));
+        assert!(error.is_err_and(|error| error.contains("latents names none")));
+        // The rows come from the table, so a request cannot give their number.
+        let counted = serde_json::json!({ "n": 3, "d": 1 });
+        assert!(serde_json::from_value::<LatentCoordinateDocument>(counted).is_err());
+    }
 }
 
 /// The columns that a smooth reads its points from. A `by=` variable multiplies the smooth or

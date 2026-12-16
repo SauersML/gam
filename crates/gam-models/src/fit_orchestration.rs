@@ -75,7 +75,7 @@ use gam_terms::smooth::build_term_collection_design;
 
 use crate::survival::PenaltyBlock;
 
-use gam_terms::latent::{AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode};
+use gam_terms::latent::{AuxPrior, LatentCoordValues, LatentPrior};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
@@ -133,7 +133,7 @@ use gam_terms::term_builder::{
 
 /// Shared analytic-penalty descriptor parser. Both this in-process workflow
 /// pipeline and the Python FFI (`gam-pyffi`) build their analytic-penalty
-/// registries through [`descriptors::build_analytic_penalty_registry_from_descriptors`],
+/// registries through [`descriptors::build_analytic_penalties`],
 /// so the descriptor schema, defaults, shape checks, and error messages are
 /// identical for every caller.
 pub mod descriptors;

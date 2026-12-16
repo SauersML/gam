@@ -25,7 +25,7 @@ pub(crate) use gam_predict::input::build_predict_input_for_model;
 
 pub(crate) use gam::report::render_html;
 
-pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
+pub(crate) use gam::families::fit_orchestration::descriptors::{LatentBlock, build_analytic_penalties};
 
 pub(crate) use gam::terms::{
     AnalyticPenaltyKind, AnalyticPenaltyRegistry,

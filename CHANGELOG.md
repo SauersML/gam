@@ -37,6 +37,15 @@
     closed axis of a Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power
     and scales per axis; it now comes from the same basis as the design, and spherical harmonics
     and `bs=cr` have one too.
+    `LatentCoord(d, init, aux_u, aux_strength, dim_selection)` is all there is: the table gives the
+    number of rows, the key in `latents` the name, `aux_u` and `aux_strength` replace the dictionary
+    `aux_prior`, and `init` is an array or absent. The families `"ridge"` and `"linear"` of the
+    prior were one projection, so there is no choice, here and in `gaussian_reml_optimize_latent`.
+    Fixed: a latent held by a penalty instead of `aux_u` was refused with the advice to pass
+    `id_mode='none'`, which `LatentCoord` does not have; a latent in a location-scale,
+    marginal-slope, survival, transformation-normal or multinomial fit was ignored when the table
+    had a column of its name, and is refused now; and a search of the points that did not converge
+    raised `DataError` instead of `ConvergenceError`.
   - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
     `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
     `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as

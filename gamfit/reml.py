@@ -200,7 +200,6 @@ def gaussian_reml_optimize_latent(
     manifold: str = "euclidean",
     weights: ArrayLike | None = None,
     aux_u: ArrayLike | None = None,
-    aux_family: str = "ridge",
     aux_strength: float | None = None,
     dim_selection_log_precision: ArrayLike | None = None,
     max_iter: int = 200,
@@ -223,7 +222,7 @@ def gaussian_reml_optimize_latent(
     manifold : ``"euclidean"``, ``"circle"``, ``"torus"`` or ``"sphere"``
         A torus has one angle per coordinate, a circle is a torus with one; the points of a
         sphere are unit vectors.
-    aux_u, aux_family, aux_strength : optional
+    aux_u, aux_strength : optional
         Pull ``t`` towards its regression on the covariates ``aux_u``, ``(n, q)``, by a Gaussian
         prior with precision ``aux_strength``, by default the one that REML selects.
     dim_selection_log_precision : array of length d, optional
@@ -256,7 +255,6 @@ def gaussian_reml_optimize_latent(
         manifold,
         weights,
         aux_u,
-        aux_family,
         aux_strength,
         dim_selection_log_precision,
         max_iter,

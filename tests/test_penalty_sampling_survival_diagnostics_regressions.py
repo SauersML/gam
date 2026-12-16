@@ -77,7 +77,7 @@ def test_a_bad_penalty_is_refused_by_the_engine_with_the_field():
     with pytest.raises(ValueError, match="latents declares"):
         fit(
             {"y": np.zeros(4)}, "y ~ s(t, bs='duchon')",
-            latents={"t": LatentCoord(n=4, d=1)}, penalties=[ARDPenalty(target="z")],
+            latents={"t": LatentCoord(d=1)}, penalties=[ARDPenalty(target="z")],
         )
 
 

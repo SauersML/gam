@@ -133,11 +133,9 @@ pub fn fit_table_columns(
     let required = fit_required_columns(&parsed, &config)?;
     // A latent's coordinates come from the request, and a slope formula may write `z` for
     // the score column, whatever its name.
-    let latents = config.latents.as_ref().and_then(serde_json::Value::as_object);
     let score_alias = config.z_column.is_some() || !parsed.slope_surfaces.is_empty();
-    let not_a_column = |name: &str| {
-        latents.is_some_and(|latents| latents.contains_key(name)) || (score_alias && name == "z")
-    };
+    let not_a_column =
+        |name: &str| config.latents.contains_key(name) || (score_alias && name == "z");
     let positions: HashMap<String, usize> = headers.iter().cloned().zip(0..).collect();
     if let Some(missing) = required
         .iter()
@@ -320,7 +318,8 @@ mod ctn_reserved_columns_tests {
             fit_table_columns("y ~ s(t)", config, vec!["y".to_string(), "note".to_string()])
         };
         let latent = FitConfig {
-            latents: Some(serde_json::json!({"t": {"n": 3, "d": 1}})),
+            latents: serde_json::from_value(serde_json::json!({"t": {"d": 1}}))
+                .expect("a latent document"),
             ..FitConfig::default()
         };
         assert_eq!(columns(&latent).expect("the table has every column"), ["y"]);

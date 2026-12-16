@@ -104,7 +104,7 @@ def _simplex_frame(n: int, noise: float = 0.0) -> dict[str, list[float]]:
 
 _DROPPED_BY_THE_JOINT_TANGENT_FIT = {
     "latents": lambda n: {
-        "t": gamfit.smooth.LatentCoord(n=n, d=1, init=np.zeros((n, 1)), aux_prior={"u": np.zeros((n, 1))})
+        "t": gamfit.smooth.LatentCoord(d=1, init=np.zeros(n), aux_u=np.zeros(n))
     },
     "smooths": lambda n: {"x": gamfit.smooth.BSpline()},
     "penalties": lambda n: [

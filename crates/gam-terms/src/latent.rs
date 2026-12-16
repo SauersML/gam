@@ -8,185 +8,33 @@
 //! by itself, and a point that walks over a pole of a sphere comes down on the other side. So a
 //! coordinate has no edge at which a search could stop, and a prior on it has no jump.
 //!
-//! ## Gauge fixing
-//!
-//! The bare data-fit `½‖y − Φ(t)β‖²` is invariant under any diffeomorphism
-//! `t ↦ φ(t)` (absorb into a re-fit β), so the inner Hessian in the latent
-//! block is singular and IFT breaks. [`LatentIdMode`] enumerates the
-//! gauge-fix penalties exposed at the configuration layer:
-//!
-//! * [`LatentIdMode::AuxPrior`] — iVAE-style auxiliary-conditional prior
-//!   `R_id(t,u) = ½ μ ‖t − ĥ(u)‖²` where `ĥ` is a small ridge / linear map
-//!   fit internally against the auxiliary `u`. `μ` is REML-selectable like a
-//!   smoothing parameter only when the marginal likelihood includes the
-//!   log-`μ` normalizer, `ĥ` is at least C¹, and the conditional precision is
-//!   positive-definite on the anchored subspace. Under those regularity
-//!   conditions this is the principled identifiability fix (Khemakhem et al.
-//!   2020).
-//! * [`LatentIdMode::DimSelection`] — ARD on each latent axis. One ridge
-//!   penalty per axis; REML drives unused axes' precision to infinity only
-//!   after `AuxPrior` or a future isometry prior fixes the gauge.
-//! * [`LatentIdMode::None`] — no gauge fix. Useful only as an explicit
-//!   opt-out; the caller is responsible for separately providing a unique
-//!   inner minimum (e.g. via a custom penalty).
-//!
-//! [`LatentIdMode::IsometryToReference`] (proposal §4(b)) anchors the latent to
-//! a caller-supplied reference configuration via `½ μ ‖t − reference‖²` with a
-//! REML-selectable `μ`, fixing the gauge without an auxiliary signal `u`.
+//! The data alone cannot fix the points, because the smooth can absorb any change of their
+//! coordinates. A [`LatentPrior`] holds them near a linear function of observed columns, as in
+//! nonlinear ICA with an auxiliary variable (Khemakhem et al. 2020), or a penalty on the points
+//! does it.
 
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place, cholesky_solve_matrix};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use std::sync::Arc;
 
-/// Choice of auxiliary-prior conditional mean estimator `ĥ(u)`.
-///
-/// `Ridge` is the cheap default that closes form (one `K_u × K_u` eigensolve);
-/// `Linear` is the same projection through a Cholesky solve and is intended for
-/// auxiliaries `u` that are already low-dimensional and well-conditioned.
-#[derive(Debug, Clone, Copy)]
-pub enum AuxPriorFamily {
-    /// Minimum-norm least squares `t ≈ U · A`, `A = (UᵀU)⁺ Uᵀt`: the projection
-    /// of `t` onto the column space of `U`, which the pseudo-inverse determines
-    /// uniquely even when `U` is rank deficient. Eigendirections of `UᵀU` inside
-    /// the eigensolver band `p·ε·λ_max` resolve no column and are dropped.
-    Ridge,
-    /// Plain linear projection (no ridge). Errors out at construction if
-    /// `UᵀU` is singular.
-    Linear,
-}
-
-impl AuxPriorFamily {
-    /// The family a request names, case-insensitively: `"ridge"` or `"linear"`. The one
-    /// spelling every front door parses.
-    pub fn from_name(name: &str) -> Result<Self, String> {
-        match name.to_ascii_lowercase().as_str() {
-            "ridge" => Ok(Self::Ridge),
-            "linear" => Ok(Self::Linear),
-            other => Err(format!("aux_family must be 'ridge' or 'linear'; got {other:?}")),
-        }
-    }
-}
-
-/// Strength of the auxiliary-prior identifiability penalty.
-///
-/// `Auto` defers the choice to REML — the strength is added to the outer
-/// vector as one extra `ρ`-axis (one log-precision per `LatentCoord`). When
-/// the caller supplies an explicit `Fixed(μ)` the strength is held constant
-/// throughout the fit; useful for warm-starts and reproducibility. The REML
-/// path is valid only with the prior normalizer included, a C¹ conditional
-/// mean map, and positive-definite precision on the anchored subspace.
-#[derive(Debug, Clone, Copy)]
-pub enum AuxPriorStrength {
-    Auto,
-    Fixed(f64),
-}
-
-/// Identifiability / gauge-fix mode for a [`LatentCoordValues`] block.
-///
-/// `AuxPrior` is currently the only standalone gauge-fixing mode; see the
-/// module docstring. `DimSelection` must be paired with `AuxPrior` (or a
-/// future isometry mode) by higher-level assembly before fitting.
+/// A normal prior on the points `t` of a latent around their regression on observed columns `u`,
+/// `½ μ ‖t − ĥ(u)‖²`.
 #[derive(Debug, Clone)]
-pub enum LatentIdMode {
-    /// Conditional Gaussian prior `p(t | u)` with mean `ĥ(u)` fit by
-    /// `family`. The penalty contribution is
-    /// `R_id = ½ μ · ‖t − ĥ(u)‖²`. `u` has shape `(n_obs, p)`. If
-    /// `strength == Auto`, REML selection of `μ` requires the log-`μ`
-    /// normalizer, C¹ regularity of `ĥ`, and positive-definiteness on the
-    /// subspace anchored by `u`.
-    AuxPrior {
-        u: Array2<f64>,
-        family: AuxPriorFamily,
-        strength: AuxPriorStrength,
-    },
-    /// Auxiliary prior plus ARD over latent axes. `AuxPrior` supplies the
-    /// identifiability anchor; `init_log_precision` seeds the per-axis ARD
-    /// coordinates.
-    AuxPriorDimSelection {
-        u: Array2<f64>,
-        family: AuxPriorFamily,
-        strength: AuxPriorStrength,
-        init_log_precision: Option<Array1<f64>>,
-    },
-    /// ARD over latent axes. One ridge penalty per latent axis; the per-axis
-    /// log-precision joins the outer ρ vector. `init_log_precision` seeds
-    /// the per-axis ρ — a vector of length `d`. `None` defaults to a flat
-    /// zero seed (precision = 1 on every axis).
-    DimSelection {
-        init_log_precision: Option<Array1<f64>>,
-    },
-    /// Behaviorally-anchored head (issue #912). The auxiliary signal is
-    /// promoted from a fixed-covariate *prior* to a modeled *outcome*: a GLM
-    /// behavioral head `g(E[y|t]) = a + t·w` whose design columns are the
-    /// latent codes contributes a *likelihood* term to the joint objective,
-    /// so REML balances reconstruction vs. behavioral fit with no trade-off
-    /// scalar (magic by default).
-    ///
-    /// The head's coefficients are direct hyperparameters appended to θ (one
-    /// `(1 + d)` block per η-channel), like the AuxPrior log-`μ`. Because a
-    /// single binary label pins ~1 gauge dimension, `AuxOutcome` *composes*
-    /// with `DimSelection` ARD (the `init_log_precision` seed) and the
-    /// isometry pin rather than replacing them; the validator requires that
-    /// composition and rejects a head with no labels.
-    AuxOutcome {
-        head: crate::decoders::behavioral_head::BehavioralHead,
-        /// ARD seed composed with the head, one log-precision per latent axis
-        /// (length `d`). `AuxOutcome` always carries the ARD axis-selection
-        /// alongside the behavioral anchor, since the label alone under-pins
-        /// the gauge. `None` defaults to a flat zero seed.
-        init_log_precision: Option<Array1<f64>>,
-    },
-    /// Anchor the latent configuration to a caller-supplied reference: penalty
-    /// `R_id = ½ μ · ‖t − reference‖²` with REML-selectable `μ` (the log-`μ`
-    /// normalizer enters the marginal likelihood exactly as in `AuxPrior`).
-    /// Unlike `AuxPrior`, the target is a fixed reference configuration (e.g. a
-    /// pilot embedding that fixes the isometry representative) rather than an
-    /// auxiliary-conditional mean `ĥ(u)`, so it pins the gauge with no
-    /// auxiliary signal `u`. `reference` has shape `(n_obs, d)`. As a standalone
-    /// anchor it is a valid gauge fix; it also composes with `DimSelection` ARD.
-    IsometryToReference {
-        reference: Array2<f64>,
-        strength: AuxPriorStrength,
-    },
-    /// No gauge fix. Inner Hessian is rank-deficient; results are not
-    /// uniquely defined. Intended only for the explicit "I supply my own
-    /// gauge constraint via the smoothing penalty" pathway.
-    None,
+pub struct AuxPrior {
+    /// One row for each point.
+    pub u: Array2<f64>,
+    /// The precision `μ`; REML selects it when it is absent.
+    pub strength: Option<f64>,
 }
 
-impl LatentIdMode {
-    /// Validate the mode's identifiability composition (issue #912 step 2).
-    ///
-    /// `AuxOutcome` must carry a non-vacuous head (at least one labeled row)
-    /// and composes with ARD — a bare label channel with no axis-selection
-    /// under-pins the gauge. Returns the offending reason on failure so the
-    /// builder can reject before fitting. (The former `reject_dim_selection_alone`
-    /// guard was unified here into the Result path for a panic-free gate.)
-    pub fn validate(&self) -> Result<(), String> {
-        if matches!(self, Self::DimSelection { .. }) {
-            // `DimSelection` alone is rotation-symmetric — not a valid
-            // gauge fix; callers must pair ARD with `AuxPrior`/`Isometry`.
-            // Beautiful unification: return a proper error instead of a
-            // panic guard (removes the tracked ban stub while keeping the
-            // gate).
-            return Err("LatentIdMode::DimSelection is not a standalone gauge fix; \
-                 pair ARD with AuxPrior or Isometry"
-                .to_string());
-        }
-        if let Self::AuxOutcome { head, .. } = self
-            && head.effective_labeled_count() <= 0.0
-        {
-            return Err(
-                "LatentIdMode::AuxOutcome: the behavioral head has no labeled rows \
-                 (Σ row-weights = 0); a label-free head pins no gauge dimension. \
-                 Provide labels or use AuxPrior/DimSelection composition."
-                    .to_string(),
-            );
-        }
-        Ok(())
-    }
+/// The prior on the points of a latent.
+#[derive(Debug, Clone)]
+pub struct LatentPrior {
+    pub aux: AuxPrior,
+    /// Adds a normal prior around zero for each axis, whose precision REML selects, which shrinks
+    /// the axes that are not needed. Alone it would leave the points free to rotate.
+    pub dim_selection: bool,
 }
 
 /// The coordinates of one latent, a point of `R^d` for each row.
@@ -195,17 +43,16 @@ pub struct LatentCoordValues {
     /// Row by row.
     values: Array1<f64>,
     latent_dim: usize,
-    id_mode: Arc<LatentIdMode>,
+    prior: Option<Arc<LatentPrior>>,
 }
 
 impl LatentCoordValues {
-    pub fn new(points: ArrayView2<'_, f64>, id_mode: LatentIdMode) -> Result<Self, String> {
-        id_mode.validate()?;
-        Ok(Self {
+    pub fn new(points: ArrayView2<'_, f64>, prior: Option<LatentPrior>) -> Self {
+        Self {
             values: points.iter().copied().collect(),
             latent_dim: points.ncols(),
-            id_mode: Arc::new(id_mode),
-        })
+            prior: prior.map(Arc::new),
+        }
     }
 
     /// The same latent with its points elsewhere.
@@ -234,8 +81,8 @@ impl LatentCoordValues {
         self.values.is_empty()
     }
 
-    pub fn id_mode(&self) -> &LatentIdMode {
-        &self.id_mode
+    pub fn prior(&self) -> Option<&LatentPrior> {
+        self.prior.as_deref()
     }
 
     /// The coordinates row by row.
@@ -250,17 +97,6 @@ impl LatentCoordValues {
     }
 }
 
-/// Auxiliary-prior penalty contribution: returns the per-row reference
-/// coordinates `ĥ(u_n)` shape `(n_obs, d)` and the effective strength `μ`.
-///
-/// `t_target` is broadcast across the inner ridge of `½ μ · ‖t − t_target‖²`,
-/// which the call site folds into the Y-stack via a virtual-row augmentation
-/// (`y' = [y; √μ · t_target]`, `X' = [X; √μ · I_d ⊗ row-block]`). This
-/// keeps the inner solver Gaussian-closed-form.
-///
-/// For `AuxPriorFamily::Ridge` the conditional mean is the closed-form ridge
-/// regression `(UᵀU + ε I)⁻¹ UᵀT` evaluated at each row's `u_n`. For
-/// `Linear` the ridge is zero (which raises if `UᵀU` is singular).
 /// Closed-form auxiliary-prior REML statistics at a fixed outer coordinate `t`.
 pub struct AuxPriorRemlStats {
     pub residual_sq: f64,
@@ -337,94 +173,35 @@ pub fn aux_prior_reml_stats(
     })
 }
 
+/// The least-squares regression of `t` on `u`: the projection of `t` onto the columns of `u`.
+///
+/// It is unique also where `u` lacks rank. An eigenvalue of `UᵀU` at or below the eigensolver band
+/// `p·ε·λ_max` cannot be told from zero, so its direction is dropped.
 pub fn aux_prior_targets(
     t: ArrayView2<'_, f64>,
     u: ArrayView2<'_, f64>,
-    family: AuxPriorFamily,
 ) -> Result<Array2<f64>, String> {
-    let n_obs = t.nrows();
-    let d = t.ncols();
-    if u.nrows() != n_obs {
+    if u.nrows() != t.nrows() || u.ncols() == 0 {
         return Err(format!(
-            "aux_prior_targets: u has {} rows but t has {}",
+            "the auxiliary columns are {} x {}, but the latent has {} rows",
             u.nrows(),
-            n_obs
+            u.ncols(),
+            t.nrows()
         ));
     }
-    let p = u.ncols();
-    if p == 0 {
-        return Err("aux_prior_targets: auxiliary u must have at least one column".into());
-    }
-    // gram = UᵀU  (p × p)
-    let mut gram = Array2::<f64>::zeros((p, p));
-    for n in 0..n_obs {
-        for i in 0..p {
-            for j in 0..p {
-                gram[[i, j]] += u[[n, i]] * u[[n, j]];
-            }
-        }
-    }
-    // rhs = UᵀT  (p × d)
-    let mut rhs = Array2::<f64>::zeros((p, d));
-    for n in 0..n_obs {
-        for i in 0..p {
-            for k in 0..d {
-                rhs[[i, k]] += u[[n, i]] * t[[n, k]];
-            }
-        }
-    }
-    let coeffs = match family {
-        AuxPriorFamily::Ridge => minimum_norm_coefficients(&gram, &rhs)?,
-        // The dense scalar Cholesky kernel is `gam_linalg::triangular`'s
-        // (#4544). `FiniteStrict` is what the local copy meant to be: its
-        // `sum <= 0.0` pivot test admitted a `NaN`, because `NaN <= 0.0` is
-        // false, so a non-finite auxiliary column gave a `NaN` Gram and the
-        // Linear family returned `NaN` targets instead of refusing.
-        AuxPriorFamily::Linear => {
-            let factor = cholesky_factor_in_place(gram.view(), CholeskyGuard::FiniteStrict)
-                .ok_or_else(|| {
-                    "aux_prior_targets: the auxiliary Gram UᵀU is not positive definite (its \
-                     Cholesky reached a pivot that is not finite and strictly positive); the \
-                     Linear auxiliary prior has no solution there"
-                        .to_string()
-                })?;
-            cholesky_solve_matrix(factor.view(), rhs.view())
-        }
-    };
-    // targets = U · coeffs  (n_obs × d)
-    let mut targets = Array2::<f64>::zeros((n_obs, d));
-    for n in 0..n_obs {
-        for k in 0..d {
-            let mut acc = 0.0_f64;
-            for i in 0..p {
-                acc += u[[n, i]] * coeffs[[i, k]];
-            }
-            targets[[n, k]] = acc;
-        }
-    }
-    Ok(targets)
-}
-
-/// Minimum-norm least-squares coefficients `(UᵀU)⁺ UᵀT` from the Gram `UᵀU` and
-/// `UᵀT`, through the Gram's eigendecomposition. An eigenvalue at or below the
-/// eigensolver band `p·ε·λ_max` is indistinguishable from zero, so its direction
-/// contributes nothing to the pseudo-inverse.
-fn minimum_norm_coefficients(
-    gram: &Array2<f64>,
-    rhs: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let p = gram.nrows();
-    let (evals, evecs) = gram
+    let (values, vectors) = u
+        .t()
+        .dot(&u)
         .eigh(Side::Lower)
-        .map_err(|err| format!("aux_prior_targets: Gram eigensolve failed: {err}"))?;
-    let lambda_max = evals.iter().fold(0.0_f64, |acc, &value| acc.max(value.abs()));
-    let band = p as f64 * f64::EPSILON * lambda_max;
-    let mut rotated = evecs.t().dot(rhs);
-    for (k, &lambda) in evals.iter().enumerate() {
-        let inverse = if lambda > band { 1.0 / lambda } else { 0.0 };
-        rotated.row_mut(k).mapv_inplace(|value| value * inverse);
+        .map_err(|error| format!("the eigenvalues of the auxiliary columns: {error}"))?;
+    let largest = values.iter().fold(0.0_f64, |acc, &value| acc.max(value.abs()));
+    let band = u.ncols() as f64 * f64::EPSILON * largest;
+    let mut coefficients = vectors.t().dot(&u.t().dot(&t));
+    for (mut row, &value) in coefficients.rows_mut().into_iter().zip(&values) {
+        let inverse = if value > band { value.recip() } else { 0.0 };
+        row.mapv_inplace(|entry| entry * inverse);
     }
-    Ok(evecs.dot(&rotated))
+    Ok(u.dot(&vectors.dot(&coefficients)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -444,14 +221,10 @@ pub struct LatentAuxPriorStats {
 pub fn latent_aux_prior_stats(
     t_mat: ArrayView2<'_, f64>,
     u_view: ArrayView2<'_, f64>,
-    aux_family: AuxPriorFamily,
     aux_strength: Option<f64>,
 ) -> Result<LatentAuxPriorStats, String> {
-    let targets = aux_prior_targets(t_mat, u_view, aux_family)?;
-    // The closed-form auxiliary-prior REML statistics (residual norm + the
-    // log_mu optimum at fixed t + the prior score) live in core; this packs
-    // them into the FFI latent-fit plumbing struct.
-    let stats = crate::latent::aux_prior_reml_stats(t_mat, targets.view(), aux_strength)?;
+    let targets = aux_prior_targets(t_mat, u_view)?;
+    let stats = aux_prior_reml_stats(t_mat, targets.view(), aux_strength)?;
     Ok(LatentAuxPriorStats {
         targets,
         residual_sq: stats.residual_sq,
@@ -628,20 +401,26 @@ mod tests {
     }
 
     #[test]
-    fn a_latent_keeps_its_points_in_order_and_its_mode_when_it_moves() {
+    fn a_latent_keeps_its_points_in_order_when_it_moves() {
         let points = array![[1.0_f64, 2.0], [3.0, 4.0], [5.0, 6.0]];
-        let mode = LatentIdMode::IsometryToReference {
-            reference: points.clone(),
-            strength: AuxPriorStrength::Auto,
-        };
-        let latent = LatentCoordValues::new(points.view(), mode).expect("a latent");
+        let latent = LatentCoordValues::new(points.view(), None);
         assert_eq!((latent.n_obs(), latent.latent_dim(), latent.len()), (3, 2, 6));
         assert_eq!(latent.as_flat(), &array![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(latent.as_matrix(), points);
         let moved = latent.moved_to(latent.as_flat() - 7.0);
         assert_eq!(moved.as_matrix(), &points - 7.0);
-        assert!(matches!(moved.id_mode(), LatentIdMode::IsometryToReference { .. }));
-        let alone = LatentIdMode::DimSelection { init_log_precision: None };
-        assert!(LatentCoordValues::new(points.view(), alone).is_err());
+    }
+
+    /// Two copies of a column hold no more than one, and the residual is orthogonal to both.
+    #[test]
+    fn the_targets_are_the_projection_onto_the_columns_also_without_full_rank() {
+        let t = array![[1.0_f64, 0.0], [2.0, -1.0], [4.0, 3.0]];
+        let u = array![[1.0_f64], [1.0], [2.0]];
+        let twice = ndarray::concatenate![ndarray::Axis(1), u, u];
+        let targets = aux_prior_targets(t.view(), u.view()).expect("one column");
+        let same = aux_prior_targets(t.view(), twice.view()).expect("two equal columns");
+        assert!((&targets - &same).iter().all(|gap| gap.abs() < 1e-14));
+        assert!(u.t().dot(&(&t - &targets)).iter().all(|dot| dot.abs() < 1e-14));
+        assert!(aux_prior_targets(t.view(), u.slice(ndarray::s![..2, ..])).is_err());
     }
 }

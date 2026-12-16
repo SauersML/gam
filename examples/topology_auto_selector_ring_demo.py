@@ -19,10 +19,9 @@ def main() -> None:
     data = {"y": y}
 
     latent = gamfit.smooth.LatentCoord(
-        n=n,
         d=1,
-        init=((theta + 0.05 * rng.standard_normal(n)) % (2.0 * np.pi)).reshape(-1, 1),
-        aux_prior={"u": theta.reshape(-1, 1), "family": "ridge", "strength": "auto"},
+        init=(theta + 0.05 * rng.standard_normal(n)) % (2.0 * np.pi),
+        aux_u=theta,
     )
     race = gamfit.topology.select_topology(
         data,

@@ -7,6 +7,5 @@
 //! * [`interchange_decoder`] — per-feature scalar-gate decoder with a masked
 //!   interchange-swap variant (Distributed Alignment Search).
 
-pub mod behavioral_head;
 pub mod gated_decoder;
 pub mod interchange_decoder;

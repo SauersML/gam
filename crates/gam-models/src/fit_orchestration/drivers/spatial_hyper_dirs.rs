@@ -402,12 +402,12 @@ pub(crate) fn latent_coord_hyper_dirs(
         .not_penalty_like();
         hyper_dirs.push(dir);
     }
-    let direct_dim = latent_coord_direct_hyper_count(latent.id_mode(), latent.latent_dim());
-    if analytic_rho_count + direct_dim > 0 {
+    let prior_count = latent_prior_hyper_count(latent);
+    if analytic_rho_count + prior_count > 0 {
         let zero_x = gam_solve::estimate::reml::HyperDesignDerivative::from(Array2::<f64>::zeros(
             (design.design.nrows(), p_total),
         ));
-        for _ in 0..analytic_rho_count + direct_dim {
+        for _ in 0..analytic_rho_count + prior_count {
             hyper_dirs.push(
                 DirectionalHyperParam::new_compact(zero_x.clone(), Vec::new(), None, None)?
                     .not_penalty_like(),
@@ -417,379 +417,107 @@ pub(crate) fn latent_coord_hyper_dirs(
     Ok(hyper_dirs)
 }
 
-/// What one direct latent hyper slot parameterizes (#4266). The slot order is
-/// the order [`latent_coord_initial_direct_hypers`] seeds them in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LatentDirectHyperSlot {
-    /// A log-precision: the REML-selected `ln μ` of an `AuxPrior` /
-    /// `IsometryToReference` anchor, or one per-axis ARD `ln α_j`.
-    LogPrecision,
-    /// A behavioral-head regression coefficient (an intercept or a loading on
-    /// one latent axis). It is a coefficient, not a log-strength.
-    HeadCoefficient,
+/// How many outer coordinates the prior on `latent` has: the log precision of the auxiliary prior
+/// unless that is given, then one log precision for each axis with `dim_selection`.
+fn latent_prior_hyper_count(latent: &gam_terms::latent::LatentCoordValues) -> usize {
+    latent.prior().map_or(0, |prior| {
+        let axes = if prior.dim_selection { latent.latent_dim() } else { 0 };
+        usize::from(prior.aux.strength.is_none()) + axes
+    })
 }
 
-fn latent_coord_direct_hyper_slots(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    latent_dim: usize,
-) -> Vec<LatentDirectHyperSlot> {
-    use gam_terms::latent::{AuxPriorStrength, LatentIdMode};
-    let anchor_log_mu = |strength: &AuxPriorStrength| match strength {
-        AuxPriorStrength::Auto => 1,
-        AuxPriorStrength::Fixed(_) => 0,
-    };
-    let (log_mu, head_coeffs, ard) = match id_mode {
-        LatentIdMode::AuxPrior { strength, .. } => (anchor_log_mu(strength), 0, 0),
-        LatentIdMode::AuxPriorDimSelection { strength, .. } => {
-            (anchor_log_mu(strength), 0, latent_dim)
-        }
-        LatentIdMode::DimSelection { .. } => (0, 0, latent_dim),
-        // A fixed-reference anchor carries at most the REML-selectable log-`μ`
-        // (one direct hyper when `Auto`, none when `Fixed`), like `AuxPrior`.
-        LatentIdMode::IsometryToReference { strength, .. } => (anchor_log_mu(strength), 0, 0),
-        // The behavioral head appends one (1 + d) coefficient block per
-        // η-channel, plus the composed per-axis ARD log-precisions.
-        LatentIdMode::AuxOutcome { head, .. } => (0, head.n_coeffs(latent_dim), latent_dim),
-        LatentIdMode::None => (0, 0, 0),
-    };
-    let mut slots = Vec::with_capacity(log_mu + head_coeffs + ard);
-    slots.extend(std::iter::repeat_n(LatentDirectHyperSlot::LogPrecision, log_mu));
-    slots.extend(std::iter::repeat_n(
-        LatentDirectHyperSlot::HeadCoefficient,
-        head_coeffs,
-    ));
-    slots.extend(std::iter::repeat_n(LatentDirectHyperSlot::LogPrecision, ard));
-    slots
-}
-
-fn latent_coord_direct_hyper_count(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    latent_dim: usize,
-) -> usize {
-    latent_coord_direct_hyper_slots(id_mode, latent_dim).len()
-}
-
-fn latent_coord_initial_direct_hypers(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    latent_dim: usize,
-) -> Result<Array1<f64>, EstimationError> {
-    use gam_terms::latent::{AuxPriorStrength, LatentIdMode};
-    let mut values = Vec::with_capacity(latent_coord_direct_hyper_count(id_mode, latent_dim));
-    match id_mode {
-        LatentIdMode::AuxPrior { strength, .. } => {
-            if matches!(strength, AuxPriorStrength::Auto) {
-                values.push(0.0);
-            }
-        }
-        LatentIdMode::AuxPriorDimSelection {
-            strength,
-            init_log_precision,
-            ..
-        } => {
-            if matches!(strength, AuxPriorStrength::Auto) {
-                values.push(0.0);
-            }
-            append_latent_ard_seed(&mut values, init_log_precision.as_ref(), latent_dim)?;
-        }
-        LatentIdMode::DimSelection { init_log_precision } => {
-            append_latent_ard_seed(&mut values, init_log_precision.as_ref(), latent_dim)?;
-        }
-        LatentIdMode::IsometryToReference { strength, .. } => {
-            if matches!(strength, AuxPriorStrength::Auto) {
-                values.push(0.0);
-            }
-        }
-        LatentIdMode::AuxOutcome {
-            head,
-            init_log_precision,
-        } => {
-            // Head coefficients seed at zero: intercept 0 ⇒ baseline rate, all
-            // loadings 0 ⇒ no behavioral anchoring at start (REML/Newton move
-            // them). One (1 + d) block per η-channel.
-            values.extend(std::iter::repeat_n(0.0, head.n_coeffs(latent_dim)));
-            append_latent_ard_seed(&mut values, init_log_precision.as_ref(), latent_dim)?;
-        }
-        LatentIdMode::None => {}
-    }
-    Ok(Array1::from_vec(values))
-}
-
-fn append_latent_ard_seed(
-    values: &mut Vec<f64>,
-    init: Option<&Array1<f64>>,
-    latent_dim: usize,
-) -> Result<(), EstimationError> {
-    if let Some(init) = init {
-        if init.len() != latent_dim {
-            crate::bail_invalid_estim!(
-                "latent dim_selection init_log_precision length mismatch: got {}, expected {}",
-                init.len(),
-                latent_dim
-            );
-        }
-        values.extend(init.iter().copied());
-    } else {
-        values.extend(std::iter::repeat_n(0.0, latent_dim));
-    }
-    Ok(())
-}
-
-struct LatentIdObjectiveContribution {
+/// What the prior or the penalties on the points of a latent add to the REML criterion.
+struct LatentCriterionTerm {
     cost: f64,
     gradient: Array1<f64>,
 }
 
-fn latent_id_objective_contribution(
+impl LatentCriterionTerm {
+    /// These terms have no second derivatives here, so `eval` keeps none either.
+    fn add_to(
+        &self,
+        eval: &mut (f64, Array1<f64>, gam_problem::HessianValue),
+    ) -> Result<(), EstimationError> {
+        if eval.1.len() != self.gradient.len() {
+            crate::bail_invalid_estim!(
+                "the REML gradient of a latent fit has {} coordinates, that of its prior {}",
+                eval.1.len(),
+                self.gradient.len()
+            );
+        }
+        eval.0 += self.cost;
+        eval.1 += &self.gradient;
+        eval.2 = gam_problem::HessianValue::Unavailable;
+        Ok(())
+    }
+}
+
+/// The negative log density of the prior at the points of `latent`, as a function of
+/// `theta = [rho | points | rho of the penalties | log precisions of the prior]`.
+fn latent_prior_term(
     theta: &Array1<f64>,
     rho_dim: usize,
     analytic_rho_count: usize,
     latent: &gam_terms::latent::LatentCoordValues,
-) -> Result<LatentIdObjectiveContribution, EstimationError> {
-    use gam_terms::latent::{AuxPriorStrength, LatentIdMode, aux_prior_targets};
-    let n_obs = latent.n_obs();
-    let latent_dim = latent.latent_dim();
-    let flat_len = latent.len();
-    let mut gradient = Array1::<f64>::zeros(theta.len());
-    let t_start = rho_dim;
-    let direct_start = t_start + flat_len + analytic_rho_count;
-    if theta.len() < direct_start {
+) -> Result<LatentCriterionTerm, EstimationError> {
+    use gam_terms::latent::aux_prior_targets;
+    fn precision_error(error: impl std::fmt::Display) -> EstimationError {
+        EstimationError::InvalidInput(format!("the precision of the prior on a latent: {error}"))
+    }
+
+    let points = rho_dim..rho_dim + latent.len();
+    let mut cursor = points.end + analytic_rho_count;
+    let expected = cursor + latent_prior_hyper_count(latent);
+    if theta.len() != expected {
         crate::bail_invalid_estim!(
-            "latent-coordinate theta too short for id objective: got {}, need at least {}",
-            theta.len(),
-            direct_start
-        );
-    }
-    let t = latent.as_matrix();
-    let mut cost = 0.0;
-    let mut cursor = direct_start;
-
-    match latent.id_mode() {
-        LatentIdMode::AuxPrior {
-            u,
-            family,
-            strength,
-        }
-        | LatentIdMode::AuxPriorDimSelection {
-            u,
-            family,
-            strength,
-            ..
-        } => {
-            let (log_mu, mu) = match strength {
-                AuxPriorStrength::Fixed(mu) => (
-                    gam_problem::checked_log_strength(*mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "fixed latent auxiliary-prior precision is outside the canonical physical-strength domain: {error}"
-                        ))
-                    })?,
-                    *mu,
-                ),
-                AuxPriorStrength::Auto => {
-                    let log_mu = *theta.get(cursor).ok_or_else(|| {
-                        EstimationError::InvalidInput(format!(
-                            "latent auxiliary-prior precision coordinate {cursor} is missing from theta length {}",
-                            theta.len(),
-                        ))
-                    })?;
-                    cursor += 1;
-                    let mu = gam_problem::checked_exp_log_strength(log_mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "latent auxiliary-prior log precision is outside the canonical log-strength domain: {error}"
-                        ))
-                    })?;
-                    (log_mu, mu)
-                }
-            };
-            let targets = aux_prior_targets(t.view(), u.view(), *family)
-                .map_err(EstimationError::InvalidInput)?;
-            let residual = &t - &targets;
-            let q = residual.iter().map(|v| v * v).sum::<f64>();
-            // The single shared precision `mu` governs every one of the
-            // `n_obs · latent_dim` scalar latent coordinates, so the prior
-            // log-determinant normalizer `−0.5·log det₊(mu · I_K)` counts
-            // `K = n_obs · latent_dim`. (The per-axis ARD path below emits
-            // `−0.5·n_obs·ln(α)` for each of `latent_dim` axes; one shared `mu`
-            // must equal that sum.)
-            let k = (n_obs * latent_dim) as f64;
-            cost += 0.5 * mu * q - 0.5 * k * log_mu;
-
-            let projected_residual = aux_prior_targets(residual.view(), u.view(), *family)
-                .map_err(EstimationError::InvalidInput)?;
-            let grad_base = residual - projected_residual;
-            for n in 0..n_obs {
-                for axis in 0..latent_dim {
-                    gradient[t_start + n * latent_dim + axis] += mu * grad_base[[n, axis]];
-                }
-            }
-            if matches!(strength, AuxPriorStrength::Auto) {
-                gradient[direct_start] += 0.5 * mu * q - 0.5 * k;
-            }
-        }
-        LatentIdMode::IsometryToReference {
-            reference,
-            strength,
-        } => {
-            // Fixed-reference anchor `½ μ ‖t − reference‖²` with REML-selectable
-            // `μ`. Identical structure to `AuxPrior` except the target is a
-            // constant configuration (independent of `t`), so the latent
-            // gradient is the plain `μ · (t − reference)` with no projection
-            // term (`AuxPrior` subtracts the projected residual only because its
-            // target `ĥ(u)` depends on `t` through the internal ridge fit).
-            if reference.dim() != (n_obs, latent_dim) {
-                crate::bail_invalid_estim!(
-                    "IsometryToReference reference shape {:?} must equal (n_obs, latent_dim) = ({}, {})",
-                    reference.dim(),
-                    n_obs,
-                    latent_dim
-                );
-            }
-            let mu_slot = cursor;
-            let (log_mu, mu) = match strength {
-                AuxPriorStrength::Fixed(mu) => (
-                    gam_problem::checked_log_strength(*mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "fixed latent isometry precision is outside the canonical physical-strength domain: {error}"
-                        ))
-                    })?,
-                    *mu,
-                ),
-                AuxPriorStrength::Auto => {
-                    let log_mu = *theta.get(cursor).ok_or_else(|| {
-                        EstimationError::InvalidInput(format!(
-                            "latent isometry precision coordinate {cursor} is missing from theta length {}",
-                            theta.len(),
-                        ))
-                    })?;
-                    cursor += 1;
-                    let mu = gam_problem::checked_exp_log_strength(log_mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "latent isometry log precision is outside the canonical log-strength domain: {error}"
-                        ))
-                    })?;
-                    (log_mu, mu)
-                }
-            };
-            let residual = &t - reference;
-            let q = residual.iter().map(|v| v * v).sum::<f64>();
-            // Shared precision `mu` over all `K = n_obs · latent_dim` scalar
-            // coordinates: the normalizer `−0.5·log det₊(mu · I_K)` counts `K`,
-            // matching the AuxPrior arm and the ARD path's per-axis sum.
-            let k = (n_obs * latent_dim) as f64;
-            cost += 0.5 * mu * q - 0.5 * k * log_mu;
-            for n in 0..n_obs {
-                for axis in 0..latent_dim {
-                    gradient[t_start + n * latent_dim + axis] += mu * residual[[n, axis]];
-                }
-            }
-            if matches!(strength, AuxPriorStrength::Auto) {
-                gradient[mu_slot] += 0.5 * mu * q - 0.5 * k;
-            }
-        }
-        LatentIdMode::AuxOutcome { head, .. } => {
-            // Behavioral head likelihood channel: the head's design columns are
-            // the live latent codes, so its NLL enters the SAME joint objective
-            // as the reconstruction term and REML balances the two channels.
-            // The head coefficients occupy `head.n_coeffs(d)` direct-hyper slots
-            // starting at `cursor`; their gradient drives the β-tier update and
-            // the head's latent-code gradient flows into the `t` block (the
-            // arrow-Schur cross-channel coupling).
-            let n_coeffs = head.n_coeffs(latent_dim);
-            if cursor + n_coeffs > theta.len() {
-                crate::bail_invalid_estim!(
-                    "latent auxiliary-outcome coefficient block overruns theta: start={cursor}, width={n_coeffs}, theta_len={}",
-                    theta.len(),
-                );
-            }
-            let coeffs = theta
-                .slice(ndarray::s![cursor..cursor + n_coeffs])
-                .to_owned();
-            let (head_nll, grad_coeffs, grad_t) = head
-                .neg_loglik_and_grad(t.view(), coeffs.view())
-                .map_err(EstimationError::InvalidInput)?;
-            cost += head_nll;
-            for (offset, &g) in grad_coeffs.iter().enumerate() {
-                gradient[cursor + offset] += g;
-            }
-            for n in 0..n_obs {
-                for axis in 0..latent_dim {
-                    gradient[t_start + n * latent_dim + axis] += grad_t[[n, axis]];
-                }
-            }
-            cursor += n_coeffs;
-        }
-        LatentIdMode::DimSelection { .. } | LatentIdMode::None => {}
-    }
-
-    match latent.id_mode() {
-        LatentIdMode::AuxPriorDimSelection { .. }
-        | LatentIdMode::DimSelection { .. }
-        | LatentIdMode::AuxOutcome { .. } => {
-            if cursor + latent_dim > theta.len() {
-                crate::bail_invalid_estim!(
-                    "latent dimension-selection precision block overruns theta: start={cursor}, width={latent_dim}, theta_len={}",
-                    theta.len(),
-                );
-            }
-            let alphas = gam_problem::checked_exp_log_strengths(
-                theta.slice(s![cursor..cursor + latent_dim]).iter().copied(),
-            )
-            .map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "latent dimension-selection log precision is outside the canonical log-strength domain: {error}"
-                ))
-            })?;
-            for axis in 0..latent_dim {
-                let log_alpha = theta[cursor + axis];
-                let alpha = alphas[axis];
-                let mut q_axis = 0.0;
-                for n in 0..n_obs {
-                    let flat_idx = n * latent_dim + axis;
-                    let value = latent.as_flat()[flat_idx];
-                    q_axis += value * value;
-                    gradient[t_start + flat_idx] += alpha * value;
-                }
-                cost += 0.5 * alpha * q_axis - 0.5 * n_obs as f64 * log_alpha;
-                gradient[cursor + axis] += 0.5 * alpha * q_axis - 0.5 * n_obs as f64;
-            }
-            cursor += latent_dim;
-        }
-        LatentIdMode::AuxPrior { .. }
-        | LatentIdMode::IsometryToReference { .. }
-        | LatentIdMode::None => {}
-    }
-
-    if cursor != theta.len() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate direct hyperparameter length mismatch: consumed {}, theta len {}",
-            cursor,
+            "the outer coordinates of a latent fit are {expected}, but got {}",
             theta.len()
         );
     }
-    Ok(LatentIdObjectiveContribution { cost, gradient })
-}
+    let mut cost = 0.0;
+    let mut gradient = Array1::<f64>::zeros(theta.len());
+    let Some(prior) = latent.prior() else {
+        return Ok(LatentCriterionTerm { cost, gradient });
+    };
 
-fn add_latent_id_objective_to_eval(
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    analytic_rho_count: usize,
-    latent: &gam_terms::latent::LatentCoordValues,
-    eval: &mut (f64, Array1<f64>, gam_problem::HessianValue),
-) -> Result<(), EstimationError> {
-    let contribution =
-        latent_id_objective_contribution(theta, rho_dim, analytic_rho_count, latent)?;
-    eval.0 += contribution.cost;
-    if eval.1.len() != contribution.gradient.len() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate REML gradient length mismatch: base={}, id={}",
-            eval.1.len(),
-            contribution.gradient.len()
-        );
+    let t = latent.as_matrix();
+    let project = |points: &Array2<f64>| {
+        aux_prior_targets(points.view(), prior.aux.u.view()).map_err(EstimationError::InvalidInput)
+    };
+    let (log_mu, mu) = match prior.aux.strength {
+        Some(mu) => (gam_problem::checked_log_strength(mu).map_err(precision_error)?, mu),
+        None => {
+            let log_mu = theta[cursor];
+            (log_mu, gam_problem::checked_exp_log_strength(log_mu).map_err(precision_error)?)
+        }
+    };
+    let residual = &t - &project(&t)?;
+    let energy = 0.5 * mu * residual.iter().map(|value| value * value).sum::<f64>();
+    // One precision holds every coordinate of every point.
+    let half_count = 0.5 * latent.len() as f64;
+    cost += energy - half_count * log_mu;
+    if prior.aux.strength.is_none() {
+        gradient[cursor] = energy - half_count;
+        cursor += 1;
     }
-    eval.1 += &contribution.gradient;
-    if eval.2.is_analytic() {
-        eval.2 = gam_problem::HessianValue::Unavailable;
+    // The targets are a projection of the points, so the gradient projects the residual.
+    let mut slope = (&residual - &project(&residual)?) * mu;
+    if prior.dim_selection {
+        let log_alpha = theta.slice(s![cursor..]);
+        let alpha = gam_problem::checked_exp_log_strengths(log_alpha.iter().copied())
+            .map_err(precision_error)?;
+        let half_rows = 0.5 * latent.n_obs() as f64;
+        for (axis, column) in t.columns().into_iter().enumerate() {
+            let energy = 0.5 * alpha[axis] * column.dot(&column);
+            cost += energy - half_rows * log_alpha[axis];
+            gradient[cursor + axis] = energy - half_rows;
+            slope.column_mut(axis).scaled_add(alpha[axis], &column);
+        }
     }
-    Ok(())
+    for (entry, &value) in gradient.slice_mut(s![points]).iter_mut().zip(&slope) {
+        *entry = value;
+    }
+    Ok(LatentCriterionTerm { cost, gradient })
 }
 
 fn analytic_penalty_objective_contribution(
@@ -797,7 +525,7 @@ fn analytic_penalty_objective_contribution(
     rho_dim: usize,
     latent: &gam_terms::latent::LatentCoordValues,
     registry: &gam_terms::AnalyticPenaltyRegistry,
-) -> Result<LatentIdObjectiveContribution, EstimationError> {
+) -> Result<LatentCriterionTerm, EstimationError> {
     let flat_len = latent.len();
     let t_start = rho_dim;
     let t_end = t_start + flat_len;
@@ -849,35 +577,7 @@ fn analytic_penalty_objective_contribution(
             gam_terms::PenaltyTier::Rho => {}
         }
     }
-    Ok(LatentIdObjectiveContribution { cost, gradient })
-}
-
-fn add_analytic_penalty_objective_to_eval(
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    latent: &gam_terms::latent::LatentCoordValues,
-    registry: &gam_terms::AnalyticPenaltyRegistry,
-    eval: &mut (f64, Array1<f64>, gam_problem::HessianValue),
-) -> Result<(), EstimationError> {
-    let contribution = analytic_penalty_objective_contribution(theta, rho_dim, latent, registry)?;
-    eval.0 += contribution.cost;
-    if eval.1.len() != contribution.gradient.len() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate REML gradient length mismatch: base={}, analytic_penalty={}",
-            eval.1.len(),
-            contribution.gradient.len()
-        );
-    }
-    eval.1 += &contribution.gradient;
-    // The penalty's second derivative is not assembled here: `hessian_diag` is
-    // the exact diagonal even for penalties whose Hessian is dense, and the
-    // t-rho / rho-rho blocks of learnable penalty rho have no trait API. The
-    // latent joint problem is declared gradient-only, so an analytic Hessian
-    // from the REML core no longer describes this objective.
-    if eval.2.is_analytic() {
-        eval.2 = gam_problem::HessianValue::Unavailable;
-    }
-    Ok(())
+    Ok(LatentCriterionTerm { cost, gradient })
 }
 
 fn spatial_log_kappa_hyper_dirs_frominfo_list(

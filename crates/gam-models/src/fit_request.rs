@@ -3,7 +3,6 @@
 //! The command line, the Python package and `--request` files all describe a fit
 //! with this document, so a setting is parsed and refused in one place.
 
-use crate::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
 use crate::fit_orchestration::{CtnStage1Recipe, FitConfig};
 use crate::inference::model::{FittedModel, GroupMetadata};
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
@@ -13,9 +12,8 @@ use crate::transformation_normal::TransformationNormalConfig;
 mod document;
 
 pub use document::{
-    AnalyticPenaltiesDocument, CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument,
-    FitRequestDocument, LatentCoordinateDocument, LatentCoordinatesDocument,
-    PrecisionHyperpriorDocument,
+    CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument, FitRequestDocument,
+    LatentCoordinateDocument, PrecisionHyperpriorDocument,
 };
 
 pub use crate::survival::{
@@ -128,22 +126,8 @@ pub(crate) fn resolve_fit_request_config(
     }
     fit_config.penalty_block_gamma_priors =
         parse_precision_hyperpriors(json_config.precision_hyperpriors)?;
-    let latent_coordinates = json_config
-        .latent_coordinates
-        .as_ref()
-        .map(|coordinates| coordinates.to_json_value())
-        .transpose()?;
-    let analytic_penalties = json_config
-        .analytic_penalties
-        .as_ref()
-        .map(|penalties| penalties.to_json_value())
-        .transpose()?;
-    build_analytic_penalty_registry_from_descriptors(
-        latent_coordinates.as_ref(),
-        analytic_penalties.as_ref(),
-    )?;
-    fit_config.latents = latent_coordinates;
-    fit_config.analytic_penalties = analytic_penalties;
+    fit_config.latents = json_config.latent_coordinates.unwrap_or_default();
+    fit_config.analytic_penalties = json_config.analytic_penalties.unwrap_or_default();
     fit_config.smooths = json_config.smooths.unwrap_or_default();
     fit_config.family = json_config.family;
     fit_config.negative_binomial_theta = json_config.negative_binomial_theta;
@@ -487,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_request_rejects_invalid_prior_and_order_dependent_penalty_target() {
+    fn a_precision_prior_that_cannot_exist_is_refused() {
         let invalid_prior = FitRequestDocument::new(
             "y ~ x",
             FitRequestConfigDocument {
@@ -506,26 +490,6 @@ mod tests {
             resolve_fit_request_document(invalid_prior)
                 .unwrap_err()
                 .contains("shape must be finite and > 0")
-        );
-
-        let numeric_target = FitRequestDocument::new(
-            "y ~ s(z)",
-            FitRequestConfigDocument {
-                latent_coordinates: Some(
-                    serde_json::from_value(json!({"z": {"n": 4, "d": 1}})).unwrap(),
-                ),
-                analytic_penalties: Some(AnalyticPenaltiesDocument(vec![json!({
-                    "kind": "orthogonality",
-                    "target": 0
-                })])),
-                ..FitRequestConfigDocument::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            resolve_fit_request_document(numeric_target)
-                .unwrap_err()
-                .contains("target must be a latent-coordinate name")
         );
     }
 

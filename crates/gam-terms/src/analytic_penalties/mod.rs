@@ -32,13 +32,11 @@
 //!     decoder-embedding rank-selection lever.
 //!   * [`BlockSparsityPenalty`] — group-lasso smoothed L¹ over predefined
 //!     latent-axis blocks. Unlike per-element L¹ or per-axis L² ARD, it
-//!     shrinks whole semantic groups together; pair with
-//!     `LatentIdMode::AuxPriorDimSelection` when aux classes define the active
-//!     group subset.
+//!     shrinks whole semantic groups together.
 //!   * [`RowPrecisionPriorPenalty`] — zero-mean Gaussian row-precision
 //!     prior on latent rows. This fixed-precomputed variant accepts one
 //!     precision matrix per row. It is not an iVAE conditional-mean gauge;
-//!     use `LatentIdMode::AuxPrior` for the ridge/linear projection residual.
+//!     use [`crate::latent::AuxPrior`] for the projection residual.
 //!   * [`IvaeRidgeMeanGauge`] — iVAE-style conditional-mean gauge fixing:
 //!     penalizes the component of the latent field not explained by auxiliary
 //!     covariates via the ridge projection `U(UᵀU + εI)⁻¹Uᵀ`.

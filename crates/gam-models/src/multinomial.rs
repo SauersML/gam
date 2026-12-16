@@ -3331,6 +3331,12 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
              has no dispersion predictor"
         );
     }
+    if !config.latents.is_empty() || !config.analytic_penalties.is_empty() {
+        crate::bail_invalid_estim!(
+            "latents and penalties are not supported for the multinomial family: only the standard \
+             fit moves the points of a latent"
+        );
+    }
     if config.slope_formula.is_some() || config.z_column.is_some() {
         crate::bail_invalid_estim!(
             "slope_formula/z_column is not supported for the multinomial family"

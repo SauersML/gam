@@ -1,7 +1,6 @@
-//! Regression: the shared-precision latent identifiability prior
-//! (`AuxPrior` / `AuxPriorDimSelection` / `IsometryToReference`) must normalize
-//! its REML log-precision term by the FULL number of governed scalar
-//! coordinates, `K = n_obs * latent_dim`, not by `n_obs` alone.
+//! The auxiliary prior on a latent must normalize its REML log-precision term
+//! by the FULL number of governed scalar coordinates, `K = n_obs * latent_dim`,
+//! not by `n_obs` alone.
 //!
 //! A single shared precision `mu` is the isotropic precision of a Gaussian over
 //! every one of the `K = n_obs * latent_dim` flattened latent coordinates. The
