@@ -13,15 +13,19 @@
 //! 3. the finite joint law of the calibrated scores, transported by their `Σ(a)`
 //!    ([`JointLatentLawRuntime`]).
 //!
-//! A joint law whose shape moves with the context is not among them; the fit's record
-//! names every score whose shape does.
+//! A joint law whose shape moves with the context is not among them, and they share one
+//! calibration, linear in the marginal formula's terms: their comparison is silent about
+//! a mean or variance those terms do not follow. The fit's record names every score of
+//! either kind.
 
 use super::*;
 use crate::bms::moving_law_rule::{
     MovingLawAnchor, MovingLawArm, MovingLawCandidates, MovingLawCertificate, MovingLawError,
     MovingLawFolds, MovingLawRowLaw, location_at, moving_law_row_losses,
 };
-use crate::bms::estimated_latent_law::{build_empirical_law_on_own_axis, conditional_law_evidence};
+use crate::bms::estimated_latent_law::{
+    build_empirical_law_on_own_axis, conditional_law_evidence, context_indicators,
+};
 use crate::bms::{
     ConditionalLawEvidence, ConditionalScoreCovariance, EmpiricalZGrid, LatentLawConsumed, LatentLawRefusal,
     LatentMeasureCalibration, LatentMeasureKind, LatentNormalAdequacy,
@@ -164,7 +168,7 @@ struct HeldOutJointLaws {
 /// what persists.
 pub(crate) struct JointMovingLawCandidates {
     evidence: ConditionalLawEvidence,
-    /// The calibrated scores whose shape still moves on the span, which no arm follows.
+    /// What still moves with the covariates in the calibrated scores, which no arm follows.
     unfollowed: Option<String>,
     /// The arms, simplest first, each with the adequacy screen of its Gaussian
     /// residual: the first score that fails it, or the first score.
@@ -243,18 +247,38 @@ impl JointMovingLawCandidates {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(law("residual law"))?;
+        // Groups of rows with like covariates show a mean or variance beyond the terms. The
+        // level is shared by the two moments of every score.
+        let groups = context_indicators(weights, features, grid_size);
         let mut unfollowed = Vec::new();
+        if let Err(reason) = &groups {
+            unfollowed.push(format!("means and variances beyond the terms not tested, {reason}"));
+        }
         for (col, score) in calibrated.columns().into_iter().enumerate() {
-            let evidence = conditional_law_evidence(&score.to_owned(), weights, Some(conditioning))
-                .map_err(law("calibrated score's structure test"))?;
+            let score = score.to_owned();
+            let test = |columns: ArrayView2<'_, f64>| {
+                conditional_law_evidence(&score, weights, Some(columns))
+                    .map_err(law("calibrated score's structure test"))
+            };
+            let evidence = test(conditioning)?;
             if evidence.shape_moves() {
-                unfollowed.push(format!("score {col}, {}", evidence.summary()));
+                unfollowed.push(format!("the shape of score {col}, {}", evidence.summary()));
+            }
+            let Ok(groups) = &groups else { continue };
+            let evidence = test(groups.view())?;
+            for (moment, p_value) in
+                [("mean", evidence.mean_p_value), ("variance", evidence.variance_p_value)]
+            {
+                if let Some(p_value) = p_value.filter(|&p| p < evidence.alpha / (2 * k) as f64) {
+                    unfollowed.push(format!("the {moment} of score {col} (p = {p_value:.1e})"));
+                }
             }
         }
         let unfollowed = (!unfollowed.is_empty()).then(|| {
             format!(
-                "the shape of a calibrated score's law moves on the marginal-index span, and no \
-                 law of several scores follows it (gam#2949): {}",
+                "calibrated linearly in the marginal formula's terms, the scores still move with \
+                 the covariates, and no law of several scores follows that (gam#2949): {}. A mean \
+                 or variance needs a term that follows it, such as a smooth",
                 unfollowed.join("; ")
             )
         });
@@ -634,6 +658,18 @@ mod tests {
         -gam_math::probability::normal_cdf(-g).ln() - 1.0
     }
 
+    /// Means that jump at `x = 0` beside a term linear in `x`: every arm misses them, so
+    /// the arms' comparison is quiet and the record says which scores still move.
+    #[test]
+    fn a_mean_the_terms_do_not_follow_is_named_beside_the_certificate_2949() {
+        let (_, reason) = certified(|g, x| g + 0.5 * x.signum(), true).expect("certificate");
+        let reason = reason.expect("both means jump");
+        assert!(
+            reason.contains("the mean of score 0 (") && reason.contains("the mean of score 1 ("),
+            "{reason}"
+        );
+    }
+
     /// No arm follows a shape that moves with the context: the record names the scores
     /// beside the certificate, and names none where the shape stays.
     #[test]
@@ -641,7 +677,10 @@ mod tests {
         let (_, reason) = certified(|g, x| if x > 0.0 { skewed(g) } else { -skewed(g) }, true)
             .expect("certificate");
         let reason = reason.expect("both shapes turn with the sign of x");
-        assert!(reason.contains("score 0") && reason.contains("score 1"), "{reason}");
+        assert!(
+            reason.contains("the shape of score 0,") && reason.contains("the shape of score 1,"),
+            "{reason}"
+        );
         assert_eq!(certified(|g, _| skewed(g), true).expect("certificate").1, None);
     }
 
@@ -654,8 +693,8 @@ mod tests {
     fn the_joint_certificate_chooses_the_law_the_scores_follow_2949() {
         for finite in [false, true] {
             assert_eq!(
-                certified(|g, _| g, finite).expect("certificate").0,
-                MovingLawArm::LocationScaleGaussian
+                certified(|g, _| g, finite).expect("certificate"),
+                (MovingLawArm::LocationScaleGaussian, None)
             );
         }
         assert_eq!(

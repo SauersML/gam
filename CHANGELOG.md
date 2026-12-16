@@ -62,6 +62,8 @@
   for 50,000 people and 12 scores, with the same laws. Where the third moment of a score still
   changes with the covariates after its mean and variance are taken out, the fit is recorded
   uncertified with that score's name, because no law of several scores follows a moving shape yet.
+  The same holds where a score's mean or variance moves in a way the marginal formula's terms do
+  not follow: every law compared misses it, so their comparison used to certify such a fit.
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
   carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
   `exp(x²/2)` towards the edge of the grid and is then exponentiated. At order 33 ordinary cohorts
