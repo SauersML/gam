@@ -71,7 +71,7 @@ pub(crate) struct PredictorDocument {
     /// population's grid and profiles.
     centring: Option<RiskSetCentring>,
     /// The posterior covariance of the coefficients, `width × width`.
-    posterior_covariance: Array2<f64>,
+    pub(crate) posterior_covariance: Array2<f64>,
 }
 
 /// An event-history model as a prediction reads it: nothing of the training

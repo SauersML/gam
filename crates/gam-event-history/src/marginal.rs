@@ -411,7 +411,9 @@ pub(crate) fn node_likelihood<S: JetField>(
             base: centred_baseline(&eta0[d], loadings_d, log_normaliser.map(|m| &m[d])),
             loadings: loadings_d.to_vec(),
         };
-        mark.add_on_tensor(&axes, &mut ell, |i, compensator| {
+        for (i, eta) in mark.log_rates(&axes).enumerate() {
+            let (term, compensator) = mark.term(&eta);
+            ell[i] = ell[i].add(&term);
             if derivatives {
                 let slot = d * size + i;
                 match compensator {
@@ -422,7 +424,7 @@ pub(crate) fn node_likelihood<S: JetField>(
                     None => score[slot] = zero.constant_like(y),
                 }
             }
-        });
+        }
         factor.marks.push(mark);
     }
     let shift = ell

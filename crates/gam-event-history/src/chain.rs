@@ -768,35 +768,33 @@ pub(crate) struct FactorMark<S> {
 }
 
 impl<S: JetField> FactorMark<S> {
-    /// Add the term to `out` at every point of the tensor product of `axes`,
-    /// axis 0 fastest, and hand `visit` the point and its compensator `Δ e^{η}`,
-    /// where the mark has one.
+    /// `η` at every point of the tensor product of `axes`, axis 0 fastest.
     ///
     /// The axis contributions `a_k z_k` are tabulated once and summed in log
     /// space. Exponentiating them separately can produce `0 · ∞` for a finite
     /// combined rate.
-    pub fn add_on_tensor(&self, axes: &[&[S]], out: &mut [S], mut visit: impl FnMut(usize, Option<S>)) {
+    pub fn log_rates(&self, axes: &[&[S]]) -> impl Iterator<Item = S> + '_ {
         let tables: Vec<Vec<S>> = axes
             .iter()
             .zip(self.loadings.iter())
             .map(|(axis, a)| axis.iter().map(|z| a.mul(z)).collect())
             .collect();
-        for (p, value) in out.iter_mut().enumerate() {
-            let mut eta = self.base.clone();
-            let mut rest = p;
-            for table in &tables {
-                eta = eta.add(&table[rest % table.len()]);
+        let size: usize = axes.iter().map(|axis| axis.len()).product();
+        (0..size).map(move |mut rest| {
+            tables.iter().fold(self.base.clone(), |eta, table| {
+                let at = rest % table.len();
                 rest /= table.len();
-            }
-            if self.count != 0.0 {
-                *value = value.add(&eta.scale(self.count));
-            }
-            let compensator = self.log_exposure.map(|log_exposure| exp(&add_real(&eta, log_exposure)));
-            if let Some(compensator) = &compensator {
-                *value = value.sub(compensator);
-            }
-            visit(p, compensator);
-        }
+                eta.add(&table[at])
+            })
+        })
+    }
+
+    /// The term at log rate `eta`, and its compensator `Δ e^η` where the mark
+    /// has one.
+    pub fn term(&self, eta: &S) -> (S, Option<S>) {
+        let counted = if self.count == 0.0 { eta.constant_like(0.0) } else { eta.scale(self.count) };
+        let compensator = self.log_exposure.map(|log_exposure| exp(&add_real(eta, log_exposure)));
+        (compensator.as_ref().map_or_else(|| counted.clone(), |c| counted.sub(c)), compensator)
     }
 }
 
@@ -832,7 +830,9 @@ impl<S: JetField> LogFactor<S> {
         let size: usize = axes.iter().map(|axis| axis.len()).product();
         let mut out = vec![self.constant.clone(); size];
         for mark in &self.marks {
-            mark.add_on_tensor(axes, &mut out, |_, _| ());
+            for (value, eta) in out.iter_mut().zip(mark.log_rates(axes)) {
+                *value = value.add(&mark.term(&eta).0);
+            }
         }
         out
     }
