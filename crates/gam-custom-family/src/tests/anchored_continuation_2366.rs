@@ -902,6 +902,7 @@ fn a_walk_across_a_fold_publishes_one_mode_per_theta_2973() {
             &layout,
             &point,
             &state.mode_starts_for(&point),
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -974,6 +975,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
             &layout,
             &rho,
             &[Some(incumbent), Some(&deep)],
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -1042,6 +1044,7 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
             &family,
             &rho,
             &[Some(&*mode), None],
+            0,
             |start| {
                 solves.set(solves.get() + 1);
                 if start.is_some() && incumbent_refuses.get() {
@@ -1127,6 +1130,68 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
     state.reset();
     assert_eq!(trial_follows(&mut state, 2.8), None);
     assert_eq!(trial_follows(&mut state, 2.79), Some(false), "a step of the certificate");
+}
+
+/// #2349: once the search has left a stall that its history of modes caused, the canonical start
+/// leads and the walk's own mode stays among the starts.
+///
+/// The canonical start is in the shallow well and the walk in the deep one. At ρ = 0.5 both are
+/// minima, and the lower one is the walk's. At ρ = 3 the wells are one, so the two starts tie.
+#[test]
+fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start_2349() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
+    let shallow = crate::assembly::ConstrainedWarmStart {
+        block_beta: vec![array![2.0]],
+        ..deep_well_seed_3173()
+    };
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: Some(&shallow),
+        store: None,
+        hessian_declared: true,
+    };
+    let evaluate = |state: &mut CustomOuterState, rho: f64| {
+        let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
+        let eval = criterion.evaluate(&family, state, &array![rho], order).expect("a mode");
+        (eval.cost.to_bits(), eval.gradient[0].to_bits(), eval.inner_beta_hint.expect("a mode")[0])
+    };
+    // A walk that `steps` lead through the deep well before the switch.
+    let walk = |steps: &[f64]| {
+        let (cold, accepted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let mut state = CustomOuterState::new_with_cold_signal(
+            Some(deep_well_seed_3173()),
+            Arc::clone(&cold),
+            Arc::clone(&accepted),
+        );
+        for &rho in steps {
+            evaluate(&mut state, rho);
+            accepted.fetch_add(1, Ordering::Relaxed);
+        }
+        cold.store(true, Ordering::Relaxed);
+        (state, accepted)
+    };
+
+    let (mut state, accepted) = walk(&[0.4, 0.45]);
+    let trial = evaluate(&mut state, 0.5);
+    assert!(is_deep_mode_2973(0.5, trial.2), "the walk's mode is the lower one: {trial:?}");
+    assert_eq!(state.last_incumbent_mode_excess, None, "the walk's own start led there");
+
+    // The certificate reads the same bits after a reset, with another point priced in between.
+    accepted.fetch_add(1, Ordering::Relaxed);
+    evaluate(&mut state, 0.48);
+    state.reset();
+    assert_eq!(evaluate(&mut state, 0.5), trial);
+
+    // Where the starts tie, the walk leaves no trace.
+    let ties = [&[0.4, 0.45][..], &[2.0], &[3.1, 3.05]].map(|steps| evaluate(&mut walk(steps).0, 3.0));
+    let canonical = evaluate(&mut CustomOuterState::new(Some(shallow.clone())), 3.0);
+    assert_eq!(ties, [canonical; 3]);
 }
 
 /// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
@@ -1480,6 +1545,7 @@ fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
             &layout,
             &array![well_rho, quadratic_rho],
             &[None],
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
