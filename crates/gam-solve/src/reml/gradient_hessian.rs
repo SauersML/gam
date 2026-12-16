@@ -3850,17 +3850,19 @@ impl<'a> RemlState<'a> {
 
     /// The scale of the profiled Gaussian deviance's floor ([`crate::estimate::smooth_floor_dp`]).
     ///
-    /// The floor is 1e-8 of what the penalized terms have to explain: the weighted sum of squares
-    /// of `z = y − offset` that the unpenalized columns leave. A fit whose residual is below that
-    /// is exact for every purpose. Without a floor there, `log D_p` rewards each further digit of
-    /// an exact fit, down to digits that are rounding, where the search finds no optimum. Neither
-    /// an offset nor an unpenalized trend counts, however large it is: the residual beside it is
+    /// The floor is 1e-8 of what the smooths have to explain: the weighted sum of squares of
+    /// `z = y − offset` that the other columns leave. A fit whose residual is below that is exact
+    /// for every purpose. Without a floor there, `log D_p` rewards each further digit of an exact
+    /// fit, down to digits that are rounding, where the search finds no optimum. Neither an offset
+    /// nor the trend of a linear term counts, however large it is: the residual beside it is
     /// signal.
     ///
-    /// The floor is never below the forward error `γ_n·Σ wᵢ(zᵢ − z̄_w)²` of a sum over the `n`
-    /// rows. It is formed once, from the first design, and kept for the whole fit (#1033), so the
-    /// criterion stays one function while a length scale moves the design. A constant `z` has no
-    /// magnitude of its own and takes 1.
+    /// Where the smooths have nothing to explain, a residual whose norm is `√u` of that of `z` is
+    /// exact too, so the floor is never below `u·Σ wᵢ(zᵢ − z̄_w)²`. A length-scale search on
+    /// tabulated products takes its residual as a difference of sums over the rows, and there the
+    /// rounding of such a sum, `γ_n` in place of `u`, is the bound. It is formed once, from the
+    /// first design, and kept for the whole fit (#1033), so the criterion stays one function while
+    /// a length scale moves the design. A constant `z` has no magnitude of its own and takes 1.
     pub(crate) fn gaussian_dp_floor_scale(&self) -> f64 {
         use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
         *self.gaussian_dp_floor_scale_cache.get_or_init(|| {
@@ -3877,22 +3879,36 @@ impl<'a> RemlState<'a> {
             });
             let center: f64 = total / weight;
             let spread: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
-            let to_explain = self.sum_of_squares_beside_unpenalized_columns().unwrap_or(spread);
-            let rounding = accumulation_growth(self.positive_weight_observation_count()) * spread;
-            let scale = rounding.max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
+            let to_explain = self.sum_of_squares_beside_the_smooths().unwrap_or(spread);
+            let rounding = if self.residual_from_tabulated_products {
+                accumulation_growth(self.positive_weight_observation_count())
+            } else {
+                UNIT_ROUNDOFF
+            };
+            let scale = (rounding * spread).max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
     }
 
-    /// The weighted sum of squares of `y − offset` that a least-squares fit on the unpenalized
-    /// columns leaves. `None` when the fit has no products to solve it from.
+    /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
+    /// the smooths leaves: those without a penalty, and the linear terms with a ridge of their own.
+    /// In a model of linear terms alone the ridges are all there is to choose, and they count.
+    /// `None` when the fit has no products to solve it from.
     ///
     /// The coefficients come from the products, the residual from the rows. Whatever the
     /// coefficients lack, by rounding or in a direction the columns don't resolve, only makes the
     /// result larger.
-    fn sum_of_squares_beside_unpenalized_columns(&self) -> Option<f64> {
+    fn sum_of_squares_beside_the_smooths(&self) -> Option<f64> {
         let products = self.gaussian_fixed_cache_if_eligible()?;
-        let columns = crate::estimate::unpenalized_columns(self.canonical_penalties.iter(), self.p);
+        let with_smooths = self
+            .canonical_penalties
+            .iter()
+            .any(|penalty| penalty.col_range.len() > 1);
+        let counted = self
+            .canonical_penalties
+            .iter()
+            .filter(|penalty| !with_smooths || penalty.col_range.len() > 1);
+        let columns = crate::estimate::unpenalized_columns(counted, self.p);
         let unit = Array1::from_iter(columns.iter().map(|&column| {
             let square = products.xtwx_orig[[column, column]];
             if square > 0.0 { square.sqrt().recip() } else { 0.0 }
@@ -4415,6 +4431,7 @@ impl<'a> RemlState<'a> {
             persistent_warm_start_store: std::sync::OnceLock::new(),
             gaussian_weight_log_sum_half_cache: std::sync::OnceLock::new(),
             gaussian_dp_floor_scale_cache: std::sync::OnceLock::new(),
+            residual_from_tabulated_products: false,
             positive_weight_observation_count_cache: std::sync::OnceLock::new(),
             rho_weight_anchor_cache: std::sync::OnceLock::new(),
             data_root_cache: Default::default(),
