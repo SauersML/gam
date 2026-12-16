@@ -157,11 +157,6 @@ use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
-mod cone_normalizer;
-pub use cone_normalizer::{
-    ConeCoordinateMotion, ConeDriftWeight, ConeFirstOrder, ConeNormalizer, ConeNormalizerRefusal,
-    ConePairMotion, OrthantLogMass,
-};
 mod smoothing_mixture;
 pub use smoothing_mixture::{
     ConstrainedMixtureProjectionLaw, DenseNodePrecision, NodePrecision, NodeSolve,

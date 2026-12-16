@@ -2140,7 +2140,7 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
         h_proj_inverse[[out_col, out_col]] = 1.0 / m_evals[src_col];
     }
     // The eigenpairs the kernel drops, from the same decomposition: its derivative couples them to
-    // the kept ones (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
+    // the kept ones (`PenaltySubspaceTrace::pseudo_logdet_cross`).
     let dropped: Vec<usize> = (0..m_evals.len()).filter(|index| !kept.contains(index)).collect();
     let mut dropped_basis = Array2::<f64>::zeros((precision_dim, dropped.len()));
     let mut dropped_eigenvalues = Array1::<f64>::zeros(dropped.len());

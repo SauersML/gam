@@ -1,24 +1,39 @@
-//! The constrained Laplace term `½ ln|M| + C`, priced as one quantity in the natural parameters
-//! of its constraint sites (gam#2765).
+//! The normalizer of the constrained Laplace posterior, `L = ½ ln|M| + C`, as one quantity in
+//! the natural parameters of its constraint sites (gam#2765).
 //!
-//! # Why the covariance form is singular where the quantity is not
+//! # What it is
 //!
-//! [`super::ConeNormalizer`] prices `C = −½gᵀM⁻¹g − ln P(u ≥ 0)` beside the criterion's own
-//! `½ ln|M|`, both through the covariance form of the constraint-normal law, `u ~ N(m₀, W)` with
-//! `W = AM⁻¹Aᵀ`. Take a row active with multiplier `μ > 0`, and let `σ` be `M`'s curvature along
-//! the row's normal given the face (the Schur complement of `M` onto `t = aᵀδ`). Then `W ∝ 1/σ`.
-//! As `σ → 0⁺`, `½ln|M| → −∞` and `C → +∞`, while their sum tends to `ln μ + ½ln 2π`. At `σ < 0`
-//! the kept spectrum drops the direction from both pieces, and the sum loses `ln μ`. That is the
-//! jump of about 5 over Δρ ≈ 3e-3 on the #3006 link-wiggle fits. The quantity itself,
-//! `−ln ∫_{Aβ≥b} e^{−F}` to Laplace order, is not singular there. Its normal factor
-//! `∫₀^∞ e^{−μt − σt²/2} dt` is smooth in `σ` through zero
-//! ([`gam_math::gaussian_reciprocal::half_line_gaussian_log_jet`]). Only the representation
-//! `W = 1/σ` is singular.
+//! [`super`] defines the posterior of a shape- or box-constrained fit: to Laplace order
+//! `N(β_unc, M⁻¹)` truncated to `{β : Aβ ≥ b}`, with `β_unc = β̂ − M⁻¹g`, `g = ∇F(β̂)` the KKT
+//! gradient `A_actᵀμ` and `M` the precision the criterion prices. A REML/LAML criterion needs
+//! that law's normalizer:
+//!
+//! ```text
+//! −ln ∫_{Aβ≥b} e^{−F} ≈ F(β̂) + ½ln|M| − (p/2)ln 2π + C,
+//! C = −½gᵀM⁻¹g − ln P(u ≥ 0),   u ~ N(Aβ̂ − b − AM⁻¹g, AM⁻¹Aᵀ).
+//! ```
+//!
+//! No active set enters, so `L` is continuous where a row leaves or joins the face: its
+//! multiplier and its slack pass through zero together. `½ln|ZᵀMZ|` on the face
+//! `Z = null(A_act)` is an integral over a space whose dimension changes there, and jumps by the
+//! row's `½ln` of normal curvature.
+//!
+//! # Why not through `M⁻¹`
+//!
+//! Take a row active with multiplier `μ > 0`, and let `σ` be `M`'s curvature along the row's
+//! normal given the face (the Schur complement of `M` onto `t = aᵀδ`). As `σ → 0⁺`,
+//! `½ln|M| → −∞` and `C → +∞`, while their sum tends to `ln μ + ½ln 2π`. At `σ < 0` a
+//! pseudo-inverse drops the direction from both pieces, and the sum loses `ln μ`, a jump of
+//! about 5 over Δρ ≈ 3e-3 on the #3006 link-wiggle fits. The quantity itself is not singular
+//! there: its normal factor `∫₀^∞ e^{−μt − σt²/2} dt` is smooth in `σ` through zero
+//! ([`gam_math::gaussian_reciprocal::half_line_gaussian_log_jet`]).
 //!
 //! # What is priced
 //!
-//! EP runs on the rows' indicators with the Gaussian part in the coefficient space's natural
-//! parameters. The sites are `(τ̃, ν̃)` over `u = Aβ − b`, the posterior precision is
+//! `P(u ≥ 0)` has no closed form beyond two rows. It is estimated by expectation propagation on
+//! the rows' indicators (Cunningham, Hennig and Lacoste-Julien, 2011): deterministic, smooth in
+//! its inputs, and exact for one row and for rows whose normals are `M⁻¹`-orthogonal. The Gaussian
+//! part is in the coefficient space's natural parameters. The sites are `(τ̃, ν̃)` over `u = Aβ − b`, the posterior precision is
 //! `Λ = M + AᵀT̃A`, and `h = −g + Aᵀ(ν̃ − T̃d)` at the mode's slack `d = Aβ̂ − b`. With `δ̄ = Λ⁻¹h`,
 //!
 //! ```text
@@ -29,9 +44,6 @@
 //! - **No `M⁻¹`.** Nothing forms `M⁻¹`, `W` or `ln|M|`. `Λ` is positive definite wherever the mode
 //!   is a strict minimum on the cone at Laplace order, because an active site's precision is about
 //!   `μ²`.
-//! - **Same value where `M` is positive definite.** There the sites reach the covariance form's
-//!   EP fixed point, since EP's fixed point does not depend on how its Gaussian is parametrized.
-//!   So `L` equals `½ln|M| + C` to rounding.
 //! - **Continuation.** A cavity with non-positive precision along its normal reads its tilted
 //!   moments off the principal-value continuation of the half-line integral, which is exact for
 //!   one row on either side of `σ = 0`.
@@ -63,12 +75,13 @@
 //! # Which rows
 //!
 //! A row enters when the posterior puts more than `f64::EPSILON` of its mass outside the row's
-//! half-space, the horizon [`super::ConeNormalizer`] reads. A row beyond it moves `L` by at most `ε`.
+//! half-space. A row beyond that horizon moves `L` by at most `ε`.
 //! It is judged on the posterior, since `M` may be indefinite and has no prior marginal:
 //! - first on the posterior of the starting sites;
 //! - then again on the converged posterior, until no excluded row is inside the horizon.
 //!
-//! Rows repeated exactly enter once.
+//! Rows repeated exactly enter once: they are one half-space, and EP would count each copy's
+//! truncation. A family that declares its cone over the data rows repeats a row for every tie.
 //!
 //! # Derivatives
 //!
@@ -83,8 +96,7 @@
 //!   [`ConeLaplace::laplace_precision`] returns. [`ConeLaplace::first_order`] returns the rest,
 //!   the derivative of the share `L − ½ln|Λ|`.
 //! - **The Hessian** is not stationary in the sites. The sites move along the linearized fixed
-//!   point, a `2q × 2q` system in the posterior of `u`, `(Σ_u, ū) = (AΛ⁻¹Aᵀ, Aδ̄ + d)`, which is the
-//!   covariance form's own system.
+//!   point, a `2q × 2q` system in the posterior of `u`, `(Σ_u, ū) = (AΛ⁻¹Aᵀ, Aδ̄ + d)`.
 //! - **What [`ConeLaplace::second_order`] returns** is everything in `d²L` except the fixed-site
 //!   log-determinant Hessian `½tr(Λ⁻¹M̈) − ½tr(Λ⁻¹Ṁ_lΛ⁻¹Ṁ_k)`. That includes the sites' motion
 //!   through the trace term.
@@ -1711,38 +1723,8 @@ impl SiteFixedPoint<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constrained_posterior::ConeNormalizer;
+    use gam_math::probability::normal_logcdf;
     use ndarray::array;
-
-    fn log_det_spd(m: &Array2<f64>) -> f64 {
-        let factor = m.cholesky(Side::Lower).expect("the test precision is positive definite");
-        2.0 * factor.diag().iter().map(|pivot| pivot.ln()).sum::<f64>()
-    }
-
-    /// `½ln|M| + C` through the covariance form, [`ConeNormalizer`], at a positive definite `M`, with
-    /// the rounding band of its terms: `−½gᵀM⁻¹g` and `−ln P` cancel in it.
-    fn covariance_form(
-        rows: &Array2<f64>,
-        bounds: &Array1<f64>,
-        beta: &Array1<f64>,
-        gradient: &Array1<f64>,
-        m: &Array2<f64>,
-    ) -> (f64, f64) {
-        let inverse = m
-            .cholesky(Side::Lower)
-            .expect("the test precision is positive definite")
-            .solve_mat(&Array2::<f64>::eye(m.nrows()));
-        let solve = |rhs: &Array1<f64>| inverse.dot(rhs);
-        let normalizer = ConeNormalizer::evaluate(rows, bounds, beta, gradient, &solve)
-            .unwrap_or_else(|refusal| panic!("the covariance form converges: {refusal}"));
-        let half_log_det = 0.5 * log_det_spd(m);
-        let (p, q) = (m.nrows(), rows.nrows());
-        let magnitude = half_log_det.abs()
-            + normalizer.value().abs()
-            + 0.5 * gradient.dot(&inverse.dot(gradient)).abs()
-            + normalizer.log_mass().abs();
-        (half_log_det + normalizer.value(), accumulation_growth(p * p + 4 * q * q + 8 * q) * magnitude)
-    }
 
     /// Central differences of `f` at `h` and `h/2`, Richardson-combined, with an error bar: the gap
     /// between the two levels plus the noise `noise` of each evaluation, which a difference quotient
@@ -1949,44 +1931,46 @@ mod tests {
         }
     }
 
-    /// Where `M` is positive definite the term is the covariance form's `½ln|M| + C`: the same EP
-    /// fixed point read through `Λ` instead of `W`. Three rows (two active with correlated normals,
-    /// one inactive), a fourth far beyond the horizon, which does not enter.
+    /// Rows with `M⁻¹`-orthogonal normals: `L = ½ln|M| + Σ_i (−½w_iμ_i² − ln Φ((d_i − w_iμ_i)/√w_i))`
+    /// exactly, `w_i = a_iᵀM⁻¹a_i`. The second row goes from active through its switch to
+    /// inactive, where `½ln|ZᵀMZ|` on the face jumps and `L` does not. The last row is far beyond
+    /// the horizon and does not enter.
     #[test]
-    fn the_term_is_the_covariance_form_where_the_precision_is_positive_definite_2765() {
-        let m = array![
-            [2.0, 0.3, -0.2, 0.1],
-            [0.3, 1.5, 0.4, 0.0],
-            [-0.2, 0.4, 1.2, 0.3],
+    fn rows_with_independent_normals_have_the_exact_term_2765() {
+        let root = array![
+            [1.4, 0.0, 0.0, 0.0],
+            [0.3, 1.2, 0.0, 0.0],
+            [-0.2, 0.4, 1.1, 0.0],
             [0.1, 0.0, 0.3, 0.9]
         ];
-        let rows = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.6, 0.8, 0.0, 0.0],
-            [0.0, 0.3, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ];
+        let m = root.dot(&root.t());
+        let scales = array![1.3, 1.0, 0.5, 2.0];
+        let rows = Array2::from_shape_fn((4, 4), |(i, j)| scales[i] * root[[j, i]]);
         let beta = array![0.5, -0.2, 0.4, 0.1];
-        let bounds = rows.dot(&beta) - array![0.0, 0.0, 0.35, 1.0e3];
-        let gradient = rows.t().dot(&array![1.3, 0.7, 0.0, 0.0]);
-        let term = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
-            .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
-        let (covariance, covariance_band) = covariance_form(&rows, &bounds, &beta, &gradient, &m);
-        let bar = 8.0 * (term.value_band() + covariance_band);
-        eprintln!(
-            "[2765-CL] L {:.15e} covariance {covariance:.15e} gap {:e} bar {bar:e} rows {} sweeps {}",
-            term.value(),
-            (term.value() - covariance).abs(),
-            term.retained_rows(),
-            term.sweeps()
-        );
-        assert_eq!(term.retained_rows(), 3, "the row 1e3 beyond its bound does not enter");
-        assert!(
-            (term.value() - covariance).abs() <= bar,
-            "L {} against the covariance form {covariance}: gap {:e} above {bar:e}",
-            term.value(),
-            (term.value() - covariance).abs()
-        );
+        let half_log_det = root.diag().iter().map(|pivot| pivot.ln()).sum::<f64>();
+        for (multiplier, slack) in [(0.7, 0.0), (1e-7, 0.0), (0.0, 0.0), (0.0, 1e-7), (0.0, 0.4)] {
+            let multipliers = array![1.3, multiplier, 0.0, 0.0];
+            let slacks = array![0.0, slack, 0.35, 1.0e3];
+            let bounds = rows.dot(&beta) - &slacks;
+            let gradient = rows.t().dot(&multipliers);
+            let term = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
+                .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
+            let (mut exact, mut magnitude) = (half_log_det, half_log_det.abs());
+            for ((mu, d), scale) in multipliers.iter().zip(&slacks).zip(&scales) {
+                let drop = 0.5 * (scale * mu).powi(2);
+                let log_mass = normal_logcdf(d / scale - scale * mu);
+                exact -= drop + log_mass;
+                magnitude += drop + log_mass.abs();
+            }
+            let bar = 8.0 * (term.value_band() + accumulation_growth(64) * magnitude);
+            assert_eq!(term.retained_rows(), 3, "the row 1e3 beyond its bound does not enter");
+            assert!(
+                (term.value() - exact).abs() <= bar,
+                "μ = {multiplier}, d = {slack}: L {} against {exact}, gap {:e} above {bar:e}",
+                term.value(),
+                (term.value() - exact).abs()
+            );
+        }
     }
 
     /// One active row with multiplier `μ`, normal curvature `σ` given the face, and a unit face
