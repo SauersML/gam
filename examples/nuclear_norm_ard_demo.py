@@ -18,8 +18,8 @@ def main() -> None:
         family="gaussian",
         latents={"t": gamfit.smooth.LatentCoord(n=n, d=4, init=t)},
         penalties=[
-            gamfit.penalties.NuclearNormPenalty(weight=1.0, n_eff=n, target="t"),
-            gamfit.penalties.ARDPenalty(target="t"),
+            gamfit.penalties.NuclearNormPenalty(weight=1.0),
+            gamfit.penalties.ARDPenalty(),
         ],
     )
 

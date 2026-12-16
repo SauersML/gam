@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import pathlib
 import tempfile
@@ -19,7 +20,7 @@ def test_likelihood_spec_round_trip_preserves_fields() -> None:
     original_summary = model.summary()
     original_family = original_summary.family_name
     original_formula = original_summary.formula
-    original_dict = original_summary.to_dict()
+    original_dict = dataclasses.asdict(original_summary)
 
     with tempfile.TemporaryDirectory() as td:
         path = pathlib.Path(td) / "roundtrip.gam"
@@ -36,7 +37,7 @@ def test_likelihood_spec_round_trip_preserves_fields() -> None:
     # The summary carries arrays (the coefficient covariance), so the dicts are
     # compared field by field, exactly.
     np.testing.assert_equal(
-        loaded_summary.to_dict(),
+        dataclasses.asdict(loaded_summary),
         original_dict,
         err_msg="Summary fields should be identical after a save/load round-trip",
     )

@@ -1491,7 +1491,7 @@ fn publish_raw_gaussian_location_scale_predictors(
                 degree,
                 penalty_metadata: None,
                 beta: beta.clone(),
-                index_shift: None,
+                frozen_index_beta: None,
             };
             let share = runtime
                 .contribution(&eta_location)
@@ -3735,7 +3735,7 @@ pub(crate) fn fit_survival_transformation_model(
 
     let SurvivalTransformationFitRequest {
         data,
-        spec,
+        mut spec,
         persistent_warm_start_store,
     } = request;
     let mut baseline_cfg = spec.baseline_cfg.clone();
@@ -3752,6 +3752,10 @@ pub(crate) fn fit_survival_transformation_model(
         &covariate_design,
     )
     .map_err(FitFailure::from)?;
+    // An anchored smooth has a fixed part. It enters the predictor at entry and at
+    // exit, as the offset does, and not the time derivative.
+    spec.covariate_offset = covariate_design
+        .compose_offset(spec.covariate_offset.view(), "survival covariate block")?;
     // Densified once, on the governor's ledger, and shared by every working model
     // the baseline search builds rather than copied into each one (#2900).
     let dense_cov_design = std::sync::Arc::new(
@@ -3787,11 +3791,6 @@ pub(crate) fn fit_survival_transformation_model(
             let mut eta_offset_exit = prepared.eta_offset_exit.clone();
             eta_offset_entry += &spec.covariate_offset;
             eta_offset_exit += &spec.covariate_offset;
-            // Covariates enter both cumulative-hazard evaluations and are
-            // constant with respect to survival time. Their fixed affine lift
-            // therefore belongs in entry and exit, but not the time derivative.
-            eta_offset_entry += &covariate_design.affine_offset;
-            eta_offset_exit += &covariate_design.affine_offset;
             let p_time_total = prepared.time_design_exit.ncols();
             let p = p_time_total + p_cov;
             let mut penalty_blocks = Vec::<PenaltyBlock>::new();
