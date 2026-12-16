@@ -48,15 +48,6 @@ pub struct GaussianEvidenceParts {
 }
 
 impl GaussianEvidenceParts {
-    /// The parts of two independent marginals: their joint covariance is block diagonal, so every statistic adds.
-    pub fn independent_sum(self, other: Self) -> Self {
-        Self {
-            quadratic: self.quadratic + other.quadratic,
-            log_det: self.log_det + other.log_det,
-            observations: self.observations + other.observations,
-        }
-    }
-
     /// `log p(y) = −½(yᵀC⁻¹y + log|C| + n·log 2π)`.
     pub fn log_evidence(self) -> f64 {
         -0.5 * (self.quadratic + self.log_det + self.observations as f64 * (2.0 * PI).ln())
