@@ -4,7 +4,6 @@ use super::{
     FittedFamily, LikelihoodSpec, LinkChoice, LinkMode,
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     SurvivalLikelihoodMode, build_survival_time_basis,
-    compact_fit_result_for_batch,
     covariance_from_model,
     fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
     parse_surv_response, parse_survival_time_basis_config, predict_gam,
@@ -43,7 +42,7 @@ use csv::StringRecord;
 use gam::MatrixMaterializationError;
 use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, BasisOptions, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec};
 use gam::estimate::{
-    FitGeometry, FitInference, FittedBlock, FittedLinkState, UnifiedFitResultParts,
+    FitGeometry, FittedBlock, FittedLinkState, UnifiedFitResultParts,
 };
 use gam::families::bms::LatentMeasureKind;
 use gam::families::cubic_cell_kernel as exact_kernel;
@@ -3757,145 +3756,6 @@ fn cli_error_carries_the_typed_advice_of_a_conditioning_refusal_and_none_for_bar
     // remediation — even when it happens to contain "dimension".
     let bare = CliError::from("design dimension=16 could not be assembled".to_string());
     assert!(bare.advice().is_none());
-}
-
-#[test]
-fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
-    let hessian = array![[4.0, 0.2], [0.2, 3.0]];
-    let working_weights = array![1.0, 0.75, 0.5];
-    let working_response = array![0.2, -0.1, 0.4];
-    let lambdas = array![0.5];
-    let mut fit = gam::estimate::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
-        blocks: vec![FittedBlock {
-            beta: array![0.1, -0.2],
-            role: BlockRole::Mean,
-            edf: 1.5,
-            lambdas: lambdas.clone(),
-        }],
-        training_sample_size: 3,
-        training_response_fingerprint: None,
-        log_lambdas: lambdas.mapv(f64::ln),
-        lambdas,
-        likelihood_family: Some(LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::Logit),
-        )),
-        likelihood_scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-        log_likelihood_normalization: LogLikelihoodNormalization::UserProvided,
-        log_likelihood: -2.0,
-        deviance: 4.0,
-        reml_score: Some(0.0),
-        stable_penalty_term: 0.25,
-        penalized_objective: Some(2.25),
-        used_device: false,
-        outer_iterations: 2,
-        outer_converged: true,
-        outer_gradient_norm: Some(1e-8),
-        standard_deviation: 1.0,
-        covariance_conditional: None,
-        covariance_corrected: None,
-        inference: Some(FitInference {
-            edf_by_block: vec![1.5],
-            penalty_block_trace: vec![],
-            edf_rank_bound: Vec::new(),
-            edf_total: 1.5,
-            smoothing_correction: None,
-            smoothing_correction_method: None,
-            smoothing_correction_first_order: None,
-            smoothing_correction_method_first_order: None,
-            smoothing_correction_absence: None,
-            penalized_hessian: hessian.clone().into(),
-            reparam_qs: Some(Array2::eye(2)),
-            dispersion: gam::estimate::Dispersion::known(1.0)
-                .expect("unit known dispersion is valid"),
-            factorized_standard_errors: None,
-            smoothing_correction_factorized: None,
-            beta_covariance_frequentist: None,
-            coefficient_influence: None,
-            weighted_gram: None,
-            identified_subspace: None,
-            working_residual: None,
-        }),
-        fitted_link: FittedLinkState::Standard(Some(StandardLink::Logit)),
-        geometry: Some(FitGeometry {
-            coefficient_gauge: Gauge::identity(&[2]),
-            penalized_hessian: hessian.into(),
-            constrained_posterior: None,
-            working: Some(gam::estimate::WorkingGeometry {
-                weights: working_weights,
-                response: working_response,
-            }),
-        }),
-        block_states: Vec::new(),
-        pirls_status: gam::pirls::PirlsStatus::Converged,
-        max_abs_eta: 0.4,
-        constraint_kkt: None,
-        // This fixture declares two outer iterations over a non-empty smoothing
-        // vector, so it describes a fit whose outer loop RAN. Assembly then
-        // requires the analytic stationarity certificate that proves the run
-        // reached a stationary point -- a default `FitArtifacts` carries none,
-        // and the constructor correctly refuses:
-        //
-        //   outer iterations ran without an analytic stationarity certificate
-        //
-        // The values mirror the repository's canonical clean certificate in
-        // tests/identifiability/misc/certificate_ledger_unified.rs: a projected
-        // gradient far inside its bound, a solver-band rung, and measured PSD
-        // curvature.
-        artifacts: gam::estimate::FitArtifacts {
-            criterion_certificate: Some(gam::solver::rho_optimizer::OuterCriterionCertificate {
-                stationarity:
-                    gam::solver::rho_optimizer::OuterStationarityCertificate::AnalyticGradient {
-                        grad_norm: 1e-9,
-                        projected_grad_norm: 1e-9,
-                        bound: 1e-6,
-                        rung: gam::solver::rho_optimizer::CertifiedRung {
-                            label: "solver-band".to_string(),
-                            derived_standard: false,
-                        },
-                    },
-                curvature: gam::solver::rho_optimizer::CurvatureEvidence::Measured { psd: true },
-                lambdas_railed: Vec::new(),
-                railed_facts: Vec::new(),
-                newton_polish: None,
-                curvature_floor: None,
-                criterion_error: None,
-                value_band: None,
-            }),
-            ..Default::default()
-        },
-        inner_cycles: 3,
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "construct compactable unified fit result", e
-        )
-    });
-
-    compact_fit_result_for_batch(&mut fit);
-
-    let inf = fit
-        .inference
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "inference kept"));
-    let geom = fit
-        .geometry
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "geometry kept"));
-    assert!(inf.reparam_qs.is_none());
-    let working = geom
-        .working
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "working geometry kept"));
-    assert_eq!(working.weights.len(), 3);
-    assert_eq!(working.response.len(), 3);
-    fit.validate_numeric_finiteness().unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "compacted fit result remains persistable", e
-        )
-    });
 }
 
 #[test]

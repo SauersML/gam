@@ -1,13 +1,5 @@
 use super::*;
 
-#[derive(Clone, Debug)]
-pub struct LinkWiggleConfig {
-    pub degree: usize,
-    pub num_internal_knots: usize,
-    pub penalty_orders: Vec<usize>,
-    pub double_penalty: bool,
-}
-
 /// Configuration for the second-stage binomial-mean wiggle fit appended to a
 /// standard pilot. The blockwise refit options live inside this struct so the
 /// pilot config (`link_kind` + `wiggle`) and its required `refit_options` can
@@ -18,7 +10,7 @@ pub struct LinkWiggleConfig {
 #[derive(Clone)]
 pub struct StandardBinomialWiggleConfig {
     pub link_kind: InverseLink,
-    pub wiggle: LinkWiggleConfig,
+    pub wiggle: LinkWiggleFormulaSpec,
     pub refit_options: BlockwiseFitOptions,
 }
 
@@ -97,7 +89,7 @@ pub struct StandardFitRequest<'a> {
 pub struct GaussianLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: GaussianLocationScaleTermSpec,
-    pub wiggle: Option<LinkWiggleConfig>,
+    pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -105,7 +97,7 @@ pub struct GaussianLocationScaleFitRequest<'a> {
 pub struct BinomialLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: BinomialLocationScaleTermSpec,
-    pub wiggle: Option<LinkWiggleConfig>,
+    pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -120,7 +112,7 @@ pub struct DispersionLocationScaleFitRequest<'a> {
 pub struct SurvivalLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: SurvivalLocationScaleTermSpec,
-    pub wiggle: Option<LinkWiggleConfig>,
+    pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
 

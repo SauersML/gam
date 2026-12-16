@@ -30,6 +30,7 @@ mod negbin_theta_joint_certificate_3349;
 mod null_rail_outer_certify;
 mod poisson_chicago_like_refinement_3425;
 mod production_row_program_policy;
+mod saved_model_is_the_library_fit;
 mod standard_reml_outer_search_2817;
 mod survival_summary_block_offsets_3568;
 mod two_level_label_response_and_row_floor;

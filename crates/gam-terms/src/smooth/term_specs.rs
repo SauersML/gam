@@ -1623,6 +1623,24 @@ impl TermCollectionSpec {
         })
     }
 
+    /// The terms whose coefficients are restricted to less than the whole space:
+    /// a linear term with a box or a [`LinearCoefficientGeometry::Bounded`]
+    /// interval, and a smooth with a shape.
+    pub fn constrained_terms(&self) -> impl Iterator<Item = &str> {
+        let linear = self.linear_terms.iter().filter(|term| {
+            term.coefficient_min.is_some()
+                || term.coefficient_max.is_some()
+                || matches!(
+                    term.coefficient_geometry,
+                    LinearCoefficientGeometry::Bounded { .. }
+                )
+        });
+        let smooth = self.smooth_terms.iter().filter(|term| !term.shape.is_none());
+        linear
+            .map(|term| term.name.as_str())
+            .chain(smooth.map(|term| term.name.as_str()))
+    }
+
     /// Global penalty-block index (and so smoothing-parameter index) of the
     /// ridge owned by `random_effect_terms[term_idx]`.
     ///

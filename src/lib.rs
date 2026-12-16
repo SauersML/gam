@@ -161,9 +161,7 @@ pub mod smooth {
         SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
         build_term_collection_designs_and_freeze_joint, build_term_collection_designs_joint,
         curvature_inference_forspec, fit_term_collection_forspec,
-        fit_term_collection_with_coefficient_groups,
-        fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
-        fit_term_collection_with_penalty_block_gamma_priors,
+        fit_term_collection_with_priors,
         fit_term_collectionwith_spatial_length_scale_optimization, get_constant_curvature_kappa,
         smooth_term_lr_inference_forspec, smooth_term_lr_unavailable_forspec,
     };
@@ -176,7 +174,7 @@ pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
     FitRequest, FitResult, MaterializedModel, ResidualCascadeSignature, StandardFitRequest,
     StandardFitResult, SurvivalLocationScaleFitResult, SurvivalTransformationFitResult,
-    fit_from_formula, fit_from_formula_with_notes, fit_model, fit_residual_cascade_from_formula,
-    fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
+    fit_from_formula, fit_from_formula_with_notes, fit_model, materialize,
+    residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
 };

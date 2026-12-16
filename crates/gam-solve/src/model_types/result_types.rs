@@ -162,7 +162,6 @@ mod per_term_edf_tests {
                 smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(36)),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -276,7 +275,6 @@ mod per_term_edf_tests {
                 smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -352,7 +350,6 @@ mod per_term_edf_tests {
                 smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -558,7 +555,6 @@ mod per_term_edf_tests {
                 smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -2871,7 +2867,7 @@ pub struct FitArtifacts {
     ///
     /// **Outside tests, today that returns** `bms/block_specs.rs` (the BMS
     /// Murphy-Topel seam), `survival/marginal_slope/generated_regressor.rs`,
-    /// and `fit_orchestration/entry.rs` (the expectile sandwich on a fit whose
+    /// and `fit_orchestration/expectile.rs` (the expectile sandwich on a fit whose
     /// dense covariance was not admitted, persisted whole-fit through
     /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
     /// persists through a compact constructor; if it does, the parameter must be
@@ -3358,7 +3354,6 @@ pub struct FitInference {
     /// `#[serde(transparent)]` on the newtype keeps the on-disk encoding
     /// identical to the pre-newtype `Array2<f64>` storage.
     pub penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision,
-    pub reparam_qs: Option<Array2<f64>>,
     /// Dispersion/scale used to scale all coefficient covariance matrices.
     /// [`Dispersion`] is a validated newtype with no meaningful default (its
     /// source tag and φ are always established by the fit), so this field is
@@ -3453,7 +3448,6 @@ struct FitInferenceWire {
     #[serde(default)]
     smoothing_correction_absence: Option<SmoothingCorrectionAbsence>,
     penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision,
-    reparam_qs: Option<Array2<f64>>,
     dispersion: Dispersion,
     #[serde(default)]
     factorized_standard_errors: Option<Array1<f64>>,
@@ -3494,7 +3488,6 @@ impl From<FitInferenceWire> for FitInference {
             smoothing_correction_method_first_order: wire.smoothing_correction_method_first_order,
             smoothing_correction_absence: wire.smoothing_correction_absence,
             penalized_hessian: wire.penalized_hessian,
-            reparam_qs: wire.reparam_qs,
             dispersion: wire.dispersion,
             factorized_standard_errors,
             smoothing_correction_factorized: wire.smoothing_correction_factorized,
@@ -4196,7 +4189,6 @@ mod assembly_inner_status_gate_tests {
                 smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(hessian),
-                reparam_qs: None,
                 dispersion: Dispersion::estimated(1.0)
                     .expect("1.0 is a valid estimated dispersion"),
                 factorized_standard_errors: None,
@@ -5632,9 +5624,6 @@ impl FitInference {
                 v.iter().copied(),
             )?;
         }
-        if let Some(v) = self.reparam_qs.as_ref() {
-            validate_all_finite_estimation("fit_result.reparam_qs", v.iter().copied())?;
-        }
         Ok(())
     }
 }
@@ -6383,17 +6372,6 @@ impl UnifiedFitResult {
                     p
                 );
             }
-            if let Some(qs) = inf.reparam_qs.as_ref()
-                && (qs.nrows() != p || qs.ncols() != p)
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult reparam_qs shape mismatch: got {}x{}, expected {}x{}",
-                    qs.nrows(),
-                    qs.ncols(),
-                    p,
-                    p
-                );
-            }
         }
         if let Some(geom) = geometry.as_ref() {
             if let Some(inf) = inference.as_ref() {
@@ -7009,7 +6987,6 @@ impl UnifiedFitResult {
                     inference.coefficient_influence.is_some(),
                     "coefficient influence matrix",
                 ),
-                (inference.reparam_qs.is_some(), "reparameterization basis"),
             ] {
                 if present {
                     crate::bail_invalid_estim!(

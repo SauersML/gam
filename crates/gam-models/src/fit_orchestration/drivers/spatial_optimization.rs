@@ -2228,11 +2228,10 @@ fn prepare_exact_joint_spatial_route<'d>(
     // the terminal certificate. Search uses the analytic gradient and therefore
     // stops at the third-order family channel; minting alone consumes the
     // fourth-order spatial contractions.
-    let analytic_outer_hessian_available =
-        exact_joint_spatial_outer_hessian_available(&family, baseline_design);
+    let analytic_outer_hessian_available = baseline_design.design.ncols() > 0;
     if !analytic_outer_hessian_available {
         log::debug!(
-            "[{label}] analytic outer Hessian unavailable for family/design; routing without second-order geometry (coord_dim={coord_dim})"
+            "[{label}] the design has no columns; routing without second-order geometry (coord_dim={coord_dim})"
         );
     }
     // #1033: set when the n-free Gaussian ψ-lane arms below. It keeps the SEARCH

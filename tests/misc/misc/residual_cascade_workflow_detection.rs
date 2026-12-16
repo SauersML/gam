@@ -27,7 +27,7 @@
 use csv::StringRecord;
 use gam::{
     FitConfig, FitRequest, FitResult, ResidualCascadeSignature, encode_recordswith_inferred_schema,
-    fit_from_formula, fit_residual_cascade_from_formula, materialize, residual_cascade_fast_path,
+    fit_from_formula, materialize, residual_cascade_fast_path,
     residual_cascade_structural_signature,
 };
 
@@ -111,9 +111,6 @@ fn small_n_scattered_duchon_falls_through_to_dense() {
         "a below-cliff scattered duchon must fall through to the dense path \
          (the cascade is a different posterior; it may not silently swap it)"
     );
-    let routed =
-        fit_residual_cascade_from_formula("y ~ duchon(x1, x2)", &data, &cfg).expect("materialize");
-    assert!(routed.is_none());
 }
 
 #[test]
@@ -134,6 +131,15 @@ fn non_gaussian_family_fails_structural_predicate() {
     assert!(
         structural_signature("y ~ duchon(x1, x2)", &data, &cfg).is_none(),
         "a non-Gaussian family must never route through the cascade"
+    );
+}
+
+/// A chosen basis size is part of the model, and the cascade cannot honour it.
+#[test]
+fn explicit_centers_fail_structural_predicate() {
+    let data = sample_2d(400);
+    assert!(
+        structural_signature("y ~ duchon(x1, x2, centers=50)", &data, &gaussian_config()).is_none()
     );
 }
 
