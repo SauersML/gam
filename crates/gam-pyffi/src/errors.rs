@@ -446,6 +446,7 @@ mod tests {
             }
 
             let engine_text = seeds().to_string();
+            let advice = seeds().advice().expect("a fit without an optimum carries advice");
             let failure = FitFailure::from(seeds()).context("CTN fold 1 failed");
             let raised = workflow_error_to_pyerr(failure.into());
             assert_eq!(text(&raised, "variant"), "EstimationError::StartupSeedsRefused");
@@ -453,7 +454,7 @@ mod tests {
                 raised.value(py).to_string(),
                 format!(
                     "CTN fold 1 failed: {engine_text}\nvariant: \
-                     EstimationError::StartupSeedsRefused\ncategory: startup_seeds"
+                     EstimationError::StartupSeedsRefused\ncategory: startup_seeds\nhelp: {advice}"
                 )
             );
 

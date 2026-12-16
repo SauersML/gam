@@ -1443,7 +1443,7 @@ fn solve_shift_family(
             // ran out of accuracy, and the caller can only report "no finite
             // solution" for both — so say which one here (gam#2731).
             log::debug!(
-                "[rational-logdet] shifted-CG seed breakdown at iteration {matvecs}/{seed_budget}:                  pᵀ(A+σI)p = {denom:.6e} is not positive at seed shift σ = {sigma:.6e}                  (dim {dim}, ‖b‖ = {b_norm:.6e}, ‖r‖ = {:.6e}). The seed operator is not                  positive definite on this bracket; the spectral bracket's LOWER end is assumed                  as a fixed fraction of the estimated λ_max, not measured, so a spectrum that                  reaches below it — or below zero — lands here.",
+                "[rational-logdet] shifted-CG seed breakdown at iteration {matvecs}/{seed_budget}: pᵀ(A+σI)p = {denom:.6e} is not positive at seed shift σ = {sigma:.6e} (dim {dim}, ‖b‖ = {b_norm:.6e}, ‖r‖ = {:.6e}). The seed operator is not positive definite on this bracket; the spectral bracket's LOWER end is assumed as a fixed fraction of the estimated λ_max, not measured, so a spectrum that reaches below it — or below zero — lands here.",
                 rs.sqrt()
             );
             return None;
@@ -1451,7 +1451,7 @@ fn solve_shift_family(
         let alpha = rs / denom;
         if !alpha.is_finite() {
             log::debug!(
-                "[rational-logdet] shifted-CG seed breakdown at iteration {matvecs}/{seed_budget}:                  step length α = rᵀr/pᵀAp = {rs:.6e}/{denom:.6e} is not finite at seed shift                  σ = {sigma:.6e} (dim {dim})"
+                "[rational-logdet] shifted-CG seed breakdown at iteration {matvecs}/{seed_budget}: step length α = rᵀr/pᵀAp = {rs:.6e}/{denom:.6e} is not finite at seed shift σ = {sigma:.6e} (dim {dim})"
             );
             return None;
         }
@@ -1459,7 +1459,7 @@ fn solve_shift_family(
         let rs_new = r.dot(&r);
         if !rs_new.is_finite() {
             log::debug!(
-                "[rational-logdet] shifted-CG seed breakdown at iteration {matvecs}/{seed_budget}:                  the residual left the finite range (‖r‖² = {rs_new:.6e}) after a step of                  α = {alpha:.6e} at seed shift σ = {sigma:.6e} (dim {dim})"
+                "[rational-logdet] shifted-CG seed breakdown at iteration {matvecs}/{seed_budget}: the residual left the finite range (‖r‖² = {rs_new:.6e}) after a step of α = {alpha:.6e} at seed shift σ = {sigma:.6e} (dim {dim})"
             );
             return None;
         }
