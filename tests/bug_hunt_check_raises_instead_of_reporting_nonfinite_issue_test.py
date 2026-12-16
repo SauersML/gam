@@ -8,7 +8,7 @@ prescribe for exactly this situation.
         ``Model.check(data)`` reports missing columns directly and returns
         schema encoder failures as issues **without raising**
 
-    docs/exceptions.md:178-186 and docs/cookbook.md:321-330 (identical recipe)
+    docs/exceptions.md
         def safe_predict(model, data):
             check = model.check(data)
             if not check.ok:
@@ -100,7 +100,7 @@ def test_check_reports_nonfinite_covariate_as_an_issue(bad: float) -> None:
 
 
 def test_documented_safe_predict_guard_raises_valueerror_not_gamerror() -> None:
-    """docs/exceptions.md:178-186 / docs/cookbook.md:321-330, verbatim."""
+    """The recipe in docs/exceptions.md."""
     model = _fitted()
 
     def safe_predict(model: Any, data: Any) -> Any:

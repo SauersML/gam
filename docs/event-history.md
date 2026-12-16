@@ -66,3 +66,19 @@ A mark is `"recurrent"`, `"once"` or `"terminal"`.
 
 On the command line, use `gam fit-events`; `gam fit-events --help` lists its
 options.
+
+## Constant rates
+
+`fit_joint_event_model` is the simple case: no covariates, and one constant rate per
+mark. It fits at once, and its forecasts average over the exact posterior of the
+rates.
+
+```python
+joint = gamfit.fit_joint_event_model(subjects, events, marks={"disease": "once", "death": "terminal"})
+forecast = joint.forecast(entry=0.0, exit=2.0, events=[], horizons=[1.0, 2.0])
+print(forecast["survival"])                  # one value per horizon
+print(forecast["incidence"])                 # (horizons, marks)
+```
+
+Save it with `joint.save(path)` and read it back with `gamfit.load_joint_event_model`.
+On the command line, use `gam joint-events`.

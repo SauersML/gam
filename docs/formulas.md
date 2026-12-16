@@ -162,15 +162,14 @@ smooths refuse them. A constrained term has no p-value.
 
 ### Fixed ends {#boundary-conditioned-1d-smooths}
 
-`bc=clamped` makes the curve flat at both ends. `bc=anchored` fixes its value and
-slope there to zero. `bc_left=` and `bc_right=` set one end:
+`bc=clamped` makes the curve flat at both ends. `bc=anchored` makes it flat there
+and fixes its value to `anchor=` (0 by default). `bc_left=` and `bc_right=` set one end:
 `s(t, bc_left=anchored)`.
 
 ### Smooths that wrap {#declaring-a-period}
 
 `cyclic(hour, period=24)` and `s(hour, period=24)` are the same smooth: the curve
-and its slope meet at 0 and 24. Give the start with `origin=`, or the interval with
-`period_start=` and `period_end=`. See
+and its slope meet at 0 and 24. `origin=` moves the start. See
 [Smooths on circles, cylinders and spheres](manifold-smooths.md).
 
 ## Surfaces {#multivariate-smooths}

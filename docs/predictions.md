@@ -43,8 +43,8 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
   every standard family.
 - `training_data` takes the training rows and needs no held-out data. It
   supports fewer models, and says so when it does not support yours. The column
-  `conformal_certificate` is 0 or 1 where the guarantee holds and negative where
-  it does not.
+  `conformal_certificate` is 0, 1 or 2 where the guarantee holds and negative
+  where it does not.
 
 ## Columns
 

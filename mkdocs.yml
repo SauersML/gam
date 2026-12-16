@@ -145,5 +145,3 @@ nav:
     - Threads and GPUs: performance.md
     - Benchmarks: benchmarks.md
   - Changelog: changelog.md
-  - Design notes:
-    - Latent event signatures: latent-signatures.md
