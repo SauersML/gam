@@ -258,8 +258,8 @@ pub struct JeffreysCalculus<F> {
     base: JeffreysHphiDriftBase,
     /// The family's trace contraction prepared at this mode, where it has one (gam#2979).
     trace_snapshot: OnceLock<Option<Arc<dyn ContractedTraceHessianAtSnapshot>>>,
-    /// The coordinate responses a mixed drift has met, matched by exact bit pattern (#979).
-    kept: Mutex<Vec<(Vec<u64>, Arc<Along>)>>,
+    /// The coordinate responses a mixed drift has met (#979).
+    kept: Mutex<Vec<(Array1<f64>, Arc<Along>)>>,
     psi: OnceLock<PsiInformation>,
     /// Set for a Hessian evaluation only.
     psi_second: OnceLock<Vec<PsiSecond>>,
@@ -269,10 +269,6 @@ fn missing(derivative: &str) -> CustomFamilyError {
     CustomFamilyError::trial_point(format!(
         "the active Jeffreys term requires exact {derivative}, which the family does not supply"
     ))
-}
-
-fn bits(direction: &Array1<f64>) -> Vec<u64> {
-    direction.iter().map(|entry| entry.to_bits()).collect()
 }
 
 /// `{Uᵀ D I[e_a] U}` as rows in the information's eigenbasis. A family that forms them itself
@@ -394,16 +390,15 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
 
     /// The derivatives along a coordinate response, kept for the pairs that repeat it.
     fn kept_along(&self, u: &Array1<f64>) -> Result<Arc<Along>, CustomFamilyError> {
-        let key = bits(u);
         let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, along)) = kept().iter().find(|(seen, _)| *seen == key) {
+        if let Some((_, along)) = kept().iter().find(|(seen, _)| seen == u) {
             return Ok(Arc::clone(along));
         }
         let along = self
             .alongs(std::slice::from_ref(u))?
             .pop()
             .ok_or_else(|| missing("second information derivatives"))?;
-        kept().push((key, Arc::clone(&along)));
+        kept().push((u.clone(), Arc::clone(&along)));
         Ok(along)
     }
 
@@ -1064,17 +1059,17 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
         }
         // The `k(k+1)/2` pairs of an outer Hessian draw on `k` mode responses, so each
         // response's derivatives are formed once for the batch (#979).
-        let mut keys: Vec<Vec<u64>> = Vec::new();
-        let mut directions: Vec<Array1<f64>> = Vec::new();
-        let mut slot = |direction: &Array1<f64>| {
-            let key = bits(direction);
-            keys.iter().position(|seen| *seen == key).unwrap_or_else(|| {
-                keys.push(key);
-                directions.push(direction.clone());
-                keys.len() - 1
+        let mut distinct = Vec::new();
+        let ends: Vec<(usize, usize)> = pairs
+            .iter()
+            .map(|(u, v)| {
+                (
+                    distinct_direction_index(&mut distinct, u),
+                    distinct_direction_index(&mut distinct, v),
+                )
             })
-        };
-        let ends: Vec<(usize, usize)> = pairs.iter().map(|(u, v)| (slot(u), slot(v))).collect();
+            .collect();
+        let directions: Vec<Array1<f64>> = distinct.into_iter().cloned().collect();
         let alongs = self.alongs(&directions)?;
         if completion {
             // The pairs share one snapshot, so none of them prepares it.

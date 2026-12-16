@@ -725,9 +725,8 @@ fn second_correction_traces(
 }
 
 /// The index of `direction` among `distinct`, appending it the first time it
-/// is seen. Equality is exact, so a direction repeated across triples is one
-/// column of the second-order kernel's direction matrix.
-fn distinct_direction_index<'d>(
+/// is seen. Equality is exact.
+pub(crate) fn distinct_direction_index<'d>(
     distinct: &mut Vec<&'d Array1<f64>>,
     direction: &'d Array1<f64>,
 ) -> usize {
