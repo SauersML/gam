@@ -13,6 +13,17 @@
   likelihood-ratio refit answered the same question a second time, with four p-values per term, and
   took minutes on a model with a tensor smooth (gam#4563).
 
+- **Random effects, linear slopes and smooths share one test.** `group(g)` rows and ridged slopes had
+  their own copy of the variance-component test, recorded at fit time. They now use the smooths'
+  test: a balanced factor still gets the one-way ANOVA `F` test and a slope its partial `t`. A group
+  nested in another random effect now gets a p-value, as do groups in binomial, dispersion and
+  survival location-scale models. The reasons `random_effect_*` and `linear_term_test_not_recorded`
+  are gone.
+
+- **A smooth beside a shape-constrained one is tested from the data.** The test read its score off
+  `H·β̂`, which is not `XᵀWz` when a constraint moves `β̂`, and could refuse with
+  `residual_df_unavailable`. The fit now records `XᵀWz` itself.
+
 - **A three-way interaction no longer depends on the names of the factor levels.** In
   `x + g + h + x:g:h` each factor dropped its first level because the main effects were present, so
   every cell at a first level shared one slope. A factor now drops a level only when the two-way

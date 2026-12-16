@@ -20,7 +20,7 @@ use gam_report::{
     SmoothingForensicsRow,
 };
 use gam_solve::estimate::{
-    EstimationError, ParametricPValueUnavailable, SmoothPValueUnavailable, UnifiedFitResult,
+    EstimationError, ParametricPValueUnavailable, PValueUnavailable, UnifiedFitResult,
 };
 use gam_terms::smooth::TermCollectionSpec;
 use ndarray::Array2;
@@ -123,11 +123,9 @@ fn representative_data_from_ranges(
 /// This is marshalling, not a second summary: the table comes from
 /// `gam_solve::estimate::smooth_term_summary_rows`, the one walk of the
 /// fit's penalty layout that the in-process CLI summary also uses (#2470).
-/// Random-effect blocks get the variance-component score test the fit recorded
-/// (`FitArtifacts::random_effect_tests`, scored against its exact boundary null
-/// law, not a Wald χ²), and penalized smooth terms get the variance-component
-/// score test read off the fit's exact curvature, or the typed reason it cannot
-/// be computed.
+/// Every row carries the variance-component score test of its term
+/// (`gam_terms::inference::smooth_score_test`), or the typed reason it cannot be
+/// computed.
 ///
 /// The "Mirrors `main.rs::build_model_summary`'s smooth-term loop" this
 /// sentence used to open with was accurate and was the problem: a comment
@@ -1293,12 +1291,7 @@ pub struct SummaryCoefficientRow {
 
 /// Per-smooth significance row for the FFI summary — the canonical mgcv
 /// `summary.gam` smooth-term table (`edf`, reference d.f., test statistic, and
-/// p-value). Random-effect blocks carry the score test of their variance
-/// component `σ²_b = 0` scored against its exact finite-sample null law (the
-/// boundary null is not a Wald χ²; see
-/// `gam_terms::inference::random_effect_test`), with `ref_df` its effective
-/// d.f.; penalized smooth terms carry the
-/// variance-component test's `chi_sq` / `p_value`
+/// p-value). The test is the variance-component score test
 /// (`gam_terms::inference::smooth_score_test`). The shape mirrors the CLI's
 /// `SmoothTermSummary`.
 #[derive(Serialize)]
@@ -1325,16 +1318,16 @@ pub struct SummarySmoothTermRow {
     /// (`"shape_constrained"`, `"unpenalized_direction"`, ...), or why a
     /// random-effect block's variance-component test could not be scored
     /// (`"random_effect_*"`), serialized as its label; see
-    /// [`gam_solve::estimate::SmoothPValueUnavailable`].
+    /// [`gam_solve::estimate::PValueUnavailable`].
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_smooth_pvalue_unavailable"
     )]
-    pub p_value_unavailable: Option<SmoothPValueUnavailable>,
+    pub p_value_unavailable: Option<PValueUnavailable>,
 }
 
 fn serialize_smooth_pvalue_unavailable<S: serde::Serializer>(
-    reason: &Option<SmoothPValueUnavailable>,
+    reason: &Option<PValueUnavailable>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match reason {

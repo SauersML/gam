@@ -91,7 +91,7 @@ use gam_problem::{
     FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
     FixedLambdaStationarityEvidence, ResponseColumnKind,
 };
-use gam_solve::estimate::SmoothPValueUnavailable;
+use gam_solve::estimate::PValueUnavailable;
 /// The covariance-definition axis, re-exported so a caller of this module's
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
 /// reaching across crates for it.
@@ -2788,12 +2788,12 @@ impl MultinomialSavedModel {
     ///
     /// The softmax is a known-dispersion family, so every reference law is the
     /// exact weighted `χ²₁` sum. A row the test cannot be formed for carries the
-    /// typed [`SmoothPValueUnavailable`] reason.
+    /// typed [`PValueUnavailable`] reason.
     pub fn smooth_significance(
         &self,
     ) -> Result<Vec<MultinomialSmoothSignificance>, EstimationError> {
         use gam_terms::inference::smooth_score_test::{
-            ScoreTestScale, SmoothScoreTestInput, smooth_score_test_at_working_score,
+            EffectPrior, ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
         };
 
         if self.smooth_term_spans.is_empty() {
@@ -2813,34 +2813,30 @@ impl MultinomialSavedModel {
         })?;
         let (gradient, information) = model.likelihood_gradient_and_information(theta_slice);
         let hessian = &information + &penalty;
-        let working_score = information.dot(&theta) + &gradient;
+        let working_moment = information.dot(&theta) + &gradient;
         let influence = self.coefficient_influence();
         let edf_over = |indices: &mut dyn Iterator<Item = usize>| {
             influence
                 .as_ref()
                 .map(|f| indices.map(|i| f[[i, i]]).sum::<f64>())
         };
-        let test = |beta: ArrayView1<'_, f64>,
-                    hessian: &Array2<f64>,
+        let test = |hessian: &Array2<f64>,
                     information: &Array2<f64>,
-                    working_score: ArrayView1<'_, f64>,
+                    working_moment: ArrayView1<'_, f64>,
                     coeff_range: std::ops::Range<usize>,
                     structural_penalties: &[Array2<f64>]| {
-            smooth_score_test_at_working_score(
-                SmoothScoreTestInput {
-                    beta,
-                    penalized_hessian: hessian,
-                    weighted_gram: information,
-                    coeff_range,
-                    structural_penalties,
-                    // The saved model does not record which spans are random effects,
-                    // so a term one of them spans is refused, not misjudged.
-                    random_effects: &[],
-                    scale: ScoreTestScale::Known { covariance_scale: 1.0 },
-                },
-                working_score,
-            )
-            .map_err(SmoothPValueUnavailable::from)
+            smooth_score_test(SmoothScoreTestInput {
+                working_moment,
+                penalized_hessian: hessian,
+                weighted_gram: information,
+                coeff_range,
+                prior: EffectPrior::Penalties(structural_penalties),
+                // The saved model does not record which spans are random effects,
+                // so a term one of them spans is refused, not misjudged.
+                random_effects: &[],
+                scale: ScoreTestScale::Known { covariance_scale: 1.0 },
+            })
+            .map_err(PValueUnavailable::from)
         };
 
         let mut out = Vec::new();
@@ -2854,10 +2850,9 @@ impl MultinomialSavedModel {
                     term_label: span.label.clone(),
                     edf: edf_over(&mut range.clone()),
                     test: test(
-                        theta.view(),
                         &hessian,
                         &information,
-                        working_score.view(),
+                        working_moment.view(),
                         range,
                         &structural,
                     ),
@@ -2887,17 +2882,15 @@ impl MultinomialSavedModel {
                 .iter()
                 .map(|local| kronecker(&class_contrast, local))
                 .collect();
-            let joint_theta = permute_vector(&theta);
-            let joint_score = permute_vector(&working_score);
+            let joint_moment = permute_vector(&working_moment);
             out.push(MultinomialSmoothSignificance {
                 contrast: MultinomialSmoothContrast::Joint,
                 term_label: span.label.clone(),
                 edf: edf_over(&mut term_columns.iter().copied()),
                 test: test(
-                    joint_theta.view(),
                     &permute_matrix(&hessian),
                     &permute_matrix(&information),
-                    joint_score.view(),
+                    joint_moment.view(),
                     d - m * width..d,
                     &joint_structural,
                 ),
@@ -3232,7 +3225,7 @@ pub struct MultinomialSmoothSignificance {
     /// only: the test does not use it.
     pub edf: Option<f64>,
     /// The score test, or why this row has none.
-    pub test: Result<SmoothTestResult, SmoothPValueUnavailable>,
+    pub test: Result<SmoothTestResult, PValueUnavailable>,
 }
 
 /// `A ⊗ B` for dense matrices.

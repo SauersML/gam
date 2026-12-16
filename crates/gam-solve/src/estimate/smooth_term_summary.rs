@@ -30,8 +30,8 @@
 //!
 //! Reference-distribution inputs are read off the fit, not off the caller:
 //! `LikelihoodScaleMetadata::wald_scale_is_estimated` for the known-vs-estimated
-//! choice, and, for an estimated scale, the fit's persisted working residual
-//! (`FitInference::working_residual`), from which the score test forms the full
+//! choice, and, for an estimated scale, the working model the fit recorded
+//! (`FitArtifacts::working_model`), from which the score test forms the full
 //! model's unpenalized residual `D′` on `ν = n⁺ − rank(X'WX)` (gam#3832). The
 //! scale predicate WAS a live divergence — the persisted path keyed it on the
 //! family NAME, which cannot distinguish a Gamma whose shape was estimated from
@@ -44,19 +44,19 @@
 //! rather than a second implementation.
 
 use crate::estimate::summary::{
-    SmoothPValueUnavailable, SmoothTermSummary, compute_continuous_smoothness_order,
+    PValueUnavailable, SmoothTermSummary, compute_continuous_smoothness_order,
 };
 use crate::model_types::result_types::UnifiedFitResult;
 use gam_terms::basis::{BasisMetadata, PenaltySource};
-use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
 use gam_terms::inference::smooth_score_test::{
-    ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
+    EffectPrior, ScoreTestScale, SmoothScoreTestInput, SmoothTestResult, smooth_score_test,
 };
-use gam_terms::inference::smooth_score_test::SmoothTestResult;
 use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, ShapeSpec, SmoothTerm, TermCollectionDesign,
 };
-use ndarray::Array2;
+use ndarray::{Array1, Array2};
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// Where the presented design's predictor block sits in the fit's flat
 /// coefficient and penalty layouts.
@@ -74,42 +74,31 @@ pub struct SummaryBlockOffset {
     pub penalties: usize,
 }
 
+impl SummaryBlockOffset {
+    /// A block-local coefficient range in the fit's layout.
+    fn global(self, range: &Range<usize>) -> Range<usize> {
+        self.coefficients + range.start..self.coefficients + range.end
+    }
+}
+
 /// Build the smooth/random-effect rows of a model summary.
 ///
 /// `design` describes the term structure being presented — the real
 /// training design on the in-process path, the frozen-basis replay on the
-/// persisted one. `fit` owns every fitted quantity: the smooth test is the
+/// persisted one. `fit` owns every fitted quantity: the test of a row is the
 /// variance-component score test of
 /// [`gam_terms::inference::smooth_score_test`], read off the fit's exact
 /// penalized Hessian and weighted Gram, and a term the test cannot be computed
-/// for carries the typed [`SmoothPValueUnavailable`] reason instead. `offset`
+/// for carries the typed [`PValueUnavailable`] reason instead. `offset`
 /// places `design` inside the fit's layouts: every index into `fit` (β,
 /// penalized Hessian, weighted Gram, covariance, influence matrix, λ, traces)
 /// is global, every index into `design` is block-local.
-///
-/// Random-effect rows do not use the Wald test: their null `σ²_b = 0` is on the
-/// boundary, where a coefficient Wald `χ²` has no valid reference. They carry
-/// the variance-component score test the fit recorded in
-/// `FitArtifacts::random_effect_tests` (exact spectral reference; see
-/// `gam_terms::inference::random_effect_test`), or its typed absence.
 pub fn smooth_term_summary_rows(
     design: &TermCollectionDesign,
     fit: &UnifiedFitResult,
     offset: SummaryBlockOffset,
 ) -> Vec<SmoothTermSummary> {
-    // The score test's inputs are fit-level and shared by every smooth: `H =
-    // X'WX + S(λ)` and `X'WX` from the one inference block, stored in the
-    // coefficient gauge's active frame and pushed forward to the saved frame
-    // of `beta` and the terms' coefficient ranges, so they belong to the same
-    // fit and the same layout (gam#3346). A Gram rebuilt without the fitted
-    // weights is not a substitute.
-    let score_fit = ScoreTestFit::of(fit);
-
-    let shift = |range: &std::ops::Range<usize>| {
-        (offset.coefficients + range.start)..(offset.coefficients + range.end)
-    };
-
-    let random_effects: Vec<_> = design.exchangeable_ranges.iter().map(shift).collect();
+    let score_fit = ScoreTestFit::of(fit, design, offset);
 
     let mut rows = Vec::<SmoothTermSummary>::new();
 
@@ -140,7 +129,7 @@ pub fn smooth_term_summary_rows(
             .count();
 
     for (name, local_range) in design.random_effect_ranges.iter() {
-        let range = &shift(local_range);
+        let range = offset.global(local_range);
         // Every random-effect block owns exactly one ridge in the flat
         // `lambdas`/`penalty_block_trace`/`edf_by_block` layout, placed after
         // the linear ridges and before the smooths in the design's order.
@@ -152,45 +141,11 @@ pub fn smooth_term_summary_rows(
         let edf_rank_bound = edf_rank_bound_label(fit, penalty_cursor, k_pen);
         let lambdas = term_lambdas(fit, penalty_cursor, k_pen);
         penalty_cursor += k_pen;
-        // The variance component's null is on the boundary, so the row reports
-        // the score test the fit recorded for this exact term — matched by name
-        // AND coefficient range, so a replayed design whose layout drifted from
-        // the training one finds no record rather than a neighbour's.
-        let recorded = fit
-            .artifacts
-            .random_effect_tests
-            .iter()
-            .find(|record| record.term == *name && record.coefficient_range == *range)
-            .map(|record| &record.outcome);
-        let (ref_df, chi_sq, pvalue, pvalue_unavailable) = match recorded {
-            Some(RandomEffectTestOutcome::Tested(test)) => {
-                (test.reference_df, Some(test.statistic), Some(test.p_value), None)
-            }
-            Some(RandomEffectTestOutcome::Unavailable { reason }) => (
-                edf.max(0.0),
-                None,
-                None,
-                Some(SmoothPValueUnavailable::RandomEffect(*reason)),
-            ),
-            None => (
-                edf.max(0.0),
-                None,
-                None,
-                Some(SmoothPValueUnavailable::RandomEffectTestNotRecorded),
-            ),
-        };
-        rows.push(SmoothTermSummary {
-            name: name.clone(),
-            edf,
-            ref_df,
-            chi_sq,
-            pvalue,
-            continuous_order: None,
-            basis_note: None,
-            edf_rank_bound,
-            lambdas,
-            pvalue_unavailable,
-        });
+        let test = score_fit
+            .as_ref()
+            .map_err(|reason| *reason)
+            .and_then(|score_fit| score_fit.test(range, EffectPrior::Independent));
+        rows.push(term_row(name.clone(), edf, edf_rank_bound, lambdas, test));
     }
 
     // `SmoothTerm::coeff_range` is block-local (0-based within the smooth block);
@@ -220,24 +175,13 @@ pub fn smooth_term_summary_rows(
         let edf_rank_bound = edf_rank_bound_label(fit, penalty_cursor, k);
         let lambdas = term_lambdas(fit, penalty_cursor, k);
         penalty_cursor += k;
-        let smooth_test = match (smooth_pvalue_unavailable(&term.shape), &score_fit) {
+        let test = match (smooth_pvalue_unavailable(&term.shape), &score_fit) {
             (Some(reason), _) => Err(reason),
             (None, Err(reason)) => Err(*reason),
-            (None, Ok(score_fit)) => score_fit.test_term(term, global_range.clone(), &random_effects),
-        };
-        let (smooth_test, pvalue_unavailable) = match smooth_test {
-            Ok(test) => (Some(test), None),
-            Err(reason) => (None, Some(reason)),
+            (None, Ok(score_fit)) => structural_penalties(term, global_range.len())
+                .and_then(|penalties| score_fit.test(global_range, EffectPrior::Penalties(&penalties))),
         };
         rows.push(SmoothTermSummary {
-            name: term.name.clone(),
-            edf,
-            ref_df: smooth_test
-                .as_ref()
-                .map(|test| test.ref_df)
-                .unwrap_or(edf.max(0.0)),
-            chi_sq: smooth_test.as_ref().map(|test| test.statistic),
-            pvalue: smooth_test.as_ref().map(|test| test.p_value),
             continuous_order: continuous_order_for_term(
                 design,
                 fit,
@@ -251,120 +195,150 @@ pub fn smooth_term_summary_rows(
                 } => auto_shrink_note.clone(),
                 _ => None,
             },
-            edf_rank_bound,
-            lambdas,
-            pvalue_unavailable,
+            ..term_row(term.name.clone(), edf, edf_rank_bound, lambdas, test)
         });
     }
 
     rows
 }
 
-/// The fit-level inputs of the smooth score test, shared by every term.
-struct ScoreTestFit<'a> {
-    /// `β̂ − a`: the fitted coefficients measured from the penalty's centre.
-    beta: std::borrow::Cow<'a, ndarray::Array1<f64>>,
-    penalized_hessian: std::borrow::Cow<'a, Array2<f64>>,
-    weighted_gram: std::borrow::Cow<'a, Array2<f64>>,
+/// The row of a term with this test, or the reason it has none.
+fn term_row(
+    name: String,
+    edf: f64,
+    edf_rank_bound: Option<String>,
+    lambdas: Vec<f64>,
+    test: Result<SmoothTestResult, PValueUnavailable>,
+) -> SmoothTermSummary {
+    let (test, pvalue_unavailable) = match test {
+        Ok(test) => (Some(test), None),
+        Err(reason) => (None, Some(reason)),
+    };
+    SmoothTermSummary {
+        name,
+        edf,
+        ref_df: test.as_ref().map_or(edf.max(0.0), |test| test.ref_df),
+        chi_sq: test.as_ref().map(|test| test.statistic),
+        pvalue: test.as_ref().map(|test| test.p_value),
+        continuous_order: None,
+        basis_note: None,
+        edf_rank_bound,
+        lambdas,
+        pvalue_unavailable,
+    }
+}
+
+/// The fit-level inputs of the score test, shared by every term: `H = X'WX + S(λ)`
+/// and `X'WX` of the one inference block, pushed forward from the coefficient
+/// gauge's active frame to the saved frame of `beta` and the terms' coefficient
+/// ranges (gam#3346).
+pub(super) struct ScoreTestFit<'a> {
+    working_moment: Array1<f64>,
+    penalized_hessian: Cow<'a, Array2<f64>>,
+    weighted_gram: Cow<'a, Array2<f64>>,
+    random_effects: Vec<Range<usize>>,
     scale: ScoreTestScale,
 }
 
 impl<'a> ScoreTestFit<'a> {
-    fn of(fit: &'a UnifiedFitResult) -> Result<Self, SmoothPValueUnavailable> {
-        // Both curvatures are read in the saved frame, the frame of `beta` and
-        // of every term's coefficient range; a fit whose gauge leaves them no
-        // unique saved-frame form has no score test (gam#3346).
-        if fit.inference.is_none() {
-            return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
-        }
-        let saved = |form: Result<Option<std::borrow::Cow<'a, Array2<f64>>>, String>| {
-            form.ok()
-                .flatten()
-                .ok_or(SmoothPValueUnavailable::FitCurvatureUnavailable)
+    pub(super) fn of(
+        fit: &'a UnifiedFitResult,
+        design: &TermCollectionDesign,
+        offset: SummaryBlockOffset,
+    ) -> Result<Self, PValueUnavailable> {
+        let saved = |form: Result<Option<Cow<'a, Array2<f64>>>, String>| {
+            form.ok().flatten().ok_or(PValueUnavailable::FitCurvatureUnavailable)
         };
+        if fit.inference.is_none() {
+            return Err(PValueUnavailable::FitCurvatureUnavailable);
+        }
         let penalized_hessian = saved(fit.saved_frame_penalized_hessian())?;
         let weighted_gram = saved(fit.saved_frame_weighted_gram())?;
-        // The score is read off `b = H·β` through the stationarity identity
-        // `H·β = XᵀWz`. Every penalty is centred at the origin, so the
-        // identity holds at every converged fit (gam#3443); under an affine
-        // gauge the origin is the shift (gam#3346).
-        let beta = fit
+        // Under an affine gauge the penalties are centred at the shift, which
+        // every `τ = 0` null keeps as a known offset (gam#3346).
+        let centred = fit
             .beta_from_gauge_shift()
-            .map_err(|_| SmoothPValueUnavailable::FitCurvatureUnavailable)?;
-        // A known scale is the fit's; an estimated one is re-estimated from the
-        // full model's unpenalized residual, which the fit's working residual
-        // carries (gam#3832). Both are fit-owned, so no presentation surface
-        // chooses them.
-        let scale = if fit.likelihood_scale.wald_scale_is_estimated() {
-            ScoreTestScale::Estimated {
-                residual: fit.inference.as_ref().and_then(|inference| inference.working_residual),
+            .map_err(|_| PValueUnavailable::FitCurvatureUnavailable)?;
+        let working_moment = match &fit.artifacts.working_model {
+            Some(working) if working.moment.len() == fit.beta.len() => {
+                &working.moment - &weighted_gram.dot(&(&fit.beta - &*centred))
             }
+            Some(_) => return Err(PValueUnavailable::FitCurvatureUnavailable),
+            // A family that records no working model is stationary at `β̂`, where
+            // `H·β̂ = XᵀWz`.
+            None => penalized_hessian.dot(&*centred),
+        };
+        // Both scales are fit-owned, so no presentation surface chooses one.
+        let scale = if fit.likelihood_scale.wald_scale_is_estimated() {
+            fit.artifacts
+                .working_model
+                .as_ref()
+                .ok_or(PValueUnavailable::ResidualDfUnavailable)?
+                .unpenalized_residual(&weighted_gram)?
         } else {
             ScoreTestScale::Known {
                 covariance_scale: fit
                     .coefficient_covariance_scale()
-                    .map_err(|_| SmoothPValueUnavailable::DispersionUnavailable)?,
+                    .map_err(|_| PValueUnavailable::DispersionUnavailable)?,
             }
         };
-        Ok(Self { beta, penalized_hessian, weighted_gram, scale })
+        let random_effects =
+            design.exchangeable_ranges.iter().map(|range| offset.global(range)).collect();
+        Ok(Self { working_moment, penalized_hessian, weighted_gram, random_effects, scale })
     }
 
-    /// The score test of one smooth term against its active structural
-    /// penalties, one variance component per penalty.
-    ///
-    /// The penalties are passed at the scale their bases were built at; the
-    /// test puts each on its own null scale, so it is invariant to rescaling
-    /// any one of them. A penalty that is neither a dense `m × m` block nor an
-    /// operator of that dimension cannot be read, and the term is refused
-    /// rather than tested against part of its penalty.
-    fn test_term(
+    /// The score test of the coefficients `coeff_range` under `prior`.
+    pub(super) fn test(
         &self,
-        term: &SmoothTerm,
-        coeff_range: std::ops::Range<usize>,
-        random_effects: &[std::ops::Range<usize>],
-    ) -> Result<SmoothTestResult, SmoothPValueUnavailable> {
-        let m = coeff_range.len();
-        if term.active_penalties.is_empty() {
-            return Err(SmoothPValueUnavailable::UnpenalizedDirection);
-        }
-        let mut structural_penalties = Vec::with_capacity(term.active_penalties.len());
-        for penalty in &term.active_penalties {
-            let matrix = if penalty.matrix.dim() == (m, m) {
-                penalty.matrix.clone()
-            } else {
-                match &penalty.op {
-                    Some(op) if op.dim() == m => op.as_dense(),
-                    _ => return Err(SmoothPValueUnavailable::FitCurvatureUnavailable),
-                }
-            };
-            if !matrix.iter().any(|v| *v != 0.0) || matrix.iter().any(|v| !v.is_finite()) {
-                return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
-            }
-            structural_penalties.push(matrix);
-        }
-        smooth_score_test(SmoothScoreTestInput {
-            beta: self.beta.view(),
+        coeff_range: Range<usize>,
+        prior: EffectPrior<'_>,
+    ) -> Result<SmoothTestResult, PValueUnavailable> {
+        Ok(smooth_score_test(SmoothScoreTestInput {
+            working_moment: self.working_moment.view(),
             penalized_hessian: &self.penalized_hessian,
             weighted_gram: &self.weighted_gram,
             coeff_range,
-            structural_penalties: &structural_penalties,
-            random_effects,
+            prior,
+            random_effects: &self.random_effects,
             scale: self.scale,
-        })
-        .map_err(SmoothPValueUnavailable::from)
+        })?)
     }
+}
+
+/// A smooth's active structural penalties, at the scale their bases were built
+/// at; the test puts each on its own null scale. A penalty that is neither a
+/// dense `m × m` block nor an operator of that dimension cannot be read, and the
+/// term is refused rather than tested against part of its penalty.
+fn structural_penalties(term: &SmoothTerm, m: usize) -> Result<Vec<Array2<f64>>, PValueUnavailable> {
+    if term.active_penalties.is_empty() {
+        return Err(PValueUnavailable::UnpenalizedDirection);
+    }
+    term.active_penalties
+        .iter()
+        .map(|penalty| {
+            let matrix = match &penalty.op {
+                _ if penalty.matrix.dim() == (m, m) => penalty.matrix.clone(),
+                Some(op) if op.dim() == m => op.as_dense(),
+                _ => return Err(PValueUnavailable::FitCurvatureUnavailable),
+            };
+            if matrix.iter().all(|v| *v == 0.0) || matrix.iter().any(|v| !v.is_finite()) {
+                return Err(PValueUnavailable::FitCurvatureUnavailable);
+            }
+            Ok(matrix)
+        })
+        .collect()
 }
 
 /// The reason a smooth of this shape has no valid significance reference, if
 /// any.
-pub fn smooth_pvalue_unavailable(shape: &ShapeSpec) -> Option<SmoothPValueUnavailable> {
+pub fn smooth_pvalue_unavailable(shape: &ShapeSpec) -> Option<PValueUnavailable> {
     // Any held shape (an atom, a conjunction, or a per-margin tensor request)
     // restricts the coefficients to a cone, so the unconstrained reference
     // distribution does not apply.
     if shape.is_none() {
         None
     } else {
-        Some(SmoothPValueUnavailable::ShapeConstrained)
+        Some(PValueUnavailable::ShapeConstrained)
     }
 }
 

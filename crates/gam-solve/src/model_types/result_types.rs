@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::model_types::{Dispersion, EstimationError};
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::utils::stack_offsets;
-use gam_terms::inference::smooth_score_test::WorkingResidual;
+use gam_terms::inference::smooth_score_test::WorkingModel;
 use gam_problem::{
     FitStationarityEvidence, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
     LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization, MixtureLinkSpec,
@@ -171,7 +171,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -285,7 +284,6 @@ mod per_term_edf_tests {
                 coefficient_influence: Some(influence),
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -363,7 +361,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -569,7 +566,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -2893,26 +2889,12 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
-    /// The variance-component score test of every random-effect term, computed
-    /// once on the training fit's own IRLS row state
-    /// (`gam_terms::inference::random_effect_test`). The summary's
-    /// random-effect rows read their p-value (or its typed absence) from here,
-    /// so the CLI, Rust and persisted-model surfaces report the same number.
-    /// Empty on a model with no such term and on a payload written before the
-    /// test existed; a summary treats a term missing from it as not recorded.
-    /// Ridged linear terms are recorded in `linear_term_tests`, never here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub random_effect_tests:
-        Vec<gam_terms::inference::random_effect_test::RandomEffectTestRecord>,
-    /// The same variance-component score test for every linear term carrying
-    /// the null-recovery ridge (`TermCollectionDesign::ridged_linear_ranges`),
-    /// computed on the same row state (#3573). The summary's ridged linear
-    /// rows read their statistic and p-value from here instead of from the
-    /// Wald ratio of the shrunk coefficient. Empty when no linear term is
-    /// ridged; a summary treats a ridged term missing from it as not recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linear_term_tests:
-        Vec<gam_terms::inference::random_effect_test::RandomEffectTestRecord>,
+    /// The working linear model a standard fit's score tests read
+    /// (`gam_terms::inference::smooth_score_test`), in the frame of `beta`: a
+    /// saved fit keeps no rows to rebuild it from. `None` for a family that
+    /// records none, whose tests read its stationarity instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_model: Option<WorkingModel>,
 }
 
 /// A certified outer point (gam#3002): `theta`, the outer coordinates in the order
@@ -3073,8 +3055,7 @@ impl std::fmt::Debug for FitArtifacts {
                     .as_ref()
                     .map(|seed| (seed.theta.len(), seed.beta.len())),
             )
-            .field("random_effect_tests", &self.random_effect_tests)
-            .field("linear_term_tests", &self.linear_term_tests)
+            .field("working_model", &self.working_model)
             .finish()
     }
 }
@@ -3418,13 +3399,6 @@ pub struct FitInference {
     /// does not form this Hessian.
     #[serde(default)]
     pub identified_subspace: Option<IdentifiedCoefficientSubspace>,
-    /// The working residual `‖z − Xβ̂‖²_W` over the `n⁺` rows that carry
-    /// curvature, in the metric of [`Self::weighted_gram`]. The smooth score
-    /// test's estimated scale reads the full model's unpenalized residual off
-    /// it (gam#3832). `None` where the fit publishes no working model in that
-    /// metric.
-    #[serde(default)]
-    pub working_residual: Option<WorkingResidual>,
 }
 
 /// The wire form [`FitInference`] deserializes through.
@@ -3471,8 +3445,6 @@ struct FitInferenceWire {
     weighted_gram: Option<Array2<f64>>,
     #[serde(default)]
     identified_subspace: Option<IdentifiedCoefficientSubspace>,
-    #[serde(default)]
-    working_residual: Option<WorkingResidual>,
 }
 
 impl From<FitInferenceWire> for FitInference {
@@ -3502,7 +3474,6 @@ impl From<FitInferenceWire> for FitInference {
             coefficient_influence: wire.coefficient_influence,
             weighted_gram: wire.weighted_gram,
             identified_subspace: wire.identified_subspace,
-            working_residual: wire.working_residual,
         }
     }
 }
@@ -4205,7 +4176,6 @@ mod assembly_inner_status_gate_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -5085,11 +5055,11 @@ mod assembly_inner_status_gate_tests {
         let beta = fit.beta_from_gauge_shift().unwrap();
         gam_terms::inference::smooth_score_test::smooth_score_test(
             gam_terms::inference::smooth_score_test::SmoothScoreTestInput {
-                beta: beta.view(),
+                working_moment: hessian.dot(&*beta).view(),
                 penalized_hessian: &hessian,
                 weighted_gram: &gram,
                 coeff_range: 0..2,
-                structural_penalties: &[Array2::eye(2)],
+                prior: gam_terms::inference::smooth_score_test::EffectPrior::Independent,
                 random_effects: &[],
                 scale: gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
                     covariance_scale: 1.0,

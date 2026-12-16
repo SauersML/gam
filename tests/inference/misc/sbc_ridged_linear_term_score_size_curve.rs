@@ -26,7 +26,6 @@ use gam::{
 };
 use gam_math::probability::student_t_two_sided_probability;
 use gam_solve::estimate::{ParametricTest, SummaryBlockOffset, parametric_term_summary_rows};
-use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
 use ndarray::{Array1, Array2, Axis};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -217,22 +216,10 @@ fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
                 .expect("x2 coefficient range");
             let (t_reference, nu) = partial_t(&x, &y, range.start);
             let p_reference = student_t_two_sided_probability(t_reference, nu);
-            let record = fitted
-                .fit
-                .artifacts
-                .linear_term_tests
-                .iter()
-                .find(|record| record.term == LINEAR_TERM)
-                .expect("recorded score test");
-            let RandomEffectTestOutcome::Tested(test) = &record.outcome else {
-                panic!("rep {rep}: the score test was not computed: {:?}", record.outcome);
-            };
             eprintln!(
                 "#3573 rep {rep} slope {slope}: score t {statistic:.10} vs partial t \
-                 {t_reference:.10} (ν {nu} vs {:?}); p {p_value:.10e} vs {p_reference:.10e}",
-                test.residual_df
+                 {t_reference:.10} (ν {nu}); p {p_value:.10e} vs {p_reference:.10e}"
             );
-            assert_eq!(test.residual_df, Some(nu), "rep {rep}: residual df");
             // Both sides are backward-stable orthogonal projections of the same
             // columns; the design's spline block is conditioned well inside
             // 1e6, so the two agree to κ·ε ≈ 1e-10 relative. 1e-8 leaves two
@@ -244,9 +231,8 @@ fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
                  {t_reference} (relative {relative:.3e})"
             );
             // A relative error δ in t moves the two-sided t tail by at most
-            // (1 + t²)·δ relatively; the tail evaluation adds its own bound.
-            let tail_tolerance =
-                test.p_value_relative_error + (1.0 + t_reference * t_reference) * 1e-8;
+            // (1 + t²)·δ relatively.
+            let tail_tolerance = (1.0 + t_reference * t_reference) * 1e-8;
             assert!(
                 (p_value - p_reference).abs() <= tail_tolerance * p_reference,
                 "rep {rep} slope {slope}: p-value {p_value:e} is not the partial F p-value \

@@ -1332,11 +1332,6 @@ fn deterministic_gaussian_standard_fit(
         // `Z'X'WX Z` is the penalized Hessian itself.
         weighted_gram: Some(penalized_hessian.clone()),
         identified_subspace: None,
-        // Exact fit ⇒ no working residual on any row that carries weight.
-        working_residual: Some(gam_terms::inference::smooth_score_test::WorkingResidual {
-            weighted_norm: 0.0,
-            rows: weights.iter().filter(|&&w| w > 0.0).count(),
-        }),
     };
     let geometry = Some(gam_solve::estimate::FitGeometry {
         coefficient_gauge,
@@ -3103,15 +3098,6 @@ fn attach_basis_adequacy(
             unidentified_scalar_terms,
         };
     };
-    // The random-effect test needs only the design and the converged fit, so
-    // it runs whether or not the covariate frame is available.
-    let variance_component_tests =
-        crate::fit_orchestration::drivers::variance_component_test_records(
-            &standard.design,
-            &standard.fit,
-        );
-    standard.fit.artifacts.random_effect_tests = variance_component_tests.random_effect;
-    standard.fit.artifacts.linear_term_tests = variance_component_tests.linear_term;
     if let Some(inputs) = covariate_frame {
         standard.basis_adequacy = crate::fit_orchestration::drivers::basis_adequacy_report(
             inputs.frame.view(),

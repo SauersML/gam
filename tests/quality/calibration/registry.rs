@@ -575,6 +575,7 @@ fn multinomial_smooth_significance_probe() -> MultinomialSmoothSignificance {
             statistic: 1.0,
             ref_df: 3.0,
             p_value: 0.5,
+            signed_root: None,
         }),
     }
 }

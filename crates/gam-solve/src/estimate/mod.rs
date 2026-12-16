@@ -125,7 +125,7 @@ pub use smoothing_curvature::{CovarianceCurvatureAbsence, laplace_covariance_cur
 pub use summary::{
     ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus,
     ParametricPValueUnavailable, ParametricTermSummary, ParametricTest,
-    SmoothPValueUnavailable, SmoothTermSummary,
+    PValueUnavailable, SmoothTermSummary,
 };
 
 #[cfg(test)]
@@ -150,8 +150,6 @@ mod link_ext_hessian_2665_tests;
 mod many_smoothing_parameter_correction_tests;
 #[cfg(test)]
 mod ridge_continuity_tests;
-#[cfg(test)]
-mod score_test_working_residual_3832_tests;
 #[cfg(test)]
 mod smoothing_correction_refusal_1561_tests;
 #[cfg(test)]

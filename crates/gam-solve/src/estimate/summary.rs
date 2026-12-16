@@ -17,7 +17,7 @@ pub struct ParametricTermSummary {
     pub test: ParametricTest,
     /// Why `pvalue` is absent for a ridged linear term. `None` whenever
     /// `pvalue` is present, and for every Wald-tested row.
-    pub pvalue_unavailable: Option<ParametricPValueUnavailable>,
+    pub pvalue_unavailable: Option<PValueUnavailable>,
 }
 
 /// The test behind a parametric row's statistic and p-value.
@@ -36,37 +36,6 @@ impl ParametricTest {
         match self {
             Self::Wald => "wald",
             Self::VarianceComponentScore => "variance_component_score",
-        }
-    }
-}
-
-/// Why a ridged linear term reports no p-value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParametricPValueUnavailable {
-    /// The variance-component score test could not be computed, with the
-    /// test's own reason.
-    VarianceComponent(gam_terms::inference::random_effect_test::RandomEffectTestUnavailable),
-    /// The fit carries no score-test record for this ridged term: a model
-    /// saved before the test existed, or a fit route that does not compute it.
-    VarianceComponentTestNotRecorded,
-}
-
-impl ParametricPValueUnavailable {
-    /// Serialized label carried into the model payload and the Python surface.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::VarianceComponent(reason) => reason.label(),
-            Self::VarianceComponentTestNotRecorded => "linear_term_test_not_recorded",
-        }
-    }
-
-    /// One-line explanation printed beside the summary table.
-    pub fn explanation(self) -> &'static str {
-        match self {
-            Self::VarianceComponent(reason) => reason.explanation(),
-            Self::VarianceComponentTestNotRecorded => {
-                "the fit carries no variance-component score test for this ridged linear term"
-            }
         }
     }
 }
@@ -94,16 +63,16 @@ pub struct SmoothTermSummary {
     pub lambdas: Vec<f64>,
     /// Why `pvalue` is absent, when the term or the fit leaves no valid
     /// reference law. `None` whenever `pvalue` is present.
-    pub pvalue_unavailable: Option<SmoothPValueUnavailable>,
+    pub pvalue_unavailable: Option<PValueUnavailable>,
 }
 
-/// Why a smooth term reports no significance p-value.
+/// Why a term reports no significance p-value.
 ///
 /// A reason, not a status: each variant names the property of the term, or the
 /// missing piece of the fit, that leaves no valid reference distribution, so an
 /// absent p-value is never confusable with a term that was never tested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmoothPValueUnavailable {
+pub enum PValueUnavailable {
     /// The term is shape-constrained (`shape=` monotone, convex, concave).
     ///
     /// Its coefficients live in a cone `δ ≥ 0`, and the null `f ≡ 0` is the
@@ -148,21 +117,14 @@ pub enum SmoothPValueUnavailable {
     /// positive semidefinite at a penalized mode; the score then has no
     /// covariance to refer it to.
     IndefiniteCurvature,
-    /// The scale is estimated, but the fit records no working residual, or the
+    /// The scale is estimated, but the fit records no working model, or the
     /// full model fit unpenalized leaves no residual (`n⁺ ≤ rank(X'WX)`) for
     /// the denominator `D′/ν` of the reference law (gam#3832).
     ResidualDfUnavailable,
-    /// A random-effect term whose variance-component score test
-    /// (`gam_terms::inference::random_effect_test`) could not be computed, with
-    /// the test's own reason.
-    RandomEffect(gam_terms::inference::random_effect_test::RandomEffectTestUnavailable),
-    /// A random-effect term the fit carries no test record for: a model saved
-    /// before the test existed, or a fit route that does not compute it.
-    RandomEffectTestNotRecorded,
 }
 
 impl From<gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal>
-    for SmoothPValueUnavailable
+    for PValueUnavailable
 {
     /// The score test's own refusal, named on the summary surface. One mapping
     /// for every caller of the kernel, so the scalar and multinomial tables
@@ -179,7 +141,7 @@ impl From<gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal>
     }
 }
 
-impl SmoothPValueUnavailable {
+impl PValueUnavailable {
     /// Serialized label carried into the model payload and the Python surface.
     pub fn label(self) -> &'static str {
         match self {
@@ -190,8 +152,6 @@ impl SmoothPValueUnavailable {
             Self::NotIdentified => "not_identified",
             Self::IndefiniteCurvature => "indefinite_curvature",
             Self::ResidualDfUnavailable => "residual_df_unavailable",
-            Self::RandomEffect(reason) => reason.label(),
-            Self::RandomEffectTestNotRecorded => "random_effect_test_not_recorded",
         }
     }
 
@@ -227,11 +187,7 @@ impl SmoothPValueUnavailable {
             Self::ResidualDfUnavailable => {
                 "residual df unavailable: the scale is estimated but the full model fit \
                  unpenalized leaves no residual to estimate it from (or the fit recorded no \
-                 working residual); no p-value is reported"
-            }
-            Self::RandomEffect(reason) => reason.explanation(),
-            Self::RandomEffectTestNotRecorded => {
-                "the fit carries no variance-component test for this random effect"
+                 working model); no p-value is reported"
             }
         }
     }
@@ -554,12 +510,12 @@ mod pvalue_unavailable_tests {
         ] {
             assert_eq!(
                 smooth_pvalue_unavailable(&shape),
-                Some(SmoothPValueUnavailable::ShapeConstrained),
+                Some(PValueUnavailable::ShapeConstrained),
                 "{shape:?}"
             );
         }
         assert_eq!(
-            SmoothPValueUnavailable::ShapeConstrained.label(),
+            PValueUnavailable::ShapeConstrained.label(),
             "shape_constrained"
         );
     }

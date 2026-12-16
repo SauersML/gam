@@ -530,6 +530,11 @@ fn insert_coefficient_into_saved_fit(
     if let Some(cov) = fit.covariance_conditional.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;
     }
+    // The new level has no rows, so the working model holds nothing on it.
+    if let Some(working) = fit.artifacts.working_model.as_mut() {
+        working.moment = insert_array1(&working.moment, index, 0.0);
+        working.gradient = insert_array1(&working.gradient, index, 0.0);
+    }
     if let Some(cov) = fit.covariance_corrected.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;
     }
@@ -721,8 +726,7 @@ mod unseen_level_prior_scale_tests {
                 binomial_trial_counts: false,
                 coefficient_mode_selection:
                     gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                random_effect_tests: Vec::new(),
-                linear_term_tests: Vec::new(),
+                working_model: None,
             },
             inner_cycles: 0,
         })

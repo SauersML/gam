@@ -2803,7 +2803,7 @@ impl TermCollectionDesign {
     /// `linear_ranges` — rather than re-derived from the spec. A ridged slope
     /// is a variance component with its null on the boundary, so its
     /// significance is the variance-component score test
-    /// (`inference::random_effect_test`), never a Wald ratio of the shrunk
+    /// (`inference::smooth_score_test`), never a Wald ratio of the shrunk
     /// estimate.
     pub fn ridged_linear_ranges(&self) -> Vec<(String, Range<usize>)> {
         self.penaltyinfo

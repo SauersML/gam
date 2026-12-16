@@ -4,11 +4,9 @@
 //! A `group(g)` block is a ridge-penalized one-hot block whose variance
 //! component `σ²_b` is ZERO under the null of no group effect — on the
 //! boundary of its parameter space, where a Wald or likelihood-ratio statistic
-//! referred to `χ²` is not calibrated. The summary row used to carry no
-//! p-value at all. It now carries the Lin (1997) / Wood (2013) score test of
-//! `σ²_b = 0` scored against its exact finite-sample null law (a weighted sum
-//! of `χ²₁`, ratioed against the residual `χ²` when the scale is estimated);
-//! `gam_terms::inference::random_effect_test` derives it.
+//! referred to `χ²` is not calibrated. The summary row carries the
+//! variance-component test of its score against its exact finite-sample null law
+//! (`gam_terms::inference::smooth_score_test`).
 //!
 //! Audit: `y ~ s(x1) + group(g)` with a real `s(x1)`, `L = 20` UNBALANCED
 //! levels (level shares proportional to the squares of a uniform draw, every
