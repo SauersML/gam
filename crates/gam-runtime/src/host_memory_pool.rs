@@ -1221,7 +1221,7 @@ mod tests {
         assert_eq!(at(&mut ledger, waiter, 20 << 30), Settlement::Waiting);
         assert_eq!(at(&mut ledger, small, BIG / 1024), GRANTED);
 
-        let mut optional = |ledger: &mut LedgerFile, who, target| {
+        let optional = |ledger: &mut LedgerFile, who, target| {
             settle(ledger, who, "test", target, None, &mut everyone_alive)
         };
         let before = ledger.holders.clone();
