@@ -112,11 +112,13 @@ def read_archive_population(listing: str) -> ArchivePopulation:
 def _summary_counts(path: Path) -> tuple[int, int]:
     """`(tests run, tests skipped)` from the log's single terminal summary."""
     matches: list[tuple[int, int]] = []
-    for raw in path.read_text(errors="replace").splitlines():
-        match = _SUMMARY.match(_ANSI.sub("", raw))
-        if match:
-            skipped = _SKIPPED.search(match.group("tail"))
-            matches.append((_count(match.group(1)), _count(skipped.group(1)) if skipped else 0))
+    # Line by line: a shard log can exceed a gigabyte.
+    with path.open(errors="replace") as log:
+        for raw in log:
+            match = _SUMMARY.match(_ANSI.sub("", raw))
+            if match:
+                skipped = _SKIPPED.search(match.group("tail"))
+                matches.append((_count(match.group(1)), _count(skipped.group(1)) if skipped else 0))
     if len(matches) != 1:
         raise CoverageError(
             f"{path.name} contains {len(matches)} terminal nextest summaries; expected exactly 1"
