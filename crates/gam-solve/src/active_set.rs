@@ -2462,52 +2462,19 @@ impl<'a> ConstraintSetOps<'a> {
 /// serial path spent the remainder of a 300-second command inside one metric
 /// projection.
 ///
-/// This routine performs one full value scan (already required by the primal
-/// gate), orders candidates by their geometric violation, and streams their
-/// unit normals in coefficient-sized chunks. Modified Gram--Schmidt extends
-/// the current active normal basis until no coefficient-space direction
-/// remains or the rank reaches `p`. At most `p` dense rows are retained and no
-/// `m × p` matrix is materialized.
+/// This routine takes the violated rows of the caller's scan, worst first, and
+/// streams their unit normals in coefficient-sized chunks. Modified
+/// Gram--Schmidt extends the current active normal basis until no
+/// coefficient-space direction remains or the rank reaches `p`. At most `p`
+/// dense rows are retained and no `m × p` matrix is materialized.
 fn independent_violated_operator_rows(
     ops: &ConstraintSetOps<'_>,
-    values: &Array1<f64>,
     active: &[usize],
-    is_active: &[bool],
-    banned: &[bool],
+    violated: &[ViolatedConstraintRow],
     max_new: usize,
 ) -> Result<Vec<usize>, EstimationError> {
     let p = ops.set.ncols();
     if max_new == 0 {
-        return Ok(Vec::new());
-    }
-    if values.len() != ops.nrows() || is_active.len() != ops.nrows() || banned.len() != ops.nrows()
-    {
-        crate::bail_invalid_estim!(
-            "operator batch-separation dimension mismatch: values={}, active_mask={}, \
-             banned_mask={}, constraints={}",
-            values.len(),
-            is_active.len(),
-            banned.len(),
-            ops.nrows(),
-        );
-    }
-
-    let mut candidates = Vec::<(usize, f64)>::new();
-    for row in 0..ops.nrows() {
-        if is_active[row] || banned[row] || ops.norms[row] <= 0.0 {
-            continue;
-        }
-        let violation = (-ops.scaled_slack(values, row)).max(0.0);
-        if violation > ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-            candidates.push((row, violation));
-        }
-    }
-    candidates.sort_unstable_by(|(left_row, left_violation), (right_row, right_violation)| {
-        right_violation
-            .total_cmp(left_violation)
-            .then_with(|| left_row.cmp(right_row))
-    });
-    if candidates.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -2524,8 +2491,8 @@ fn independent_violated_operator_rows(
 
     let chunk_size = p.max(32);
     let mut selected = Vec::with_capacity(max_new.min(p.saturating_sub(basis.len())));
-    for chunk in candidates.chunks(chunk_size) {
-        let chunk_ids = chunk.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+    for chunk in violated.chunks(chunk_size) {
+        let chunk_ids = chunk.iter().map(|entry| entry.row).collect::<Vec<_>>();
         let gathered = ops.gather_unit_rows(&chunk_ids)?;
         for (position, &row) in chunk_ids.iter().enumerate() {
             if basis.admit(gathered.a.row(position)) {
@@ -2862,6 +2829,14 @@ pub fn project_point_onto_constraint_set_in_metric(
     solve_quadratic_with_constraint_set(&hessian, &rhs, point, set, warm_active_set)
 }
 
+/// Re-derive the face's minimizer in the original metric, releasing rows whose
+/// multiplier comes out negative.
+///
+/// The dual walk hands over nonnegative multipliers, so a negative one is the
+/// difference between two roundings of the same number. Where the released row
+/// is then violated and comes back, the same rounding would release it again
+/// without end: a row in `released` is therefore kept, and the caller's
+/// certificate judges its multiplier at the gradient's scale.
 fn refine_operator_metric_face(
     hessian: &Array2<f64>,
     rhs: &Array1<f64>,
@@ -2869,6 +2844,7 @@ fn refine_operator_metric_face(
     ops: &ConstraintSetOps<'_>,
     active: &mut Vec<usize>,
     is_active: &mut [bool],
+    released: &mut [bool],
     transitions: &mut usize,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     loop {
@@ -2895,8 +2871,8 @@ fn refine_operator_metric_face(
         let leaving_position = refined_multipliers
             .iter()
             .enumerate()
-            .filter(|(_, value)| {
-                !value.is_finite() || **value < -ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL
+            .filter(|(position, value)| {
+                **value < -ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL && !released[active[*position]]
             })
             .min_by_key(|(position, _)| active[*position])
             .map(|(position, _)| position);
@@ -2905,6 +2881,7 @@ fn refine_operator_metric_face(
         };
         let leaving_row = active.remove(leaving_position);
         is_active[leaving_row] = false;
+        released[leaving_row] = true;
         *transitions += 1;
     }
 }
@@ -2978,6 +2955,7 @@ struct ViolatedConstraintRow {
 /// mistaken for an all-row certificate (#979).
 struct OperatorViolationScan {
     worst: ViolatedConstraintRow,
+    /// Worst first, ties by row id.
     inactive: Vec<ViolatedConstraintRow>,
 }
 
@@ -3025,6 +3003,12 @@ fn scan_operator_violations(
             inactive.push(ViolatedConstraintRow { row, violation });
         }
     }
+    inactive.sort_unstable_by(|left, right| {
+        right
+            .violation
+            .total_cmp(&left.violation)
+            .then_with(|| left.row.cmp(&right.row))
+    });
     Ok(OperatorViolationScan {
         worst: ViolatedConstraintRow {
             row: worst_row,
@@ -3228,6 +3212,7 @@ fn solve_operator_metric_projection_dual_active_set(
     let mut beta = unconstrained.clone();
     let mut active = Vec::<usize>::new();
     let mut is_active = vec![false; m];
+    let mut released = vec![false; m];
     // Whitened active normals `L⁻¹n_i`, index-parallel to `active`.
     let mut whitened_active = Vec::<Array1<f64>>::new();
     let mut multipliers = Vec::<f64>::new();
@@ -3270,10 +3255,7 @@ fn solve_operator_metric_projection_dual_active_set(
                          {max_refills} separator scans with {} rows still violated \
                          (worst {:.3e})",
                         scan.inactive.len(),
-                        scan.inactive
-                            .iter()
-                            .map(|entry| entry.violation)
-                            .fold(0.0_f64, f64::max),
+                        scan.inactive[0].violation,
                     )));
                 }
                 // Prefer a batch of mutually independent separators: each is
@@ -3281,25 +3263,15 @@ fn solve_operator_metric_projection_dual_active_set(
                 // a whole face. When the face already spans every violated normal
                 // the batch is empty and plain most-violated order is queued —
                 // those rows are dependent, and the dual drop rule makes room.
-                let no_bans = vec![false; m];
                 let batch = independent_violated_operator_rows(
                     ops,
-                    &values,
                     &active,
-                    &is_active,
-                    &no_bans,
+                    &scan.inactive,
                     p.saturating_sub(active.len()),
                 )?;
                 if batch.is_empty() {
-                    let mut ordered = scan.inactive;
-                    ordered.sort_unstable_by(|left, right| {
-                        right
-                            .violation
-                            .total_cmp(&left.violation)
-                            .then_with(|| left.row.cmp(&right.row))
-                    });
                     queue.extend(
-                        ordered
+                        scan.inactive
                             .iter()
                             .take(p.saturating_add(8))
                             .map(|entry| entry.row),
@@ -3481,6 +3453,7 @@ fn solve_operator_metric_projection_dual_active_set(
             ops,
             &mut active,
             &mut is_active,
+            &mut released,
             &mut transitions,
         )?;
         if transitions > max_transitions {
@@ -4175,9 +4148,9 @@ mod tests {
         for &row in &active {
             is_active[row] = true;
         }
-        let selected =
-            independent_violated_operator_rows(&ops, &values, &active, &is_active, &[false; 8], 2)
-                .expect("batch separation");
+        let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
+        let selected = independent_violated_operator_rows(&ops, &active, &scan.inactive, 2)
+            .expect("batch separation");
         assert_eq!(
             selected,
             vec![7],
@@ -5428,6 +5401,48 @@ mod tests {
         );
     }
 
+    /// A row violated by `δ` at the free minimizer has the multiplier
+    /// `δ / nᵀH⁻¹n`. With curvatures from `1e-3` to `1e9` that is below the
+    /// rounding of the gradient, about `1e-7`, so its recomputed sign is noise.
+    /// Releasing the row on that sign puts it back in violation, and the solve
+    /// used to alternate between the two faces until its work limit refused it.
+    #[test]
+    fn a_weakly_active_row_on_a_stiff_quadratic_does_not_cycle() {
+        let normal = Array1::<f64>::from_elem(3, 3.0_f64.sqrt().recip());
+        let target = array![1.0, -0.5, 0.7];
+        for step in 0..40 {
+            let (sin, cos) = (0.1 + 0.07 * f64::from(step)).sin_cos();
+            let turn = array![[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]]
+                .dot(&array![[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]);
+            let scaled = &turn * &array![1.0e9, 1.0, 1.0e-3];
+            let hessian = scaled.dot(&turn.t());
+            let hessian = 0.5 * (&hessian + &hessian.t());
+            let rhs = hessian.dot(&target);
+            for violation in [1.0e-6, 1.0e-5, 1.0e-4] {
+                let bound = normal.dot(&target) + violation;
+                let constraints = LinearInequalityConstraints {
+                    a: normal.clone().insert_axis(ndarray::Axis(0)),
+                    b: array![bound],
+                };
+                let (beta, _) = solve_quadratic_with_linear_constraints(
+                    &hessian,
+                    &rhs,
+                    &target,
+                    &constraints,
+                    None,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("step {step}, violation {violation:e}: {error}")
+                });
+                assert!(
+                    normal.dot(&beta) >= bound - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
+                    "step {step}, violation {violation:e}: row left at {:e} below its bound",
+                    bound - normal.dot(&beta)
+                );
+            }
+        }
+    }
+
     // ==== gam#2306: operator (ConstraintSet) solver vs dense oracle ====
 
     /// Small Khatri-Rao cone whose dense materialization is exact: Ψ is
@@ -6030,16 +6045,10 @@ mod tests {
         for &row in &warm {
             is_active[row] = true;
         }
-        let banned = vec![false; rows];
-        let selected = independent_violated_operator_rows(
-            &ops,
-            &values,
-            &warm,
-            &is_active,
-            &banned,
-            p - warm.len(),
-        )
-        .expect("batch separation");
+        let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
+        let selected =
+            independent_violated_operator_rows(&ops, &warm, &scan.inactive, p - warm.len())
+                .expect("batch separation");
         assert_eq!(
             selected.len(),
             p - warm.len(),
