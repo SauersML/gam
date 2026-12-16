@@ -359,7 +359,7 @@ fn only_certified_runs_compete_and_none_certified_is_a_refusal_2359() {
         published.final_value()
     );
 
-    let refused = problem
+    let mut refused = problem
         .run_certified_multistart(&levels, "none certified", 0, 1, |index, _, _| {
             (
                 Err(EstimationError::RemlOptimizationFailed(format!(
@@ -397,6 +397,75 @@ fn only_certified_runs_compete_and_none_certified_is_a_refusal_2359() {
         seeds.len(),
         "every seed's verdict is named by its variant: {message}"
     );
+}
+
+/// A certified run is not published when another start ended below it without a
+/// certificate. The neutral seed certifies on the rail at `V ≈ 1`; the stiff seed's run
+/// reaches the well at `V ≈ 0`, and here it ends there uncertified, as a search does
+/// when its last gradient misses the bound. Publishing the rail would publish a point
+/// the same fit measured to be worse. A run that ended uncertified inside the dominance
+/// band of the certified value, or above it, takes nothing away.
+#[test]
+fn a_certified_run_that_another_start_ended_below_is_refused() {
+    let (problem, levels) = problem_with_starts(0.0, &[4.0]);
+    let search = |shift: Option<f64>| {
+        problem
+            .run_certified_multistart(&levels, "dominated", 0, 1, |index, seed_problem, _| {
+                let seed_problem = match shift {
+                    None => seed_problem,
+                    Some(_) => seed_problem.with_initial_rho(array![0.0]),
+                };
+                let (outcome, _) =
+                    run_fixture_seed(&seed_problem, 1.0, 6.0, std::time::Duration::ZERO);
+                if index == 0 {
+                    return (outcome, ());
+                }
+                let reached = outcome.expect("the fixture's searches certify");
+                let refusal = EstimationError::RemlDidNotConverge {
+                    context: "dominated".to_string(),
+                    reason: "planted: the gradient missed its bound".to_string(),
+                    iterations: reached.iterations(),
+                    final_value: reached.final_value() + shift.unwrap_or(0.0),
+                    projected_grad_norm: Some(1.0e-3),
+                    stationarity_standard: StationarityStandard::NoComparison,
+                    rho_checkpoint: reached.rho().to_vec(),
+                };
+                (Err(refusal), ())
+            })
+            .expect("multistart runs")
+    };
+
+    let mut outcome = search(None);
+    assert_eq!(outcome.winner, None, "the rail is not published over the well");
+    let refusal = outcome.refusal("dominated");
+    let EstimationError::DominatedCertifiedPlateau {
+        plateau_value,
+        incumbent_rho,
+        incumbent_value,
+        gap,
+        band,
+        terminal_refusal,
+        ..
+    } = &refusal
+    else {
+        panic!("the refusal names both points: {refusal}");
+    };
+    assert!(
+        *plateau_value > 0.99 && *incumbent_value < 1.0e-3 && (incumbent_rho[0] - 6.0).abs() < 0.1,
+        "the rail and the well: {refusal}"
+    );
+    assert!(gap > band && *gap == plateau_value - incumbent_value, "{refusal}");
+    assert!(
+        matches!(**terminal_refusal, EstimationError::RemlDidNotConverge { .. })
+            && refusal.to_string().contains("seed 1's of 2"),
+        "the lower run's own refusal comes along: {refusal}"
+    );
+
+    // Both starts now end on the rail: a value the criterion cannot tell apart from the
+    // certified one, or a higher one, does not stop the certified run.
+    for shift in [-1.0e-9, 1.0] {
+        assert_eq!(search(Some(shift)).winner, Some(0), "shift {shift:e}");
+    }
 }
 
 /// The availability the admission tests read before launch.
@@ -897,27 +966,29 @@ fn finishing_orders(seeds: usize) -> Vec<Vec<usize>> {
 
 /// #3238: dropping a finished run's payload is safe, and in seed order it is
 /// complete. Over every outcome of four seeds (not certified, or certified at 0,
-/// at a value tying 1 within its rounding envelope, at 1, or at 2) and every order
-/// the runs can finish in, the payload a multistart publishes (the winner's, or
+/// at a value tying 1 within its rounding envelope, at 1, 1.5 or 2), at a criterion
+/// resolution of 0 and at one where 1.5 ties with 1 and with 2, and every order the
+/// runs can finish in, the payload a multistart publishes (the winner's, or
 /// the first seed's when none certifies) is publishable in every intermediate
 /// state; and when the runs finish in seed order, at most one finished payload is
 /// ever held.
 #[test]
 fn only_a_payload_that_cannot_be_published_is_dropped_3238() {
     let tie = 1.0 + outer_value_agreement_bound(1.0, 1.0) / 2.0;
-    let values = [None, Some(0.0), Some(1.0), Some(tie), Some(2.0)];
+    let values = [None, Some(0.0), Some(1.0), Some(tie), Some(1.5), Some(2.0)];
     assert!(
-        !displaces(1.0, tie) && !displaces(tie, 1.0) && displaces(1.0, 0.0),
+        !displaces(1.0, tie, 0.0) && !displaces(tie, 1.0, 0.0) && displaces(1.0, 0.0, 0.0),
         "fixture precondition: 1 and {tie} tie, 0 displaces 1"
     );
     let orders = finishing_orders(4);
-    for outcome in every_state(4, &values) {
-        let published = keep_best(outcome.iter().copied()).unwrap_or(0);
+    let states = every_state(4, &values);
+    for (outcome, resolution) in states.iter().flat_map(|state| [(state, 0.0), (state, 0.6)]) {
+        let published = keep_best(outcome.iter().copied(), resolution).unwrap_or(0);
         for order in &orders {
             let mut state: Vec<Option<Option<f64>>> = vec![None; outcome.len()];
             for &finished in order {
                 state[finished] = Some(outcome[finished]);
-                let publishable = publishable_payloads(&state);
+                let publishable = publishable_payloads(&state, resolution);
                 assert!(
                     publishable[published],
                     "outcomes {outcome:?} finishing in order {order:?}: the published seed \
@@ -1073,7 +1144,7 @@ fn a_multistart_without_an_observation_count_releases_no_seed_3325() {
 /// Whether a seed guarded by a quorum whose floor is `floor` (`None`: no quorum
 /// yet) is admitted to its next evaluation after evaluating `script` in order.
 fn admitted_after(floor: Option<f64>, script: Vec<OuterEval>) -> bool {
-    let quorum = Arc::new(SeedQuorum::new(1.0e-3));
+    let quorum = Arc::new(SeedQuorum::new(8, 1.0e-3));
     if let Some(floor) = floor {
         quorum.floor.store(floor.to_bits(), Ordering::Release);
     }
@@ -1161,19 +1232,98 @@ fn a_seed_is_released_only_when_its_own_evidence_stays_above_the_quorum_3325() {
 #[test]
 fn a_quorum_needs_one_optimum_not_one_value_3325() {
     let member = |value: f64, rho: f64, hessian: Option<f64>| QuorumMember {
-        index: 0,
         value,
         rho: array![rho],
         hessian: hessian.map(|h| array![[h]]),
     };
     let tau = 1.0 / 400.0;
     let optimum = member(3.0, 2.0, Some(1.0));
-    let tolerance = same_optimum(&optimum, &member(3.0 + 1.0e-4, 2.05, Some(1.0)), tau)
-        .expect("a nearby certificate of the same well confirms it");
-    assert!((tolerance - tau).abs() < 1.0e-6, "tolerance {tolerance} is max(τ − b, b)");
-    assert_eq!(same_optimum(&optimum, &member(3.0, 4.0, Some(1.0)), tau), None);
-    assert_eq!(same_optimum(&optimum, &member(3.01, 2.0, Some(1.0)), tau), None);
-    assert_eq!(same_optimum(&optimum, &member(3.0, 2.0, None), tau), None);
+    assert!(
+        same_optimum(&optimum, &member(3.0 + 1.0e-4, 2.05, Some(1.0)), tau),
+        "a nearby certificate of the same well confirms it"
+    );
+    assert!(!same_optimum(&optimum, &member(3.0, 4.0, Some(1.0)), tau));
+    assert!(!same_optimum(&optimum, &member(3.01, 2.0, Some(1.0)), tau));
+    assert!(!same_optimum(&optimum, &member(3.0, 2.0, None), tau));
+}
+
+/// The quorum, its floor and the winner are the same in every order four runs can
+/// finish in, though the order decides which later seeds the quorum still releases.
+/// The runs end uncertified, in one well at values within the band of each other, or
+/// in a lower or a higher well.
+#[test]
+fn the_quorum_and_the_winner_are_the_same_in_every_finishing_order() {
+    let tau = 1.0e-3;
+    let runs = [None, Some(1.0), Some(1.0008), Some(0.9992), Some(0.5), Some(2.0)];
+    let member = |value: f64| QuorumMember {
+        value,
+        rho: array![value.round()],
+        hessian: Some(array![[1.0]]),
+    };
+    let orders = finishing_orders(4);
+    let mut released_runs = 0;
+    for outcome in every_state(4, &runs) {
+        let all: Vec<_> = outcome.iter().map(|run| Some(run.map(member))).collect();
+        let expected = first_quorum(&all, tau);
+        let winner = keep_best(outcome.iter().copied(), tau);
+        for order in &orders {
+            let mut state: Vec<Option<Option<QuorumMember>>> = (0..4).map(|_| None).collect();
+            let mut formed = None;
+            for &seed in order {
+                state[seed] = Some(outcome[seed].map(member));
+                formed = first_quorum(&state, tau);
+                if formed.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(formed, expected, "outcomes {outcome:?} finishing in order {order:?}");
+            let Some((_, _, value)) = formed else {
+                continue;
+            };
+            let floor = value - dominance_band(value, value, tau);
+            let kept = outcome.iter().zip(&state).map(|(run, finished)| {
+                let released = finished.is_none() && run.is_some_and(|value| value >= floor);
+                released_runs += usize::from(released);
+                run.filter(|_| !released)
+            });
+            assert_eq!(
+                keep_best(kept, tau),
+                winner,
+                "outcomes {outcome:?} finishing in order {order:?}"
+            );
+        }
+    }
+    assert!(released_runs > 0, "fixture precondition: some quorum releases a certified run");
+}
+
+/// The first start wins the same optimum whether it finishes first or last: two later
+/// starts that agree do not release it.
+#[test]
+fn a_slow_first_start_is_not_released_by_two_later_ones() {
+    let problem = convex_well_problem(0.0, Some(200));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("a pool");
+    let published = [false, true].map(|first_is_slow| {
+        let later_finished = AtomicUsize::new(0);
+        let outcome = pool
+            .install(|| {
+                problem.run_certified_multistart(&[1.0, 5.0], "slow", 0, 1, |index, seed, _| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while first_is_slow && index == 0 && later_finished.load(Ordering::SeqCst) < 2 {
+                        assert!(std::time::Instant::now() < deadline, "the later starts hang");
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    let (run, _) = run_convex_well_seed(&seed, false);
+                    later_finished.fetch_add(usize::from(index > 0), Ordering::SeqCst);
+                    (run, ())
+                })
+            })
+            .expect("multistart runs");
+        assert_eq!(outcome.lanes, 3, "fixture precondition: one lane per start");
+        assert_eq!(outcome.winner, Some(0), "first start slow: {first_is_slow}");
+        let run = outcome.outcomes[0].as_ref().expect("the winner certified");
+        (run.rho()[0].to_bits(), run.final_value().to_bits())
+    });
+    assert_eq!(published[0], published[1]);
 }
 
 /// Under `parallel::install` every lane is a pool task, so a worker waiting at a

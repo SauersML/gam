@@ -11,23 +11,23 @@
 //! of the pool the caller runs on (the process worker pool, or a caller's own
 //! pool), with no more lanes than that pool has workers. A search starts only once
 //! the memory governor grants its predicted working set (SPEC 10); a lane refused
-//! while a search is live retires, and the next search to finish respawns it. Only certified runs compete:
-//! the lowest certified value wins, values within the criterion's rounding
-//! envelope of each other tie, and a tie goes to the lower seed index, so among a
-//! FIXED set of certified runs the winner depends neither on which run finished
-//! first nor on how many ran at once.
+//! while a search is live retires, and the next search to finish respawns it. Only certified runs are published:
+//! the lowest certified value wins, values within the dominance band
+//! ([`outer_dominance_band`]) of each other tie, and a tie goes to the lower seed
+//! index, so the winner depends neither on which run finished first nor on how many
+//! ran at once. When a run that did not certify ended below that
+//! value by more than the dominance band, the certified optimum is not the lowest
+//! point the starts found, and the fit is refused instead ([`DominatedWinner`]).
 //!
 //! Once a second certified run confirms the optimum keep-best would publish, a
 //! seed still searching whose own local model no longer forecasts a value below
 //! it is released at its next evaluation ([`SeedQuorum`], #3325), so one slow seed
-//! no longer gates the fit after the others agree. A released seed never
-//! certifies, so the SET of certified runs — and with it the published run — is
-//! timing-dependent whenever a route declares an observation count. What the
-//! release test establishes is a property of the seed's own quadratic model over
-//! the feasible box, not of the objective, so a released seed is one the
-//! optimizer's own model says has nothing left to find, not one proved unable to
-//! find it. Determinism of the winner is therefore guaranteed only on a route
-//! with no observation count, where nothing is released.
+//! no longer gates the fit after the others agree. When that happens depends on
+//! timing, what is published does not: the quorum is the first one in seed order,
+//! and a seed it releases would have tied with the winner and lost.
+//! The one exception is a seed whose model is wrong, that says there is nothing
+//! lower and would still have certified lower by more than the band. If it gets
+//! there before its release it wins, because a better optimum is never discarded.
 //!
 //! A finished run's payload (for a custom family, its terminal inner mode and
 //! every O(n) buffer that carries) is kept only while it can still be the one
@@ -44,7 +44,9 @@ pub struct MultistartOutcome<R> {
     /// Every seed's outcome, in seed order.
     pub outcomes: Vec<Result<CertifiedOuterResult, EstimationError>>,
     pub winner: Option<usize>,
-    /// The caller's payload from the winner's run or, when no seed certified,
+    /// Why the lowest certified run is not the winner, when it is not.
+    dominated: Option<DominatedWinner>,
+    /// The caller's payload from the lowest certified run or, when no seed certified,
     /// from the first seed's run. No other payload outlives the multistart: each
     /// was dropped as soon as the finished outcomes showed it could not be this
     /// one (#3238).
@@ -55,16 +57,104 @@ pub struct MultistartOutcome<R> {
     pub most_live: usize,
 }
 
+/// A lowest certified run that another start's uncertified run beats.
+///
+/// A certificate says a point is a local minimum. An uncertified search that ended
+/// lower by more than [`outer_dominance_band`] measured a better point of the same
+/// criterion, so the certified run sits in a worse basin: on a flat corner where every
+/// smoothing parameter is large, for one. The single search declines its optimum by the
+/// same band (#2596).
+struct DominatedWinner {
+    /// Where the lowest certified run sits, and its value.
+    rho: Vec<f64>,
+    value: f64,
+    /// The uncertified run that ended lowest.
+    lower: usize,
+    gap: f64,
+    band: f64,
+}
+
+impl DominatedWinner {
+    fn of(
+        outcomes: &[Result<CertifiedOuterResult, EstimationError>],
+        lowest: usize,
+        config: &OuterConfig,
+    ) -> Option<Self> {
+        let certified = outcomes[lowest].as_ref().ok()?;
+        let value = certified.final_value();
+        let (lower, checkpoint) = outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, outcome)| {
+                let (_, checkpoint, _) = refused_checkpoint(outcome.as_ref().err()?)?;
+                Some((index, checkpoint))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let gap = value - checkpoint;
+        let band = outer_dominance_band(config, value, checkpoint);
+        (gap > band).then(|| Self {
+            rho: certified.rho().to_vec(),
+            value,
+            lower,
+            gap,
+            band,
+        })
+    }
+}
+
+/// The best point an uncertified search ended on, with its value and projected gradient
+/// norm, or `None` when it ended on no finite value.
+fn refused_checkpoint(error: &EstimationError) -> Option<(Vec<f64>, f64, Option<f64>)> {
+    match error {
+        EstimationError::RemlDidNotConverge {
+            rho_checkpoint: rho,
+            final_value: value,
+            projected_grad_norm: gradient,
+            ..
+        }
+        | EstimationError::DominatedCertifiedPlateau {
+            incumbent_rho: rho,
+            incumbent_value: value,
+            incumbent_projected_grad_norm: gradient,
+            ..
+        } => value.is_finite().then(|| (rho.clone(), *value, *gradient)),
+        _ => None,
+    }
+}
+
 impl<R> MultistartOutcome<R> {
-    /// The refusal when no seed certified: every seed's start, in seed order, with
-    /// its certificate verdict (the typed refusal it ended on, by variant name, and
-    /// its message), so no uncertified run is ever published in place of a
-    /// certified one.
-    pub fn refusal(&self, context: &str) -> EstimationError {
+    /// The refusal when there is no winner; it takes the outcomes. Either another start
+    /// ended below the lowest certified run ([`DominatedWinner`]), or no seed certified:
+    /// then it lists every seed's start, in seed order, with its certificate verdict (the
+    /// typed refusal it ended on, by variant name, and its message).
+    pub fn refusal(&mut self, context: &str) -> EstimationError {
+        let mut runs = std::mem::take(&mut self.outcomes);
+        if let Some(dominated) = self.dominated.take()
+            && let Err(error) = runs.swap_remove(dominated.lower)
+            && let Some((incumbent_rho, incumbent_value, gradient)) = refused_checkpoint(&error)
+        {
+            return EstimationError::DominatedCertifiedPlateau {
+                context: context.to_string(),
+                kind: DominanceRefusalKind::DominanceUnresolved,
+                plateau_rho: dominated.rho,
+                plateau_value: dominated.value,
+                incumbent_rho,
+                incumbent_value,
+                incumbent_projected_grad_norm: gradient,
+                gap: dominated.gap,
+                band: dominated.band,
+                continuation: format!(
+                    "was seed {}'s of {}, which did not certify",
+                    dominated.lower,
+                    self.seeds.len()
+                ),
+                terminal_refusal: Box::new(error),
+            };
+        }
         let outcomes: Vec<String> = self
             .seeds
             .iter()
-            .zip(&self.outcomes)
+            .zip(&runs)
             .enumerate()
             .map(|(index, (seed, outcome))| match outcome {
                 Ok(certified) => format!(
@@ -190,12 +280,15 @@ struct FinishedSeed<R> {
 /// set the admission charged: a custom family's `CustomOuterState`, whose terminal
 /// inner mode owns per-block linear predictors and working sets of n rows each.
 struct FinishedSeeds<R> {
+    /// The criterion's resolution ([`displaces`]).
+    resolution: f64,
     seeds: std::sync::Mutex<Vec<Option<FinishedSeed<R>>>>,
 }
 
 impl<R> FinishedSeeds<R> {
-    fn new(count: usize) -> Self {
+    fn new(count: usize, resolution: f64) -> Self {
         Self {
+            resolution,
             seeds: std::sync::Mutex::new((0..count).map(|_| None).collect()),
         }
     }
@@ -230,7 +323,8 @@ impl<R> FinishedSeeds<R> {
             .iter()
             .map(|seed| seed.as_ref().map(|seed| certified_value(&seed.ran)))
             .collect();
-        for (seed, publishable) in seeds.iter_mut().zip(publishable_payloads(&values)) {
+        let publishable = publishable_payloads(&values, self.resolution);
+        for (seed, publishable) in seeds.iter_mut().zip(publishable) {
             if !publishable
                 && let Some((payload, lane)) = seed.as_mut().and_then(|seed| seed.held.take())
             {
@@ -273,12 +367,13 @@ fn certified_value(ran: &SeedRun) -> Option<f64> {
 /// A run that did not certify never wins, and the first seed's payload is needed
 /// only until some seed certifies, since a winner then exists. The winner at the
 /// end is never ruled out: the full walk keeps it from its own step on.
-fn publishable_payloads(values: &[Option<Option<f64>>]) -> Vec<bool> {
+fn publishable_payloads(values: &[Option<Option<f64>>], resolution: f64) -> Vec<bool> {
     let finished_prefix = values.iter().take_while(|value| value.is_some()).count();
     let prefix_incumbent = keep_best(
         values[..finished_prefix]
             .iter()
             .map(|&value| value.flatten()),
+        resolution,
     );
     let any_certified = values.iter().any(|value| matches!(value, Some(Some(_))));
     values
@@ -289,9 +384,9 @@ fn publishable_payloads(values: &[Option<Option<f64>>]) -> Vec<bool> {
             Some(None) => index == 0 && !any_certified,
             Some(Some(own)) => {
                 let lost_its_step = index < finished_prefix && prefix_incumbent != Some(index);
-                let displaced_after = values[index + 1..]
-                    .iter()
-                    .any(|later| matches!(later, Some(Some(later)) if displaces(*own, *later)));
+                let displaced_after = values[index + 1..].iter().flatten().flatten().any(
+                    |later| displaces(*own, *later, resolution),
+                );
                 !lost_its_step && !displaced_after
             }
         })
@@ -304,10 +399,16 @@ fn publishable_payloads(values: &[Option<Option<f64>>]) -> Vec<bool> {
 /// Keep-best publishes the run with the lowest certified value. Once a second
 /// certified run reaches the very optimum the current keep-best run certified,
 /// that optimum is confirmed, and a seed still searching can change what is
-/// published only by certifying below it by more than the certificate's own
-/// tolerance. A seed whose every evaluation so far, and whose local model's
-/// minimum, stay above that floor is released: its next evaluation is refused, so
-/// its search ends within one evaluation instead of gating the fit's wall time.
+/// published only by certifying below it by more than the dominance band. A seed
+/// whose every evaluation so far, and whose local model's minimum, stay above that
+/// floor is released: its next evaluation is refused, so its search ends within one
+/// evaluation instead of gating the fit's wall time.
+///
+/// The quorum is judged over the finished seeds with no unfinished seed before
+/// them, one after another in seed order, and the first one found stays. So it is
+/// the same quorum with the same floor whatever order the runs finish in, and it
+/// can only release seeds after its own. A released seed that ran on instead would
+/// certify at or above the floor, where it does not displace the winner.
 ///
 /// "The same optimum" is judged at the certificate's tolerance
 /// `max(τ − b, b)` ([`DecrementTolerance`]), with `τ = 1/(2n)` the statistical
@@ -322,43 +423,43 @@ fn publishable_payloads(values: &[Option<Option<f64>>]) -> Vec<bool> {
 /// never joins a quorum.
 ///
 /// A route that declares no observation count has no `τ`, and its multistart
-/// never releases a seed early; only there is the published run timing-independent.
-/// Elsewhere, which seeds are released depends on when the quorum forms, and a
-/// released seed never certifies, so the published run is the keep-best of a
-/// timing-dependent SET of certified runs. The release test bounds the seed's own
-/// quadratic model over the feasible box, which is not a bound on the objective
-/// there, so a seed released before it left its current basin could in principle
-/// have certified below the floor. This is a deliberate trade of that possibility
-/// for the wall time of a search the optimizer's own model says has nothing left,
-/// not a proof that the released seed was dominated.
+/// never releases a seed early.
+///
+/// The release test bounds the seed's own quadratic model over the feasible box,
+/// which is not a bound on the objective there, so a seed released before it left
+/// its current basin could in principle have certified below the floor. This is a
+/// deliberate trade of that possibility for the wall time of a search the
+/// optimizer's own model says has nothing left, not a proof that the released seed
+/// was dominated. It is also the one way timing can still show in the outcome: such a
+/// seed still counts if it gets below the floor before the quorum forms.
 ///
 /// [`DecrementTolerance`]: crate::rho_optimizer::decrement_bands::DecrementTolerance
 pub(super) struct SeedQuorum {
     /// `τ = 1/(2n)`.
     tau: f64,
-    /// The confirmed keep-best value less the tolerance, as `f64` bits; NaN until
-    /// a quorum forms.
+    /// The confirmed keep-best value less the dominance band, as `f64` bits; NaN
+    /// until a quorum forms, and never changed after.
     floor: std::sync::atomic::AtomicU64,
-    /// Every run certified so far, in seed order.
-    certified: std::sync::Mutex<Vec<QuorumMember>>,
-    /// Signalled under `certified` when the floor is first set.
+    /// Every finished run in seed order: `None` while a seed runs, `Some(None)` when
+    /// it did not certify.
+    finished: std::sync::Mutex<Vec<Option<Option<QuorumMember>>>>,
+    /// Signalled under `finished` when the floor is set.
     formed: std::sync::Condvar,
 }
 
 /// A certified run as the quorum judges it.
 struct QuorumMember {
-    index: usize,
     value: f64,
     rho: Array1<f64>,
     hessian: Option<Array2<f64>>,
 }
 
 impl SeedQuorum {
-    fn new(tau: f64) -> Self {
+    fn new(seeds: usize, tau: f64) -> Self {
         Self {
             tau,
             floor: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
-            certified: std::sync::Mutex::new(Vec::new()),
+            finished: std::sync::Mutex::new((0..seeds).map(|_| None).collect()),
             formed: std::sync::Condvar::new(),
         }
     }
@@ -369,75 +470,80 @@ impl SeedQuorum {
         (!floor.is_nan()).then_some(floor)
     }
 
-    /// File seed `index`'s certified run, and confirm the keep-best run's optimum
-    /// once another certified run reaches it.
-    fn record(&self, index: usize, certified: &CertifiedOuterResult, context: &str) {
-        let mut members = self
-            .certified
+    /// File seed `index`'s finished run, `None` when it did not certify, and set the
+    /// floor once the finished seeds in front hold a quorum.
+    fn finish(&self, index: usize, certified: Option<&CertifiedOuterResult>, context: &str) {
+        let mut finished = self
+            .finished
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let at = members.partition_point(|member| member.index < index);
-        members.insert(
-            at,
-            QuorumMember {
-                index,
-                value: certified.final_value(),
-                rho: certified.rho().clone(),
-                hessian: certified.final_hessian().cloned(),
-            },
-        );
-        let Some(best) = keep_best(members.iter().map(|member| Some(member.value))) else {
+        finished[index] = Some(certified.map(|certified| QuorumMember {
+            value: certified.final_value(),
+            rho: certified.rho().clone(),
+            hessian: certified.final_hessian().cloned(),
+        }));
+        if self.floor().is_some() {
             return;
-        };
-        let incumbent = &members[best];
-        let Some((confirming, tolerance)) = members.iter().enumerate().find_map(|(j, member)| {
-            (j != best)
-                .then(|| same_optimum(incumbent, member, self.tau))
-                .flatten()
-                .map(|tolerance| (member.index, tolerance))
-        }) else {
-            return;
-        };
-        let floor = incumbent.value - tolerance;
-        let previous = f64::from_bits(self.floor.swap(floor.to_bits(), Ordering::AcqRel));
-        self.formed.notify_all();
-        if previous.is_nan() || previous != floor {
-            log::debug!(
-                "[OUTER] {context}: multistart quorum: seeds {} and {confirming} certified one \
-                 optimum at value={:.9e} (tolerance {tolerance:.3e}); seeds still searching are \
-                 released unless their evidence reaches below {floor:.9e}",
-                incumbent.index,
-                incumbent.value,
-            );
         }
+        let Some((best, confirming, value)) = first_quorum(&finished, self.tau) else {
+            return;
+        };
+        let floor = value - dominance_band(value, value, self.tau);
+        self.floor.store(floor.to_bits(), Ordering::Release);
+        self.formed.notify_all();
+        log::debug!(
+            "[OUTER] {context}: multistart quorum: seeds {best} and {confirming} certified one \
+             optimum at value={value:.9e}; seeds still searching are released unless their \
+             evidence reaches below {floor:.9e}"
+        );
     }
 }
 
-/// The certificate's tolerance when `a` and `b` certified one optimum, else `None`
+/// The first quorum among the finished seeds with no unfinished seed before them:
+/// the keep-best seed up to some seed, another that certified the same optimum, and
+/// the keep-best value.
+fn first_quorum(
+    finished: &[Option<Option<QuorumMember>>],
+    tau: f64,
+) -> Option<(usize, usize, f64)> {
+    let mut members: Vec<(usize, &QuorumMember)> = Vec::new();
+    for (index, member) in finished.iter().map_while(Option::as_ref).enumerate() {
+        let Some(member) = member else {
+            continue;
+        };
+        members.push((index, member));
+        let best = keep_best(members.iter().map(|(_, member)| Some(member.value)), tau)?;
+        let (winner, incumbent) = members[best];
+        let confirming = members.iter().find(|(other, member)| {
+            *other != winner && same_optimum(incumbent, member, tau)
+        });
+        if let Some(&(confirming, _)) = confirming {
+            return Some((winner, confirming, incumbent.value));
+        }
+    }
+    None
+}
+
+/// Whether `a` and `b` certified one optimum at the certificate's tolerance
 /// ([`SeedQuorum`]).
-fn same_optimum(a: &QuorumMember, b: &QuorumMember, tau: f64) -> Option<f64> {
+fn same_optimum(a: &QuorumMember, b: &QuorumMember, tau: f64) -> bool {
     let tolerance = crate::rho_optimizer::decrement_bands::DecrementTolerance {
         tau_stat: tau,
         band_f: outer_value_agreement_bound(a.value, b.value),
     }
     .value();
     if !((a.value - b.value).abs() <= tolerance) || a.rho.len() != b.rho.len() {
-        return None;
+        return false;
     }
     let delta = &b.rho - &a.rho;
-    if !delta.iter().all(|d| d.is_finite()) {
-        return None;
-    }
-    for hessian in [a.hessian.as_ref()?, b.hessian.as_ref()?] {
-        if hessian.dim() != (delta.len(), delta.len()) || !hessian.iter().all(|h| h.is_finite())
-        {
-            return None;
-        }
-        if !(0.5 * delta.dot(&hessian.dot(&delta)).abs() <= tolerance) {
-            return None;
-        }
-    }
-    Some(tolerance)
+    delta.iter().all(|d| d.is_finite())
+        && [&a.hessian, &b.hessian].into_iter().all(|hessian| {
+            hessian.as_ref().is_some_and(|hessian| {
+                hessian.dim() == (delta.len(), delta.len())
+                    && hessian.iter().all(|h| h.is_finite())
+                    && 0.5 * delta.dot(&hessian.dot(&delta)).abs() <= tolerance
+            })
+        })
 }
 
 /// One seed's membership in its multistart's [`SeedQuorum`], carried by the seed's
@@ -794,7 +900,7 @@ struct SeedLanes<'a, R, Run> {
     finished: FinishedSeeds<R>,
     next_seed: AtomicUsize,
     run_seed: &'a Run,
-    /// The quorum this multistart's certified runs file into, and whose floor
+    /// The quorum this multistart's finished runs file into, and whose floor
     /// releases a seed still searching ([`SeedQuorum`]); `None` when no quorum
     /// can form.
     quorum: Option<Arc<SeedQuorum>>,
@@ -841,8 +947,9 @@ where
                     })
                 }))
                 .map(|(outcome, payload)| (outcome, payload, seed_started.elapsed().as_secs_f64()));
-                if let (Some(quorum), Ok((Ok(certified), _, _))) = (&self.quorum, &outcome) {
-                    quorum.record(index, certified, self.context);
+                if let Some(quorum) = &self.quorum {
+                    let certified = outcome.as_ref().ok().and_then(|(run, _, _)| run.as_ref().ok());
+                    quorum.finish(index, certified, self.context);
                 }
                 self.finished.file(index, outcome, &budget)
             } else {
@@ -1058,13 +1165,15 @@ impl OuterProblem {
             + Sync,
     {
         let top_level = gam_runtime::parallel::at_top_level();
+        let config = problems.first().map(OuterProblem::config);
+        let resolution = config.as_ref().map_or(0.0, outer_criterion_resolution);
         // A quorum needs two certified runs, and a route that declares no
         // observation count has no resolution to judge one optimum at.
         let quorum = problems
             .first()
             .and_then(|problem| problem.problem_size.statistical_resolution())
             .filter(|_| seeds.len() > 1)
-            .map(|tau| Arc::new(SeedQuorum::new(tau)));
+            .map(|tau| Arc::new(SeedQuorum::new(seeds.len(), tau)));
         let lanes = SeedLanes {
             context,
             admission: LaneAdmission {
@@ -1078,7 +1187,7 @@ impl OuterProblem {
                 .into_iter()
                 .map(|problem| std::sync::Mutex::new(Some(problem)))
                 .collect(),
-            finished: FinishedSeeds::new(seeds.len()),
+            finished: FinishedSeeds::new(seeds.len(), resolution),
             next_seed: AtomicUsize::new(0),
             run_seed,
             quorum,
@@ -1142,9 +1251,13 @@ impl OuterProblem {
             outcomes.push(outcome);
             held.push(seed.held);
         }
-        let winner = multistart_winner(&outcomes);
+        let lowest = multistart_winner(&outcomes, resolution);
+        let dominated = lowest
+            .zip(config)
+            .and_then(|(lowest, config)| DominatedWinner::of(&outcomes, lowest, &config));
+        let winner = lowest.filter(|_| dominated.is_none());
         // Every other payload was dropped when the outcomes ruled it out.
-        let published = winner.unwrap_or(0);
+        let published = lowest.unwrap_or(0);
         let (payload, published_lane) = held.swap_remove(published).ok_or_else(|| {
             EstimationError::RemlOptimizationFailed(format!(
                 "{context}: multistart seed {published}'s payload was dropped before publication"
@@ -1152,6 +1265,12 @@ impl OuterProblem {
         })?;
         // From here the payload is the caller's, as a lone search's state is.
         published_lane.release_grant();
+        if let Some(DominatedWinner { value, lower, gap, band, .. }) = &dominated {
+            log::info!(
+                "[OUTER] {context}: the lowest certified value {value:.9e} is not published: \
+                 seed {lower} ended {gap:.6e} below it without a certificate (band {band:.3e})"
+            );
+        }
         match winner {
             Some(index) => log::debug!(
                 "[OUTER] {context}: multistart winner is seed {index} of {} (value={:.9e}) \
@@ -1164,7 +1283,7 @@ impl OuterProblem {
                 started.elapsed().as_secs_f64(),
             ),
             None => log::debug!(
-                "[OUTER] {context}: no multistart seed certified ({} runs, {:.3}s)",
+                "[OUTER] {context}: no multistart winner ({} runs, {:.3}s)",
                 outcomes.len(),
                 started.elapsed().as_secs_f64(),
             ),
@@ -1173,6 +1292,7 @@ impl OuterProblem {
             seeds,
             outcomes,
             winner,
+            dominated,
             payload,
             lanes: concurrency,
             most_live,
@@ -1180,28 +1300,33 @@ impl OuterProblem {
     }
 }
 
-/// Keep-best over the certified runs in seed order. A run that did not certify
-/// never competes.
+/// Keep-best over the certified runs in seed order. A run that did not certify never
+/// wins, but one that ended lower takes the win away ([`DominatedWinner`]).
 pub(crate) fn multistart_winner(
     outcomes: &[Result<CertifiedOuterResult, EstimationError>],
+    resolution: f64,
 ) -> Option<usize> {
     keep_best(
         outcomes
             .iter()
             .map(|outcome| outcome.as_ref().ok().map(CertifiedOuterResult::final_value)),
+        resolution,
     )
 }
 
 /// Keep-best over certified values in seed order (`None`: that run did not
 /// certify): the first certified value is the incumbent, and each later one
 /// replaces it when it [`displaces`] it.
-fn keep_best(values: impl IntoIterator<Item = Option<f64>>) -> Option<usize> {
+fn keep_best(
+    values: impl IntoIterator<Item = Option<f64>>,
+    resolution: f64,
+) -> Option<usize> {
     let mut winner: Option<(usize, f64)> = None;
     for (index, value) in values.into_iter().enumerate() {
         let Some(value) = value else {
             continue;
         };
-        if winner.is_none_or(|(_, incumbent)| displaces(incumbent, value)) {
+        if winner.is_none_or(|(_, incumbent)| displaces(incumbent, value, resolution)) {
             winner = Some((index, value));
         }
     }
@@ -1209,11 +1334,17 @@ fn keep_best(values: impl IntoIterator<Item = Option<f64>>) -> Option<usize> {
 }
 
 /// Whether a run certified at `value` displaces the incumbent certified at
-/// `incumbent`: only when it is lower by more than the rounding envelope of the
-/// two values (`outer_value_agreement_bound`), so a tie keeps the lower seed index.
-/// [`probe_face_for_a_lower_basin`] reads the same rule (#1561).
-fn displaces(incumbent: f64, value: f64) -> bool {
-    incumbent - value > outer_value_agreement_bound(incumbent, value)
+/// `incumbent`: only when it is lower by more than their dominance band at the
+/// criterion's `resolution` ([`outer_criterion_resolution`]), so a tie keeps the
+/// lower seed index. [`probe_face_for_a_lower_basin`] reads the same rule at the
+/// rounding envelope alone (#1561).
+fn displaces(incumbent: f64, value: f64, resolution: f64) -> bool {
+    incumbent - value > dominance_band(incumbent, value, resolution)
+}
+
+/// [`outer_dominance_band`] of two values at a criterion's `resolution`.
+fn dominance_band(a: f64, b: f64, resolution: f64) -> f64 {
+    resolution + outer_value_agreement_bound(a, b)
 }
 
 /// Whether an outer search ended at a certified optimum: converged, with a terminal
@@ -1268,7 +1399,7 @@ pub fn probe_face_for_a_lower_basin<S>(
     let (published, second_search) = match face_value {
         Ok(criterion) if criterion < certified_criterion => match search_from(state, face.clone()) {
             Ok(second) if certified_optimum(&second) => {
-                let published = displaces(first.final_value, second.final_value);
+                let published = displaces(first.final_value, second.final_value, 0.0);
                 let record = FaceSearch::Certified {
                     criterion: second.final_value,
                     rho: second.rho.to_vec(),
@@ -1323,7 +1454,7 @@ mod test_support {
         pub(crate) fn wait_floor(&self, timeout: std::time::Duration) -> Option<f64> {
             let deadline = std::time::Instant::now() + timeout;
             let mut members = self
-                .certified
+                .finished
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {

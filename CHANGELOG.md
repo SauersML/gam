@@ -6,6 +6,29 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **Left-truncated survival fits start their smoothing search where the criterion has a value**
+  (gam#4589). With delayed entry the marginal likelihood can have no value at the seed smoothing,
+  and the fit was then refused. The seed is now raised by one e-fold at a time until the criterion
+  evaluates. On 208 fits of generated left-truncated cohorts (200 to 1800 rows, Weibull and
+  log-normal), 61 fit before and 194 fit now. The 61 predict with the same error against the truth
+  as before, and the new ones have a median survival error between 0.019 and 0.024. Of the 14 still
+  refused, 8 end their search at a point that is not stationary.
+
+- **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
+  the penalized negative log-likelihood, which does not compare models with different smoothing.
+  `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+
+- **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
+  where survival is one. It used to read survival one all the way up to its first knot.
+
+- **The censoring curve behind the IPCW Brier score counts a tied death as already gone.** On
+  rounded times, survivors past the horizon got too small a weight.
+
+- **A Bernoulli marginal-slope fit no longer depends on timing.** Its smoothing search runs from
+  several starts at once and stops the rest when two agree. Which start won, and with it the last
+  digits of the fit, depended on which finished first. Now the first start in order wins among
+  those that agree.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
