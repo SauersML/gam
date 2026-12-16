@@ -105,7 +105,9 @@ fail-fast = false
 
 # Surface the captured stdout/stderr of failing (and timed-out) tests so the
 # forbidden runtime-error-signature grep in CI can classify the failure mode.
-failure-output = "immediate-final"
+# Once, as it happens: a second copy at the end keeps every failure's output in
+# memory for the whole run, and failing tests here have printed close to 1 GB.
+failure-output = "immediate"
 success-output = "never"
 
 # The #1082 acceptance population retains the original issue's 360-second
