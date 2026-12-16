@@ -6352,6 +6352,7 @@ pub(crate) fn run_outer(
         match certify_and_install(obj, &mut result) {
             Ok(certificate) => break certificate,
             Err(refusal) => {
+                super::refusal_probe::probe_refused_checkpoint(obj, config, context, &result);
                 let Some(reseed) = take_certify_reseed(&mut result) else {
                     return Err(dominated_plateau_refusal(
                         context,
