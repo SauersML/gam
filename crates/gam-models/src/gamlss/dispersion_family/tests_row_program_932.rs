@@ -625,17 +625,25 @@ fn corrupted(mut stacks: DispersionRowStacks) -> DispersionRowStacks {
     let bump = |stack: &mut [f64]| stack.iter_mut().for_each(|entry| *entry *= 1.0 + 1e-6);
     match &mut stacks {
         DispersionRowStacks::NegativeBinomial { ln_gamma_gap, theta_gap, mu_gap, .. } => {
-            [ln_gamma_gap, theta_gap, mu_gap].map(|stack| bump(stack));
+            for stack in [ln_gamma_gap, theta_gap, mu_gap] {
+                bump(stack);
+            }
         }
         DispersionRowStacks::Gamma { response_fit, shape_gap, .. } => {
-            [response_fit, shape_gap].map(|stack| bump(stack));
+            for stack in [response_fit, shape_gap] {
+                bump(stack);
+            }
         }
         DispersionRowStacks::Beta { mean, divergence, gaps: [precision, first, _], .. } => {
             bump(&mut mean[1..]);
-            [divergence, precision, first].map(|stack| bump(stack));
+            for stack in [divergence, precision, first] {
+                bump(stack);
+            }
         }
         DispersionRowStacks::TweediePositive { mean_term, response_term, log_series, .. } => {
-            [mean_term, response_term, log_series].map(|stack| bump(stack));
+            for stack in [mean_term, response_term, log_series] {
+                bump(stack);
+            }
         }
         DispersionRowStacks::TweedieZero { mean_term, .. } => bump(mean_term),
     }
