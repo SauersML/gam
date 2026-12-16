@@ -1,6 +1,5 @@
 use crate::cgroup_memory::detect_cgroup_memory;
 use crate::host_memory_pool::{HostLease, HostMemoryPool, warn_host_pool_unusable};
-pub use crate::host_memory_pool::{HostPoolHolder, HostPoolSnapshot};
 pub use crate::cgroup_memory::{
     CgroupMemoryAvailability, CgroupMemoryObservation, CgroupMemoryProbeFailure,
     CgroupMemoryProbeFailureKind,
@@ -583,16 +582,6 @@ impl MemoryGovernor {
                 pool.map(HostLease::new),
             )),
         }
-    }
-
-    /// Who holds the host-wide pool this governor draws on, for diagnostics;
-    /// `None` when the governor is process-local (a binding cgroup ceiling, or
-    /// a test governor) or the pool cannot be read.
-    pub fn host_pool_snapshot(&self) -> Option<HostPoolSnapshot> {
-        let host = self.ledger.host.as_ref()?;
-        host.snapshot()
-            .map_err(|error| log::warn!("host-wide gam memory pool unreadable: {error}"))
-            .ok()
     }
 
     /// A governor whose ledger admits `budget_bytes`, for exercising admission
@@ -2175,7 +2164,7 @@ mod host_pool_process_tests {
         let reference = MemoryGovernor::with_budget_bytes((8usize << 30) / 4 * 3);
         assert_eq!(governor.remaining_bytes(), reference.remaining_bytes());
         assert_eq!(governor.remaining_bytes(), (8usize << 30) / 4 * 3);
-        assert!(governor.host_pool_snapshot().is_none());
+        assert!(governor.ledger.host.is_none());
         // A limit at or above the host's total does not bind: the host does.
         let loose = crate::test_support::simulated_cgroup_memory_environment(
             HOST_TOTAL,

@@ -1462,12 +1462,6 @@ pub fn array2_to_matmut(array: &mut Array2<f64>) -> MatMut<'_, f64> {
     unsafe { MatMut::from_raw_parts_mut(array.as_mut_ptr(), rows, cols, s0, s1) }
 }
 
-/// Convert an ndarray matrix into row-major nested vectors for serialized
-/// payloads without exposing storage-layout assumptions to callers.
-pub fn array2_to_nested_vec(array: &Array2<f64>) -> Vec<Vec<f64>> {
-    array.rows().into_iter().map(|row| row.to_vec()).collect()
-}
-
 #[inline]
 pub fn array1_to_col_matmut(array: &mut Array1<f64>) -> MatMut<'_, f64> {
     let len = array.len();
@@ -3425,47 +3419,6 @@ pub trait FaerEigh {
 /// are divided back. A matrix whose squares stay normal is decomposed as given,
 /// bit for bit as before.
 pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
-    at_normal_scale(a, |matrix| self_adjoint_evd_as_given(matrix, side))
-}
-
-/// The eigenvalues of [`self_adjoint_evd`] without its eigenvectors, at
-/// [`evd_parallelism`] and under the same power-of-two rescaling. The
-/// tridiagonal reduction is partitioned at the same fixed degree, so the values
-/// are identical at every pool width.
-pub fn self_adjoint_eigenvalues(a: MatRef<'_, f64>, side: Side) -> Result<Diag<f64>, solvers::EvdError> {
-    at_normal_scale(a, |matrix| {
-        let n = matrix.nrows();
-        let par = evd_parallelism();
-        let lower = match side {
-            Side::Lower => matrix,
-            Side::Upper => matrix.transpose(),
-        };
-        let mut s = Diag::<f64>::zeros(n);
-        let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
-            n,
-            faer::linalg::evd::ComputeEigenvectors::No,
-            par,
-            Default::default(),
-        ));
-        faer::linalg::evd::self_adjoint_evd(
-            lower,
-            s.as_mut(),
-            None,
-            par,
-            MemStack::new(&mut mem),
-            Default::default(),
-        )?;
-        Ok((s, ()))
-    })
-    .map(|(s, ())| s)
-}
-
-/// Runs a self-adjoint `decompose` on `a`, or on `2^k·a` when `a`'s squares
-/// leave the normal range ([`self_adjoint_evd`]), dividing the eigenvalues back.
-fn at_normal_scale<T>(
-    a: MatRef<'_, f64>,
-    decompose: impl Fn(MatRef<'_, f64>) -> Result<(Diag<f64>, T), solvers::EvdError>,
-) -> Result<(Diag<f64>, T), solvers::EvdError> {
     let n = a.nrows();
     let max_abs = (0..n)
         .flat_map(|i| (0..a.ncols()).map(move |j| (i, j)))
@@ -3473,19 +3426,19 @@ fn at_normal_scale<T>(
     let square = max_abs * max_abs;
     let squares_stay_normal = square >= f64::MIN_POSITIVE && (square * n as f64).is_finite();
     if max_abs == 0.0 || !max_abs.is_finite() || squares_stay_normal {
-        return decompose(a);
+        return self_adjoint_evd_as_given(a, side);
     }
     // `2^k` itself overflows for `k > 1023`, which a subnormal matrix needs, so
     // the power is applied as two representable halves; each product is exact.
     let exponent = (-max_abs.log2().floor() - 1.0) as i32;
     let (lead, tail) = (2.0_f64.powi(exponent / 2), 2.0_f64.powi(exponent - exponent / 2));
     let scaled = Mat::<f64>::from_fn(n, a.ncols(), |i, j| a[(i, j)] * lead * tail);
-    let (mut s, payload) = decompose(scaled.as_ref())?;
+    let (mut s, vectors) = self_adjoint_evd_as_given(scaled.as_ref(), side)?;
     for k in 0..n {
         let value = s.as_ref().column_vector()[k];
         s.as_mut().column_vector_mut()[k] = value / lead / tail;
     }
-    Ok((s, payload))
+    Ok((s, vectors))
 }
 
 /// [`self_adjoint_evd`] of `a` at its own scale.
@@ -4003,14 +3956,6 @@ pub fn real_general_spectrum<S: Data<Elem = f64>>(
         i += if im[i] == 0.0 { 1 } else { 2 };
     }
     Ok(CertifiedGeneralSpectrum { re, im, backward_errors, bands, sources })
-}
-
-/// #2627 — the eigenvalues `(re, im)` of [`real_general_spectrum`], for callers
-/// that read the spectrum alone.
-pub fn real_general_eigenvalues<S: Data<Elem = f64>>(
-    matrix: &ArrayBase<S, Ix2>,
-) -> Result<(Array1<f64>, Array1<f64>), FaerLinalgError> {
-    real_general_spectrum(matrix).map(|spectrum| (spectrum.re, spectrum.im))
 }
 
 /// faer's real eigendecomposition with right eigenvectors, at [`evd_parallelism`].
@@ -6295,7 +6240,7 @@ mod general_eigenvalues_2627_tests {
     /// most `η_A·‖A‖_F`. `F` is the rounding of forming `QBQᵀ`, two products of
     /// `n`-term inner products, at most `γ_{2n+2}·‖A‖_F`.
     #[test]
-    fn real_general_eigenvalues_recovers_a_planted_rotation_spectrum_2627() {
+    fn real_general_spectrum_recovers_a_planted_rotation_spectrum_2627() {
         let n = 5;
         let (r1, t1, r2, t2, real) = (2.0_f64, 0.7_f64, 0.5_f64, 2.1_f64, -1.25_f64);
         let mut b = Array2::<f64>::zeros((n, n));
@@ -6315,7 +6260,7 @@ mod general_eigenvalues_2627_tests {
             }
         }
         let a = q.dot(&b).dot(&q.t());
-        let (re, im) = real_general_eigenvalues(&a).expect("certified spectrum");
+        let CertifiedGeneralSpectrum { re, im, .. } = real_general_spectrum(&a).expect("certified spectrum");
         let band = (general_eigen_reduction_band(n) + accumulation_growth(2 * n + 2)) * frobenius_norm(&a);
         let mut planted = vec![(r1 * t1.cos(), r1 * t1.sin()), (real, 0.0), (r2 * t2.cos(), r2 * t2.sin())];
         let mut i = 0;
@@ -6336,12 +6281,12 @@ mod general_eigenvalues_2627_tests {
     /// first. A real eigenvalue has `im == 0.0` exactly. At least one pair must
     /// appear across the sweep, or the contract was never exercised.
     #[test]
-    fn real_general_eigenvalues_orders_conjugate_pairs_positive_first_2627() {
+    fn real_general_spectrum_orders_conjugate_pairs_positive_first_2627() {
         let mut pairs = 0_usize;
         for &n in &[1_usize, 2, 3, 5, 17, 40] {
             for seed in 0..4_u64 {
                 let a = hashed_matrix(n, seed);
-                let (re, im) = real_general_eigenvalues(&a).expect("certified spectrum");
+                let CertifiedGeneralSpectrum { re, im, .. } = real_general_spectrum(&a).expect("certified spectrum");
                 assert_eq!((re.len(), im.len()), (n, n));
                 let mut i = 0;
                 while i < n {
@@ -6364,11 +6309,11 @@ mod general_eigenvalues_2627_tests {
     /// Non-finite input is refused before faer sees it, never as faer's
     /// `NoConvergence`, which would misname the cause.
     #[test]
-    fn real_general_eigenvalues_refuses_non_finite_input_before_faer_2627() {
+    fn real_general_spectrum_refuses_non_finite_input_before_faer_2627() {
         for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut a = hashed_matrix(4, 7);
             a[[2, 1]] = poison;
-            match real_general_eigenvalues(&a) {
+            match real_general_spectrum(&a) {
                 Err(FaerLinalgError::FactorizationFailed { context }) => {
                     assert!(context.contains("non-finite"), "refused for another reason: {context}")
                 }
@@ -6465,8 +6410,7 @@ mod general_eigenvalues_2627_tests {
 
     /// The measured backward errors a consumer reads beside the spectrum. Each is
     /// finite and within its slot's band, and a conjugate pair's two slots carry one
-    /// measurement, one band and one source. `real_general_eigenvalues` returns
-    /// exactly the spectrum's `(re, im)`. These well-separated hashed spectra are
+    /// measurement, one band and one source. These well-separated hashed spectra are
     /// certified by faer's eigenvector residuals alone, with no SVD.
     #[test]
     fn real_general_spectrum_reports_measured_backward_errors_within_its_band_2627() {
@@ -6493,9 +6437,6 @@ mod general_eigenvalues_2627_tests {
                 );
                 i += 2;
             }
-            let (re, im) = real_general_eigenvalues(&a).expect("certified spectrum");
-            assert_eq!(re, spectrum.re, "n={n}: the convenience returns other real parts");
-            assert_eq!(im, spectrum.im, "n={n}: the convenience returns other imaginary parts");
         }
     }
 
