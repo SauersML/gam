@@ -706,34 +706,9 @@ pub(super) fn append_deviation_function_penalty(
 // breaks the constrained QP active-set iteration once `W = p(1−p)` further
 // degrades the data Hessian.
 //
-// The principled fix is the standard GAM identifiability convention
-// (Wood, §5.4 / mgcv `gam.side`) generalised to multi-anchor unions:
-// reparameterise each later block so its column span at training rows is
-// orthogonal — in the W-metric — to the union of every earlier block's
-// column span. Stack the parametric anchors into `A` (n × d) and project
-// the candidate basis `C` (n × p_c) onto the W-orthogonal complement of
-// span(A): `C̃ = (I − P_A^{(W)}) C` with `P_A^{(W)} = A (AᵀWA)⁻¹ AᵀW`.
-// Keep the columns of `C̃ V` whose `C̃ᵀ W C̃` eigenvalues are above the
-// numerical noise floor; absorb the projection into a residual `M = R K_w V`
-// stored alongside the runtime so each evaluated row computes
-// `design_row = pure_span_row · V − n_row · M`. The joint design then has
-// full numerical column rank under the W inner product (the actual row
-// metric of the Hessian build at large scale), `σ_min(joint H + S) ≥
-// λ_min(S₊)` regardless of how β shifts the linear-predictor distribution,
-// and the soft "+∞" / divergence-detection / trust-region-collapse-as-KKT
-// scaffolding in the inner solver becomes vestigial rather than
-// load-bearing.
-//
-// Subtle but important: the *old* algorithm computed `T = null(AᵀC)` —
-// candidate directions whose Gram with the anchor is exactly zero.
-// `null(AᵀC) ≠ ∅` is NOT the same as `span(C) ⊆ span(A)`. Counterexample:
-// `A = [e₁]`, `C = [e₁ + e₂]`. Then `AᵀC = [1] ≠ 0` so `null(AᵀC) = ∅`
-// and the old algorithm declared "fully aliased", even though
-// `(I − P_A) C = [e₂]` carries a full independent direction. The
-// residualisation theorem is `span(C) ⊆ span(A) ⇔ (I − P_A) C = 0`, and
-// that is what this code actually tests.
-//
-// `install_compiled_flex_block_into_runtime` is a thin wrapper:
-//
-//   1. `build_bms_flex_block_context` — densifies anchors, stacks N_train,
-//      and assembles the `BernoulliDenseDesignOperator` + `BlockOrder` vectors
+// The fix is the standard GAM identifiability convention (Wood, §5.4 / mgcv
+// `gam.side`) for a union of anchors: with the anchors stacked into `A` and
+// `P_A^{(W)} = A (AᵀWA)⁻¹ AᵀW`, a later block `C` keeps the directions `V` whose
+// residual `(I − P_A^{(W)}) C V` stands above the numerical noise floor. The
+// test is on that residual: `null(AᵀC) = ∅` does not imply `span(C) ⊆ span(A)`
+// (`A = e₁`, `C = e₁ + e₂`). See `install_bms_flex_block_on_total_jacobian`.

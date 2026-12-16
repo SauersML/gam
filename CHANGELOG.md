@@ -305,9 +305,10 @@
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
   smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
-  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
-  very small detail beside them can be lost.
+  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
+  with a trend about 10,000 times the noise or more still does, because the search for its own
+  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
+  factor or random effect do count, so very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to
@@ -389,6 +390,19 @@
   of its smooth block. The curve therefore held the intercept and missed the last basis functions.
   A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
   fixed parts the model does not hold apart, the report says that it draws no curves.
+
+- **A survival marginal-slope model with a score warp or a link deviation predicts the function it
+  was fitted with.** Prediction subtracted a projection of the flexible block onto the other blocks
+  that the likelihood never used. Such models have to be fitted again.
+
+- **A survival marginal-slope fit that withholds its covariance still predicts.** Prediction refused
+  even the point, with an error that did not name the reason. The point now integrates the
+  covariance given the first stage, and an interval is refused with the fit's own reason. Fewer fits
+  withhold it: one whose score was calibrated on the covariates and whose latent law was compressed
+  from the calibrated score has its corrected covariance, and its intervals, again.
+
+- **A time wiggle beside a slope for each score is refused by name in a survival marginal-slope
+  model.** Its coefficients got no gradient there, so a fit could not have used them.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits

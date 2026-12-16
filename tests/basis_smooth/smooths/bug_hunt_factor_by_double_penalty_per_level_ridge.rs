@@ -135,7 +135,8 @@ fn factor_by_double_penalty_ridge_is_per_level_in_constrained_chart() {
                 PenaltySource::DoublePenaltyNullspace => ridges.push(&penalty.matrix),
                 // Irrelevant to the ridge-vs-primary pairing under test;
                 // enumerated (not `_`) so a new source must be classified here.
-                PenaltySource::OperatorMass
+                PenaltySource::MeasureJetScale { .. }
+                | PenaltySource::OperatorMass
                 | PenaltySource::OperatorTension
                 | PenaltySource::OperatorStiffness
                 | PenaltySource::OperatorThirdOrder
