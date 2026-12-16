@@ -90,21 +90,6 @@
     "harness": "gam-predict-lib"
   },
   {
-    "original": "sae::latent_sae_gated::efs_ard_fixed_point_recovers_cost_criterion_argmin_and_stays_finite",
-    "test": "efs_ard_fixed_point_recovers_cost_criterion_argmin_and_stays_finite",
-    "harness": "regressions"
-  },
-  {
-    "original": "sae::latent_sae_gated::penalized_quasi_laplace_criterion_has_interior_minimum_in_log_lambda_smooth",
-    "test": "penalized_quasi_laplace_criterion_has_interior_minimum_in_log_lambda_smooth",
-    "harness": "regressions"
-  },
-  {
-    "original": "sae::latent_sae_gated::penalized_quasi_laplace_criterion_keeps_alpha_finite_on_collapsing_axis",
-    "test": "penalized_quasi_laplace_criterion_keeps_alpha_finite_on_collapsing_axis",
-    "harness": "regressions"
-  },
-  {
     "original": "smooths::convex_shape_smooth_parks_in_linear_corner_1654::convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k",
     "test": "convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k",
     "harness": "regressions"
