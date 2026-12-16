@@ -81,7 +81,6 @@ jobs:
       - name: Setup Rust CI
         uses: ./.github/actions/setup-rust-ci
         with:
-          free-disk-space: 'true'
           cache-targets: 'false'
 
       - name: Purge unused runner payloads (archive headroom)
@@ -259,7 +258,7 @@ jobs:
             exit 0
           fi
           status=0
-          cargo nextest run \
+          .github/scripts/with_memory_limit.sh cargo nextest run \
             --archive-file nx.tar.zst \
             --workspace-remap . \
             --profile ci --config-file .config/nextest.toml \

@@ -97,16 +97,14 @@ pub fn init_parallelism() {
     });
 }
 
-use gam_models::fit_orchestration;
-
 /// Fit `formula` on `data`.
 pub fn fit_from_formula(
     formula: &str,
     data: &data::EncodedDataset,
     config: &FitConfig,
-) -> Result<FitResult, fit_orchestration::WorkflowError> {
+) -> Result<FitResult, WorkflowError> {
     init_parallelism();
-    fit_orchestration::fit_from_formula(formula, data, config)
+    gam_models::fit_orchestration::fit_from_formula(formula, data, config)
 }
 
 /// [`fit_from_formula`], with what the fit chose by itself.
@@ -114,15 +112,15 @@ pub fn fit_from_formula_with_notes(
     formula: &str,
     data: &data::EncodedDataset,
     config: &FitConfig,
-) -> Result<fit_orchestration::FormulaFitResult, fit_orchestration::WorkflowError> {
+) -> Result<FormulaFitResult, WorkflowError> {
     init_parallelism();
-    fit_orchestration::fit_from_formula_with_notes(formula, data, config)
+    gam_models::fit_orchestration::fit_from_formula_with_notes(formula, data, config)
 }
 
 /// Fit a request, for example one from [`materialize`].
-pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, fit_orchestration::WorkflowError> {
+pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
     init_parallelism();
-    fit_orchestration::fit_model(request)
+    gam_models::fit_orchestration::fit_model(request)
 }
 
 #[cfg(test)]
@@ -213,8 +211,9 @@ pub use families::gamlss;
 pub use families::transformation_normal;
 pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
-    FitRequest, FitResult, MaterializedModel, ResidualCascadeSignature, StandardFitRequest,
-    StandardFitResult, SurvivalLocationScaleFitResult, SurvivalTransformationFitResult,
-    fit_residual_cascade_from_formula, fit_spline_scan_from_formula, materialize,
-    residual_cascade_fast_path, residual_cascade_structural_signature, resolve_family,
+    FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
+    StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
+    SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
+    fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
+    residual_cascade_structural_signature, resolve_family,
 };
