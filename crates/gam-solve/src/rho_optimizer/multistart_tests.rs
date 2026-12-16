@@ -359,7 +359,7 @@ fn only_certified_runs_compete_and_none_certified_is_a_refusal_2359() {
         published.final_value()
     );
 
-    let refused = problem
+    let mut refused = problem
         .run_certified_multistart(&levels, "none certified", 0, 1, |index, _, _| {
             (
                 Err(EstimationError::RemlOptimizationFailed(format!(
@@ -397,6 +397,75 @@ fn only_certified_runs_compete_and_none_certified_is_a_refusal_2359() {
         seeds.len(),
         "every seed's verdict is named by its variant: {message}"
     );
+}
+
+/// A certified run is not published when another start ended below it without a
+/// certificate. The neutral seed certifies on the rail at `V ≈ 1`; the stiff seed's run
+/// reaches the well at `V ≈ 0`, and here it ends there uncertified, as a search does
+/// when its last gradient misses the bound. Publishing the rail would publish a point
+/// the same fit measured to be worse. A run that ended uncertified inside the dominance
+/// band of the certified value, or above it, takes nothing away.
+#[test]
+fn a_certified_run_that_another_start_ended_below_is_refused() {
+    let (problem, levels) = problem_with_starts(0.0, &[4.0]);
+    let search = |shift: Option<f64>| {
+        problem
+            .run_certified_multistart(&levels, "dominated", 0, 1, |index, seed_problem, _| {
+                let seed_problem = match shift {
+                    None => seed_problem,
+                    Some(_) => seed_problem.with_initial_rho(array![0.0]),
+                };
+                let (outcome, _) =
+                    run_fixture_seed(&seed_problem, 1.0, 6.0, std::time::Duration::ZERO);
+                if index == 0 {
+                    return (outcome, ());
+                }
+                let reached = outcome.expect("the fixture's searches certify");
+                let refusal = EstimationError::RemlDidNotConverge {
+                    context: "dominated".to_string(),
+                    reason: "planted: the gradient missed its bound".to_string(),
+                    iterations: reached.iterations(),
+                    final_value: reached.final_value() + shift.unwrap_or(0.0),
+                    projected_grad_norm: Some(1.0e-3),
+                    stationarity_standard: StationarityStandard::NoComparison,
+                    rho_checkpoint: reached.rho().to_vec(),
+                };
+                (Err(refusal), ())
+            })
+            .expect("multistart runs")
+    };
+
+    let mut outcome = search(None);
+    assert_eq!(outcome.winner, None, "the rail is not published over the well");
+    let refusal = outcome.refusal("dominated");
+    let EstimationError::DominatedCertifiedPlateau {
+        plateau_value,
+        incumbent_rho,
+        incumbent_value,
+        gap,
+        band,
+        terminal_refusal,
+        ..
+    } = &refusal
+    else {
+        panic!("the refusal names both points: {refusal}");
+    };
+    assert!(
+        *plateau_value > 0.99 && *incumbent_value < 1.0e-3 && (incumbent_rho[0] - 6.0).abs() < 0.1,
+        "the rail and the well: {refusal}"
+    );
+    assert!(gap > band && *gap == plateau_value - incumbent_value, "{refusal}");
+    assert!(
+        matches!(**terminal_refusal, EstimationError::RemlDidNotConverge { .. })
+            && refusal.to_string().contains("seed 1's of 2"),
+        "the lower run's own refusal comes along: {refusal}"
+    );
+
+    // Both starts now end on the rail: a value the criterion cannot tell apart from the
+    // certified one, or a higher one, does not stop the certified run.
+    for shift in [-1.0e-9, 1.0] {
+        assert_eq!(search(Some(shift)).winner, Some(0), "shift {shift:e}");
+    }
 }
 
 /// The availability the admission tests read before launch.
