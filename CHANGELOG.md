@@ -5,6 +5,8 @@
   and fit a `bounded()` coefficient without its bounds. With a flexible link the prior itself was
   ignored. Length scales are now searched as in every other fit. `bounded()`, a flexible link and a
   `curv()` that estimates its geometry are refused together with a prior.
+  **Breaking (Rust):** `FitConfig::coefficient_groups`, its types and the fits that took it are
+  removed. No formula, command or Python call could set it.
 
 - **The effects of an interaction share one ridge, and no level of a factor is a reference.** In
   `y ~ x*g` every level of `g` but the first had a slope with its own smoothing parameter, measured

@@ -124,99 +124,69 @@ fn resolved_wiggle_inverse_link(
 
 type StandardBaseFit = crate::fit_orchestration::drivers::FittedTermCollectionWithSpec;
 
-/// Run the base standard fit: the three-way latent / coefficient-group /
-/// spatial dispatch.
+/// Run the base standard fit, with or without latent coordinates.
 ///
 /// `realized_design` is the design already realized from `request.spec`,
-/// `request.data` and `options.resource_policy`, when a caller holds one. Only
-/// the spatial dispatch below can fit on it; the others realize their own.
+/// `request.data` and `options.resource_policy`, when a caller holds one. A fit
+/// with latent coordinates realizes its own.
 fn fit_standard_base(
     request: &StandardFitRequest<'_>,
-    realized_design: Option<TermCollectionDesign>,
+    mut realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
-    let family = &request.family;
-    let options = &request.options;
-    if request.wiggle.is_some() && !request.penalty_block_gamma_priors.is_empty() {
-        return Err(gam_solve::estimate::EstimationError::InvalidInput(
-            "precision_hyperpriors is not supported with a flexible link, whose joint fit does not \
-             read them"
-                .to_string(),
-        ));
-    }
-    if let Some(latent_coord) = request.latent_coord.as_ref() {
-        if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
-        {
-            return Err(gam_solve::estimate::EstimationError::InvalidInput(
-                "latent-coordinate standard fits do not support coefficient_groups or \
-                 penalty_block_gamma_priors in the same request"
-                    .to_string(),
-            ));
+    let mut options = request.options.clone();
+    if !request.penalty_block_gamma_priors.is_empty() {
+        let without_priors = if request.wiggle.is_some() {
+            Some("a flexible link")
+        } else {
+            request.latent_coord.as_ref().map(|_| "latent coordinates")
+        };
+        if let Some(part) = without_priors {
+            return Err(gam_solve::estimate::EstimationError::InvalidInput(format!(
+                "precision_hyperpriors is not supported with {part}, whose fit does not read them"
+            )));
         }
-        fit_term_collectionwith_latent_coord_optimization(
+        // The labels of the priors name the penalties of the design.
+        let design = match realized_design {
+            Some(design) => design,
+            None => gam_terms::smooth::build_term_collection_design_with_policy(
+                request.data.view(),
+                &request.spec,
+                &options.resource_policy,
+            )?,
+        };
+        options.rho_prior =
+            gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors(
+                &design,
+                &request.penalty_block_gamma_priors,
+            )?;
+        realized_design = Some(design);
+    }
+    let y = request.y.as_ref().clone();
+    let weights = request.weights.as_ref().clone();
+    let offset = request.offset.as_ref().clone();
+    let family = request.family.clone();
+    match &request.latent_coord {
+        Some(latent_coord) => fit_term_collectionwith_latent_coord_optimization(
             request.data.view(),
-            request.y.as_ref().clone(),
-            request.weights.as_ref().clone(),
-            request.offset.as_ref().clone(),
+            y,
+            weights,
+            offset,
             &request.spec,
             latent_coord,
-            family.clone(),
-            options,
-        )
-    } else if !request.coefficient_groups.is_empty() {
-        let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
+            family,
+            &options,
+        ),
+        None => fit_term_collectionwith_spatial_length_scale_optimization_on_design(
             request.data.view(),
-            request.y.view(),
-            request.weights.view(),
-            request.offset.view(),
+            y,
+            weights,
+            offset,
             &request.spec,
-            &request.coefficient_groups,
-            &request.penalty_block_gamma_priors,
-            family.clone(),
-            options,
-        )?;
-        let resolvedspec = crate::fit_orchestration::drivers::freeze_term_collection_from_design(
-            &request.spec,
-            &fitted.design,
-        )?;
-        Ok(
-            crate::fit_orchestration::drivers::FittedTermCollectionWithSpec {
-                fit: fitted.fit,
-                design: fitted.design,
-                resolvedspec,
-                kappa_timing: None,
-            },
-        )
-    } else {
-        let mut options = options.clone();
-        let mut realized_design = realized_design;
-        if !request.penalty_block_gamma_priors.is_empty() {
-            // The labels of the priors name the penalties of the design.
-            let design = match realized_design {
-                Some(design) => design,
-                None => gam_terms::smooth::build_term_collection_design_with_policy(
-                    request.data.view(),
-                    &request.spec,
-                    &options.resource_policy,
-                )?,
-            };
-            options.rho_prior =
-                gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors(
-                    &design,
-                    &request.penalty_block_gamma_priors,
-                )?;
-            realized_design = Some(design);
-        }
-        fit_term_collectionwith_spatial_length_scale_optimization_on_design(
-            request.data.view(),
-            request.y.as_ref().clone(),
-            request.weights.as_ref().clone(),
-            request.offset.as_ref().clone(),
-            &request.spec,
-            family.clone(),
+            family,
             &options,
             &request.kappa_options,
             realized_design,
-        )
+        ),
     }
 }
 
@@ -509,8 +479,7 @@ pub(crate) fn fit_standard_model_on_design(
     // spacing) and the response screen. Which one a model got depended on which
     // branch of the dispatch below it happened to take — the screen ran inside
     // `fit_term_collectionwith_spatial_length_scale_optimization`, so a
-    // collection carrying a latent coordinate or coefficient groups was resolved
-    // by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
+    // collection carrying a latent coordinate was resolved by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
     // cannot move a span, so that is not a tuning difference between branches;
     // it is a different model. One sentinel gets one resolver, and it runs where
     // every branch passes.

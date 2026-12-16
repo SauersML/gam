@@ -5059,31 +5059,6 @@ fn precision_hyperpriors_still_reach_the_survival_transformation_fit() {
     }
 }
 
-#[test]
-fn coefficient_groups_are_refused_on_survival_fits() {
-    let survival = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
-    let config = FitConfig {
-        coefficient_groups: vec![gam_terms::smooth::CoefficientGroupSpec {
-            name: "g".to_string(),
-            selectors: vec![gam_terms::smooth::CoefficientSelector::LinearTerm(
-                "bmi".to_string(),
-            )],
-            parent: None,
-            prior: None,
-        }],
-        ..FitConfig::default()
-    };
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &survival, &config)
-        .err()
-        .expect("coefficient groups the survival fit cannot use must be refused");
-    let message = err.to_string();
-    assert!(
-        matches!(err, WorkflowError::InvalidConfig { .. })
-            && message.contains("coefficient_groups is not supported for"),
-        "{message}"
-    );
-}
-
 /// A log-σ formula without an intercept has no column to carry the raw
 /// remap's `+ln(s)` shift. Dividing a raw response by its scale `s` is the
 /// same model with the log-σ offset lowered by `ln s`:

@@ -22,8 +22,6 @@ pub use crate::basis::{
 
 use gam_problem::penalty_matrix::kronecker_product;
 
-use penalty_priors::realize_coefficient_groups;
-
 use gam_problem::EstimationError;
 
 use gam_linalg::faer_ndarray::fast_ab;

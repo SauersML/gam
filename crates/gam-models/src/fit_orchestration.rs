@@ -58,14 +58,12 @@ use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
 
 use gam_terms::smooth::{
-    CoefficientGroupSpec, LinearTermSpec,
-    SpatialLengthScaleOptimizationOptions, StandardLatentCoordConfig, TermCollectionDesign,
+    LinearTermSpec, SpatialLengthScaleOptimizationOptions, StandardLatentCoordConfig, TermCollectionDesign,
     TermCollectionSpec,
 };
 
 use crate::fit_orchestration::drivers::{
     SpatialLengthScaleOptimizationTiming,
-    fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
     fit_term_collectionwith_latent_coord_optimization,
     fit_term_collectionwith_spatial_length_scale_optimization_on_design,
     freeze_term_collection_from_design,

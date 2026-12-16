@@ -3543,7 +3543,6 @@ fn fit_expectile_laws(
         options,
         kappa_options,
         wiggle,
-        coefficient_groups,
         penalty_block_gamma_priors,
         latent_coord,
     } = base_request;
@@ -3618,7 +3617,6 @@ fn fit_expectile_laws(
             options: options.clone(),
             kappa_options: kappa_options.clone(),
             wiggle: None,
-            coefficient_groups: coefficient_groups.clone(),
             penalty_block_gamma_priors: penalty_block_gamma_priors.clone(),
             latent_coord: None,
         };
@@ -4019,9 +4017,8 @@ fn publish_expectile_sandwich_covariance(
 /// Returns `Some` only when ALL of the following hold; everything else falls
 /// through to the dense path:
 /// - family is Gaussian + identity link;
-/// - no link wiggle, no latent coordinates, no coefficient groups, no penalty
-///   hyperpriors, no linear/box constraints, no Firth, no externally
-///   injected null-space dims;
+/// - no link wiggle, no latent coordinates, no penalty hyperpriors, no
+///   linear/box constraints, no Firth, no externally injected null-space dims;
 /// - the term collection is exactly one smooth term — no linear terms, no
 ///   random effects, no by-variables / factor interactions;
 /// - that smooth is a plain 1-D B-spline whose penalty order is compatible
@@ -4064,7 +4061,6 @@ pub fn spline_scan_fast_path(request: &StandardFitRequest<'_>) -> Option<SplineS
     }
     if request.wiggle.is_some()
         || request.latent_coord.is_some()
-        || !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
         return None;
@@ -4248,8 +4244,8 @@ pub struct ResidualCascadeSignature {
 /// `Some` only when ALL of the following hold:
 /// - family is Gaussian + identity link (the scattered low-d smooth the
 ///   cascade solves);
-/// - none of the exotic-link / constraint / Firth / coefficient-group /
-///   hyperprior machinery is engaged;
+/// - none of the exotic-link / constraint / Firth / hyperprior machinery is
+///   engaged;
 /// - the model is exactly one smooth term — no linear terms, no random
 ///   effects, no by-variables;
 /// - that smooth is a scattered radial spatial smooth (`Duchon` or `Matern`)
@@ -4270,7 +4266,6 @@ pub fn residual_cascade_structural_signature(
     }
     if request.wiggle.is_some()
         || request.latent_coord.is_some()
-        || !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
         return None;

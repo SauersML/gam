@@ -12,8 +12,7 @@
 //! equal the position the penalty actually occupies once the realized global
 //! layout is emitted — but only at one point each. This harness sweeps that
 //! invariant across a zoo through the fully-public production index-derivation
-//! path below. A second path, the custom-family coefficient-group realizer, was
-//! deleted in 48f48f9108 because only tests called it.
+//! path below.
 //!   * `gam::terms::basis::filter_penalty_candidates` — the atomic penalty
 //!      canonicalizer that partitions candidates into active identities and
 //!      dropped diagnostics; every retained `ActivePenalty::info.original_index`

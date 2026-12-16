@@ -127,7 +127,6 @@ fn fit_geo_matern(n: usize, num_centers: usize) -> Result<Array1<f64>, String> {
         options: fit_options(),
         kappa_options,
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
         latent_coord: None,
     }))

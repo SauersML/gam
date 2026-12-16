@@ -350,7 +350,6 @@ pub(crate) fn materialize_standard<'a>(
             options,
             kappa_options,
             wiggle,
-            coefficient_groups: config.coefficient_groups.clone(),
             penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
             latent_coord,
         }),

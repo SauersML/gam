@@ -251,7 +251,6 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
             rel_tol: 1e-5,
         },
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
         latent_coord: None,
     }))
@@ -367,7 +366,6 @@ fn aniso_matern_search_tightens_the_signal_axis_1376() {
             rel_tol: 1e-5,
         },
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
         latent_coord: None,
     }))

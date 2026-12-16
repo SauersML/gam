@@ -114,7 +114,6 @@ fn aniso_matern_recovers_signal_axis() {
         },
         kappa_options,
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
         latent_coord: None,
     }))

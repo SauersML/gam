@@ -1857,16 +1857,6 @@ impl TermCollectionDesign {
             .map(|bp| bp.to_penalty_matrix(p))
             .collect()
     }
-
-    /// Resolve coefficient groups against this design's global coefficient
-    /// layout and append their penalties after the existing term penalties.
-    pub fn realize_coefficient_groups(
-        &self,
-        groups: &[CoefficientGroupSpec],
-        base_prior: &gam_problem::RhoPrior,
-    ) -> Result<RealizedCoefficientGroups, BasisError> {
-        realize_coefficient_groups(self, groups, base_prior)
-    }
 }
 
 // `FittedTermCollection`, `SpatialLengthScaleOptimizationTiming`, and

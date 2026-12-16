@@ -89,7 +89,6 @@ pub struct StandardFitRequest<'a> {
     pub options: FitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
     pub wiggle: Option<StandardBinomialWiggleConfig>,
-    pub coefficient_groups: Vec<CoefficientGroupSpec>,
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
     pub latent_coord: Option<StandardLatentCoordConfig>,
 }
@@ -630,15 +629,8 @@ pub struct FitConfig {
     /// current frontend writes the same complete model schema.
     pub training_table_kind: String,
 
-    /// Optional user-defined coefficient groups with separate precision
-    /// parameters. Group-local priors, including catalog-metadata-informed
-    /// Gamma precision hyperpriors, are resolved during design setup.
-    pub coefficient_groups: Vec<CoefficientGroupSpec>,
-
-    /// Optional per-existing-penalty-block Gamma(shape, rate) precision
-    /// hyperpriors keyed by penalty-block label. This is the
-    /// catalog-metadata-informed-prior hook for models that do not need a new
-    /// user-defined coefficient group.
+    /// Gamma(shape, rate) priors on the precisions of penalties, each with the
+    /// label of its penalty.
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
 
     /// Python `gamfit.fit(..., latents={...})` configuration. This reaches
@@ -758,7 +750,6 @@ impl Default for FitConfig {
             resource_policy: None,
             group_metadata: None,
             training_table_kind: "unknown".to_string(),
-            coefficient_groups: Vec::new(),
             penalty_block_gamma_priors: Vec::new(),
             latents: None,
             analytic_penalties: None,

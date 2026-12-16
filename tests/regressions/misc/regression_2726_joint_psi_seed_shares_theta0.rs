@@ -174,7 +174,6 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
         options: fit_options(),
         kappa_options: kappa_options(max_outer_iter),
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
         latent_coord: None,
     }));

@@ -55,8 +55,6 @@ use gam_problem::{
     SasLinkState, StandardLink,
 };
 
-use gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors;
-
 // Every `pub` item that `gam_terms::smooth` exposes (the `term_specs.rs`
 // spec/design machinery, `SmoothError`, the `penalty_priors`/`structure_analysis`
 // re-exports, …). This reconstructs the sibling-module visibility the drivers

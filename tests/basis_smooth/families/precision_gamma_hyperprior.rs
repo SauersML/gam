@@ -1,7 +1,7 @@
 use gam::estimate::FitOptions;
 use gam::smooth::{
-    LinearCoefficientGeometry, LinearTermSpec, TermCollectionSpec, fit_term_collection_forspec,
-    fit_term_collection_with_penalty_block_gamma_priors,
+    LinearCoefficientGeometry, LinearTermSpec, TermCollectionSpec, build_term_collection_design,
+    fit_term_collection_forspec, penalty_priors::realize_keyed_penalty_block_gamma_priors,
 };
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
 use ndarray::{Array1, Array2};
@@ -24,6 +24,21 @@ fn fit_options() -> FitOptions {
         rho_prior: RhoPrior::Flat,
         persistent_warm_start_store: None,
     }
+}
+
+/// The options of a fit with these priors on the precisions of the penalties of `spec`.
+fn options_with_priors(
+    data: &Array2<f64>,
+    spec: &TermCollectionSpec,
+    priors: &[(&str, f64, f64)],
+) -> Result<FitOptions, String> {
+    let design =
+        build_term_collection_design(data.view(), spec).map_err(|error| error.to_string())?;
+    let priors: Vec<(String, f64, f64)> =
+        priors.iter().map(|&(label, shape, rate)| (label.to_string(), shape, rate)).collect();
+    let rho_prior = realize_keyed_penalty_block_gamma_priors(&design, &priors)
+        .map_err(|error| error.to_string())?;
+    Ok(FitOptions { rho_prior, ..fit_options() })
 }
 
 /// The penalty-block key for the fixture's single `LinearTermRidge` block.
@@ -90,15 +105,14 @@ fn flat_gamma_precision_prior_matches_uninformed_fit_bitwise() {
         &opts,
     )
     .expect("base fit");
-    let flat = fit_term_collection_with_penalty_block_gamma_priors(
+    let flat = fit_term_collection_forspec(
         data.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
-        &[(LINEAR_TERM_BLOCK.to_string(), 1.0, 0.0)],
         likelihood,
-        &opts,
+        &options_with_priors(&data, &spec, &[(LINEAR_TERM_BLOCK, 1.0, 0.0)]).expect("a flat prior"),
     )
     .expect("flat gamma fit");
 
@@ -110,20 +124,19 @@ fn flat_gamma_precision_prior_matches_uninformed_fit_bitwise() {
 #[test]
 fn informative_gamma_precision_prior_shrinks_by_map_update() {
     let (data, y, weights, offset, spec) = linear_fixture();
-    let opts = fit_options();
     let likelihood = LikelihoodSpec::new(
         ResponseFamily::Gaussian,
         InverseLink::Standard(StandardLink::Identity),
     );
-    let fit = fit_term_collection_with_penalty_block_gamma_priors(
+    let fit = fit_term_collection_forspec(
         data.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
-        &[(LINEAR_TERM_BLOCK.to_string(), 100_001.0, 100.0)],
         likelihood,
-        &opts,
+        &options_with_priors(&data, &spec, &[(LINEAR_TERM_BLOCK, 100_001.0, 100.0)])
+            .expect("an informative prior"),
     )
     .expect("informative gamma fit");
 
@@ -176,7 +189,6 @@ fn informative_gamma_precision_prior_shrinks_by_map_update() {
 #[test]
 fn every_documented_alias_selects_the_same_penalty_block() {
     let (data, y, weights, offset, spec) = linear_fixture();
-    let opts = fit_options();
     let likelihood = LikelihoodSpec::new(
         ResponseFamily::Gaussian,
         InverseLink::Standard(StandardLink::Identity),
@@ -188,17 +200,18 @@ fn every_documented_alias_selects_the_same_penalty_block() {
     let rate = 100.0;
     let mut reference: Option<(Vec<f64>, Vec<f64>)> = None;
     for alias in ["x", "x:0", "penalty:0", "0", "LinearTermRidge"] {
-        let fit = fit_term_collection_with_penalty_block_gamma_priors(
+        let options = options_with_priors(&data, &spec, &[(alias, shape, rate)])
+            .unwrap_or_else(|error| panic!("alias `{alias}` must select the block: {error}"));
+        let fit = fit_term_collection_forspec(
             data.view(),
             y.view(),
             weights.view(),
             offset.view(),
             &spec,
-            &[(alias.to_string(), shape, rate)],
             likelihood.clone(),
-            &opts,
+            &options,
         )
-        .unwrap_or_else(|error| panic!("alias `{alias}` must select the block: {error}"));
+        .unwrap_or_else(|error| panic!("alias `{alias}`: {error}"));
         let observed = (fit.fit.lambdas.to_vec(), fit.fit.beta.to_vec());
         match &reference {
             None => {
@@ -216,19 +229,8 @@ fn every_documented_alias_selects_the_same_penalty_block() {
         }
     }
 
-    let rejected = fit_term_collection_with_penalty_block_gamma_priors(
-        data.view(),
-        y.view(),
-        weights.view(),
-        offset.view(),
-        &spec,
-        &[("linear".to_string(), shape, rate)],
-        likelihood,
-        &opts,
-    );
-    let message = rejected
+    let message = options_with_priors(&data, &spec, &[("linear", shape, rate)])
         .err()
-        .map(|error| error.to_string())
         .expect("a label outside the block's alias set must be an error, never a silent no-op");
     assert!(
         message.contains("unknown Gamma precision hyperprior penalty block label(s): linear"),

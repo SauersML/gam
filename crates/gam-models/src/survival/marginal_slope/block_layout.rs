@@ -199,10 +199,8 @@ pub(crate) fn build_per_z_score_warp_aux_blockspec(
     if prepared.score_dim > 1 {
         // The physical penalty order mirrors the direct-sum coefficient
         // layout: all penalties for beta_1, then beta_2, ..., beta_K.  Giving
-        // each coordinate-local penalty a distinct precision label makes the
-        // default MAP problem one-lambda-per-W_k; task-04 coefficient-group
-        // penalties can still introduce intentionally shared precision
-        // factors without accidentally tying these base smoothness penalties.
+        // each coordinate-local penalty a distinct precision label gives every
+        // W_k a lambda of its own.
         if spec.penalties.len() % prepared.score_dim != 0 {
             return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
                 reason: format!(
