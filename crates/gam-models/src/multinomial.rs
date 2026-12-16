@@ -80,7 +80,8 @@ use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor
 use crate::model_types::EstimationError;
 use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
 use crate::penalized_vector_glm::{
-    PenalizedVectorGlmInputs, VectorGlmResume, VectorGlmSolve, fit_penalized_vector_glm,
+    PenalizedVectorGlmInputs, add_class_penalty_hessian, equivariant_class_metric,
+    fit_penalized_vector_glm,
 };
 use crate::vector_response::{
     MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
@@ -89,10 +90,10 @@ use gam_data::{
     ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
     project_encoded_to_schema,
 };
-use gam_problem::{
-    FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
-    FixedLambdaStationarityEvidence, ResponseColumnKind,
-};
+use faer::Side;
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerCholeskyFactor};
+use gam_linalg::matrix::FactorizedSystem;
+use gam_problem::{FixedLambdaSolverStage, ResponseColumnKind};
 use gam_solve::estimate::SmoothPValueUnavailable;
 /// The covariance-definition axis, re-exported so a caller of this module's
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
@@ -104,8 +105,7 @@ use gam_terms::smooth::{
     PenaltyBlockInfo, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
 };
 use gam_terms::term_builder::resolve_role_col;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3};
-use opt::{BacktrackConfig, backtracking_line_search};
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -638,13 +638,6 @@ pub struct MultinomialFitInputs<'a> {
     pub max_iter: usize,
     /// Relative-step convergence tolerance; recommend 1e-7.
     pub tol: f64,
-    /// Optional checkpoint emitted by a prior fixed-λ multinomial stall on
-    /// the same design, response, weights, penalty, and lambdas. Its stage
-    /// must be the one the separation check selects for these data:
-    /// `MultinomialNewton` for the penalized likelihood, `MultinomialFirth`
-    /// for the Firth-penalized objective. Any other stage or coefficient shape
-    /// is rejected.
-    pub resume_from: Option<&'a FixedLambdaCheckpoint>,
 }
 
 /// The objective a fixed-λ multinomial fit maximized (#4173).
@@ -706,8 +699,7 @@ pub struct MultinomialFitOutputs {
     pub coefficients_active: Array2<f64>,
     /// Fitted probabilities, shape `(N, K)`.
     pub fitted_probabilities: Array2<f64>,
-    /// Newton iterations executed on [`Self::objective`], including those of a
-    /// resumed checkpoint. Non-convergence is the typed
+    /// Newton iterations executed on [`Self::objective`]. Non-convergence is the typed
     /// [`EstimationError::FixedLambdaNewtonDidNotConverge`] rather than an `Ok`
     /// with a flag, so every constructed value of this struct is a certified
     /// converged fit (SPEC: a fit only ever comes from a converged
@@ -730,45 +722,6 @@ pub struct MultinomialFitOutputs {
     /// `(I(β̂) + A(λ)⊗S)⁻¹`, the inverse of the scoring matrix that objective's
     /// Newton iteration uses; it leaves out the curvature of the Jeffreys term.
     pub coefficient_covariance: Array2<f64>,
-}
-
-#[derive(Clone, Copy)]
-struct FirthResume<'a> {
-    coefficients: ArrayView2<'a, f64>,
-    completed_iterations: usize,
-}
-
-fn fixed_lambda_checkpoint_coefficients(
-    checkpoint: &FixedLambdaCheckpoint,
-    expected_stage: FixedLambdaSolverStage,
-    p: usize,
-    m: usize,
-) -> Result<Array2<f64>, EstimationError> {
-    checkpoint.validate().map_err(|reason| {
-        EstimationError::InvalidInput(format!(
-            "multinomial fixed-λ resume checkpoint is invalid: {reason}"
-        ))
-    })?;
-    if checkpoint.stage() != expected_stage {
-        crate::bail_invalid_estim!(
-            "multinomial fixed-λ resume checkpoint stage is {}, but the separation check \
-             selects the {} stage for these data",
-            checkpoint.stage(),
-            expected_stage,
-        );
-    }
-    if checkpoint.rows() != p || checkpoint.cols() != m {
-        crate::bail_invalid_estim!(
-            "multinomial fixed-λ resume checkpoint shape {}x{} does not match P x (K-1) = {p}x{m}",
-            checkpoint.rows(),
-            checkpoint.cols(),
-        );
-    }
-    Array2::from_shape_vec((p, m), checkpoint.values().to_vec()).map_err(|error| {
-        EstimationError::InvalidInput(format!(
-            "multinomial fixed-λ resume checkpoint could not be reshaped: {error}"
-        ))
-    })
 }
 
 /// Decide, from the data alone, whether the fixed-λ penalized multinomial
@@ -851,18 +804,9 @@ pub(crate) fn certify_multinomial_separation(
     let d = p * m;
 
     // The assembled penalty A(λ) ⊗ S, block-ordered θ[a·P+i] = β[i,a].
-    let class_metric = crate::penalized_vector_glm::equivariant_class_metric(lambdas, m);
     let mut assembled = Array2::<f64>::zeros((d, d));
-    for a in 0..m {
-        for b in 0..m {
-            let coefficient = class_metric[[a, b]];
-            if coefficient != 0.0 {
-                assembled
-                    .slice_mut(ndarray::s![a * p..(a + 1) * p, b * p..(b + 1) * p])
-                    .scaled_add(coefficient, &penalty);
-            }
-        }
-    }
+    let class_metric = equivariant_class_metric(lambdas, m);
+    add_class_penalty_hessian(&mut assembled, penalty, class_metric.view());
     let kernel = crate::multinomial_reml::measured_penalty_nullspace(&assembled).map_err(
         |reason| {
             EstimationError::InvalidInput(format!(
@@ -1051,7 +995,6 @@ pub fn fit_penalized_multinomial(
         fisher_w_override,
         max_iter,
         tol,
-        resume_from,
     } = inputs;
 
     // ─────────────────────────────── validation ────────────────────────────
@@ -1141,600 +1084,141 @@ pub fn fit_penalized_multinomial(
     }
     validate_multinomial_simplex(y_one_hot, "fit_penalized_multinomial")?;
 
-    // ───────────────────────── choose the objective ────────────────────────
-    let separation =
-        certify_multinomial_separation(design, y_one_hot, penalty, lambdas, row_weights)?;
-    let stage = if separation.is_some() {
-        FixedLambdaSolverStage::MultinomialFirth
-    } else {
-        FixedLambdaSolverStage::MultinomialNewton
-    };
-    let resumed_coefficients = resume_from
-        .map(|checkpoint| fixed_lambda_checkpoint_coefficients(checkpoint, stage, p, m))
-        .transpose()?;
-    let completed_iterations = resume_from
-        .map(FixedLambdaCheckpoint::completed_iterations)
-        .unwrap_or(0);
-
-    if let Some(separation) = separation {
-        return fit_penalized_multinomial_firth(
-            design,
-            y_one_hot,
-            penalty,
-            lambdas,
-            row_weights,
-            max_iter,
-            tol,
-            separation,
-            resumed_coefficients
-                .as_ref()
-                .map(|coefficients| FirthResume {
-                    coefficients: coefficients.view(),
-                    completed_iterations,
-                }),
-        );
+    let mut softmax = MultinomialLogitLikelihood::with_classes(k)?;
+    if let Some(w) = row_weights {
+        softmax = softmax.with_row_weights(w.to_owned())?;
     }
-
-    // ────────────────────────── likelihood construction ───────────────────
-    let mut likelihood = MultinomialLogitLikelihood::with_classes(k)?;
-    if let Some(w) = row_weights.as_ref() {
-        likelihood = likelihood.with_row_weights(w.to_owned())?;
-    }
-
-    // ─────────────────── shared penalized vector-GLM solve ─────────────────
-    // The softmax Fisher block is dense across the `M = K − 1` active classes;
-    // the engine assembles the coupled `(P·M)×(P·M)` penalized Hessian, runs
-    // the damped Newton loop, and returns the converged `β̂` and `η = X β̂`.
-    let solve = fit_penalized_vector_glm(
-        PenalizedVectorGlmInputs {
-            design,
-            y: y_one_hot,
-            offset: None,
-            penalty,
-            lambdas,
-            fisher_w_override,
-            max_iter,
-            tol,
-            // #2344: the permutation-equivariant per-class metric — the fixed-λ
-            // twin of the REML equivariant carrier (1326d0794). K per-class
-            // lambdas on the centered class functions; reference-free by
-            // construction, collapsing to the shared Centered metric at equal λ.
-            class_penalty_metric:
-                crate::penalized_vector_glm::ClassPenaltyMetric::EquivariantPerClass,
-            resume_from: resumed_coefficients
-                .as_ref()
-                .map(|coefficients| VectorGlmResume {
-                    coefficients: coefficients.view(),
-                    completed_iterations,
-                }),
-        },
-        &likelihood,
-        "fit_penalized_multinomial",
-    )?;
-
-    // SPEC: a fit object must only ever come from a converged optimization. The
-    // data admit a finite maximizer as far as the separation check can resolve,
-    // so a stall here is a typed error carrying its evidence and checkpoint.
-    let fit = match solve {
-        VectorGlmSolve::Converged(fit) => fit,
-        VectorGlmSolve::Stalled(stall) => {
-            return Err(stall.into_nonconvergence_error(
-                FixedLambdaSolverStage::MultinomialNewton,
-                "fit_penalized_multinomial (fixed-λ softmax damped Newton)",
-            )?);
-        }
+    let class_metric = equivariant_class_metric(lambdas, m);
+    let engine_inputs = |stage, fisher_w_override| PenalizedVectorGlmInputs {
+        design,
+        y: y_one_hot,
+        offset: None,
+        penalty,
+        class_metric: class_metric.view(),
+        fisher_w_override,
+        max_iter,
+        tol,
+        stage,
     };
-
-    let fitted_probabilities = likelihood.probabilities(fit.eta.view());
-
+    let (fit, objective) =
+        match certify_multinomial_separation(design, y_one_hot, penalty, lambdas, row_weights)? {
+            None => {
+                let fit = fit_penalized_vector_glm(
+                    engine_inputs(FixedLambdaSolverStage::MultinomialNewton, fisher_w_override),
+                    &softmax,
+                    "fit_penalized_multinomial",
+                )?;
+                (fit, MultinomialFixedLambdaObjective::PenalizedLikelihood)
+            }
+            Some(separation) => {
+                let firth = FirthLikelihood {
+                    softmax: &softmax,
+                    design,
+                };
+                let fit = fit_penalized_vector_glm(
+                    engine_inputs(FixedLambdaSolverStage::MultinomialFirth, None),
+                    &firth,
+                    "fit_penalized_multinomial (Firth-penalized objective)",
+                )?;
+                let (_, _, blocks) = softmax.value_gradient_hessian(fit.eta.view(), y_one_hot)?;
+                let log_det_information = firth.information(blocks.view())?.logdet();
+                let objective = MultinomialFixedLambdaObjective::FirthPenalizedLikelihood {
+                    separation,
+                    log_det_information,
+                };
+                (fit, objective)
+            }
+        };
     Ok(MultinomialFitOutputs {
+        fitted_probabilities: softmax.probabilities(fit.eta.view()),
+        deviance: -2.0 * softmax.log_lik(fit.eta.view(), y_one_hot)?,
         coefficients_active: fit.coefficients,
-        fitted_probabilities,
         iterations: fit.iterations,
-        objective: MultinomialFixedLambdaObjective::PenalizedLikelihood,
-        penalized_neg_log_likelihood: -fit.log_likelihood + fit.penalty_term,
-        deviance: -2.0 * fit.log_likelihood,
+        objective,
+        penalized_neg_log_likelihood: fit.penalty_term - fit.log_likelihood,
         coefficient_covariance: fit.coefficient_covariance,
     })
 }
 
-/// Fixed-λ Firth-penalized multinomial solve, for data that
-/// [`certify_multinomial_separation`] found (quasi-)separated (#1854, #4173).
+/// The softmax likelihood with the Jeffreys term of its design, `ℓ(β) + ½ log det I(β)`
+/// (#1854, #4173).
 ///
-/// On such data the penalized likelihood has no finite maximizer: along the
-/// separating direction the likelihood increases forever and the penalty is
-/// zero, so no smoothing `λ` can bound it. The Jeffreys/Firth term
-/// `½ log det I(β)` on the coupled softmax information supplies the curvature
-/// that bounds exactly those directions.
+/// On data that [`certify_multinomial_separation`] found (quasi-)separated the penalized
+/// likelihood has no finite maximizer: along the separating direction it rises forever, and the
+/// penalty is zero there. `I(β) = XᵀW(β)X` loses rank toward the boundary of the simplex, so the
+/// Jeffreys term falls without bound in exactly those directions and the maximizer is finite.
 ///
-/// # The estimator
-///
-/// It maximizes the Firth-penalized objective at the caller's *fixed* `λ`
-///
-/// ```text
-///   ℓ*(β) = Σ_n w_n Σ_c y_{nc} log p_{nc}
-///           − ½ θᵀ (A(λ) ⊗ S) θ
-///           + ½ log det I(β)
-/// ```
-///
-/// where `A(λ)` is the permutation-equivariant class metric (#2344), `I(β)` is
-/// the coupled `(P·M)×(P·M)` softmax Fisher information (block `(a,b)` is
-/// `Σ_n w_n (δ_{ab} p_{na} − p_{na} p_{nb}) x_n x_nᵀ`, block-ordered so
-/// `θ[a·P+i] = β[i,a]`) and `M = K−1` active classes carry the reference-coded
-/// logits (`η_{ref} ≡ 0`). The Jeffreys term diverges to `−∞` as any fitted
-/// probability approaches the simplex boundary (`I → 0`), so the maximizer is
-/// interior and finite on the separated directions.
-///
-/// # The iteration
-///
-/// A Fisher-scoring Newton on `ℓ*`: the ascent direction is
-/// `Δ = (I + A(λ)⊗S)⁻¹ U*`, where `U*` is the Firth-adjusted penalized score
-///
-/// ```text
-///   U*[(c,s)] = Σ_n w_n x_{ns} (y_{nc} − p_{nc})       (data score)
-///             − Σ_b A_{cb} (S β_b)_s                    (smoothing penalty)
-///             + ½ Σ_n w_n x_{ns} h^c_n                  (Firth adjustment)
-/// ```
-///
-/// and the Firth adjustment uses `h^c_n = Σ_{a,b} G^c_{n,ab} Q_{n,ab}` with the
-/// per-row information "hat" `Q_{n,ab} = x_nᵀ [I⁻¹]_{(a,b)} x_n` and the softmax
-/// third-derivative tensor
-/// `G^c_{ab} = δ_{ab} p_a (δ_{ac} − p_c) − p_a p_b (δ_{ac} + δ_{bc} − 2 p_c)`.
-/// This `½ Σ tr(I⁻¹ ∂I/∂β)` is exactly `∇[½ log det I]` (finite-difference
-/// verified). Each step is globalized by backtracking on `ℓ*`, so a step that
-/// would push a probability to the boundary (making `I` non-PD) is rejected and
-/// the fit stays interior. Convergence is the Newton decrement `½ U*ᵀΔ`.
-///
-/// # What the fit reports
-///
-/// `penalized_neg_log_likelihood` is `−ℓ*(β̂)`, the deviance stays the
-/// likelihood's `−2 ℓ(β̂)`, and the covariance is `(I(β̂) + A(λ)⊗S)⁻¹`, which
-/// leaves out the curvature of the Jeffreys term. A curvature override does not
-/// apply here, because the Jeffreys term is defined by the model's own `I(β)`
-/// and its derivatives.
-fn fit_penalized_multinomial_firth(
-    design: ArrayView2<'_, f64>,
-    y_one_hot: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    row_weights: Option<ArrayView1<'_, f64>>,
-    max_iter: usize,
-    tol: f64,
-    separation: MultinomialSeparationWitness,
-    resume_from: Option<FirthResume<'_>>,
-) -> Result<MultinomialFitOutputs, EstimationError> {
-    use faer::Side;
-    use gam_linalg::faer_ndarray::{
-        FaerArrayView, array1_to_col_matmut, array2_to_matmut, factorize_symmetricwith_fallback,
-    };
-    use gam_linalg::matrix::FactorizedSystem;
+/// The curvature is the softmax's own `W(β)`, without the curvature of the Jeffreys term: the
+/// Newton steps are Fisher scoring, and the fit's covariance is `(I(β̂) + A(λ)⊗S)⁻¹`.
+struct FirthLikelihood<'a> {
+    softmax: &'a MultinomialLogitLikelihood,
+    design: ArrayView2<'a, f64>,
+}
 
-    let n_obs = design.nrows();
-    let p = design.ncols();
-    let k = y_one_hot.ncols();
-    let m = k - 1;
-    let d = p * m;
-
-    // Local softmax likelihood mirroring the caller's row weights, used to map the
-    // fitted η back to probabilities.
-    let mut likelihood = MultinomialLogitLikelihood::with_classes(k)?;
-    if let Some(w) = row_weights.as_ref() {
-        likelihood = likelihood.with_row_weights(w.to_owned())?;
+impl FirthLikelihood<'_> {
+    /// Factor `I(β)` from the Fisher blocks at `β`.
+    fn information(
+        &self,
+        blocks: ArrayView3<'_, f64>,
+    ) -> Result<FaerCholeskyFactor, EstimationError> {
+        gam_solve::pirls::dense_block_xtwx(self.design, blocks, None)?
+            .cholesky(Side::Lower)
+            .map_err(|error| {
+                EstimationError::InvalidInput(format!(
+                    "multinomial Firth solve: the Fisher information is not positive definite: {error}"
+                ))
+            })
     }
-    let weight = |row: usize| -> f64 { row_weights.as_ref().map_or(1.0, |w| w[row]) };
+}
 
-    // Probabilities (N, K), active classes 0..M then the pinned reference at M.
-    let probs_at = |beta: &Array2<f64>| -> Array2<f64> {
-        let eta = design.dot(beta);
-        likelihood.probabilities(eta.view())
-    };
+impl VectorLikelihood for FirthLikelihood<'_> {
+    /// `−∞` where `I(β)` is not positive definite, so that the line search steps back.
+    fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError> {
+        let (value, _, blocks) = self.softmax.value_gradient_hessian(eta, y)?;
+        let log_det = self
+            .information(blocks.view())
+            .map_or(f64::NEG_INFINITY, |factor| factor.logdet());
+        Ok(value + 0.5 * log_det)
+    }
 
-    // Coupled softmax Fisher information I (d×d), block-ordered θ[a·P+i] = β[i,a].
-    let assemble_info = |probs: &Array2<f64>| -> Array2<f64> {
-        let mut info = Array2::<f64>::zeros((d, d));
-        for row in 0..n_obs {
-            let w = weight(row);
-            if w == 0.0 {
-                continue;
-            }
-            for a in 0..m {
-                let pa = probs[[row, a]];
-                let ao = a * p;
-                for b in 0..m {
-                    let pb = probs[[row, b]];
-                    let wab = w * (if a == b { pa - pa * pb } else { -pa * pb });
-                    if wab == 0.0 {
-                        continue;
-                    }
-                    let bo = b * p;
-                    for i in 0..p {
-                        let xi = design[[row, i]];
-                        if xi == 0.0 {
-                            continue;
-                        }
-                        let cc = wab * xi;
-                        for j in 0..p {
-                            info[[ao + i, bo + j]] += cc * design[[row, j]];
-                        }
-                    }
-                }
-            }
-        }
-        info
-    };
-
-    // Factor a symmetric matrix and return its inverse and log-determinant, or
-    // refuse. Every matrix inverted here is positive definite wherever the solve
-    // can reach it: the backtracking line search accepts a candidate only when
-    // `spd_logdet` factors its information with this same factorization, and the
-    // penalized Hessian adds a PSD penalty to that information. A matrix that does
-    // not factor is therefore the boundary where log|I| → −∞. Jittering its
-    // diagonal would invent a finite Firth term and a finite covariance for a
-    // point that has neither.
-    let invert_spd = |mat: &Array2<f64>,
-                      context: &str|
-     -> Result<(Array2<f64>, f64), EstimationError> {
-        if let Ok(factor) =
-            factorize_symmetricwith_fallback(FaerArrayView::new(mat).as_ref(), Side::Lower)
-        {
-            let logdet = factor.logdet();
-            if logdet.is_finite() {
-                let mut rhs = Array2::<f64>::eye(d);
-                {
-                    let v = array2_to_matmut(&mut rhs);
-                    factor.solve_in_place(v);
-                }
-                if rhs.iter().all(|x| x.is_finite()) {
-                    let mut inv = Array2::<f64>::zeros((d, d));
-                    for i in 0..d {
-                        for j in 0..d {
-                            inv[[i, j]] = 0.5 * (rhs[[i, j]] + rhs[[j, i]]);
-                        }
-                    }
-                    return Ok((inv, logdet));
-                }
-            }
-        }
-        let max_diag = (0..d).fold(0.0_f64, |acc, i| acc.max(mat[[i, i]].abs()));
-        Err(EstimationError::InvalidInput(format!(
-            "multinomial Firth solve: {context} not invertible (max_diag={max_diag:.3e})"
-        )))
-    };
-
-    // SPD log-determinant only (no ridge): used by the backtracking line search to
-    // reject any candidate that pushes a fitted probability to the simplex
-    // boundary (where I loses positive-definiteness and the Firth term → −∞).
-    let spd_logdet = |mat: &Array2<f64>| -> Option<f64> {
-        factorize_symmetricwith_fallback(FaerArrayView::new(mat).as_ref(), Side::Lower)
-            .ok()
-            .map(|factor| factor.logdet())
-            .filter(|ld| ld.is_finite())
-    };
-
-    // #2344: equivariant per-class penalty ½·Σ_{a,b} A[a,b]·β_aᵀSβ_b, the same
-    // metric the shared vector-GLM engine applies, so both objectives carry the
-    // identical reference-free penalty.
-    let class_metric = crate::penalized_vector_glm::equivariant_class_metric(lambdas, m);
-    let penalty_of = |beta: &Array2<f64>| -> f64 {
-        let mut pen = 0.0_f64;
-        for a in 0..m {
-            let bcol = beta.column(a);
-            for b in 0..m {
-                let coef = class_metric[[a, b]];
-                if coef != 0.0 {
-                    let sbeta = penalty.dot(&beta.column(b));
-                    pen += 0.5 * coef * bcol.dot(&sbeta);
-                }
-            }
-        }
-        pen
-    };
-
-    // Penalized Firth objective ℓ*(β) = ℓ(β) − ½ βᵀ(A⊗S)β + ½ log det I(β)
-    // (MAXIMIZED), given β and the precomputed log det I(β). The likelihood is
-    // the softmax's own weighted log-likelihood, evaluated in log-sum-exp form.
-    let objective = |beta: &Array2<f64>, logdet_info: f64| -> Result<f64, EstimationError> {
-        let ll = likelihood.log_lik(design.dot(beta).view(), y_one_hot)?;
-        Ok(ll - penalty_of(beta) + 0.5 * logdet_info)
-    };
-
-    // Firth-adjusted penalized score U* (length d, block-ordered).
-    let firth_score =
-        |probs: &Array2<f64>, beta: &Array2<f64>, iinv: &Array2<f64>| -> Array1<f64> {
-            let mut u = Array1::<f64>::zeros(d);
-            let mut xn = vec![0.0_f64; p];
-            let mut pa = vec![0.0_f64; m];
-            let mut q = vec![0.0_f64; m * m];
-            for row in 0..n_obs {
-                let w = weight(row);
-                if w == 0.0 {
-                    continue;
-                }
-                for i in 0..p {
-                    xn[i] = design[[row, i]];
-                }
-                for a in 0..m {
-                    pa[a] = probs[[row, a]];
-                }
-                // Data score: U[(a,i)] += w x_{ni} (y_{na} − p_{na}).
-                for a in 0..m {
-                    let resid = y_one_hot[[row, a]] - pa[a];
-                    let ao = a * p;
-                    for i in 0..p {
-                        u[ao + i] += w * xn[i] * resid;
-                    }
-                }
-                // Per-row information hat Q_{ab} = x_nᵀ [I⁻¹]_{(a,b)} x_n.
-                for a in 0..m {
-                    let ao = a * p;
-                    for b in 0..m {
-                        let bo = b * p;
-                        let mut s = 0.0_f64;
-                        for i in 0..p {
-                            let xi = xn[i];
-                            if xi == 0.0 {
-                                continue;
-                            }
-                            let mut inner = 0.0_f64;
-                            for j in 0..p {
-                                inner += iinv[[ao + i, bo + j]] * xn[j];
-                            }
-                            s += xi * inner;
-                        }
-                        q[a * m + b] = s;
-                    }
-                }
-                // Firth adjustment: U[(c,s)] += ½ w x_{ns} h^c_n.
-                for c in 0..m {
-                    let pc = pa[c];
-                    let mut h = 0.0_f64;
-                    for a in 0..m {
-                        for b in 0..m {
-                            let dab = if a == b { 1.0 } else { 0.0 };
-                            let dac = if a == c { 1.0 } else { 0.0 };
-                            let dbc = if b == c { 1.0 } else { 0.0 };
-                            let g =
-                                dab * pa[a] * (dac - pc) - pa[a] * pa[b] * (dac + dbc - 2.0 * pc);
-                            h += g * q[a * m + b];
-                        }
-                    }
-                    let co = c * p;
-                    for s in 0..p {
-                        u[co + s] += 0.5 * w * h * xn[s];
-                    }
-                }
-            }
-            // Smoothing penalty gradient (#2344 equivariant metric):
-            // U[(a,i)] −= Σ_b A[a,b]·(S β_b)_i.
-            for b in 0..m {
-                let sbeta = penalty.dot(&beta.column(b));
-                for a in 0..m {
-                    let coef = class_metric[[a, b]];
-                    if coef == 0.0 {
-                        continue;
-                    }
-                    let ao = a * p;
-                    for i in 0..p {
-                        u[ao + i] -= coef * sbeta[i];
-                    }
-                }
-            }
-            u
-        };
-
-    // Penalized Hessian H = I + A(λ) ⊗ S (#2344 equivariant metric; PSD sum
-    // of rank-1 class projections, so H stays positive definite).
-    let penalized_hessian = |info: &Array2<f64>| -> Array2<f64> {
-        let mut h = info.clone();
+    /// With the leverage blocks `Q_ab = xᵀ[I⁻¹]_ab x` of a row and `r = Q p`, the Jeffreys term
+    /// adds `½ w p_c (Q_cc − Σ_a p_a Q_aa − 2 r_c + 2 pᵀr)` to the row's score: that is
+    /// `½ Σ_ab ∂W_ab/∂η_c Q_ab`, the row's share of `½ tr(I⁻¹ ∂I)`.
+    fn value_gradient_hessian(
+        &self,
+        eta: ArrayView2<f64>,
+        y: ArrayView2<f64>,
+    ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError> {
+        let (value, mut score, blocks) = self.softmax.value_gradient_hessian(eta, y)?;
+        let factor = self.information(blocks.view())?;
+        let (n, m) = eta.dim();
+        let p = self.design.ncols();
+        let inverse = factor.solve_mat(&Array2::eye(p * m));
+        let mut leverage = Array3::<f64>::zeros((n, m, m));
         for a in 0..m {
             for b in 0..m {
-                let coef = class_metric[[a, b]];
-                if coef == 0.0 {
-                    continue;
-                }
-                let (ao, bo) = (a * p, b * p);
-                for i in 0..p {
-                    for j in 0..p {
-                        h[[ao + i, bo + j]] += coef * penalty[[i, j]];
-                    }
+                let mapped = self
+                    .design
+                    .dot(&inverse.slice(s![a * p..(a + 1) * p, b * p..(b + 1) * p]));
+                for row in 0..n {
+                    leverage[[row, a, b]] = mapped.row(row).dot(&self.design.row(row));
                 }
             }
         }
-        h
-    };
-
-    // Solve H Δ = U* for the penalized Hessian, or refuse. H is positive definite
-    // wherever the solve reaches it, for the reason given at `invert_spd`, so a
-    // failed factorization is refused rather than jittered.
-    let solve_spd = |mat: &Array2<f64>,
-                     rhs: &Array1<f64>|
-     -> Result<Array1<f64>, EstimationError> {
-        if let Ok(factor) =
-            factorize_symmetricwith_fallback(FaerArrayView::new(mat).as_ref(), Side::Lower)
-        {
-            let mut sol = rhs.clone();
-            {
-                let v = array1_to_col_matmut(&mut sol);
-                factor.solve_in_place(v);
-            }
-            if sol.iter().all(|x| x.is_finite()) {
-                return Ok(sol);
+        let probabilities = self.softmax.probabilities(eta);
+        for row in 0..n {
+            let probs = probabilities.slice(s![row, ..m]);
+            let hat = leverage.index_axis(Axis(0), row);
+            let hat_probs = hat.dot(&probs);
+            let shared = 2.0 * probs.dot(&hat_probs) - probs.dot(&hat.diag());
+            let half_weight = 0.5 * self.softmax.row_weight(row);
+            for c in 0..m {
+                score[[row, c]] +=
+                    half_weight * probs[c] * (hat[[c, c]] - 2.0 * hat_probs[c] + shared);
             }
         }
-        Err(EstimationError::InvalidInput(
-            "multinomial Firth solve: penalized Hessian solve failed".to_string(),
-        ))
-    };
-
-    // ─────────────────────────── Firth Newton loop ────────────────────────────
-    let (mut beta, completed_iterations) = match resume_from {
-        Some(resume) => {
-            if resume.coefficients.dim() != (p, m) {
-                crate::bail_invalid_estim!(
-                    "multinomial Firth resume coefficient shape {:?} does not match P x (K-1) = {p}x{m}",
-                    resume.coefficients.dim(),
-                );
-            }
-            (resume.coefficients.to_owned(), resume.completed_iterations)
-        }
-        None => (Array2::<f64>::zeros((p, m)), 0),
-    };
-    let mut iterations = completed_iterations;
-    let mut stall_reason = FixedLambdaStallReason::IterationBudgetExhausted;
-    let mut small_step_reached = false;
-    for it in 0..max_iter {
-        iterations = completed_iterations.checked_add(it + 1).ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "multinomial Firth resume iteration count overflowed usize".to_string(),
-            )
-        })?;
-        let probs = probs_at(&beta);
-        let info = assemble_info(&probs);
-        let (iinv, logdet_info) = invert_spd(&info, "Fisher information")?;
-        let u = firth_score(&probs, &beta, &iinv);
-        let hmat = penalized_hessian(&info);
-        let step_vec = solve_spd(&hmat, &u)?;
-
-        // Newton decrement ½ U*ᵀ H⁻¹ U* = ½ U*ᵀ Δ (≥ 0, scale-aware stop).
-        let decrement = u.dot(&step_vec);
-        if 0.5 * decrement.abs() < tol {
-            break;
-        }
-
-        // Δ as (P, M): delta[i, a] = step_vec[a·P + i].
-        let mut delta = Array2::<f64>::zeros((p, m));
-        for a in 0..m {
-            let ao = a * p;
-            for i in 0..p {
-                delta[[i, a]] = step_vec[ao + i];
-            }
-        }
-
-        // Backtracking line search on ℓ* (ascent) via the shared `opt`
-        // primitive: t₀ = 1, halving up to 60 trials. A candidate whose expected
-        // information `I` is not SPD (boundary) is an INVALID trial (`Ok(None)`),
-        // so the search contracts without consulting the acceptance test, keeping
-        // the iterate interior. A likelihood evaluation that refuses its input is
-        // forwarded as the solve's error.
-        let o0 = objective(&beta, logdet_info)?;
-        let accepted_step = backtracking_line_search::<_, EstimationError>(
-            BacktrackConfig::default(),
-            |step| {
-                let cand = &beta + &(&delta * step);
-                let cand_info = assemble_info(&probs_at(&cand));
-                match spd_logdet(&cand_info) {
-                    Some(cand_logdet) => Ok(Some((objective(&cand, cand_logdet)?, cand))),
-                    None => Ok(None),
-                }
-            },
-            |_, o1| o1 >= o0 - 1e-12,
-        )?;
-        let Some(accepted_step) = accepted_step else {
-            // Backtracking exhausted 60 halvings without an admissible ascent
-            // step. This is convergence ONLY if the iterate is already first-order
-            // stationary; a line-search stall at a non-stationary point is a
-            // solver failure and must be reported as such, never papered over as
-            // `converged = true` (#2066 — SPEC: do not report a non-converged
-            // iterate as success).
-            //
-            // The verdict is the loop's OWN stationarity test — the Newton
-            // decrement `½·Uᵀ H⁻¹ U` against `tol`, the same criterion the top
-            // of the loop uses to break as converged. A true interior mode never
-            // reaches this branch: an infinitesimal step (`step → 0`) leaves the
-            // iterate SPD with `o1 ≈ o0`, so it is accepted; a numerically flat
-            // mode is caught by the `max_step` test below after that accepted
-            // tiny step. Reaching here therefore means Newton still sees a
-            // meaningful ascent direction it cannot realize (boundary / near-
-            // singular Fisher information), i.e. a genuine stall → not converged.
-            stall_reason = FixedLambdaStallReason::LineSearchExhausted;
-            break;
-        };
-
-        let step = accepted_step.step;
-        beta = accepted_step.payload;
-        let max_step = step * delta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        let scale = 1.0 + beta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        if max_step < tol * scale {
-            small_step_reached = true;
-            break;
-        }
+        Ok((value + 0.5 * factor.logdet(), score, blocks))
     }
-
-    // ─────────────────────────── final quantities ─────────────────────────────
-    for (idx, &v) in beta.iter().enumerate() {
-        if !v.is_finite() {
-            crate::bail_invalid_estim!(
-                "multinomial Firth solve: non-finite coefficient at flat index {idx} = {v}"
-            );
-        }
-    }
-    let coefficients_active = beta;
-
-    let probs = probs_at(&coefficients_active);
-    let log_likelihood = likelihood.log_lik(design.dot(&coefficients_active).view(), y_one_hot)?;
-    let penalty_term = penalty_of(&coefficients_active);
-
-    // Recompute the Firth score and Newton decrement AT the final accepted
-    // iterate. A tiny backtracked coefficient step is not itself stationarity:
-    // only this fresh first-order certificate may authorize construction of a
-    // fit or its covariance.
-    let info = assemble_info(&probs);
-    let (information_inverse, final_logdet_info) = invert_spd(&info, "final Fisher information")?;
-    let final_score = firth_score(&probs, &coefficients_active, &information_inverse);
-    let hmat = penalized_hessian(&info);
-    let final_step = solve_spd(&hmat, &final_score)?;
-    let final_decrement = 0.5 * final_score.dot(&final_step).abs();
-    if !(final_decrement.is_finite() && final_decrement < tol) {
-        if small_step_reached {
-            stall_reason = FixedLambdaStallReason::StationarityCertificateFailed;
-        }
-        // SPEC: a fit object must only ever come from a converged optimization.
-        // A Firth refit that exhausted its budget (or stalled its line search at
-        // a non-stationary point) is the typed error carrying its evidence — the
-        // covariance below is never computed for an uncertified iterate.
-        let checkpoint = FixedLambdaCheckpoint::new(
-            FixedLambdaSolverStage::MultinomialFirth,
-            coefficients_active.iter().copied().collect(),
-            p,
-            m,
-            iterations,
-        )
-        .map_err(|reason| {
-            EstimationError::InvalidInput(format!(
-                "multinomial Firth solve produced an invalid internal checkpoint: {reason}"
-            ))
-        })?;
-        return Err(EstimationError::FixedLambdaNewtonDidNotConverge {
-            context: "fit_penalized_multinomial (Firth-penalized objective)".to_string(),
-            reason: stall_reason,
-            objective_value: -objective(&coefficients_active, final_logdet_info)?,
-            stationarity: FixedLambdaStationarityEvidence {
-                kind: FixedLambdaResidualKind::NewtonDecrement,
-                residual: final_decrement,
-                bound: tol,
-            },
-            checkpoint,
-        });
-    }
-
-    // Laplace covariance H⁻¹ at the converged mode (block-ordered θ[a·P+i]).
-    // A covariance that cannot be factored at a certified mode is a hard error,
-    // never a silent zero matrix (a zero covariance is a false certainty claim).
-    let (coefficient_covariance, _) = invert_spd(&hmat, "penalized Hessian covariance")?;
-
-    Ok(MultinomialFitOutputs {
-        coefficients_active,
-        fitted_probabilities: probs,
-        iterations,
-        // The objective the solve maximized, ℓ*(β̂), negated.
-        penalized_neg_log_likelihood: -(log_likelihood - penalty_term + 0.5 * final_logdet_info),
-        deviance: -2.0 * log_likelihood,
-        coefficient_covariance,
-        objective: MultinomialFixedLambdaObjective::FirthPenalizedLikelihood {
-            separation,
-            log_det_information: final_logdet_info,
-        },
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5084,8 +4568,6 @@ fn log_odds_interval(mean: f64, standard_error: f64, z: f64) -> (f64, f64) {
 mod fisher_override_tests {
     use super::*;
 
-    use ndarray::Array3;
-
     fn toy() -> (Array2<f64>, Array2<f64>, Array2<f64>, Array1<f64>) {
         let n = 15;
         let p = 2;
@@ -5121,7 +4603,6 @@ mod fisher_override_tests {
                 fisher_w_override: over,
                 max_iter: 50,
                 tol: 1.0e-9,
-                resume_from: None,
             })
             .expect("fit must succeed")
         };
@@ -5148,7 +4629,6 @@ mod fisher_override_tests {
             fisher_w_override: None,
             max_iter: 0,
             tol: 1.0e-9,
-            resume_from: None,
         })
         .expect_err("a zero-budget Newton solve must not mint a multinomial fit");
         assert!(matches!(
@@ -5161,71 +4641,6 @@ mod fisher_override_tests {
                 && checkpoint.stage() == FixedLambdaSolverStage::MultinomialNewton
                 && checkpoint.completed_iterations() == 0
         ));
-    }
-
-    #[test]
-    fn fixed_lambda_checkpoint_resume_matches_uninterrupted_solve() {
-        let (design, y, penalty, lambdas) = toy();
-        let interrupted = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 1,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect_err("one Newton step must leave this coupled fit uncertified");
-        let checkpoint = match interrupted {
-            EstimationError::FixedLambdaNewtonDidNotConverge { checkpoint, .. } => checkpoint,
-            other => panic!("unexpected interruption error: {other}"),
-        };
-        assert_eq!(
-            checkpoint.stage(),
-            FixedLambdaSolverStage::MultinomialNewton
-        );
-        assert_eq!(checkpoint.completed_iterations(), 1);
-
-        let resumed = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 49,
-            tol: 1.0e-9,
-            resume_from: Some(&checkpoint),
-        })
-        .expect("resumed multinomial solve must converge");
-        let uninterrupted = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 50,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect("uninterrupted multinomial solve must converge");
-
-        assert_eq!(resumed.iterations, uninterrupted.iterations);
-        assert_eq!(
-            resumed.coefficients_active,
-            uninterrupted.coefficients_active
-        );
-        assert_eq!(
-            resumed.penalized_neg_log_likelihood,
-            uninterrupted.penalized_neg_log_likelihood,
-        );
-        assert_eq!(
-            resumed.coefficient_covariance,
-            uninterrupted.coefficient_covariance,
-        );
     }
 
     #[test]
@@ -5243,7 +4658,6 @@ mod fisher_override_tests {
             fisher_w_override: Some(bad.view()),
             max_iter: 50,
             tol: 1.0e-9,
-            resume_from: None,
         })
         .expect_err("wrong active-block shape must error");
         assert!(format!("{err}").contains("fisher_w_override shape"));
@@ -5267,7 +4681,6 @@ mod fisher_override_tests {
                 fisher_w_override: Some(over.view()),
                 max_iter: 50,
                 tol: 1.0e-9,
-                resume_from: None,
             })
             .expect("override fit must converge")
         };
@@ -5354,7 +4767,6 @@ mod fisher_override_tests {
             fisher_w_override: None,
             max_iter: 80,
             tol: 1.0e-12,
-            resume_from: None,
         })
         .expect("Firth/Jeffreys prior keeps the separated multinomial fit finite (#1854)");
         assert!(
@@ -5716,10 +5128,6 @@ mod fisher_override_tests {
         let (design, y, penalty, lambdas) = toy();
         let n = design.nrows();
         let m = y.ncols() - 1;
-        // #2344: toy() now carries K per-class lambdas for the multinomial
-        // ENTRY; the direct Centered-metric ENGINE calls below read
-        // M = lambdas.len(), so hand them the M-length shared-lambda vector.
-        let engine_lambdas = Array1::<f64>::from_elem(m, lambdas[0]);
         // Analytic block at β = 0: p_a = 1/K = 1/3, so diag = p_a(1−p_a),
         // off-diag = −p_a p_b. Scale that exact block by 4.
         let pk = 1.0 / (y.ncols() as f64);
@@ -5732,48 +5140,25 @@ mod fisher_override_tests {
                 }
             }
         }
-        let likelihood =
-            MultinomialLogitLikelihood::with_classes(y.ncols()).expect("test class count is valid");
-        let scaled = fit_penalized_vector_glm(
-            PenalizedVectorGlmInputs {
+        let first_step = |over: Option<ArrayView3<'_, f64>>| {
+            match fit_penalized_multinomial(MultinomialFitInputs {
                 design: design.view(),
-                y: y.view(),
-                offset: None,
+                y_one_hot: y.view(),
                 penalty: penalty.view(),
-                lambdas: engine_lambdas.view(),
-                fisher_w_override: Some(over.view()),
+                lambdas: lambdas.view(),
+                row_weights: None,
+                fisher_w_override: over,
                 max_iter: 1,
                 tol: 1.0e-9,
-                class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Centered,
-                resume_from: None,
-            },
-            &likelihood,
-            "multinomial scaled-curvature first-step test",
-        )
-        .expect("scaled-curvature engine step must be finite");
-        let analytic = fit_penalized_vector_glm(
-            PenalizedVectorGlmInputs {
-                design: design.view(),
-                y: y.view(),
-                offset: None,
-                penalty: penalty.view(),
-                lambdas: engine_lambdas.view(),
-                fisher_w_override: None,
-                max_iter: 1,
-                tol: 1.0e-9,
-                class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Centered,
-                resume_from: None,
-            },
-            &likelihood,
-            "multinomial analytic-curvature first-step test",
-        )
-        .expect("analytic-curvature engine step must be finite");
-        let checkpoint_coefficients = |solve| match solve {
-            VectorGlmSolve::Converged(fit) => fit.coefficients,
-            VectorGlmSolve::Stalled(stall) => stall.coefficients,
+            }) {
+                Err(EstimationError::FixedLambdaNewtonDidNotConverge { checkpoint, .. }) => {
+                    checkpoint.values().to_vec()
+                }
+                other => panic!("one step must not converge, got {other:?}"),
+            }
         };
-        let scaled = checkpoint_coefficients(scaled);
-        let analytic = checkpoint_coefficients(analytic);
+        let scaled = first_step(Some(over.view()));
+        let analytic = first_step(None);
         let differs = scaled
             .iter()
             .zip(analytic.iter())
@@ -5801,7 +5186,6 @@ mod fisher_override_tests {
             fisher_w_override: None,
             max_iter: 50,
             tol: 1.0e-9,
-            resume_from: None,
         })
         .expect("fit must succeed");
         let cov = &fit.coefficient_covariance;
@@ -5967,7 +5351,6 @@ mod separation_firth_tests {
             fisher_w_override: None,
             max_iter: 300,
             tol: 1e-10,
-            resume_from: None,
         })
         .expect("fixed-λ multinomial fit must converge")
     }
@@ -6014,7 +5397,6 @@ mod separation_firth_tests {
             fisher_w_override: None,
             max_iter: 300,
             tol: 1e-10,
-            resume_from: None,
         })
         .expect("separated multinomial must engage Firth and return a fit, not error");
 
@@ -6070,7 +5452,6 @@ mod separation_firth_tests {
             fisher_w_override: None,
             max_iter: 300,
             tol: 1e-10,
-            resume_from: None,
         })
         .expect("separated multinomial must return a Firth fit");
 
@@ -6101,91 +5482,34 @@ mod separation_firth_tests {
         // `converged` flag; now budget exhaustion is a typed error carrying the
         // iteration count and objective evidence.
         //
-        // Angle: run the SAME separated problem that converges under a full
-        // budget (`separation_engages_firth_finite_converged_fit`) but starve the
-        // iteration budget so it provably cannot reach the interior Firth mode.
-        // The honest outcome is a typed error, not an inspectable fit.
+        // The same problem converges under a full budget in
+        // `separation_engages_firth_finite_converged_fit`; one iteration cannot reach its mode.
         let (design, y, penalty, lambdas) = separated_three_class();
-        let witness = certify_multinomial_separation(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-        )
-        .expect("separation check")
-        .expect("separated data");
-
-        let truncated = fit_penalized_multinomial_firth(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-            1, // one Newton iteration — far from the separated mode
-            1e-12,
-            witness.clone(),
-            None,
-        )
-        .expect_err("a one-iteration Firth solve must not mint a fit");
-        let checkpoint = match truncated {
-            EstimationError::FixedLambdaNewtonDidNotConverge {
-                objective_value,
-                stationarity,
-                checkpoint,
-                ..
-            } => {
-                assert!(objective_value.is_finite());
-                assert_eq!(stationarity.kind, FixedLambdaResidualKind::NewtonDecrement);
-                assert_eq!(checkpoint.stage(), FixedLambdaSolverStage::MultinomialFirth);
-                assert_eq!(checkpoint.completed_iterations(), 1);
-                checkpoint
-            }
-            other => panic!("unexpected Firth interruption error: {other}"),
-        };
-
-        let resumed = fit_penalized_multinomial(MultinomialFitInputs {
+        let truncated = fit_penalized_multinomial(MultinomialFitInputs {
             design: design.view(),
             y_one_hot: y.view(),
             penalty: penalty.view(),
             lambdas: lambdas.view(),
             row_weights: None,
             fisher_w_override: None,
-            max_iter: 299,
-            tol: 1e-10,
-            resume_from: Some(&checkpoint),
+            max_iter: 1,
+            tol: 1e-12,
         })
-        .expect("Firth checkpoint must resume to the certified mode");
-
-        // Contrast: with a full budget the same problem does reach stationarity
-        // and returns the convergence-only result type.
-        let uninterrupted = fit_penalized_multinomial_firth(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-            300,
-            1e-10,
-            witness,
-            None,
-        )
-        .expect("multinomial Firth solve must converge under a full budget");
-        assert_eq!(resumed.iterations, uninterrupted.iterations);
-        assert_eq!(resumed.objective, uninterrupted.objective);
-        assert_eq!(
-            resumed.coefficients_active,
-            uninterrupted.coefficients_active
-        );
-        assert_eq!(
-            resumed.penalized_neg_log_likelihood,
-            uninterrupted.penalized_neg_log_likelihood,
-        );
-        assert_eq!(
-            resumed.coefficient_covariance,
-            uninterrupted.coefficient_covariance,
-        );
+        .expect_err("a one-iteration Firth solve must not mint a fit");
+        match truncated {
+            EstimationError::FixedLambdaNewtonDidNotConverge {
+                objective_value,
+                checkpoint,
+                ..
+            } => {
+                assert!(objective_value.is_finite());
+                assert_eq!(checkpoint.stage(), FixedLambdaSolverStage::MultinomialFirth);
+                assert_eq!(checkpoint.completed_iterations(), 1);
+            }
+            other => panic!("unexpected Firth interruption error: {other}"),
+        }
     }
+
     #[test]
     fn separable_data_select_firth_before_fitting_and_report_its_objective() {
         // #4173: the objective is chosen from the data before any Newton step,

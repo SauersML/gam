@@ -312,7 +312,6 @@ fn latent_multi_output_fit_to_pydict<'py>(
                 fisher_w_override: multinomial_fisher_active.as_ref().map(|a| a.view()),
                 max_iter,
                 tol,
-                resume_from: None,
             },
         )
         .map_err(|err| py_value_error(err.to_string()))?;
@@ -454,7 +453,6 @@ fn fit_penalized_multinomial_pyfunc<'py>(
             fisher_w_override: None,
             max_iter,
             tol,
-            resume_from: None,
         },
     )
     .map_err(|err| py_value_error(err.to_string()))?;

@@ -56,9 +56,7 @@
 //! convergence semantics, same `(N, K)` fitted-probability output.
 
 use crate::model_types::EstimationError;
-use crate::penalized_vector_glm::{
-    PenalizedVectorGlmInputs, VectorGlmSolve, fit_penalized_vector_glm,
-};
+use crate::penalized_vector_glm::{PenalizedVectorGlmInputs, fit_penalized_vector_glm};
 use crate::vector_response::{VectorLikelihood, validate_vector_likelihood_inputs};
 use crate::bernoulli_link::{
     bernoulli_natural_jet, bernoulli_natural_observation,
@@ -144,18 +142,28 @@ struct BinomialMultiLikelihood<'a> {
 }
 
 impl VectorLikelihood for BinomialMultiLikelihood<'_> {
-    /// `Σ_{n,a} w_n [ y_{n,a} log μ_{n,a} + (1 − y_{n,a}) log(1 − μ_{n,a}) ]`,
-    /// evaluated through cancellation-free log-probability towers. No fitted
-    /// probability is clamped, so value, score, and Fisher curvature remain
-    /// derivatives of one likelihood even in representable link tails.
     fn log_lik(
         &self,
         eta: ArrayView2<'_, f64>,
         y: ArrayView2<'_, f64>,
     ) -> Result<f64, EstimationError> {
-        validate_vector_likelihood_inputs("BinomialMultiLikelihood::log_lik", eta, y, None)?;
+        Ok(self.value_gradient_hessian(eta, y)?.0)
+    }
+
+    /// Value `Σ_{n,a} w_n [ y log μ + (1 − y) log(1 − μ) ]`, score, and the Fisher curvature
+    /// `w_n (dμ/dη)²/[μ(1−μ)]` on each block's diagonal, from the link's log-probability jets.
+    /// No fitted probability is clamped, so the three belong to one likelihood in the link
+    /// tails too.
+    fn value_gradient_hessian(
+        &self,
+        eta: ArrayView2<'_, f64>,
+        y: ArrayView2<'_, f64>,
+    ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError> {
+        validate_vector_likelihood_inputs("BinomialMultiLikelihood", eta, y, None)?;
         let (n, k) = eta.dim();
-        let mut acc = 0.0_f64;
+        let mut value = 0.0_f64;
+        let mut gradient = Array2::<f64>::zeros((n, k));
+        let mut hessian = Array3::<f64>::zeros((n, k, k));
         for row in 0..n {
             let w = self.measure.row_weight(row);
             if w == 0.0 {
@@ -164,76 +172,12 @@ impl VectorLikelihood for BinomialMultiLikelihood<'_> {
             for a in 0..k {
                 let observation =
                     bernoulli_natural_observation(row, y[[row, a]], eta[[row, a]], &self.link)?;
-                acc += w * observation.log_likelihood;
+                value += w * observation.log_likelihood;
+                gradient[[row, a]] = w * observation.score;
+                hessian[[row, a, a]] = (w.ln() + observation.log_fisher).exp();
             }
         }
-        Ok(acc)
-    }
-
-    /// `∂ log L / ∂η`, evaluated from the link's log-probability derivatives.
-    fn grad_eta(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        y: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        validate_vector_likelihood_inputs("BinomialMultiLikelihood::grad_eta", eta, y, None)?;
-        let (n, k) = eta.dim();
-        let mut out = Array2::<f64>::zeros((n, k));
-        for row in 0..n {
-            let w = self.measure.row_weight(row);
-            if w == 0.0 {
-                continue;
-            }
-            for a in 0..k {
-                let observation =
-                    bernoulli_natural_observation(row, y[[row, a]], eta[[row, a]], &self.link)?;
-                out[[row, a]] = w * observation.score;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Per-output Fisher curvature `w_n (dμ/dη)²/[μ(1−μ)]`.
-    fn hess_diag(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        y: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        validate_vector_likelihood_inputs("BinomialMultiLikelihood::hess_diag", eta, y, None)?;
-        let (n, k) = eta.dim();
-        let mut out = Array2::<f64>::zeros((n, k));
-        for row in 0..n {
-            let w = self.measure.row_weight(row);
-            if w == 0.0 {
-                continue;
-            }
-            for a in 0..k {
-                let observation =
-                    bernoulli_natural_observation(row, y[[row, a]], eta[[row, a]], &self.link)?;
-                out[[row, a]] = (w.ln() + observation.log_fisher).exp();
-            }
-        }
-        Ok(out)
-    }
-
-    /// Row-diagonal Fisher block `H_{n,a,b} = δ_{ab} · w_n I_{n,a}`.
-    /// The independent columns have no cross-output coupling, so the off-diagonal
-    /// entries are identically zero; lifting [`Self::hess_diag`] onto the per-row
-    /// diagonal (the [`VectorLikelihood`] default) is exact here.
-    fn hess_block(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        y: ArrayView2<'_, f64>,
-    ) -> Result<Array3<f64>, EstimationError> {
-        let diag = self.hess_diag(eta, y)?;
-        let (n, k) = diag.dim();
-        let mut out = Array3::<f64>::zeros((n, k, k));
-        for row in 0..n {
-            for a in 0..k {
-                out[[row, a, a]] = diag[[row, a]];
-            }
-        }
-        Ok(out)
+        Ok((value, gradient, hessian))
     }
 }
 
@@ -256,13 +200,9 @@ pub fn fit_penalized_binomial_multi(
     } = inputs;
 
     // ──────────────────────── family-specific validation ───────────────────
-    // The engine re-validates the shared geometry (nonempty design, penalty
-    // shape, λ finiteness/non-negativity, override `(N, M, M)` shape, finite
-    // design), but the binomial family owns three preconditions the generic
-    // scaffold cannot know: the response must be a `[0, 1]` proportion, the
-    // optional row weights must be finite and non-negative, and the optional
-    // curvature override must be **row-diagonal** (independent columns carry no
-    // cross-output coupling, so a non-zero off-diagonal cannot be represented).
+    // The engine validates the shared geometry. The binomial family owns what it cannot know:
+    // the response is a `[0, 1]` proportion, λ and the row weights are finite and non-negative,
+    // and a curvature override is **row-diagonal**.
     let n_obs = design.nrows();
     let (y_rows, k) = y.dim();
     if y_rows != n_obs {
@@ -280,6 +220,13 @@ pub fn fit_penalized_binomial_multi(
             "fit_penalized_binomial_multi: lambdas length {} ≠ K = {k}",
             lambdas.len()
         );
+    }
+    for (index, &lambda) in lambdas.iter().enumerate() {
+        if !(lambda.is_finite() && lambda >= 0.0) {
+            crate::bail_invalid_estim!(
+                "fit_penalized_binomial_multi: lambdas[{index}] must be finite and ≥ 0 (got {lambda})"
+            );
+        }
     }
     measure.validate(n_obs).map_err(|error| {
         EstimationError::InvalidInput(format!(
@@ -333,38 +280,22 @@ pub fn fit_penalized_binomial_multi(
         measure,
         link: link.clone(),
     };
-    let solve = fit_penalized_vector_glm(
+    let class_metric = Array2::from_diag(&lambdas);
+    let fit = fit_penalized_vector_glm(
         PenalizedVectorGlmInputs {
             design,
             y,
             offset,
             penalty,
-            lambdas,
+            class_metric: class_metric.view(),
             fisher_w_override,
             max_iter,
             tol,
-            // Independent-binomial columns ARE genuinely independent outputs, so
-            // the per-output Diagonal penalty is correct here (the #1587 Centered
-            // metric is softmax-specific — there is no shared reference class).
-            class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Diagonal,
-            resume_from: None,
+            stage: FixedLambdaSolverStage::BinomialMultiNewton,
         },
         &likelihood,
         "fit_penalized_binomial_multi",
     )?;
-
-    let fit = match solve {
-        VectorGlmSolve::Converged(fit) => fit,
-        VectorGlmSolve::Stalled(stall) => {
-            // SPEC: a fit object must only ever come from a converged
-            // optimization. Exhausting `max_iter` is a typed error carrying
-            // evidence from the checkpoint, never an `Ok` with a flag.
-            return Err(stall.into_nonconvergence_error(
-                FixedLambdaSolverStage::BinomialMultiNewton,
-                "fit_penalized_binomial_multi (fixed-λ vector-GLM damped Newton)",
-            )?);
-        }
-    };
 
     let mut fitted = Array2::<f64>::zeros(fit.eta.dim());
     for ((row, output), value) in fitted.indexed_iter_mut() {
@@ -537,18 +468,10 @@ mod tests {
                 .expect("zero-weight value"),
             0.0
         );
-        assert_eq!(
-            likelihood
-                .grad_eta(eta.view(), y.view())
-                .expect("zero-weight score")[[0, 0]],
-            0.0
-        );
-        assert_eq!(
-            likelihood
-                .hess_diag(eta.view(), y.view())
-                .expect("zero-weight Fisher")[[0, 0]],
-            0.0
-        );
+        let (value, score, fisher) = likelihood
+            .value_gradient_hessian(eta.view(), y.view())
+            .expect("zero-weight derivatives");
+        assert_eq!((value, score[[0, 0]], fisher[[0, 0, 0]]), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -687,52 +610,28 @@ mod tests {
                 over[[row, a, a]] = 0.25 * 4.0; // 4× the analytic curvature
             }
         }
-        let unit_weights = Array1::<f64>::ones(n);
-        let link = logit_link();
-        let likelihood = BinomialMultiLikelihood {
-            measure: SeparableCellMeasure::row_weighted(unit_weights.view()),
-            link,
-        };
-        let scaled = fit_penalized_vector_glm(
-            PenalizedVectorGlmInputs {
+        let weights = Array1::<f64>::ones(n);
+        let first_step = |over: Option<ArrayView3<'_, f64>>| {
+            match fit_penalized_binomial_multi(BinomialMultiFitInputs {
                 design: design.view(),
                 y: y.view(),
+                link: logit_link(),
                 offset: None,
                 penalty: penalty.view(),
                 lambdas: lambdas.view(),
-                fisher_w_override: Some(over.view()),
+                measure: SeparableCellMeasure::row_weighted(weights.view()),
+                fisher_w_override: over,
                 max_iter: 1,
                 tol: 1.0e-9,
-                class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Diagonal,
-                resume_from: None,
-            },
-            &likelihood,
-            "binomial scaled-curvature first-step test",
-        )
-        .expect("scaled-curvature engine step must be finite");
-        let analytic = fit_penalized_vector_glm(
-            PenalizedVectorGlmInputs {
-                design: design.view(),
-                y: y.view(),
-                offset: None,
-                penalty: penalty.view(),
-                lambdas: lambdas.view(),
-                fisher_w_override: None,
-                max_iter: 1,
-                tol: 1.0e-9,
-                class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Diagonal,
-                resume_from: None,
-            },
-            &likelihood,
-            "binomial analytic-curvature first-step test",
-        )
-        .expect("analytic-curvature engine step must be finite");
-        let checkpoint_coefficients = |solve| match solve {
-            VectorGlmSolve::Converged(fit) => fit.coefficients,
-            VectorGlmSolve::Stalled(stall) => stall.coefficients,
+            }) {
+                Err(EstimationError::FixedLambdaNewtonDidNotConverge { checkpoint, .. }) => {
+                    checkpoint.values().to_vec()
+                }
+                other => panic!("one step must not converge, got {other:?}"),
+            }
         };
-        let scaled = checkpoint_coefficients(scaled);
-        let analytic = checkpoint_coefficients(analytic);
+        let scaled = first_step(Some(over.view()));
+        let analytic = first_step(None);
         let differs = scaled
             .iter()
             .zip(analytic.iter())

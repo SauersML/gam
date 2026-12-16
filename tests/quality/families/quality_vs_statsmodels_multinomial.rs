@@ -196,7 +196,6 @@ fn multinomial_logit_recovers_true_softmax_and_beats_statsmodels() {
         fisher_w_override: None,
         max_iter: 100,
         tol: 1e-10,
-        resume_from: None,
     })
     .expect("gam multinomial fit");
 
@@ -535,7 +534,6 @@ fn multinomial_logit_recovers_true_softmax_and_beats_statsmodels_on_real_data() 
         fisher_w_override: None,
         max_iter: 100,
         tol: 1e-10,
-        resume_from: None,
     })
     .expect("gam multinomial fit on penguins");
     let gam_coef = out.coefficients_active.clone();

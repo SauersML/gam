@@ -81,57 +81,21 @@ fn validate_row_weights(weights: &Array1<f64>, n: usize) -> Result<(), Estimatio
     Ok(())
 }
 
-/// Connector trait the shared [`crate::penalized_vector_glm`] engine plugs
-/// into.
+/// What the shared [`crate::penalized_vector_glm`] engine needs of a likelihood.
 ///
-/// `eta` is the `(N, M)` linear predictor; `y` is the `(N, M)` target. The
-/// implementation is responsible for any link inversion. The `hess_diag`
-/// return is the per-element diagonal of the per-row Hessian block.
+/// `eta` is the `(N, M)` linear predictor. The implementation owns its inverse link and the
+/// column count of the response `y`.
 pub trait VectorLikelihood {
-    /// log p(Y | η).
+    /// `log p(Y | η)`.
     fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError>;
 
-    /// ∂ log p(Y | η) / ∂ η, shape (N, M).
-    fn grad_eta(
+    /// `log p(Y | η)`, its gradient `(N, M)` and its negative Hessian, one `(M, M)` block per
+    /// row, all in `η`.
+    fn value_gradient_hessian(
         &self,
         eta: ArrayView2<f64>,
         y: ArrayView2<f64>,
-    ) -> Result<Array2<f64>, EstimationError>;
-
-    /// Diagonal of the per-row Hessian −∂² log p / ∂ η ∂ η, shape (N, M).
-    fn hess_diag(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<Array2<f64>, EstimationError>;
-
-    /// Per-row dense Hessian block −∂² log p / ∂η_a ∂η_b, shape (N, M, M).
-    ///
-    /// Default implementation lifts [`Self::hess_diag`] onto the per-row
-    /// diagonal, valid only when the per-row Hessian is genuinely diagonal
-    /// across outputs (e.g. independent binomial columns). Likelihoods with
-    /// off-diagonal output coupling must override this, as multinomial-logit
-    /// does (per-row Fisher block `p_a (δ_ab − p_b)`).
-    ///
-    /// The returned array is consumed by
-    /// [`gam_solve::pirls::dense_block_xtwx`] /
-    /// `gam_solve::pirls::dense_block_xtwy` to build `XᵀWX` and `XᵀWy`
-    /// for vector-response IRLS in output-major coefficient ordering.
-    fn hess_block(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<Array3<f64>, EstimationError> {
-        let diag = self.hess_diag(eta, y)?;
-        let (n, m) = diag.dim();
-        let mut out = Array3::<f64>::zeros((n, m, m));
-        for row in 0..n {
-            for j in 0..m {
-                out[[row, j, j]] = diag[[row, j]];
-            }
-        }
-        Ok(out)
-    }
+    ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError>;
 }
 
 pub(crate) fn validate_vector_likelihood_inputs(
@@ -209,7 +173,7 @@ pub(crate) fn validate_vector_likelihood_inputs(
 /// ```
 ///
 /// This is the standard reference-coded multinomial-logit GLM. The dense
-/// per-row block flows through [`VectorLikelihood::hess_block`] into
+/// per-row block flows through [`VectorLikelihood::value_gradient_hessian`] into
 /// [`gam_solve::pirls::dense_block_xtwx`], which builds the stacked
 /// `XᵀWX` in output-major coefficient ordering `β = [β_0; β_1; …; β_{K-2}]`
 /// with each per-class block of size `(P, P)`.
@@ -249,7 +213,7 @@ impl MultinomialLogitLikelihood {
     }
 
     #[inline]
-    fn row_weight(&self, n: usize) -> f64 {
+    pub(crate) fn row_weight(&self, n: usize) -> f64 {
         self.row_weights.as_ref().map_or(1.0, |w| w[n])
     }
 
@@ -303,19 +267,7 @@ impl MultinomialLogitLikelihood {
         })
     }
 
-    /// Log-likelihood, its gradient and its negative Hessian in `eta`, from one normalization per row.
-    pub(crate) fn value_gradient_hessian(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError> {
-        let m = self.active_classes;
-        let mut hessian = Array3::<f64>::zeros((eta.nrows(), m, m));
-        let (value, gradient) = self.evaluate_rows(eta, y, Some(&mut hessian))?;
-        Ok((value, gradient, hessian))
-    }
-
-    /// [`Self::value_gradient_hessian`] for callers that do not need the curvature.
+    /// The log-likelihood and its gradient in `eta`, for callers that do not need the curvature.
     pub(crate) fn value_gradient(
         &self,
         eta: ArrayView2<f64>,
@@ -389,97 +341,18 @@ impl MultinomialLogitLikelihood {
 
 impl VectorLikelihood for MultinomialLogitLikelihood {
     fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError> {
-        let n = eta.nrows();
+        Ok(self.value_gradient(eta, y)?.0)
+    }
+
+    fn value_gradient_hessian(
+        &self,
+        eta: ArrayView2<f64>,
+        y: ArrayView2<f64>,
+    ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError> {
         let m = self.active_classes;
-        let k = self.total_classes();
-        if y.dim() != (n, k) {
-            crate::bail_invalid_estim!(
-                "MultinomialLogitLikelihood::log_lik: response shape {:?} must be ({n}, {k})",
-                y.dim()
-            );
-        }
-        validate_vector_likelihood_inputs(
-            "MultinomialLogitLikelihood::log_lik active response",
-            eta,
-            y.slice(ndarray::s![.., ..m]),
-            Some(m),
-        )?;
-        let mut eta_row = vec![0.0_f64; m];
-        let mut response_row = vec![0.0_f64; k];
-        let mut negative_log_likelihood = 0.0_f64;
-        for row in 0..n {
-            for axis in 0..m {
-                eta_row[axis] = eta[[row, axis]];
-            }
-            for class in 0..k {
-                response_row[class] = y[[row, class]];
-            }
-            negative_log_likelihood += self
-                .row_program(row, &eta_row, &response_row)?
-                .negative_log_likelihood();
-        }
-        Ok(-negative_log_likelihood)
-    }
-
-    fn grad_eta(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        Ok(self.value_gradient(eta, y)?.1)
-    }
-
-    fn hess_diag(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        // Per-row diagonal of the (M, M) Fisher block:
-        //     H_{n,a,a} = w_n · p_{n,a} · (1 − p_{n,a})
-        // Provided for callers that explicitly want the diagonal-only
-        // preconditioner; the joint dense block ships through `hess_block`.
-        let n = eta.nrows();
-        let m = self.active_classes;
-        let k = self.total_classes();
-        if y.dim() != (n, k) {
-            crate::bail_invalid_estim!(
-                "MultinomialLogitLikelihood::hess_diag: response shape {:?} must be ({n}, {k})",
-                y.dim()
-            );
-        }
-        validate_vector_likelihood_inputs(
-            "MultinomialLogitLikelihood::hess_diag active response",
-            eta,
-            y.slice(ndarray::s![.., ..m]),
-            Some(m),
-        )?;
-        let mut out = Array2::<f64>::zeros((n, m));
-        let mut eta_row = vec![0.0_f64; m];
-        let mut response_row = vec![0.0_f64; k];
-        let mut probabilities = vec![0.0_f64; k];
-        let mut diagonal = vec![0.0_f64; m];
-        for row in 0..n {
-            for axis in 0..m {
-                eta_row[axis] = eta[[row, axis]];
-            }
-            for class in 0..k {
-                response_row[class] = y[[row, class]];
-            }
-            self.row_program(row, &eta_row, &response_row)?
-                .hessian_diagonal_into(&mut probabilities, &mut diagonal);
-            for axis in 0..m {
-                out[[row, axis]] = diagonal[axis];
-            }
-        }
-        Ok(out)
-    }
-
-    fn hess_block(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<Array3<f64>, EstimationError> {
-        Ok(self.value_gradient_hessian(eta, y)?.2)
+        let mut hessian = Array3::<f64>::zeros((eta.nrows(), m, m));
+        let (value, gradient) = self.evaluate_rows(eta, y, Some(&mut hessian))?;
+        Ok((value, gradient, hessian))
     }
 }
 
@@ -551,11 +424,7 @@ mod tests {
             "eta[0,1] must be finite",
         );
         expect_invalid_input!(
-            likelihood.grad_eta(eta.view(), response.view()),
-            "eta[0,1] must be finite",
-        );
-        expect_invalid_input!(
-            likelihood.hess_block(eta.view(), response.view()),
+            likelihood.value_gradient_hessian(eta.view(), response.view()),
             "eta[0,1] must be finite",
         );
     }

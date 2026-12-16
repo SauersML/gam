@@ -267,12 +267,9 @@ impl std::fmt::Display for DominanceRefusalKind {
     }
 }
 
-/// Fixed-lambda solver stage that owns a resumable coefficient checkpoint.
-///
-/// The multinomial fitter has two distinct objectives: the ordinary softmax
-/// likelihood and the Firth/Jeffreys separation refit. Recording the stage is
-/// therefore part of correctness: a Firth checkpoint must resume the Firth
-/// objective rather than being mistaken for an ordinary multinomial start.
+/// The fixed-lambda solve a coefficient checkpoint comes from. The multinomial fitter has two
+/// objectives: the penalized softmax likelihood, and the same with the Firth/Jeffreys term for
+/// separated data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FixedLambdaSolverStage {
     BinomialMultiNewton,
@@ -346,9 +343,8 @@ impl core::fmt::Display for FixedLambdaStationarityEvidence {
 ///
 /// Coefficients are row-major with shape `(rows, cols)`, where rows are the
 /// per-output coefficient count and columns are active outputs/classes. The
-/// values deliberately remain private so diagnostics cannot accidentally dump
-/// a potentially large coefficient vector; resume code accesses them through
-/// [`Self::values`] after calling [`Self::validate`].
+/// values are private so that a diagnostic cannot dump a large coefficient
+/// vector by accident; [`Self::values`] gives them.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct FixedLambdaCheckpoint {
     stage: FixedLambdaSolverStage,
@@ -377,8 +373,7 @@ impl FixedLambdaCheckpoint {
         Ok(checkpoint)
     }
 
-    /// Validate persisted checkpoint geometry and coefficient finiteness before
-    /// rebuilding an ndarray view in a resumed solver.
+    /// Check that the shape matches the coefficient count and that every coefficient is finite.
     pub fn validate(&self) -> Result<(), String> {
         if self.rows == 0 || self.cols == 0 {
             return Err(format!(
@@ -547,9 +542,8 @@ pub enum EstimationError {
 
     #[error(
         "{context} did not certify a stationary fixed-lambda optimum after {} iteration(s): \
-         {reason}; final minimized objective {objective_value:.6e}; {stationarity}. A fit is \
-         only minted from a converged optimization; resume by passing the carried checkpoint \
-         through the fixed-lambda input's `resume_from` field ({checkpoint}).",
+         {reason}; final minimized objective {objective_value:.6e}; {stationarity} \
+         ({checkpoint}). A fit is only minted from a converged optimization.",
         .checkpoint.completed_iterations()
     )]
     FixedLambdaNewtonDidNotConverge {

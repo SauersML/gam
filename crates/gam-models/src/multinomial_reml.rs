@@ -33,7 +33,7 @@
 //! block all flow through [`MultinomialLogitLikelihood`], which is the canonical
 //! softmax-with-implicit-reference implementation. Because the logit is the
 //! canonical link of the multinomial family, observed = expected information
-//! row-wise, so the same `hess_block` payload that drives the inner Newton
+//! row-wise, so the same Fisher blocks that drive the inner Newton
 //! step also serves the outer Laplace / REML curvature.
 //!
 //! Stacked-coefficient ordering uses output-major layout
@@ -41,11 +41,11 @@
 //! The joint Hessian is then exactly
 //!
 //! ```text
-//!     H(β) = block( dense_block_xtwx(X, hess_block(η, y)) )
+//!     H(β) = block( dense_block_xtwx(X, fisher_blocks(η)) )
 //!          + diag_a( λ_a · S )
 //! ```
 //!
-//! and its β-dependence is genuine: row weights inside `hess_block` are
+//! and its β-dependence is genuine: row weights inside the blocks are
 //! `w_n · (δ_ab p_a − p_a p_b)`, so `D_β H` along a direction `d_β`
 //! contracts the softmax derivative `∂p_a/∂η_c = p_a (δ_ac − p_c)` against
 //! the row of `X d_β`. The directional-derivative kernels below implement
@@ -260,18 +260,6 @@ impl<'row> MultinomialLogitRowProgram<'row> {
             gradient[axis] = self.weight * (probabilities[axis] - self.response[axis]);
         }
         self.negative_log_likelihood_from_normalization(shift, log_centered_denominator)
-    }
-
-    /// Diagonal-only structure-compiled Hessian lowering. This preserves the
-    /// O(M) preconditioner path without reintroducing a second softmax formula.
-    pub(crate) fn hessian_diagonal_into(&self, probabilities: &mut [f64], diagonal: &mut [f64]) {
-        let active_classes = self.eta.len();
-        assert_eq!(diagonal.len(), active_classes);
-        self.probabilities_into(probabilities);
-        for axis in 0..active_classes {
-            let probability = probabilities[axis];
-            diagonal[axis] = self.weight * probability * (1.0 - probability);
-        }
     }
 
     /// Structure-compiled value/gradient/Hessian lowering of the semantic row.
@@ -1853,7 +1841,7 @@ impl MultinomialFamily {
     /// `(K-1)P × (K-1)P` dense Hessian.
     ///
     /// Mathematically identical to
-    /// `assemble_joint_hessian(hess_block(η)).dot(v)`; the result agrees with
+    /// `assemble_joint_hessian(fisher_blocks(η)).dot(v)`; the result agrees with
     /// the dense path up to floating-point reassociation of the row sums. The
     /// contraction exploits the rank structure of the per-row Fisher block
     /// `W_{n,a,b} = w_n (δ_ab p_{n,a} − p_{n,a} p_{n,b})` so the off-diagonal

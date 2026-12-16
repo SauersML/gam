@@ -1,1205 +1,384 @@
-//! Generic penalized vector-response GLM Newton solver (fixed λ).
+//! Penalized vector-response GLM at fixed smoothing parameters, by damped Newton.
 //!
-//! This is the shared scaffold extracted from
-//! [`crate::multinomial::fit_penalized_multinomial`] (dense softmax
-//! Fisher block) and
-//! [`crate::binomial_multi::fit_penalized_binomial_multi`]
-//! (row-diagonal independent-binomial Fisher block). Both families fit a
-//! penalized vector-response GLM with a shared design `X ∈ ℝ^{N×P}` and a
-//! shared penalty `S ∈ ℝ^{P×P}` replicated per output, differing **only** in
-//! the per-row Fisher-block algebra and the likelihood/residual. Everything
-//! else — input validation, penalized objective / gradient / Hessian assembly,
-//! damped Newton with backtracking, convergence certification, and the final
-//! penalized-objective / deviance tally — is written once here.
-//!
-//! # Fit problem
-//!
-//! With `β = [β_0; β_1; …; β_{M-1}]` stacked in output-major order
-//! (`β_a ∈ ℝ^P` is the coefficient block for output `a`), minimise the
-//! penalized negative log-likelihood
+//! The solver behind [`crate::multinomial::fit_penalized_multinomial`] and
+//! [`crate::binomial_multi::fit_penalized_binomial_multi`]. With a design `X ∈ ℝ^{N×P}`, a
+//! penalty `S ∈ ℝ^{P×P}` shared by the `M` outputs and one coefficient column per output,
+//! `β = [β_0 … β_{M−1}]`, it minimizes
 //!
 //! ```text
-//!   F(β) = − log L(β) + ½ Σ_{a=0}^{M-1} λ_a · β_aᵀ S β_a
+//!   F(β) = −log L(Xβ + O) + ½ Σ_ab A[a,b]·β_aᵀ S β_b.
 //! ```
 //!
-//! where `log L` and its η-derivatives are supplied by the family's
-//! [`VectorLikelihood`] adapter and `λ_a` is a per-output smoothing parameter
-//! scaling the shared penalty `S`. The active linear predictor is
-//! `η_{n,a} = (X β_a)_n`, shape `(N, M)`.
+//! The two families differ in their [`VectorLikelihood`] and in the class metric `A`: `diag(λ)`
+//! for independent binomial columns, [`equivariant_class_metric`] for the classes of a softmax.
 //!
-//! # Newton step
-//!
-//! Each iteration assembles the coupled penalized Hessian and gradient in
-//! output-major coefficient ordering `flat[a·P + i] = β[i, a]` (matching
-//! [`gam_solve::pirls::dense_block_xtwx`]):
-//!
-//! ```text
-//!   H[a·P + i, b·P + j] = Σ_n W_{n,a,b} · X[n,i] · X[n,j]   (+ δ_{ab} λ_a S[i,j])
-//!   g[a·P + i]          = Σ_n r_{n,a} · X[n,i]              (+ λ_a (S β_a)[i])
-//! ```
-//!
-//! with the per-row Fisher block `W_{n,·,·} = −∂² log L / ∂η ∂η` (the family's
-//! [`VectorLikelihood::hess_block`], or a caller override) and the residual
-//! `r_{n,a} = −∂ log L / ∂η_a` (`−`[`VectorLikelihood::grad_eta`]). The step
-//! `δ = − H⁺ g` is the exact Newton step through one Cholesky factorization when
-//! `H` is positive definite, otherwise the minimum-norm step on `H`'s resolved
-//! positive eigenspace: a rank-deficient block (collinear or quasi-separated
-//! columns under a small per-output λ) takes no step along a direction the data
-//! and penalty do not identify. The step is then accepted by a backtracking line
-//! search on `F` (full step first, halve up to 8 times). Convergence requires
-//! both the relative coefficient step `‖δ‖ / (1 + ‖β‖) ≤ tol` and an exact
-//! curvature-scaled first-order score certificate recomputed at the accepted
-//! final iterate.
-//!
-//! # Fisher-block override
-//!
-//! When `fisher_w_override` is `Some`, each Newton step uses the supplied
-//! per-row `(N, M, M)` curvature block in place of the analytic
-//! [`VectorLikelihood::hess_block`]; the gradient/residual path stays analytic
-//! (issue #349). The two families differ in what they accept off the diagonal:
-//! multinomial admits a full dense block, while independent-binomial columns
-//! only consume the per-output diagonal (a non-zero cross term cannot be
-//! represented by the separable columns). That family-specific precondition is
-//! enforced by the adapter before it constructs the override view; the engine
-//! consumes the symmetric part of whatever block it is given, the only part the
-//! block's quadratic form reads.
+//! Flat coefficient vectors, the Hessian and the covariance are output-major,
+//! `flat[a·P + i] = β[i, a]`, the order of [`gam_solve::pirls::dense_block_xtwx`].
 
 use crate::model_types::EstimationError;
 use crate::vector_response::VectorLikelihood;
 use faer::Side;
-use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh,
-};
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerCholeskyFactor, FaerEigh};
 use gam_problem::{
     FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
     FixedLambdaStationarityEvidence,
 };
 use gam_solve::pirls::dense_block_xtwx;
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, s};
 use opt::{BacktrackConfig, backtracking_line_search};
 
-/// Backtracking budget for the damped-Newton line search: full step first, then
-/// halve up to this many times if the penalized objective fails to decrease.
+/// How often the line search halves a step that does not lower the objective.
 const MAX_BACKTRACKS: usize = 8;
 
-/// Per-step line-search contraction factor (halving).
-const LINE_SEARCH_SHRINK: f64 = 0.5;
-
-/// Class-space metric of the replicated smoothing penalty (#1587).
+/// The class metric of a penalty `Σ_c λ_c·γ_cᵀSγ_c` on the centered class functions
+/// `γ_c = β_c − β̄` of all `K = M + 1` classes, where the reference has `β_c ≡ 0` (#2344):
 ///
-/// * `Diagonal` — the historical `diag_a(λ_a) ⊗ S`: each active output's
-///   coefficient block is penalised independently. Correct for genuinely
-///   independent outputs (independent-binomial columns), but for a *softmax*
-///   multinomial it penalises the reference-anchored log-odds contrasts
-///   `η_a = log(p_a/p_ref)`, so the fit is NOT invariant to the arbitrary
-///   reference-class choice (#1587).
-/// * `Centered` — the reference-symmetric `λ · ((I_{M} − J_{M}/K) ⊗ S)` with a
-///   single shared `λ` (= `lambdas[0]`; the caller must pass uniform `lambdas`)
-///   and `K = M + 1`. This is exactly the symmetric CLR penalty
-///   `Σ_{k=0}^{K-1} β̃_kᵀ S β̃_k` (with `Σ_k β̃_k = 0`) written in the active-class
-///   (ALR) gauge — invariant to which class is the baseline (the multinomial
-///   analogue of #1549's `G^{1/2}` Aitchison whitening). Couples the class
-///   blocks via the `−(λ/K)·S` off-diagonals; the engine already factors a
-///   class-coupled Hessian (the softmax Fisher block is dense), so this is a
-///   penalty-assembly change only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ClassPenaltyMetric {
-    /// Independent per-output penalty `diag_a(λ_a) ⊗ S` (historical default).
-    #[default]
-    Diagonal,
-    /// Reference-symmetric centered penalty `λ·((I − J/K) ⊗ S)`, `K = M + 1`.
-    Centered,
-    /// Permutation-equivariant heterogeneous per-CLASS penalty (#2344, the
-    /// fixed-λ twin of the REML equivariant carrier from `1326d0794`): the
-    /// caller supplies `K = M + 1` lambdas — one per class, REFERENCE CLASS
-    /// INCLUDED — and the quadratic is `Σ_c λ_c · γ_cᵀ S γ_c` on the CENTERED
-    /// class functions `γ_c = β_c − β̄` (with `β_ref ≡ 0`, `β̄ = Σ_b β_b / K`).
-    /// In the active-class (ALR) gauge that is `A(λ) ⊗ S` with the M×M class
-    /// metric `A[a,b] = λ_a δ_ab − (λ_a + λ_b)/K + (Σ_c λ_c)/K²` — closed
-    /// under class relabeling (the (γ_c, λ_c) pairs permute together), unlike
-    /// `Diagonal`'s ALR-anchored family, and collapsing exactly to `Centered`
-    /// when every λ_c is equal. The engine reads `M = lambdas.len() − 1` for
-    /// this variant.
-    EquivariantPerClass,
-}
-
-impl ClassPenaltyMetric {
-    /// Number of ACTIVE outputs `M` implied by a lambda vector under this
-    /// metric: `Diagonal`/`Centered` carry one λ per active output;
-    /// `EquivariantPerClass` carries one λ per CLASS (`K = M + 1`, reference
-    /// included).
-    pub fn active_outputs(self, lambdas_len: usize) -> usize {
-        match self {
-            ClassPenaltyMetric::Diagonal | ClassPenaltyMetric::Centered => lambdas_len,
-            ClassPenaltyMetric::EquivariantPerClass => lambdas_len.saturating_sub(1),
-        }
-    }
-}
-
-/// The M×M equivariant class metric `A[a,b] = Σ_c λ_c·(δ_ca − 1/K)(δ_cb − 1/K)`
-/// over the active (ALR) coordinates, `c` ranging over ALL `K = M + 1` classes
-/// (the reference contributes through its centering row `−𝟙/K`). Expanded:
-/// `A[a,b] = λ_a δ_ab − (λ_a + λ_b)/K + (Σ_c λ_c)/K²`. PSD by construction
-/// (a nonnegative sum of rank-1 outer products).
+/// ```text
+///   A[a,b] = λ_a δ_ab − (λ_a + λ_b)/K + (Σ_c λ_c)/K².
+/// ```
+///
+/// Relabeling the classes permutes the pairs `(γ_c, λ_c)` and leaves the fit alone. A diagonal
+/// metric would penalize the contrasts to whichever class happens to be the reference (#1587).
 pub(crate) fn equivariant_class_metric(lambdas: ArrayView1<'_, f64>, m: usize) -> Array2<f64> {
     let k = (m + 1) as f64;
-    let total: f64 = lambdas.iter().sum();
-    let mut a_mat = Array2::<f64>::zeros((m, m));
-    for a in 0..m {
-        for b in 0..m {
-            let mut value = -(lambdas[a] + lambdas[b]) / k + total / (k * k);
-            if a == b {
-                value += lambdas[a];
-            }
-            a_mat[[a, b]] = value;
-        }
+    let total = lambdas.sum();
+    Array2::from_shape_fn((m, m), |(a, b)| {
+        let own = if a == b { lambdas[a] } else { 0.0 };
+        own - (lambdas[a] + lambdas[b]) / k + total / (k * k)
+    })
+}
+
+/// `½ Σ_ab A[a,b]·β_aᵀSβ_b` and its gradient `S β A`.
+pub(crate) fn class_penalty(
+    beta: &Array2<f64>,
+    penalty: ArrayView2<'_, f64>,
+    class_metric: ArrayView2<'_, f64>,
+) -> (f64, Array2<f64>) {
+    let gradient = penalty.dot(beta).dot(&class_metric);
+    (0.5 * (beta * &gradient).sum(), gradient)
+}
+
+/// Add the penalty's Hessian `A ⊗ S`.
+pub(crate) fn add_class_penalty_hessian(
+    hessian: &mut Array2<f64>,
+    penalty: ArrayView2<'_, f64>,
+    class_metric: ArrayView2<'_, f64>,
+) {
+    let p = penalty.nrows();
+    for ((a, b), &weight) in class_metric.indexed_iter() {
+        hessian
+            .slice_mut(s![a * p..(a + 1) * p, b * p..(b + 1) * p])
+            .scaled_add(weight, &penalty);
     }
-    a_mat
 }
 
 /// Inputs to [`fit_penalized_vector_glm`].
-///
-/// `M` (the number of active outputs / linear-predictor columns) is derived
-/// from `lambdas.len()` under the selected [`ClassPenaltyMetric`]
-/// (`Diagonal`/`Centered`: `M = lambdas.len()`; `EquivariantPerClass`:
-/// `M = lambdas.len() − 1`, one λ per CLASS, reference included); the engine
-/// validates it against the design and override shapes. The response `y` is passed verbatim to the [`VectorLikelihood`]
-/// adapter, which owns its own `(N, ·)` shape contract (binomial columns use
-/// `K = M`; multinomial one-hot uses `K = M + 1`), so the engine does not
-/// constrain its column count beyond `y.nrows() == N`.
 pub struct PenalizedVectorGlmInputs<'a> {
-    /// Design matrix `X ∈ ℝ^{N×P}` (one row per observation, shared across
-    /// every output column).
+    /// Design `X`, one row per observation.
     pub design: ArrayView2<'a, f64>,
-    /// Response `Y ∈ ℝ^{N×·}`, interpreted by the [`VectorLikelihood`].
+    /// Response with `N` rows. The [`VectorLikelihood`] owns its column count: `M` for binomial
+    /// columns, `M + 1` for one-hot classes.
     pub y: ArrayView2<'a, f64>,
-    /// Optional known additive predictor offset `O ∈ ℝ^{N×M}`. The
-    /// active predictor is `η = Xβ + O`; `None` is exactly the zero-offset
-    /// model. Offsets are part of the statistical predictor (for example
-    /// `log(exposure)` in a rate model), never likelihood weights.
+    /// Known additive predictor offset `O ∈ ℝ^{N×M}`; `None` is zero.
     pub offset: Option<ArrayView2<'a, f64>>,
-    /// Shared smoothing penalty `S ∈ ℝ^{P×P}` (symmetric, PSD).
+    /// Symmetric positive semidefinite penalty `S`.
     pub penalty: ArrayView2<'a, f64>,
-    /// Per-output smoothing parameter `λ_a`, length `M`.
-    pub lambdas: ArrayView1<'a, f64>,
-    /// Optional per-row Fisher-block override, shape `(N, M, M)`. When `Some`,
-    /// it replaces the analytic [`VectorLikelihood::hess_block`] as the Newton
-    /// curvature; the gradient/residual path stays analytic (issue #349). The
-    /// adapter is responsible for any family-specific structural precondition
-    /// on the block (e.g. zero off-diagonals for independent columns).
+    /// Symmetric positive semidefinite class metric `A ∈ ℝ^{M×M}`; its size sets `M`.
+    pub class_metric: ArrayView2<'a, f64>,
+    /// Curvature blocks `(N, M, M)` that replace the likelihood's in the Newton model; the score
+    /// stays the likelihood's (#349).
     pub fisher_w_override: Option<ArrayView3<'a, f64>>,
-    /// Number of Newton iterations available to this invocation. On resume,
-    /// this is an additional budget beyond the checkpoint's completed count.
+    /// Newton iterations before the solve gives up.
     pub max_iter: usize,
-    /// Relative-step convergence tolerance.
+    /// Relative step `‖Δβ‖ / (1 + ‖β‖)` at which the solve asks for its certificate.
     pub tol: f64,
-    /// Class-space metric of the replicated penalty (#1587). `Diagonal`
-    /// preserves the historical independent-per-output penalty; `Centered`
-    /// selects the reference-symmetric softmax penalty (requires uniform
-    /// `lambdas`). See [`ClassPenaltyMetric`].
-    pub class_penalty_metric: ClassPenaltyMetric,
-    /// Optional checkpoint from the SAME design/response/penalty/weight
-    /// problem. Coefficients are sufficient to resume because η, the score,
-    /// Hessian, and objective are deterministically rebuilt before the first
-    /// additional Newton step.
-    pub resume_from: Option<VectorGlmResume<'a>>,
+    /// The solve a non-convergence error names.
+    pub stage: FixedLambdaSolverStage,
 }
 
-/// Borrowed fixed-λ vector-GLM checkpoint used to continue a stalled solve.
-#[derive(Debug, Clone, Copy)]
-pub struct VectorGlmResume<'a> {
-    pub coefficients: ArrayView2<'a, f64>,
-    pub completed_iterations: usize,
-}
-
-/// Outputs of a CONVERGED [`fit_penalized_vector_glm`] solve.
-///
-/// SPEC: a fit object only ever comes from a converged optimization. This
-/// struct is constructed exclusively on the [`VectorGlmSolve::Converged`] arm,
-/// so every consumer holding one holds a certified stationary point; there is
-/// no `converged` flag to check. A budget-exhausted solve surfaces instead as
-/// [`VectorGlmSolve::Stalled`], which carries the abandoned iterate as
-/// checkpoint evidence but deliberately has NO Laplace covariance — posterior
-/// uncertainty evaluated at a non-stationary iterate is not a posterior.
+/// A certified stationary point of the penalized objective.
 pub struct PenalizedVectorGlmOutputs {
-    /// Coefficient matrix, shape `(P, M)` (column `a` is `β_a`).
+    /// Coefficients `(P, M)`, one column per output.
     pub coefficients: Array2<f64>,
-    /// Final active linear predictor `η = X β̂`, shape `(N, M)`. The adapter
-    /// turns this into fitted probabilities via its own inverse link.
+    /// Linear predictor `Xβ̂ + O`.
     pub eta: Array2<f64>,
-    /// Number of Newton iterations executed (including the final step that
-    /// satisfied the tolerance).
+    /// Newton iterations, the last one included.
     pub iterations: usize,
-    /// Unpenalized log-likelihood `log L(β̂)`.
+    /// `log L(β̂)` without the penalty.
     pub log_likelihood: f64,
-    /// Penalty term `½ Σ_a λ_a · β̂_aᵀ S β̂_a` at the returned `β̂`.
+    /// `½ Σ_ab A[a,b]·β̂_aᵀSβ̂_b`.
     pub penalty_term: f64,
-    /// Joint Laplace posterior coefficient covariance `H⁻¹` (`H⁺` on the resolved
-    /// positive eigenspace when `H` is singular) at the converged
-    /// `β̂`, shape `(P·M)×(P·M)` (#1101). `H = block(XᵀWX) + diag_a(λ_a)⊗S` is
-    /// the penalized Hessian the Newton loop already assembles and factors at
-    /// every step, discarding the factor; here it is re-assembled once at the
-    /// mode and inverted (solve against the identity through the same symmetric
-    /// factorization used for the Newton step). Block-ordered to match the
-    /// stacked coefficient vector `θ[a·P + i] = β̂[i, a]`, i.e.
-    /// `β = [β_0; …; β_{M-1}]`. This is the covariance the predict / inference
-    /// surface uses for posterior-mean probabilities and prediction intervals.
+    /// Joint Laplace covariance `H⁺` at the mode (#1101), `(P·M)×(P·M)`.
     pub coefficient_covariance: Array2<f64>,
 }
 
-/// Checkpoint evidence for a Newton solve that stopped without certification.
-///
-/// This is NOT a fit: it exists so the typed non-convergence error can carry
-/// honest evidence — the iteration count, the penalized objective and a
-/// resumable coefficient checkpoint at the last iterate. Which objective a
-/// family fits is decided before the solve, never from a stalled iterate
-/// (#4173). It carries no covariance and no fitted
-/// probabilities on purpose: nothing downstream may dress it up as a result.
-pub struct VectorGlmStall {
-    /// Why the convergence certificate was not reached.
-    pub reason: VectorGlmStallReason,
-    /// Coefficient checkpoint at the last accepted iterate, shape `(P, M)`.
-    pub coefficients: Array2<f64>,
-    /// Newton iterations executed before the stall was diagnosed.
-    pub iterations: usize,
-    /// Unpenalized log-likelihood at the abandoned iterate.
-    pub log_likelihood: f64,
-    /// Penalty term at the abandoned iterate.
-    pub penalty_term: f64,
-    /// Half the squared Newton decrement `½·gᵀH⁺g` of the exact penalized
-    /// score at the checkpoint, in objective units.
-    pub newton_decrement: f64,
-    /// Rounding band of the penalized objective at the checkpoint: the
-    /// decrement the stationarity certificate requires.
-    pub decrement_bound: f64,
+/// A coefficient matrix and the parts of the objective there.
+struct Iterate {
+    beta: Array2<f64>,
+    eta: Array2<f64>,
+    log_likelihood: f64,
+    penalty_term: f64,
 }
 
-impl VectorGlmStall {
-    /// Convert this solver checkpoint into the canonical typed fixed-lambda
-    /// non-convergence error. Family adapters supply only the objective stage
-    /// and a human-readable entry-point name; the evidence and resumable
-    /// coefficient state come from the solver that produced the stall.
-    pub(crate) fn into_nonconvergence_error(
-        self,
-        stage: FixedLambdaSolverStage,
-        context: impl Into<String>,
-    ) -> Result<EstimationError, EstimationError> {
-        let rows = self.coefficients.nrows();
-        let cols = self.coefficients.ncols();
-        let checkpoint = FixedLambdaCheckpoint::new(
-            stage,
-            self.coefficients.iter().copied().collect(),
-            rows,
-            cols,
-            self.iterations,
-        )
-        .map_err(|reason| {
+impl Iterate {
+    fn objective(&self) -> f64 {
+        self.penalty_term - self.log_likelihood
+    }
+}
+
+/// A factored penalized Hessian `H`.
+enum PenalizedCurvature {
+    Definite(FaerCholeskyFactor),
+    /// `H` is not positive definite: collinear or quasi-separated columns under a small `λ`
+    /// leave directions that neither data nor penalty identify (#557, #856).
+    Spectral {
+        values: Array1<f64>,
+        vectors: Array2<f64>,
+        floor: f64,
+    },
+}
+
+impl PenalizedCurvature {
+    fn factor(hessian: &Array2<f64>, context: &str) -> Result<Self, EstimationError> {
+        if let Ok(factor) = hessian.cholesky(Side::Lower) {
+            return Ok(Self::Definite(factor));
+        }
+        let (values, vectors) = hessian.eigh(Side::Lower).map_err(|error| {
             EstimationError::InvalidInput(format!(
-                "fixed-lambda vector-GLM produced an invalid internal checkpoint: {reason}"
+                "{context}: penalized Hessian eigendecomposition failed: {error}"
             ))
         })?;
-        let reason = match self.reason {
-            VectorGlmStallReason::IterationBudgetExhausted => {
-                FixedLambdaStallReason::IterationBudgetExhausted
-            }
-            VectorGlmStallReason::LineSearchExhausted => {
-                FixedLambdaStallReason::LineSearchExhausted
-            }
-            VectorGlmStallReason::PostStepCertificateFailed => {
-                FixedLambdaStallReason::StationarityCertificateFailed
-            }
-        };
-        Ok(EstimationError::FixedLambdaNewtonDidNotConverge {
-            context: context.into(),
-            reason,
-            objective_value: -self.log_likelihood + self.penalty_term,
-            stationarity: FixedLambdaStationarityEvidence {
-                kind: FixedLambdaResidualKind::NewtonDecrement,
-                residual: self.newton_decrement,
-                bound: self.decrement_bound,
-            },
-            checkpoint,
+        let floor = gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(
+            &values.to_vec(),
+        );
+        Ok(Self::Spectral {
+            values,
+            vectors,
+            floor,
         })
     }
-}
 
-/// Exhaustive reason a fixed-λ vector solve produced checkpoint evidence
-/// instead of a converged result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorGlmStallReason {
-    /// The caller's iteration budget ended before both certificates passed.
-    IterationBudgetExhausted,
-    /// No backtracked candidate satisfied the objective-descent certificate.
-    LineSearchExhausted,
-    /// The small-step gate passed, but the exact score at the accepted iterate
-    /// exceeded its curvature-scaled stationarity bound.
-    PostStepCertificateFailed,
-}
-
-/// Two-outcome result of the fixed-λ vector-GLM Newton solve. Hard input /
-/// linear-algebra failures remain `Err`; any terminal state without a
-/// stationarity certificate is a first-class `Stalled` outcome so adapters must
-/// turn it into a typed error instead of ever forwarding a non-converged
-/// iterate as a fit.
-pub enum VectorGlmSolve {
-    /// Certified stationary point (step-norm AND first-order optimality gates
-    /// passed), with the Laplace covariance computed at the mode.
-    Converged(PenalizedVectorGlmOutputs),
-    /// Solver stopped without a convergence certificate.
-    Stalled(VectorGlmStall),
-}
-
-/// Add the class-space penalty curvature `∇²_β pen(β)` for `metric` onto the
-/// penalized Hessian `H = block(XᵀWX)`. Shared by the in-loop and
-/// final-iterate Hessian assemblies so both see the identical algebra (the
-/// gradient counterpart is [`fill_penalized_gradient`]).
-fn add_class_penalty_hessian(
-    hessian: &mut Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    p: usize,
-    m: usize,
-    metric: ClassPenaltyMetric,
-) {
-    match metric {
-        // Diagonal: H_{aa} += λ_a·S.
-        ClassPenaltyMetric::Diagonal => {
-            for a in 0..m {
-                let la = lambdas[a];
-                if la == 0.0 {
-                    continue;
+    /// `H⁺·rhs`: a direction whose eigenvalue is not resolved as positive gets no component.
+    fn solve(&self, rhs: &Array2<f64>) -> Array2<f64> {
+        match self {
+            Self::Definite(factor) => factor.solve_mat(rhs),
+            Self::Spectral {
+                values,
+                vectors,
+                floor,
+            } => {
+                let mut coordinates = vectors.t().dot(rhs);
+                for (mut row, &value) in coordinates.rows_mut().into_iter().zip(values) {
+                    row.mapv_inplace(|entry| if value > *floor { entry / value } else { 0.0 });
                 }
-                let base = a * p;
-                for i in 0..p {
-                    for j in 0..p {
-                        hessian[[base + i, base + j]] += la * penalty[[i, j]];
-                    }
-                }
-            }
-        }
-        // Centered (#1587): H_{ab} += λ·(δ_ab − 1/K)·S, K = M+1, shared
-        // λ = lambdas[0] — couples every class pair via the −(λ/K)·S
-        // off-diagonals. Reference-invariant softmax penalty.
-        ClassPenaltyMetric::Centered if m > 0 && lambdas[0] != 0.0 => {
-            let lam = lambdas[0];
-            let inv_k = 1.0 / ((m + 1) as f64);
-            for a in 0..m {
-                for b in 0..m {
-                    let coef = lam * (if a == b { 1.0 } else { 0.0 } - inv_k);
-                    let (ba, bb) = (a * p, b * p);
-                    for i in 0..p {
-                        for j in 0..p {
-                            hessian[[ba + i, bb + j]] += coef * penalty[[i, j]];
-                        }
-                    }
-                }
-            }
-        }
-        ClassPenaltyMetric::Centered => {}
-        // EquivariantPerClass (#2344): H += A(λ) ⊗ S, the coupled
-        // heterogeneous per-class blocks.
-        ClassPenaltyMetric::EquivariantPerClass => {
-            add_equivariant_penalty_blocks(hessian, penalty, lambdas, p, m);
-        }
-    }
-}
-
-/// Add `A(λ) ⊗ S` — the equivariant per-class metric's coupled blocks
-/// (#2344, see [`equivariant_class_metric`]) — onto the penalized Hessian.
-fn add_equivariant_penalty_blocks(
-    hessian: &mut Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    p: usize,
-    m: usize,
-) {
-    if m == 0 {
-        return;
-    }
-    let a_mat = equivariant_class_metric(lambdas, m);
-    for a in 0..m {
-        for b in 0..m {
-            let coef = a_mat[[a, b]];
-            if coef == 0.0 {
-                continue;
-            }
-            let (ba, bb) = (a * p, b * p);
-            for i in 0..p {
-                for j in 0..p {
-                    hessian[[ba + i, bb + j]] += coef * penalty[[i, j]];
-                }
+                vectors.dot(&coordinates)
             }
         }
     }
-}
 
-/// Quadratic form `½ β_aᵀ S β_a` accumulated across outputs with per-output
-/// weight `λ_a`. Shared by the objective evaluator and the final tally.
-fn weighted_penalty_sum(
-    beta: &Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    metric: ClassPenaltyMetric,
-) -> f64 {
-    let (p, m) = beta.dim();
-    match metric {
-        ClassPenaltyMetric::Diagonal => {
-            let mut pen = 0.0_f64;
-            for a in 0..m {
-                let la = lambdas[a];
-                if la == 0.0 {
-                    continue;
-                }
-                let beta_col = beta.column(a);
-                let mut quad = 0.0_f64;
-                for i in 0..p {
-                    let mut s_beta_i = 0.0_f64;
-                    for j in 0..p {
-                        s_beta_i += penalty[[i, j]] * beta_col[j];
-                    }
-                    quad += beta_col[i] * s_beta_i;
-                }
-                pen += 0.5 * la * quad;
-            }
-            pen
-        }
-        // Centered (#1587): ½·λ·[ Σ_a β_aᵀSβ_a − (1/K)·gᵀSg ], g = Σ_a β_a,
-        // K = M + 1. Equals the symmetric CLR penalty Σ_k β̃_kᵀSβ̃_k (Σβ̃=0) in
-        // the active-class gauge — reference-invariant. Shared λ = lambdas[0].
-        ClassPenaltyMetric::Centered => {
-            if m == 0 {
-                return 0.0;
-            }
-            let lam = lambdas[0];
-            if lam == 0.0 {
-                return 0.0;
-            }
-            let k = (m + 1) as f64;
-            // g = Σ_a β_a (the active-class coefficient sum, a p-vector).
-            let mut g = vec![0.0_f64; p];
-            for a in 0..m {
-                let col = beta.column(a);
-                for i in 0..p {
-                    g[i] += col[i];
-                }
-            }
-            // Σ_a β_aᵀSβ_a.
-            let mut sum_quad = 0.0_f64;
-            for a in 0..m {
-                let col = beta.column(a);
-                for i in 0..p {
-                    let mut s_beta_i = 0.0_f64;
-                    for j in 0..p {
-                        s_beta_i += penalty[[i, j]] * col[j];
-                    }
-                    sum_quad += col[i] * s_beta_i;
-                }
-            }
-            // gᵀSg.
-            let mut g_quad = 0.0_f64;
-            for i in 0..p {
-                let mut s_g_i = 0.0_f64;
-                for j in 0..p {
-                    s_g_i += penalty[[i, j]] * g[j];
-                }
-                g_quad += g[i] * s_g_i;
-            }
-            0.5 * lam * (sum_quad - g_quad / k)
-        }
-        // EquivariantPerClass (#2344): ½·Σ_{a,b} A[a,b]·β_aᵀSβ_b with the
-        // heterogeneous per-class metric A(λ) (see
-        // [`equivariant_class_metric`]); equal λ collapses to `Centered`.
-        ClassPenaltyMetric::EquivariantPerClass => {
-            if m == 0 {
-                return 0.0;
-            }
-            let a_mat = equivariant_class_metric(lambdas, m);
-            let mut s_beta = Array2::<f64>::zeros((p, m));
-            for b in 0..m {
-                let col = beta.column(b);
-                for i in 0..p {
-                    let mut acc = 0.0_f64;
-                    for j in 0..p {
-                        acc += penalty[[i, j]] * col[j];
-                    }
-                    s_beta[[i, b]] = acc;
-                }
-            }
-            let mut pen = 0.0_f64;
-            for a in 0..m {
-                let col = beta.column(a);
-                for b in 0..m {
-                    let coef = a_mat[[a, b]];
-                    if coef == 0.0 {
-                        continue;
-                    }
-                    let mut cross = 0.0_f64;
-                    for i in 0..p {
-                        cross += col[i] * s_beta[[i, b]];
-                    }
-                    pen += 0.5 * coef * cross;
-                }
-            }
-            pen
-        }
-    }
-}
-
-/// Fill the gradient of the penalized negative log-likelihood in the engine's
-/// class-major coefficient order. `residual = -∂ log L / ∂η`; the penalty
-/// contribution uses the same class-space metric as the objective and Hessian.
-/// Keeping this algebra in one production helper lets the loop and the final
-/// convergence certificate evaluate exactly the same score at different
-/// iterates.
-fn fill_penalized_gradient(
-    design: ArrayView2<'_, f64>,
-    residual: ArrayView2<'_, f64>,
-    beta: &Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    metric: ClassPenaltyMetric,
-    out: &mut Array1<f64>,
-) {
-    let (p, m) = beta.dim();
-    for a in 0..m {
-        for i in 0..p {
-            let mut acc = 0.0_f64;
-            for row in 0..design.nrows() {
-                acc += design[[row, i]] * residual[[row, a]];
-            }
-            out[a * p + i] = acc;
-        }
-    }
-    match metric {
-        ClassPenaltyMetric::Diagonal => {
-            for a in 0..m {
-                let la = lambdas[a];
-                if la == 0.0 {
-                    continue;
-                }
-                let beta_col = beta.column(a);
-                for i in 0..p {
-                    let mut s_beta_i = 0.0_f64;
-                    for j in 0..p {
-                        s_beta_i += penalty[[i, j]] * beta_col[j];
-                    }
-                    out[a * p + i] += la * s_beta_i;
-                }
-            }
-        }
-        ClassPenaltyMetric::Centered if m > 0 && lambdas[0] != 0.0 => {
-            let lam = lambdas[0];
-            let inv_k = 1.0 / ((m + 1) as f64);
-            let mut beta_bar = vec![0.0_f64; p];
-            for a in 0..m {
-                let col = beta.column(a);
-                for i in 0..p {
-                    beta_bar[i] += col[i];
-                }
-            }
-            for value in &mut beta_bar {
-                *value *= inv_k;
-            }
-            for a in 0..m {
-                let beta_col = beta.column(a);
-                for i in 0..p {
-                    let mut s_centered_i = 0.0_f64;
-                    for j in 0..p {
-                        s_centered_i += penalty[[i, j]] * (beta_col[j] - beta_bar[j]);
-                    }
-                    out[a * p + i] += lam * s_centered_i;
-                }
-            }
-        }
-        ClassPenaltyMetric::Centered => {}
-        // EquivariantPerClass (#2344): out_a += Σ_b A[a,b]·S·β_b — the exact
-        // gradient of the ½·Σ A[a,b]·β_aᵀSβ_b objective arm (A symmetric).
-        ClassPenaltyMetric::EquivariantPerClass if m > 0 => {
-            let a_mat = equivariant_class_metric(lambdas, m);
-            let mut s_beta = Array2::<f64>::zeros((p, m));
-            for b in 0..m {
-                let col = beta.column(b);
-                for i in 0..p {
-                    let mut acc = 0.0_f64;
-                    for j in 0..p {
-                        acc += penalty[[i, j]] * col[j];
-                    }
-                    s_beta[[i, b]] = acc;
-                }
-            }
-            for a in 0..m {
-                for i in 0..p {
-                    let mut acc = 0.0_f64;
-                    for b in 0..m {
-                        acc += a_mat[[a, b]] * s_beta[[i, b]];
-                    }
-                    out[a * p + i] += acc;
-                }
-            }
-        }
-        ClassPenaltyMetric::EquivariantPerClass => {}
-    }
-}
-
-/// Minimum-norm Newton step `δ = −H⁺·g` on the penalized Hessian
-/// `H = block(XᵀWX) + penalty`.
-///
-/// A positive-definite `H` takes the exact Newton step through one Cholesky
-/// factorization. `H` can also be exactly rank-deficient: a multinomial class
-/// block with quasi-separated or collinear columns and a small per-class λ
-/// leaves `XᵀW_aX + λ_a S` singular (gam#856). The step that descends on the
-/// identified subspace is then the minimum-norm one on `H`'s resolved positive
-/// eigenspace, and the directions the data and penalty do not identify take no
-/// step. Bunch–Kaufman back-substitution through a zero pivot gives an
-/// arbitrary null-space component instead.
-///
-/// `−gᵀδ = gᵀH⁺g` is the squared Newton decrement, the affine-invariant
-/// stationarity measure the convergence certificate reads. `stage` names the
-/// iterate in diagnostics.
-fn minimum_norm_newton_step(
-    hessian: &Array2<f64>,
-    gradient: &Array1<f64>,
-    context: &str,
-    stage: &str,
-) -> Result<Array1<f64>, EstimationError> {
-    let step = match hessian.cholesky(Side::Lower) {
-        Ok(factor) => factor.solvevec(gradient).mapv(|v| -v),
-        Err(_) => pseudo_inverse_step(hessian, gradient, context, stage)?,
-    };
-    if !step.iter().all(|v| v.is_finite()) {
-        return Err(EstimationError::InvalidInput(format!(
-            "{context}: minimum-norm Newton step is non-finite at {stage} (grad_norm={:.3e})",
-            gradient.iter().map(|v| v * v).sum::<f64>().sqrt(),
-        )));
-    }
-    Ok(step)
-}
-
-/// `−H⁺·g` over the eigenvalues above the solver's positive-eigenvalue floor:
-/// the Newton step of a penalized Hessian that is not positive definite.
-fn pseudo_inverse_step(
-    hessian: &Array2<f64>,
-    gradient: &Array1<f64>,
-    context: &str,
-    stage: &str,
-) -> Result<Array1<f64>, EstimationError> {
-    let (eigenvalues, eigenvectors) = hessian.eigh(Side::Lower).map_err(|error| {
-        EstimationError::InvalidInput(format!(
-            "{context}: penalized Hessian eigendecomposition failed at {stage}: {error}"
-        ))
-    })?;
-    let threshold = gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(
-        eigenvalues.as_slice().ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "{context}: penalized Hessian eigenvalues are not contiguous at {stage}"
-            ))
-        })?,
-    );
-    let projected_gradient = eigenvectors.t().dot(gradient);
-    let mut step = Array1::<f64>::zeros(gradient.len());
-    for k in 0..gradient.len() {
-        if eigenvalues[k] > threshold {
-            step.scaled_add(
-                -projected_gradient[k] / eigenvalues[k],
-                &eigenvectors.column(k),
-            );
-        }
-    }
-    Ok(step)
-}
-
-/// Rounding band of the penalized objective `−ℓ + penalty`: it accumulates
-/// `n·(m+1)` row terms and `m·p²` penalty products, all non-negative, so
-/// `γ·|f|` bounds the error of the computed value. The line search's descent
-/// test and the stationarity certificate both read this one band.
-fn penalized_objective_band(objective: f64, n_obs: usize, m: usize, p: usize) -> f64 {
-    gam_linalg::roundoff::accumulation_growth(n_obs * (m + 1) + m * p * p) * objective.abs()
-}
-
-/// Invert the symmetric penalized Hessian `H` to the joint Laplace covariance
-/// by solving `H·Σ = I` (#1101). `dim` is the flat block dimension `P·M`;
-/// `context` prefixes any diagnostic. A positive-definite `H` is inverted
-/// exactly through one Cholesky factorization. An exactly rank-deficient `H`
-/// (the gam#856 quasi-separated or collinear class block) that is positive
-/// semidefinite to its rounding band gets the Moore–Penrose inverse on its resolved
-/// positive eigenspace, the subspace the minimum-norm Newton step descends on: a
-/// direction the data and penalty do not identify carries no variance, and the
-/// variance of every estimable function is exact. A negative eigenvalue beyond the
-/// band is a typed decline, [`EstimationError::LaplacePrecisionIndefinite`],
-/// carrying the inertia.
-/// The returned matrix is symmetrized `(Σ + Σᵀ)/2` to null round-off asymmetry
-/// from the back-solve.
-fn invert_symmetric_penalized_hessian(
-    hessian: &Array2<f64>,
-    dim: usize,
-    context: &str,
-) -> Result<Array2<f64>, EstimationError> {
-    let cholesky_inverse = match hessian.cholesky(Side::Lower) {
-        Ok(factor) => {
-            let mut inverse = Array2::<f64>::zeros((dim, dim));
-            for j in 0..dim {
-                let mut unit = Array1::<f64>::zeros(dim);
-                unit[j] = 1.0;
-                inverse.column_mut(j).assign(&factor.solvevec(&unit));
-            }
-            inverse.iter().all(|v| v.is_finite()).then_some(inverse)
-        }
-        Err(_) => None,
-    };
-    let inverse = match cholesky_inverse {
-        Some(inverse) => inverse,
-        None => {
-            let (eigenvalues, eigenvectors) = hessian.eigh(Side::Lower).map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "{context}: penalized Hessian eigendecomposition for the covariance failed: \
-                     {error}"
-                ))
-            })?;
-            let threshold =
-                gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(
-                    eigenvalues.as_slice().ok_or_else(|| {
-                        EstimationError::InvalidInput(format!(
-                            "{context}: penalized Hessian eigenvalues are not contiguous"
-                        ))
-                    })?,
-                );
-            // At a certified mode a negative eigenvalue beyond the rounding band
-            // means `H` is not a Laplace precision: no covariance exists, and a
-            // pseudoinverse would silently project the negative curvature away.
-            // That is a typed decline carrying the inertia, not a matrix.
-            let negative = eigenvalues.iter().filter(|&&value| value < -threshold).count();
+    /// The Laplace covariance `H⁺`. An unidentified direction carries no variance, so the
+    /// variance of every estimable function is exact. A negative eigenvalue beyond the rounding
+    /// band means `H` is no precision at all, and there is no covariance.
+    fn covariance(&self, dim: usize, context: &str) -> Result<Array2<f64>, EstimationError> {
+        if let Self::Spectral { values, floor, .. } = self {
+            let negative = values.iter().filter(|&&value| value < -floor).count();
             if negative > 0 {
-                let positive = eigenvalues.iter().filter(|&&value| value > threshold).count();
-                let min_eigenvalue = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+                let positive = values.iter().filter(|&&value| value > *floor).count();
                 return Err(EstimationError::LaplacePrecisionIndefinite {
                     context: context.to_string(),
-                    inertia: gam_problem::Inertia::new(positive, dim - positive - negative, negative)?,
-                    min_eigenvalue,
-                    band: threshold,
+                    inertia: gam_problem::Inertia::new(
+                        positive,
+                        dim - positive - negative,
+                        negative,
+                    )?,
+                    min_eigenvalue: values.iter().copied().fold(f64::INFINITY, f64::min),
+                    band: *floor,
                 });
             }
-            let mut inverse = Array2::<f64>::zeros((dim, dim));
-            for k in 0..dim {
-                if eigenvalues[k] > threshold {
-                    let column = eigenvectors.column(k);
-                    for i in 0..dim {
-                        let scaled = column[i] / eigenvalues[k];
-                        for j in 0..dim {
-                            inverse[[i, j]] += scaled * column[j];
-                        }
-                    }
-                }
-            }
-            if !inverse.iter().all(|v| v.is_finite()) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "{context}: positive-eigenspace covariance is non-finite"
-                )));
-            }
-            inverse
         }
-    };
-    let mut cov = Array2::<f64>::zeros((dim, dim));
-    for i in 0..dim {
-        for j in 0..dim {
-            cov[[i, j]] = 0.5 * (inverse[[i, j]] + inverse[[j, i]]);
+        let inverse = self.solve(&Array2::eye(dim));
+        if !inverse.iter().all(|value| value.is_finite()) {
+            crate::bail_invalid_estim!("{context}: the coefficient covariance is not finite");
         }
+        Ok((&inverse + &inverse.t()) * 0.5)
     }
-    Ok(cov)
 }
 
-/// Fit a penalized vector-response GLM at fixed `λ` via damped Newton.
+/// Fit a penalized vector-response GLM at fixed `λ`; see the module docs. `context` starts every
+/// message.
 ///
-/// The `likelihood` adapter supplies the per-row Fisher block, the residual
-/// gradient, and the log-likelihood; the engine owns the entire optimisation
-/// scaffold. See the module docs for the optimisation problem, the
-/// output-major coefficient ordering, and the convergence semantics.
-///
-/// `context` is woven into every diagnostic message so each family keeps its
-/// own error prefix (e.g. `"fit_penalized_multinomial"`).
+/// The solve ends when an accepted step is small and the gradient at the new iterate promises no
+/// decrease of the objective beyond its rounding. Every other end is
+/// [`EstimationError::FixedLambdaNewtonDidNotConverge`] with the last accepted iterate: a
+/// covariance away from a stationary point would be no posterior.
 pub fn fit_penalized_vector_glm<L: VectorLikelihood>(
     inputs: PenalizedVectorGlmInputs<'_>,
     likelihood: &L,
     context: &str,
-) -> Result<VectorGlmSolve, EstimationError> {
+) -> Result<PenalizedVectorGlmOutputs, EstimationError> {
     let PenalizedVectorGlmInputs {
         design,
         y,
         offset,
         penalty,
-        lambdas,
+        class_metric,
         fisher_w_override,
         max_iter,
         tol,
-        class_penalty_metric,
-        resume_from,
+        stage,
     } = inputs;
-
-    // ────────────────────────────── shape checks ──────────────────────────
-    let n_obs = design.nrows();
-    let p = design.ncols();
-    if n_obs == 0 || p == 0 {
-        crate::bail_invalid_estim!("{context}: design must be nonempty (got {n_obs}x{p})");
-    }
-    let m = class_penalty_metric.active_outputs(lambdas.len());
-    if m == 0 {
-        crate::bail_invalid_estim!("{context}: need at least one active output (got M=0)");
-    }
-    if y.nrows() != n_obs {
-        crate::bail_invalid_estim!("{context}: y rows {} ≠ design rows {n_obs}", y.nrows());
-    }
-    if let Some(offset) = offset.as_ref() {
-        if offset.dim() != (n_obs, m) {
-            crate::bail_invalid_estim!(
-                "{context}: offset shape {:?} ≠ (N, M) = ({n_obs}, {m})",
-                offset.dim()
-            );
-        }
-        if let Some(((row, output), value)) =
-            offset.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            crate::bail_invalid_estim!(
-                "{context}: offset[{row},{output}] must be finite (got {value})"
-            );
-        }
-    }
-    if penalty.dim() != (p, p) {
+    let (n_obs, p) = design.dim();
+    let m = class_metric.nrows();
+    if n_obs == 0 || p == 0 || m == 0 {
         crate::bail_invalid_estim!(
-            "{context}: penalty shape {:?} ≠ (P, P) = ({p}, {p})",
-            penalty.dim()
+            "{context}: need observations, columns and outputs (got N={n_obs}, P={p}, M={m})"
         );
     }
-    for (i, &v) in lambdas.iter().enumerate() {
-        if !(v.is_finite() && v >= 0.0) {
-            crate::bail_invalid_estim!("{context}: lambdas[{i}] must be finite and ≥ 0 (got {v})");
+    let check_shape = |name: &str, got: &[usize], want: &[usize]| {
+        if got == want {
+            return Ok(());
         }
+        Err(EstimationError::InvalidInput(format!(
+            "{context}: {name} shape {got:?} ≠ {want:?}"
+        )))
+    };
+    check_shape("y", &[y.nrows()], &[n_obs])?;
+    check_shape("penalty", penalty.shape(), &[p, p])?;
+    check_shape("class metric", class_metric.shape(), &[m, m])?;
+    if let Some(offset) = &offset {
+        check_shape("offset", offset.shape(), &[n_obs, m])?;
     }
-    if let Some(fw) = fisher_w_override.as_ref() {
-        if fw.dim() != (n_obs, m, m) {
+    if let Some(blocks) = &fisher_w_override {
+        check_shape("fisher_w_override", blocks.shape(), &[n_obs, m, m])?;
+    }
+    for (name, values) in [("design", Some(design)), ("offset", offset)] {
+        let bad = values.and_then(|values| {
+            let found = values.indexed_iter().find(|(_, value)| !value.is_finite());
+            found.map(|(place, value)| (place, *value))
+        });
+        if let Some(((row, column), value)) = bad {
             crate::bail_invalid_estim!(
-                "{context}: fisher_w_override shape {:?} ≠ (N, M, M) = ({n_obs}, {m}, {m})",
-                fw.dim()
+                "{context}: {name}[{row},{column}] must be finite (got {value})"
             );
         }
     }
-    // A curvature block enters the Newton model only through its quadratic form
-    // ½·ΔηᵀWΔη, which reads (W + Wᵀ)/2 and nothing else. Assembling XᵀWX from
-    // that part keeps the Hessian symmetric, so its factorization does not
-    // depend on which triangle it reads. A symmetric block is unchanged, since
-    // (a + a)·½ = a.
-    let symmetric_override = fisher_w_override.map(|fw| {
-        Array3::from_shape_fn(fw.dim(), |(row, a, b)| {
-            0.5 * (fw[[row, a, b]] + fw[[row, b, a]])
+    // A curvature block enters the Newton model through its quadratic form, which reads its
+    // symmetric part and nothing else (#2469).
+    let fisher_w_override =
+        fisher_w_override.map(|blocks| (&blocks + &blocks.view().permuted_axes([0, 2, 1])) * 0.5);
+
+    let evaluate = |beta: Array2<f64>| -> Result<Iterate, EstimationError> {
+        let mut eta = design.dot(&beta);
+        if let Some(offset) = &offset {
+            eta += offset;
+        }
+        Ok(Iterate {
+            log_likelihood: likelihood.log_lik(eta.view(), y)?,
+            penalty_term: class_penalty(&beta, penalty, class_metric).0,
+            beta,
+            eta,
         })
-    });
-    let fisher_w_override = symmetric_override.as_ref().map(|fw| fw.view());
-    for ((i, j), &v) in design.indexed_iter() {
-        if !v.is_finite() {
-            crate::bail_invalid_estim!("{context}: design[{i},{j}] must be finite (got {v})");
+    };
+    // The error of a computed objective: `n·(m+1)` row terms and `m·p²` penalty products.
+    let rounding = |objective: f64| {
+        gam_linalg::roundoff::accumulation_growth(n_obs * (m + 1) + m * p * p) * objective.abs()
+    };
+    // The Newton step `−H⁺∇F`, the decrease `½∇FᵀH⁺∇F` that the quadratic model promises for it,
+    // and `H`. The promise is in objective units, does not change with the scale of a column, and
+    // is zero along a direction that `H⁺` does not resolve.
+    let newton = |at: &Iterate| -> Result<(Array2<f64>, f64, PenalizedCurvature), EstimationError> {
+        let (_, score, blocks) = likelihood.value_gradient_hessian(at.eta.view(), y)?;
+        let blocks = fisher_w_override.as_ref().unwrap_or(&blocks);
+        let mut hessian = dense_block_xtwx(design, blocks.view(), None)?;
+        add_class_penalty_hessian(&mut hessian, penalty, class_metric);
+        let descent =
+            design.t().dot(&score) - class_penalty(&at.beta, penalty, class_metric).1;
+        let mut flat = Array2::<f64>::zeros((p * m, 1));
+        for ((i, a), &value) in descent.indexed_iter() {
+            flat[[a * p + i, 0]] = value;
         }
+        let curvature = PenalizedCurvature::factor(&hessian, context)?;
+        let step = curvature.solve(&flat);
+        if !step.iter().all(|value| value.is_finite()) {
+            crate::bail_invalid_estim!("{context}: the Newton step is not finite");
+        }
+        let promise = 0.5 * (&flat * &step).sum();
+        let step = Array2::from_shape_fn((p, m), |(i, a)| step[[a * p + i, 0]]);
+        Ok((step, promise, curvature))
+    };
+    let norm = |matrix: &Array2<f64>| matrix.iter().map(|value| value * value).sum::<f64>().sqrt();
+
+    let mut current = evaluate(Array2::zeros((p, m)))?;
+    if !current.objective().is_finite() {
+        crate::bail_invalid_estim!("{context}: non-finite objective at β = 0");
     }
-
-    // ────────────────────────── Newton iteration ──────────────────────────
-    // β stored as (P, M) column-major-per-output; flat index uses output-major
-    // ordering `flat[a · P + i] = β[i, a]` to align with `dense_block_xtwx`.
-    let (mut beta, completed_iterations) = match resume_from {
-        Some(resume) => {
-            if resume.coefficients.dim() != (p, m) {
-                crate::bail_invalid_estim!(
-                    "{context}: resume checkpoint coefficient shape {:?} ≠ (P, M) = ({p}, {m})",
-                    resume.coefficients.dim()
-                );
-            }
-            for ((i, a), &value) in resume.coefficients.indexed_iter() {
-                if !value.is_finite() {
-                    crate::bail_invalid_estim!(
-                        "{context}: resume checkpoint coefficient[{i},{a}] must be finite (got {value})"
-                    );
-                }
-            }
-            (resume.coefficients.to_owned(), resume.completed_iterations)
-        }
-        None => (Array2::<f64>::zeros((p, m)), 0),
-    };
-    let mut eta = Array2::<f64>::zeros((n_obs, m));
-    // Reused η scratch for the line-search objective probes (see
-    // `evaluate_objective`): overwritten in full on every call, so it carries
-    // no state between calls and hoisting it out of the backtracking loop is a
-    // pure heap-allocation removal with no effect on the computed objective.
-    let mut eta_objective_scratch = Array2::<f64>::zeros((n_obs, m));
-    let beta_flat_dim = p * m;
-    // Reused penalized-gradient buffer: each Newton iteration writes every entry
-    // `grad_flat[a·p + i] = Xᵀr` (direct assignment over all a∈0..m, i∈0..p)
-    // before adding the penalty term and before any read, so it carries no state
-    // across iterations and hoisting it out of the Newton loop is a pure
-    // heap-allocation removal with no effect on the computed gradient.
-    let mut grad_flat = Array1::<f64>::zeros(beta_flat_dim);
-
-    let mut iterations = completed_iterations;
-    let mut small_step_reached = false;
-    let mut stall_reason = VectorGlmStallReason::IterationBudgetExhausted;
-    let mut last_objective = f64::INFINITY;
-
-    // η = X · β + O for the current β, reused by the analytic Fisher /
-    // gradient. A known offset is copied first and every coefficient
-    // contribution is then accumulated in the same deterministic order.
-    let recompute_eta = |beta: &Array2<f64>, eta: &mut Array2<f64>| {
-        for a in 0..m {
-            let beta_col = beta.column(a);
-            for row in 0..n_obs {
-                let mut eta_val = offset.as_ref().map_or(0.0, |values| values[[row, a]]);
-                for i in 0..p {
-                    eta_val += design[[row, i]] * beta_col[i];
-                }
-                eta[[row, a]] = eta_val;
-            }
-        }
-    };
-
-    // Penalized objective F(β) = − log L(X β) + ½ Σ_a λ_a β_aᵀ S β_a.
-    // The caller supplies a reused `(n_obs, m)` scratch for η = X·β so the
-    // backtracking line search (which calls this up to `MAX_BACKTRACKS + 1`
-    // times per Newton iteration) does not heap-allocate a fresh η buffer on
-    // every probe. The scratch is overwritten in full by `recompute_eta` before
-    // it is read, so reusing it is bit-for-bit identical to the prior
-    // allocate-fresh body: `recompute_eta` runs the SAME `Σ_i design·β` loop in
-    // the SAME order this closure used inline.
-    let evaluate_objective =
-        |beta_trial: &Array2<f64>, eta_scratch: &mut Array2<f64>| -> Result<f64, EstimationError> {
-            recompute_eta(beta_trial, eta_scratch);
-            let ll = likelihood.log_lik(eta_scratch.view(), y)?;
-            let pen = weighted_penalty_sum(beta_trial, penalty, lambdas, class_penalty_metric);
-            Ok(-ll + pen)
-        };
-
-    for iter in 0..max_iter {
-        iterations = completed_iterations.checked_add(iter + 1).ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "{context}: resume checkpoint iteration count overflowed usize"
-            ))
-        })?;
-
-        recompute_eta(&beta, &mut eta);
-
-        // Per-row dense Fisher block W_{n,a,b} = −∂² log L / ∂η_a ∂η_b: either
-        // the caller-supplied curvature override (issue #349 escape-hatch —
-        // curvature only) or the analytic [`VectorLikelihood::hess_block`]. The
-        // residual r_{n,a} = −∂ log L / ∂η_a stays analytic in both cases.
-        let analytic_fisher = match fisher_w_override.as_ref() {
-            Some(_) => None,
-            None => Some(likelihood.hess_block(eta.view(), y)?),
-        };
-        let fisher_blocks = match fisher_w_override.as_ref() {
-            Some(fw) => *fw,
-            None => analytic_fisher
-                .as_ref()
-                .expect("analytic Fisher computed when no override")
-                .view(),
-        };
-        let residual = likelihood.grad_eta(eta.view(), y)?.mapv(|v| -v);
-
-        // Penalized Hessian: H = block(XᵀWX) + diag_a(λ_a S).
-        let mut hessian = dense_block_xtwx(design, fisher_blocks, None)?;
-        if hessian.nrows() != beta_flat_dim || hessian.ncols() != beta_flat_dim {
-            crate::bail_invalid_estim!(
-                "{context}: assembled Hessian shape {:?} ≠ ({beta_flat_dim}, {beta_flat_dim})",
-                hessian.dim()
-            );
-        }
-        add_class_penalty_hessian(&mut hessian, penalty, lambdas, p, m, class_penalty_metric);
-
-        fill_penalized_gradient(
-            design,
-            residual.view(),
-            &beta,
-            penalty,
-            lambdas,
-            class_penalty_metric,
-            &mut grad_flat,
-        );
-
-        // δ = −H⁺·grad on the penalized Hessian `H = block(XᵀWX) + diag_a(λ_a S)`.
-        let delta = minimum_norm_newton_step(
-            &hessian,
-            &grad_flat,
-            context,
-            &format!("iter {iter}"),
-        )?;
-
-        // Damped acceptance: full step first, halve up to `MAX_BACKTRACKS` times
-        // if the penalized negative log-likelihood fails to decrease. The first
-        // iteration seeds `last_objective` from the initial β.
-        let proposed_beta = |alpha: f64| -> Array2<f64> {
-            let mut out = beta.clone();
-            for a in 0..m {
-                for i in 0..p {
-                    out[[i, a]] += alpha * delta[a * p + i];
-                }
-            }
-            out
-        };
-        if iter == 0 {
-            last_objective = evaluate_objective(&beta, &mut eta_objective_scratch)?;
-            if !last_objective.is_finite() {
-                crate::bail_invalid_estim!("{context}: non-finite objective at β = 0");
-            }
-        }
+    let mut iterations = 0;
+    // What the error says unless the certificate after the loop passes.
+    let mut reason = FixedLambdaStallReason::IterationBudgetExhausted;
+    while iterations < max_iter {
+        iterations += 1;
+        let (step, promise, _) = newton(&current)?;
+        let band = rounding(current.objective());
+        let ceiling = current.objective() + band;
         let accepted = backtracking_line_search::<_, EstimationError>(
             BacktrackConfig {
-                contraction: LINE_SEARCH_SHRINK,
+                contraction: 0.5,
                 max_steps: MAX_BACKTRACKS + 1,
                 ..BacktrackConfig::default()
             },
             |alpha| {
-                let candidate = proposed_beta(alpha);
-                let objective = evaluate_objective(&candidate, &mut eta_objective_scratch)?;
-                Ok(Some((objective, candidate)))
+                let candidate = evaluate(&current.beta + &(&step * alpha))?;
+                Ok(Some((candidate.objective(), candidate)))
             },
-            // A trial is a decrease unless it rises beyond the objective's rounding
-            // band: a rise inside it is arithmetic, and a step flat to that
-            // resolution is not rejected.
-            |_, f| {
-                f.is_finite()
-                    && f <= last_objective + penalized_objective_band(last_objective, n_obs, m, p)
-            },
+            // A rise inside the rounding band is arithmetic, not an increase.
+            |_, objective| objective.is_finite() && objective <= ceiling,
         )?;
         let Some(accepted) = accepted else {
-            // Every candidate failed the descent certificate. Keep the last
-            // ACCEPTED iterate as checkpoint evidence; a rejected trial can
-            // never become a result merely because the line-search budget was
-            // exhausted.
-            stall_reason = VectorGlmStallReason::LineSearchExhausted;
+            reason = FixedLambdaStallReason::LineSearchExhausted;
             break;
         };
-        let accepted_beta = accepted.payload;
-        let new_objective = accepted.value;
-        let pre_step_objective = last_objective;
-
-        let mut step_norm_sq = 0.0_f64;
-        let mut beta_norm_sq = 0.0_f64;
-        for a in 0..m {
-            for i in 0..p {
-                let d = accepted_beta[[i, a]] - beta[[i, a]];
-                step_norm_sq += d * d;
-                let v = accepted_beta[[i, a]];
-                beta_norm_sq += v * v;
-            }
-        }
-
-        beta = accepted_beta;
-        last_objective = new_objective;
-
-        let step_norm = step_norm_sq.sqrt();
-        let beta_norm = beta_norm_sq.sqrt();
-        // First-order optimality gate (gam#856): the step-norm test alone can
-        // fire prematurely when a backtracking line search has shrunk α on a
-        // poor direction, leaving a point that is NOT stationary. `grad_flat`
-        // is the unridged penalized gradient ∇F(β) at the pre-step β and
-        // `delta = −H⁺·grad_flat`, so `½·gᵀH⁺g = −½·gᵀδ` is half the squared
-        // Newton decrement: the objective decrease the local quadratic model
-        // still promises, in objective units. It is invariant under any linear
-        // reparameterization of β (a rescaled design column moves `g` and `H`
-        // together), and it is exactly zero along a direction `H⁺` does not
-        // resolve, such as a duplicate-column e₁−e₂ split, so it certifies
-        // stationarity on the identified subspace without penalizing
-        // legitimate non-identifiability. A promised decrease inside the
-        // objective's own rounding band is one no further step can realize.
-        let half_decrement_sq = -0.5 * grad_flat.dot(&delta);
-        let grad_optimal = half_decrement_sq
-            <= penalized_objective_band(pre_step_objective, n_obs, m, p);
-        if step_norm <= tol * (1.0 + beta_norm) && grad_optimal {
-            small_step_reached = true;
+        let moved = norm(&(&accepted.payload.beta - &current.beta));
+        current = accepted.payload;
+        // A heavily shortened step is small without being near a stationary point (#856).
+        if moved <= tol * (1.0 + norm(&current.beta)) && promise <= band {
+            reason = FixedLambdaStallReason::StationarityCertificateFailed;
             break;
         }
     }
 
-    // ──────────────────────────── post-process ────────────────────────────
-    recompute_eta(&beta, &mut eta);
-    let log_likelihood = likelihood.log_lik(eta.view(), y)?;
-    let penalty_term = weighted_penalty_sum(&beta, penalty, lambdas, class_penalty_metric);
-
-    // Re-assemble the final penalized Hessian before certification. This is not
-    // posterior work: its minimum-norm Newton step gives the decrement the
-    // post-step certificate reads. Covariance inversion remains below the gate
-    // and is therefore impossible for an uncertified iterate.
-    //
-    // Joint Laplace covariance `H⁻¹` at the converged mode (#1101). Re-assemble
-    // the penalized Hessian `H = block(XᵀWX) + penalty` at β̂ — the SAME algebra
-    // the Newton loop runs each iteration — and invert it by solving `H·Σ = I`
-    // through one Cholesky factorization. The Newton loop discarded its per-step
-    // factor; this recomputes it once at the mode where the curvature is the
-    // correct posterior precision. A rank-deficient `H` gets the positive-
-    // eigenspace pseudoinverse, mirroring the minimum-norm Newton step.
-    let analytic_fisher_final = match fisher_w_override.as_ref() {
-        Some(_) => None,
-        None => Some(likelihood.hess_block(eta.view(), y)?),
-    };
-    let fisher_blocks_final = match fisher_w_override.as_ref() {
-        Some(fw) => *fw,
-        None => analytic_fisher_final
-            .as_ref()
-            .expect("analytic Fisher computed when no override")
-            .view(),
-    };
-    let mut hessian_final = dense_block_xtwx(design, fisher_blocks_final, None)?;
-    add_class_penalty_hessian(
-        &mut hessian_final,
-        penalty,
-        lambdas,
-        p,
-        m,
-        class_penalty_metric,
-    );
-
-    // Re-evaluate the exact penalized score AT the accepted final iterate. The
-    // loop's inexpensive gate uses the pre-step score (valid to first order
-    // when the accepted step is tiny); this second evaluation closes the only
-    // gap through which heavy backtracking could otherwise certify a point
-    // whose post-step score is still material.
-    let final_residual = likelihood.grad_eta(eta.view(), y)?.mapv(|value| -value);
-    fill_penalized_gradient(
-        design,
-        final_residual.view(),
-        &beta,
-        penalty,
-        lambdas,
-        class_penalty_metric,
-        &mut grad_flat,
-    );
-    let final_step =
-        minimum_norm_newton_step(&hessian_final, &grad_flat, context, "the final iterate")?;
-    let final_half_decrement_sq = -0.5 * grad_flat.dot(&final_step);
-    let final_decrement_bound =
-        penalized_objective_band(-log_likelihood + penalty_term, n_obs, m, p);
-    let final_grad_optimal = final_half_decrement_sq <= final_decrement_bound;
-    if !(small_step_reached && final_grad_optimal) {
-        if small_step_reached {
-            stall_reason = VectorGlmStallReason::PostStepCertificateFailed;
-        }
-        // Budget exhausted (or the post-step score failed certification). Hand
-        // back checkpoint evidence — never a covariance or fitted probabilities.
-        // The adapter reports it as a typed non-convergence error.
-        return Ok(VectorGlmSolve::Stalled(VectorGlmStall {
-            reason: stall_reason,
-            coefficients: beta,
-            iterations,
-            log_likelihood,
-            penalty_term,
-            newton_decrement: final_half_decrement_sq,
-            decrement_bound: final_decrement_bound,
-        }));
+    // The loop judged the iterate before its last step; the certificate is about this one.
+    let (_, promise, curvature) = newton(&current)?;
+    let bound = rounding(current.objective());
+    let certified =
+        reason == FixedLambdaStallReason::StationarityCertificateFailed && promise <= bound;
+    if !certified {
+        return Err(EstimationError::FixedLambdaNewtonDidNotConverge {
+            context: context.to_string(),
+            reason,
+            objective_value: current.objective(),
+            stationarity: FixedLambdaStationarityEvidence {
+                kind: FixedLambdaResidualKind::NewtonDecrement,
+                residual: promise,
+                bound,
+            },
+            checkpoint: FixedLambdaCheckpoint::new(
+                stage,
+                current.beta.iter().copied().collect(),
+                p,
+                m,
+                iterations,
+            )
+            .map_err(|error| EstimationError::InvalidInput(format!("{context}: {error}")))?,
+        });
     }
-
-    let coefficient_covariance =
-        invert_symmetric_penalized_hessian(&hessian_final, beta_flat_dim, context)?;
-
-    Ok(VectorGlmSolve::Converged(PenalizedVectorGlmOutputs {
-        coefficients: beta,
-        eta,
+    Ok(PenalizedVectorGlmOutputs {
+        coefficient_covariance: curvature.covariance(p * m, context)?,
+        coefficients: current.beta,
+        eta: current.eta,
         iterations,
-        log_likelihood,
-        penalty_term,
-        coefficient_covariance,
-    }))
+        log_likelihood: current.log_likelihood,
+        penalty_term: current.penalty_term,
+    })
 }
 
 #[cfg(test)]
@@ -1221,7 +400,7 @@ mod parity_tests {
     //!      from-scratch single-column penalized logistic Newton solve column
     //!      for column (the row-diagonal block must decouple exactly).
 
-    use super::{ClassPenaltyMetric, weighted_penalty_sum};
+    use super::{class_penalty, equivariant_class_metric};
     use crate::binomial_multi::{BinomialMultiFitInputs, fit_penalized_binomial_multi};
     use crate::multinomial::{MultinomialFitInputs, fit_penalized_multinomial};
     use gam_math::special::logistic;
@@ -1233,15 +412,11 @@ mod parity_tests {
         InverseLink::Standard(StandardLink::Logit)
     }
 
-    /// #1587: the `Centered` class-penalty metric is invariant to the arbitrary
-    /// reference-class choice. Penalizing the `K−1` ALR contrasts under ANY of
-    /// the `K` baselines yields the same value (the symmetric CLR penalty
-    /// `Σ_k β̃_kᵀSβ̃_k`), whereas the historical `Diagonal` metric does not — that
-    /// non-invariance is exactly the #1587 defect. Pure-algebra check on the
-    /// penalty form (no fit), so it pins the engine foundation the production
-    /// wiring (REML per-term λ re-key) will build on.
+    /// #1587: at equal `λ` the class metric gives the symmetric penalty `Σ_k β̃_kᵀSβ̃_k` of the
+    /// centered classes, whichever of the `K` classes is the reference. A diagonal metric on the
+    /// same contrasts does not.
     #[test]
-    fn centered_penalty_is_reference_class_invariant_1587() {
+    fn class_penalty_does_not_depend_on_the_reference_class_1587() {
         // K = 3 classes, p = 2 coefficients; symmetric PSD penalty S.
         let s = ndarray::array![[2.0_f64, 0.5], [0.5, 1.0]];
         // A CLR (sum-to-zero) coefficient set: β̃_0 + β̃_1 + β̃_2 = 0.
@@ -1259,7 +434,8 @@ mod parity_tests {
                 }
             }
         }
-        let lambdas = Array1::from(vec![1.0_f64, 1.0]);
+        let equivariant = equivariant_class_metric(Array1::ones(3).view(), 2);
+        let diagonal = Array2::<f64>::eye(2);
         let mut centered_vals = Vec::new();
         let mut diagonal_vals = Vec::new();
         // For each reference class r, the two ALR contrasts are β̃_a − β̃_r (a≠r).
@@ -1271,21 +447,11 @@ mod parity_tests {
                     beta[[i, a]] = bt[o][i] - bt[r][i];
                 }
             }
-            let c = weighted_penalty_sum(
-                &beta,
-                s.view(),
-                lambdas.view(),
-                ClassPenaltyMetric::Centered,
-            );
-            let d = weighted_penalty_sum(
-                &beta,
-                s.view(),
-                lambdas.view(),
-                ClassPenaltyMetric::Diagonal,
-            );
+            let (c, _) = class_penalty(&beta, s.view(), equivariant.view());
+            let (d, _) = class_penalty(&beta, s.view(), diagonal.view());
             assert!(
                 (c - 0.5 * symmetric).abs() < 1e-12,
-                "ref {r}: Centered penalty {c} must equal ½·symmetric {}",
+                "ref {r}: the penalty {c} must equal ½·symmetric {}",
                 0.5 * symmetric
             );
             centered_vals.push(c);
@@ -1295,13 +461,13 @@ mod parity_tests {
             - centered_vals.iter().cloned().fold(f64::MAX, f64::min);
         assert!(
             cspread < 1e-12,
-            "Centered must be reference-invariant; got {centered_vals:?}"
+            "the penalty must not depend on the reference; got {centered_vals:?}"
         );
         let dspread = diagonal_vals.iter().cloned().fold(f64::MIN, f64::max)
             - diagonal_vals.iter().cloned().fold(f64::MAX, f64::min);
         assert!(
             dspread > 1e-6,
-            "Diagonal is the non-invariant #1587 path; references must disagree, got {diagonal_vals:?}"
+            "the diagonal metric depends on the reference; references must disagree, got {diagonal_vals:?}"
         );
     }
 
@@ -1615,7 +781,6 @@ mod parity_tests {
             fisher_w_override: None,
             max_iter: 100,
             tol: 1.0e-12,
-            resume_from: None,
         })
         .expect("multinomial fit must succeed");
         // First-order optimality: ∇F(β̂) = 0.
@@ -1711,7 +876,6 @@ mod parity_tests {
             fisher_w_override: None,
             max_iter: 200,
             tol: 1.0e-10,
-            resume_from: None,
         })
         .expect("rank-deficient multinomial fit must NOT crash (#557): the minimum-norm step recovers it");
 
@@ -1764,7 +928,8 @@ mod covariance_decline_tests {
     #[test]
     fn singular_psd_hessian_covariance_is_the_positive_pseudoinverse() {
         let hessian = array![[1.0, 1.0], [1.0, 1.0]];
-        let cov = invert_symmetric_penalized_hessian(&hessian, 2, "singular fixture")
+        let cov = PenalizedCurvature::factor(&hessian, "singular fixture")
+            .and_then(|curvature| curvature.covariance(2, "singular fixture"))
             .expect("a singular positive-semidefinite Hessian has a pseudoinverse covariance");
         assert!(
             cov.iter().all(|value| (value - 0.25).abs() <= 1e-12),
@@ -1777,7 +942,8 @@ mod covariance_decline_tests {
     #[test]
     fn indefinite_hessian_covariance_is_a_typed_decline_with_its_inertia() {
         let hessian = array![[3.0, 0.0], [0.0, -2.0]];
-        let result = invert_symmetric_penalized_hessian(&hessian, 2, "indefinite fixture");
+        let result = PenalizedCurvature::factor(&hessian, "indefinite fixture")
+            .and_then(|curvature| curvature.covariance(2, "indefinite fixture"));
         assert!(
             matches!(
                 &result,
