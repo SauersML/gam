@@ -366,7 +366,8 @@ mod descending_ray_reading_4592_tests {
     #[test]
     fn only_a_rate_that_misses_the_budget_is_too_slow_979() {
         let too_slow = |oldest: f64, now: f64, remaining: usize| {
-            contracts_too_slowly(&[oldest, 0.0, 0.0], &[now, 0.0, 0.0], &[1.0, 0.0, 0.0], remaining)
+            slow_contraction(&[oldest, 0.0, 0.0], &[now, 0.0, 0.0], &[1.0, 0.0, 0.0], remaining)
+                .is_some()
         };
         let window = RATE_WINDOW as i32;
         assert!(too_slow(1e6, 1e6 * 0.99_f64.powi(window), 1000));
@@ -389,8 +390,15 @@ mod descending_ray_reading_4592_tests {
     fn a_falling_decrement_is_progress_while_the_residual_stands_still_4592() {
         let now = [1.703e3, 1.142, 5.552];
         let targets = [1.704e-3, 1.947e-6, 6.447e-5];
-        assert!(!contracts_too_slowly(&[2.051e3, 40.68, 17.35], &now, &targets, 1150));
-        assert!(contracts_too_slowly(&[2.051e3, now[1], now[2]], &now, &targets, 1150));
+        assert!(slow_contraction(&[2.051e3, 40.68, 17.35], &now, &targets, 1150).is_none());
+        assert!(slow_contraction(&[2.051e3, now[1], now[2]], &now, &targets, 1150).is_some());
+    }
+
+    /// The residual stands still while the decrement falls into its target from further away.
+    #[test]
+    fn a_refusal_reports_the_rate_of_the_measure_it_rests_on() {
+        let refused = slow_contraction(&[1e3, 1e12, 0.0], &[1e3, 1.0, 0.0], &[1.0; 3], 1000);
+        assert_eq!(refused, Some((1.0, 1e3)));
     }
 
     /// Newton in one coefficient from `start`, on the value, gradient and curvature that `at` gives.
@@ -409,9 +417,10 @@ mod descending_ray_reading_4592_tests {
             }
             readings.push(reading);
             let remaining = budget - cycle;
-            assert!(contracts_too_slowly(&reading, &reading, &targets, remaining), "flat");
+            let flat = slow_contraction(&reading, &reading, &targets, remaining);
+            assert!(flat.is_some(), "flat");
             if let Some(start) = cycle.checked_sub(RATE_WINDOW)
-                && contracts_too_slowly(&readings[start], &reading, &targets, remaining)
+                && slow_contraction(&readings[start], &reading, &targets, remaining).is_some()
             {
                 return Err(cycle);
             }
@@ -511,28 +520,30 @@ fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
     residual.max(decrement)
 }
 
-/// Whether a solve that read `oldest` one window ago cannot meet `targets` in the
-/// cycles left at the rate it held since. The targets scale with the gradient and the
-/// objective, so both ends are measured against the current ones: against its own, an
-/// iterate whose gradient falls by a constant factor per cycle would show no progress.
+/// The rate per cycle of a solve that read `oldest` one window ago and how far it still is from
+/// `targets`, when it cannot meet them in the cycles left at that rate. The targets scale with the
+/// gradient and the objective, so both ends are measured against the current ones: against its own,
+/// an iterate whose gradient falls by a constant factor per cycle would show no progress.
 ///
 /// Far from a mode one of the residual and the decrement can stand still while the other falls:
 /// the residual where the trust radius cuts the steps (#4592), the decrement where Newton doubles
-/// the argument of a logarithm. So every one that is not yet within its target has to be late.
-fn contracts_too_slowly(
+/// the argument of a logarithm. So every one that is not yet within its target has to be late,
+/// and the one furthest from its target is reported.
+fn slow_contraction(
     oldest: &[f64; 3],
     reading: &[f64; 3],
     targets: &[f64; 3],
     remaining_cycles: usize,
-) -> bool {
-    let late = |(then, now): (f64, f64)| {
+) -> Option<(f64, f64)> {
+    let late = |&(then, now): &(f64, f64)| {
         let cycles_needed = RATE_WINDOW as f64 * now.ln() / (then / now).ln();
         now.is_finite()
             && (!then.is_finite() || now >= then || cycles_needed > remaining_cycles as f64)
     };
-    let now = excesses(reading, targets);
-    let mut open = excesses(oldest, targets).into_iter().zip(now).filter(|&(_, now)| now > 1.0);
-    now != [1.0; 2] && open.all(late)
+    let mut measures = excesses(oldest, targets).into_iter().zip(excesses(reading, targets));
+    let furthest = measures.clone().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let missed = furthest.1 > 1.0 && measures.all(|measure| measure.1 <= 1.0 || late(&measure));
+    missed.then(|| ((furthest.1 / furthest.0).powf(1.0 / RATE_WINDOW as f64), furthest.1))
 }
 
 /// The readings, the objective and whether the model was convex, of the last cycles.
@@ -541,7 +552,7 @@ struct Window(std::collections::VecDeque<([f64; 3], f64, bool)>);
 
 impl Window {
     /// Add a cycle. Where the cycles left cannot reach a mode at the rate of the window, that rate
-    /// per cycle and how far the solve still is from its targets ([`certificate_distance`]).
+    /// per cycle and how far the solve still is from its targets ([`slow_contraction`]).
     ///
     /// The distance to the certificate contracts only on the way into one basin. Over a window
     /// with an indefinite model in it, the solve may have left one basin for another, so there a
@@ -563,13 +574,10 @@ impl Window {
             self.0.front().filter(|_| self.0.len() > RATE_WINDOW)?;
         let falling = oldest_objective - objective > resolution;
         let one_basin = self.0.iter().all(|&(_, _, convex)| convex);
-        let stalled = (one_basin || !falling)
-            && contracts_too_slowly(&oldest, &reading, targets, remaining_cycles);
-        stalled.then(|| {
-            let then = certificate_distance(&oldest, targets);
-            let now = certificate_distance(&reading, targets);
-            ((now / then).powf(1.0 / RATE_WINDOW as f64), now)
-        })
+        if falling && !one_basin {
+            return None;
+        }
+        slow_contraction(&oldest, &reading, targets, remaining_cycles)
     }
 }
 
