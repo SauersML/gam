@@ -1795,7 +1795,7 @@ fn exact_gaussian_coefficients(
 /// needs `κ(X)² ≲ 1/ε`, and the error it leaves in a fitted value is at most about
 /// `ε·κ(X)·‖W^{1/2}X‖·‖β‖/√w ≤ √ε·‖W^{1/2}X‖·‖β‖/√w`.
 fn a_row_refutes_an_exact_fit(
-    design: &DesignMatrix,
+    design: &gam_linalg::matrix::DesignMatrix,
     adjusted_response: &Array1<f64>,
     weights: &Array1<f64>,
 ) -> bool {
