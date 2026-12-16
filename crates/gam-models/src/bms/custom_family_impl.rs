@@ -1354,19 +1354,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
             .map(Some)
     }
 
-    fn hessian_apply_mat(
-        &self,
-        v_cols: &Array2<f64>,
-        out: &mut Array2<f64>,
-    ) -> Result<bool, String> {
-        out.assign(&self.family.joint_hessian_products(
-            v_cols.view(),
-            &self.block_states,
-            &self.cache,
-        )?);
-        Ok(true)
-    }
-
     fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
         self.family
             .joint_hessian_diagonal(&self.block_states, &self.cache)

@@ -941,32 +941,12 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
     let rel_diag = rel_diff_array1(&diag_host, &diag_tiled);
     assert!(rel_diag < 5e-11, "tiled diag drift rel {rel_diag}");
 
-    // Batched multi-RHS apply over the tiled cache must reproduce, column
-    // for column, the single-vector HVP applied to each column. Build a
-    // small (total x n_rhs) block of distinct directions, apply it both
-    // ways, and require exact agreement.
-    let total = tiled_cache.slices.total;
-    let n_rhs = 3usize;
-    let mut v_cols = Array2::<f64>::zeros((total, n_rhs));
-    for col in 0..n_rhs {
-        for idx in 0..total {
-            v_cols[[idx, col]] = 0.013 * ((idx % (5 + col)) as f64 - 2.0) + 0.001 * col as f64;
-        }
-    }
-    let batched = family
-        .joint_hessian_products(v_cols.view(), &states, &tiled_cache)
-        .expect("tiled batched Hv");
-    for col in 0..n_rhs {
-        let col_dir = v_cols.column(col).to_owned();
-        let hv_col = family
-            .joint_hessian_product(&col_dir, &states, &tiled_cache)
-            .expect("tiled per-column Hv");
-        let rel_col = rel_diff_array1(&hv_col, &batched.column(col).to_owned());
-        assert!(
-            rel_col < 5e-11,
-            "tiled batched apply column {col} drift rel {rel_col}"
-        );
-    }
+    let dense_tiled = family
+        .flex_joint_gradient_hessian(&states, &tiled_cache)
+        .expect("tiled dense Hessian")
+        .hessian;
+    let rel_dense = rel_diff_array1(&dense_tiled.dot(&direction), &hv_tiled);
+    assert!(rel_dense < 5e-11, "tiled Hv against the dense Hessian, rel {rel_dense}");
 }
 
 /// The row-primary Hessian cache of a small flex fit is built, and at one shape

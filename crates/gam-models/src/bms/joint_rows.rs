@@ -16,7 +16,6 @@ use super::row_kernel::*;
 use super::*;
 use crate::row_kernel::{RowKernelCache, RowSet};
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
-use ndarray::{Axis, ShapeBuilder};
 use std::ops::Range;
 
 /// A row's negative log-likelihood, gradient and Hessian in its primaries.
@@ -226,20 +225,15 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     #[cfg(target_os = "linux")]
-    fn device_joint_hessian_products(
+    fn device_joint_hessian_product(
         device: &crate::bms::gpu::row::DeviceResidentRowHess,
-        directions: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        let mut products = Array2::<f64>::zeros(directions.raw_dim());
-        for (direction, mut product) in directions.columns().into_iter().zip(products.columns_mut()) {
-            product.assign(&Array1::from_vec(
-                crate::bms::gpu::flex::require_selected_gpu_result(
-                    "joint-Hessian product",
-                    crate::bms::gpu::row::launch_bms_flex_row_hvp(device, &direction.to_vec()),
-                )?,
-            ));
-        }
-        Ok(products)
+        direction: &Array1<f64>,
+    ) -> Result<Array1<f64>, String> {
+        crate::bms::gpu::flex::require_selected_gpu_result(
+            "joint-Hessian product",
+            crate::bms::gpu::row::launch_bms_flex_row_hvp(device, &direction.to_vec()),
+        )
+        .map(Array1::from_vec)
     }
 
     /// A flexible fit's log-likelihood and score.
@@ -371,84 +365,65 @@ impl BernoulliMarginalSlopeFamily {
         })
     }
 
-    /// `H·V` for a flexible fit's joint Hessian, every column in one row pass.
-    pub(super) fn joint_hessian_products(
-        &self,
-        directions: ArrayView2<'_, f64>,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array2<f64>, String> {
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(device) = cache.row_primary_hessians.device() {
-                return Self::device_joint_hessian_products(device, directions);
-            }
-            // A racing inner step applies both executors' states and returns the
-            // CPU executor's image; the race times each (gam#3024).
-            if let Some(racing) = cache.row_primary_hessians.race() {
-                return racing.race.apply(
-                    || self.host_joint_hessian_products(directions, block_states, cache),
-                    || Self::device_joint_hessian_products(&racing.device, directions).map(drop),
-                );
-            }
-        }
-        self.host_joint_hessian_products(directions, block_states, cache)
-    }
-
-    fn host_joint_hessian_products(
-        &self,
-        directions: ArrayView2<'_, f64>,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array2<f64>, String> {
-        let (slices, r) = (&cache.slices, cache.primary.total);
-        // Column-major, so a design row multiplies a contiguous column.
-        let zero = || Array2::<f64>::zeros((slices.total, directions.ncols()).f());
-        let mut columns = zero();
-        columns.assign(&directions);
-        fold_rows(
-            self.y.len(),
-            directions.ncols().max(1),
-            zero,
-            |rows, products| {
-                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
-                let (mut direction, mut action) = (Array1::<f64>::zeros(r), Array1::<f64>::zeros(r));
-                for row in rows {
-                    let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
-                    for (column, mut product) in
-                        columns.columns().into_iter().zip(products.columns_mut())
-                    {
-                        self.row_primary_direction_into(row, slices, column, &mut direction);
-                        ndarray::linalg::general_mat_vec_mul(
-                            1.0,
-                            &state.hessian,
-                            &direction,
-                            0.0,
-                            &mut action,
-                        );
-                        self.pullback_primary_vector_add_into(
-                            row,
-                            slices,
-                            action.view(),
-                            &mut product,
-                        )?;
-                    }
-                }
-                Ok(())
-            },
-            |left, right| *left += &right,
-        )
-    }
-
-    /// [`Self::joint_hessian_products`] for one direction.
+    /// `H·v` for a flexible fit's joint Hessian, in one row pass.
     pub(super) fn joint_hessian_product(
         &self,
         direction: &Array1<f64>,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<Array1<f64>, String> {
-        self.joint_hessian_products(direction.view().insert_axis(Axis(1)), block_states, cache)
-            .map(|product| product.index_axis_move(Axis(1), 0))
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(device) = cache.row_primary_hessians.device() {
+                return Self::device_joint_hessian_product(device, direction);
+            }
+            // A racing inner step applies both executors' states and returns the
+            // CPU executor's image; the race times each (gam#3024).
+            if let Some(racing) = cache.row_primary_hessians.race() {
+                return racing.race.apply(
+                    || self.host_joint_hessian_product(direction, block_states, cache),
+                    || Self::device_joint_hessian_product(&racing.device, direction).map(drop),
+                );
+            }
+        }
+        self.host_joint_hessian_product(direction, block_states, cache)
+    }
+
+    fn host_joint_hessian_product(
+        &self,
+        direction: &Array1<f64>,
+        block_states: &[ParameterBlockState],
+        cache: &BernoulliMarginalSlopeExactEvalCache,
+    ) -> Result<Array1<f64>, String> {
+        let (slices, r) = (&cache.slices, cache.primary.total);
+        fold_rows(
+            self.y.len(),
+            1,
+            || Array1::<f64>::zeros(slices.total),
+            |rows, product| {
+                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
+                let (mut primary, mut action) = (Array1::<f64>::zeros(r), Array1::<f64>::zeros(r));
+                for row in rows {
+                    let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
+                    self.row_primary_direction_into(row, slices, direction.view(), &mut primary);
+                    ndarray::linalg::general_mat_vec_mul(
+                        1.0,
+                        &state.hessian,
+                        &primary,
+                        0.0,
+                        &mut action,
+                    );
+                    self.pullback_primary_vector_add_into(
+                        row,
+                        slices,
+                        action.view(),
+                        &mut product.view_mut(),
+                    )?;
+                }
+                Ok(())
+            },
+            |left, right| *left += &right,
+        )
     }
 
     /// The diagonal of a flexible fit's joint Hessian.
