@@ -44,6 +44,56 @@ pub(crate) fn csv_float(value: f64) -> String {
 /// Rows one thread formats at a time.
 const ROW_BLOCK: usize = 1 << 14;
 
+/// A CSV file under construction, its rows formatted in parallel.
+pub(crate) struct CsvTable<'a> {
+    path: &'a Path,
+    file: std::fs::File,
+}
+
+impl<'a> CsvTable<'a> {
+    pub(crate) fn create(path: &'a Path, header: &[&str]) -> CliResult<Self> {
+        let file = std::fs::File::create(path).map_err(|error| failed(path, error.into()))?;
+        let mut table = Self { path, file };
+        table.append(1, |_, record| record.extend(header))?;
+        Ok(table)
+    }
+
+    /// Appends `rows` rows; `row(index, record)` adds the fields of one.
+    pub(crate) fn append(
+        &mut self,
+        rows: usize,
+        row: impl Fn(usize, &mut csv::ByteRecord) + Sync,
+    ) -> CliResult<()> {
+        let block = |&start: &usize| -> csv::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            let mut writer = csv::Writer::from_writer(&mut bytes);
+            let mut record = csv::ByteRecord::new();
+            for index in start..(start + ROW_BLOCK).min(rows) {
+                record.clear();
+                row(index, &mut record);
+                writer.write_byte_record(&record)?;
+            }
+            writer.flush()?;
+            drop(writer);
+            Ok(bytes)
+        };
+        let starts: Vec<usize> = (0..rows).step_by(ROW_BLOCK).collect();
+        for wave in starts.chunks(rayon::current_num_threads()) {
+            let blocks: csv::Result<Vec<_>> = wave.par_iter().map(block).collect();
+            for bytes in blocks.map_err(|error| failed(self.path, error))? {
+                self.file.write_all(&bytes).map_err(|error| failed(self.path, error.into()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn failed(path: &Path, error: csv::Error) -> CliError {
+    CliError::FileWriteFailed {
+        reason: format!("failed to write csv '{}': {error}", path.display()),
+    }
+}
+
 /// Writes `header` and `rows` rows, led by the id column when there is one. `row(index, record)`
 /// appends the fields of one row.
 pub(crate) fn write_csv_table(
@@ -53,55 +103,17 @@ pub(crate) fn write_csv_table(
     rows: usize,
     row: impl Fn(usize, &mut csv::ByteRecord) + Sync,
 ) -> CliResult<()> {
-    if let Some(ids) = ids
-        && header.contains(&ids.name.as_str())
-    {
+    let Some(ids) = ids else {
+        return CsvTable::create(path, header)?.append(rows, row);
+    };
+    if header.contains(&ids.name.as_str()) {
         return Err(format!("prediction output already contains id column '{}'", ids.name).into());
     }
-    let failed = |error: csv::Error| CliError::FileWriteFailed {
-        reason: format!("failed to write csv '{}': {error}", path.display()),
-    };
-    let text = |records: &mut dyn Iterator<Item = csv::ByteRecord>| -> csv::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let mut writer = csv::Writer::from_writer(&mut bytes);
-        for record in records {
-            writer.write_byte_record(&record)?;
-        }
-        writer.flush()?;
-        drop(writer);
-        Ok(bytes)
-    };
-    let names: csv::ByteRecord = ids
-        .map(|ids| ids.name.as_str())
-        .iter()
-        .chain(header)
-        .copied()
-        .collect();
-    let block = |&start: &usize| {
-        text(&mut (start..(start + ROW_BLOCK).min(rows)).map(|index| {
-            let mut record = csv::ByteRecord::new();
-            if let Some(ids) = ids {
-                record.push_field(ids.values[index].as_bytes());
-            }
-            row(index, &mut record);
-            record
-        }))
-    };
-    let mut file = std::fs::File::create(path).map_err(|error| failed(error.into()))?;
-    let head = text(&mut std::iter::once(names)).map_err(failed)?;
-    file.write_all(&head).map_err(|error| failed(error.into()))?;
-    let starts: Vec<usize> = (0..rows).step_by(ROW_BLOCK).collect();
-    for wave in starts.chunks(rayon::current_num_threads()) {
-        let blocks: Vec<Vec<u8>> = wave
-            .par_iter()
-            .map(block)
-            .collect::<csv::Result<_>>()
-            .map_err(failed)?;
-        for bytes in blocks {
-            file.write_all(&bytes).map_err(|error| failed(error.into()))?;
-        }
-    }
-    Ok(())
+    let header: Vec<&str> = std::iter::once(ids.name.as_str()).chain(header.iter().copied()).collect();
+    CsvTable::create(path, &header)?.append(rows, |index, record| {
+        record.push_field(ids.values[index].as_bytes());
+        row(index, record);
+    })
 }
 
 /// Writes named columns of one length, each value as its shortest round-trip decimal.

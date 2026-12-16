@@ -38,28 +38,13 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         .out
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".posterior.csv"));
 
-    let n_coeffs = nuts.samples.ncols();
-    let coeff_name = |j: usize| -> String { format!("beta_{j}") };
-
-    // Write raw posterior samples CSV with appropriate column headers.
-    {
-        let headers: Vec<String> = (0..n_coeffs).map(&coeff_name).collect();
-        let mut wtr = csv::WriterBuilder::new()
-            .has_headers(true)
-            .from_path(&out)
-            .map_err(|e| format!("failed to create output csv '{}': {e}", out.display()))?;
-        wtr.write_record(&headers)
-            .map_err(|e| format!("failed to write csv header: {e}"))?;
-        for i in 0..nuts.samples.nrows() {
-            let row: Vec<String> = (0..n_coeffs)
-                .map(|j| csv_float(nuts.samples[[i, j]]))
-                .collect();
-            wtr.write_record(&row)
-                .map_err(|e| format!("failed to write csv row {i}: {e}"))?;
+    let names: Vec<String> = (0..nuts.samples.ncols()).map(|j| format!("beta_{j}")).collect();
+    let header: Vec<&str> = names.iter().map(String::as_str).collect();
+    write_csv_table(&out, None, &header, nuts.samples.nrows(), |draw, record| {
+        for &value in nuts.samples.row(draw) {
+            record.push_field(csv_float(value).as_bytes());
         }
-        wtr.flush()
-            .map_err(|e| format!("failed to flush posterior samples csv: {e}"))?;
-    }
+    })?;
     cli_out!(
         "wrote posterior samples: {} (rows={}, cols={})",
         out.display(),
@@ -67,7 +52,13 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         nuts.samples.ncols()
     );
 
-    // Print posterior coefficient summary with 95% credible intervals.
+    // Each coefficient's posterior mean, standard deviation and central 95% interval.
+    let summary: Vec<[f64; 4]> = (0..names.len())
+        .map(|j| {
+            let (lower, upper) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
+            [nuts.posterior_mean_of(|row| row[j]), nuts.posterior_std[j], lower, upper]
+        })
+        .collect();
     cli_out!();
     cli_out!(
         "  {:<10} {:>12} {:>12} {:>12} {:>12}",
@@ -78,19 +69,8 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         "ci_97.5%"
     );
     cli_out!("  {}", "-".repeat(62));
-    for j in 0..n_coeffs {
-        // Use posterior_mean_of to compute per-coefficient posterior mean from
-        // the MCMC draws (functional API over the sample matrix).
-        let pm = nuts.posterior_mean_of(|row| row[j]);
-        let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
-        cli_out!(
-            "  {:<10} {:>12.6} {:>12.6} {:>12.6} {:>12.6}",
-            coeff_name(j),
-            pm,
-            nuts.posterior_std[j],
-            lo,
-            hi,
-        );
+    for (name, [mean, std, lower, upper]) in names.iter().zip(&summary) {
+        cli_out!("  {name:<10} {mean:>12.6} {std:>12.6} {lower:>12.6} {upper:>12.6}");
     }
     cli_out!();
     cli_out!(
@@ -109,41 +89,14 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         None => cli_out!("  sampler: {}", nuts.sampler.label()),
     }
 
-    // Write per-coefficient posterior summary (mean, std, 95% CI) to CSV.
     let summary_path = out.with_extension("summary.csv");
-    {
-        let mut wtr = csv::WriterBuilder::new()
-            .has_headers(true)
-            .from_path(&summary_path)
-            .map_err(|e| {
-                format!(
-                    "failed to create summary csv '{}': {e}",
-                    summary_path.display()
-                )
-            })?;
-        wtr.write_record([
-            "coeff",
-            "posterior_mean",
-            "posterior_std",
-            "ci_2.5",
-            "ci_97.5",
-        ])
-        .map_err(|e| format!("failed to write summary csv header: {e}"))?;
-        for j in 0..n_coeffs {
-            let pm = nuts.posterior_mean_of(|row| row[j]);
-            let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
-            wtr.write_record(&[
-                coeff_name(j),
-                csv_float(pm),
-                csv_float(nuts.posterior_std[j]),
-                csv_float(lo),
-                csv_float(hi),
-            ])
-            .map_err(|e| format!("failed to write summary row: {e}"))?;
+    let header = ["coeff", "posterior_mean", "posterior_std", "ci_2.5", "ci_97.5"];
+    write_csv_table(&summary_path, None, &header, names.len(), |j, record| {
+        record.push_field(names[j].as_bytes());
+        for &value in &summary[j] {
+            record.push_field(csv_float(value).as_bytes());
         }
-        wtr.flush()
-            .map_err(|e| format!("failed to flush summary csv: {e}"))?;
-    }
+    })?;
     cli_out!("wrote posterior summary: {}", summary_path.display());
 
     Ok(())
@@ -163,62 +116,29 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     let out = args
         .out
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".generated.csv"));
-    let mut writer = csv::WriterBuilder::new()
-        .has_headers(true)
-        .from_path(&out)
-        .map_err(|error| {
-            format!(
-                "failed to create generated-data csv '{}': {error}",
-                out.display()
-            )
-        })?;
-    writer
-        .write_record(["draw", "row", "value"])
-        .map_err(|error| format!("failed to write generated-data header: {error}"))?;
+    let rows = spec.nobs();
+    let mut table = CsvTable::create(&out, &["draw", "row", "value"])?;
     let chunk_draws = gam_runtime::resource::rows_for_target_bytes(
         gam::ResourcePolicy::default_library().row_chunk_target_bytes,
-        spec.nobs(),
-    )
-    .min(args.n_draws)
-    .max(1);
-    gam::generative::sampleobservation_seeded_replicate_chunks(
-        &spec,
-        0,
-        args.n_draws,
-        chunk_draws,
-        seed,
-        |draw_start, chunk| {
-            for local_draw in 0..chunk.nrows() {
-                let draw = draw_start + local_draw;
-                for row in 0..chunk.ncols() {
-                    writer
-                        .write_record([
-                            draw.to_string(),
-                            row.to_string(),
-                            csv_float(chunk[[local_draw, row]]),
-                        ])
-                        .map_err(|error| {
-                            gam::estimate::EstimationError::InvalidInput(format!(
-                                "failed to write generated-data row draw={draw}, row={row}: {error}"
-                            ))
-                        })?;
-                }
-            }
-            Ok(())
-        },
-    )
-    .map_err(|error| format!("failed to sample synthetic observations: {error}"))?;
-    writer.flush().map_err(|error| {
-        format!(
-            "failed to flush generated-data csv '{}': {error}",
-            out.display()
-        )
-    })?;
+        rows,
+    );
+    for start in (0..args.n_draws).step_by(chunk_draws) {
+        let draws = chunk_draws.min(args.n_draws - start);
+        let values =
+            gam::generative::sampleobservation_seeded_replicates(&spec, start, draws, seed)
+                .map_err(|error| format!("failed to sample synthetic observations: {error}"))?;
+        table.append(draws * rows, |index, record| {
+            let (draw, row) = (index / rows, index % rows);
+            record.push_field((start + draw).to_string().as_bytes());
+            record.push_field(row.to_string().as_bytes());
+            record.push_field(csv_float(values[[draw, row]]).as_bytes());
+        })?;
+    }
     cli_out!(
         "wrote synthetic draws: {} (long rows={}, input_rows={}, draws={})",
         out.display(),
-        spec.nobs().saturating_mul(args.n_draws),
-        spec.nobs(),
+        rows.saturating_mul(args.n_draws),
+        rows,
         args.n_draws
     );
     Ok(())
