@@ -2926,10 +2926,10 @@ fn test_non_bspline_derivative_orders_are_rejected() {
         2,
         BasisOptions {
             derivative_order: 1,
-            basis_family: BasisFamily::MSpline,
+            basis_family: BasisFamily::ISpline,
         },
     )
-    .expect_err("MSpline derivative order should be rejected");
+    .expect_err("ISpline derivative order should be rejected");
     assert!(matches!(err, BasisError::InvalidInput(_)));
 }
 

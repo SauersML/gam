@@ -73,7 +73,7 @@ pub use analytic_penalties::{
     ARDPenalty, AnalyticPenalty, AnalyticPenaltyKind, AnalyticPenaltyRegistry,
     BlockOrthogonalityPenalty, BlockSparsityPenalty, DecoderIncoherencePenalty, DifferenceOpKind,
     EdgeRestriction, HarmonicRoughnessPenalty, IsometryEvaluationOrder, IsometryPenalty,
-    IsometryReference, IvaeRidgeMeanGauge, MechanismSparsityPenalty, NestedPrefixPenalty,
+    IvaeRidgeMeanGauge, MechanismSparsityPenalty, NestedPrefixPenalty,
     NuclearNormPenalty, OrderedBetaBernoulliHessianDiagThirdChannels, OrderedBetaBernoulliPenalty,
     OrthogonalityPenalty, ParametricRowPrecisionPriorPenalty, PenaltyConcavity, PenaltyTier,
     PsiSlice, RhoCoordinateKind, RowPrecisionPriorPenalty, ScadMcpPenalty,

@@ -26,14 +26,10 @@ pub enum SurvivalError {
     NonFiniteInput,
     #[error("survival spec '{0}' is not supported by the one-hazard survival engine")]
     UnsupportedSpec(&'static str),
-    #[error("crude risk integration setup is invalid")]
-    InvalidIntegrationSetup,
     #[error("survival time grid must be finite, non-negative, and strictly increasing")]
     InvalidTimeGrid,
     #[error("cumulative hazard must be nondecreasing")]
     NonMonotoneCumulativeHazard,
-    #[error("instantaneous hazard must stay strictly positive during integration")]
-    NonPositiveHazard,
     #[error("{reason}")]
     InvalidInput { reason: String },
     #[error("{reason}")]
@@ -67,7 +63,6 @@ impl SurvivalError {
             Self::DimensionMismatch
             | Self::NonFiniteInput
             | Self::UnsupportedSpec(_)
-            | Self::InvalidIntegrationSetup
             | Self::InvalidTimeGrid
             | Self::InvalidInput { .. }
             | Self::EventCodeInvalid { .. } => FailureCategory::Input,
@@ -76,7 +71,6 @@ impl SurvivalError {
             // inconsistency.
             Self::CauseSpecificDimensionMismatch { .. } => FailureCategory::Invariant,
             Self::NonMonotoneCumulativeHazard
-            | Self::NonPositiveHazard
             | Self::NumericalFailure { .. } => FailureCategory::Numerical,
             Self::CauseSpecificBlock { source, .. } => source.failure_category(),
         }
@@ -4003,7 +3997,6 @@ mod tests {
             (SurvivalError::DimensionMismatch, FailureCategory::Input),
             (SurvivalError::NonFiniteInput, FailureCategory::Input),
             (SurvivalError::UnsupportedSpec("crude"), FailureCategory::Input),
-            (SurvivalError::InvalidIntegrationSetup, FailureCategory::Input),
             (SurvivalError::InvalidTimeGrid, FailureCategory::Input),
             (
                 SurvivalError::InvalidInput {
@@ -4024,7 +4017,6 @@ mod tests {
                 FailureCategory::Invariant,
             ),
             (SurvivalError::NonMonotoneCumulativeHazard, FailureCategory::Numerical),
-            (SurvivalError::NonPositiveHazard, FailureCategory::Numerical),
             (numerical(), FailureCategory::Numerical),
             (
                 SurvivalError::CauseSpecificBlock {

@@ -163,8 +163,7 @@ pub(crate) fn duchon_radial_jets_nd(
 /// This is the load-bearing primitive for differentiating a Duchon design
 /// against its *first* kernel argument (i.e. per-row latent coordinates
 /// `t_n`); the full per-row gradient is reconstructed at the call site as
-/// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}` (see
-/// `crate::latent::LatentCoordValues::design_gradient_wrt_t`).
+/// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}`.
 ///
 /// `length_scale = None` selects the scale-free pure-Duchon spectrum
 /// (matches `gam_pyffi::position_basis_derivative` for the 1-D case).
@@ -1002,8 +1001,7 @@ fn mixed_periodicity_additive_design_and_jets(
 /// This is the Matérn analogue of [`duchon_radial_first_derivative_nd`].
 /// The full per-row gradient is reconstructed at the call site as
 /// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}` (chain rule of the
-/// radial kernel w.r.t. its first argument), reusing
-/// `crate::latent::LatentCoordValues::design_gradient_wrt_t`.
+/// radial kernel w.r.t. its first argument).
 ///
 /// All radial derivatives are obtained in closed form from the half-integer
 /// Matérn polynomial-times-exponential representation; the underlying scalar

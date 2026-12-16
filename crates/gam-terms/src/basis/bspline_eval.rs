@@ -64,7 +64,7 @@ pub fn create_basis<O: BasisOutputFormat>(
     };
 
     let knot_degree = match options.basis_family {
-        BasisFamily::BSpline | BasisFamily::MSpline => degree,
+        BasisFamily::BSpline => degree,
         BasisFamily::ISpline => degree
             .checked_add(1)
             .ok_or_else(|| BasisError::InvalidInput("I-spline degree overflow".to_string()))?,
@@ -90,15 +90,6 @@ pub fn create_basis<O: BasisOutputFormat>(
 
     match options.basis_family {
         BasisFamily::BSpline => O::build_basis(data, degree, eval_kind, knotvec),
-        BasisFamily::MSpline => {
-            if O::LAYOUT.is_sparse() {
-                let sparse = create_mspline_sparse(data, knotvec.view(), degree)?;
-                Ok((O::from_sparse(sparse)?, knotvec))
-            } else {
-                let dense = create_mspline_dense(data, knotvec.view(), degree)?;
-                Ok((O::from_dense(dense)?, knotvec))
-            }
-        }
         BasisFamily::ISpline => {
             if O::LAYOUT.is_sparse() {
                 crate::bail_invalid_basis!(

@@ -5,38 +5,13 @@ pub use gam_problem::WeightField;
 // Isometry penalty
 // ---------------------------------------------------------------------------
 
-/// Choice of reference Riemannian metric `g^ref(t)` on the latent manifold.
-///
-/// `Euclidean` is the natural default: the reference metric is `I_d`, so the
-/// penalty pulls the decoder toward locally-isometric (length-preserving)
-/// behavior. `UserSupplied` lets the caller hand in a `(n_obs, d, d)` jet of
-/// per-row reference metrics (useful for warm-starting from a chart of a
-/// pre-fit GP-LVM).
-#[derive(Clone)]
-pub enum IsometryReference {
-    Euclidean,
-    UserSupplied(Arc<Array2<f64>>), // (n_obs, d*d) row-major flattened
-}
-
-impl std::fmt::Debug for IsometryReference {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IsometryReference::Euclidean => f.write_str("Euclidean"),
-            IsometryReference::UserSupplied(a) => f
-                .debug_tuple("UserSupplied")
-                .field(&format_args!("{}×{}", a.nrows(), a.ncols()))
-                .finish(),
-        }
-    }
-}
-
-/// Isometry-to-reference penalty (canonical-coordinate gauge term).
+/// Local-isometry penalty (canonical-coordinate gauge term).
 ///
 /// Lives on ext-coords: the target slice is a row of the `LatentCoordValues` flat
 /// vector (row-major `n_obs × d`). Owns one ρ-axis (`log μ_iso`).
 ///
-/// Penalizes `½ μ Σ_n ‖g_n(t) − g^ref(t_n)‖²_F`, where the pullback metric
-/// at row `n` is
+/// Penalizes `½ μ Σ_n ‖g_n(t)/ḡ − I‖²_F` with `ḡ` the average trace per
+/// dimension of the pullback metric, which at row `n` is
 ///
 /// ```text
 ///   g_n = J_n^T W_n J_n,    J_n ∈ ℝ^{p × d}
@@ -60,20 +35,20 @@ impl std::fmt::Debug for IsometryReference {
 ///
 /// **When to use.** Whenever a `LatentCoord` block is in play without an
 /// auxiliary variable (`AuxPrior`) to break the diffeomorphism gauge. Fixes
-/// the audit finding that ARD is not a standalone gauge fix. With a Euclidean
-/// reference, the penalty pulls the decoder toward a local isometry, which is
+/// the audit finding that ARD is not a standalone gauge fix. The penalty pulls the decoder toward a local isometry, which is
 /// enough to make the inner Hessian on `t` full-rank and the IFT well-defined.
 ///
 /// **Math.** Let `J_n ∈ ℝ^{p × d}` be the local decoder Jacobian. Then
 /// `g_n = J_n^T W_n J_n` and the penalty is
-/// `½ μ Σ_n ‖J_n^T W_n J_n − g^ref_n‖²_F`. Analytic gradient w.r.t. `t_n`:
+/// `½ μ Σ_n ‖J_n^T W_n J_n / ḡ − I‖²_F`. Analytic gradient w.r.t. `t_n`:
 ///
 /// ```text
 ///   ∂P/∂t_{n,c}
-///     = μ Σ_{a,b} (g_n − g^ref_n)_{ab}
+///     = μ Σ_{a,b} A_{n,ab}
 ///         [ H_{n,:,a,c}^T W_n J_{n,:,b}
 ///           + J_{n,:,a}^T W_n H_{n,:,b,c} ],
-///   H_{n,i,a,c} = ∂J_{n,i,a}/∂t_{n,c}.
+///   H_{n,i,a,c} = ∂J_{n,i,a}/∂t_{n,c},
+///   A_n = ∂(½ Σ_l ‖g_l/ḡ − I‖²_F)/∂g_n.
 /// ```
 ///
 /// Gotchas:
@@ -91,8 +66,7 @@ impl std::fmt::Debug for IsometryReference {
 /// * `W_n` is a metric weight, not a scalar confidence. Changing it changes the
 ///   canonical units of latent motion.
 ///
-/// The per-row Jacobian `J_n` is exactly the radial-derivative jet
-/// `design_gradient_wrt_t` already computes for `LatentCoordValues`; its
+/// The per-row Jacobian `J_n`, its
 /// motion `H = ∂J/∂t` and the third jet `K = ∂H/∂t` are decoder jets the owner
 /// installs ([`Self::refresh_caches`] / [`Self::set_third_decoder_derivative`]).
 /// A finite-difference oracle for the docstring is
@@ -112,7 +86,6 @@ impl std::fmt::Debug for IsometryReference {
 #[derive(Debug)]
 pub struct IsometryPenalty {
     pub target: PsiSlice,
-    pub reference: IsometryReference,
     /// Index of this penalty's strength `log μ_iso` inside the *local* rho
     /// view this penalty receives. Always `0` for now (single owned axis).
     pub rho_index: usize,
@@ -239,9 +212,7 @@ impl IsometryMetricState {
 }
 
 /// Average trace per latent dimension `(1 / (N d)) Σ_n tr(m_n)` of a flattened
-/// `(n_obs, d*d)` row-major metric field. Shared by the decoder normalizer
-/// `gbar` and the reference normalizer `gref_bar`, so a decoder metric that is
-/// exactly proportional to a reference of arbitrary scale gives a zero residual.
+/// `(n_obs, d*d)` row-major metric field.
 fn average_trace_per_dim(m: ArrayView2<'_, f64>, n_obs: usize, d: usize) -> f64 {
     let denom = (n_obs * d) as f64;
     let mut trace_sum = 0.0;
@@ -317,7 +288,6 @@ impl IsometryPenalty {
     pub fn new_euclidean(target: PsiSlice, p_out: usize) -> Self {
         Self {
             target,
-            reference: IsometryReference::Euclidean,
             rho_index: 0,
             jacobian_cache_slot: RwLock::new(None),
             jacobian_second_cache_slot: RwLock::new(None),
@@ -475,7 +445,6 @@ impl Clone for IsometryPenalty {
     fn clone(&self) -> Self {
         Self {
             target: self.target.clone(),
-            reference: self.reference.clone(),
             rho_index: self.rho_index,
             jacobian_cache_slot: RwLock::new(self.jacobian_cache()),
             jacobian_second_cache_slot: RwLock::new(self.jacobian_second_cache()),
@@ -495,15 +464,14 @@ impl IsometryPenalty {
     ///
     /// The penalty is a function of the decoder Jacobian `J = ∂f/∂t`, never of
     /// the target directly: without `J` it has no value, and without `H = ∂J/∂t`
-    /// no target derivative. The residual `R_n = g_n/ḡ − g^ref_n/ḡ^ref` divides
+    /// no target derivative. The residual `R_n = g_n/ḡ − I` divides
     /// by the average trace per dimension `ḡ = (1/(N d)) Σ_n tr(g_n)` of the
     /// pullback metric, which is zero exactly when `U_nᵀ J_n = 0` on every row.
     /// There the gauge has no value (along `J = εJ₀` it tends to the nonzero
     /// residual of `J₀`, not to zero), so a metric whose average trace per
     /// dimension is not a finite value of at least `f64::MIN_POSITIVE` (the
-    /// smallest normal value, whose reciprocal is finite), for the pullback or
-    /// for the reference, is refused here rather than evaluated as a zero
-    /// penalty. Every evaluation route installs the jets it reads (the SAE
+    /// smallest normal value, whose reciprocal is finite) is refused here
+    /// rather than evaluated as a zero penalty. Every evaluation route installs the jets it reads (the SAE
     /// atom refresh), or checks this first
     /// and refuses by the returned text (the pyffi `analytic_penalty_*` entry
     /// points and the latent-coordinate fit routes, through
@@ -544,7 +512,6 @@ impl IsometryPenalty {
             Some(_) => {}
         }
         self.metric_normalizer(d)?;
-        self.reference_normalizer(n_obs, d)?;
         if order == IsometryEvaluationOrder::Value {
             return Ok(());
         }
@@ -864,8 +831,8 @@ impl IsometryPenalty {
     /// from the raw pullback `g_n`, not through the trait operators), so it
     /// reads `gbar` here and folds `1/gbar²` into its Gauss-Newton curvature.
     /// That `1/gbar²` factor is exactly the frozen-normalizer Gauss-Newton
-    /// block of the normalized residual `R_n = g_n/gbar − g^ref_n`: the raw
-    /// block (the GN block of the *un-normalized* `½μ‖g_n − g^ref‖²`) scales
+    /// block of the normalized residual `R_n = g_n/gbar − I`: the raw
+    /// block (the GN block of the *un-normalized* `½μ‖g_n − I‖²`) scales
     /// ∝‖B‖⁴ in the decoder magnitude while the normalized gradient is
     /// scale-free, so without the factor the joint Newton step collapses and
     /// the proximal ridge saturates at 1e15 (#795). It stays PSD (a positive
@@ -887,67 +854,17 @@ impl IsometryPenalty {
             Ok(normalizer)
         } else {
             Err(format!(
-                "IsometryPenalty scale-invariant gauge g_n/ḡ − g^ref_n/ḡ^ref is undefined: the \
+                "IsometryPenalty scale-invariant gauge g_n/ḡ − I is undefined: the \
                  decoder pullback metric has average trace per dimension ḡ = {normalizer} \
                  (the weighted decoder Jacobian vanishes on every row or is non-finite)"
             ))
         }
     }
 
-    /// Average trace per dimension `ḡ^ref` of the reference metric on `n_obs`
-    /// rows, the reference side's normalizer (exactly `1` for `Euclidean`).
-    /// Refused when a user-supplied reference is misshapen or has no positive
-    /// finite average trace.
-    fn reference_normalizer(&self, n_obs: usize, d: usize) -> Result<f64, String> {
-        if let IsometryReference::UserSupplied(a) = &self.reference
-            && a.dim() != (n_obs, d * d)
-        {
-            return Err(format!(
-                "IsometryPenalty user-supplied reference metric has shape {:?}, but this target \
-                 needs (n_obs, latent_dim²) = ({n_obs}, {})",
-                a.dim(),
-                d * d
-            ));
-        }
-        let g_ref = self.reference_metric(n_obs, d);
-        let normalizer = average_trace_per_dim(g_ref.view(), n_obs, d);
-        if normalizer.is_finite() && normalizer > f64::MIN_POSITIVE {
-            Ok(normalizer)
-        } else {
-            Err(format!(
-                "IsometryPenalty reference metric has average trace per dimension \
-                 ḡ^ref = {normalizer}, so the scale-invariant gauge is undefined"
-            ))
-        }
-    }
-
-    /// Reference metric per row for the normalized pullback metric, `(n_obs, d*d)`.
-    fn reference_metric(&self, n_obs: usize, d: usize) -> CowArray<'_, f64, Ix2> {
-        match &self.reference {
-            IsometryReference::Euclidean => {
-                let mut out = Array2::<f64>::zeros((n_obs, d * d));
-                for n in 0..n_obs {
-                    for a in 0..d {
-                        out[[n, a * d + a]] = 1.0;
-                    }
-                }
-                CowArray::from(out)
-            }
-            IsometryReference::UserSupplied(a) => {
-                assert_eq!(a.nrows(), n_obs);
-                assert_eq!(a.ncols(), d * d);
-                CowArray::from(a.view())
-            }
-        }
-    }
-
     /// Shared normalized metric state for the scale-invariant isometry gauge.
     ///
-    /// The residual is `R_n = g_n / gbar - g_ref,n / gref_bar`, with
-    /// `gbar = (1 / (N d)) Σ_n tr(g_n)` and `gref_bar = (1 / (N d)) Σ_n tr(g_ref,n)`
-    /// (`gref_bar == 1` for the `Euclidean` reference). `g_ref / gref_bar` is
-    /// constant w.r.t. the decoder coordinates, so the metric gradient/Hessian
-    /// form below is unchanged. The metric-gradient is the exact
+    /// The residual is `R_n = g_n / gbar - I` with
+    /// `gbar = (1 / (N d)) Σ_n tr(g_n)`. The metric-gradient is the exact
     /// derivative of `0.5 Σ ||R_n||²` with respect to the raw pullback metrics:
     ///
     /// `A_n = R_n / gbar - (Σ_l R_l:g_l) I / (gbar² N d)`.
@@ -955,9 +872,9 @@ impl IsometryPenalty {
     /// All value, gradient, and HVP paths consume this state so the global
     /// normalizer's derivative is never detached.
     ///
-    /// Both normalizers are positive and finite here: every caller runs after
+    /// The normalizer is positive and finite here: every caller runs after
     /// [`Self::require_evaluation_state`], whose precondition refuses a
-    /// degenerate pullback or reference metric.
+    /// degenerate pullback metric.
     fn normalized_metric_state(
         &self,
         g: Array2<f64>,
@@ -967,30 +884,19 @@ impl IsometryPenalty {
         let dd = d * d;
         let trace_denominator = (n_obs * d) as f64;
         let normalizer = average_trace_per_dim(g.view(), n_obs, d);
-        let g_ref = self.reference_metric(n_obs, d);
-        // Normalize the reference by its own average trace per dim so the gauge
-        // is scale-invariant on both sides: a decoder metric proportional to the
-        // reference (up to an arbitrary global scale, common for external chart
-        // metrics / GP-LVM warm starts) gives a zero residual. For `Euclidean`,
-        // `ref_normalizer == 1.0` exactly.
-        let ref_normalizer = average_trace_per_dim(g_ref.view(), n_obs, d);
-        // `evaluation_state_precondition` refuses a pullback or reference metric
-        // without a positive finite average trace, and every caller has passed
-        // `require_evaluation_state` on the same installed jets.
         assert!(
-            normalizer.is_finite()
-                && normalizer > f64::MIN_POSITIVE
-                && ref_normalizer.is_finite()
-                && ref_normalizer > f64::MIN_POSITIVE,
-            "IsometryPenalty::normalized_metric_state: gauge normalizers ḡ = {normalizer}, \
-             ḡ^ref = {ref_normalizer} passed the evaluation precondition"
+            normalizer.is_finite() && normalizer > f64::MIN_POSITIVE,
+            "IsometryPenalty::normalized_metric_state: gauge normalizer ḡ = {normalizer} \
+             passed the evaluation precondition"
         );
         let mut residual = Array2::<f64>::zeros((n_obs, dd));
         let inv_norm = 1.0 / normalizer;
-        let inv_ref_norm = 1.0 / ref_normalizer;
         for n in 0..n_obs {
             for k in 0..dd {
-                residual[[n, k]] = g[[n, k]] * inv_norm - g_ref[[n, k]] * inv_ref_norm;
+                residual[[n, k]] = g[[n, k]] * inv_norm;
+            }
+            for a in 0..d {
+                residual[[n, a * d + a]] -= 1.0;
             }
         }
         let mut residual_dot_g = 0.0;
@@ -1028,10 +934,10 @@ impl IsometryPenalty {
     /// torch's `_IsometryPenaltyFn` differentiates). Returns the flattened
     /// `(n_obs, p*d)` layout that matches the Jacobian cache.
     ///
-    /// Derivation (W-aware, reference-aware, weight-aware):
+    /// Derivation (W-aware, weight-aware):
     ///
     ///   P        = ½ μ Σ_n ‖R_n‖²_F,
-    ///   R_n      = g_n / gbar − g^ref_n,
+    ///   R_n      = g_n / gbar − I,
     ///   gbar     = (1 / (N d)) Σ_n tr(g_n)
     ///   A_n      = ∂(P/μ)/∂g_n
     ///   ∂g_{ab}/∂J_{i,c}
@@ -1130,7 +1036,7 @@ impl AnalyticPenalty for IsometryPenalty {
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
         // Exact closed-form gradient, W-aware:
         //
-        //   P     = ½ μ Σ_n ‖R_n‖²_F,   R_n = g_n / gbar − g^ref_n
+        //   P     = ½ μ Σ_n ‖R_n‖²_F,   R_n = g_n / gbar − I
         //   g_n   = J_n^T W_n J_n,      W_n = U_n U_n^T
         //   A_n   = ∂(P/μ)/∂g_n, including the exact derivative of
         //           gbar = (1 / (N d)) Σ_n tr(g_n)

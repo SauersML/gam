@@ -7,11 +7,6 @@ use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
 pub fn latent_basis_kind(value: &str) -> Result<&'static str, String> {
     match value.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
         "duchon" | "duchonspline" => Ok("duchon"),
-        // Dispatch hooks for the in-flight non-Duchon derivative helpers.
-        // The call sites below are intentionally shaped around
-        // `InputLocationDerivative::{Radial, Jet}` so Matérn can plug into
-        // the radial path and sphere / tensor / periodic bases can plug into
-        // the pre-computed-jet path without changing the contraction code.
         "matern" | "maternradial" => Ok("matern"),
         "sphere" | "spherical" => Ok("sphere"),
         "bsplinetensor" | "tensorbspline" => Ok("bspline_tensor"),

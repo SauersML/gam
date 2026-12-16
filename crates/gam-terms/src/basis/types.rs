@@ -84,9 +84,7 @@ pub enum BasisFamily {
     /// Standard B-splines.
     #[default]
     BSpline,
-    /// M-splines: normalized B-splines, M_i = ((k+1)/(t_{i+k+1}-t_i)) B_i.
-    MSpline,
-    /// I-splines: integrated M-splines, implemented by right-cumulative
+    /// I-splines: integrated M-splines `((k+1)/(t_{i+k+1}-t_i)) B_i`, by right-cumulative
     /// sums of B-splines at degree k+1.
     ISpline,
 }
@@ -2722,8 +2720,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
     // materialization here. The default `MaterializeIfSmall` mode lets tiny
     // problems (and small-data/test usage) materialize as long as the combined
     // first- and second-order dense bytes fit under the single-materialization
-    // byte budget. `DiagnosticsOnly` is treated like `MaterializeIfSmall` for
-    // this guard: it permits dense materialization under the same byte cap.
+    // byte budget.
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let budget = policy.max_single_materialization_bytes;
     let needed = first.saturating_add(second);
@@ -2742,8 +2739,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
                 second as f64 / (1024.0 * 1024.0),
             );
         }
-        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall
-        | gam_runtime::resource::DerivativeStorageMode::DiagnosticsOnly => {
+        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => {
             // SAFETY: exceeding the single-materialization budget here is a
             // contract violation by an upstream caller that must route through
             // the operator-backed path; failing loudly surfaces it rather than

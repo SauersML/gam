@@ -1004,8 +1004,6 @@ pub enum DerivativeStorageMode {
     AnalyticOperatorRequired,
     /// Allow dense materialization if under the single-materialization budget.
     MaterializeIfSmall,
-    /// Dense materialization only permitted for diagnostic code paths.
-    DiagnosticsOnly,
 }
 
 #[derive(Clone, Debug)]

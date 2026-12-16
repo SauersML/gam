@@ -149,9 +149,6 @@ pub enum BasisPenaltyScaleLaw {
     /// Kernel/energy construction and its normalization are invariant under the
     /// complete declared parameter pullback.
     FrobeniusNormalizedInvariant,
-    /// The physical RKHS Gram is emitted without arbitrary normalization but
-    /// is itself invariant under the complete coordinate/parameter pullback.
-    InvariantPhysicalRkhsGram,
     /// Penalties are copied/congruence-transformed into wrapper blocks without
     /// introducing a coordinate scale of their own.
     ReplicatedInner,

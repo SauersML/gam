@@ -79,13 +79,7 @@ impl fmt::Display for GpuPolicy {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GpuKernel {
-    DenseMatvec,
-    DenseTransposeMatvec,
     DenseXtWX,
-    CandidateScreen,
-    DenseSolve,
-    MatrixFreePcg,
-    SparseAssembly,
     SpatialKernelOperator,
     /// The BMS FLEX row-primary Hessian kept device-resident with its dense
     /// designs, raced over one inner step: its build and every HVP against it.
@@ -106,7 +100,6 @@ pub enum GpuKernel {
     RowHessianMatvec,
     /// The BMS per-row Hessian diagonal over host-resident rows.
     RowHessianDiagonal,
-    RemlTrace,
     FinalInference,
     /// A matrix product whose result carries a derived error band
     /// ([`precision_bounds::GemmBand`]); the Metal f32 / df64 GEMM.
@@ -116,13 +109,7 @@ pub enum GpuKernel {
 impl GpuKernel {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DenseMatvec => "dense-matvec",
-            Self::DenseTransposeMatvec => "dense-transpose-matvec",
             Self::DenseXtWX => "dense-xtwx",
-            Self::CandidateScreen => "candidate-screen",
-            Self::DenseSolve => "dense-solve",
-            Self::MatrixFreePcg => "matrix-free-pcg",
-            Self::SparseAssembly => "sparse-assembly",
             Self::SpatialKernelOperator => "spatial-kernel-operator",
             Self::MarginalSlopeRows => "marginal-slope-rows",
             Self::MarginalSlopeRowsHostPin => "marginal-slope-rows-host-pin",
@@ -133,7 +120,6 @@ impl GpuKernel {
             Self::SaeRowJetBilinear => "sae-row-jet-bilinear",
             Self::RowHessianMatvec => "row-hessian-matvec",
             Self::RowHessianDiagonal => "row-hessian-diagonal",
-            Self::RemlTrace => "reml-trace",
             Self::FinalInference => "final-inference",
             Self::BandedGemm => "banded-gemm",
         }
@@ -495,7 +481,7 @@ pub fn log_backend_inventory_once() {
             "none"
         };
         log::trace!(
-            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,spatial-kernel-operator,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference,banded-gemm",
+            "[GPU backend] policy={} compiled_backends={} kernels=dense-xtwx,spatial-kernel-operator,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,final-inference,banded-gemm",
             global_policy().as_str(),
             compiled_backends
         );
