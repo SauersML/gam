@@ -3580,9 +3580,16 @@ fn gaussian_reml_penalty_pseudoinverse_from_cache(
     let (range_basis, null_rank) = gam_linalg::faer_ndarray::rrqr_nullspace_basis(&null_basis)
         .map_err(EstimationError::LinearSystemSolveFailed)?;
     if null_rank != null_modes.len() {
-        return Err(EstimationError::ModelIsIllConditioned { condition_number: f64::INFINITY });
+        crate::bail_invalid_estim!(
+            "Gaussian REML penalty pseudoinverse: {} penalty-null modes span only {null_rank} \
+             directions",
+            null_modes.len()
+        );
     }
-    let projected = dense_ab(dense_atb(range_basis.view(), inverse.view()).view(), range_basis.view());
+    let projected = dense_ab(
+        dense_atb(range_basis.view(), inverse.view()).view(),
+        range_basis.view(),
+    );
     let half = dense_ab(range_basis.view(), projected.view());
     Ok(canonicalize_penalty(dense_ab(half.view(), range_basis.t()).view()))
 }
