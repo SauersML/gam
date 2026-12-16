@@ -6,8 +6,8 @@ rust-version = "1.97"
 description = "Posterior sampling, HMC/NUTS, Polya-Gamma, and inference diagnostics for the gam engine"
 license = "AGPL-3.0-or-later"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 gam-data = { path = "../gam-data", version = "=0.3.157" }

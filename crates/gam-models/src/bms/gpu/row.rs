@@ -1168,9 +1168,7 @@ pub(crate) fn launch_linux(
 /// `launch_bms_flex_row_kernel_device_resident`), and the joint-β
 /// consumers `launch_bms_flex_row_hvp` / `_diagonal` / `_dense_block`
 /// are also Linux-only. Any non-Linux test referencing this type must
-/// guard itself with `#[cfg(target_os = "linux")]` too — the build.rs
-/// ban scanner explicitly rejects `#[cfg(any(..., test))]` on items as
-/// a dead-code escape hatch.
+/// guard itself with `#[cfg(target_os = "linux")]` too.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub(crate) struct BmsFlexBlockLayout {

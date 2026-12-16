@@ -76,7 +76,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the root build.rs reads who last edited it
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Setup Rust CI
         uses: ./.github/actions/setup-rust-ci
@@ -797,7 +797,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the root build.rs reads who last edited it
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Install Rust 1.97.1
         uses: dtolnay/rust-toolchain@stable
@@ -899,7 +899,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the root build.rs reads who last edited it
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Install Rust 1.97.1
         uses: dtolnay/rust-toolchain@stable

@@ -123,8 +123,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # build.rs's human-author gate needs real history.
-          fetch-depth: 0
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Set up warm Rust toolchain
         uses: ./.github/actions/setup-rust-ci

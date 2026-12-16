@@ -9,13 +9,8 @@ name: Compile gate (native Linux + non-Linux cross)
 # `cfg(target_os = "linux")` neighbourhood — including the crates that take
 # `cudarc` only on Linux — was compiled by nothing on push. The dispatch-only
 # `test.yml` archive build is the workspace's real native compile, and it runs
-# on a schedule at best. Meanwhile `cargo check -p <member-crate>`, which is how
-# a lane verifies its own work, never runs the ROOT crate's `build.rs` and so
-# has zero coverage of the ban scanner: `cc4a72e0c` landed a banned `let _`
-# that way and broke every root-crate target — the entire 455-test quality
-# suite came back BUILDFAIL instead of reporting model quality, and a 3h15m run
-# was lost. This job is the answer to "is THIS commit buildable on the platform
-# everyone runs it on", and it is minutes, not hours.
+# on a schedule at best. This job is the answer to "is THIS commit buildable on
+# the platform everyone runs it on", and it is minutes, not hours.
 #
 # NON-LINUX CROSS (#2377). Every wheel platform except Linux was silently
 # broken for three releases because no CI job COMPILES a non-Linux target
@@ -105,7 +100,10 @@ jobs:
           # single `--locked` proves the lock is complete, and putting it on both
           # would fail the cross-compile arm for a reason that has nothing to do
           # with the target it exists to check.
-          cargo check --locked --workspace --all-targets
+          #
+          # clippy compiles what `cargo check` does and adds the lints of
+          # `[workspace.lints.clippy]`.
+          cargo clippy --locked --workspace --all-targets
 
   # Rustdoc had no CI job at all (#2711): nothing in `.github/` ran `cargo doc`
   # or `rustdoc`, so a surface that exits 101 was dark by omission while

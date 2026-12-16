@@ -36,6 +36,29 @@ path = "src/lib.rs"
 members = ["crates/*"]
 resolver = "3"
 
+# Every crate inherits these with `[lints] workspace = true`. The clippy ones are
+# read by the `cargo clippy` of the compile gate; the group is off, so a lint is
+# on because it is listed here. Paths they forbid are in clippy.toml.
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "allow", priority = -1 }
+allow_attributes = "deny"
+assertions_on_constants = "deny"
+dbg_macro = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+mem_forget = "deny"
+print_stdout = "deny"
+should_panic_without_expect = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
 [workspace.dependencies]
 # This exact optimizer revision includes the projected-Wolfe bound-kink
 # repair, exact PSD trust-region subproblem, and true Armijo recovery used by
@@ -59,8 +82,8 @@ opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "
 general-mcmc = { version = "=0.10.1", git = "https://github.com/SauersML/general-mcmc.git", rev = "58eecbda6f7f0435d749b390dfd129d3e4879fee", default-features = false }
 cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cublaslt", "cusparse", "cusolver", "cusolvermg", "curand", "nvtx", "cupti", "fallback-dynamic-loading", "cuda-12000"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 # The exact `=` pin keeps the family in step: a `gam` release only builds against
@@ -174,12 +197,6 @@ harness = false
 lto = "thin"
 codegen-units = 1
 
-# The root package's source scanners are substantial build-script work.
-# Named package overrides also govern its build script, unlike an inherited
-# profile opt-level. Keep the audit running as optimized code during iteration.
-[profile.dev.package.gam]
-opt-level = 2
-
 # Test profile — strip full DWARF and only keep line tables. With ~300
 # integration test targets under `tests/`, the default `debug = true` profile
 # emits ~150–500 MB of DWARF per linked test binary; on a vanilla ubuntu-latest
@@ -270,13 +287,6 @@ codegen-units = 16
 # above still governs that crate, and release optimization is independent.
 [profile.test.package.gam-solve]
 codegen-units = 16
-
-# A named package override also reaches its build script, ahead of Cargo's
-# unoptimized build-script default. The root scanner took 104.76s unoptimized
-# versus 55.50s at opt-level 2 on the same MSI source, with identical directive
-# and diagnostic output. The test library already uses opt-level 2 above.
-[profile.test.package.gam]
-opt-level = 2
 
 # Dev/`maturin develop` profile — same rationale as [profile.test]. Cargo's
 # default dev profile emits full DWARF (`debug = 2`), which is what lets

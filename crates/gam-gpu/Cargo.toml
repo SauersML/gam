@@ -6,8 +6,8 @@ description = "GPU (CUDA/NVRTC and Apple Metal) dispatch, device runtime, and BL
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }

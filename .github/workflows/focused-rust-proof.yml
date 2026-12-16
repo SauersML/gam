@@ -127,8 +127,7 @@ jobs:
       - name: Checkout exact requested SHA
         uses: actions/checkout@v7
         with:
-          # build.rs's human-author gate needs real history.
-          fetch-depth: 0
+          fetch-depth: 0 # the base commit is checked out below
 
       # Attribution needs two arms that differ by ONE commit and share
       # everything else -- same runner image, same toolchain, same filters.

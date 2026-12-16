@@ -18,9 +18,9 @@
 //! inliner does.
 //!
 //! gam's own test profile keeps that closure out of line, so this fit completes there with or
-//! without the fix; it is the consumer contract, not the discriminating pin. The pin is the
-//! root build.rs rule `scan_for_marginal_slope_tower_seeds`, which refuses a primary tower seeded
-//! anywhere in the module's production code except the out-of-line writer.
+//! without the fix. In the release profile it tells them apart, so a change to
+//! `SurvivalMarginalSlopeFamily::write_primary_tower` or to the `#[inline(never)]` leaf owners
+//! in `marginal_slope_shared.rs` and `pairwise_reduce.rs` must be run there.
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

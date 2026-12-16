@@ -4559,8 +4559,7 @@ mod residual_score_zeta_2985_tests;
 mod normal_screen_2926_tests;
 mod standard_normal_flex_fifth;
 // #932 BMS flex single-source jet substrate (runtime-dimension `Jet2` + IFT
-// lift + cell base-moment jets). A bare `#[cfg(test)] mod` with an allowed name
-// so the build.rs ban-scanner exempts it; shared by its own FD gates and the
+// lift + cell base-moment jets). Shared by its own FD gates and the
 // `cell_moment_assembly` flex-fixture oracle gate as a private child of `bms`.
 #[cfg(test)]
 mod test_support;
@@ -4568,10 +4567,7 @@ mod test_support;
 // finite-difference oracle on the production compiled lowering
 // `lower_bms_flex_row_order2_from_parts` of the canonical BMS FLEX program,
 // plus a moving-edge Leibniz
-// cross-check + a planted-corruption tripwire. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it; owned solely by
-// the verifier (never edits the implementer's row_primary_hessian /
-// gradient_paths / cell_moment_assembly).
+// cross-check + a planted-corruption tripwire.
 pub(crate) mod custom_family_impl;
 #[cfg(test)]
 mod flex_verify_932_tests;
@@ -4587,7 +4583,6 @@ mod third_trace_2998_tests;
 mod factored_link_block_3290_tests;
 // gam#2768 unit gates on the shared latent-measure decision and the conditional
 // location-scale calibration it escalates to. Bare `#[cfg(test)] mod` with the
-// allowed `*_tests` name so the build.rs ban-scanner exempts it.
 #[cfg(test)]
 mod latent_measure_2768_tests;
 // gam#979: the rigid ψ axis contractions against the materialized all-beta-axes

@@ -421,7 +421,7 @@ where
 ///
 /// That decision is made by the TEST that opens the gate, never by this
 /// module: test code may query its own build configuration, library code may
-/// not (`build.rs` bans `cfg!(debug_assertions)` outside test modules, because
+/// not, because
 /// a library branch that only runs in one build configuration silently means
 /// something else in the other). A gate opened in the dev lane would assert
 /// about the wrong program, so the test returns before opening it:

@@ -1,13 +1,9 @@
 //! PROPERTY / INVARIANT test: a real penalty-construction path must emit
 //! all-FINITE output (no NaN, no Inf) on an ordinary small input.
 //!
-//! This is the BEHAVIOR-level complement to the source-text scanners in
-//! `build.rs`. A comment can be reworded and a banned keyword can be spelled
-//! around, but a property test that drives the REAL penalty builder and asserts
-//! a numerical invariant cannot be reworded away: if the cyclic-Duchon penalty
-//! assembly ever launders a NaN or an Inf into its roughness operator (the
-//! "Pattern-1" silent NaN/zero-corruption shortcut), the finiteness assertion
-//! below FAILS regardless of how any surrounding comment is phrased.
+//! It drives the real penalty builder: if the cyclic-Duchon penalty assembly
+//! ever launders a NaN or an Inf into its roughness operator, the assertion
+//! below fails.
 //!
 //! The construction here is copied verbatim from the already-compiling
 //! `cyclic_duchon_penalty_is_frobenius_normalized` test in
