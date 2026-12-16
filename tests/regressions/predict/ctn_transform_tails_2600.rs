@@ -438,10 +438,10 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
             .observation
             .expect("CTN reports a response-scale observation band");
         let (lower, upper) = (band.lower[0], band.upper[0]);
-        // The band limits are posterior-predictive quantiles, `g(limit) = ±z` with
-        // `g = ĥ/√(1 + s²)`, so the plug-in transform the production score path
-        // reports sits at or past `±Φ⁻¹((1+level)/2)`: coefficient uncertainty only
-        // widens a band (SPEC rule 3).
+        // The band limits are posterior-predictive quantiles, the plug-in quantiles at
+        // the level `z·√(1 + s²)`, so the transform the production score path reports
+        // sits at or past `±Φ⁻¹((1+level)/2)`: coefficient uncertainty only widens a
+        // band (SPEC rule 3).
         let z = standard_normal_quantile(0.5 * (1.0 + level)).expect("central z");
         let scores = fixture.scores_at(&[lower, upper]);
         eprintln!(

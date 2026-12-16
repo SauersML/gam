@@ -3,9 +3,9 @@
 //! The input builder tabulates what a row's prediction needs, all functions of the covariates alone:
 //! the plug-in mean `E[h⁻¹(Z | x; β̂)]` in the offset, its posterior-mean correction in
 //! `auxiliary_scalar` (gam#1612), and in `auxiliary_matrix` the quantiles of a fresh response on a
-//! ladder of levels. Under the Gaussian posterior of the coefficients `h(t) ~ N(ĥ(t), s²(t))`, so a
-//! fresh response has the distribution function `Φ(g)` with `g = ĥ/√(1 + s²)`, and its `p`-quantile
-//! is `g⁻¹(Φ⁻¹(p) | x)`.
+//! ladder of levels. Under the posterior of the coefficients `h(t)` has the mean `ĥ(t)` and the
+//! variance `s²(t)`. To the order of the Laplace approximation the quantile of a fresh response at
+//! the latent level `z` is then `h⁻¹(z·√(1 + s²) | x)`.
 
 use crate::input::{TRANSFORMATION_NORMAL_BAND_Z_MAX, TRANSFORMATION_NORMAL_BAND_Z_NODES};
 use crate::observation::ObservationBand;
@@ -13,38 +13,13 @@ use crate::{IntervalReference, PredictInput};
 use gam_problem::EstimationError;
 use ndarray::Array1;
 
-/// Why a posterior-predictive band cannot be read off a ladder row.
-#[derive(Debug)]
-enum LadderGap {
-    /// `Φ(ĥ/√(1 + s²))` is not monotone at the row, so it has no quantiles.
-    NotADistribution,
-    /// The requested level needs a node whose level the predictive CDF does not
-    /// reach.
-    Unattainable,
-}
-
-fn ladder_gap(nodes: &[f64]) -> Option<LadderGap> {
-    if nodes.iter().any(|value| value.is_nan()) {
-        Some(LadderGap::NotADistribution)
-    } else if nodes.iter().any(|value| value.is_infinite()) {
-        Some(LadderGap::Unattainable)
-    } else {
-        None
-    }
-}
-
 /// Interpolate one row of the tabulated response-quantile ladder at an arbitrary
-/// latent value `z`. The row holds `m` node values `Q[j] = g⁻¹(z_j | x)`, the
-/// posterior-predictive quantiles on the fixed even grid from
-/// `transformation_normal_band_z_nodes`, followed by their exact latent slopes
-/// `Q'[j] = 1 / g′(Q[j] | x)`, which the input builder reads off the same
+/// latent value `z`. The row holds `m` node values `Q[j]`, the posterior-predictive
+/// quantiles on the fixed even grid from `transformation_normal_band_z_nodes`, followed by
+/// their exact latent slopes `Q'[j]`, which the input builder reads off the same
 /// interpolant it inverts. The slope of a function we hold is its derivative,
-/// never a difference of its samples (SPEC rule 2).
-///
-/// A node the builder could not tabulate is published in the row: `±∞` where the
-/// predictive CDF never reaches the node's level, NaN across a row where that CDF
-/// is not monotone. A cell or continuation that reads one is refused as a
-/// [`LadderGap`] instead of interpolated.
+/// never a difference of its samples (SPEC rule 2). `None` for a row without quantiles,
+/// which the builder stores as NaN.
 ///
 /// Two things this must not do, both of which it used to (gam#2600):
 ///
@@ -61,43 +36,37 @@ fn ladder_gap(nodes: &[f64]) -> Option<LadderGap> {
 ///   cell whose end slopes could make that cubic overshoot (either slope above
 ///   three secants, the Fritsch–Carlson bound) falls back to its chord, so the
 ///   band stays ordered; the secant decides only that and is never a derivative.
-fn ladder_quantile(ladder_row: ndarray::ArrayView1<'_, f64>, z: f64) -> Result<f64, LadderGap> {
+fn ladder_quantile(ladder_row: ndarray::ArrayView1<'_, f64>, z: f64) -> Option<f64> {
     let m = TRANSFORMATION_NORMAL_BAND_Z_NODES;
     assert_eq!(
         ladder_row.len(),
         2 * m,
         "quantile ladder row must hold node values then slopes on the fixed even z grid"
     );
+    if ladder_row[0].is_nan() {
+        return None;
+    }
     let values = ladder_row.slice(ndarray::s![..m]);
     let slopes = ladder_row.slice(ndarray::s![m..]);
     let z_max = TRANSFORMATION_NORMAL_BAND_Z_MAX;
     let step = 2.0 * z_max / ((m - 1) as f64);
     let t = (z + z_max) / step;
     if t <= 0.0 {
-        if let Some(gap) = ladder_gap(&[values[0], slopes[0]]) {
-            return Err(gap);
-        }
-        return Ok(values[0] + (z + z_max) * slopes[0]);
+        return Some(values[0] + (z + z_max) * slopes[0]);
     }
     if t >= (m - 1) as f64 {
-        if let Some(gap) = ladder_gap(&[values[m - 1], slopes[m - 1]]) {
-            return Err(gap);
-        }
-        return Ok(values[m - 1] + (z - z_max) * slopes[m - 1]);
+        return Some(values[m - 1] + (z - z_max) * slopes[m - 1]);
     }
     let j = t.floor() as usize;
     let frac = t - j as f64;
     let (q0, q1) = (values[j], values[j + 1]);
     let (m0, m1) = (slopes[j], slopes[j + 1]);
-    if let Some(gap) = ladder_gap(&[q0, q1, m0, m1]) {
-        return Err(gap);
-    }
     let secant = (q1 - q0) / step;
     if !(secant > 0.0 && m0 <= 3.0 * secant && m1 <= 3.0 * secant) {
-        return Ok(q0 + frac * (q1 - q0));
+        return Some(q0 + frac * (q1 - q0));
     }
     let (t2, t3) = (frac * frac, frac * frac * frac);
-    Ok((2.0 * t3 - 3.0 * t2 + 1.0) * q0
+    Some((2.0 * t3 - 3.0 * t2 + 1.0) * q0
         + (t3 - 2.0 * t2 + frac) * step * m0
         + (-2.0 * t3 + 3.0 * t2) * q1
         + (t3 - t2) * step * m1)
@@ -145,21 +114,11 @@ pub fn predict_transformation_normal(
                     .outer_iter()
                     .enumerate()
                     .map(|(row, ladder)| {
-                        ladder_quantile(ladder, z).map_err(|gap| {
+                        ladder_quantile(ladder, z).ok_or_else(|| {
                             EstimationError::InvalidInput(format!(
                                 "the transformation-normal band at level {level} is undefined at \
-                                 row {row}: {}",
-                                match gap {
-                                    LadderGap::NotADistribution => {
-                                        "the predictive distribution function Φ(ĥ/√(1 + s²)) is not \
-                                         monotone there"
-                                    }
-                                    LadderGap::Unattainable => {
-                                        "the predictive distribution function Φ(ĥ/√(1 + s²)) does not \
-                                         reach that level, because the Gaussian posterior leaves mass \
-                                         on transforms the likelihood forbids"
-                                    }
-                                }
+                                 row {row}: the coefficients are so uncertain there that the limits \
+                                 do not increase with the level"
                             ))
                         })
                     })
@@ -276,26 +235,11 @@ mod tests {
     }
 
     #[test]
-    fn band_ladder_refuses_unattainable_and_undefined_levels() {
-        let m = TRANSFORMATION_NORMAL_BAND_Z_NODES;
-        let z_max = TRANSFORMATION_NORMAL_BAND_Z_MAX;
-        let mut unattainable = exp_ladder();
-        unattainable[m - 1] = f64::INFINITY;
-        unattainable[2 * m - 1] = f64::INFINITY;
-        assert!(matches!(
-            ladder_quantile(unattainable.view(), z_max - 0.1),
-            Err(LadderGap::Unattainable)
-        ));
-        assert!(matches!(
-            ladder_quantile(unattainable.view(), z_max + 1.0),
-            Err(LadderGap::Unattainable)
-        ));
-        assert!(ladder_quantile(unattainable.view(), 0.0).is_ok());
-        let undefined = Array1::from_elem(2 * m, f64::NAN);
-        assert!(matches!(
-            ladder_quantile(undefined.view(), 0.0),
-            Err(LadderGap::NotADistribution)
-        ));
+    fn a_ladder_without_quantiles_has_no_band() {
+        let undefined = Array1::from_elem(2 * TRANSFORMATION_NORMAL_BAND_Z_NODES, f64::NAN);
+        for z in [-5.0, 0.0, 5.0] {
+            assert!(ladder_quantile(undefined.view(), z).is_none());
+        }
     }
 
     #[test]

@@ -198,7 +198,7 @@ impl<'a> CtnRows<'a> {
             .into_par_iter()
             .zip(correction.axis_iter_mut(Axis(0)))
             .enumerate()
-            .for_each(|(i, (ladder_row, mut correction_row))| {
+            .try_for_each(|(i, (ladder_row, mut correction_row))| {
                 let alpha_covariance = ctn_alpha_covariance(
                     covariance,
                     self.covariate_rows.row(i),
@@ -212,8 +212,14 @@ impl<'a> CtnRows<'a> {
                     &curvature,
                     &grid,
                 ));
-                self.quantile_ladder(i, &alpha_covariance, &grid, &z_nodes, ladder_row);
-            });
+                self.quantile_ladder(
+                    i,
+                    &alpha_covariance,
+                    quadrature.table(),
+                    &z_nodes,
+                    ladder_row,
+                )
+            })?;
         if let Some((i, value)) = correction.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(invalid(format!(
                 "the posterior-mean correction of row {i} is not finite ({value})"
@@ -293,88 +299,64 @@ impl<'a> CtnRows<'a> {
 
     /// The response-scale posterior-predictive quantile ladder (SPEC rule 3).
     ///
-    /// Under the coefficient posterior `α ~ N(α̂, Σ_α)` the transform at a fixed
-    /// response is Gaussian, `h(t; α) ~ N(ĥ(t), s²(t))`, so the predictive CDF of
-    /// `Y | x` has the closed form `F(t|x) = E_α Φ(h(t; α)) = Φ(g(t))` with
-    /// `g(t) = ĥ(t)/√(1 + s²(t))`. Its `p`-quantile is `g⁻¹(Φ⁻¹(p)|x)`; at `s² = 0` it
-    /// is the plug-in quantile, and coefficient uncertainty only widens a band.
+    /// A fresh response has the distribution function `F(t|x) = E_α Φ(h(t; α))`. To
+    /// the order of the Laplace approximation, the order [`Self::mean_correction`]
+    /// works to, `h(t; α)` enters through its mean `ĥ(t)` and variance
+    /// `s²(t) = a(t)ᵀΣ_α a(t)`, and the quantile at latent level `z` is the plug-in
+    /// quantile at the wider level of [`predictive_level`].
     ///
-    /// Each row holds `g⁻¹(z_j|x)` on the fixed latent ladder followed by the exact
-    /// latent slopes `1/g′`. Inside the fitted support `g` is tabulated on the
-    /// transform table's grid and inverted on its Hermite interpolant; past each
-    /// boundary knot the exterior is closed form ([`CtnPredictiveTail`]).
+    /// The Gaussian posterior also has the closed form `F = Φ(ĥ/√(1 + s²))`, equal
+    /// to this one to the same order. It has no quantile at a level past `γ/√v`,
+    /// `v` the variance of the tail slope `γ`, and it need not increase, because the
+    /// Gaussian puts mass on slopes the likelihood forbids.
     ///
-    /// The Gaussian puts mass on transform slopes the monotone likelihood forbids, so
-    /// two things can fail to exist, and each is published in the row rather than
-    /// papered over:
-    /// * `g` saturates at `±γ/√v` in each exterior, so a latent level at or past that
-    ///   limit is never reached. Its quantile is `±∞`, stored as such.
-    /// * If `g` is not strictly increasing, `Φ(g)` is not a distribution function and
-    ///   the row has no quantiles. The whole row is stored as NaN.
-    ///
-    /// The predictor refuses a band that reads either, naming which.
+    /// Each row holds the quantiles on the fixed latent ladder followed by their
+    /// exact latent slopes. A row whose quantiles do not increase is stored as NaN,
+    /// and the predictor refuses its bands.
     fn quantile_ladder(
         &self,
         i: usize,
         alpha_covariance: &Array2<f64>,
-        grid: &ResponseRows,
+        table: &CtnTransformTable,
         z_nodes: &Array1<f64>,
         mut ladder: ndarray::ArrayViewMut1<'_, f64>,
-    ) {
-        ladder.fill(f64::NAN);
-        let last = grid.y.len() - 1;
-        let sigma_value = grid.value.dot(alpha_covariance);
-        let tail = |k: usize| {
-            let row = self.geometry(i, grid, k);
-            let slope = grid.slope.row(k);
-            CtnPredictiveTail {
-                level: row.h,
-                slope: row.h_prime,
-                variance: grid.value.row(k).dot(&sigma_value.row(k)),
-                cross: slope.dot(&sigma_value.row(k)),
-                slope_variance: slope.dot(&alpha_covariance.dot(&slope)),
+    ) -> Result<(), PredictInputError> {
+        let plug_in: Vec<(f64, f64)> = z_nodes
+            .iter()
+            .map(|&z| table.invert_with_slope(i, z))
+            .collect();
+        let at = self.bases_at(plug_in.iter().map(|&(y, _)| y).collect())?;
+        let sigma_value = at.value.dot(alpha_covariance);
+        let mut previous = f64::NEG_INFINITY;
+        for (j, (&z, &(_, inverse_slope))) in z_nodes.iter().zip(&plug_in).enumerate() {
+            let variance = at.value.row(j).dot(&sigma_value.row(j));
+            let cross = at.slope.row(j).dot(&sigma_value.row(j));
+            let (level, rate) = predictive_level(z, variance, cross * inverse_slope);
+            let (value, slope) = table.invert_with_slope(i, level);
+            if !(rate > 0.0 && value > previous) {
+                ladder.fill(f64::NAN);
+                return Ok(());
             }
-        };
-        let (lower, upper) = (tail(0), tail(last));
-        if !(lower.increases_towards(-1.0) && upper.increases_towards(1.0)) {
-            return;
-        }
-        let mut latent = Array2::<f64>::zeros((1, last + 1));
-        let mut latent_slope = Array2::<f64>::zeros((1, last + 1));
-        for k in 0..=last {
-            let row = self.geometry(i, grid, k);
-            let scale = 1.0 + grid.value.row(k).dot(&sigma_value.row(k));
-            let cross = grid.slope.row(k).dot(&sigma_value.row(k));
-            latent[[0, k]] = row.h / scale.sqrt();
-            latent_slope[[0, k]] =
-                row.h_prime / scale.sqrt() - row.h * cross / (scale * scale.sqrt());
-        }
-        let (g_lo, g_hi) = (latent[[0, 0]], latent[[0, last]]);
-        let Ok(interior) = CtnTransformTable::new(grid.y.clone(), latent, latent_slope) else {
-            return;
-        };
-        for (j, &z) in z_nodes.iter().enumerate() {
-            let (value, slope) = if z < g_lo {
-                match lower.root(z, -1.0) {
-                    Some(d) if z > lower.limit(-1.0) => {
-                        (grid.y[0] + d, 1.0 / lower.latent_slope(d))
-                    }
-                    _ => (f64::NEG_INFINITY, f64::INFINITY),
-                }
-            } else if z > g_hi {
-                match upper.root(z, 1.0) {
-                    Some(d) if z < upper.limit(1.0) => {
-                        (grid.y[last] + d, 1.0 / upper.latent_slope(d))
-                    }
-                    _ => (f64::INFINITY, f64::INFINITY),
-                }
-            } else {
-                interior.invert_with_slope(0, z)
-            };
+            previous = value;
             ladder[j] = value;
-            ladder[z_nodes.len() + j] = slope;
+            ladder[z_nodes.len() + j] = slope * rate;
         }
+        Ok(())
     }
+}
+
+/// The plug-in latent level whose quantile is the posterior-predictive quantile at
+/// level `z`, and its derivative in `z`.
+///
+/// With `h(t) = ĥ(t) + δ`, `δ` of mean zero and variance `s²(t)`,
+/// `E Φ(h) = Φ(ĥ) − ½s²ĥφ(ĥ) + …`, so the level is `z(1 + ½s²)` to that order, `s²`
+/// read at the plug-in quantile of `z`. The form `z√(1 + s²)` is exact where `s²` is
+/// constant, it is never inside `z`, and it is finite at every level.
+///
+/// `half_rate` is half the derivative of `s²` along `z`.
+fn predictive_level(z: f64, variance: f64, half_rate: f64) -> (f64, f64) {
+    let scale = (1.0 + variance).sqrt();
+    (z * scale, (1.0 + variance + z * half_rate) / scale)
 }
 
 /// `Σ_α = (I ⊗ ψᵀ) V (I ⊗ ψ)`: the posterior covariance of one row's
@@ -405,94 +387,6 @@ fn ctn_alpha_covariance(
         }
     }
     alpha_covariance
-}
-
-/// One affine exterior of the posterior-predictive latent
-/// `g(t) = ĥ(t)/√(1 + s²(t))`, `s²(t) = a(t)ᵀΣ_α a(t)`.
-///
-/// Past a boundary knot `y_b` the response basis continues affinely, so with
-/// `d = t − y_b` the plug-in transform is `ĥ_b + γ·d` and the transform's
-/// posterior variance is the exact quadratic `s_b² + 2c·d + v·d²`, with
-/// `γ = h′(y_b)`, `c = a′ᵀΣ_α a` and `v = a′ᵀΣ_α a′` read at the knot.
-#[derive(Debug)]
-struct CtnPredictiveTail {
-    level: f64,
-    slope: f64,
-    variance: f64,
-    cross: f64,
-    slope_variance: f64,
-}
-
-impl CtnPredictiveTail {
-    fn scale(&self, d: f64) -> f64 {
-        1.0 + self.variance + d * (2.0 * self.cross + d * self.slope_variance)
-    }
-
-    /// `g′(d) = N(d)/(1 + s²(d))^{3/2}`, whose numerator is linear:
-    /// `N(d) = γ(1 + s_b²) − ĥ_b·c + d·(γ·c − ĥ_b·v)`.
-    fn latent_slope(&self, d: f64) -> f64 {
-        let scale = self.scale(d);
-        self.numerator(d) / (scale * scale.sqrt())
-    }
-
-    fn numerator(&self, d: f64) -> f64 {
-        self.slope * (1.0 + self.variance) - self.level * self.cross
-            + d * (self.slope * self.cross - self.level * self.slope_variance)
-    }
-
-    /// Whether `g` increases strictly on the half-line `d·direction ≥ 0`. The
-    /// numerator is linear, so it stays positive there exactly when it is
-    /// positive at the knot and does not decrease towards the far end.
-    fn increases_towards(&self, direction: f64) -> bool {
-        let rate = self.slope * self.cross - self.level * self.slope_variance;
-        self.numerator(0.0) > 0.0 && rate * direction >= 0.0
-    }
-
-    /// `lim g(d)` as `d → direction·∞`: `direction·γ/√v`, and unbounded when the
-    /// tail slope carries no posterior variance (then `c = 0` as well, by
-    /// Cauchy–Schwarz, and `g` is affine).
-    fn limit(&self, direction: f64) -> f64 {
-        if self.slope_variance > 0.0 {
-            direction * self.slope / self.slope_variance.sqrt()
-        } else {
-            direction * f64::INFINITY
-        }
-    }
-
-    /// The `d` on the half-line `d·direction ≥ 0` with `g(d) = z`, on a tail where
-    /// `g` is strictly increasing. Squaring `ĥ_b + γd = z·√(1 + s²(d))` gives
-    /// `A·d² + 2B·d + C = 0` with `A = γ² − z²v`, `B = ĥ_b·γ − z²c` and
-    /// `C = ĥ_b² − z²(1 + s_b²)`; of its real roots, the crossing is the one on the
-    /// half-line whose transform has the sign of `z`.
-    fn root(&self, z: f64, direction: f64) -> Option<f64> {
-        let z2 = z * z;
-        let a = self.slope * self.slope - z2 * self.slope_variance;
-        let b = self.level * self.slope - z2 * self.cross;
-        let c = self.level * self.level - z2 * (1.0 + self.variance);
-        let candidates = if a == 0.0 {
-            if b == 0.0 {
-                Vec::new()
-            } else {
-                vec![-c / (2.0 * b)]
-            }
-        } else {
-            let discriminant = b * b - a * c;
-            if discriminant < 0.0 {
-                Vec::new()
-            } else {
-                // Stable pair: q = −(B + sign(B)·√D), roots q/A and C/q.
-                let q = -(b + b.signum() * discriminant.sqrt());
-                if q == 0.0 {
-                    vec![-b / a]
-                } else {
-                    vec![q / a, c / q]
-                }
-            }
-        };
-        candidates
-            .into_iter()
-            .find(|&d| d * direction >= 0.0 && (self.level + self.slope * d) * z >= 0.0)
-    }
 }
 
 /// The plug-in conditional mean `E[Y|x] = ∫ y dΦ(h(y|x))` of each row.
@@ -631,70 +525,50 @@ pub fn build_transformation_normal_observed_scores(
 mod tests {
     use super::*;
 
-    /// `g(d) = (ĥ_b + γd)/√(1 + s²(d))`, the latent the tail's root and slope
-    /// describe.
-    fn latent(tail: &CtnPredictiveTail, d: f64) -> f64 {
-        (tail.level + tail.slope * d) / tail.scale(d).sqrt()
-    }
-
-    /// A tail whose `g` increases towards `+∞` and saturates at `γ/√v = 5.657`,
-    /// while its numerator turns negative towards `−∞`.
-    fn saturating_tail() -> CtnPredictiveTail {
-        CtnPredictiveTail {
-            level: 1.2,
-            slope: 0.8,
-            variance: 0.3,
-            cross: 0.05,
-            slope_variance: 0.02,
-        }
-    }
-
+    /// On an affine transformation `ĥ(t) = b + γt` with `s²(t) = ε(v₀ + 2ct + vt²)`.
     #[test]
-    fn predictive_tail_root_solves_the_closed_form_latent() {
-        let tail = saturating_tail();
-        assert!(tail.increases_towards(1.0));
-        assert!(!tail.increases_towards(-1.0));
-        let limit = tail.limit(1.0);
-        assert!((limit - 0.8 / 0.02_f64.sqrt()).abs() < 1e-12);
-        for &z in &[1.5_f64, 3.0, 5.0] {
-            let d = tail.root(z, 1.0).expect("a level below the limit is attained");
-            assert!(d >= 0.0, "z={z}: root {d} left the half-line");
-            assert!(
-                (latent(&tail, d) - z).abs() <= 1e-12 * (1.0 + z),
-                "z={z}: g({d}) = {} is not the level",
-                latent(&tail, d)
-            );
-            let h = 1e-5;
-            let central = (latent(&tail, d + h) - latent(&tail, d - h)) / (2.0 * h);
-            assert!(
-                (tail.latent_slope(d) - central).abs() <= 1e-6 * central.abs().max(1.0),
-                "z={z}: g' = {} against the central difference {central}",
-                tail.latent_slope(d)
-            );
-        }
-        assert!(
-            tail.root(6.0, 1.0).is_none(),
-            "a level past the saturation limit has no crossing"
-        );
-    }
-
-    #[test]
-    fn predictive_tail_without_slope_variance_is_affine_and_unbounded() {
-        let tail = CtnPredictiveTail {
-            level: -0.4,
-            slope: 1.5,
-            variance: 0.25,
-            cross: 0.0,
-            slope_variance: 0.0,
+    fn predictive_levels_follow_the_closed_form_to_the_laplace_order() {
+        let (b, gamma, v0, c, v) = (0.4, 1.5, 0.6, -0.2, 0.9);
+        let level = |z: f64, eps: f64| {
+            let t = (z - b) / gamma;
+            predictive_level(
+                z,
+                eps * (v0 + 2.0 * c * t + v * t * t),
+                eps * (c + v * t) / gamma,
+            )
         };
-        assert!(tail.limit(1.0).is_infinite() && tail.limit(-1.0).is_infinite());
-        for &(z, direction) in &[(2.0_f64, 1.0_f64), (-3.0, -1.0)] {
-            let d = tail.root(z, direction).expect("an affine latent reaches every level");
-            let expected = (z * 1.25_f64.sqrt() + 0.4) / 1.5;
+        // The level `ĥ` at which `ĥ/√(1 + s²) = z`, by bisection.
+        let closed_form = |z: f64, eps: f64| {
+            let excess = |hat: f64| {
+                let t = (hat - b) / gamma;
+                hat / (1.0 + eps * (v0 + 2.0 * c * t + v * t * t)).sqrt() - z
+            };
+            let (mut low, mut high) = (z - 1.0, z + 1.0);
+            assert!(excess(low) < 0.0 && excess(high) > 0.0);
+            for _ in 0..60 {
+                let middle = 0.5 * (low + high);
+                if excess(middle) < 0.0 {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            0.5 * (low + high)
+        };
+        for z in [-3.0, -1.0, 0.5, 2.0, 4.0] {
+            let error = |eps: f64| (level(z, eps).0 - closed_form(z, eps)).abs();
             assert!(
-                (d - expected).abs() <= 1e-12 * expected.abs().max(1.0),
-                "z={z}: root {d} against {expected}"
+                error(5e-4) <= 0.3 * error(1e-3),
+                "z={z}: the difference must be of second order in the covariance: {} at 1e-3, \
+                 {} at 5e-4",
+                error(1e-3),
+                error(5e-4)
             );
+            // Far past the validity of the closed form the level still exists and widens.
+            assert!(level(z, 10.0).0.abs() > z.abs() && level(z, 10.0).0.is_finite());
+            let step = 1e-5;
+            let central = (level(z + step, 0.3).0 - level(z - step, 0.3).0) / (2.0 * step);
+            assert!((level(z, 0.3).1 - central).abs() <= 1e-8 * central.abs());
         }
     }
 }

@@ -128,7 +128,9 @@ A conditional transformation-normal model is `F(y | x) = Phi(h(y | x))` with
 `h(.|x)` strictly increasing, so its `p`-quantile is `h^-1(Phi^-1(p) | x)` —
 quantiles map through the inverse transform, they are **not**
 `E[Y|x] +- z * sigma` in latent units. `observation_interval=True` returns those
-quantiles.
+quantiles, widened for the uncertainty of the coefficients: the limit at latent
+level `z` is `h^-1(z * sqrt(1 + s^2) | x)`, with `s^2` the posterior variance of
+`h` at `h^-1(z | x)`.
 
 Two consequences of `h` being the whole model are worth knowing before reading a
 limit:
