@@ -35,8 +35,10 @@ where
     acc.value()
 }
 
+/// Unpenalized columns centred and scaled for the solve, and the way back. The intercept takes up
+/// the means; without one the columns are only scaled.
 #[derive(Clone, Debug)]
-pub(crate) struct ParametricColumnConditioning {
+pub struct ParametricColumnConditioning {
     pub(crate) intercept_idx: Option<usize>,
     pub(crate) columns: Vec<(usize, f64, f64)>,
 }
@@ -46,7 +48,7 @@ impl ParametricColumnConditioning {
     ///
     /// Reads only the specified columns from `x` (via `extract_column`) to
     /// compute per-column mean/variance — no full-design densification.
-    pub(crate) fn from_column_indices(x: &DesignMatrix, unpenalized_cols: &[usize]) -> Self {
+    pub fn from_column_indices(x: &DesignMatrix, unpenalized_cols: &[usize]) -> Self {
         let n = x.nrows();
         if n == 0 {
             return Self {
@@ -113,6 +115,11 @@ impl ParametricColumnConditioning {
         }
         let unpenalized: Vec<usize> = (0..p).filter(|&j| !penalized[j]).collect();
         Self::from_column_indices(x, &unpenalized)
+    }
+
+    /// The divisor of `column`: 1 for a column that stays as it is.
+    pub fn scale_of(&self, column: usize) -> f64 {
+        self.columns.iter().find(|&&(j, ..)| j == column).map_or(1.0, |&(_, _, scale)| scale)
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -188,7 +195,7 @@ impl ParametricColumnConditioning {
         })
     }
 
-    pub(crate) fn backtransform_beta(&self, beta_internal: &Array1<f64>) -> Array1<f64> {
+    pub fn backtransform_beta(&self, beta_internal: &Array1<f64>) -> Array1<f64> {
         let mut beta = beta_internal.clone();
         for &(j, mean, scale) in &self.columns {
             if let Some(intercept_idx) = self.intercept_idx {
@@ -199,7 +206,7 @@ impl ParametricColumnConditioning {
         beta
     }
 
-    pub(crate) fn transform_matrix_columnswith_a(&self, mat: &Array2<f64>) -> Array2<f64> {
+    pub fn transform_matrix_columnswith_a(&self, mat: &Array2<f64>) -> Array2<f64> {
         let mut out = mat.clone();
         self.transform_matrix_columnswith_a_inplace(&mut out);
         out
@@ -388,7 +395,7 @@ impl ParametricColumnConditioning {
     /// implementation) silently swapped the variance of every conditioned
     /// parametric column with the variance of the intercept, off by exactly
     /// the basis change the intercept absorbs when columns are centered.
-    pub(crate) fn backtransform_covariance(&self, cov_internal: &Array2<f64>) -> Array2<f64> {
+    pub fn backtransform_covariance(&self, cov_internal: &Array2<f64>) -> Array2<f64> {
         let right = self.right_multiply_by_m_transpose(cov_internal);
         self.left_multiply_by_m(&right)
     }
@@ -400,7 +407,7 @@ impl ParametricColumnConditioning {
     /// implementation multiplied the intercept entry of `M⁻¹` by `scale_j`,
     /// silently scaling the Hessian by `scale_j²` along every conditioned
     /// column whenever scaling (not just centering) was active.
-    pub(crate) fn backtransform_penalized_hessian(&self, h_internal: &Array2<f64>) -> Array2<f64> {
+    pub fn backtransform_penalized_hessian(&self, h_internal: &Array2<f64>) -> Array2<f64> {
         let right = self.right_multiply_by_m_inv(h_internal);
         self.left_multiply_by_m_inv_transpose(&right)
     }

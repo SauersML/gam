@@ -102,9 +102,8 @@ pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_respo
 pub use null_space_normalizer::null_space_normalizer_metadata;
 pub use optimizer::optimize_external_designwith_heuristic_log_lambdas;
 pub(crate) use optimizer::optimize_external_designwith_heuristic_log_lambdas_andwarm_start;
-pub(crate) use penalty::{
-    ParametricColumnConditioning, faer_frob_inner, kahan_sum, map_hessian_to_original_basis,
-};
+pub use penalty::ParametricColumnConditioning;
+pub(crate) use penalty::{faer_frob_inner, kahan_sum, map_hessian_to_original_basis};
 pub(crate) use prefit::validate_penalty_specs;
 pub(crate) use smoothing_correction::{
     RemlConfig, SmoothingCorrectionStatus, SmoothingCorrectionUnavailable,
