@@ -164,16 +164,22 @@ impl FitLatentLaw {
         &self,
         spec: &SurvivalMarginalSlopeTermSpec,
     ) -> Result<(SurvivalJointLatentLaw, JointLatentLawRuntime), FitFailure> {
-        build_joint_latent_law(
+        let span = self.calibration.conditioning.as_ref().map(|span| span.view());
+        let law = build_joint_latent_law(
             spec.z.view(),
             spec.weights.view(),
-            &self.covariance,
-            self.calibration.conditioning.as_ref().map(|span| span.view()),
+            self.covariance.pooled_covariance(),
+            self.covariance.model(),
+            span,
             &self.score_maps,
             &self.calibration.per_score,
             DEFAULT_JOINT_LATENT_NODES,
         )
-        .map_err(FitFailure::unclassified)
+        .map_err(FitFailure::unclassified)?;
+        let runtime = law
+            .runtime(span, spec.z.nrows())
+            .map_err(FitFailure::unclassified)?;
+        Ok((law, runtime))
     }
 }
 

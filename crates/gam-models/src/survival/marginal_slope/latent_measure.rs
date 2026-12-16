@@ -424,7 +424,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             &calibrations,
             finite,
             weights,
-            span.view(),
+            span,
             context.features,
             grid_size,
             policy,
@@ -521,12 +521,9 @@ pub(crate) fn resolve_score_covariance_field(
     weights: ArrayView1<'_, f64>,
     conditioning: Option<ArrayView2<'_, f64>>,
 ) -> Result<ScoreCovarianceField, String> {
-    let pooled = marginal_slope_covariance_from_scores(scores, &weights.to_owned())?;
-    let Some(conditioning) = conditioning else {
-        return Ok(ScoreCovarianceField::pooled(pooled));
-    };
-    match crate::bms::ConditionalScoreCovariance::fit(scores, weights, conditioning)? {
-        Some(model) => {
+    let (pooled, model) = fit_score_covariance(scores, weights, conditioning)?;
+    match (model, conditioning) {
+        (Some(model), Some(conditioning)) => {
             log::debug!(
                 "[survival-marginal-slope] conditional score covariance ENGAGED on K={} scores: \
                  pair Rao p-values {:?}",
@@ -535,8 +532,23 @@ pub(crate) fn resolve_score_covariance_field(
             );
             ScoreCovarianceField::conditional(pooled, model, conditioning)
         }
-        None => Ok(ScoreCovarianceField::pooled(pooled)),
+        _ => Ok(ScoreCovarianceField::pooled(pooled)),
     }
+}
+
+/// The pooled `Σ̄` of the scores, and the conditional model where the pair gate fires:
+/// what [`resolve_score_covariance_field`] forms every row's `Σ(a)` from.
+pub(crate) fn fit_score_covariance(
+    scores: ArrayView2<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+    conditioning: Option<ArrayView2<'_, f64>>,
+) -> Result<(MarginalSlopeCovariance, Option<crate::bms::ConditionalScoreCovariance>), String> {
+    let pooled = marginal_slope_covariance_from_scores(scores, &weights.to_owned())?;
+    let model = match conditioning {
+        Some(span) => crate::bms::ConditionalScoreCovariance::fit(scores, weights, span)?,
+        None => None,
+    };
+    Ok((pooled, model))
 }
 
 fn calibration_label(calibration: &LatentMeasureCalibration) -> &'static str {
