@@ -57,7 +57,8 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 use std::f64::consts::TAU;
 
-const TAUS: [f64; 4] = [0.05, 0.5, 0.9, 0.95];
+/// Expectile levels tested, one test each.
+const LEVELS: usize = 4;
 const NOMINAL: f64 = 0.95;
 const N: usize = 800;
 const REPLICATES: usize = 20;
@@ -162,15 +163,14 @@ fn mean_and_se(values: &[f64]) -> (f64, f64) {
     (mean, (var / m).sqrt())
 }
 
-#[test]
-fn expectile_bands_cover_true_expectile_under_heteroscedastic_noise() {
+fn assert_bands_cover(tau: f64) {
     init_parallelism();
     let grid: Vec<f64> = (0..GRID)
         .map(|i| 0.02 + 0.96 * i as f64 / (GRID - 1) as f64)
         .collect();
     let all_rows: Vec<usize> = (0..GRID).collect();
     let noisy_rows: Vec<usize> = (0..GRID).filter(|&i| grid[i] > 0.5).collect();
-    let checks = TAUS.len() * 2;
+    let checks = LEVELS * 2;
     let z = -standard_normal_quantile(FAMILY_ALPHA / checks as f64).expect("normal quantile");
     let options = PredictUncertaintyOptions {
         confidence_level: NOMINAL,
@@ -181,56 +181,54 @@ fn expectile_bands_cover_true_expectile_under_heteroscedastic_noise() {
 
     let mut failures = Vec::new();
     let mut report = Vec::new();
-    for &tau in &TAUS {
-        let e_tau = standard_normal_expectile(tau);
-        let truth: Vec<f64> = grid
-            .iter()
-            .map(|&t| truth_mean(t) + truth_scale(t) * e_tau)
-            .collect();
-        let mut overall = Vec::with_capacity(REPLICATES);
-        let mut noisy = Vec::with_capacity(REPLICATES);
-        for rep in 0..REPLICATES {
-            // Seed block 1020..1040; this test never skips a replicate. The
-            // sign-pattern cycle of seed 1001 at τ = 0.9 (gam#3039) is covered
-            // by its own regression test, which reaches the generalized fixed
-            // point.
-            let (x, y) = simulate(1020 + rep as u64);
-            let fit = fit_expectile(&encode(&x, &y), tau);
-            let xg = design_at(&fit, &grid);
-            let offset = Array1::<f64>::zeros(GRID);
-            let pred = predict_gamwith_uncertainty(
-                xg,
-                fit.fit.beta.view(),
-                offset.view(),
-                LikelihoodSpec::gaussian_identity(),
-                &fit.fit,
-                &options,
-            )
-            .expect("expectile band");
-            overall.push(covered_fraction(
-                &pred.mean_lower,
-                &pred.mean_upper,
-                &truth,
-                &all_rows,
+    let e_tau = standard_normal_expectile(tau);
+    let truth: Vec<f64> = grid
+        .iter()
+        .map(|&t| truth_mean(t) + truth_scale(t) * e_tau)
+        .collect();
+    let mut overall = Vec::with_capacity(REPLICATES);
+    let mut noisy = Vec::with_capacity(REPLICATES);
+    for rep in 0..REPLICATES {
+        // Seed block 1020..1040; this test never skips a replicate. The
+        // sign-pattern cycle of seed 1001 at τ = 0.9 (gam#3039) is covered
+        // by its own regression test, which reaches the generalized fixed
+        // point.
+        let (x, y) = simulate(1020 + rep as u64);
+        let fit = fit_expectile(&encode(&x, &y), tau);
+        let xg = design_at(&fit, &grid);
+        let offset = Array1::<f64>::zeros(GRID);
+        let pred = predict_gamwith_uncertainty(
+            xg,
+            fit.fit.beta.view(),
+            offset.view(),
+            LikelihoodSpec::gaussian_identity(),
+            &fit.fit,
+            &options,
+        )
+        .expect("expectile band");
+        overall.push(covered_fraction(
+            &pred.mean_lower,
+            &pred.mean_upper,
+            &truth,
+            &all_rows,
+        ));
+        noisy.push(covered_fraction(
+            &pred.mean_lower,
+            &pred.mean_upper,
+            &truth,
+            &noisy_rows,
+        ));
+    }
+    for (region, values) in [("whole grid", &overall), ("x > 0.5", &noisy)] {
+        let (mean, se) = mean_and_se(values);
+        let floor = NOMINAL - z * se;
+        report.push(format!(
+            "tau={tau} {region}: coverage {mean:.3} (MC se {se:.3}, floor {floor:.3})"
+        ));
+        if mean < floor {
+            failures.push(format!(
+                "tau={tau} {region}: coverage {mean:.3} < {floor:.3} = {NOMINAL} - {z:.2}*{se:.3}"
             ));
-            noisy.push(covered_fraction(
-                &pred.mean_lower,
-                &pred.mean_upper,
-                &truth,
-                &noisy_rows,
-            ));
-        }
-        for (region, values) in [("whole grid", &overall), ("x > 0.5", &noisy)] {
-            let (mean, se) = mean_and_se(values);
-            let floor = NOMINAL - z * se;
-            report.push(format!(
-                "tau={tau} {region}: coverage {mean:.3} (MC se {se:.3}, floor {floor:.3})"
-            ));
-            if mean < floor {
-                failures.push(format!(
-                    "tau={tau} {region}: coverage {mean:.3} < {floor:.3} = {NOMINAL} - {z:.2}*{se:.3}"
-                ));
-            }
         }
     }
     eprintln!("{}", report.join("\n"));
@@ -240,6 +238,26 @@ fn expectile_bands_cover_true_expectile_under_heteroscedastic_noise() {
         failures.join("\n"),
         report.join("\n")
     );
+}
+
+#[test]
+fn bands_cover_the_5th_expectile_under_heteroscedastic_noise() {
+    assert_bands_cover(0.05);
+}
+
+#[test]
+fn bands_cover_the_50th_expectile_under_heteroscedastic_noise() {
+    assert_bands_cover(0.5);
+}
+
+#[test]
+fn bands_cover_the_90th_expectile_under_heteroscedastic_noise() {
+    assert_bands_cover(0.9);
+}
+
+#[test]
+fn bands_cover_the_95th_expectile_under_heteroscedastic_noise() {
+    assert_bands_cover(0.95);
 }
 
 /// The published coefficient covariance equals the prior-inclusive sandwich
