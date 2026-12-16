@@ -257,20 +257,6 @@ impl CtnHessianWorkspace {
         Ok(windows.slope_rate_table(&self.family.covariate_rows, directions))
     }
 
-    /// `tr(Fᵀ D H[u] F)` for every column `u` of `directions`.
-    fn third_order_traces(
-        &self,
-        leverages: &Array1<f64>,
-        directions: &Array2<f64>,
-    ) -> Result<Array1<f64>, String> {
-        let [_, _, d3, _] = &*self.row.barrier;
-        let weights = leverages * d3;
-        Ok(gam_linalg::faer_ndarray::fast_atv(
-            &self.slope_rates(directions)?,
-            &weights,
-        ))
-    }
-
     fn check_width(&self, what: &str, width: usize) -> Result<(), String> {
         if width == self.family.p_total() {
             return Ok(());
@@ -330,15 +316,6 @@ impl ExactNewtonJointHessianWorkspace for CtnHessianWorkspace {
             .map(Some)
     }
 
-    fn projected_directional_derivative_traces(
-        &self,
-        factor: &Array2<f64>,
-        directions: &Array2<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        let leverages = self.leverages(factor)?;
-        self.third_order_traces(&leverages, directions).map(Some)
-    }
-
     fn projected_second_correction_traces(
         &self,
         factor: &Array2<f64>,
@@ -359,9 +336,13 @@ impl ExactNewtonJointHessianWorkspace for CtnHessianWorkspace {
             ));
         }
         let leverages = self.leverages(factor)?;
-        let mut traces = self.third_order_traces(&leverages, second_modes)?;
         let rates = self.slope_rates(directions)?;
-        let [_, _, _, d4] = &*self.row.barrier;
+        let [_, _, d3, d4] = &*self.row.barrier;
+        // `tr(Fᵀ D H[u] F)` for every column `u` of `second_modes`.
+        let mut traces = gam_linalg::faer_ndarray::fast_atv(
+            &self.slope_rates(second_modes)?,
+            &(&leverages * d3),
+        );
         let weights = leverages * d4;
         // `(directions × directions)`: entry `(a, b)` is `tr(Fᵀ D²H[d_a, d_b] F)`.
         let second = fast_atb(&combine_rows(&[(&weights, &rates)]), &rates);
