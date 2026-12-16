@@ -103,6 +103,39 @@ pub fn fit_required_columns(
     Ok(required)
 }
 
+/// The columns of a table with these `headers` that a fit of `formula` reads, in
+/// table order, so a front door encodes no other. The automatic `.` term reads
+/// the whole table.
+pub fn fit_table_columns(
+    formula: &str,
+    config: &FitConfig,
+    headers: Vec<String>,
+) -> Result<Vec<String>, WorkflowError> {
+    if gam_terms::inference::automatic_formula::formula_has_automatic_term(formula)? {
+        return Ok(headers);
+    }
+    let parsed = gam_terms::inference::formula_dsl::parse_formula(formula)?;
+    let config = config
+        .clone()
+        .resolve()
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+    let required = fit_required_columns(&parsed, &config)?;
+    // A slope formula may write `z` for the score column, whatever its name.
+    let score_alias = config.z_column.is_some() || !parsed.slope_surfaces.is_empty();
+    let positions: HashMap<String, usize> = headers.iter().cloned().zip(0..).collect();
+    if let Some(missing) = required
+        .iter()
+        .find(|name| !positions.contains_key(*name) && !(score_alias && *name == "z"))
+    {
+        let role = (*missing == parsed.response).then_some("response");
+        return Err(gam_data::DataError::column_not_found(&positions, missing, role).into());
+    }
+    Ok(headers
+        .into_iter()
+        .filter(|name| required.contains(name))
+        .collect())
+}
+
 /// Expand the automatic `.` term of `formula` against `data`.
 ///
 /// The columns `.` stands for are those no other part of the fit reads:

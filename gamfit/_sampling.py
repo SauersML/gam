@@ -288,7 +288,7 @@ class PosteriorSamples:
 
     def _normalize(self, new_data: Any) -> tuple[Any, Any]:
         from ._tables import normalize_table
-        headers, rows, _ = normalize_table(new_data)
+        headers, rows, _ = normalize_table(new_data, columns=self._model.training_headers)
         return headers, rows
 
     def predict(self, new_data: Any, *, level: float = 0.95) -> dict[str, Any]:

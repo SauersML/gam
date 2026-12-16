@@ -3154,7 +3154,7 @@ fn debiased_query_design_full_schema(
     // A partial `x0` cannot define m(x0); it would silently evaluate the
     // unspecified smooths at a placeholder. Reject it up front with a clear
     // message instead of the old out-of-bounds abort.
-    let required = required_prediction_columns(model)?;
+    let required = model.prediction_required_columns()?;
     let mut missing: Vec<String> = required
         .iter()
         .filter(|name| !x0.contains_key(name.as_str()))

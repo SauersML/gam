@@ -1889,7 +1889,7 @@ fn dataset_with_model_schema(
     // schema_check). We deliberately skip the schema_check call here because
     // schema_check would otherwise do a full encode internally, doubling the
     // O(N·p) FFI ingest cost. Any encoding errors below surface directly.
-    let expected_names = required_prediction_columns(model)?;
+    let expected_names = model.prediction_required_columns()?;
     let present_names = headers.iter().cloned().collect::<BTreeSet<_>>();
     let missing = expected_names
         .difference(&present_names)
@@ -1983,7 +1983,7 @@ fn dataset_from_x_array_with_model_schema(
              call Model.predict(df_or_dict) instead so predictor columns can be matched by name"
             .to_string()
     })?;
-    let required = required_prediction_columns(model)?;
+    let required = model.prediction_required_columns()?;
     let positional_feature_names: Vec<String> = training_headers
         .iter()
         .filter(|name| required.contains(name.as_str()))
@@ -2144,14 +2144,6 @@ fn saved_model_class_traits(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> 
     out.set_item("point_column", model.predict_model_class().point_column())?;
     out.set_item("model_class", label)?;
     Ok(out.unbind())
-}
-
-/// The columns a prediction frame *must* carry for this model. Delegates to the
-/// single shared authority on the formula→columns contract
-/// (`FittedModel::prediction_required_columns`) so the CLI and PyFFI predict
-/// paths agree exactly (including a smooth's `by=` grouping column).
-fn required_prediction_columns(model: &FittedModel) -> Result<BTreeSet<String>, String> {
-    model.prediction_required_columns()
 }
 
 /// Project a prediction frame onto the columns the model actually references,

@@ -14,7 +14,7 @@ mod transformation;
 mod validation;
 
 pub use columns::{
-    expand_automatic_fit_formula, fit_required_columns, formula_columns,
+    expand_automatic_fit_formula, fit_required_columns, fit_table_columns, formula_columns,
     resolve_fit_weight_column, resolve_offset_column,
     resolve_weight_column,
 };

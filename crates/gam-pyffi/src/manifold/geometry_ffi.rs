@@ -4425,8 +4425,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;
     module.add_function(wrap_pyfunction!(latent_conditional_residual_table, module)?)?;
     module.add_function(wrap_pyfunction!(residuals_table, module)?)?;
-    module.add_function(wrap_pyfunction!(ctn_required_fit_columns, module)?)?;
-    module.add_function(wrap_pyfunction!(required_model_columns, module)?)?;
+    module.add_function(wrap_pyfunction!(fit_table_columns, module)?)?;
     module.add_function(wrap_pyfunction!(positional_prediction_headers, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table_conformal, module)?)?;
     // #1098: exact Gaussian full-conformal prediction set (no calibration fold).
@@ -6623,15 +6622,6 @@ fn predict_encoded_table_impl(
             Some(times)
         }
     };
-    let expected_names = required_prediction_columns(model).map_err(PredictError::Other)?;
-    let present_names = source.headers.iter().cloned().collect::<BTreeSet<_>>();
-    let missing = expected_names
-        .difference(&present_names)
-        .map(|name| format!("missing required column '{name}'"))
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(PredictError::SchemaMismatch(missing.join(" ")));
-    }
     let dataset =
         dataset_with_model_schema_from_encoded(model, &source)?;
     predict_dataset_with_options_impl(model, model_class, dataset, &options)

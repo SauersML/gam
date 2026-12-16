@@ -137,7 +137,6 @@ __all__ = [
     "coordinate_posterior_from_precision",
     "coupling_robustness_certificate",
     "cross_fit_shared_precision_groups_json",
-    "ctn_required_fit_columns",
     "curvature_inference_json",
     "cyclic_bspline_roughness_penalty",
     "debiased_functional",
@@ -172,6 +171,7 @@ __all__ = [
     "fit_joint_event_model",
     "fit_response_geometry_table",
     "fit_table",
+    "fit_table_columns",
     "fit_transport",
     "fixed_budget_block_sparse_dictionary_fit",
     "gated_sae_decode",
@@ -299,7 +299,6 @@ __all__ = [
     "rank_charge_dof",
     "recover_spikes",
     "report_html",
-    "required_model_columns",
     "residuals_table",
     "resolve_basis_locations_1d",
     "response_column_name",
@@ -1492,6 +1491,8 @@ class _FittedModel:
     @property
     def predict_class_name(self) -> str: ...
     @property
+    def training_headers(self) -> list[str] | None: ...
+    @property
     def training_table_kind(self) -> str: ...
     @property
     def used_device(self) -> bool: ...
@@ -1603,8 +1604,6 @@ def coupling_robustness_certificate(gate_i: Sequence[float], gate_j: Sequence[fl
 
 def cross_fit_shared_precision_groups_json(models: Sequence[_FittedModel], request_json: str) -> str: ...
 
-def ctn_required_fit_columns(formula: str, config_json: str) -> list[str]: ...
-
 def curvature_inference_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, level: float | None) -> str: ...
 
 def cyclic_bspline_roughness_penalty(num_basis: int, degree: int = ..., period: float = ..., order: int = ...) -> NDArray[np.float64]: ...
@@ -1672,6 +1671,8 @@ def fit_joint_event_model(declared_marks: Sequence[tuple[str, str]] | None, subj
 def fit_response_geometry_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str | None, geometry: str, response_columns: Sequence[str], coordinates: str | None = ..., reference: int = ..., fisher_rao_w: NDArray[np.float64] | None = ...) -> bytes: ...
 
 def fit_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str | None = ..., fisher_rao_w: NDArray[np.float64] | None = ..., warm_start_model: Sequence[int] | None = ...) -> bytes: ...
+
+def fit_table_columns(formula: str, config_json: str, headers: Sequence[str]) -> list[str]: ...
 
 def fit_transport(coords_from: NDArray[np.float64], coords_to: NDArray[np.float64], topology_from: str = ..., topology_to: str = ..., pairs: str = ...) -> FittedTransport: ...
 
@@ -1926,8 +1927,6 @@ def rank_charge_dof(gram: NDArray[np.float64], decoder: NDArray[np.float64], n_e
 def recover_spikes(fourier_coeffs: Sequence[tuple[float, float]], sigma: float = ...) -> dict[Any, Any]: ...
 
 def report_html(model: _FittedModel) -> str: ...
-
-def required_model_columns(model: _FittedModel, observed_score: bool) -> list[str] | None: ...
 
 def residuals_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, kind: str) -> NDArray[np.float64]: ...
 

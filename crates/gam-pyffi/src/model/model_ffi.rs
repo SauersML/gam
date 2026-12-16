@@ -143,6 +143,12 @@ impl PyFittedModel {
         self.model.payload().used_device
     }
 
+    /// The columns of the table the model was fitted from.
+    #[getter]
+    fn training_headers(&self) -> Option<Vec<String>> {
+        self.model.training_headers.clone()
+    }
+
     #[getter]
     fn training_table_kind(&self) -> &str {
         &self.model.training_table_kind
@@ -684,7 +690,7 @@ fn schema_check_encoded(
     model: &FittedModel,
     source: &EncodedDataset,
 ) -> Result<SchemaCheckPayload, String> {
-    let expected = required_prediction_columns(model)?;
+    let expected = model.prediction_required_columns()?;
     let present = source.headers.iter().cloned().collect::<BTreeSet<_>>();
     let mut issues = expected
         .difference(&present)
@@ -1141,35 +1147,17 @@ fn predict_table(
 }
 
 #[pyfunction]
-fn ctn_required_fit_columns(formula: String, config_json: String) -> PyResult<Vec<String>> {
-    let config = parse_fit_config(Some(&config_json)).map_err(py_value_error)?;
-    gam::inference::ctn::required_fit_columns(&formula, &config)
-        .map(|columns| columns.into_iter().collect()).map_err(py_value_error)
-}
-
-#[pyfunction]
-fn required_model_columns(model: PyRef<'_, PyFittedModel>, observed_score: bool) -> PyResult<Option<Vec<String>>> {
-    let model = model.model.as_ref();
-    // Outcome models without an embedded CTN retain their existing table
-    // ingestion contract, including intercept-only row-count inputs.
-    if !observed_score && model.score_transform.is_none() {
-        return Ok(None);
-    }
-    let transformed;
-    let model = match model.score_transform.as_ref() {
-        Some(transform) if observed_score => {
-            transformed = FittedModel::from_payload((**transform).clone());
-            &transformed
-        }
-        _ => model,
-    };
-    let mut columns = model.prediction_required_columns().map_err(py_value_error)?;
-    if observed_score {
-        let response = response_column_name(&model.formula)
-            .ok_or_else(|| py_value_error("CTN requires a named observed response".to_string()))?;
-        columns.insert(response);
-    }
-    Ok(Some(columns.into_iter().collect()))
+fn fit_table_columns(
+    py: Python<'_>,
+    formula: &str,
+    config_json: &str,
+    headers: Vec<String>,
+) -> PyResult<Vec<String>> {
+    use gam::families::fit_orchestration::{WorkflowError, fit_table_columns};
+    parse_fit_config(Some(config_json))
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })
+        .and_then(|config| fit_table_columns(formula, &config, headers))
+        .map_err(|error| workflow_error_to_pyerr(py, error))
 }
 
 /// Column names a positional (NumPy) prediction array of `width` columns

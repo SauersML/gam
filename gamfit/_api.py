@@ -4,6 +4,7 @@ import json
 import math
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, overload
 
@@ -294,20 +295,11 @@ def format_cuda_diagnostics() -> str:
 
 
 def _fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, Any, str]:
-    """The training table of one request: headers, encoded rows and container kind.
-
-    A transformation-normal request reads only the columns it names, so the
-    table may carry columns the encoder has no type for.
-    """
-    required_columns = None
-    if (
-        "ctn_stage1" in payload
-        or "frozen_ctn" in payload
-        or payload.get("transformation_normal")
-        or payload["family"] == "transformation-normal"
-    ):
-        required_columns = rust_module().ctn_required_fit_columns(formula, json.dumps(payload))
-    return normalize_table(data, required_columns=required_columns)
+    """The training table of one request, holding only the columns the fit reads."""
+    return normalize_table(
+        data,
+        columns=partial(rust_module().fit_table_columns, formula, json.dumps(payload)),
+    )
 
 
 def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
