@@ -1704,6 +1704,9 @@ pub struct OuterResult {
     /// none was refused. The plan ladder does not resume a later plan from a point
     /// that carries it (#3306).
     pub domain_wall_refusals: usize,
+    /// The trials the objective refused a trust-region search after its last accepted step.
+    /// Reported when the point is refused; no decision reads it.
+    pub refused_trials: Option<RefusedTrials>,
     /// Which lane produced this result. See [`OuterResultOrigin`].
     pub origin: OuterResultOrigin,
     /// The lowest certified optimum a plan attempt of this search declined because an
@@ -1711,6 +1714,15 @@ pub struct OuterResult {
     /// refuses this result and nothing continues it to a certified point, the refusal is
     /// [`EstimationError::DominatedCertifiedPlateau`], which reports it (#2953).
     pub dominated_plateau: Option<DominatedPlateauRecord>,
+}
+
+/// The trials the objective refused since a trust-region search last accepted a step. "The
+/// radius reached its floor" does not say that the criterion had no value there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedTrials {
+    pub count: usize,
+    /// What the objective said about the last one.
+    pub last_reason: String,
 }
 
 /// What a first-order search publishes when it halts where its kept rank ends (#2939): a
@@ -1770,6 +1782,7 @@ impl OuterResult {
             cost_stall_probe_scale: None,
             rank_boundary_stall: None,
             domain_wall_refusals: 0,
+            refused_trials: None,
             origin: OuterResultOrigin::Solver,
             dominated_plateau: None,
         }
@@ -2899,6 +2912,13 @@ pub(super) fn outer_nonconvergence_error(
              trial in the filled window kept a different rank, so the search stopped where its \
              rank ends]",
             stall.kept_rank, stall.refused_trials, stall.band,
+        ),
+        None => reason,
+    };
+    let reason = match &result.refused_trials {
+        Some(RefusedTrials { count, last_reason }) => format!(
+            "{reason}, trials refused by the objective since the last accepted step: {count}, \
+             the last one: {last_reason}"
         ),
         None => reason,
     };

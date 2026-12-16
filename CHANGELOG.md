@@ -233,6 +233,11 @@
   be on data like the sleep study.
   The test of `x` projects the random curves out and so has no p-value here any more, where it had one
   that was far too small; the estimate and its standard error stay.
+- **A fit whose smoothing search gets stuck says what stopped it.** When the criterion had no value
+  at the points the search tried next, for example because the inner solve found no mode there, the
+  error said only that the step size had reached its floor. It now also gives the number of refused
+  trials since the last accepted step, and the reason for the last one. This holds for searches that
+  use the exact Hessian; the gradient-only search reports as before.
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
