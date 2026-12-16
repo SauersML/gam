@@ -584,7 +584,7 @@ mean--wiggle covariance in custom contrasts. The fit holds the warp index fixed,
 and its covariance is the one of this linear predictor, so `matrix @ V @ matrix.T`
 is the variance `predict` reports.
 
-Exact scan smoothers and coupled multi-surface model classes do not possess one
+Coupled multi-surface model classes do not possess one
 finite affine coefficient frame; `design_matrix` rejects them with a typed,
 actionable error instead of fabricating a matrix.
 

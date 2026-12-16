@@ -794,13 +794,14 @@ fn build_duchon_basis_uncached(
             "Duchon",
         )?;
         let design = if let Some(z) = identifiability_transform.as_ref() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(
-                &basis, z,
-            )))
+            transform_leading_columns(basis, z)?
         } else {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(basis))
+            basis
         };
-        (design, identifiability_transform)
+        (
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
+            identifiability_transform,
+        )
     };
     // The Duchon penalty is a HILBERT SCALE of pure function-penalties, each a
     // plain block with its own REML λ (REML deselects what the data don't need):
@@ -1411,8 +1412,59 @@ fn data_metric_design_gram(kernel_block: ArrayView2<'_, f64>) -> Array2<f64> {
         }
         std::cmp::Ordering::Equal
     });
-    let sorted = kernel_block.select(Axis(0), &order);
-    symmetrize_penalty(&fast_atb(&sorted, &sorted))
+    gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+        n.div_ceil(DESIGN_CROSS_CHUNK_SIZE),
+        DESIGN_CROSS_CHUNK_SIZE,
+        |blocks| {
+            let start = blocks.start * DESIGN_CROSS_CHUNK_SIZE;
+            let end = (blocks.end * DESIGN_CROSS_CHUNK_SIZE).min(n);
+            let sorted = kernel_block.select(Axis(0), &order[start..end]);
+            gam_linalg::faer_ndarray::with_nested_parallel(|| fast_ata(&sorted))
+        },
+        |left, right| left + right,
+    )
+    .unwrap_or_else(|| Array2::zeros((kernel_block.ncols(), kernel_block.ncols())))
+}
+
+/// `[A | B]` becomes `[A·t | B]`, where `A` is the leading `t.nrows()` columns.
+///
+/// The product replaces `A` a block of rows at a time. A spatial design over many
+/// rows is the largest array of a fit, and a second one beside it can be what
+/// does not fit into memory. `t` must not have more columns than rows.
+pub(crate) fn transform_leading_columns(
+    mut design: Array2<f64>,
+    t: &Array2<f64>,
+) -> Result<Array2<f64>, BasisError> {
+    let (rows, width) = design.dim();
+    let (old, new) = t.dim();
+    if new > old || old > width || !design.is_standard_layout() {
+        crate::bail_dim_basis!(
+            "a {old} x {new} transform does not fit in place into a row-major design of {width} columns"
+        );
+    }
+    design
+        .axis_chunks_iter_mut(Axis(0), DESIGN_CROSS_CHUNK_SIZE)
+        .into_par_iter()
+        .for_each(|mut block| {
+            let product = gam_linalg::faer_ndarray::with_nested_parallel(|| {
+                fast_ab(&block.slice(s![.., ..old]), t)
+            });
+            block.slice_mut(s![.., ..new]).assign(&product);
+        });
+    if new == old {
+        return Ok(design);
+    }
+    // Close the gap that the dropped columns leave in every row.
+    let kept = width - old + new;
+    let (mut values, offset) = design.into_raw_vec_and_offset();
+    for row in 0..rows {
+        let start = offset.unwrap_or(0) + row * width;
+        values.copy_within(start..start + new, row * kept);
+        values.copy_within(start + old..start + width, row * kept + new);
+    }
+    values.truncate(rows * kept);
+    Array2::from_shape_vec((rows, kept), values)
+        .map_err(|error| BasisError::InvalidInput(error.to_string()))
 }
 
 /// Selects which radial penalty eigenmodes to expose as basis columns.
@@ -1678,23 +1730,9 @@ pub(crate) fn duchon_resolve_radial_chart(
     // reparam-independent). So rotate `raw`'s kernel block by `V` in place
     // rather than re-evaluating the kernel — the same model space the un-fused
     // rebuild would produce.
-    let rotated_kernel = fast_ab(&raw.basis.slice(s![.., 0..kernel_cols]), &v);
-    let poly_block = raw.basis.slice(s![.., kernel_cols..]);
-    let mut fused = Array2::<f64>::zeros((
-        raw.basis.nrows(),
-        rotated_kernel.ncols() + poly_block.ncols(),
-    ));
-    fused
-        .slice_mut(s![.., 0..rotated_kernel.ncols()])
-        .assign(&rotated_kernel);
-    if poly_block.ncols() > 0 {
-        fused
-            .slice_mut(s![.., rotated_kernel.ncols()..])
-            .assign(&poly_block);
-    }
     Ok(DuchonResolvedRadialChart {
+        basis: transform_leading_columns(raw.basis, &v)?,
         reparam: Some(v),
-        basis: fused,
     })
 }
 
@@ -2471,9 +2509,13 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     let data = data_centered.view();
     let knots = knots_centered.view();
 
-    // K block: radial basis evaluations data -> knots
-    let mut kernel_block = Array2::<f64>::zeros((n, k));
-    let kernel_result: Result<(), BasisError> = kernel_block
+    // [K | P]: radial basis evaluations data -> knots, then all TPS null-space
+    // monomials of total degree < m.
+    let mut basis = Array2::<f64>::zeros((n, k + poly_cols));
+    basis
+        .slice_mut(s![.., k..])
+        .assign(&thin_plate_polynomial_block(data));
+    let kernel_result: Result<(), BasisError> = basis
         .axis_iter_mut(Axis(0))
         .into_par_iter()
         .enumerate()
@@ -2490,9 +2532,6 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         });
     kernel_result?;
 
-    // P block: all TPS null-space monomials of total degree < m.
-    let poly_block = thin_plate_polynomial_block(data);
-
     // Omega block on knots
     let mut omega = Array2::<f64>::zeros((k, k));
     let length_scale_sq = length_scale * length_scale;
@@ -2508,7 +2547,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     // Enforce TPS side-constraint P(knots)^T α = 0 by projecting onto
     // the nullspace of P(knots)^T.
     let z = thin_plate_kernel_constraint_nullspace(knots_raw, &mut workspace.cache)?;
-    let kernel_constrained = fast_ab(&kernel_block, &z);
+    basis = transform_leading_columns(basis, &z)?;
     let omega_constrained = {
         let zt_o = fast_atb(&z, &omega);
         symmetrize_penalty(&fast_ab(&zt_o, &z))
@@ -2536,7 +2575,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         omega_constrained.nrows()
     );
 
-    let constrained_kernel_cols = kernel_constrained.ncols();
+    let constrained_kernel_cols = z.ncols();
 
     // Radial penalty eigenspace reparameterization. Eigendecompose
     // Ω_constrained = V Λ V' and rotate the radial design columns into the
@@ -2572,23 +2611,13 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         // rather than the cliff-less raw knot-Gram spectrum that lets REML buy
         // near-free wiggle on near-linear data. G_c = (K Z)ᵀ (K Z).
         // Canonical row order so the Gram is row-permutation invariant (#1378).
-        let design_gram = data_metric_design_gram(kernel_constrained.view());
+        let design_gram = data_metric_design_gram(basis.slice(s![.., ..constrained_kernel_cols]));
         thin_plate_radial_reparam_data_metric(&omega_constrained, &design_gram)?
     };
     let kernel_cols = radial_eigvals.len();
     let total_cols = kernel_cols + poly_cols;
 
-    let kernel_rotated = if kernel_cols == 0 {
-        Array2::<f64>::zeros((n, 0))
-    } else {
-        fast_ab(&kernel_constrained, &radial_reparam)
-    };
-
-    let mut basis = Array2::<f64>::zeros((n, total_cols));
-    basis
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&kernel_rotated);
-    basis.slice_mut(s![.., kernel_cols..]).assign(&poly_block);
+    basis = transform_leading_columns(basis, &radial_reparam)?;
 
     let mut penalty_bending = Array2::<f64>::zeros((total_cols, total_cols));
     for i in 0..kernel_cols {
@@ -4123,6 +4152,48 @@ mod retained_radial_indices_tests {
             thin_plate_retained_radial_indices(&Array1::from_vec(vec![5.0])),
             vec![0]
         );
+    }
+}
+
+#[cfg(test)]
+mod in_place_design_tests {
+    use super::*;
+
+    /// More than two blocks of rows, the last one incomplete, in storage that
+    /// begins one row before the first element.
+    fn design() -> Array2<f64> {
+        Array2::from_shape_fn((2 * DESIGN_CROSS_CHUNK_SIZE + 38, 7), |(row, column)| {
+            ((row * 7 + column) as f64 * 0.37).sin()
+        })
+        .slice_move(s![1.., ..])
+    }
+
+    fn largest_difference(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
+        assert_eq!(a.dim(), b.dim());
+        (a - b).iter().fold(0.0, |largest, v| v.abs().max(largest))
+    }
+
+    #[test]
+    fn in_place_transform_is_the_product_and_keeps_the_other_columns() {
+        let design = design();
+        for (leading, kept) in [(5, 5), (5, 3), (5, 0), (0, 0)] {
+            let t = Array2::from_shape_fn((leading, kept), |(i, j)| ((i * 3 + j) as f64).cos());
+            let product = design.slice(s![.., ..leading]).dot(&t);
+            let others = design.slice(s![.., leading..]);
+            let expected = ndarray::concatenate![Axis(1), product.view(), others];
+            let got = transform_leading_columns(design.clone(), &t).expect("a narrower transform");
+            assert!(largest_difference(&got, &expected) <= 1e-14);
+            assert_eq!(got.slice(s![.., kept..]), others);
+        }
+        assert!(transform_leading_columns(design, &Array2::zeros((5, 6))).is_err());
+    }
+
+    #[test]
+    fn data_metric_gram_has_the_same_bits_in_any_row_order() {
+        let design = design();
+        let gram = data_metric_design_gram(design.view());
+        assert_eq!(gram, data_metric_design_gram(design.slice(s![..;-1, ..])));
+        assert!(largest_difference(&gram, &design.t().dot(&design)) <= 1e-10);
     }
 }
 

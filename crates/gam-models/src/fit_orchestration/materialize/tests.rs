@@ -449,8 +449,6 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
     let small = fit_at(small_rows);
     let large = fit_at(large_rows);
 
-    // Two smooths, so the single-smooth spline-scan path is not taken and the
-    // payload is the standard one that carries the conformal penalty.
     let conformal = large
         .get("full_conformal")
         .and_then(serde_json::Value::as_object)

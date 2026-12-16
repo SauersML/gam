@@ -3,7 +3,7 @@
 //!
 //! The CUDA kernels emit their own NVRTC-visible numerics (see
 //! [`crate::numerics_device`]); this module is the matching **host** side
-//! used by the CPU reference path (`pirls_row`'s probit CDF). Keeping a single definition
+//! used by the CPU reference paths. Keeping a single definition
 //! here means the host `erfc` cannot drift between backends.
 
 /// Complementary error function `erfc(x) = 1 − erf(x)` evaluated on the host.
