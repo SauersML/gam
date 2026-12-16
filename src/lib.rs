@@ -83,15 +83,6 @@ pub fn init_parallelism() {
         gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
             crate::gpu::linalg_dispatch::CudaGemmDispatch,
         ));
-        // Register the deterministic block-local higher-order LAML corrector
-        // into its neutral problem-tier contract. It uses paired Gauss-Hermite
-        // rules, not sampled draws: its value, analytic rho derivative, and
-        // numerical error certificate are all deterministic functions of the fit.
-        drop(
-            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-            )),
-        );
     });
 }
 
@@ -122,10 +113,9 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 #[cfg(test)]
-mod hook_tests {
-    /// Without the hooks a fit has another criterion than the program's.
+mod gpu_dispatch_tests {
     #[test]
-    fn a_fit_registers_the_hooks() {
+    fn a_fit_registers_the_gpu_dispatch() {
         let rows = (0..20)
             .map(|i| csv::StringRecord::from(vec![i.to_string(), (i * i % 7).to_string()]))
             .collect();
@@ -134,7 +124,6 @@ mod hook_tests {
         let fit = crate::fit_from_formula("y ~ x", &data, &crate::FitConfig::default());
         assert!(fit.is_ok());
         assert!(gam_linalg::gpu_hook::gpu_dispatch().is_some());
-        assert!(gam_problem::laplace_sampler_contract::laplace_marginal_corrector().is_some());
     }
 }
 

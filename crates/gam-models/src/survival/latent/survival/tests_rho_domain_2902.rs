@@ -75,9 +75,6 @@ fn loaded_vs_unloaded_rows() -> gam_data::EncodedDataset {
 /// through the builders `fit_latent_survival_terms` uses.
 #[test]
 fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902() {
-    drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-        gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-    )));
     let data = loaded_vs_unloaded_rows();
     let cfg = FitConfig {
         survival_likelihood: Some("latent".to_string()),

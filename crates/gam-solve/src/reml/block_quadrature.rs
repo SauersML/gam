@@ -193,7 +193,7 @@ fn directional_cubic_contractions(
 }
 
 /// The rules every fit integrates its #784 block correction with.
-pub struct BlockQuadrature;
+pub(super) struct BlockQuadrature;
 
 impl LaplaceMarginalCorrector for BlockQuadrature {
     fn directional_cubic_diagnostic(

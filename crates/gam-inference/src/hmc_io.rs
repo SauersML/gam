@@ -44,9 +44,6 @@ impl From<HmcError> for String {
     }
 }
 
-/// The #784 rules live beside the criterion they correct.
-pub use gam_solve::estimate::reml::outer_eval::BlockQuadrature as HmcIoLaplaceMarginalCorrector;
-
 #[cfg(test)]
 mod tests {
     use super::NutsResult;

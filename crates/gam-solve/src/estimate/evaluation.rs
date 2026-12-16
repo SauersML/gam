@@ -108,7 +108,7 @@ where
 
 /// Build the external REML state exactly as the fitting entry does and run
 /// `evaluate` on it at `rho`.
-fn with_external_reml_state<X, R>(
+pub(super) fn with_external_reml_state<X, R>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     x: X,
