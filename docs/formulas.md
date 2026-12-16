@@ -122,6 +122,11 @@ whenever it carries a prior. With `prior=uniform` it is the unpenalised
 constrained linear term `linear(x, min=, max=, double_penalty=false)`.
 Required options: `min` and `max` (finite, `min < max`).
 
+Bounds on a coefficient and `shape=` on a smooth need a standard fit with a
+fixed link. A model with a noise formula, a flexible link, a survival or
+event-history response, a slope formula, several classes or a response on a
+manifold refuses them and names the term.
+
 ### bounded() priors
 
 `bounded()` accepts one of `prior=`, `target=`+`strength=`, or no
@@ -959,8 +964,9 @@ Surv(entry, exit, event) ~ age + timewiggle(internal_knots=8)
 
 Same options as `linkwiggle`. Adds a spline offset to the survival
 time basis so the baseline hazard can deviate from a parametric form.
-Survival formulas only, with a non-linear scalar `baseline_target`
-such as `weibull`, `gompertz`, or `gompertz-makeham`. See
+Location-scale and marginal-slope survival fits only, with a non-linear
+scalar `baseline_target` such as `weibull`, `gompertz`, or
+`gompertz-makeham`. See
 [survival.md](survival.md).
 
 ## `survmodel` — survival configuration
