@@ -1368,13 +1368,14 @@ impl OuterFirstOrderBridge<'_> {
         if self.cost_stall.is_none() || steps.is_empty() {
             return Ok(());
         }
-        let mut outcome = Ok(());
+        let mut stuck = Ok(false);
         for step in &steps {
             match self.resolve_accepted_iterate(step) {
                 Some(sample) => {
                     self.incumbent = Some(OuterIncumbent::at(&sample));
-                    outcome = self.fold_accepted_iterate(&sample, step.predicted_decrease);
-                    if outcome.is_err() {
+                    let folded = self.fold_accepted_iterate(&sample, step.predicted_decrease);
+                    stuck = folded.map(|now| now || matches!(stuck, Ok(true)));
+                    if stuck.is_err() {
                         break;
                     }
                 }
@@ -1390,7 +1391,14 @@ impl OuterFirstOrderBridge<'_> {
             }
         }
         self.pending_first_order.clear();
-        outcome
+        // Raise the cold-reeval pulse once no step of the batch stopped the search. It
+        // reaches objectives that subscribe to it (today the custom family, through
+        // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is inert on every
+        // other route (`InnerProgressFeedback::force_cold`).
+        if stuck? && let Some(feedback) = self.inner_progress.as_ref() {
+            feedback.force_cold.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Decide WHICH pending first-order evaluation is the iterate `opt`
@@ -1463,14 +1471,15 @@ impl OuterFirstOrderBridge<'_> {
     /// gradient still exceeds the outer gradient tolerance is a flat-valley
     /// floor (`converged = false`), a stationary one is a real optimum
     /// (`converged = true`). Both share the sentinel; the verdict rides on the
-    /// published `CostStallExit.claim`.
+    /// published `CostStallExit.claim`. `Ok(true)` is a stuck stall the search
+    /// continues from.
     fn fold_accepted_iterate(
         &mut self,
         sample: &PendingOuterEval,
         predicted_decrease: f64,
-    ) -> Result<(), ObjectiveEvalError> {
+    ) -> Result<bool, ObjectiveEvalError> {
         let Some(guard) = self.cost_stall.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
             match guard.observe(
                 StallSample {
@@ -1522,13 +1531,7 @@ impl OuterFirstOrderBridge<'_> {
                             COST_STALL_CONVERGED_SENTINEL.to_string(),
                         ));
                     }
-                    // Raise the cold-reeval pulse. It reaches objectives that
-                    // subscribe to it (today the custom family, through
-                    // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is
-                    // inert on every other route (`InnerProgressFeedback::force_cold`).
-                    if let Some(feedback) = self.inner_progress.as_ref() {
-                        feedback.force_cold.store(true, Ordering::Relaxed);
-                    }
+                    return Ok(true);
                 }
                 CostStallVerdict::Converged => {
                     // Report the band the claim was judged by, the certificate's
@@ -1562,7 +1565,7 @@ impl OuterFirstOrderBridge<'_> {
                     return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
                 }
             }
-        Ok(())
+        Ok(false)
     }
 }
 
