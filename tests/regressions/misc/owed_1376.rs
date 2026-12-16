@@ -206,7 +206,7 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
                     // signal axis needs well over ~8 effective centers to resolve.
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 30 },
                     periodic: None,
-                    length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
+                    length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
                     double_penalty: true,
@@ -337,7 +337,7 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
                 spec: MaternBasisSpec {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers },
                     periodic: None,
-                    length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
+                    length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
                     double_penalty,
