@@ -865,13 +865,13 @@ mod tests {
         let family = LikelihoodSpec::poisson_log();
         let fit = half_normal_fit();
         let of = |bands| {
-            predict(array![[1.0], [-0.5]], &family, &fit, bands, RowTerms::default())
+            predict(array![[0.5], [-1.0]], &family, &fit, bands, RowTerms::default())
                 .expect("a prediction")
         };
         let (point, banded) = (of(None), of(Some(&BAND)));
         assert_eq!(point.mean, banded.mean);
         let band = banded.credible.expect("its band");
-        for (row, slope) in [1.0, -0.5].into_iter().enumerate() {
+        for (row, slope) in [0.5, -1.0].into_iter().enumerate() {
             let (mean, square) = (moment(slope), moment(2.0 * slope));
             let deviation = (square - mean * mean).sqrt();
             assert!((point.mean[row] - mean).abs() < 1e-3 * deviation, "{}", point.mean);

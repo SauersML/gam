@@ -4,6 +4,11 @@
 //! standard deviation for all of them. The certified nodes over `u` therefore make its law a mixture of
 //! some ten thousand normals, and the posterior mean of an inverse link under it the same mixture of
 //! the link's own normal posterior means. [`condensed`] replaces the nodes by about a hundred.
+//!
+//! The nodes end some four standard deviations out, which an unbounded link feels once the truncated
+//! part of the linear predictor is wide. For `E[exp(tZ)]` with `Z` half-normal their mean and the
+//! standard deviation of `exp(tZ)` fall short by 0.01 % and 0.2 % at `t = 0.5`, by 0.07 % and 1.5 % at
+//! `t = 1`, and by 1.5 % and 27 % at `t = 2`.
 
 use super::{ConstrainedProjectionLaw, ProjectionDecomposition};
 use ndarray::{Array1, ArrayView2};
@@ -12,8 +17,8 @@ use rayon::prelude::*;
 /// Panels per standard deviation of the nodes. A panel of width `h` keeps its first four moments, so a
 /// smooth function's average over it is wrong by `h⁴·f⁗/4320`. At four panels the averages of the
 /// logistic, probit, complementary log-log and exponential functions over half-normal, tail and
-/// uniform laws were within 1e-4 of the function's posterior standard deviation for a spread of the
-/// linear predictor up to 3, and within 3e-3 for a spread of 10.
+/// uniform laws agreed with those over all nodes to 1e-4 of the function's posterior standard
+/// deviation for a spread of the linear predictor up to 3, and to 3e-3 for a spread of 10.
 const PANELS_PER_DEVIATION: usize = 4;
 
 /// Panels on each side of the mean, eight standard deviations. The outermost take what lies beyond.
