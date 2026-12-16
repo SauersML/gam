@@ -6,6 +6,8 @@ import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from ._exceptions import DataError, FormulaError
+
 if TYPE_CHECKING:
     from ._rust import _EncodedTable
 
@@ -161,14 +163,14 @@ def _table_column_views(
         if values.ndim == 1:
             values = values[:, None]
         if values.ndim != 2:
-            raise ValueError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
+            raise DataError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
         names = (
             [f"x{index}" for index in range(values.shape[1])]
             if positional_headers is None
             else list(positional_headers)
         )
         if len(names) != values.shape[1]:
-            raise ValueError(
+            raise DataError(
                 f"numpy input has {values.shape[1]} columns but {len(names)} names"
             )
         return {name: values[:, index] for index, name in enumerate(names)}, kind
@@ -177,7 +179,7 @@ def _table_column_views(
         for key, value in data.items():
             name = str(key)
             if name in columns:
-                raise ValueError(
+                raise DataError(
                     f"key collision: original key {key!r} normalizes to {name!r}, "
                     "which is already used"
                 )
@@ -187,7 +189,7 @@ def _table_column_views(
     if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
         rows_like = list(data)
         if not rows_like:
-            raise ValueError("table data cannot be empty")
+            raise DataError("table data cannot be empty")
         if isinstance(rows_like[0], Mapping):
             return record_table_columns(cast("list[Mapping[str, Any]]", rows_like)), "records"
         if isinstance(rows_like[0], Sequence) and not isinstance(
@@ -252,7 +254,7 @@ def restore_output_table(
     target = requested or preferred_output_kind(input_kind, training_kind)
     if target not in SUPPORTED_OUTPUT_KINDS:
         allowed = ", ".join(sorted(SUPPORTED_OUTPUT_KINDS))
-        raise ValueError(
+        raise FormulaError(
             f"unsupported return_type '{target}'; use one of: {allowed}"
         )
     if target == "dict":
@@ -319,7 +321,7 @@ def record_table_columns(rows: list[Mapping[str, Any]]) -> dict[str, list[Any]]:
     for row_idx, row in enumerate(rows):
         for original_key, header in key_map.items():
             if original_key not in row:
-                raise ValueError(f"row {row_idx + 1} is missing key {original_key!r} (normalized to '{header}')")
+                raise DataError(f"row {row_idx + 1} is missing key {original_key!r} (normalized to '{header}')")
             columns[header].append(row[original_key])
     return columns
 
@@ -327,10 +329,10 @@ def record_table_columns(rows: list[Mapping[str, Any]]) -> dict[str, list[Any]]:
 def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> dict[str, list[Any]]:
     width = len(rows[0])
     if width == 0:
-        raise ValueError("row sequences must have at least one column")
+        raise DataError("row sequences must have at least one column")
     for index, row in enumerate(rows):
         if len(row) != width:
-            raise ValueError(
+            raise DataError(
                 f"row {index + 1} has width {len(row)} but expected {width}"
             )
     headers = [f"x{index}" for index in range(width)]
@@ -349,7 +351,7 @@ def numpy_table_width(array: Any) -> int:
     if len(shape) == 1:
         return 1
     if len(shape) != 2:
-        raise ValueError(f"numpy input must be 1D or 2D, got {len(shape)} dimensions")
+        raise DataError(f"numpy input must be 1D or 2D, got {len(shape)} dimensions")
     return int(shape[1])
 
 
@@ -391,7 +393,7 @@ def collect_record_headers(rows: list[Mapping[str, Any]]) -> tuple[list[str], di
             if key not in key_map:
                 key_str = str(key)
                 if key_str in seen_str:
-                    raise ValueError(f"key collision: original key {key!r} normalizes to {key_str!r}, which is already used")
+                    raise DataError(f"key collision: original key {key!r} normalizes to {key_str!r}, which is already used")
                 seen_str.add(key_str)
                 headers.append(key_str)
                 key_map[key] = key_str
@@ -404,11 +406,11 @@ def coerce_numeric_vector(values: Sequence[Any], *, label: str) -> list[float]:
         try:
             numeric_value = float(value)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
+            raise DataError(
                 f"{label} contains a non-numeric value at position {index + 1}: {value!r}"
             ) from exc
         if not math.isfinite(numeric_value):
-            raise ValueError(f"{label} contains non-finite value at position {index + 1}")
+            raise DataError(f"{label} contains non-finite value at position {index + 1}")
         numeric.append(numeric_value)
     return numeric
 
@@ -460,7 +462,7 @@ def with_columns(data: Any, extra: Mapping[str, Any]) -> Any:
     rows = table_row_count(data)
     for name, values in extra.items():
         if len(values) != rows:
-            raise ValueError(
+            raise DataError(
                 f"column '{name}' has {len(values)} rows but the table has {rows}"
             )
     kind = detect_table_kind(data)

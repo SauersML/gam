@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from ._diagnostics import Diagnostics
+from ._exceptions import FormulaError
 from ._matplotlib import pyplot
 from ._tables import coerce_numeric_vector, table_columns
 
@@ -34,9 +35,9 @@ def diagnose(
     columns, _kind = table_columns(data)
     response_name = y or model.response_name
     if response_name is None:
-        raise ValueError("could not infer the response column; pass y='column_name'")
+        raise FormulaError("could not infer the response column; pass y='column_name'")
     if response_name not in columns:
-        raise ValueError(
+        raise FormulaError(
             f"response column '{response_name}' is missing from the diagnostic data"
         )
     prediction_columns = {
@@ -89,7 +90,7 @@ def plot(
         # zigzag through the other features' values. A term's own effect is a
         # partial effect, which plot_terms draws.
         if len(candidate_columns) != 1:
-            raise ValueError(
+            raise FormulaError(
                 f"prediction plots draw the model against its one feature column, but the model "
                 f"reads {len(candidate_columns)} ({candidate_columns}); use "
                 "model.plot_terms() to draw each term's partial effect"
@@ -145,7 +146,7 @@ def plot(
         ax.set_xlabel("predicted mean")
         ax.set_ylabel("observed")
     else:
-        raise ValueError(
+        raise FormulaError(
             "plot kind must be one of: prediction, residuals, observed_vs_predicted"
         )
 

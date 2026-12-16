@@ -697,7 +697,7 @@ fn diagnostics_jacobian_sparsity<'py>(
         n_samples,
         zero_threshold,
     )
-    .map_err(PyValueError::new_err)?;
+    .map_err(py_value_error)?;
     let dict = PyDict::new(py);
     dict.set_item("n_samples", m.n_samples)?;
     dict.set_item("p_features", m.p_features)?;

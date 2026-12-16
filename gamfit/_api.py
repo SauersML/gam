@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
 from ._binding import RustExtensionUnavailableError, extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from ._exceptions import map_exception
+from ._exceptions import FormulaError
 from ._fit_request import fit_request, fit_table
 from ._model import Model
 from ._response_geometry import ResponseGeometryModel, fit_response_geometry
@@ -71,7 +71,7 @@ def _normalize_shared_precision_group(
     if isinstance(value, Mapping):
         name = value.get("name", default_name)
         if name is None:
-            raise ValueError("shared precision group mapping needs a name")
+            raise FormulaError("shared precision group mapping needs a name")
         shape = value.get("shape", 1.0)
         rate = value.get("rate", 0.0)
         labels = value.get("labels")
@@ -122,7 +122,7 @@ def _shared_group_label(group: SharedPrecisionGroup, model_key: str | int) -> st
     key_text = str(model_key)
     if key_text in labels:
         return str(labels[key_text])
-    raise ValueError(
+    raise FormulaError(
         f"shared precision group {group.name!r} has no label for model {model_key!r}"
     )
 
@@ -191,18 +191,15 @@ def cross_fit_shared_precision_groups(
                 "penalty": group.penalty,
             }
         )
-    try:
-        raw = rust.cross_fit_shared_precision_groups_json(
-            [model._prediction_model for _key, model in model_items],
-            json.dumps(
-                {
-                    "models": [key for key, _model in model_items],
-                    "groups": group_payloads,
-                }
-            ),
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
+    raw = rust.cross_fit_shared_precision_groups_json(
+        [model._prediction_model for _key, model in model_items],
+        json.dumps(
+            {
+                "models": [key for key, _model in model_items],
+                "groups": group_payloads,
+            }
+        ),
+    )
     fitted: dict[str, dict[str, Any]] = json.loads(raw)
     return fitted
 
@@ -272,12 +269,9 @@ def _normalize_fisher_rao_w(value: Any, *, n_rows: int, dim: int) -> Any:
     import numpy as np
 
     arr = np.asarray(value, dtype=float)
-    try:
-        return rust_module().response_geometry_normalize_fisher_rao(
-            arr, int(n_rows), int(dim)
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
+    return rust_module().response_geometry_normalize_fisher_rao(
+        arr, int(n_rows), int(dim)
+    )
 
 
 def is_multinomial_family(family: str | None) -> bool:
@@ -617,9 +611,9 @@ def fit(
         # field its joint tangent fit cannot honour. Only the two inputs that
         # never reach the request document are refused here.
         if response_columns is None:
-            raise ValueError("response_columns is required when response_geometry is set")
+            raise FormulaError("response_columns is required when response_geometry is set")
         if warm_start_from is not None:
-            raise ValueError("warm_start_from is not supported with response_geometry")
+            raise FormulaError("warm_start_from is not supported with response_geometry")
 
     warm_start_bytes = _warm_start_model_bytes(warm_start_from)
     payload = fit_request(
@@ -677,14 +671,11 @@ def fit(
     fisher_w = None
     if fisher_rao_w is not None:
         fisher_w = _normalize_fisher_rao_w(fisher_rao_w, n_rows=len(rows), dim=1)
-    try:
-        model_bytes = bytes(
-            rust_module().fit_table(
-                headers, rows, formula, json.dumps(payload), fisher_w, warm_start_bytes
-            )
+    model_bytes = bytes(
+        rust_module().fit_table(
+            headers, rows, formula, json.dumps(payload), fisher_w, warm_start_bytes
         )
-    except Exception as exc:
-        raise map_exception(exc) from exc
+    )
     # `fit_table` routes the multinomial-logit family (every spelling the
     # engine accepts) to its vector-response driver; the payload header names
     # which model it built.
@@ -733,12 +724,9 @@ def fit_array(
     # reloaded model comes back in it (#394).
     payload["training_table_kind"] = "numpy"
     warm_start_bytes = _warm_start_model_bytes(warm_start_from)
-    try:
-        model_bytes = rust_module().fit_array(
-            X, Y, formula, json.dumps(payload), warm_start_bytes
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
+    model_bytes = rust_module().fit_array(
+        X, Y, formula, json.dumps(payload), warm_start_bytes
+    )
     model = Model(_model_bytes=model_bytes, _training_table_kind="numpy")
     emit_inference_warnings(model._fit_notes()[0])  # see fit(): never silently adjust a basis (#1543)
     return model
@@ -802,10 +790,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
     if kind == "multinomial":
         from ._model import MultinomialModel  # local import avoids cycle
 
-        try:
-            metadata = rust_module().multinomial_model_metadata_pyfunc(model_bytes)
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        metadata = rust_module().multinomial_model_metadata_pyfunc(model_bytes)
         return MultinomialModel(
             _model_bytes=model_bytes,
             _training_table_kind=str(metadata["training_table_kind"]),
@@ -813,10 +798,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
     if kind == "joint":
         from ._joint_events import JointEventModel  # local import avoids cycle
 
-        try:
-            native = rust_module().loads_joint_event_model(model_bytes)
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        native = rust_module().loads_joint_event_model(model_bytes)
         return JointEventModel(native)
     if kind != "gam":
         from ._exceptions import SchemaMismatchError
@@ -845,11 +827,8 @@ def validate_formula(
         The model the formula describes and the shape of its data.
     """
     payload = fit_request(options, caller="validate_formula")
-    try:
-        headers, rows, _table_kind = fit_table(data, formula, payload)
-        raw = rust_module().validate_formula_json(headers, rows, formula, json.dumps(payload))
-    except Exception as exc:
-        raise map_exception(exc) from exc
+    headers, rows, _table_kind = fit_table(data, formula, payload)
+    raw = rust_module().validate_formula_json(headers, rows, formula, json.dumps(payload))
     return FormulaValidation(**json.loads(raw))
 
 

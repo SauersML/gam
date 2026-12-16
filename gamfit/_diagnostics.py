@@ -5,7 +5,6 @@ from html import escape
 from typing import Any
 
 from ._binding import rust_module
-from ._exceptions import map_exception
 
 
 def _point_series(predicted: dict[str, list[float]], point_column: str) -> list[float]:
@@ -98,17 +97,14 @@ class Diagnostics:
         0.13333333333333336
         """
         point = _point_series(predicted, point_column)
-        try:
-            rust = rust_module()
-            scored = rust.diagnostics_from_predictions(observed, point)
-            metrics = dict(scored["metrics"])
-            if binary_response:
-                metrics = {
-                    **rust.classification_metrics(observed, point),
-                    "n_obs": metrics["n_obs"],
-                }
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rust = rust_module()
+        scored = rust.diagnostics_from_predictions(observed, point)
+        metrics = dict(scored["metrics"])
+        if binary_response:
+            metrics = {
+                **rust.classification_metrics(observed, point),
+                "n_obs": metrics["n_obs"],
+            }
         return cls(
             formula=formula,
             response_name=response_name,

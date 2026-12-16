@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from ._binding import rust_module
+from ._exceptions import FormulaError
 from ._frame import call, to_numpy
 
 __all__ = ["circular_cost", "euclidean_cost", "geodesic_sphere_cost", "sinkhorn_barycenter"]
@@ -62,7 +63,7 @@ def sinkhorn_barycenter(atoms: Any, weights: Any = None, cost: Any = None, eps: 
     """
     shape = tuple(atoms.shape) if hasattr(atoms, "shape") else np.shape(atoms)
     if len(shape) != 2:
-        raise ValueError(f"atoms must have shape (K, M), not {shape}")
+        raise FormulaError(f"atoms must have shape (K, M), not {shape}")
     count, size = shape
     weights = np.full(count, 1.0 / count) if weights is None else weights
     ground = circular_cost(size) if cost is None else to_numpy(cost)

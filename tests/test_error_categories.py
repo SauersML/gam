@@ -161,10 +161,12 @@ def test_an_unfitted_estimator_raises_not_fitted_error():
     assert "GAMRegressor" in str(caught.value)
 
 
-def test_python_argument_validation_maps_to_formula_error():
-    from gamfit._exceptions import map_exception
+@pytest.mark.parametrize("data", [{"x": [1.0, 2.0], "y": [1.0]}, []])
+def test_a_malformed_table_is_a_data_error(data):
+    with pytest.raises(gamfit.errors.DataError):
+        gamfit.fit(data, "y ~ x")
 
-    mapped = map_exception(ValueError("bad option"))
-    assert type(mapped) is gamfit.errors.FormulaError
-    passed = gamfit.errors.DataError("already typed")
-    assert map_exception(passed) is passed
+
+def test_an_option_without_its_companion_is_a_formula_error():
+    with pytest.raises(gamfit.errors.FormulaError, match="response_columns is required"):
+        gamfit.fit({"y": [1.0]}, "y ~ 1", response_geometry="simplex")

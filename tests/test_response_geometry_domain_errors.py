@@ -1,16 +1,4 @@
-"""RED tests for issue #223: response-geometry domain errors must raise ValueError.
-
-Every FFI call routed through `gamfit._response_geometry._ffi` currently funnels
-its exceptions through `gamfit._exceptions.map_exception`, which defaults to
-`GamfitError` for anything not classified as formula/schema_mismatch/prediction.
-Domain errors (antipodal sphere points, non-positive compositions, bad ALR
-reference index, dimension mismatches against a base point) are Pythonic
-ValueError cases — they describe a caller-supplied numerical/shape violation,
-not an internal library failure.
-
-These tests fail today and should pass once the FFI wrapper (or the classifier
-in `gamfit/_exceptions.py`) routes geometry domain errors to `ValueError`.
-"""
+"""A point outside a response geometry is the caller's mistake: a ``ValueError`` (#223)."""
 
 from __future__ import annotations
 

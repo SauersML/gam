@@ -10,7 +10,6 @@
 //! (`summary_repr`, `summary_html`) stay in the parent module via a focused
 //! re-import.
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyFloat, PyList, PyTuple};
 
@@ -115,10 +114,7 @@ pub(crate) fn summary_render_coefficients_html(payload: &Bound<'_, PyDict>) -> P
     let row_limit = coefficients.len().min(SUMMARY_HTML_COEFFICIENT_LIMIT);
     let mut body_rows = String::new();
     for index in 0..row_limit {
-        let row_any = coefficients.get_item(index)?;
-        let row = row_any
-            .cast::<PyDict>()
-            .map_err(|_| PyValueError::new_err("summary coefficient rows must be dictionaries"))?;
+        let row = coefficients.get_item(index)?.cast_into::<PyDict>()?;
         body_rows.push_str("<tr>");
         for column in &columns {
             let rendered = match row.get_item(column.as_str())? {
@@ -157,10 +153,7 @@ pub(crate) fn summary_coefficient_columns(
 ) -> PyResult<Vec<String>> {
     let mut columns = Vec::new();
     for index in 0..coefficients.len() {
-        let row_any = coefficients.get_item(index)?;
-        let row = row_any
-            .cast::<PyDict>()
-            .map_err(|_| PyValueError::new_err("summary coefficient rows must be dictionaries"))?;
+        let row = coefficients.get_item(index)?.cast_into::<PyDict>()?;
         for (key, _) in row.iter() {
             let column = key.str()?.extract::<String>()?;
             if !columns.iter().any(|existing| existing == &column) {

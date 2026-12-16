@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 
+from ._binding import rust_module
+from ._exceptions import FormulaError
 from ._summary import Summary, _ColumnarCoefficientRecords
 
 
@@ -37,7 +39,7 @@ class PosteriorPredictive:
     def summary(self, level: float = 0.95) -> dict[str, Any]:
         """Each row's posterior mean and credible band, named as in
         :meth:`PosteriorSamples.predict`."""
-        bands: dict[str, Any] = _call("posterior_draw_bands", self.eta, self.mean, float(level))
+        bands: dict[str, Any] = rust_module().posterior_draw_bands(self.eta, self.mean, float(level))
         return bands
 
     def __repr__(self) -> str:
@@ -45,15 +47,6 @@ class PosteriorPredictive:
             f"PosteriorPredictive(n_draws={self.n_draws}, n_rows={self.n_rows}, "
             f"family_kind={self.family_kind!r}, model_class={self.model_class!r})"
         )
-
-
-def _call(name: str, *args: Any) -> Any:
-    from ._binding import rust_module
-    from ._exceptions import map_exception
-    try:
-        return getattr(rust_module(), name)(*args)
-    except Exception as exc:
-        raise map_exception(exc) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +139,7 @@ class PosteriorSamples:
         return pd.DataFrame(self.samples, columns=list(self.coefficient_names))
 
     def interval(self, level: float = 0.95) -> Any:
-        return _call("posterior_credible_interval", self.samples, float(level))
+        return rust_module().posterior_credible_interval(self.samples, float(level))
 
     def summary(self, level: float = 0.95) -> Summary:
         credible_level = float(level)
@@ -174,7 +167,7 @@ class PosteriorSamples:
     def _predict(self, binding: str, new_data: Any, *args: Any) -> Any:
         from ._tables import normalize_table
         headers, rows, _ = normalize_table(new_data, columns=self._model.training_headers)
-        return _call(binding, self._model, headers, rows, self.samples, *args)
+        return getattr(rust_module(), binding)(self._model, headers, rows, self.samples, *args)
 
     def predict(self, new_data: Any, *, level: float = 0.95) -> dict[str, Any]:
         """Posterior predictive bands for ``new_data``.
@@ -210,7 +203,7 @@ class PosteriorSamples:
             key if isinstance(key, str) else self.coefficient_names[key] for key in coefficients
         ]
         if not names:
-            raise ValueError("plot_trace: no coefficients selected")
+            raise FormulaError("plot_trace: no coefficients selected")
         frame = pd.DataFrame({name: self[name] for name in names})
         n = frame.shape[1]
         fig, axes_arr = plt.subplots(n, 2, figsize=(10, 2.2 * n), squeeze=False)

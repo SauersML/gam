@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from ._binding import rust_module
 from ._calibrated_slope import normalize_ctn_stage1
+from ._exceptions import FormulaError
 from ._model import Model
 from ._tables import normalize_table
 
@@ -105,7 +106,7 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
     for name, value in (options.get("config") or {}).items():
         keyword = _KEYWORD_FOR.get(name)
         if keyword is not None:
-            raise ValueError(
+            raise FormulaError(
                 f"config[{name!r}] duplicates the {keyword}= keyword; pass the keyword instead"
             )
         document[name] = jsonable(value)
@@ -142,7 +143,7 @@ def jsonable(value: Any) -> Any:
     if arr.dtype.kind not in "biuf":
         raise TypeError(f"cannot write a {type(value).__name__} as JSON")
     if not np.all(np.isfinite(arr)):
-        raise ValueError("numbers in a fit request must be finite")
+        raise FormulaError("numbers in a fit request must be finite")
     return arr.tolist()
 
 

@@ -13,15 +13,7 @@ from types import ModuleType
 from typing import Any, Sequence
 
 from ._binding import rust_module
-from ._exceptions import map_exception
 from ._tables import normalize_table, restore_output_table
-
-
-def _ffi(name: str, *args: Any) -> Any:
-    try:
-        return getattr(rust_module(), name)(*args)
-    except Exception as exc:
-        raise map_exception(exc) from exc
 
 
 def _np() -> ModuleType:
@@ -58,7 +50,7 @@ def closure(values: Any) -> Any:
     """
     np = _np()
     rows, was_1d = _composition_rows(np, values)
-    out = _ffi("response_geometry_closure", rows)
+    out = rust_module().response_geometry_closure(rows)
     return np.asarray(out)[0] if was_1d else out
 
 
@@ -70,7 +62,7 @@ def clr(values: Any) -> Any:
     """
     np = _np()
     rows, was_1d = _composition_rows(np, values)
-    out = _ffi("response_geometry_clr", rows)
+    out = rust_module().response_geometry_clr(rows)
     return np.asarray(out)[0] if was_1d else out
 
 
@@ -82,7 +74,7 @@ def alr(values: Any, *, reference: int = -1) -> Any:
     """
     np = _np()
     rows, was_1d = _composition_rows(np, values)
-    out = _ffi("response_geometry_alr", rows, int(reference))
+    out = rust_module().response_geometry_alr(rows, int(reference))
     return np.asarray(out)[0] if was_1d else out
 
 
@@ -95,7 +87,7 @@ def inverse_alr(coords: Any, *, reference: int = -1) -> Any:
     """
     np = _np()
     rows, was_1d = _composition_rows(np, coords)
-    out = _ffi("response_geometry_inverse_alr", rows, int(reference))
+    out = rust_module().response_geometry_inverse_alr(rows, int(reference))
     return np.asarray(out)[0] if was_1d else out
 
 
@@ -103,8 +95,7 @@ def simplex_frechet_mean(values: Any, weights: Any | None = None) -> Any:
     """Intrinsic Fréchet mean under Aitchison simplex geometry."""
     np = _np()
     w = None if weights is None else np.asarray(weights, dtype=float)
-    return _ffi(
-        "response_geometry_simplex_frechet_mean",
+    return rust_module().response_geometry_simplex_frechet_mean(
         np.asarray(values, dtype=float),
         w,
     )
@@ -115,8 +106,7 @@ def simplex_log_map(
 ) -> Any:
     """Log map at an intrinsic simplex base point in CLR or ALR coordinates."""
     np = _np()
-    return _ffi(
-        "response_geometry_simplex_log_map",
+    return rust_module().response_geometry_simplex_log_map(
         np.asarray(values, dtype=float),
         np.asarray(base, dtype=float).reshape(-1),
         str(coordinates),
@@ -132,8 +122,7 @@ def simplex_exp_map(
     z = np.asarray(tangent, dtype=float)
     if z.ndim == 1:
         z = z.reshape(1, -1)
-    return _ffi(
-        "response_geometry_simplex_exp_map",
+    return rust_module().response_geometry_simplex_exp_map(
         z,
         np.asarray(base, dtype=float).reshape(-1),
         str(coordinates),
@@ -145,14 +134,13 @@ def sphere_frechet_mean(values: Any, weights: Any | None = None) -> Any:
     """Intrinsic Fréchet/Karcher mean on the unit sphere."""
     np = _np()
     w = None if weights is None else np.asarray(weights, dtype=float)
-    return _ffi("sphere_frechet_mean", np.asarray(values, dtype=float), w)
+    return rust_module().sphere_frechet_mean(np.asarray(values, dtype=float), w)
 
 
 def sphere_log_map(values: Any, base: Any) -> Any:
     """Log map from the unit sphere to the tangent space at ``base``."""
     np = _np()
-    return _ffi(
-        "response_geometry_sphere_log_map",
+    return rust_module().response_geometry_sphere_log_map(
         np.asarray(values, dtype=float),
         np.asarray(base, dtype=float).reshape(-1),
     )
@@ -164,8 +152,7 @@ def sphere_exp_map(tangent: Any, base: Any) -> Any:
     z = np.asarray(tangent, dtype=float)
     if z.ndim == 1:
         z = z.reshape(1, -1)
-    return _ffi(
-        "response_geometry_sphere_exp_map",
+    return rust_module().response_geometry_sphere_exp_map(
         z,
         np.asarray(base, dtype=float).reshape(-1),
     )
@@ -197,8 +184,7 @@ def geometry_log_map(
     weights_arr = (
         None if weights is None else np.asarray(weights, dtype=float).reshape(-1)
     )
-    tangent, base_point, coord = _ffi(
-        "response_geometry_log_map",
+    tangent, base_point, coord = rust_module().response_geometry_log_map(
         np.asarray(values, dtype=float),
         str(geometry),
         base_arr,
@@ -219,8 +205,7 @@ def geometry_exp_map(
 ) -> Any:
     """Map tangent coordinates back onto the response manifold (Rust-owned)."""
     np = _np()
-    return _ffi(
-        "response_geometry_exp_map",
+    return rust_module().response_geometry_exp_map(
         np.asarray(tangent, dtype=float),
         str(geometry),
         np.asarray(base, dtype=float).reshape(-1),
@@ -250,8 +235,7 @@ def fit_response_curvature(values: Any, *, geometry: str, level: float = 0.95) -
     ``characteristic_radius`` = r is the κ=0 spread it is dimensionless to.
     """
     np = _np()
-    payload = _ffi(
-        "response_geometry_fit_curvature",
+    payload = rust_module().response_geometry_fit_curvature(
         np.asarray(values, dtype=float),
         str(geometry),
         float(level),
@@ -293,7 +277,7 @@ class ResponseGeometryModel:
     _model_bytes: bytes
 
     def _fields(self) -> dict[str, Any]:
-        return dict(_ffi("response_geometry_model_fields", self._model_bytes))
+        return dict(rust_module().response_geometry_model_fields(self._model_bytes))
 
     @property
     def response_geometry(self) -> str:
@@ -338,8 +322,7 @@ class ResponseGeometryModel:
         include_tangent: bool = False,
     ) -> Any:
         headers, rows, input_kind = normalize_table(data)
-        response, tangent = _ffi(
-            "response_geometry_predict_table", self._model_bytes, headers, rows
+        response, tangent = rust_module().response_geometry_predict_table(self._model_bytes, headers, rows
         )
         out: dict[str, list[Any]] = {
             name: response[:, idx].tolist()
@@ -356,7 +339,7 @@ class ResponseGeometryModel:
         )
 
     def summary(self) -> dict[str, Any]:
-        return dict(_ffi("response_geometry_summary", self._model_bytes))
+        return dict(rust_module().response_geometry_summary(self._model_bytes))
 
     def to_dict(self) -> dict[str, Any]:
         """The saved container as a JSON-compatible mapping."""
@@ -400,8 +383,7 @@ def fit_response_geometry(
     payload = dict(fit_payload)
     payload["training_table_kind"] = table_kind
     fisher = None if fisher_rao_w is None else np.asarray(fisher_rao_w, dtype=float)
-    model_bytes = _ffi(
-        "fit_response_geometry_table",
+    model_bytes = rust_module().fit_response_geometry_table(
         headers,
         rows,
         formula,

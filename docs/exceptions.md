@@ -79,10 +79,10 @@ branch on what the caller should do, or a specific subclass when recovery
 depends on the exact failure (for example, retry with looser tolerances on
 `RemlConvergenceError`, or suggest more data on `ModelOverparameterizedError`).
 
-`map_exception` (in `gamfit._exceptions`) returns every `GamfitError` and
-`RustExtensionUnavailableError` unchanged. Python-native `TypeError`,
-`LookupError`, and `ArithmeticError` pass through; a remaining `ValueError`
-from argument validation in the Python layer becomes `FormulaError`.
+The checks that gamfit makes before it calls the engine use the same classes.
+An argument of the wrong type is a plain `TypeError`, a missing key a plain
+`KeyError`. The scikit-learn estimators raise the plain `ValueError` that
+scikit-learn's conventions ask for.
 
 ## When each is raised
 

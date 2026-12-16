@@ -78,25 +78,3 @@ DictionaryConvergenceError = _rust.DictionaryConvergenceError
 FitInvariantError = _rust.FitInvariantError
 GradientUnavailableError = _rust.GradientUnavailableError
 LayoutError = _rust.LayoutError
-
-
-def map_exception(exc: BaseException) -> BaseException:
-    """Normalize an exception caught at the gamfit Python boundary.
-
-    Errors raised by the Rust extension (any :class:`GamfitError`) pass through
-    unchanged: the FFI boundary already chose the class from the engine's
-    ``ErrorCategory``, so there is nothing to reclassify.
-
-    ``TypeError`` / ``LookupError`` / ``ArithmeticError`` describe Python-native
-    contract violations and pass through unwrapped. A remaining ``ValueError``
-    comes from argument validation in the Python layer, which is a request the
-    caller got wrong, so it becomes :class:`FormulaError` (still a
-    ``ValueError``, so existing handlers keep catching it).
-    """
-    if isinstance(exc, (RustExtensionUnavailableError, GamfitError)):
-        return exc
-    if isinstance(exc, (TypeError, LookupError, ArithmeticError)):
-        return exc
-    if isinstance(exc, ValueError):
-        return FormulaError(str(exc))
-    return exc

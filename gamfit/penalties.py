@@ -26,6 +26,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from ._binding import rust_module
+from ._exceptions import FormulaError
 from ._fit_request import jsonable
 from ._frame import call, library, to_numpy
 
@@ -104,7 +105,7 @@ class Penalty:
 
     def _hvp(self, t: np.ndarray, v: np.ndarray) -> np.ndarray:
         if v.shape != t.shape:
-            raise ValueError(f"v has shape {v.shape}, but t has shape {t.shape}")
+            raise FormulaError(f"v has shape {v.shape}, but t has shape {t.shape}")
         product = rust_module().analytic_penalty_hvp(
             *self._documents_on(t.shape), t.ravel(), v.ravel()
         )
@@ -151,7 +152,7 @@ class _BlockPenalty(Penalty):
             return shape[0], 1
         if len(shape) == 2:
             return shape[0], shape[1]
-        raise ValueError(f"a penalty is evaluated on an array of shape (n, d) or (n,), not {shape}")
+        raise FormulaError(f"a penalty is evaluated on an array of shape (n, d) or (n,), not {shape}")
 
 
 @dataclass(frozen=True, eq=False)
@@ -261,7 +262,7 @@ class MechanismSparsityPenalty(_BlockPenalty):
 
     def _block(self, shape: tuple[int, ...]) -> tuple[int, int]:
         if len(shape) != 2:
-            raise ValueError(f"decoder weights have shape (axes, features), not {shape}")
+            raise FormulaError(f"decoder weights have shape (axes, features), not {shape}")
         return 1, shape[0]
 
 

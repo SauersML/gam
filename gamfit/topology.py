@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ._binding import rust_module
-from ._exceptions import map_exception
+from ._exceptions import DataError, FormulaError
 from ._fit_request import fit_request, fit_table, jsonable
 from ._model import Model
 from ._tables import coerce_numeric_vector, normalize_table, table_columns
@@ -142,19 +142,16 @@ def select_topology(
             named = [(name, name) for name in candidates]
         if not all(isinstance(name, str) for name, _ in named):
             raise TypeError('a smooth in candidates needs a name: {"mine": smooth}')
-    try:
-        outcome = rust_module().select_topology_table(
-            headers,
-            rows,
-            formula,
-            json.dumps(None if candidates is None else named),
-            score,
-            score_scale,
-            json.dumps(request),
-            latent,
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
+    outcome = rust_module().select_topology_table(
+        headers,
+        rows,
+        formula,
+        json.dumps(None if candidates is None else named),
+        score,
+        score_scale,
+        json.dumps(request),
+        latent,
+    )
     failures = tuple(TopologyCandidateFailure(**failure) for failure in outcome["failures"])
     if not outcome["ranked"]:
         raise TopologySelectionError(failures)
@@ -215,18 +212,18 @@ def stack_topologies(models: Mapping[str, Model], holdout: Any) -> TopologyStack
         Rows that none of the models was fitted on, with the response column.
     """
     if not models:
-        raise ValueError("stack_topologies needs at least one model")
+        raise FormulaError("stack_topologies needs at least one model")
     response = next(iter(models.values())).response_name
     columns, _ = table_columns(holdout)
     if response not in columns:
-        raise ValueError(f"response column {response!r} not found in the held-out rows")
+        raise DataError(f"response column {response!r} not found in the held-out rows")
     bands = []
     for name, model in models.items():
         band = model.predict(
             holdout, interval=_BAND_LEVEL, observation_interval=True, return_type="dict"
         )
         if "observation_lower" not in band:
-            raise ValueError(f"model {name!r} has no observation interval, so it cannot be stacked")
+            raise FormulaError(f"model {name!r} has no observation interval, so it cannot be stacked")
         bands.append((band, model._class_traits()["point_column"]))
     weights, mean_log_score = rust_module().stack_topologies_gaussian(
         coerce_numeric_vector(columns[response], label=response),

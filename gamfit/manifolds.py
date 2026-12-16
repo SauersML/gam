@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 
 from ._binding import rust_module
+from ._exceptions import FormulaError
 from ._frame import call
 
 __all__ = [
@@ -39,7 +40,7 @@ __all__ = [
 def _shape(array: Any) -> tuple[int, ...]:
     shape = tuple(array.shape) if hasattr(array, "shape") else np.shape(array)
     if len(shape) not in (1, 2):
-        raise ValueError(f"expected one point (d,) or one point per row (n, d), not {shape}")
+        raise FormulaError(f"expected one point (d,) or one point per row (n, d), not {shape}")
     return shape
 
 

@@ -35,6 +35,8 @@ from typing import Any
 
 import numpy as np
 
+from ._exceptions import FormulaError
+
 
 def glm_full_conformal(
     design: Any,
@@ -88,21 +90,21 @@ def glm_full_conformal(
 
     design_arr = np.ascontiguousarray(design, dtype=np.float64)
     if design_arr.ndim != 2:
-        raise ValueError(f"design must be 2-D, got shape {design_arr.shape}")
+        raise FormulaError(f"design must be 2-D, got shape {design_arr.shape}")
     response_arr = np.ascontiguousarray(response, dtype=np.float64)
     if response_arr.ndim != 1:
-        raise ValueError(f"response must be 1-D, got shape {response_arr.shape}")
+        raise FormulaError(f"response must be 1-D, got shape {response_arr.shape}")
     s_lambda_arr = np.ascontiguousarray(s_lambda, dtype=np.float64)
     if s_lambda_arr.ndim != 2:
-        raise ValueError(f"s_lambda must be 2-D, got shape {s_lambda_arr.shape}")
+        raise FormulaError(f"s_lambda must be 2-D, got shape {s_lambda_arr.shape}")
     x_star_arr = np.ascontiguousarray(x_star, dtype=np.float64)
     if x_star_arr.ndim != 1:
-        raise ValueError(f"x_star must be 1-D, got shape {x_star_arr.shape}")
+        raise FormulaError(f"x_star must be 1-D, got shape {x_star_arr.shape}")
     offset_arr = None
     if offset is not None:
         offset_arr = np.ascontiguousarray(offset, dtype=np.float64)
         if offset_arr.ndim != 1:
-            raise ValueError(f"offset must be 1-D, got shape {offset_arr.shape}")
+            raise FormulaError(f"offset must be 1-D, got shape {offset_arr.shape}")
     return rust_module().glm_full_conformal(
         design_arr,
         response_arr,

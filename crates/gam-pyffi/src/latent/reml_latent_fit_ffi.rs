@@ -1019,7 +1019,7 @@ fn survival_concordance(
     events: Vec<f64>,
 ) -> PyResult<f64> {
     if event_times.len() != risk_score.len() || event_times.len() != events.len() {
-        return Err(PyValueError::new_err(format!(
+        return Err(py_value_error(format!(
             "survival_concordance length mismatch: times={} risk={} events={}",
             event_times.len(),
             risk_score.len(),
@@ -1051,7 +1051,7 @@ fn survival_null_curve_from_train<'py>(
     grid: Vec<f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
     if train_times.len() != train_events.len() {
-        return Err(PyValueError::new_err(format!(
+        return Err(py_value_error(format!(
             "survival_null_curve_from_train length mismatch: times={} events={}",
             train_times.len(),
             train_events.len()

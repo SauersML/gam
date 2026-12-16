@@ -1536,7 +1536,7 @@ fn compare_models(
     let labels = match names {
         Some(names) => {
             if names.len() != fits.len() {
-                return Err(PyValueError::new_err(format!(
+                return Err(py_value_error(format!(
                     "len(names)={} does not match len(fits)={}",
                     names.len(),
                     fits.len()
