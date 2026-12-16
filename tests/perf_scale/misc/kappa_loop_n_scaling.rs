@@ -1,6 +1,7 @@
 //! The spatial length-scale (κ) search converges on a 1-D hybrid Duchon Gaussian
-//! fit, on both optimizer routes and at every sample size from 600 to 16,000,
-//! and each fit carries the certificate of its outer optimum (gam#2760).
+//! fit at every sample size from 600 to 16,000, and on the per-axis route at 600.
+//! Each fit carries the certificate of its outer optimum (gam#2760) and follows
+//! the curve it was given.
 
 use gam::{
     FitRequest, FitResult, StandardFitRequest,
@@ -99,12 +100,13 @@ fn fit_options() -> FitOptions {
     }
 }
 
-/// The outer certificate of one converged fit, or why there is none, so the
-/// test can tabulate every cell before it asserts. The fit has three active
+/// The outer certificate of one converged fit that follows `sin(t)`, or what is
+/// wrong with it, so the test can tabulate every cell before it asserts. The fit has three active
 /// penalties and κ, so an outer coordinate always exists and a missing
 /// certificate is a defect.
 fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
     let (x, y) = simulate_1d_gaussian(n);
+    let truth = y.clone();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
         data: gam::solver::fit_orchestration::StandardFitData::shared(x),
         y: std::sync::Arc::new(y),
@@ -130,11 +132,12 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
     let FitResult::Standard(s) = result else {
         return Err("expected Standard fit result".to_string());
     };
-    // `sin(t)` has unit-order amplitude, so a smooth that tracks it has a
-    // non-trivial coefficient norm; a flattened fit does not.
-    let beta_norm = s.fit.beta.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !(beta_norm.is_finite() && beta_norm >= 1e-3) {
-        return Err(format!("the smooth collapsed or is not finite (‖β‖={beta_norm:.3e})"));
+    // A search that ends at a flat curve or a line has a certificate too. The best line misses
+    // `sin(t)` by 0.9 here; a cubic spline on 12 even knots by (5/384)·h⁴ = 1.2e-3.
+    let errors = s.design.design.to_dense().dot(&s.fit.beta) - &truth;
+    let worst = errors.iter().fold(0.0_f64, |top, error| top.max(error.abs()));
+    if !errors.iter().all(|error| error.abs() <= 1e-2) {
+        return Err(format!("the fit misses sin(t) by {worst:.3e}"));
     }
     let certificate = s
         .fit
@@ -142,7 +145,7 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
         .outer_certificate()
         .ok_or("the fit carries no certificate of its outer optimum")?;
     Ok(format!(
-        "V={:?} rho={:?} outer_iters={} | {}",
+        "misses sin(t) by {worst:.1e} V={:?} rho={:?} outer_iters={} | {}",
         s.fit.reml_score(),
         s.fit.log_lambdas.to_vec(),
         s.fit.outer_iterations,
