@@ -49,9 +49,9 @@ class Summary:
         contract has no scalar dispersion: a custom family that declares none,
         or Royston-Parmar survival.
     log_likelihood : float or None
-        Ordinary reported log-likelihood at the converged fit. Every rankable
-        model carries a finite value; ``None`` is reserved for the exact
-        zero-dispersion boundary where no normalized Gaussian density exists.
+        Ordinary reported log-likelihood at the converged fit.
+    log_likelihood_unavailable : str or None
+        Why :attr:`log_likelihood` is ``None``. Present exactly when it is.
     reml_score : float or None
         Comparable REML / LAML cost at convergence, including the
         rank-aware Tierney-Kadane null-space normalizer. ``None`` in two cases,
@@ -221,8 +221,7 @@ class Summary:
         ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd`` and
         ``lambdas_railed``. The projected norm and the bound are in the same
         gauge, so a caller can impose a tolerance of their own without reading a
-        log. ``None`` for routes that certify no optimizer (the O(n) spline
-        scan).
+        log. ``None`` for a multiresolution residual cascade, which is solved exactly.
     notes : list of str
         The notes the fit recorded, as in :attr:`gamfit.Model.notes`:
         advisories (the model differs from the literal request, also raised as
@@ -259,6 +258,7 @@ class Summary:
     deviance_explained_unavailable: str | None
     scale: float | None
     log_likelihood: float | None
+    log_likelihood_unavailable: str | None
     n_obs: int
     reml_score: float | None
     raw_reml_score: float | None

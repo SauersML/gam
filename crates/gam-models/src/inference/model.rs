@@ -61,8 +61,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision. 46 no longer stores
-/// `used_device`, which was false in every fit.
+/// coefficients and the sparse posterior precision. 46 stores its deviance in
+/// place of the penalized residual, and no longer `used_device`, which was false
+/// in every fit.
 pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.

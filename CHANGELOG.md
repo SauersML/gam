@@ -11,6 +11,12 @@
   `enrichment_dim`, `enrichment_rank` and `hessian_psd` are `None` where the fit has no value; the
   key used to be missing.
 
+- **A surface fitted as a residual cascade can be printed.** Its `print(model)`, `repr(model)`,
+  `Model.summary()` and `gam summary` failed with "model is missing canonical fit_result payload".
+  Gaussian Duchon and Matérn surfaces are fitted that way when a dense design would be too large.
+  The deviance in its report is now the residual sum of squares, without the penalty. A summary has
+  `log_likelihood_unavailable`, the reason when there is no log-likelihood.
+
 - **`Model.used_device` is gone.** It was `False` in every fit.
 
 - **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
