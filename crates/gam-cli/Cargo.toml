@@ -44,6 +44,7 @@ tempfile = "3.27.0"
 # No dependency cycle: gam-test-support depends on gam-linalg/models/problem/
 # runtime/terms only -- neither gam-cli nor the root `gam` crate.
 gam-test-support = { path = "../gam-test-support" }
+gam-math = { path = "../gam-math" }
 
 [lints.rust]
 warnings = "deny"

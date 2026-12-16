@@ -24,7 +24,7 @@
 //!   corrected statistic and p-value. (See #939 follow-up issue for why the
 //!   summary path cannot auto-apply it without a per-term LR refit.)
 
-use ndarray::{Array1, Array2};
+use ndarray::Array1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
