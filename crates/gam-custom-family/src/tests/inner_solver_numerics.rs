@@ -4247,3 +4247,115 @@ pub(crate) fn the_dogleg_follows_the_radius_from_newton_to_steepest_descent() {
     assert!((norm(&short) - 1e-3).abs() <= 1e-16);
     assert!((short[0] * descent[1] - short[1] * descent[0]).abs() <= 1e-15);
 }
+
+/// `−ℓ(β) = w·s²·(√(1 + (β/s)²) − 1) − c·β` with an armed Jeffreys term. The information
+/// `w·(1 + (β/s)²)^(−3/2)` is 40 at zero, where the conditioning gate is shut, and falls
+/// below one within a few `s`, where it is open.
+#[derive(Clone)]
+struct FadingInformationFamily;
+
+impl FadingInformationFamily {
+    const WEIGHT: f64 = 40.0;
+    const SCALE: f64 = 0.02;
+    const TILT: f64 = 5.0;
+
+    /// `t = β/s` and `1 + t²`.
+    fn point(block_states: &[ParameterBlockState]) -> (f64, f64) {
+        let t = block_states[0].beta[0] / Self::SCALE;
+        (t, 1.0 + t * t)
+    }
+}
+
+impl CustomFamily for FadingInformationFamily {
+    fn joint_jeffreys_term_required(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let (t, u) = Self::point(block_states);
+        let slope = Self::WEIGHT * Self::SCALE;
+        Ok(FamilyEvaluation {
+            log_likelihood: Self::TILT * Self::SCALE * t - slope * Self::SCALE * (u.sqrt() - 1.0),
+            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
+                gradient: array![Self::TILT - slope * t / u.sqrt()],
+                hessian: SymmetricMatrix::Dense(array![[Self::WEIGHT * u.powf(-1.5)]]),
+            }],
+        })
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        let (_, u) = Self::point(block_states);
+        Ok(Some(array![[Self::WEIGHT * u.powf(-1.5)]]))
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        let (t, u) = Self::point(block_states);
+        let third = -3.0 * Self::WEIGHT / Self::SCALE * t * u.powf(-2.5);
+        Ok(Some(array![[third * direction[0]]]))
+    }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        left: &Array1<f64>,
+        right: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        let (t, u) = Self::point(block_states);
+        let fourth = Self::WEIGHT / (Self::SCALE * Self::SCALE)
+            * (15.0 * t * t * u.powf(-3.5) - 3.0 * u.powf(-2.5));
+        Ok(Some(array![[fourth * left[0] * right[0]]]))
+    }
+}
+
+/// From `β = 0` the Newton step lands at 0.122, where the information is 0.17. Without the
+/// Jeffreys term the objective falls there by 0.52, with it the objective rises by 0.37. The
+/// solver must judge the step by the objective it minimizes, although the term is zero where the
+/// step begins. A solve with a budget of `k` returns the `k`-th iterate.
+#[test]
+fn a_step_into_the_jeffreys_gate_is_judged_with_the_term() {
+    let spec = ParameterBlockSpec {
+        name: "fading".to_string(),
+        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
+        offset: array![0.0],
+        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
+        nullspace_dims: vec![0],
+        initial_log_lambdas: array![0.0],
+        initial_beta: Some(array![0.0]),
+        gauge_priority: 100,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    };
+    let mut objective = 0.0;
+    let mut converged = false;
+    for budget in 1..=12 {
+        let options = BlockwiseFitOptions { inner_max_cycles: budget, ..Default::default() };
+        let result = inner_blockwise_fit(
+            &FadingInformationFamily,
+            std::slice::from_ref(&spec),
+            &[array![0.0]],
+            &options,
+            None,
+        )
+        .expect("the solve returns its last iterate");
+        assert!(
+            result.objective.value <= objective + 1e-12,
+            "cycle {budget} raised the objective from {objective} to {}",
+            result.objective.value
+        );
+        objective = result.objective.value;
+        converged = result.converged;
+    }
+    assert!(converged, "the walk ends at a certified mode");
+}

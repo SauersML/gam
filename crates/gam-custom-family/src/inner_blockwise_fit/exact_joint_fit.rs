@@ -720,6 +720,33 @@ fn conjugate_gradient_step(
     Ok(Some(solution))
 }
 
+/// The Jeffreys information at `states`, `None` where the conditioning gate holds the term at
+/// zero. Where the information is the observed Hessian it is read off `source`, which often
+/// shows without a dense matrix that the gate is shut.
+fn acting_information<F: CustomFamily + ?Sized>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    basis: &Array2<f64>,
+    source: &JointHessianSource,
+    shares_hessian: bool,
+) -> Result<Option<JeffreysInformation>, CustomFamilyError> {
+    let total_p = basis.nrows();
+    let information = if !shares_hessian {
+        JeffreysInformation::at(family, states, specs, basis)?
+    } else if jeffreys_term_skippable_for_source(source, total_p).unwrap_or(false) {
+        None
+    } else {
+        let matrix = materialize_joint_hessian_source(
+            source,
+            total_p,
+            "joint Newton Jeffreys information",
+        )?;
+        Some(JeffreysInformation::of(matrix, family, states, specs, basis)?)
+    };
+    Ok(information.filter(JeffreysInformation::is_active))
+}
+
 /// The likelihood curvature at `states`. The exact-Newton working sets of a separable
 /// likelihood already hold it, so such a family is not evaluated again. The caller
 /// decides what a non-finite entry means: a refusal at the start, a stop later.
@@ -886,7 +913,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     // Where the Jeffreys information is the observed Hessian, one matrix serves both.
     let shares_hessian = options.outer_score_subsample.is_none()
         && family.joint_jeffreys_information_matches_observed_hessian();
-    let mut accepted_information: Option<JeffreysInformation> = None;
+    // The information at the iterate where the gate lets the term act. `None` is not known yet.
+    let mut acting: Option<Option<JeffreysInformation>> = None;
     let mut phi = JointJeffreysValue::default();
     let mut trust_radius = 1.0_f64;
     let mut resolution = ObjectiveResolutionWitness::default();
@@ -937,32 +965,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
         let metric =
             joint_penalty_preconditioner_diag(&diagonal, &ranges, &s_lambdas, joint_bundle);
-        // Off the conditioning gate the Jeffreys term is zero, which the Hessian often shows
-        // without the term. A trial from such a point does not price it either.
-        let certainly_off = || {
-            shares_hessian && jeffreys_term_skippable_for_source(&source, total_p).unwrap_or(false)
-        };
-        let information = match (jeffreys_basis.as_ref(), accepted_information.take()) {
-            (Some(_), Some(information)) if information.is_active() || !certainly_off() => {
-                Some(information)
+        let information = match (jeffreys_basis.as_ref(), acting.take()) {
+            (Some(_), Some(information)) => information,
+            (Some(basis), None) => {
+                acting_information(family, &states, specs, basis, &source, shares_hessian)?
             }
-            (Some(basis), None) if !certainly_off() => {
-                if shares_hessian {
-                    let matrix = materialize_joint_hessian_source(
-                        &source,
-                        total_p,
-                        "joint Newton Jeffreys information",
-                    )?;
-                    Some(JeffreysInformation::of(matrix, family, &states, specs, basis)?)
-                } else {
-                    JeffreysInformation::at(family, &states, specs, basis)?
-                }
-            }
-            _ => None,
+            (None, _) => None,
         };
-        let basis = jeffreys_basis.as_ref().filter(|_| information.is_some());
+        let jeffreys_acts = information.is_some();
         phi = information.as_ref().map(JeffreysInformation::value).unwrap_or_default();
-        let jeffreys = match (basis, information) {
+        let jeffreys = match (jeffreys_basis.as_ref(), information) {
             (Some(basis), Some(information)) => information.into_term(
                 family,
                 &states,
@@ -1269,19 +1281,18 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 }
                 refresh_all_block_etas(family, specs, &mut trial)?;
                 let trial_penalty = penalty_roots.value(&trial);
-                let trial_information = match basis {
-                    Some(basis) => JeffreysInformation::at(family, &trial, specs, basis),
-                    None => Ok(None),
+                let mut trial_information = None;
+                if jeffreys_acts && let Some(basis) = jeffreys_basis.as_ref() {
+                    match JeffreysInformation::at(family, &trial, specs, basis) {
+                        Ok(information) => trial_information = information,
+                        Err(_) => break 'trial Refusal::Likelihood,
+                    }
+                }
+                let value_of = |information: &Option<JeffreysInformation>| {
+                    information.as_ref().map(JeffreysInformation::value).unwrap_or_default()
                 };
-                let Ok(trial_information) = trial_information else {
-                    break 'trial Refusal::Likelihood;
-                };
-                let trial_phi = trial_information
-                    .as_ref()
-                    .map(JeffreysInformation::value)
-                    .unwrap_or_default();
-                let trial_offset = trial_penalty.value - trial_phi.phi;
-                let accumulation_to = |other: f64| {
+                let mut trial_phi = value_of(&trial_information);
+                let accumulation_to = |other: f64, trial_phi: JointJeffreysValue| {
                     ObjectiveAccumulation::between_endpoints(
                         total_n,
                         penalty_entries,
@@ -1292,7 +1303,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 };
                 let early_exit_slack =
                     joint_objective_roundoff_slack(objective, objective, resolution.measured())
-                        .max(accumulation_to(objective).roundoff_ceiling());
+                        .max(accumulation_to(objective, trial_phi).roundoff_ceiling());
                 let evaluated = match fused_first_attempt_log_likelihood(
                     family,
                     options,
@@ -1306,7 +1317,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         family,
                         &coefficient_line_search_options(
                             options,
-                            objective + early_exit_slack - trial_offset,
+                            objective + early_exit_slack - trial_penalty.value + trial_phi.phi,
                         ),
                         &trial,
                     ),
@@ -1319,9 +1330,43 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         break 'trial Refusal::Likelihood;
                     }
                 };
-                let trial_objective = -trial_log_likelihood + trial_offset;
+                // Where the gate holds the term at zero at the iterate, it can still act at the
+                // trial. The Hessian there decides, and an accepted step needs it next anyway.
+                let mut trial_source = None;
+                let mut trial_evaluation = None;
+                let mut trial_workspace = trial_workspace;
+                if !jeffreys_acts && let Some(basis) = jeffreys_basis.as_ref() {
+                    if -trial_log_likelihood + trial_penalty.value > objective + early_exit_slack {
+                        break 'trial Refusal::Objective;
+                    }
+                    let evaluation = load_joint_gradient_evaluation(
+                        family,
+                        specs,
+                        options,
+                        &trial,
+                        use_workspace,
+                        trial_workspace.take(),
+                    )?;
+                    let source = joint_hessian_source_at(
+                        family,
+                        specs,
+                        &trial,
+                        &ranges,
+                        evaluation.3.as_ref(),
+                        evaluation.2.as_ref(),
+                    )?;
+                    match acting_information(family, &trial, specs, basis, &source, shares_hessian) {
+                        Ok(information) => trial_information = information,
+                        Err(_) => break 'trial Refusal::Likelihood,
+                    }
+                    trial_phi = value_of(&trial_information);
+                    trial_source = Some(source);
+                    trial_evaluation = Some(evaluation);
+                }
+                let trial_objective =
+                    -trial_log_likelihood + trial_penalty.value - trial_phi.phi;
                 let actual = objective - trial_objective;
-                let accumulation = accumulation_to(trial_objective);
+                let accumulation = accumulation_to(trial_objective, trial_phi);
                 resolution.observe(step_norm, actual, predicted, accumulation);
                 let ceiling = accumulation.roundoff_ceiling();
                 let band = joint_objective_evaluation_band(resolution.measured(), ceiling);
@@ -1346,6 +1391,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 break 'attempts Some((
                     trial,
                     trial_workspace,
+                    trial_evaluation,
+                    trial_source,
                     trial_penalty,
                     trial_information,
                     actual,
@@ -1364,7 +1411,15 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         if resolution_rose {
             trust_radius = radius_before;
         }
-        let Some((trial, trial_workspace, trial_penalty, trial_information, decrease)) = accepted
+        let Some((
+            trial,
+            trial_workspace,
+            trial_evaluation,
+            trial_source,
+            trial_penalty,
+            trial_information,
+            decrease,
+        )) = accepted
         else {
             if resolution_rose {
                 hessian_source = Some(source);
@@ -1379,21 +1434,25 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let from = states.iter().map(|state| state.beta.clone()).collect();
         states = trial;
         penalty = trial_penalty;
-        if shares_hessian {
-            hessian_source = trial_information
-                .as_ref()
-                .map(|information| JointHessianSource::Dense(information.matrix.clone()));
-        }
-        accepted_information = trial_information;
-        let (value, loaded_gradient, loaded_eval, loaded_workspace) =
-            load_joint_gradient_evaluation(
+        hessian_source = match (trial_source, trial_information.as_ref()) {
+            (Some(source), _) => Some(source),
+            (None, Some(information)) if shares_hessian => {
+                Some(JointHessianSource::Dense(information.matrix.clone()))
+            }
+            _ => None,
+        };
+        acting = Some(trial_information.filter(JeffreysInformation::is_active));
+        let (value, loaded_gradient, loaded_eval, loaded_workspace) = match trial_evaluation {
+            Some(evaluation) => evaluation,
+            None => load_joint_gradient_evaluation(
                 family,
                 specs,
                 options,
                 &states,
                 use_workspace,
                 trial_workspace,
-            )?;
+            )?,
+        };
         log_likelihood = value;
         eval = loaded_eval;
         workspace = loaded_workspace;
