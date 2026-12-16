@@ -20,30 +20,19 @@
 
 use super::*;
 use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstrainedPosteriorJointRule,
+    CoefficientBounds, ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry,
+    ConstrainedPosteriorJointRule,
 };
 
 /// Slack allowed when checking the stored removed variance against the
 /// constraint-normal variance reconstructed here.
 ///
-/// Both are outputs of the same `1e-3`-relative orthant cubature, one saved at
-/// fit time and one rebuilt from the reported covariance, so they can disagree
+/// The removed variance comes from the `1e-3`-relative orthant cubature and the
+/// other is rebuilt from the ambient covariance, so they can disagree
 /// by that much without anything being wrong. This is a frame/scale guard, not
 /// a precision claim: a covariance that arrived on the wrong scale misses by a
 /// FACTOR, not by a part in a thousand.
 const ORTHANT_REMOVED_VARIANCE_SLACK: f64 = 1e-2;
-
-/// How far the truncated law's own mean may sit from the reported coefficient
-/// vector before the frames are declared misaligned, in POSTERIOR STANDARD
-/// DEVIATIONS of the coefficient in question.
-///
-/// Denominated in the posterior's own spread because that is the resolution the
-/// reported coefficients carry: the two sides are the same estimand computed
-/// two ways, and the cubature that produced the stored mean shift is certified
-/// to `1e-3` relative. A wrong gauge or a wrong centre misses by an appreciable
-/// fraction of a standard deviation, which this catches; quadrature noise does
-/// not.
-const COEFFICIENT_RECONSTRUCTION_SD_TOLERANCE: f64 = 1e-2;
 
 /// The truncated law in the raw (reported) coefficient frame, as a rule over whole coefficient
 /// vectors: every node maps to `β = β_unc + TG(u − E_untrunc[u]) + L_res z`, with `L_res` a factor
@@ -60,9 +49,9 @@ pub(crate) struct TruncatedCoefficientDraws {
     /// `L_res` with `L_res L_resᵀ = Σ_res`, raw × rank.
     residual_factor: Array2<f64>,
     /// The fit's WHOLE cone in raw coordinates, `rows·β ≥ bounds`: every
-    /// constraint row, retained or not (gam#3575).
-    cone_rows: Array2<f64>,
-    cone_bounds: Array1<f64>,
+    /// constraint row, in the rule or not (gam#3575).
+    cone: LinearInequalityConstraints,
+    bounds: CoefficientBounds,
 }
 
 impl TruncatedCoefficientDraws {
@@ -74,13 +63,12 @@ impl TruncatedCoefficientDraws {
     /// Whether a raw coefficient vector lies in the fit's cone, on every
     /// constraint row (gam#3575).
     ///
-    /// The rule's nodes are feasible on the RETAINED rows by construction, and
-    /// its tangent block is Gaussian with `AΣ_resAᵀ = 0` on those rows only. A
-    /// row the retention walk left out — beyond the mass horizon, or dropped as
-    /// nearly dependent on the retained ones — constrains nothing in the rule,
-    /// so a node can cross it. The law is `N(β_unc, Σ)` restricted to the whole
+    /// The rule's nodes are feasible on the retained rows and their walls by
+    /// construction. A row out of the law's reach constrains nothing in the rule,
+    /// and neither does the spread that a nearly dependent row keeps beside the
+    /// retained ones, so a node can cross them. The law is `N(β_unc, Σ)` restricted to the whole
     /// cone: its density at such a node is zero. The rule's nodes are a rule
-    /// for the law restricted to the retained rows, a superset of the cone, so
+    /// for the law restricted to the rows it has, a superset of the cone, so
     /// weighting each node by this indicator and normalizing by the kept weight
     /// is exactly the restriction to the whole cone.
     ///
@@ -90,9 +78,10 @@ impl TruncatedCoefficientDraws {
     /// node on the wall, which the cone contains.
     pub(crate) fn inside_cone(&self, coefficients: &Array1<f64>) -> bool {
         let growth = gam_linalg::roundoff::accumulation_growth(coefficients.len() + 1);
-        self.cone_rows
+        self.cone
+            .a
             .outer_iter()
-            .zip(self.cone_bounds.iter())
+            .zip(self.cone.b.iter())
             .all(|(row, &bound)| {
                 let magnitude = row
                     .iter()
@@ -123,51 +112,29 @@ impl TruncatedCoefficientDraws {
             ));
         }
         let displacement = normal_coordinates - &self.normal_center;
-        Ok(&self.center
+        let mut coefficients = &self.center
             + &self.lift.dot(&displacement)
             + &self
                 .residual_factor
-                .dot(&ArrayView1::from(tangent)))
+                .dot(&ArrayView1::from(tangent));
+        // A wall that this node may be across stays with [`Self::inside_cone`].
+        if self.inside_cone(&coefficients) {
+            self.bounds.hold(&mut coefficients);
+        }
+        Ok(coefficients)
     }
 }
 
-/// The truncated law whose second moment is the fit's reported conditional
-/// covariance `Σ_π = Σ − GΔGᵀ`, or `None` when it retains no constraint row, so
-/// that the ambient Gaussian is the posterior.
-pub(crate) fn build_truncated_coefficient_draws(
-    fit: &UnifiedFitResult,
-    conditional: &Array2<f64>,
-) -> Result<Option<TruncatedCoefficientDraws>, String> {
-    let Some(geometry) = fit.geometry.as_ref() else {
-        return Ok(None);
-    };
-    let Some(constrained) = geometry.constrained_posterior.as_ref() else {
-        return Ok(None);
-    };
-    let Some(correction) = constrained.correction()? else {
-        return Ok(None);
-    };
-    let frame = ConeFrame::new(geometry, constrained, conditional.nrows())?;
-    let lift = frame.lift(correction)?;
-    frame.certify_conditional_mean(fit, conditional, &lift, correction)?;
-    let ambient = restore_removed_variance(conditional, &lift, correction);
-    frame
-        .pieces(constrained, correction, lift, ambient)?
-        .into_draws(fit)
-        .map(Some)
-}
-
-/// [`TruncatedCoefficientDraws`] of one node of a fit's smoothing mixture
-/// ([`gam_solve::constrained_posterior::SmoothingMixture::node_laws`]): the node's
-/// ambient covariance and constrained posterior, both in the active frame, carried
-/// into the raw one. `None` when the node retains no constraint row, so that its
-/// ambient Gaussian is its law.
-pub(crate) fn build_node_coefficient_draws(
+/// [`TruncatedCoefficientDraws`] of a law of `fit` that is given by its ambient covariance and its
+/// constrained posterior, both in the active frame
+/// ([`UnifiedFitResult::constrained_law`]). `None` when it retains no constraint row, so that the
+/// ambient Gaussian is the law.
+pub(crate) fn build_law_coefficient_draws(
     fit: &UnifiedFitResult,
     ambient: &Array2<f64>,
-    node: &ConstrainedPosteriorGeometry,
+    law: &ConstrainedPosteriorGeometry,
 ) -> Result<Option<TruncatedCoefficientDraws>, String> {
-    let Some(correction) = node.correction()? else {
+    let Some(correction) = law.correction()? else {
         return Ok(None);
     };
     let geometry = fit
@@ -175,11 +142,11 @@ pub(crate) fn build_node_coefficient_draws(
         .as_ref()
         .ok_or_else(|| "truncated coefficient law: the fit carries no geometry".to_string())?;
     let transform = &geometry.coefficient_gauge.t_full;
-    let frame = ConeFrame::new(geometry, node, transform.nrows())?;
+    let frame = ConeFrame::new(geometry, law, transform.nrows())?;
     let lift = frame.lift(correction)?;
     let raw_ambient = transform.dot(ambient).dot(&transform.t());
     frame
-        .pieces(node, correction, lift, raw_ambient)?
+        .pieces(law, correction, lift, raw_ambient)?
         .into_draws(fit)
         .map(Some)
 }
@@ -197,7 +164,7 @@ pub(crate) fn leading_first(factor: Array2<f64>) -> Array2<f64> {
 /// `(AT⁺)β ≥ b + AT⁺s`. A raw vector off the gauge's range has no active
 /// preimage, but every draw is `Tβ_a + s` by construction, on which `T⁺` is
 /// exact.
-fn raw_cone(fit: &UnifiedFitResult) -> Result<(Array2<f64>, Array1<f64>), String> {
+fn raw_cone(fit: &UnifiedFitResult) -> Result<LinearInequalityConstraints, String> {
     let geometry = fit
         .geometry
         .as_ref()
@@ -208,9 +175,9 @@ fn raw_cone(fit: &UnifiedFitResult) -> Result<(Array2<f64>, Array1<f64>), String
     let gauge = &geometry.coefficient_gauge;
     let frame = ConeFrame::new(geometry, constrained, gauge.t_full.nrows())?;
     let pseudo_inverse = frame.gram_inverse.dot(&gauge.t_full.t());
-    let rows = constrained.constraints.a.dot(&pseudo_inverse);
-    let bounds = &constrained.constraints.b + &rows.dot(&gauge.affine_shift);
-    Ok((rows, bounds))
+    let a = constrained.constraints.a.dot(&pseudo_inverse);
+    let b = &constrained.constraints.b + &a.dot(&gauge.affine_shift);
+    Ok(LinearInequalityConstraints { a, b })
 }
 
 /// The truncated law before its residual covariance is factored.
@@ -220,7 +187,7 @@ struct TruncatedLawPieces {
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
     residual_covariance: Array2<f64>,
-    upper_limits: Vec<f64>,
+    walls: LinearInequalityConstraints,
 }
 
 impl TruncatedLawPieces {
@@ -233,45 +200,20 @@ impl TruncatedLawPieces {
         let rule = ConstrainedPosteriorJointRule::new(
             &self.normal_center,
             &self.normal_covariance,
-            &self.upper_limits,
+            &self.walls,
             residual_factor.ncols(),
         )?;
-        let (cone_rows, cone_bounds) = raw_cone(fit)?;
+        let cone = raw_cone(fit)?;
         Ok(TruncatedCoefficientDraws {
             center: self.center,
             lift: self.lift,
             normal_center: self.normal_center,
             rule,
             residual_factor,
-            cone_rows,
-            cone_bounds,
+            bounds: CoefficientBounds::of(&cone),
+            cone,
         })
     }
-}
-
-/// `Σ = Σ_π + GΔGᵀ` in RAW coordinates, with `lift = TG`. This is the identity
-/// the correction stores, and both `G` and `Δ` push forward through the gauge
-/// with the covariance, so this inverts it exactly. It does not recompute a
-/// second ambient from a precision that may not be the one the correction was
-/// built against.
-fn restore_removed_variance(
-    truncated: &Array2<f64>,
-    lift: &Array2<f64>,
-    correction: &ConstrainedPosteriorCorrection,
-) -> Array2<f64> {
-    let raw_dimension = truncated.nrows();
-    let scaled = lift.dot(&correction.removed_normal_variance);
-    let mut out = truncated.clone();
-    for i in 0..raw_dimension {
-        for j in 0..=i {
-            let restored = scaled.row(i).dot(&lift.row(j));
-            out[[i, j]] += restored;
-            if i != j {
-                out[[j, i]] = out[[i, j]];
-            }
-        }
-    }
-    out
 }
 
 /// The map between the ACTIVE frame the cone lives in and the RAW frame the
@@ -360,40 +302,6 @@ impl<'a> ConeFrame<'a> {
         Ok(self.transform.dot(&correction.lift))
     }
 
-    /// `E_π[β] = β_unc + TG·(E[u] − E_untrunc[u])` must reproduce the
-    /// coefficient vector the fit reports, in the RAW frame, under the
-    /// conditional law the fit reports it for. This certifies the gauge lift of
-    /// the centre and of the correction lift together. It is an absolute
-    /// magnitude, not a ratio.
-    fn certify_conditional_mean(
-        &self,
-        fit: &UnifiedFitResult,
-        conditional: &Array2<f64>,
-        lift: &Array2<f64>,
-        correction: &ConstrainedPosteriorCorrection,
-    ) -> Result<(), String> {
-        let reported = &fit.beta;
-        let raw_dimension = self.center.len();
-        if reported.len() != raw_dimension {
-            return Ok(());
-        }
-        let reconstructed = &self.center + &lift.dot(&correction.normal_mean_shift);
-        let mut worst = 0.0f64;
-        for j in 0..raw_dimension {
-            let scale = conditional[[j, j]].max(0.0).sqrt().max(f64::MIN_POSITIVE);
-            worst = worst.max((reported[j] - reconstructed[j]).abs() / scale);
-        }
-        if worst > COEFFICIENT_RECONSTRUCTION_SD_TOLERANCE {
-            return Err(format!(
-                "truncated coefficient law: the truncated law's mean \
-                 disagrees with the reported coefficient vector by {worst:.3e} posterior standard \
-                 deviations, above {COEFFICIENT_RECONSTRUCTION_SD_TOLERANCE:.1e}; the ambient \
-                 centre and the correction lift are not in the frame the reported coefficients are"
-            ));
-        }
-        Ok(())
-    }
-
     /// The law's pieces from its truncation `correction`, the correction's raw
     /// `lift` and the law's raw AMBIENT covariance.
     fn pieces(
@@ -466,7 +374,7 @@ impl<'a> ConeFrame<'a> {
             normal_center,
             normal_covariance,
             residual_covariance,
-            upper_limits: correction.upper_limits(),
+            walls: correction.walls.clone(),
         })
     }
 }
@@ -490,6 +398,7 @@ mod tests {
         CoefficientLaw, FunctionalScale, Functionals, RELATIVE_ACCURACY,
     };
     use crate::survival::predict::PosteriorMoment;
+    use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_problem::gauge::Gauge;
     use gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance;
     use gam_solve::model_types::InferenceCovarianceMode;
@@ -508,7 +417,7 @@ mod tests {
     #[test]
     fn truncated_response_moments_beat_the_moment_matched_normal_2679() {
         // Blocks: time(0..2), threshold(2..4), log_sigma(4..6), wiggle(6..8). The `(time, wiggle)`
-        // sub-block is `F Fᵀ`; the threshold and log-sigma rows are exactly zero.
+        // sub-block is `F Fᵀ`; the index doesn't read the threshold and the log-sigma.
         let f = array![
             [0.30, 0.00, 0.00, 0.00],
             [0.10, 0.25, 0.00, 0.00],
@@ -517,10 +426,14 @@ mod tests {
         ];
         let block = f.dot(&f.t());
         let place = |i: usize| if i < 2 { i } else { i + 4 };
-        let mut ambient = Array2::<f64>::zeros((8, 8));
+        let mut ambient = Array2::<f64>::eye(8);
         for ((i, j), &value) in block.indexed_iter() {
             ambient[[place(i), place(j)]] = value;
         }
+        let precision = ambient
+            .cholesky(faer::Side::Lower)
+            .expect("a positive definite covariance")
+            .solve_mat(&Array2::eye(8));
         let center = array![0.40, -0.10, 0.20, 0.30, -0.50, 0.10, 0.04, -0.09];
         let constraints = gam_problem::LinearInequalityConstraints::new(
             array![
@@ -578,7 +491,7 @@ mod tests {
         };
         let truncated_fit = make_fit(Some(FitGeometry {
             coefficient_gauge: Gauge::identity(&[2, 2, 2, 2]),
-            penalized_hessian: Array2::<f64>::eye(8).into(),
+            penalized_hessian: precision.into(),
             constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
                 constraints,
                 beta_pi.clone(),

@@ -1,17 +1,6 @@
-//! `Certificate` implementations for the gam-solve-tier certificate zoo (task #16; descended #1521).
-//!
-//! This module holds the `impl Certificate for …` blocks for the gam-solve-owned
-//! certificate types (`OuterCriterionCertificate`,
-//! [`CoresetCertificate`](crate::row_sampling_measure::CoresetCertificate),
-//! [`CollapseEvent`](crate::structure_search::CollapseEvent)).
-//! They were relocated out of the
-//! monolith root (`gam::inference::certificate_impls`) to satisfy the coherence
-//! orphan rule: the `Certificate` trait now lives in the neutral `gam-problem`
-//! crate and these types are owned here in `gam-solve`, so the impls must be
-//! defined in the type's home crate. The bodies are byte-identical to the
-//! monolith originals, so there remains exactly one decision rule per verdict.
-//! (The gam-sae-owned certificate types — `ResidualGaugeReport` and the chart
-//! certificates — carry their own impls in `gam_sae::certificate_impls`.)
+//! `Certificate` implementations for `OuterCriterionCertificate`,
+//! [`CoresetCertificate`](crate::row_sampling_measure::CoresetCertificate) and
+//! [`CollapseEvent`](crate::structure_search::CollapseEvent).
 
 use crate::model_types::OuterCriterionCertificate;
 use crate::row_sampling_measure::CoresetCertificate;

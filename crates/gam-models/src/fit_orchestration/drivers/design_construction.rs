@@ -3608,18 +3608,10 @@ fn fit_bounded_term_collection_with_design(
                 penalty_block_trace,
                 edf_rank_bound: Vec::new(),
                 edf_total,
-                // This lane publishes only the first-order correction, so its
-                // retained first-order pair is its primary pair.
                 smoothing_correction: smoothing_corrected
                     .as_ref()
                     .map(|(correction, _)| correction.clone()),
                 smoothing_correction_method: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
-                smoothing_correction_first_order: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method_first_order: smoothing_corrected
                     .as_ref()
                     .map(|(_, method)| *method),
                 smoothing_correction_absence,
@@ -3648,7 +3640,7 @@ fn fit_bounded_term_collection_with_design(
                     edf: edf_total,
                     lambdas: lambdas.clone(),
                 }],
-                training_sample_size: y.len(),
+                training_sample_size: gam_solve::model_types::weighted_row_count(weights),
                 training_response_fingerprint: Some(
                     gam_solve::model_types::training_response_fingerprint(&[y, weights]),
                 ),
@@ -3706,7 +3698,13 @@ fn enforce_term_constraint_feasibility(
     // 1e-6 is 2.6e-8 in geometric units. Auditing a completed fit against a
     // different number than the one it was accepted at is the inconsistency that
     // made well-conditioned clamped fits get rejected after they completed cleanly.
-    let tol = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+    let tol = fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .map_or(gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, |posterior| {
+            posterior.feasibility_tolerance()
+        });
     let smooth_start = design
         .design
         .ncols()
@@ -4058,7 +4056,6 @@ fn evaluate_joint_reml_outer_eval_at_theta(
         &design.design,
         &design.penalties,
         &design.nullspace_dims,
-        design.linear_constraints.clone(),
         theta,
         rho_dim,
         hyper_dirs,
@@ -4112,7 +4109,6 @@ fn evaluate_joint_reml_efs_at_theta(
         &design.design,
         &design.penalties,
         &design.nullspace_dims,
-        design.linear_constraints.clone(),
         theta,
         rho_dim,
         hyper_dirs,

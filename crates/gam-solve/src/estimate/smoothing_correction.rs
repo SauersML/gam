@@ -2,15 +2,10 @@ use super::*;
 
 /// Default inner P-IRLS tolerance floor.
 ///
-/// The inner Newton iteration certifies the coefficient mode against this
-/// (scale-aware) tolerance independently of the outer REML tolerance. Coupling
-/// the two collapses two unrelated convergence concepts: when a user dials the
-/// outer tolerance up to e.g. 1e-3 to make the smoothing-parameter search
-/// coarser, the inner solve becomes coarse too, returning betas whose
-/// stationarity residual is ~1e-3·scale rather than the floating-point noise
-/// floor. Outer derivatives then read those imprecise betas as if they were
-/// the true mode and accumulate error. Keeping the inner floor at 1e-6 lets
-/// the outer loop relax without contaminating the coefficient certificate.
+/// The inner Newton iteration certifies the coefficient mode against this (scale-aware)
+/// tolerance independently of the outer REML tolerance. The outer derivatives read the inner
+/// solution as the true mode, so an outer tolerance of 1e-3 must not leave betas with a
+/// stationarity residual of 1e-3·scale.
 pub(crate) const PIRLS_INNER_TOLERANCE_FLOOR: f64 = 1e-6;
 
 #[derive(Clone)]
@@ -29,13 +24,8 @@ impl RemlConfig {
         reml_tol: f64,
         firth_bias_reduction: bool,
     ) -> Self {
-        // Inner P-IRLS certifies the coefficient mode against
-        // `pirls_convergence_tolerance`; the outer REML iteration certifies
-        // the smoothing-parameter optimum against `reml_convergence_tolerance`.
-        // These are different concepts and must not be coupled. The inner
-        // tolerance is at most the outer tolerance (so a user who *tightens*
-        // the outer also tightens the inner), but never coarser than the
-        // floor — a coarse outer must not silently pollute the inner mode.
+        // The inner tolerance is at most the outer tolerance, so tightening the outer also
+        // tightens the inner, and never coarser than the floor.
         let pirls_tol = reml_tol.min(PIRLS_INNER_TOLERANCE_FLOOR);
         let link_kind = likelihood.spec.link.clone();
         Self {
@@ -89,57 +79,20 @@ pub(crate) fn smooth_floor_dp(dp: f64, scale: f64) -> (f64, f64, f64) {
     (floored, slope, decay / ((1.0 + decay) * (1.0 + decay) * tau))
 }
 
-/// Compute the smoothing parameter uncertainty correction matrix `V_corr = J * V_rho * J^T`.
+/// The smoothing-parameter uncertainty correction `V_corr = J V_ρ Jᵀ` (Wood et al. 2016), in
+/// the ORIGINAL coefficient basis. The corrected covariance is `V*_β = V_β + V_corr` with
 ///
-/// This implements the Wood et al. (2016) correction for smoothing parameter uncertainty.
-/// The corrected covariance for `beta` is: `V*_beta = V_beta + J * V_rho * J^T`.
-/// where:
-/// - `V_beta = H^{-1}` (conditional covariance treating `lambda` as fixed)
-/// - `J = d(beta)/d(rho)` (Jacobian wrt log-smoothing parameters)
-/// - `V_rho = (d^2 LAML / d rho^2)^{-1}` (outer covariance)
+/// * `V_β = H⁻¹`, the conditional covariance at fixed `λ`;
+/// * `J[:,k] = ∂β̂/∂ρ_k = −H⁻¹(A_k β̂)`, `A_k = exp(ρ_k) S_k`;
+/// * `V_ρ = (∂²V/∂ρ²)⁻¹` at the outer optimum.
 ///
-/// Returns the correction matrix in the ORIGINAL coefficient basis.
+/// With `ρ ~ N(ρ̂, V_ρ)`, `A(ρ) = H_ρ⁻¹` and `b(ρ) = β̂_ρ`, the exact mixture identity is
+/// `Var(β) = E[A(ρ)] + Var(b(ρ))`, and this keeps the first-order terms `E[A(ρ)] ≈ H⁻¹` and
+/// `Var(b(ρ)) ≈ J V_ρ Jᵀ`.
 ///
-/// Full correction reference.
-/// Let `rho ~ N(mu, Sigma)` with `mu = rho_hat`, `Sigma = V_rho`,
-/// and define:
-/// - `A(rho) = H_rho^{-1}`
-/// - `b(rho) = beta_hat_rho`
-///
-/// The exact Gaussian-mixture identity is:
-///   `Var(beta) = E[A(rho)] + Var(b(rho))`.
-///
-/// Around `mu`, this routine keeps the first-order terms:
-///
-///   `E[A(rho)]      ~= A(mu) = Hmu^{-1}`
-///   `Var(b(rho))    ~= J Sigma J^T`
-///   `Var(beta)      ~= Hmu^{-1} + J V_rho J^T`.
-///
-/// Equivalent first-order propagation around the outer optimum `rho*`:
-///
-///   `Var(beta_hat) ~= Var(beta_hat | rho_hat) + (d beta_hat / d rho) Var(rho_hat) (d beta_hat / d rho)^T`
-///                  `= V_beta + J V_rho J^T`.
-///
-/// Components:
-///   `J[:,k] = d(beta_hat)/d(rho_k) = -H^{-1}(A_k beta_hat),  A_k = exp(rho_k) S_k`
-///   `V_rho  = (d^2 V / d rho^2 at rho*)^{-1}`
-///
-/// Exact non-Gaussian V_ρ^{-1} requires the full Hessian with:
-///   - tr(H^{-1}H_{kℓ})
-///   - tr(H^{-1}H_k H^{-1}H_ℓ)
-///   - pseudo-det second derivatives in S
-///   - and H_{kℓ} terms containing fourth-likelihood derivatives.
-///
-/// This routine obtains V_ρ^{-1} from the analytic rho-space Hessian selected
-/// by `compute_lamlhessian_consistent`, then inverts its explicitly identified
-/// subspace without perturbing the matrix. If exact geometry is unavailable,
-/// the typed status records why; no substitute Hessian is used.
-///
-/// Notes on omitted higher-order terms:
-/// - The exact `E[A(rho)]` and `Var(b(rho))` can be written with the Gaussian
-///   smoothing/heat operator `exp(0.5 * Delta_Sigma)` (equivalently Wick/Isserlis
-///   contractions of high-order derivatives).
-/// - Those infinite-series corrections are not expanded in this routine.
+/// `V_ρ⁻¹` is the analytic ρ-Hessian selected by `compute_lamlhessian_consistent`, inverted on
+/// its explicitly identified subspace without perturbing the matrix. If exact geometry is
+/// unavailable, the typed status records why; no substitute Hessian is used.
 pub(crate) struct SmoothingCorrectionComputation {
     /// The correction's square-root factor `B` in the original coefficient
     /// frame, `C = J·V_ρ·Jᵀ = B·Bᵀ` ([`smoothing_correction_factor`]). A route
@@ -183,16 +136,11 @@ pub(crate) enum SmoothingCorrectionUnavailable {
     OuterHessian {
         error: String,
     },
-    /// The criterion DECLARES it has no outer rho-Hessian, so there is no
-    /// second-order refinement of the covariance to compute and none is
-    /// missing.
-    ///
-    /// This is not a failure and is the one variant a caller must not refuse
-    /// on: the fit is converged and its point estimate and uncorrected
-    /// covariance are exactly what mgcv publishes with `unconditional = FALSE`
-    /// and what scam publishes for the same shape-constrained models. A term
-    /// priced on a profiled posterior is the case that raises it (gam#3234,
-    /// gam#1561).
+    /// The criterion DECLARES it has no outer rho-Hessian, so there is no second-order
+    /// refinement of the covariance to compute and none is missing. The one variant a caller
+    /// must not refuse on: a term priced on a profiled posterior raises it, and the fit
+    /// publishes its uncorrected covariance, as mgcv does with `unconditional = FALSE`
+    /// (gam#3234, gam#1561).
     OuterHessianDeclaredAbsent,
     OuterHessianInverse { error: String },
     PenaltyDimension {
@@ -206,25 +154,11 @@ pub(crate) enum SmoothingCorrectionUnavailable {
 
 /// Whether an unavailable smoothing correction REFUSES the fit.
 ///
-/// Exactly one reason does not, and it is the only one that is not a failure:
-/// [`SmoothingCorrectionUnavailable::OuterHessianDeclaredAbsent`], the
-/// criterion declaring it has no outer rho-Hessian. That is a property of the
-/// model -- there is no second-order refinement of the covariance to compute,
-/// so none is missing -- and the fit publishes its point estimate and its
-/// uncorrected covariance, which is what mgcv gives with
-/// `unconditional = FALSE` and what scam gives for the same shape-constrained
-/// models (gam#3234, gam#1561).
-///
-/// Every other reason is a failure to produce a matrix that DOES exist,
-/// including every Firth case: each Firth link carries its analytic outer
-/// rho-Hessian (#3203), so an unavailable correction there is a real defect and
-/// the fit refuses. Railed coordinates are not a reason either: the correction
+/// Only [`SmoothingCorrectionUnavailable::OuterHessianDeclaredAbsent`] does not: it is a
+/// property of the model, not a failure (gam#3234, gam#1561). Every other reason is a failure
+/// to produce a matrix that DOES exist, the Firth cases included, since each Firth link carries
+/// its analytic outer rho-Hessian (#3203). Railed coordinates are not a reason: the correction
 /// excludes them exactly as the certificate did.
-///
-/// The rule lives here, named once, rather than as a pattern in the consumer,
-/// so a new variant has to be classified deliberately and
-/// `unavailable_correction_refusal_covers_every_failure_1561` fails if it is
-/// not.
 pub(crate) fn unavailable_correction_refuses_fit(
     reason: &SmoothingCorrectionUnavailable,
 ) -> bool {
@@ -255,15 +189,8 @@ pub struct InvertedRhoHessian {
     /// (see [`EigenClassification::Railed`]). Zero whenever no rail is passed.
     pub railed: usize,
     pub used_structural_pseudoinverse: bool,
-    /// The MEASURED curvature resolution the classification above was taken
-    /// at: `‖δH‖₂` under Weyl, as the largest of this site's measured
-    /// components (#2690, #2748).
-    ///
-    /// It was called `eigenvalue_backward_error_bound` while the eigensolver's
-    /// residual was the only component there. It is not that any more — a
-    /// caller-supplied assembly measurement can exceed it by eleven orders —
-    /// and a field named for one component while carrying the maximum over
-    /// several is a claim the code does not enforce.
+    /// The MEASURED curvature resolution the classification above was taken at: `‖δH‖₂` under
+    /// Weyl, as the largest of this site's measured components (#2690, #2748).
     pub curvature_resolution: f64,
     pub eigenvalues: Array1<f64>,
     pub eigenvectors: Array2<f64>,
@@ -274,50 +201,38 @@ pub struct InvertedRhoHessian {
 pub enum EigenClassification {
     Active,
     StructuralZero,
-    /// Curvature indistinguishable from zero at the accuracy the OUTER LOOP
-    /// itself demonstrated when it accepted this ρ̂ (#2428).
+    /// Curvature indistinguishable from zero at the accuracy the OUTER LOOP itself demonstrated
+    /// when it accepted this ρ̂ (#2428).
     ///
-    /// Not a structural zero of the penalty map: it is created dynamically by
-    /// a smoothing parameter running to its saturation limit, where the term
-    /// is numerically pinned to its own null space and the REML profile goes
-    /// flat in that coordinate. The count is therefore NOT knowable a priori
-    /// and is excluded from the structural-nullity identity below.
+    /// Not a structural zero of the penalty map: a smoothing parameter at its saturation limit
+    /// pins the term to its own null space, and the REML profile goes flat in that coordinate.
+    /// The count is not knowable a priori and is excluded from the structural-nullity identity
+    /// below.
     BelowGradientFloor,
-    /// Curvature indistinguishable from zero at the MEASURED accuracy of the
-    /// Hessian itself, `‖δH‖₂` under Weyl (#2748).
+    /// Curvature indistinguishable from zero at the MEASURED accuracy of the Hessian itself,
+    /// `‖δH‖₂` under Weyl (#2748).
     ///
-    /// Distinct from both siblings, and the distinction is the whole point of
-    /// having three names. `StructuralZero` is excused by STRUCTURE — the
-    /// penalty map certifies the criterion is exactly flat there, and no
-    /// measurement can change that. `BelowGradientFloor` is excused by the
-    /// chain rule — the ρ-curvature there is `Σ_k g_k v_k²` and carries no
-    /// second-order content. This one is excused by RESOLUTION: the curvature
-    /// may be perfectly real, but the matrix that reports it is not known
-    /// accurately enough for its magnitude — or its sign — to be a
-    /// measurement. Merging it into `StructuralZero`, as this site did while
-    /// `zero_bound` was only ever an eigensolver backward error, made the name
-    /// assert a certificate from the penalty map that the penalty map had not
-    /// issued.
+    /// `StructuralZero` is excused by STRUCTURE: the penalty map certifies that the criterion
+    /// is exactly flat there. `BelowGradientFloor` is excused by the chain rule: the
+    /// ρ-curvature there is `Σ_k g_k v_k²`. This one is excused by RESOLUTION: the curvature
+    /// may be real, but the matrix that reports it is not accurate enough for its magnitude, or
+    /// its sign, to be a measurement.
     UnresolvableCurvature,
-    /// A coordinate axis `e_k` the outer certificate RAILED: `ρ̂_k` sits on a
-    /// box face, so it is a boundary estimate, not an interior mode. The
-    /// certificate judged definiteness off these coordinates, and this site
-    /// does the same.
+    /// A coordinate axis `e_k` the outer certificate RAILED: `ρ̂_k` sits on a box face, so it
+    /// is a boundary estimate, not an interior mode, and neither the certificate nor this site
+    /// judges definiteness on it.
     ///
-    /// It carries zero variance, and that is exact rather than a convenience.
-    /// A rail face is where the term's effective degrees of freedom sit at their
-    /// `λ → ∞` or `λ → 0` limit to within the gradient's resolution, so
-    /// `∂β̂/∂ρ_k = −H⁻¹ λ_k S_k β̂` vanishes there: `J e_k = 0`, and no value of
-    /// `V_ρ` along `e_k` changes `J V_ρ Jᵀ`. The curvature `H_kk` is reported,
-    /// never judged: it is the Hessian of a criterion that is flat toward the
-    /// limit, and its sign at roundoff scale is not a statement about the fit.
+    /// It carries exactly zero variance. On a rail face the term's effective degrees of freedom
+    /// sit at their `λ → ∞` or `λ → 0` limit to within the gradient's resolution, so
+    /// `∂β̂/∂ρ_k = −H⁻¹ λ_k S_k β̂` vanishes: `J e_k = 0`, and no value of `V_ρ` along `e_k`
+    /// changes `J V_ρ Jᵀ`. The curvature `H_kk` is reported, never judged.
     Railed,
 }
 
 /// The rectangular square-root factor of `Q J Vρ Jᵀ Qᵀ`.
 ///
-/// `invert_identified_rho_hessian` has already classified every retained
-/// eigendirection as strictly positive and resolved. Therefore
+/// `invert_identified_rho_hessian` has already classified every retained eigendirection as
+/// strictly positive and resolved. Therefore
 ///
 /// ```text
 /// Vρ = U_active diag(1 / σ_active) U_activeᵀ
@@ -325,18 +240,12 @@ pub enum EigenClassification {
 /// B = Q J U_active diag(1 / sqrt(σ_active)).
 /// ```
 ///
-/// Forming the covariance as the Gram matrix `B Bᵀ` preserves its defining
-/// positive-semidefinite structure in floating-point arithmetic. In
-/// particular, each diagonal is accumulated as a sum of squares. The previous
-/// `(J Vρ) Jᵀ` followed by `Q (…) Qᵀ` route accumulated signed cancellation in
-/// two generic matrix products. When a true correction diagonal was zero or
-/// much smaller than the matrix's signed off-diagonal scale, that route could
-/// emit a negative diagonal of order ε; a small conditional covariance need
-/// not dominate that error when the corrected covariance is assembled
-/// ([`smoothing_correction_gram`]).
+/// The Gram matrix `B Bᵀ` is positive semidefinite in floating-point arithmetic too: each
+/// diagonal is a sum of squares, where the products `(J Vρ) Jᵀ` and `Q (…) Qᵀ` could cancel to
+/// a negative one ([`smoothing_correction_gram`]).
 ///
-/// `B` is `p × r`, `r` the number of active directions, so a route that cannot
-/// hold a `p × p` matrix carries the correction as `B` itself (#3283).
+/// `B` is `p × r`, `r` the number of active directions, so a route that cannot hold a `p × p`
+/// matrix carries the correction as `B` itself (#3283).
 fn smoothing_correction_factor(
     jacobian_trans: &Array2<f64>,
     qs: &Array2<f64>,
@@ -389,27 +298,20 @@ pub(crate) fn smoothing_correction_gram(factor: &Array2<f64>) -> Array2<f64> {
     correction
 }
 
-/// The eigensolver's own backward error, expressed as a **curvature
-/// resolution** under Weyl's law (#2690).
+/// The eigensolver's own backward error, expressed as a **curvature resolution** under Weyl's
+/// law (#2690).
 ///
-/// `matrix` here is an ANALYTICALLY formed symmetric matrix, so the applicable
-/// law is [`gam_linalg::curvature_resolution::CurvatureLaw::AnalyticWeyl`]:
-/// there is no step and no `1/h²` amplification, and the resolution of an
-/// eigenvalue is `‖δH‖₂`, the perturbation the returned eigenpairs are exact
-/// for. The finite-difference law `(2/√3)·√(ε_f·M₄)` — the other half of #2690
-/// — governs a curvature differenced from criterion VALUES and must never be
-/// applied here; routing this through the shared constructor is what records
-/// that choice at every comparison site.
+/// `matrix` is an ANALYTICALLY formed symmetric matrix, so the applicable law is
+/// [`gam_linalg::curvature_resolution::CurvatureLaw::AnalyticWeyl`]: the resolution of an
+/// eigenvalue is `‖δH‖₂`, the perturbation the returned eigenpairs are exact for. The
+/// finite-difference law `(2/√3)·√(ε_f·M₄)` governs a curvature differenced from criterion
+/// VALUES and does not apply.
 ///
-/// The measured quantity is `max_i ‖H v_i − σ_i v_i‖₂`, a certified `‖δH‖₂` for
-/// the eigenpairs as returned — exactly Weyl's perturbation, computed rather
-/// than assumed — with each pair's residual certified against its own
-/// evaluation error by [`eigenpair_residual_bounds`].
+/// The measured quantity is `max_i ‖H v_i − σ_i v_i‖₂`, with each pair's residual certified
+/// against its own evaluation error by [`eigenpair_residual_bounds`].
 ///
-/// ⚠ This bounds *"given this matrix, how wrong is σ?"*. It says nothing about
-/// *"how wrong is this matrix?"* — the assembly error of `H` itself, which is
-/// the `‖δH‖₂` a criterion-level resolution question needs and which is nine
-/// orders larger on the fixtures #2690 measured. Do not read one for the other.
+/// This bounds how wrong `σ` is for the given matrix. It says nothing about the assembly error
+/// of `H` itself, which can be many orders larger.
 pub(crate) fn eigenpair_backward_error_bound(
     matrix: &Array2<f64>,
     eigenvalues: &Array1<f64>,
@@ -514,95 +416,59 @@ fn structural_pseudo_inverse_band(
     ))
 }
 
-/// Invert the ρ-Hessian on the subspace where its curvature is actually
-/// resolvable, judged by the SAME standard the outer certificate used to accept
-/// this ρ̂ (#2428).
+/// Invert the ρ-Hessian on the subspace where its curvature is resolvable, judged by the
+/// standard the outer certificate used to accept this ρ̂ (#2428).
 ///
-/// `outer_gradient` is the outer loop's residual gradient at the certified
-/// point, per ρ coordinate; pass an empty array when it is unavailable. The
-/// outer certificate admits a point as a minimum by testing that
-/// `H + diag(|g|)` is PSD off the railed coordinates
-/// (`certificate_hessian_is_psd_off_railed_above_gradient_floor`): a curvature
-/// smaller than the residual gradient in that coordinate is below the noise
-/// floor of the very machinery that produced both numbers, so it cannot be
-/// called negative. Along eigenvector `v` that test is exactly
-/// `σ + Σ_k |g_k| v_k² ≥ 0`, so the per-direction floor is `Σ_k |g_k| v_k²`,
-/// evaluated here on the eigenvectors we already have.
+/// `outer_gradient` is the outer loop's residual gradient at the certified point, per ρ
+/// coordinate; pass an empty array when it is unavailable. The outer certificate admits a point
+/// as a minimum by testing that `H + diag(|g|)` is PSD off the railed coordinates
+/// (`certificate_hessian_is_psd_off_railed_above_gradient_floor`). Along an eigenvector `v` of
+/// `H` that reads `σ + Σ_k |g_k| v_k² ≥ 0`, so the per-direction floor is `Σ_k |g_k| v_k²`. A
+/// weaker standard here would let the two reach opposite verdicts on one matrix at one point.
 ///
-/// Applying any WEAKER standard here than the certificate applied there lets the
-/// two subsystems reach opposite verdicts on one matrix at one converged point —
-/// which is exactly #2428: the outer loop certified the fit, and this inversion
-/// then destroyed it over an eigenvalue 19x below the residual gradient.
+/// Directions under that floor are dropped from the inverse rather than regularized. They arise
+/// when a smoothing parameter saturates, and there `∂β̂/∂ρ → 0`, so the direction contributes
+/// nothing to `J·V_ρ·Jᵀ`.
 ///
-/// Directions under that floor are dropped from the inverse rather than
-/// regularized. That is the correct limit, not a convenience: they arise when a
-/// smoothing parameter saturates, and there `∂β̂/∂ρ → 0`, so the direction
-/// contributes nothing to `J·V_ρ·Jᵀ` however large `1/σ` would have been.
-///
-/// # ⚠ The floor is an EXACT IDENTITY on these directions, not a noise floor (#2676)
+/// # The floor is an exact identity on these directions (#2676)
 ///
 /// `ρ = log λ` is a nonlinear reparameterisation, so for any smooth criterion
 ///
 /// ```text
-///     H_ρ = diag(λ)·H_λ·diag(λ) + diag(g_ρ)
+/// H_ρ = diag(λ)·H_λ·diag(λ) + diag(g_ρ)
 /// ```
 ///
-/// holds exactly. The second term is pure chain rule. So for any direction `t`
-/// on which the λ-space curvature vanishes — a saturated rail (`∂β̂/∂ρ → 0`,
-/// which is the case this floor was written for) or a penalty-map structural
-/// null (`S_i ∝ S_j` ⟹ `H_λ·diag(λ)t = 0`) — the ρ-curvature is
+/// holds exactly. For any direction `t` on which the λ-space curvature vanishes, a saturated
+/// rail or a structural null of the penalty map (`S_i ∝ S_j` ⟹ `H_λ·diag(λ)t = 0`), the
+/// ρ-curvature is
 ///
 /// ```text
-///     t'H_ρ t = Σ_k g_k t_k²        EXACTLY
+/// t'H_ρ t = Σ_k g_k t_k²        EXACTLY
 /// ```
 ///
-/// and `Σ_k |g_k| t_k²` is `direction_floor` verbatim. Such a direction
-/// therefore does not sit *near* the boundary of the tests below; it sits **on
-/// it, by identity**, and which side it lands on is decided by the disagreement
-/// between the gradient evaluation and the Hessian evaluation. This is measured:
-/// `geo_disease_eas_matern` refuses at `|σ|/floor = 1.005540`, i.e. the identity
-/// holding to 0.55%, and the sign of that 0.55% residual is the whole verdict.
+/// and `Σ_k |g_k| t_k²` is `direction_floor`. Such a direction sits ON the boundary of the
+/// tests below, and which side it lands on is decided by the disagreement between the
+/// gradient's and the Hessian's evaluation. Therefore `invariance`, the penalty map's certified
+/// null subspace lifted to ρ by `diag(λ)⁻¹` ([`crate::penalty_invariance`]), is DEFLATED before
+/// any of the tests run: those directions are accounted as structural zeros, and only the
+/// orthogonal complement is judged. `None` deflates nothing.
 ///
-/// Every branch would have its boundary there:
+/// # Relation to the certificate
 ///
-/// * `σ < −floor` fires when the residual is negative and `g < 0`;
-/// * `σ > floor` (⟹ `Active`) fires when the residual is positive and `g > 0`,
-///   which drops `identified_null` and then trips the nullity check instead —
-///   the `geo_disease_matern` refusal.
-///
-/// **The repair was not to widen `floor`.** The quantity is not under-resolved;
-/// it was being compared against itself. `invariance` is the penalty map's
-/// certified null subspace, lifted to ρ by `diag(λ)⁻¹`
-/// ([`crate::penalty_invariance`]), and it is DEFLATED before any of the tests
-/// below run: those directions are accounted as the structural zeros the
-/// penalty map says they are, and only the orthogonal complement is judged, by
-/// the existing rule, unchanged. Passing `None` reproduces the pre-#2676
-/// behaviour bit for bit, which is what every model without a redundant penalty
-/// map gets.
-///
-/// # ⚠ This is NOT literally the same standard the certificate applied
-///
-/// The doc above says this mirrors `run.rs`'s certificate. One difference
-/// remains, recorded so nobody re-derives the equivalence:
-///
-/// * `σ_i + Σ_k|g_k|v_k² ≥ 0` on `H`'s own eigenvectors is the Rayleigh
-///   quotient of `H + diag(|g|)` at particular vectors — it is IMPLIED by that
-///   matrix being PSD, not equivalent to it. So with an empty exclusion set,
-///   and given the SAME `H` and `g`, this test cannot fail in exact arithmetic
-///   on a point the certificate passed. When it does, what disagreed is the two
-///   subsystems' evaluations, not the fit.
+/// `σ_i + Σ_k|g_k|v_k² ≥ 0` on `H`'s own eigenvectors is the Rayleigh quotient of
+/// `H + diag(|g|)` at particular vectors: it is IMPLIED by that matrix being PSD, not
+/// equivalent to it. Given the SAME `H` and `g` and no exclusion, this test cannot fail in
+/// exact arithmetic on a point the certificate passed.
 ///
 /// Both sites deflate the same invariance through
-/// `crate::penalty_invariance::judged_subspace_basis` (#2676). This entry point
-/// excludes no coordinate; [`invert_identified_rho_hessian_off_railed`] takes
-/// the certificate's railed set and excludes it through that same call, which
-/// is what the fitted-model correction does.
+/// `crate::penalty_invariance::judged_subspace_basis` (#2676). This entry point excludes no
+/// coordinate; [`invert_identified_rho_hessian_off_railed`] takes the certificate's railed set
+/// and excludes it through that same call.
 ///
-/// The ρ-Hessian must be exactly symmetric (`RHO_HESSIAN_ASSEMBLY`): its two
-/// triangles are separate accumulations of the same mixed partial, so their
-/// difference is assembly error rather than rounding, and the caller
-/// symmetrizes and forwards that measured defect through
-/// `caller_measured_hessian_error` instead of having it judged here as noise.
+/// The ρ-Hessian must be exactly symmetric (`RHO_HESSIAN_ASSEMBLY`): its two triangles are
+/// separate accumulations of the same mixed partial, so their difference is assembly error, and
+/// the caller symmetrizes and forwards that measured defect through
+/// `caller_measured_hessian_error`.
 pub fn invert_identified_rho_hessian(
     hessian_rho: &Array2<f64>,
     expected_structural_nullity: usize,
@@ -626,21 +492,13 @@ pub fn invert_identified_rho_hessian(
 pub const RHO_HESSIAN_ASSEMBLY: gam_linalg::roundoff::SymmetricAssembly =
     gam_linalg::roundoff::SymmetricAssembly::Mirrored;
 
-/// [`invert_identified_rho_hessian`] judged off the coordinates the outer
-/// certificate railed, the face the certificate itself judged on.
+/// [`invert_identified_rho_hessian`] judged off the coordinates the outer certificate railed,
+/// the face the certificate itself judged on: `judged_subspace_basis(n, railed, invariance)`.
 ///
-/// The certificate accepts ρ̂ by testing `H + diag(|g|)` for PSD on
-/// `judged_subspace_basis(n, railed, invariance)`: a railed `ρ̂_k` is a
-/// boundary estimate and its axis is not part of the curvature verdict. Judging
-/// the full matrix here instead re-decides those axes on a curvature the
-/// certificate never looked at, and a roundoff-negative `H_kk` on a coordinate
-/// saturated at `λ → ∞` then refused the correction for EVERY direction — the
-/// fit shipped with no smoothing correction at all although only the railed
-/// axes were in question. Each railed axis is accounted as
-/// [`EigenClassification::Railed`] with zero variance, which is exact because
-/// `J e_k = 0` on a rail face; every other direction is judged by the rule
-/// below, unchanged. An empty `railed` is [`invert_identified_rho_hessian`]
-/// bit for bit.
+/// A railed `ρ̂_k` is a boundary estimate, and a roundoff-negative `H_kk` on a coordinate
+/// saturated at `λ → ∞` must not refuse the correction for every other direction. Each railed
+/// axis is accounted as [`EigenClassification::Railed`] with zero variance, which is exact
+/// because `J e_k = 0` on a rail face; every other direction is judged by the rule below.
 pub fn invert_identified_rho_hessian_off_railed(
     hessian_rho: &Array2<f64>,
     expected_structural_nullity: usize,
@@ -671,12 +529,11 @@ pub fn invert_identified_rho_hessian_off_railed(
     )
     .map_err(|error| error.to_string())?;
 
-    // #2676: the criterion is EXACTLY constant along `diag(lambda)^{-1} null(G)`,
-    // so the curvature there is `sum_k g_k t_k^2` — the chain-rule term, not a
-    // measurement. Judge its orthogonal complement and account those directions
-    // as the structural zeros the penalty map certifies. With no invariance
-    // (`deflation = None`) every line below runs on `hessian_rho` itself, so a
-    // model without a redundant penalty map does not move by an ulp.
+    // #2676: the criterion is EXACTLY constant along `diag(lambda)^{-1} null(G)`, so the
+    // curvature there is `sum_k g_k t_k^2`, the chain-rule term, not a measurement. Judge its
+    // orthogonal complement and account those directions as the structural zeros the penalty
+    // map certifies. With no invariance (`deflation = None`) every line below runs on
+    // `hessian_rho` itself.
     let railed: Vec<usize> = railed
         .iter()
         .copied()
@@ -719,20 +576,16 @@ pub fn invert_identified_rho_hessian_off_railed(
             .map_err(|error| format!("rho-Hessian eigendecomposition failed: {error}"))?
     };
 
-    // Every direction, in ρ coordinates and in one order: the deflated
-    // invariance first (its Rayleigh quotient reported as measured, never
-    // judged), then the railed axes (likewise reported, never judged), then
-    // the judged complement.
+    // Every direction, in ρ coordinates and in one order: the deflated invariance first (its
+    // Rayleigh quotient reported, never judged), then the railed axes (likewise), then the
+    // judged complement.
     //
-    // The deflated block is read back OUT of the judged basis rather than taken
-    // from `deflation`'s own columns. Those are not the same set in general:
-    // `judged_subspace_basis` can shrink the deflation (the railed-face
-    // restriction, the dependence drop), and reporting the input's columns here
-    // would name a subspace the verdict was not taken on. With rails it is the
-    // complement of the judged basis AND the railed axes — the judged basis is
-    // zero on every railed row, so the two stack to an orthonormal set — so
-    // the invariance residual below is measured on invariance directions only:
-    // its identity `T'H_ρT = T'diag(g_ρ)T` does not hold on a railed axis.
+    // The deflated block is read back OUT of the judged basis rather than taken from
+    // `deflation`'s own columns, because `judged_subspace_basis` can shrink the deflation (the
+    // railed-face restriction, the dependence drop). With rails it is the complement of the
+    // judged basis AND the railed axes, which stack to an orthonormal set, so the invariance
+    // residual below is measured on invariance directions only: its identity
+    // `T'H_ρT = T'diag(g_ρ)T` does not hold on a railed axis.
     let railed_axes = {
         let mut axes = Array2::<f64>::zeros((n, railed_dimension));
         for (column, &index) in railed.iter().enumerate() {
@@ -756,28 +609,17 @@ pub fn invert_identified_rho_hessian_off_railed(
     }
     let unjudged_dimension = deflated_dimension + railed_dimension;
 
-    // `hessian_rho` is an ANALYTIC Hessian, so the applicable curvature law is
-    // Weyl's `‖δH‖₂` (#2690), not the finite-difference `(2/√3)·√(ε_f·M₄)`.
-    // The distinction is load-bearing: the two are orders apart on this
-    // criterion, and `ε_f` — the value-level evaluation error the FD law needs
-    // — bounds the error of a separately-coded second derivative not at all.
+    // `hessian_rho` is an ANALYTIC Hessian, so the applicable curvature law is Weyl's `‖δH‖₂`
+    // (#2690). It is MEASURED, and this site has two measurements that answer different
+    // questions (#2748):
     //
-    // ‖δH‖₂ is MEASURED, per site, and this site has two measurements of it
-    // that answer different questions (#2748):
+    // * the eigensolver's residual: how wrong is σ, given this matrix;
+    // * the penalty map's invariance residual: how wrong is this matrix. On the certified
+    //   invariance `T` the identity `T'H_ρT = T'diag(g_ρ)T` holds EXACTLY, so its residual is
+    //   error and only error, on this (H_ρ, g_ρ) pair and in the currency the tests below
+    //   spend.
     //
-    // * the eigensolver's residual — *"given this matrix, how wrong is σ?"*.
-    //   It is a statement about the decomposition and says nothing about the
-    //   assembly;
-    // * the penalty map's invariance residual — *"how wrong is this matrix?"*.
-    //   On the certified invariance `T` the identity
-    //   `T'H_ρT = T'diag(g_ρ)T` holds EXACTLY, so its residual is error and
-    //   only error, measured in situ on this ρ, on this (H_ρ, g_ρ) pair, and
-    //   in exactly the currency the tests below spend (a Hessian eigenvalue
-    //   against a gradient-built floor).
-    //
-    // Measured on `geo_disease_eas_matern_k6`: `8.342e-19` and `9.872e-8`.
-    // Refusing a `-2.010e-8` curvature on the first is refusing on the
-    // eigensolver while the assembly is demonstrably eleven orders worse.
+    // The second can exceed the first by eleven orders of magnitude.
     let assembly_inconsistency = removed.as_ref().and_then(|directions| {
         crate::penalty_invariance::invariance_residual_2norm(
             hessian_rho,
@@ -871,25 +713,15 @@ pub fn invert_identified_rho_hessian_off_railed(
         if term > zero_bound { term } else { zero_bound }
     };
 
-    // Refusal bar: the SUM, not the max, and this is what makes this site agree
-    // with the outer certificate instead of applying a strictly stronger
-    // standard than it (#2748).
-    //
-    // The certificate accepts rho-hat by testing that `H + diag(|g|)` is PSD to
-    // its own curvature resolution `r`, i.e. `λ_min(H + diag|g|) ≥ −r`. Along
-    // an eigenvector of `H` that reads
+    // Refusal bar: the SUM, not the max (#2748). The certificate accepts rho-hat by testing
+    // that `H + diag(|g|)` is PSD to its own curvature resolution `r`, i.e.
+    // `λ_min(H + diag|g|) ≥ −r`. Along an eigenvector of `H` that reads
     //
     //     σ  ≥  −( Σ_k |g_k| v_k²  +  r )
     //
-    // — the two are ADDED, because they are different mechanisms: the chain
-    // rule contributes exactly `Σ_k g_k v_k²` (bounded in magnitude by the
-    // first term) and the assembly error contributes up to `‖δH‖₂`. Taking
-    // their maximum was not derived from anything, and it made this gate refuse
-    // points the certificate accepts — precisely the #2428 defect this site
-    // exists to have fixed. Measured on `papuan_oce_matern_k12`:
-    // `σ = −4.746e-7` against `Σ|g_k|v_k² = 4.407e-7` and a measured
-    // `‖δH‖₂ = 1.013e-7`; the max refuses it and the sum, which is what the
-    // certificate itself applied, does not.
+    // The two are ADDED because they are different mechanisms: the chain rule contributes
+    // exactly `Σ_k g_k v_k²` and the assembly error up to `‖δH‖₂`. Their maximum would refuse
+    // points the certificate accepts.
     let refusal_bar = |i: usize| -> f64 { chain_rule_term(i) + zero_bound };
 
     for i in unjudged_dimension..n {
@@ -950,13 +782,8 @@ pub fn invert_identified_rho_hessian_off_railed(
         } else if sigma > floor {
             EigenClassification::Active
         } else if sigma.abs() <= zero_bound {
-            // Under the MEASURED resolution of this matrix. That used to be the
-            // eigensolver's backward error and nothing else, which is why this
-            // branch could be called a structural zero without anyone
-            // noticing: at `1e-16` the two are the same population. Now that
-            // `zero_bound` can carry a measured assembly error (#2748) they are
-            // not, and a direction excused by resolution must not be reported
-            // as one the penalty map certified.
+            // Under the MEASURED resolution of this matrix, which can carry an assembly error
+            // (#2748). A direction excused by resolution is not one the penalty map certified.
             EigenClassification::UnresolvableCurvature
         } else {
             EigenClassification::BelowGradientFloor
@@ -988,21 +815,12 @@ pub fn invert_identified_rho_hessian_off_railed(
             EigenClassification::Railed => railed_count += 1,
         }
     }
-    // The penalty map certifies HOW MANY directions must be null; it cannot say
-    // which eigenpair each one lands on, and once a rail saturates, a structural
-    // zero and a saturation null are indistinguishable by magnitude (both sit
-    // under the assembly noise, which is far above eigensolver backward error).
-    // So the identity to enforce is that the Hessian exhibits AT LEAST the
-    // certified number of null directions — finding fewer contradicts the
-    // penalty map and is a real defect. Finding more is a saturated rail, which
-    // is a property of this ρ̂, not of the penalty map, and is expected.
-    // Every non-active direction is a candidate for the penalty map's certified
-    // null: the map says HOW MANY must be null, never which eigenpair each
-    // lands on, and a direction can fail to be active for any of the three
-    // reasons above. Excluding the resolution-excused ones would make the
-    // identity refuse a fit for having MORE evidence about its own Hessian,
-    // which is backwards. A railed axis is non-active for the same reason: it
-    // carries no variance, and a certified null can land on it.
+    // The penalty map certifies HOW MANY directions must be null; it cannot say which eigenpair
+    // each one lands on, and once a rail saturates, a structural zero and a saturation null are
+    // indistinguishable by magnitude. So the identity to enforce is that the Hessian exhibits
+    // AT LEAST the certified number of null directions: fewer contradicts the penalty map, more
+    // is a saturated rail, a property of this ρ̂. Every non-active direction, whatever excused
+    // it, is a candidate for the certified null, a railed axis included.
     let identified_null =
         structural_zero + below_gradient_floor + unresolvable_curvature + railed_count;
     if identified_null < expected_structural_nullity {
@@ -1011,11 +829,8 @@ pub fn invert_identified_rho_hessian_off_railed(
         ));
     }
 
-    // Every direction resolvable: return the Cholesky-certified inverse, which
-    // is what this function has always returned for a strictly positive
-    // definite ρ-Hessian. Keeping that path verbatim means no fit that succeeds
-    // today moves by a single ulp — the eigen route below engages only where the
-    // old code aborted.
+    // Every direction is resolvable: the Cholesky-certified inverse of a strictly positive
+    // definite ρ-Hessian.
     if active_rank == n {
         let certified = gam_linalg::utils::certified_spd_inverse(
             hessian_rho,
@@ -1055,14 +870,11 @@ pub fn invert_identified_rho_hessian_off_railed(
             classifications,
         });
     }
-    // Certify `H V = P` in the coordinates the spectrum was actually taken in.
-    // Without a deflation those are the ρ coordinates themselves, verbatim.
-    // With one they are the judged complement, and they have to be: the lifted
-    // eigenvectors satisfy `(Z'HZ)u = σu`, so `H(Zu)` retains an invariance-
-    // block component of size `‖Q'HZ‖ = ‖Q' diag(g) Z‖` — the same chain-rule
-    // term again, since `Q'·diag(λ)H_λ = (diag(λ)Q)'H_λ = 0` on the certified
-    // null. Certifying the ρ-space product would therefore be re-testing the
-    // gradient, at the one site whose whole purpose is to stop doing that.
+    // Certify `H V = P` in the coordinates the spectrum was taken in: the ρ coordinates without
+    // a deflation, the judged complement with one. The lifted eigenvectors satisfy
+    // `(Z'HZ)u = σu`, so `H(Zu)` retains an invariance-block component of size
+    // `‖Q'HZ‖ = ‖Q' diag(g) Z‖`, the chain-rule term again, since `Q'·diag(λ)H_λ = 0` on the
+    // certified null. Certifying the ρ-space product would re-test the gradient.
     let matrix_max_abs = gam_linalg::utils::validate_finite_symmetric_matrix(
         work,
         // Either the caller's mirrored ρ-Hessian or its judged-subspace
@@ -1113,17 +925,10 @@ pub fn invert_identified_rho_hessian_off_railed(
     })
 }
 
-/// Relative-defect ceiling under which a pair is reported as a NEAR degeneracy
-/// in `[INDEF-HESS]` diagnostics — the `near_degenerate_not_an_invariance`
-/// line (#2676).
-///
-/// Purely a reporting bound: no verdict is taken on it, and the line it gates
-/// exists to say that the penalty map certifies NOTHING for this pair. The
-/// EXACT case is decided separately, at the residual norm's own arithmetic
-/// floor `sqrt(block_dim^2) * EPSILON`, which is derived rather than chosen.
-///
-/// This replaces a `cos > 0.999` bar, which is `delta > 4.5e-2` — a pair four
-/// per cent apart triggering a line that said "structural_redundancy_detected".
+/// Relative-defect ceiling under which a pair is reported as a NEAR degeneracy in
+/// `[INDEF-HESS]` diagnostics, the `near_degenerate_not_an_invariance` line (#2676). Purely a
+/// reporting bound: no verdict is taken on it. The EXACT case is decided at the residual norm's
+/// own arithmetic floor `sqrt(block_dim^2) * EPSILON`.
 const INDEF_HESS_NEAR_DEGENERACY_DEFECT: f64 = 1e-1;
 
 /// How much of the dominant-negative eigenvector must lie on a pair's
@@ -1142,66 +947,27 @@ const INDEF_HESS_PAIR_DUMP_GRID_MAX_K: usize = 16;
 /// `n_pen > INDEF_HESS_PAIR_DUMP_GRID_MAX_K`.
 const INDEF_HESS_PAIR_DUMP_TOP_N: usize = 3;
 
-/// Diagnostic emitted whenever the post-fit rho-Hessian has at least one
-/// non-identified direction (active_rank < n). Reports the eigendecomposition,
-/// the dominant-negative eigenvector, per-eigenpair classification, and the
-/// pairwise proportionality DEFECT
-/// `delta_ij = min_c ||S_j - c S_i||_F / ||S_i||_F`.
+/// Diagnostic emitted whenever the post-fit rho-Hessian has at least one non-identified
+/// direction (active_rank < n). Reports the eigendecomposition, the dominant-negative
+/// eigenvector, per-eigenpair classification, and the pairwise proportionality DEFECT
+/// `delta_ij = min_c ||S_j - c S_i||_F / ||S_i||_F`. The cosine would hide it:
+/// `1 - cos = delta^2 / 2` loses every digit of a defect under `sqrt(EPSILON)` (#2676).
 ///
-/// # Why the defect and not the cosine (#2676)
+/// * `structural_redundancy_detected`: `delta` at the residual norm's own arithmetic floor
+///   `sqrt(block_dim^2) * EPSILON`. The criterion IS exactly constant along the pair's
+///   antisymmetric direction and the certificate deflates it.
+/// * `near_degenerate_not_an_invariance`: `delta` measurably above that floor. The criterion
+///   carries genuine curvature of order `delta^2` there, the penalty map certifies nothing, and
+///   a negative curvature is a question of resolution.
 ///
-/// `1 - cos = delta^2 / 2`, so the cosine is the defect squared and loses every
-/// digit of a defect under `sqrt(EPSILON)`. This dump printed
-/// `cos = 1.000000  one_minus_cos = 2.42e-9` on the `geo_disease_matern`
-/// fixture, which is `delta = 7.0e-5` — an operator pair measurably NOT
-/// proportional, reported under a headline that said
-/// `structural_redundancy_detected`. That reading is the whole of #2676's
-/// history. The dump now separates the two cases and names them:
+/// When the penalty count exceeds 16, only the three smallest-defect pairs are dumped instead
+/// of the full O(k²) grid.
 ///
-/// * `structural_redundancy_detected` — `delta` at the residual norm's own
-///   arithmetic floor `sqrt(block_dim^2) * EPSILON`. The criterion IS exactly
-///   constant along the pair's antisymmetric direction and the certificate
-///   deflates it.
-/// * `near_degenerate_not_an_invariance` — `delta` measurably above that floor.
-///   The outer Hessian is ill-conditioned along the direction, the criterion
-///   carries genuine curvature of order `delta^2` there, the penalty map
-///   certifies nothing, and a negative curvature is a resolution question
-///   rather than a structure one.
-///
-/// Output is capped: when the penalty count exceeds 16, only the three
-/// smallest-defect pairs are dumped instead of the full O(k²) grid.
-///
-/// # The reparameterisation split (#2676)
-///
-/// `rho = log(lambda)` is a nonlinear reparameterisation, so for ANY smooth
-/// criterion `V`,
-///
-/// ```text
-///     H_rho = diag(lambda) * H_lambda * diag(lambda) + diag(g_rho)
-/// ```
-///
-/// exactly, where `g_rho = dV/drho`. The second term is pure chain rule and
-/// carries no curvature information. Consequently a direction `t` that the
-/// penalty map certifies as structurally null — i.e. `H_lambda w = 0` for
-/// `w = diag(lambda) t`, which is what `S_i ∝ S_j` produces — has
-///
-/// ```text
-///     t' H_rho t = sum_k g_k t_k^2      (EXACTLY, not approximately)
-/// ```
-///
-/// and `sum_k |g_k| t_k^2` is precisely the per-direction gradient floor this
-/// gate compares against. So the certified null direction sits ON the decision
-/// boundary of every test in `invert_identified_rho_hessian` by identity, and
-/// which side it lands on is decided by the disagreement between the gradient
-/// evaluation and the Hessian evaluation — not by any property of the fit.
-///
-/// `outer_gradient` (empty when unavailable) is therefore dumped alongside the
-/// spectrum as the split `sigma_i` vs `reparam_i = sum_k g_k v_k^2` vs
-/// `intrinsic_i = sigma_i - reparam_i`. `intrinsic_i` is the Rayleigh quotient
-/// of `diag(lambda) H_lambda diag(lambda)`, the only part whose sign is a
-/// statement about the criterion. A direction whose `intrinsic_i` is a
-/// vanishing fraction of `|sigma_i|` is on the identity, and a refusal decided
-/// there is measuring the two evaluations against each other.
+/// `outer_gradient` (empty when unavailable) splits each `sigma_i` into
+/// `reparam_i = sum_k g_k v_k^2`, the chain-rule term of `rho = log(lambda)` (see
+/// [`invert_identified_rho_hessian`]), and `intrinsic_i = sigma_i - reparam_i`, the Rayleigh
+/// quotient of `diag(lambda) H_lambda diag(lambda)`, the only part whose sign is a statement
+/// about the criterion.
 fn dump_indefinite_rho_hessian_diagnostic(
     hessian_rho: &Array2<f64>,
     final_rho: &Array1<f64>,
@@ -1300,12 +1066,8 @@ fn dump_indefinite_rho_hessian_diagnostic(
         }
     }
     let v_neg = eigenvectors_ref.column(neg_idx);
-    // `.to_vec()` not `.as_slice()`: an eigenvector is a COLUMN of a row-major
-    // `Array2`, so it is never contiguous for k > 1 and `as_slice()` returns
-    // `None` — every `[INDEF-HESS]` line ever logged printed `eigenvector=[]`
-    // for exactly that reason. And the field is the MINIMUM eigenvalue, which
-    // is routinely positive (measured `+9.56e-2` on `geo_disease_matern`);
-    // naming it `negative_eigenvalue` asserted a sign it does not carry.
+    // `.to_vec()`, not `.as_slice()`: an eigenvector is a COLUMN of a row-major `Array2`, so it
+    // is not contiguous for k > 1. The minimum eigenvalue may be positive.
     log::debug!(
         "[INDEF-HESS] min_eigenvalue={:.4e} min_eigenvector={:?}",
         min_eig,
@@ -1374,16 +1136,8 @@ fn dump_indefinite_rho_hessian_diagnostic(
         (0..n_pen).map(|i| canonical[i].rank()).collect::<Vec<_>>(),
     );
 
-    // Collect compatible pairs with their proportionality DEFECT.
-    //
-    // #2676: this dump used to carry `cos` and `1 - cos`, and that is the
-    // coordinate the whole issue got lost in. With
-    // `delta = min_c ||S_j - c S_i||_F / ||S_i||_F` the relation is
-    // `1 - cos = delta^2 / 2`, so a pair `1.9e-5` apart prints as
-    // `cos = 1.000000` / `one_minus_cos = 1.8e-10` and reads as an identity.
-    // `delta` is formed directly from the residual, never through `1 - cos`,
-    // and it is what the penalty map's Gram is judging when it certifies a
-    // nullity.
+    // Collect compatible pairs with their proportionality DEFECT (#2676), formed directly from
+    // the residual, never through `1 - cos`.
     struct PairDefect {
         i: usize,
         j: usize,
@@ -1483,15 +1237,9 @@ fn dump_indefinite_rho_hessian_diagnostic(
         }
     }
 
-    // A near-degenerate pair that is NOT an invariance, said as such (#2676).
-    //
-    // Without this line the dump was silent about the case that actually
-    // produced every `geo_disease_*_matern` refusal: a pair whose defect is
-    // small enough to make the outer Hessian near-singular along the
-    // antisymmetric direction, and large enough that the criterion carries
-    // genuine curvature there and nothing is deflated. The old dump printed
-    // `cos = 1.000000` for exactly this case and let the reader conclude the
-    // opposite.
+    // A near-degenerate pair that is NOT an invariance (#2676): its defect is small enough to
+    // make the outer Hessian near-singular along the antisymmetric direction, and large enough
+    // that the criterion carries genuine curvature there and nothing is deflated.
     if min_eig < 0.0 && v_neg.len() == n_pen {
         for p in &pairs {
             let entries = canonical[p.i].local.len() as f64;
@@ -1534,8 +1282,7 @@ fn dump_indefinite_rho_hessian_diagnostic(
                 p.antisym_proj,
             );
         }
-        // Note: we no longer log a "ranges_differ" line per skipped pair to
-        // keep the diagnostic O(k). The headline pair already captures intent.
+        // Pairs of different ranges are not logged, which keeps the diagnostic O(k).
     } else {
         let mut top: Vec<&PairDefect> = pairs.iter().filter(|p| p.defect.is_finite()).collect();
         top.sort_by(|a, b| {
@@ -1624,20 +1371,13 @@ pub(crate) fn compute_smoothing_correction(
             ),
         };
     }
-    // #2676: the SAME object supplies the certified nullity COUNT and the
-    // subspace itself. They used to be split — the count was kept, the
-    // eigenvectors thrown away — which is why the gate could only ask "how
-    // many directions must be null?" and never "is THIS direction one of
-    // them?". Nothing else about the count changes: the Gram is the
-    // `tr(S_i S_j)` one it always was.
+    // #2676: the SAME object supplies the certified nullity COUNT and the subspace itself.
     //
-    // The invariance is read in the ORIGINAL frame, from the block-local
-    // `S̃_k = Π S_k Π` the criterion applies there. `null(w ↦ Σ w_k A_k)` and the
-    // Gram `⟨A_i, A_j⟩` are invariant under the orthogonal congruence by `Qs`
-    // (`S_k ↦ QsᵀS_kQs`), so this is the same subspace; but the
-    // rotated penalties are dense, and their double-double Gram costs
-    // `O(K² p²)` against `O(Σ_overlapping block²)`. On forty coordinates at
-    // `p = 221` that was two thirds of the post-fit correction.
+    // The invariance is read in the ORIGINAL frame, from the block-local `S̃_k = Π S_k Π` the
+    // criterion applies there. `null(w ↦ Σ w_k A_k)` and the Gram `⟨A_i, A_j⟩` are invariant
+    // under the orthogonal congruence by `Qs` (`S_k ↦ QsᵀS_kQs`), so this is the same subspace,
+    // but the rotated penalties are dense, and their double-double Gram costs `O(K² p²)`
+    // against `O(Σ_overlapping block²)`.
     let original_applied = match crate::estimate::reml::applied_canonical_penalties_for(
         &final_fit.reparam_result,
         &reml_state.canonical_penalties,
@@ -1700,14 +1440,8 @@ pub(crate) fn compute_smoothing_correction(
     //   S_k β̂ = R_kᵀ(R_k β̂),
     // so each Jacobian column is one linear solve with H.
 
-    // Use the same objective-consistent inner Hessian surface used by REML:
-    // - non-Firth: H = X'W_HX + S (+ stabilization if present)
-    // - Firth logit: H_total = H - d²Phi/dβ²
-    // Conclusion:
-    //   J[:,k] = dβ̂/dρ_k must use the Jacobian of the actual stationarity
-    //   system G*(β,ρ)=0, i.e. H_total for Firth-adjusted fits. Using only
-    //   X'W_HX+S here would be inconsistent with the fitted objective and would
-    //   misstate smoothing-parameter uncertainty propagation.
+    // `J[:,k] = dβ̂/dρ_k` uses the Jacobian of the stationarity system the fit solved:
+    // `H = X'W_HX + S` without Firth, `H_total = H - d²Phi/dβ²` with it.
     let h_trans = match reml_state.objective_innerhessian(final_rho) {
         Ok(hessian) => hessian,
         Err(error) => {
@@ -1842,23 +1576,18 @@ pub(crate) fn compute_smoothing_correction(
             }
         };
 
-    // Step 2: Build V_rho by inverting the LAML Hessian in rho-space.
-    // The authoritative inner-strategy path chooses the rho-space Hessian
-    // evaluation policy here. Unified may still perform local numerical
-    // salvage inside the exact branch, but the branch choice itself no longer
-    // lives inline at the call site.
-    let mut hessian_rho = match reml_state
-        .compute_lamlhessian_consistent_or_declared_absent(final_rho)
-    {
+    // Step 2: `V_ρ`, the inverse of the outer Hessian. Where the certificate judged one, it is
+    // that matrix: a second assembly at the same ρ differs from it by rounding, and could
+    // refuse a point accepted at the edge of the certificate's resolution (#2748).
+    let judged = outer_hessian.filter(|judged| judged.dim() == (n_rho, n_rho));
+    let mut hessian_rho = match judged.map_or_else(
+        || reml_state.compute_lamlhessian_consistent_or_declared_absent(final_rho),
+        |judged| Ok(Some(judged.clone())),
+    ) {
         Ok(Some(h)) => h,
         Ok(None) => {
-            // The criterion declares it has no outer rho-Hessian. Nothing
-            // failed and nothing is missing: this correction is a second-order
-            // refinement of the covariance, and a model whose criterion has no
-            // second derivative in rho has no such refinement to carry. The
-            // uncorrected covariance stands, and the caller is told which of
-            // the two happened so it does not read a model property as a
-            // defect (gam#3234, gam#1561).
+            // The criterion declares it has no outer rho-Hessian: a model property, not a
+            // defect. The uncorrected covariance stands (gam#3234, gam#1561).
             log::debug!(
                 "the outer criterion declares no rho-Hessian; publishing the uncorrected \
                  covariance with no smoothing correction."
@@ -1889,101 +1618,12 @@ pub(crate) fn compute_smoothing_correction(
         }
     };
 
-    // The skew part this symmetrization is about to discard is EXACTLY zero in
-    // exact arithmetic (a Hessian is symmetric, Clairaut), and `H[i,j]` and
-    // `H[j,i]` are separate accumulations of the same mixed partial through the
-    // same implicit-function assembly. So whatever survives is that assembly's
-    // error, measured in situ on this very matrix -- a certified `‖δH‖₂`
-    // component by Weyl, obtained for free at a site that was already averaging
-    // the transpose and throwing the difference away (#2748).
+    // The skew part this symmetrization discards is EXACTLY zero in exact arithmetic, and
+    // `H[i,j]` and `H[j,i]` are separate accumulations of the same mixed partial. What survives
+    // is that assembly's error, measured on this very matrix: a certified `‖δH‖₂` component by
+    // Weyl (#2748).
     let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&hessian_rho);
     gam_linalg::matrix::symmetrize_in_place(&mut hessian_rho);
-
-    // The THIRD exactly-zero identity available here, and the one that measures
-    // the pair rather than either half (#2748).
-    //
-    // The gate below compares an eigenvalue of `hessian_rho` against a floor
-    // built from `outer_gradient`, but those two are not one evaluation:
-    // `outer_gradient` is the residual gradient the OUTER SEARCH carried out of
-    // its own last step, and `hessian_rho` was just assembled here from a fresh
-    // evaluation bundle at the same rho. Re-evaluating the gradient against the
-    // same objective at the same point must return the same vector -- it is the
-    // same function of the same argument -- so any difference is the
-    // inconsistency between the two evaluations, which is exactly the currency
-    // a "sigma versus a gradient-built floor" comparison spends.
-    //
-    // `max_k |dg_k|` bounds the per-direction term `sum_k |dg_k| v_k^2` the
-    // floor would have moved by, so it enters as one more measured component of
-    // the resolution rather than as a change to the floor itself.
-    //
-    // Absent when the gradient cannot be re-evaluated, or when the outer
-    // gradient was not supplied at all: an absent measurement stays absent.
-    // The FOURTH exactly-zero identity available here, and the one that measures
-    // the pair of ASSEMBLIES rather than either half (#2748).
-    //
-    // The outer certificate judged a ρ-Hessian at this ρ, from its own
-    // evaluation bundle, and accepted the point. `hessian_rho` was just
-    // assembled HERE, from a fresh bundle at the same ρ. Two assemblies of one
-    // mixed-partial object at one argument must return the same matrix — it is
-    // the same function of the same argument, exactly as for the gradient
-    // above — so whatever separates them is the inconsistency between the two
-    // assemblies. And that inconsistency is precisely the currency this site
-    // then spends: the gate below re-judges a direction the certificate has
-    // already cleared, so its resolution has to include how far the two
-    // assemblies of the judged matrix can be apart.
-    //
-    // Without it the gate judges against an eigensolver's backward error, which
-    // bounds the DECOMPOSITION and says nothing about the ASSEMBLY. Measured on
-    // #2748's `geo_disease` k=12 cell: the certificate reports `hessian_psd=NO`
-    // and returns `stationary` (its gradient-residue floor cleared the negative
-    // direction), and this site refuses the same point at
-    // `σ = −2.571e-4` against a bar of `2.571e-4` — an excess of order `1e-8`
-    // in a resolution ledger whose every other component measured exactly zero.
-    //
-    // The spectral norm is exact rather than bounded: both matrices are
-    // symmetric and `n_rho` is small, so the difference's largest-magnitude
-    // eigenvalue is a decomposition, not an estimate. An absent or
-    // differently-shaped outer Hessian yields an absent measurement, never a
-    // zero — the same discipline the gradient identity above follows.
-    let assembly_reevaluation_defect = outer_hessian
-        .filter(|outer| outer.nrows() == n_rho && outer.ncols() == n_rho)
-        .and_then(|outer| {
-            use faer::Side;
-            use gam_linalg::faer_ndarray::FaerEigh;
-            let mut difference = Array2::<f64>::zeros((n_rho, n_rho));
-            for i in 0..n_rho {
-                for j in 0..n_rho {
-                    difference[[i, j]] = 0.5
-                        * ((hessian_rho[[i, j]] - outer[[i, j]])
-                            + (hessian_rho[[j, i]] - outer[[j, i]]));
-                }
-            }
-            if difference.iter().any(|value| !value.is_finite()) {
-                return None;
-            }
-            difference
-                .eigh(Side::Lower)
-                .ok()
-                .map(|(values, _)| values.iter().fold(0.0_f64, |worst, v| worst.max(v.abs())))
-        })
-        .filter(|value| value.is_finite());
-    if let Some(defect) = assembly_reevaluation_defect {
-        log::debug!(
-            "[RHO-HESSIAN] outer-vs-correction re-assembly defect ‖H_correction − H_outer‖₂ = {defect:.6e} \
-             (n_rho={n_rho}); this is a measured component of the curvature resolution the \
-             definiteness gate below judges against (#2748)"
-        );
-    }
-    let gradient_reevaluation_defect = (!outer_gradient.is_empty())
-        .then(|| reml_state.compute_gradient(final_rho).ok())
-        .flatten()
-        .filter(|fresh| fresh.len() == outer_gradient.len())
-        .map(|fresh| {
-            (0..fresh.len()).fold(0.0_f64, |worst, k| {
-                worst.max((fresh[k] - outer_gradient[k]).abs())
-            })
-        })
-        .filter(|value| value.is_finite());
 
     // Step 3: invert the exact, unperturbed Hessian on its explicitly
     // identified spectral subspace. A diagonal ridge would change V_rho and
@@ -2000,22 +1640,6 @@ pub(crate) fn compute_smoothing_correction(
                     "rho-Hessian symmetrization defect |(H - H')/2|_2",
                     symmetrization_defect,
                 )];
-            if let Some(defect) = assembly_reevaluation_defect {
-                components.push(
-                    gam_linalg::curvature_resolution::MeasuredHessianError::new(
-                        "outer-vs-correction rho-Hessian re-assembly defect |H_correction - H_outer|_2",
-                        defect,
-                    ),
-                );
-            }
-            if let Some(defect) = gradient_reevaluation_defect {
-                components.push(
-                    gam_linalg::curvature_resolution::MeasuredHessianError::new(
-                        "outer-gradient re-evaluation defect max_k |g_fresh - g_outer|",
-                        defect,
-                    ),
-                );
-            }
             // #2748: whatever standard the OUTER certificate judged this same
             // matrix at this same point against, so this gate does not re-decide
             // a direction the certificate already cleared at a coarser
@@ -2103,14 +1727,7 @@ pub(crate) fn compute_smoothing_correction(
         );
     }
 
-    // Step 4: Compute V_corr through the identified square-root factor of V_rho.
-    //
-    // This is the first-order smoothing-parameter uncertainty inflation:
-    //   Var(β̂) ≈ Var(β̂|ρ̂) + (dβ̂/dρ) Var(ρ̂) (dβ̂/dρ)ᵀ.
-    //
-    // Here:
-    //   J = dβ̂/dρ,  J[:,k] = -H^{-1}(A_k β̂),
-    //   V_ρ = (∇²_{ρρ}V)^{-1} evaluated at the final ρ.
+    // Step 4: V_corr through the identified square-root factor of V_rho.
     let qs = &final_fit.reparam_result.qs;
     let factor_orig = smoothing_correction_factor(
         &jacobian_trans,

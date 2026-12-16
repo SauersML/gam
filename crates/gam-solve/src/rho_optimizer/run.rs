@@ -595,10 +595,6 @@ impl OuterProblem {
         self.psi_dim = dim;
         self
     }
-    pub(crate) fn with_barrier(mut self, cfg: Option<BarrierConfig>) -> Self {
-        self.barrier_config = cfg;
-        self
-    }
     pub fn with_tolerance(mut self, tol: f64) -> Self {
         self.tolerance = tol;
         self
@@ -1904,6 +1900,7 @@ mod certified_outer_result_tests;
 #[path = "multistart.rs"]
 mod multistart;
 pub use multistart::MultistartOutcome;
+pub(crate) use multistart::certified_optimum;
 pub use multistart::probe_face_for_a_lower_basin;
 
 /// Typed refusal from [`audit_stationary_point`]. The rejected point and every

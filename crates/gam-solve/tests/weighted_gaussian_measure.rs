@@ -5,7 +5,6 @@ use gam_solve::gaussian_reml::{
     gaussian_reml_blocks_orthogonal_shared_scale, gaussian_reml_fit_blocks_backward_analytic,
     gaussian_reml_fit_blocks_exact, gaussian_reml_free_b_score, gaussian_reml_multi_closed_form,
     gaussian_reml_multi_closed_form_backward_from_fit, gaussian_reml_multi_closed_form_with_cache,
-    gaussian_reml_multi_shared_dispersion_closed_form,
 };
 use ndarray::{Array1, Array2, Axis, array};
 
@@ -43,7 +42,7 @@ fn whiten(matrix: &Array2<f64>, weights: &Array1<f64>) -> Array2<f64> {
 }
 
 #[test]
-fn independent_and_shared_dispersion_scores_obey_whitening_measure() {
+fn independent_dispersion_scores_obey_whitening_measure() {
     let (x, y, penalty, weights) = inputs();
     let white_x = whiten(&x, &weights);
     let white_y = whiten(&y, &weights);
@@ -71,25 +70,6 @@ fn independent_and_shared_dispersion_scores_obey_whitening_measure() {
     )
     .expect("free coefficient score");
     assert_close(free.reml_score, fit.reml_score, 1e-10);
-
-    let pooled = gaussian_reml_multi_shared_dispersion_closed_form(
-        x.view(),
-        y.view(),
-        penalty.view(),
-        Some(weights.view()),
-        None,
-    )
-    .expect("weighted shared fit");
-    let white_pooled = gaussian_reml_multi_shared_dispersion_closed_form(
-        white_x.view(),
-        white_y.view(),
-        penalty.view(),
-        None,
-        None,
-    )
-    .expect("whitened shared fit");
-    assert_close(pooled.reml_score, white_pooled.reml_score + jacobian, 1e-10);
-    assert_close(pooled.rho, white_pooled.rho, 1e-8);
 }
 
 #[test]

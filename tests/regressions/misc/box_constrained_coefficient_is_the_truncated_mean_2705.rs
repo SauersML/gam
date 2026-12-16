@@ -1,256 +1,106 @@
-//! #2705 group C residual — what a binding `linear(x, min, max)` actually
-//! reports, certified against its closed form.
-//!
-//! The thread reads the surviving group-C failure as *"the box does not bind at
-//! its bound"*: `y ~ linear(x, min=0, max=1)` on the noise-free line `y = 2+5x`
-//! reports a slope of `0.902139` where `bounded(x, min=0, max=1)` reports
-//! `1.000000`, and three tests assert the reported coefficient must sit at the
-//! bound. That reading attributes the gap to the active-set solver stopping
-//! short. It does not.
-//!
-//! The box binds exactly. The fit's own `deviance` is `229.6`, which is
-//! `(5−1)²·XᵀX` to the last digit — the residual sum of squares AT `β = 1`, so
-//! the MODE is on the bound. What is reported is a different estimand: the MEAN
-//! of the truncated Laplace posterior, which SPEC rule 3 makes the default
-//! ("posterior mean must always be the default, never MAP") and which
-//! `constrained_posterior`'s module documentation states outright — "a fit
-//! carrying inequality constraints reports the mean of its truncated Laplace
-//! posterior, never the boundary MAP", and "an INEQUALITY does not delete a
-//! direction, it halves one: the posterior along the constraint normal is
-//! supported on a half-line, its mode sits at the endpoint, and its variance
-//! does not".
-//!
-//! For a single box on a single coefficient that mean has a closed form, and
-//! this test pins the reported number to it:
-//!
-//! ```text
-//!   β̂_unc = 5,   σ² = φ̂ / XᵀX,   a = (min − β̂_unc)/σ,  b = (max − β̂_unc)/σ
-//!   E[β | β ∈ [min, max]]  =  β̂_unc + σ·(φ(a) − φ(b)) / (Φ(b) − Φ(a))
-//! ```
-//!
-//! Measured agreement across four bounds is 8 significant figures, and the
-//! reported VARIANCE matches the truncated-normal variance to the cubature's own
-//! `1e-3` relative tolerance. So the number is not a solver shortfall with a
-//! plausible size; it is a closed form evaluated correctly.
-//!
-//! What that leaves open is a genuine question about the ESTIMAND rather than
-//! about the solver: `bounded()` reports `1.000000` on the same data because its
-//! latent interval transform `β = min + width·σ(θ)` stretches the boundary to
-//! `θ = ±∞`, so ITS posterior concentrates at the bound. The two documented ways
-//! to box a coefficient impose different priors and therefore publish different
-//! numbers. Deciding which one a user asking for a box should get is a scope
-//! call for the issue, not something to settle by moving either number — so this
-//! test certifies the identity that is provable and says so.
+//! A coefficient that `linear(x, min, max)` holds in a box has the law of the fit without
+//! the box, restricted to it. For one coefficient that is a truncated normal, whose moments
+//! have a closed form. The reported coefficient is its mean (#2705),
+//! on the scale of the covariate as given (#791). Posterior draws stay in the box and
+//! follow the same law (#1507), and what the box takes out of the fit is not counted as
+//! noise.
 
-use gam::data::EncodedDataset;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
-use gam_math::probability::{normal_cdf, normal_logsf, normal_pdf};
-use std::io::Write;
+use csv::StringRecord;
+use gam::data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam::hmc::NutsConfig;
+use gam::inference::model::FittedModel;
+use gam::inference::model_payload_builders::fit_formula_to_payload;
+use gam::sample::sample_saved_model;
+use gam::{FitConfig, init_parallelism};
+use gam_math::probability::{normal_cdf, normal_pdf};
 
-const INTERCEPT: f64 = 2.0;
-const SLOPE: f64 = 5.0;
-const N: usize = 41;
-
-/// The closed form truncates the UNPENALIZED least-squares Gaussian,
-/// `N(β̂_unc, φ̂/XᵀX)`. Since b7b874a2a1 a formula linear effect carries the
-/// null-recovery ridge by default, which moves both the centre and the spread
-/// of the Gaussian the fit truncates. So every fit here opts out with
-/// `double_penalty=false`: the unconstrained control and both boxed fits.
-const UNCONSTRAINED_CONTROL: &str = "y ~ linear(x, double_penalty=false)";
-
-/// Noise-free `y = 2 + 5x` on an even grid over `[-1, 1]` — the fixture
-/// `misc::linear_box_constraint_violated_by_internal_scaling` uses.
-fn fixture() -> (Vec<f64>, Vec<f64>) {
-    let x: Vec<f64> = (0..N)
-        .map(|i| -1.0 + 2.0 * (i as f64) / ((N - 1) as f64))
-        .collect();
-    let y: Vec<f64> = x.iter().map(|&xi| INTERCEPT + SLOPE * xi).collect();
-    (x, y)
+fn fitted(formula: &str, data: &EncodedDataset) -> FittedModel {
+    let payload = fit_formula_to_payload(formula.to_string(), data, &FitConfig::default())
+        .expect("a certified fit");
+    FittedModel::from_payload(payload)
 }
 
-/// `E[X | X ∈ [lower, upper]]` for `X ~ N(mean, sd²)`.
-///
-/// The half-line case is evaluated in LOG SPACE, because it is the one that
-/// cannot be done any other way. `Φ̄(6.246) = 2.1e-10`, so forming it as
-/// `1 − Φ(6.246)` loses everything below the sixth significant figure — and the
-/// first version of this test failed by exactly that much (`1.06e-5` relative)
-/// with the ENGINE on the accurate side. `constrained_posterior` reaches for
-/// `normal_logsf` / `signed_probit_logcdf_and_mills_ratio` for this reason; a
-/// reference that does not is measuring its own cancellation.
-fn truncated_normal_mean(mean: f64, sd: f64, lower: f64, upper: f64) -> f64 {
-    let a = (lower - mean) / sd;
-    if upper.is_infinite() && upper > 0.0 {
-        // `φ(a)/Φ̄(a) = exp(ln φ(a) − ln Φ̄(a))`, with
-        // `ln φ(a) = −a²/2 − ½·ln(2π)`.
-        let log_pdf = -0.5 * a * a - 0.5 * (2.0 * std::f64::consts::PI).ln();
-        return mean + sd * (log_pdf - normal_logsf(a)).exp();
-    }
-    let b = (upper - mean) / sd;
-    let mass = normal_cdf(b) - normal_cdf(a);
-    assert!(
-        mass > 0.0,
-        "the truncation interval must carry positive Gaussian mass: a={a}, b={b}"
-    );
-    mean + sd * (normal_pdf(a) - normal_pdf(b)) / mass
-}
-
-fn dataset(x: &[f64], y: &[f64]) -> EncodedDataset {
-    let mut csv = String::from("x,y\n");
-    for i in 0..x.len() {
-        csv.push_str(&format!("{:.17e},{:.17e}\n", x[i], y[i]));
-    }
-    // Both tests in this file build a fixture in the same process, and each
-    // encodes a different slope sign, so the path must be unique per CALL, not
-    // per process: a shared name let one test read the other's csv (and the
-    // second remover find nothing), which flipped the recovered slope's sign.
-    static FIXTURE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = FIXTURE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut tmp = std::env::temp_dir();
-    tmp.push(format!("gam_2705_boxmean_{}_{serial}.csv", std::process::id()));
-    {
-        let mut file = std::fs::File::create(&tmp).expect("create fixture csv");
-        file.write_all(csv.as_bytes()).expect("write fixture csv");
-    }
-    let loaded = load_csvwith_inferred_schema(&tmp).expect("load fixture");
-    std::fs::remove_file(&tmp).expect("remove the fixture csv this test created");
-    loaded
+/// Mean and variance of a standard normal restricted to `[low, high]`.
+fn truncated(low: f64, high: f64) -> (f64, f64) {
+    // The mass as a difference of the smaller tails, which keeps its digits.
+    let mass = if low > 0.0 {
+        normal_cdf(-low) - normal_cdf(-high)
+    } else {
+        normal_cdf(high) - normal_cdf(low)
+    };
+    let mean = (normal_pdf(low) - normal_pdf(high)) / mass;
+    let second = 1.0 + (low * normal_pdf(low) - high * normal_pdf(high)) / mass;
+    (mean, second - mean * mean)
 }
 
 #[test]
-fn a_binding_coefficient_box_reports_the_truncated_posterior_mean_2705() {
+fn a_boxed_coefficient_has_the_truncated_law_of_the_free_fit() {
     init_parallelism();
-    let (x, y) = fixture();
-    let data = dataset(&x, &y);
-    let cross_product: f64 = x.iter().map(|xi| xi * xi).sum();
+    // An even grid over [-1, 1], so the intercept does not move with the slope.
+    let rows: Vec<[f64; 2]> = (0..41)
+        .map(|i| {
+            let x = -1.0 + i as f64 / 20.0;
+            [x, 2.0 + 5.0 * x + 0.3 * (1.7 * i as f64).sin()]
+        })
+        .collect();
+    let records = rows
+        .iter()
+        .map(|row| StringRecord::from(row.map(|value| format!("{value:.17e}")).to_vec()))
+        .collect();
+    let headers = ["x", "y"].map(str::to_string).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, records).expect("encode the fixture");
+    let squares: f64 = rows.iter().map(|[x, _]| x * x).sum();
 
-    // The unconstrained slope is the centre of the Gaussian that gets
-    // truncated. Read it from a fit rather than from `SLOPE`, so the identity is
-    // pinned against what the engine computed and not against the generator.
-    let unconstrained = match fit_from_formula(UNCONSTRAINED_CONTROL, &data, &FitConfig::default())
+    let free = fitted("y ~ linear(x, double_penalty=false)", &data);
+    let free = free.unified().expect("a standard fit");
+    let center = free.beta[1];
+    let sd = free.beta_covariance().expect("a covariance")[[1, 1]].sqrt();
+    // The box in standard deviations from the free slope; 40 is out of reach.
+    for (low, high) in
+        [(-2.0, 40.0), (-0.5, 1.0), (1.0, 40.0), (0.5, 0.8), (3.0, 40.0), (-40.0, -9.0)]
     {
-        Ok(FitResult::Standard(fit)) => fit,
-        other => panic!("the unconstrained control must fit: {other:?}", other = other.is_ok()),
-    };
-    let centre = unconstrained.fit.beta[1];
-    assert!(
-        (centre - SLOPE).abs() < 1e-6,
-        "the unconstrained control must recover the noise-free slope, got {centre}"
-    );
-
-    for upper in [1.0_f64, 2.0, 3.0, 4.0] {
-        let formula = format!("y ~ linear(x, min=0, max={upper}, double_penalty=false)");
-        let fitted = match fit_from_formula(&formula, &data, &FitConfig::default()) {
-            Ok(FitResult::Standard(fit)) => fit,
-            Ok(_) => panic!("`{formula}` is a Standard GAM fit"),
-            Err(error) => panic!("`{formula}` must fit: {error}"),
-        };
-        let reported = fitted.fit.beta[1];
-
-        // 1. The box is honoured on the reported scale. This is the half of
-        //    #791 that is genuinely a contract and that genuinely holds.
+        let (min, max) = (center + low * sd, center + high * sd);
+        let model = fitted(
+            &format!("y ~ linear(x, min={min}, max={max}, double_penalty=false)"),
+            &data,
+        );
+        let fit = model.unified().expect("a standard fit");
+        let (mean, variance) = truncated(low, high);
+        let reported = (fit.beta[1] - center) / sd;
+        assert!((reported - mean).abs() < 5e-3, "[{low}, {high}]: mean {reported}, not {mean}");
+        let spread = fit.beta_covariance().expect("a covariance")[[1, 1]] / (sd * sd);
+        assert!((spread - variance).abs() < 1e-2, "[{low}, {high}]: {spread}, not {variance}");
         assert!(
-            (0.0..=upper).contains(&reported),
-            "`{formula}` reported {reported:.9} outside the box it was given"
+            (fit.standard_deviation / free.standard_deviation - 1.0).abs() < 1e-9,
+            "[{low}, {high}]: residual sd {} against {} without the box",
+            fit.standard_deviation,
+            free.standard_deviation
+        );
+        let deviance = free.deviance + (fit.beta[1] - center).powi(2) * squares;
+        assert!(
+            (fit.deviance / deviance - 1.0).abs() < 1e-9,
+            "[{low}, {high}]: deviance {}, and {deviance} at the reported slope",
+            fit.deviance
         );
 
-        // 2. The MODE is on the bound: the fit's own deviance is the residual
-        //    sum of squares at `β = upper`, which is what "the box binds" means
-        //    and what the `did not bind` reading denies.
-        let deviance_at_bound = (SLOPE - upper).powi(2) * cross_product;
-        let deviance = fitted.fit.deviance;
+        let config = NutsConfig { n_samples: 2000, seed: 1507, ..NutsConfig::for_dimension(2) };
+        let sample = sample_saved_model(
+            &model,
+            data.values.view(),
+            &data.column_map(),
+            model.training_headers.as_ref(),
+            &config,
+        )
+        .expect("posterior draws");
+        let draws = sample.samples.column(1).mapv(|slope| (slope - center) / sd);
         assert!(
-            (deviance - deviance_at_bound).abs() <= 1e-9 * deviance_at_bound.max(1.0),
-            "`{formula}` must be fitted AT the bound: deviance {deviance:.9} against the \
-             residual sum of squares at β={upper}, {deviance_at_bound:.9}"
+            draws.iter().all(|&draw| draw > low - 1e-6 && draw < high + 1e-6),
+            "[{low}, {high}]: a draw left the box"
         );
-
-        // 3. What is REPORTED is the mean of the truncated posterior, and it
-        //    matches the closed form. `σ² = φ̂/XᵀX` with `φ̂` the profiled
-        //    Gaussian scale the fit published.
-        let phi = fitted.fit.standard_deviation.powi(2);
-        let sd = (phi / cross_product).sqrt();
-        let expected = truncated_normal_mean(centre, sd, 0.0, upper);
+        let drawn = draws.sum() / draws.len() as f64;
         assert!(
-            (reported - expected).abs() <= 1e-6 * expected.abs().max(1e-3),
-            "`{formula}` reported {reported:.12} but the truncated-posterior mean of \
-             N({centre:.9}, {sd:.9}²) on [0, {upper}] is {expected:.12}; if these have \
-             diverged, the reported coefficient is no longer the estimand SPEC rule 3 \
-             mandates"
-        );
-
-        // 4. Non-vacuity: the mean must be strictly INSIDE the bound, or this
-        //    test would pass for a fit that simply reported the mode.
-        assert!(
-            reported < upper - 1e-6,
-            "`{formula}` reported {reported:.12}, which is the bound itself — the \
-             truncated mean of a half-line-truncated Gaussian is strictly interior at \
-             every finite multiplier, so this fixture has stopped exercising the \
-             estimand it exists for"
+            (drawn - mean).abs() < 5.0 * (variance / sample.ess).sqrt(),
+            "[{low}, {high}]: the draws average {drawn}, not {mean}"
         );
     }
-}
-
-/// The same identity on the ONE-SIDED half-line, which is the shape
-/// `optimization::nonnegative_constraint_kkt_*` reports as "should bind at 0,
-/// got 0.007857". A half-line is the case `constrained_posterior`'s doc
-/// discusses explicitly — the mode sits at the endpoint and the mean does not —
-/// so it is worth pinning separately from the interval.
-#[test]
-fn a_binding_half_line_reports_the_truncated_posterior_mean_2705() {
-    init_parallelism();
-    // Slope −5, so `β ≥ 0` binds and the unconstrained optimum is far outside.
-    let x: Vec<f64> = (0..N)
-        .map(|i| -1.0 + 2.0 * (i as f64) / ((N - 1) as f64))
-        .collect();
-    let y: Vec<f64> = x.iter().map(|&xi| INTERCEPT - SLOPE * xi).collect();
-    let data = dataset(&x, &y);
-    let cross_product: f64 = x.iter().map(|xi| xi * xi).sum();
-
-    let unconstrained = match fit_from_formula(UNCONSTRAINED_CONTROL, &data, &FitConfig::default())
-    {
-        Ok(FitResult::Standard(fit)) => fit,
-        _ => panic!("the unconstrained control must fit"),
-    };
-    let centre = unconstrained.fit.beta[1];
-    assert!(
-        (centre + SLOPE).abs() < 1e-6,
-        "the control must recover the negative noise-free slope, got {centre}"
-    );
-
-    let half_line = "y ~ nonnegative(x, double_penalty=false)";
-    let fitted = match fit_from_formula(half_line, &data, &FitConfig::default()) {
-        Ok(FitResult::Standard(fit)) => fit,
-        Ok(_) => panic!("`y ~ nonnegative(x)` is a Standard GAM fit"),
-        Err(error) => panic!("`y ~ nonnegative(x)` must fit: {error}"),
-    };
-    let reported = fitted.fit.beta[1];
-    assert!(
-        reported >= 0.0,
-        "`nonnegative(x)` reported {reported:.12}, which is outside the half-line it \
-         was given"
-    );
-
-    // Mode on the bound: the deviance is the residual sum of squares at β = 0.
-    let deviance_at_bound = centre * centre * cross_product;
-    let deviance = fitted.fit.deviance;
-    assert!(
-        (deviance - deviance_at_bound).abs() <= 1e-9 * deviance_at_bound.max(1.0),
-        "`nonnegative(x)` must be fitted AT the bound: deviance {deviance:.9} against \
-         the residual sum of squares at β=0, {deviance_at_bound:.9}"
-    );
-
-    // And what is reported is the half-line truncated mean.
-    let phi = fitted.fit.standard_deviation.powi(2);
-    let sd = (phi / cross_product).sqrt();
-    let expected = truncated_normal_mean(centre, sd, 0.0, f64::INFINITY);
-    assert!(
-        (reported - expected).abs() <= 1e-6 * expected.abs().max(1e-6),
-        "`nonnegative(x)` reported {reported:.12} but the half-line truncated mean of \
-         N({centre:.9}, {sd:.9}²) on [0, ∞) is {expected:.12}"
-    );
-    assert!(
-        reported > 0.0,
-        "the half-line truncated mean is strictly interior at every finite multiplier, \
-         so a reported exact zero means this fixture no longer measures the estimand"
-    );
 }

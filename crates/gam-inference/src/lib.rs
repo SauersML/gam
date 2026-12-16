@@ -16,7 +16,7 @@ pub use gam_terms::inference::lawley;
 pub use hmc_io as hmc;
 pub mod model_comparison;
 pub mod partial_dependence;
-pub use gam_solve::inference::{pg_gate_evidence, pg_moments};
+pub use gam_solve::inference::pg_moments;
 pub mod gpu_polya_gamma;
 pub mod polya_gamma;
 pub mod posterior;
@@ -27,7 +27,6 @@ pub use gam_models::inference::{
 pub use gam_terms::inference::formula_dsl;
 pub mod probability;
 pub mod quadrature;
-pub use gam_solve::inference::residual_factor;
 pub mod rho_posterior;
 pub use gam_solve::inference::riesz;
 pub use gam_solve::row_sampling_measure as row_measure;

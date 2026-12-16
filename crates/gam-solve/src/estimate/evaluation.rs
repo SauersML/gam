@@ -48,7 +48,7 @@ where
         opts,
         rho,
         "evaluate_externalgradient",
-        |state| state.compute_gradient(rho),
+        |state, _| state.compute_gradient(rho),
     )
 }
 
@@ -74,7 +74,7 @@ where
         opts,
         rho,
         "evaluate_externalcost",
-        |state| state.compute_cost(rho),
+        |state, conditioning| Ok(state.compute_cost(rho)? + conditioning.criterion_shift()),
     )
 }
 
@@ -103,7 +103,7 @@ where
         opts,
         rho,
         "evaluate_externalhessian",
-        |state| state.compute_lamlhessian_consistent(rho),
+        |state, _| state.compute_lamlhessian_consistent(rho),
     )
 }
 
@@ -118,7 +118,10 @@ fn with_external_reml_state<X, R>(
     opts: &ExternalOptimOptions,
     rho: &Array1<f64>,
     context: &str,
-    evaluate: impl FnOnce(&RemlState<'_>) -> Result<R, EstimationError>,
+    evaluate: impl FnOnce(
+        &RemlState<'_>,
+        &ParametricColumnConditioning,
+    ) -> Result<R, EstimationError>,
 ) -> Result<R, EstimationError>
 where
     X: Into<DesignMatrix>,
@@ -147,13 +150,8 @@ where
 
     let (mut cfg, _) = resolved_external_config(opts)?;
 
-    let y_o = y.to_owned();
-    let w_o = w.to_owned();
-    let offset_o = offset.to_owned();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &specs);
     let x_fit = conditioning.apply_to_design(&x);
-    let fit_linear_constraints =
-        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
 
     // Decide the binomial prior before any inner solve, as the fitting entry
     // does: a separated unpenalized design has no finite flat-prior mode
@@ -163,16 +161,16 @@ where
         &mut cfg, opts, y, w, &x_fit, &canonical,
     )?;
     let mut reml_state = RemlState::newwith_offset(
-        y_o.view(),
+        y,
         x_fit,
-        w_o.view(),
-        offset_o.view(),
+        w,
+        offset,
         canonical,
         p,
         &cfg,
         Some(active_nullspace_dims),
         None,
-        fit_linear_constraints,
+        None,
     )?;
     reml_state.set_rho_prior(opts.rho_prior.clone());
     reml_state.set_link_states(
@@ -180,5 +178,5 @@ where
         cfg.link_kind.sas_state().copied(),
     );
 
-    evaluate(&reml_state)
+    evaluate(&reml_state, &conditioning)
 }

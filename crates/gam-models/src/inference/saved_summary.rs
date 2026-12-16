@@ -804,7 +804,6 @@ fn scan_summary_payload(
         reml_score_unavailable: Some(
             gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
         ),
-        null_space_logdet: None,
         null_dim: None,
         edf_total: Some(scan.edf),
         edf_rank_bound: Vec::new(),
@@ -1112,7 +1111,6 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
             (Some(_), None) => Some(gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE),
             (Some(_), Some(_)) => None,
         },
-        null_space_logdet: fit.artifacts.null_space_logdet,
         null_dim: fit.artifacts.null_space_dim.map(|dim| dim as f64),
         edf_total: fit.edf_total(),
         edf_rank_bound: fit.edf_rank_bound().to_vec(),
@@ -1500,8 +1498,6 @@ pub struct SummaryPayload {
     /// reader never sees an absence without its reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reml_score_unavailable: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub null_space_logdet: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub null_dim: Option<f64>,
     pub edf_total: Option<f64>,

@@ -389,11 +389,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
         });
     }
 
-    // Stamp reml_score with joint_final_value so downstream consumers see a
-    // score consistent with the gate decision; the refit serves as a
-    // β/inference harvester at the certified (ρ*, ψ*).
-    let mut fit = optimized.fit;
-    fit.set_criterion(Some(joint_final_value));
+    let fit = optimized.fit;
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
     // length scale marks each moved term's parametric residualization chart stale
     // (`set_spatial_length_scale`), and a stale chart re-derives its row-space
@@ -1436,7 +1432,6 @@ impl<'d> SpatialJointContext<'d> {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 self.rho_dim,
                 warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
@@ -2120,9 +2115,9 @@ fn run_exact_joint_spatial_optimization(
     Ok((theta_star, result.final_value, seed_value, timing))
 }
 
-/// The joint [ρ, ψ] route's owned inputs: the composed offset, the search
-/// response conditioned through the scalar-ρ route's gate (#2671), and the
-/// evaluator options.
+/// The joint [ρ, ψ] route's owned inputs, in the units of the scalar-ρ route's fit
+/// (#2671): the composed offset, the response where those units are not its own, and
+/// the evaluator options.
 struct ExactJointSpatialInputs {
     offset: Array1<f64>,
     conditioned_y: Option<Array1<f64>>,
@@ -2148,7 +2143,7 @@ fn exact_joint_spatial_inputs(
     family: &LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<ExactJointSpatialInputs, EstimationError> {
-    let offset = baseline_design
+    let mut offset = baseline_design
         .compose_offset(offset, "spatial joint fit")
         .map_err(EstimationError::BasisError)?;
     let external_opts = external_opts_for_design(family, baseline_design, options);
@@ -2158,7 +2153,7 @@ fn exact_joint_spatial_inputs(
         &external_opts,
         y,
         weights,
-        offset.view(),
+        &mut offset,
     )?;
     if conditioned_y.is_some() {
         log::debug!(
@@ -7171,7 +7166,6 @@ fn try_exact_joint_latent_coord_optimization(
                     &design.design,
                     &design.penalties,
                     &design.nullspace_dims,
-                    design.linear_constraints.clone(),
                     theta,
                     self.rho_dim,
                     None,
@@ -7179,40 +7173,36 @@ fn try_exact_joint_latent_coord_optimization(
                     design_revision,
                 )
             };
-            match result {
+            match result.and_then(|cost| Ok(cost + self.latent_terms(theta)?)) {
                 Ok(cost) => {
-                    let latent = match self.cache.latent() {
-                        Ok(latent) => latent,
-                        Err(_) => return f64::INFINITY,
-                    };
-                    let contribution = match latent_id_objective_contribution(
-                        theta,
-                        self.rho_dim,
-                        self.cache.analytic_penalty_rho_count(),
-                        latent.as_ref(),
-                    ) {
-                        Ok(contribution) => contribution,
-                        Err(_) => return f64::INFINITY,
-                    };
-                    let cost = cost + contribution.cost;
-                    let cost = if let Some(registry) = registry_for_key {
-                        match analytic_penalty_objective_contribution(
-                            theta,
-                            self.rho_dim,
-                            latent.as_ref(),
-                            registry.as_ref(),
-                        ) {
-                            Ok(contribution) => cost + contribution.cost,
-                            Err(_) => return f64::INFINITY,
-                        }
-                    } else {
-                        cost
-                    };
                     self.cache.store_cost(cost);
                     cost
                 }
                 Err(_) => f64::INFINITY,
             }
+        }
+
+        /// What the latent coordinates' prior and analytic penalties add to the criterion of
+        /// the fit at `theta`, where the cache stands.
+        fn latent_terms(&self, theta: &Array1<f64>) -> Result<f64, EstimationError> {
+            let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
+            let mut cost = latent_id_objective_contribution(
+                theta,
+                self.rho_dim,
+                self.cache.analytic_penalty_rho_count(),
+                &latent,
+            )?
+            .cost;
+            if let Some(registry) = self.cache.analytic_penalties() {
+                cost += analytic_penalty_objective_contribution(
+                    theta,
+                    self.rho_dim,
+                    &latent,
+                    &registry,
+                )?
+                .cost;
+            }
+            Ok(cost)
         }
     }
 
@@ -7384,8 +7374,12 @@ fn try_exact_joint_latent_coord_optimization(
     )?;
     ctx.evaluator
         .store_persistent_latent_values(&fitted_latent_values);
+    // The search's own value is in the units the evaluator fits the response in.
+    ctx.cache
+        .ensure_theta(&theta_star)
+        .map_err(EstimationError::InvalidInput)?;
     let mut fit = optimized.fit;
-    fit.set_criterion(Some(result.final_value));
+    fit.shift_criterion(ctx.latent_terms(&theta_star)?);
     Ok(FittedTermCollectionWithSpec {
         fit,
         design: optimized.design,

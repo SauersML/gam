@@ -3507,10 +3507,7 @@ impl GlmLikelihoodSpec {
     /// `max_iter` (the #1082 negative-binomial tensor timeout). Holding θ fixed
     /// across the λ-search makes the REML objective `F(ρ) = REML(ρ, θ_frozen)` a
     /// genuine stationary function of ρ, so the loop converges in a handful of
-    /// iterations — and θ is still ML-refreshed at the single final, reported fit
-    /// (the `refine_dispersion_at_converged_eta = true` accept-fit), exactly as
-    /// the function-level docs require ("estimate the scale at the converged fit,
-    /// not inside the λ search; mgcv likewise"). No-op for non-NB families and
+    /// iterations. The reported fit keeps that θ. No-op for non-NB families and
     /// for an already user-fixed θ.
     #[inline]
     #[must_use]

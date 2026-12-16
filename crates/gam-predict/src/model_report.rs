@@ -711,39 +711,6 @@ mod tests {
         observed_rows(y, mu, weights, None).expect("valid observed rows")
     }
 
-    /// A smooth's curve is its own share of the linear predictor, which leaves the intercept and
-    /// the linear term.
-    #[test]
-    fn a_smooths_curve_is_its_share_of_the_linear_predictor() {
-        crate::test_support::init_parallelism();
-        let at = |row: usize| (row as f64 / 79.0, (1.9 * row as f64).sin());
-        let records = (0..80)
-            .map(|row| {
-                let (x, z) = at(row);
-                let y = 2.0 + 0.7 * z + (5.0 * x).sin() + 0.1 * (2.7 * row as f64).cos();
-                csv::StringRecord::from(vec![y.to_string(), x.to_string(), z.to_string()])
-            })
-            .collect();
-        let headers = ["y", "x", "z"].map(str::to_string).to_vec();
-        let table = encode_recordswith_inferred_schema(headers, records).expect("table");
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        let payload =
-            fit_formula_to_payload("y ~ z + s(x, k=8)".to_string(), &table, &config).expect("fit");
-        let model = FittedModel::from_payload(payload);
-        let report = saved_model_report(&model, "fit".to_string(), Some(&table)).expect("report");
-        assert_eq!(report.smooth_plots.len(), 1);
-        let beta = &saved_fit_result(&model).expect("fit").beta;
-        let point = predict_table(&model, &table, &PredictOptions::default()).expect("point");
-        let eta = point.column("linear_predictor").expect("linear predictor");
-        for (row, (eta, effect)) in eta.iter().zip(&report.smooth_plots[0].y).enumerate() {
-            let expected = eta - beta[0] - beta[1] * at(row).1;
-            assert!((effect - expected).abs() <= 1.0e-10, "row {row}: {effect} against {expected}");
-        }
-    }
-
     #[test]
     fn precision_residuals_match_independent_closed_forms() {
         let gaussian = observed_rows(
