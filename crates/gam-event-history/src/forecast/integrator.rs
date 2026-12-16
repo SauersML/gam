@@ -205,6 +205,17 @@ fn joined<S>(first: &CellIntegral<S>, second: CellIntegral<S>) -> CellIntegral<S
 }
 
 impl<S: Clone> RunPosition<S> {
+    /// This position's values without the engine's state, which holds a grid.
+    fn values(&self) -> RunPosition<()> {
+        RunPosition {
+            state: (),
+            log_survival: self.log_survival,
+            counts: self.counts.clone(),
+            survival_error: self.survival_error,
+            count_errors: self.count_errors.clone(),
+        }
+    }
+
     fn opening(state: S, marks: usize) -> Self {
         RunPosition {
             state,
@@ -373,7 +384,7 @@ pub(crate) fn integrate_window<P: KilledProcess>(
     companion: Option<Companion<'_, P>>,
     breakpoints: &[f64],
     horizons: &[f64],
-) -> Result<Vec<Vec<RunPosition<P::State>>>, EventHistoryError> {
+) -> Result<Vec<Vec<RunPosition<()>>>, EventHistoryError> {
     let marks = process.runs().first().map_or(0, |run| run.reported.len());
     let beside = companion.as_ref().map(|c| c.process);
     let mut stand = Stand {
@@ -425,7 +436,7 @@ fn integrate_interval<P: KilledProcess>(
     right: f64,
     horizons: &[f64],
     marks: usize,
-) -> Result<(Stand<P::State>, Vec<Vec<RunPosition<P::State>>>), EventHistoryError> {
+) -> Result<(Stand<P::State>, Vec<Vec<RunPosition<()>>>), EventHistoryError> {
     let runs = process.runs();
     let couple = |sums: Vec<CellSums<P::State>>| -> Vec<CellIntegral<P::State>> {
         runs.iter().zip(sums).map(|(run, s)| coupled(run, s)).collect()
@@ -507,12 +518,14 @@ fn integrate_interval<P: KilledProcess>(
             beside = companion_fine;
             while next_horizon < horizons.len() && horizons[next_horizon] <= b {
                 let h = horizons[next_horizon];
-                if h == b {
-                    reached.push(position.clone());
+                let within;
+                let there = if h == b {
+                    &position
                 } else {
-                    let (at_h, _) = integrate_interval(process, companion, entering.clone(), a, h, &[], marks)?;
-                    reached.push(at_h.position);
-                }
+                    within = integrate_interval(process, companion, entering.clone(), a, h, &[], marks)?.0;
+                    &within.position
+                };
+                reached.push(there.iter().map(RunPosition::values).collect());
                 next_horizon += 1;
             }
         } else {
