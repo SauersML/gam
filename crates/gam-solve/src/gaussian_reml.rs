@@ -22,22 +22,18 @@ pub(crate) use affine_face::AffineFaceReml;
 
 const EIGEN_REL_TOL: f64 = 1.0e-10;
 
-/// Canonical coefficient-domain contract for the raw multi-block Gaussian
-/// REML entry point.
+/// The coefficient domain of the raw multi-block Gaussian REML entry point.
 ///
-/// Every block is classified once by the terms-layer spectral policy.  The
-/// resulting roots define both the nullities supplied to the forward REML
-/// objective and the augmented operator whose full column rank identifies the
-/// coefficient map:
+/// Every block is classified once by the terms-layer spectral policy. The resulting roots
+/// define both the nullities of the forward REML objective and the augmented operator whose
+/// full column rank identifies the coefficient map:
 ///
 /// ```text
 /// A(lambda) = [sqrt(W) X; sqrt(lambda_1) R_1; ...; sqrt(lambda_F) R_F].
 /// ```
 ///
-/// Thus forward and backward cannot disagree about penalty rank, and a shared
-/// design/penalty null direction is rejected before an optimizer can mint
-/// gauge-dependent coefficients.  There is deliberately no ridge, spectral
-/// floor, pseudoinverse coefficient solve, or compatibility fallback.
+/// So forward and backward agree about penalty rank, and a null direction shared by design and
+/// penalty is rejected before the optimizer runs.
 #[derive(Clone)]
 pub(crate) struct GaussianRemlBlocksDomain {
     p_total: usize,
@@ -195,12 +191,9 @@ impl GaussianRemlBlocksDomain {
         Ok(normal)
     }
 
-    /// Moore-Penrose inverse on the canonical positive-curvature range.
-    ///
-    /// This is not a coefficient-solve fallback: it is the derivative of the
-    /// REML penalty pseudo-determinant.  Building it from the already
-    /// classified root/eigenvalue pairs prevents a second rank policy from
-    /// silently changing the differentiated objective.
+    /// Moore-Penrose inverse on the canonical positive-curvature range: the derivative of the
+    /// REML penalty pseudo-determinant, built from the already classified root/eigenvalue
+    /// pairs.
     fn penalty_pseudoinverses(&self) -> Result<Vec<Array2<f64>>, EstimationError> {
         let mut out = Vec::with_capacity(self.canonical_penalties.len());
         for (block, penalty) in self.canonical_penalties.iter().enumerate() {
@@ -547,18 +540,15 @@ impl GaussianRemlBlocksProfile {
         }
         gam_linalg::matrix::symmetrize_in_place(&mut hessian);
 
-        // The bands the Newton-decrement certificate decides against, each the
-        // growth factor of this evaluation's longest accumulation (`n` rows into
-        // `XᵀWX` and `q`, `p²` products into a solve or a trace, the same count
-        // the outer engine charges a REML evaluation) times the magnitudes of
-        // the terms its quantity is summed from. The value also carries the
-        // exact excess the normal-equation residual leaves in `q`. Its bar is
-        // its own rounding band: the decrement left to the minimum is certified
+        // The bands the Newton-decrement certificate decides against, each the growth factor of
+        // this evaluation's longest accumulation (`n` rows into `XᵀWX` and `q`, `p²` products
+        // into a solve or a trace) times the magnitudes of the terms its quantity is summed
+        // from. The value also carries the exact excess the normal-equation residual leaves in
+        // `q`. Its bar is its own rounding band: the decrement left to the minimum is certified
         // once one evaluation of `V` cannot resolve it. The paired backward
-        // (`gaussian_reml_fit_blocks_backward_analytic`) is the envelope-theorem
-        // derivative, exact only where `∂V/∂ρ = 0`; a point certified at the
-        // criterion's statistical resolution `1/(2n)` instead left `|∂V/∂ρ|`
-        // near `1e-3` and every VJP off by `(∂V/∂ρ)·dρ̂/d(input)`.
+        // (`gaussian_reml_fit_blocks_backward_analytic`) is the envelope-theorem derivative,
+        // exact only where `∂V/∂ρ = 0`, so the criterion's statistical resolution `1/(2n)`
+        // would be too coarse a bar: every VJP would be off by `(∂V/∂ρ)·dρ̂/d(input)`.
         let growth = accumulation_growth(self.y.len() + p * p);
         let logdet_normal_magnitude = 2.0
             * (factor.diag().iter().map(|value| value.ln().abs()).sum::<f64>()
@@ -852,16 +842,11 @@ pub fn gaussian_reml_fit_blocks_exact(
     })
 }
 
-/// Canonicalize a penalty matrix to its symmetric average.
+/// The symmetric average `0.5 (S + Sᵀ)` of a penalty matrix.
 ///
-/// Closed-form Gaussian REML treats `S` as symmetric throughout — the
-/// eigendecomposition, the pseudo-determinant `log|S|₊`, the rank detector,
-/// and every per-helper VJP all assume `S = Sᵀ`. To make that contract
-/// explicit (rather than implicit in `eigh(Side::Lower)` reading the lower
-/// triangle and silently ignoring the upper), every entry point that takes a
-/// penalty matrix replaces it with `0.5 (S + Sᵀ)` before any downstream use.
-/// For symmetric input this is a numerical no-op; for asymmetric input it
-/// defines the function as operating on the symmetric average.
+/// The eigendecomposition, the pseudo-determinant `log|S|₊`, the rank detector and every VJP
+/// assume `S = Sᵀ`, so every entry point that takes a penalty replaces it with this average
+/// first. An asymmetric input is thereby defined to mean its symmetric average.
 fn canonicalize_penalty(penalty: ArrayView2<'_, f64>) -> Array2<f64> {
     let p = penalty.nrows();
     let mut out = penalty.to_owned();
@@ -949,30 +934,22 @@ pub struct GaussianRemlMultiResult {
     pub coefficients: Array2<f64>,
     pub fitted: Array2<f64>,
     pub reml_score: f64,
-    /// Forward-error bound on `reml_score`, accumulated by the evaluator that
-    /// produced it from the magnitudes of the log-determinants it differenced
-    /// and the cancellation that formed each profiled deviance (#2729).
+    /// Forward-error bound on `reml_score`, accumulated by the evaluator that produced it from
+    /// the magnitudes of the log-determinants it differenced and the cancellation that formed
+    /// each profiled deviance (#2729).
     ///
-    /// `None` means NO bound was accumulated — the only producer of `Some` is
-    /// the closed-form evaluator itself, so a result rebuilt from a serialized
-    /// wire format (which does not carry it) says so rather than inventing one.
-    /// A consumer that compares two REML scores must treat `None` as "this
-    /// comparison has no established resolution", never as zero.
+    /// `None` means that no bound was accumulated, as for a result rebuilt from a wire format.
+    /// A consumer that compares two REML scores must treat it as "no established resolution",
+    /// never as zero.
     pub reml_score_roundoff: Option<f64>,
     pub reml_grad_lambda: f64,
     pub reml_hess_lambda: f64,
     pub reml_grad_rho: f64,
     pub reml_hess_rho: f64,
-    /// Forward-error bound on `reml_hess_rho`, accumulated by the same evaluator
-    /// that produced it from the same term bounds.
-    ///
-    /// `None` means NO bound was accumulated, with exactly the meaning
-    /// `reml_score_roundoff`'s `None` carries: a result rebuilt from a wire
-    /// format says so rather than inventing one, and a consumer must treat it as
-    /// "this curvature has no established resolution", never as zero. The
-    /// implicit λ̂-root channel `−V_ρθ/V_ρρ` divides by this curvature, so a
-    /// curvature that is not resolved above its own bound does not identify that
-    /// channel at all.
+    /// Forward-error bound on `reml_hess_rho`, accumulated by the same evaluator from the same
+    /// term bounds; `None` as in `reml_score_roundoff`. The implicit λ̂-root channel
+    /// `−V_ρθ/V_ρρ` divides by this curvature, and a curvature not resolved above its own bound
+    /// does not identify that channel.
     pub reml_hess_rho_roundoff: Option<f64>,
     pub edf: f64,
     pub sigma2: Array1<f64>,
@@ -1062,16 +1039,9 @@ struct ObjectiveEval {
     hess_roundoff: f64,
 }
 
-/// A single Gaussian closed-form REML objective term, carrying its analytic
-/// VALUE together with its analytic ρ-GRADIENT and ρ-HESSIAN.
-///
-/// Single source of truth: each term's value and its (already hand-derived,
-/// closed-form) ρ-derivatives are returned from ONE function body, so a future
-/// edit to the value formula cannot silently leave the derivatives stale.
-/// Mirrors the `PenaltyLogdetDerivs`-returning-tuple pattern used by the
-/// unified outer evaluator — the structural cure for the objective↔gradient
-/// desync class (#752/#748/#808). The three contributions are accumulated
-/// through [`ObjectiveEval`] at one site, so they cannot drift apart.
+/// A single Gaussian closed-form REML objective term: its analytic value, ρ-gradient and
+/// ρ-Hessian, returned from one function body so that they cannot drift apart. The terms are
+/// accumulated through [`ObjectiveEval`].
 #[derive(Clone, Copy)]
 struct TermDerivs {
     value: f64,
@@ -1082,11 +1052,9 @@ struct TermDerivs {
     /// same reason the derivatives are: a bound derived anywhere else is a
     /// guess about an expression nobody evaluated.
     roundoff: f64,
-    /// Forward-error bound on `hess`, for the same reason and from the same
-    /// intermediates. The ρ-Hessian decides whether the implicit λ̂-root channel
-    /// is differentiable at all, and that decision is only a measurement above
-    /// this magnitude: a curvature inside its own rounding is a curvature the
-    /// evaluation did not resolve, not a small one.
+    /// Forward-error bound on `hess`, from the same intermediates. The ρ-Hessian decides
+    /// whether the implicit λ̂-root channel is differentiable at all, and a curvature inside
+    /// its own rounding does not answer that.
     hess_roundoff: f64,
 }
 
@@ -1273,33 +1241,27 @@ fn gaussian_reml_logdet_term(
 
 /// Residual-deviance decomposition `dp_j(ρ) = r0_j + Σ_i c²_ij·u_i(ρ)`.
 ///
-/// The profiled residual is defined as `dp_j(ρ) = ywy_j − Σ_i c²_ij·v_i(ρ)`.
-/// Evaluated that way it is a DIFFERENCE of two quantities that become equal as
-/// ρ → −∞ on a design that interpolates its response (`p = n`, no residual
-/// degrees of freedom), so it loses every significant digit exactly where the
-/// smoothing search needs it. At the saturated `24×24` tensor fixture of gam#2585
-/// the small-λ end has `u ≈ 9e−17`, small enough that `v = 1 − u` rounds to
-/// exactly `1.0` and the difference returns literally zero.
+/// The profiled residual is defined as `dp_j(ρ) = ywy_j − Σ_i c²_ij·v_i(ρ)`, a DIFFERENCE of
+/// two quantities that become equal as ρ → −∞ on a design that interpolates its response
+/// (`p = n`), so it loses every significant digit where the smoothing search needs it
+/// (gam#2585).
 ///
-/// `ModalKernels` guarantees `u + v == 1` exactly — one is always built as
-/// `1 − other` — so the identity
+/// `ModalKernels` guarantees `u + v == 1` exactly, one being built as `1 − other`, so the
+/// identity
 ///
 /// ```text
-///   dp_j(ρ) = (ywy_j − Σ_i c²_ij) + Σ_i c²_ij·u_i(ρ) = r0_j + Σ_i c²_ij·u_i(ρ)
+/// dp_j(ρ) = (ywy_j − Σ_i c²_ij) + Σ_i c²_ij·u_i(ρ) = r0_j + Σ_i c²_ij·u_i(ρ)
 /// ```
 ///
-/// is exact algebra, and the right-hand form is a SUM OF NON-NEGATIVES: `r0_j`
-/// is the ρ-independent unpenalized residual deviance (`≥ 0`, exactly `0` for a
-/// saturated design) and every `u_i ≥ 0`. Nor is `r0_j` formed as `ywy_j − Σ_i c²_ij`:
-/// that difference is only as accurate as `Σc²`, and `Σc²` carries the design's
-/// condition number times `eps·ywy` when `c` comes from the semi-normal equations
-/// (#2280). The caller supplies `r0_j` as the sum of squares
-/// [`rotated_weighted_response`] returns, so nothing in `dp_j` cancels.
+/// is exact algebra, and the right-hand form is a SUM OF NON-NEGATIVES: `r0_j` is the
+/// unpenalized residual deviance (`≥ 0`, exactly `0` for a saturated design) and every
+/// `u_i ≥ 0`. Nor is `r0_j` formed as `ywy_j − Σ_i c²_ij`: `Σc²` carries the design's condition
+/// number times `eps·ywy` when `c` comes from the semi-normal equations (#2280). The caller
+/// supplies `r0_j` as the sum of squares [`rotated_weighted_response`] returns, so nothing in
+/// `dp_j` cancels.
 ///
-/// Shared by the evaluator, the domain check, the profiled dispersion and the
-/// interval enclosure: a bound that encloses a different expression than the
-/// evaluator computes is the objective↔enclosure desync this file exists to
-/// prevent.
+/// Shared by the evaluator, the domain check, the profiled dispersion and the interval
+/// enclosure, which must all bound the same expression.
 #[inline]
 fn dispersion_residual_parts(
     cache: &GaussianRemlEigenCache,
@@ -1422,8 +1384,7 @@ fn dispersion_term_from_parts(
     let b = parts.dp_grad / dp;
     let a_roundoff = hess_terms(11) * parts.dp_hess_magnitude / dp + a.abs() * dp_relative_roundoff;
     let b_roundoff = hess_terms(9) * parts.dp_grad / dp + b.abs() * dp_relative_roundoff;
-    // Formed exactly as it was before the band was derived beside it: `a` and
-    // `b` price the error, they do not re-associate the value.
+    // `a` and `b` price the error; the value itself is formed without re-associating them.
     let hess = 0.5 * nu * (parts.dp_hess / dp - (parts.dp_grad * parts.dp_grad) / (dp * dp));
     TermDerivs {
         value,
@@ -1606,16 +1567,13 @@ fn block_orthogonal_eval(
     })
 }
 
-/// The profiled residual deviance `q_o = r0_o + Σ_b Σ_i c²_{b,i,o}·u_{b,i}`: the
-/// whole design's unpenalized residual plus each block's penalized part, a sum of
-/// non-negative terms.
+/// The profiled residual deviance `q_o = r0_o + Σ_b Σ_i c²_{b,i,o}·u_{b,i}`: the whole design's
+/// unpenalized residual plus each block's penalized part, a sum of non-negative terms.
 ///
-/// Its defining form `ywy_o − Σ_b rhs_bᵀ·(G_b + λ_bS_b)⁻¹·rhs_b` is a difference
-/// that loses `≈ γ·tr(H_b)·‖β_b‖²` to the Cholesky backward error, and `‖β_b‖`
-/// grows like `1/σ_min` when the response lies on a block's smallest singular
-/// directions: probe job 1162960 measured it 2.9e3 times a planted `1e-8`
-/// residual at block condition 1e6, and negative at 1e8, where the `q > 0`
-/// refusal then rejected a design whose true residual is `1e-8` (#2280).
+/// Its defining form `ywy_o − Σ_b rhs_bᵀ·(G_b + λ_bS_b)⁻¹·rhs_b` is a difference that loses
+/// `≈ γ·tr(H_b)·‖β_b‖²` to the Cholesky backward error, and `‖β_b‖` grows like `1/σ_min` when
+/// the response lies on a block's smallest singular directions. For a true residual of `1e-8`
+/// it is wrong by a factor of thousands at block condition 1e6 and negative at 1e8 (#2280).
 fn block_orthogonal_profiled_residual(
     evals: &[BlockOrthogonalEval],
     unpenalized_residual: ArrayView1<'_, f64>,
@@ -2258,24 +2216,20 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
     let n = x.nrows();
     let p = x.ncols();
     let d = y.ncols();
-    // The implicit-function channel dλ̂/d(inputs) = −V_ρθ/V_ρρ is the derivative
-    // of an INTERIOR stationary root only. Two selections break its premise:
-    //  * ρ̂ railed at a box endpoint (±RHO bound): the selection is locally the
-    //    constant projection, so dλ̂/d(inputs) = 0 exactly — applying the
-    //    interior formula there emits enormous wrong gradients;
-    //  * unusable ρ-curvature (flat or rank-zero penalty): λ̂ is not identified.
-    // Neither invalidates the FIXED-ρ explicit VJPs — coefficients/fitted still
-    // depend on X, y, W at the selected λ — so only the λ̂-root channel is
-    // suppressed below. (The old gate zeroed the WHOLE backward here, silently
-    // dropping real coefficient gradients on unpenalized/flat-penalty fits.)
-    // The closed-form selector evaluates both walls exactly, from the same domain
-    // it reports in `rho_domain`, so a railed rho-hat is the wall value itself (#2469).
+    // The implicit-function channel dλ̂/d(inputs) = −V_ρθ/V_ρρ is the derivative of an INTERIOR
+    // stationary root only. Two selections break its premise:
+    //
+    // * ρ̂ at a wall of its domain: the selection is locally constant, so dλ̂/d(inputs) = 0
+    //   exactly;
+    // * unusable ρ-curvature (flat or rank-zero penalty): λ̂ is not identified.
+    //
+    // Neither invalidates the FIXED-ρ explicit VJPs (coefficients and fitted values still
+    // depend on X, y, W at the selected λ), so only the λ̂-root channel is suppressed below.
+    // The closed-form selector evaluates both walls exactly, from the same domain it reports in
+    // `rho_domain`, so a railed rho-hat is the wall value itself (#2469).
     let rho_at_bound = fit.rho == fit.rho_domain.0 || fit.rho == fit.rho_domain.1;
-    // "Usable ρ-curvature" is a question about resolution, and the evaluator that
-    // produced the curvature is the only thing that knows its answer. A Hessian
-    // at or below its own forward error was not measured, so the quotient
-    // `−V_ρθ/V_ρρ` divides by noise; a fixed `1e-14` asks the same question of a
-    // criterion at scale `1e6` and one at scale `1e-6` and is wrong for both. A
+    // "Usable ρ-curvature" is a question about resolution. A Hessian at or below its own
+    // forward error was not measured, so the quotient `−V_ρθ/V_ρρ` would divide by noise. A
     // result carrying no bound has no established resolution and is not usable.
     let implicit_rho_usable = fit.reml_hess_rho.is_finite()
         && fit
@@ -2389,14 +2343,9 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
         );
     }
 
-    // The forward consumes `S` only through the canonicalization
-    // `S_canon = 0.5 (S + Sᵀ)`. By the chain rule, the gradient w.r.t. an
-    // input `S_input` is `0.5 (G + Gᵀ)` where `G = ∂L/∂S_canon` is what the
-    // per-helper VJPs accumulate. Symmetrize the full matrix here so a
-    // single-entry perturbation `δS = ε E_{i,j}` (asymmetric, as
-    // `torch.autograd.gradcheck` produces) sees the gradient component
-    // `0.5 (G[i,j] + G[j,i])` it expects from FD — no caller-side
-    // bookkeeping required.
+    // The forward consumes `S` only through `S_canon = 0.5 (S + Sᵀ)`, so by the chain rule the
+    // gradient with respect to the input `S` is `0.5 (G + Gᵀ)`, where `G = ∂L/∂S_canon` is what
+    // the per-helper VJPs accumulate.
     let p = grad_penalty.nrows();
     for i in 0..p {
         for j in (i + 1)..p {
@@ -2811,8 +2760,6 @@ fn add_edf_vjp(
     //   grad_w_i += scale · (X G_A X^T)_{ii}
     let xg = dense_ab(x, g_a.view());
     // Row-scaled dense accumulate: grad_x[i,:] += (2·scale·weights[i]) · xg[i,:].
-    // (Inlined here — the former `assembly::add_row_scaled_dense_into` helper was
-    // removed as "unused" by 0cb722d, which missed this gam-pyffi-reachable caller.)
     let leading_scale = 2.0 * scale;
     for i in 0..xg.nrows() {
         let row_scale = leading_scale * weights[i];
@@ -3545,15 +3492,9 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     })?;
     let mut penalty_eigenvalues = Array1::from_shape_fn(p, |col| singular[p - 1 - col].powi(2));
     let eigenvectors = Array2::from_shape_fn((p, p), |(row, col)| vt[[p - 1 - col, row]]);
-    // Rank tolerance must be RELATIVE to the largest eigenvalue — never
-    // floored at an absolute value. The old `.max(1.0)` clamped the
-    // tolerance up whenever max|eig| < 1, classifying genuine modes as
-    // null for small-scale penalties (e.g. Wahba pseudo-spline `m=4`
-    // with `K(p,p) ≈ 3e-4`). That broke REML's invariance under
-    // `S → c·S` — the optimum λ rescales but the score landscape
-    // diverges from the true marginal likelihood, and the smooth
-    // contribution collapsed to ~0 on smooth truths.
-    // Fully scale-invariant form: `safety · max|eig| · eps`.
+    // The rank tolerance is RELATIVE to the largest eigenvalue, with no absolute floor. A floor
+    // would classify genuine modes of a small-scale penalty as null (a Wahba pseudo-spline with
+    // `m = 4` has entries near 3e-4) and break REML's invariance under `S → c·S`.
     let eig_tol = penalty_range_tolerance(penalty_eigenvalues.view());
     for value in &mut penalty_eigenvalues {
         if *value < 0.0 && value.abs() <= eig_tol {
@@ -3794,25 +3735,17 @@ impl GaussianRemlPrepared {
     }
 }
 
-/// Roundoff resolution of the profiled residual deviance `dp_j` for one output:
-/// the magnitude at or below which `dp_j` carries no significant digit and is
-/// indistinguishable from exactly zero.
+/// Roundoff resolution of the profiled residual deviance `dp_j` for one output: the magnitude
+/// at or below which `dp_j` carries no significant digit.
 ///
-/// `dp_j = r0_j + Σ_i c²_ij·u_i` is accumulated in nearest-rounded arithmetic from
-/// the components of the rotated response `Qᵀ·W½y_j`, whose squares sum to `ywy_j`
-/// (see [`rotated_weighted_response`]). The absolute sum of its contributing terms
-/// is at most `ywy_j + Σ_i c²_ij ≤ 2·ywy_j`, because `Σ_i c²_ij = ywy_j − r0_j` and
-/// `r0_j ≥ 0` is a squared residual norm. Under the standard
-/// `γ_m = m·eps/(1 − m·eps)` model the accumulated error is bounded by
-/// `γ_m · 2·ywy_j`, so that product is the resolution.
+/// `dp_j = r0_j + Σ_i c²_ij·u_i` is accumulated from the components of the rotated response
+/// `Qᵀ·W½y_j`, whose squares sum to `ywy_j` (see [`rotated_weighted_response`]). The absolute
+/// sum of its terms is at most `ywy_j + Σ_i c²_ij ≤ 2·ywy_j`, so under the standard
+/// `γ_m = m·eps/(1 − m·eps)` model the accumulated error is bounded by `γ_m · 2·ywy_j`.
 ///
-/// Both inputs are derived, not chosen: `eps` is a machine constant and the
-/// operation count is this file's own convention, single-sourced with
-/// `reml_deriv_enclosure` (`64 + 32·(n_eig · n_out)`, here at
-/// `n_out = 1` because the check is per output) and consumed by
-/// [`conservative_interval`] under the same error model. The result is
-/// proportional to `ywy_j`, so the derived bar is scale-invariant: rescaling
-/// `y` by `α` scales both `dp_j` and the resolution by `α²`.
+/// The operation count is that of `reml_deriv_enclosure` (`64 + 32·(n_eig · n_out)`, here at
+/// `n_out = 1` because the check is per output). The result is proportional to `ywy_j`, so the
+/// bar is invariant to the scale of `y`.
 fn profile_residual_resolution(cache: &GaussianRemlEigenCache, ywy_output: f64) -> f64 {
     let operations =
         64usize.saturating_add(32usize.saturating_mul(cache.penalty_eigenvalues.len()));
@@ -3823,39 +3756,17 @@ fn profile_residual_resolution(cache: &GaussianRemlEigenCache, ywy_output: f64) 
     (n_eps / (1.0 - n_eps)) * 2.0 * ywy_output
 }
 
-/// Certify that every profiled residual is RESOLVABLY positive at `rho`.
-/// Residual deviance is monotone increasing in rho, so validating the lower
-/// search boundary certifies the log-dispersion domain on the entire window.
-/// A zero/perfect-fit residual has no finite profiled Gaussian scale and must be
-/// refused; replacing it with a tiny constant would change both the objective
-/// and its derivatives.
+/// Certify that every profiled residual is RESOLVABLY positive at `rho`. Residual deviance is
+/// monotone increasing in rho, so validating the lower search boundary certifies the
+/// log-dispersion domain on the entire window.
 ///
-/// #2723: the bar used to be the absolute `residual > 0.0`, and on a perfect fit
-/// that predicate reads the sign of the last rounding rather than the design.
-/// `dp` was then `max(ywy − Σc², 0) + Σc²·u`, a sum of clamped non-negatives, so it
-/// could only reach exactly `0.0` when the cancellation `ywy − Σc²` happened to land
-/// non-positive AND no penalized direction carries any mass. Measured on four
-/// designs whose true residual is EXACTLY zero, that bar refused two and
-/// accepted two — the discriminator being whether the debris landed at `+1.8e-15`
-/// or at `−3.6e-15`, and whether the basis was irrational or integral. Evidence
-/// about one rounding, generalised to the design.
-///
-/// The verdict a perfect fit must get is REFUSAL, and the accepted side is the
-/// wrong one: a profiled Gaussian likelihood genuinely cannot score an
-/// exactly-interpolated response — `σ̂² → 0`, `V = ½ν·log(2π·dp/ν) → −∞`, and
-/// every smoothing candidate ties at `−∞`. Accepting instead carries a `σ̂²` of
-/// pure roundoff (measured at `1.6e-16` and `6.8e-14`) into the dominant term of
-/// the score that model selection then ranks by, so the ranking is decided by
-/// debris. Abstention is the only defensible outcome, and it is the one the two
-/// already-refusing designs get.
-///
-/// So the bar is re-denominated in the quantity it means to test: refuse unless
-/// `dp` exceeds its own arithmetic resolution, [`profile_residual_resolution`]
-/// (`γ_m·2·ywy_j`, derived from `eps` and the measured response scale). All four
-/// designs then agree on refusal, and the verdict is a property of the design
-/// rather than of the last rounding. Note this bar answers RESOLVABILITY of
-/// `dp` — not reliability of the score built on it, which is a wider band
-/// (`≈ ½ν·eps/τ`) and a separate question.
+/// A perfect fit has no finite profiled Gaussian scale: `σ̂² → 0`, `V = ½ν·log(2π·dp/ν) → −∞`,
+/// and every smoothing candidate ties at `−∞`. It must be refused, and `dp > 0.0` does not do
+/// that: on a perfect fit that predicate reads the sign of the last rounding, and accepting it
+/// would carry a `σ̂²` of pure roundoff into the dominant term of the score (#2723). The bar is
+/// therefore [`profile_residual_resolution`], the arithmetic resolution of `dp` itself. It
+/// answers whether `dp` is resolved, not how reliable the score built on it is, which is a
+/// wider band (`≈ ½ν·eps/τ`).
 fn validate_reml_profile_residuals(
     cache: &GaussianRemlEigenCache,
     ywy: ArrayView1<'_, f64>,
@@ -3893,15 +3804,9 @@ fn validate_reml_profile_residuals(
 // ρ-objective `V(ρ)` (ρ = ln λ).
 // ============================================================================
 //
-// The previous optimizer sampled `V′` on a fixed 96-point ρ grid and refined
-// the sign-change cells. A grid can only see stationary points it happens to
-// bracket: two roots inside one 0.625-wide cell (or a root pair narrower than
-// the sample spacing) are invisible, so the selected λ̂ was grid-resolution
-// limited. This replaces the grid with analytic kernel enclosures plus
-// operation-count roundoff padding. A successful return isolates the stationary
-// structure to the stated finite-window resolution; an ambiguous cell refuses
-// the fit through a typed convergence error.
-//
+// Analytic kernel enclosures plus operation-count roundoff padding find every stationary point:
+// a successful return isolates the stationary structure to the stated finite-window resolution,
+// and an ambiguous cell refuses the fit through a typed convergence error.
 // ---- Analytic structure of V′ (single-sourced with the evaluator) ----------
 //
 // With λ = e^ρ and t_i = λ·δ_i (δ_i = `cache.penalty_eigenvalues` ≥ 0), the two
@@ -3969,12 +3874,10 @@ fn validate_reml_profile_residuals(
 // a monotonicity certificate returns `RemlDidNotConverge`; no best-effort fit is
 // minted.
 
-/// ρ-bracket resolution shared by the enumeration recursion depth and the
-/// safeguarded-Newton stop: a bracket narrower than `RHO_BRACKET_RESOLUTION·
-/// (1+|ρ|)` is treated as converged. ρ = ln λ is O(1)–O(10), so 1e-12 pins λ̂ to
-/// ~12 significant figures — the floor below which cost ordering between two ρ
-/// candidates is pure rounding noise (the non-smoothness that used to wreck the
-/// closed-form REML reverse-mode VJP against finite differences).
+/// ρ-bracket resolution shared by the enumeration recursion depth and the safeguarded-Newton
+/// stop: a bracket narrower than `RHO_BRACKET_RESOLUTION·(1+|ρ|)` is treated as converged. ρ =
+/// ln λ is O(1)–O(10), so 1e-12 pins λ̂ to about 12 significant figures; below that the cost
+/// ordering of two ρ candidates is rounding noise.
 const RHO_BRACKET_RESOLUTION: f64 = 1.0e-12;
 
 /// ⌈log₂(range/resolution)⌉ computed at compile time: the smallest depth `d`
@@ -4099,15 +4002,12 @@ fn conservative_interval(lo: f64, hi: f64, magnitude: f64, operations: usize) ->
     }
 }
 
-/// Analytic per-eigenvalue ranges of the `V′`/`V″` kernels over a monotone
-/// log-`t` window. See the module derivation above:
-/// `u=t/(1+t)` ↑, `w=t/(1+t)²` unimodal (peak ¼ at t=1),
-/// `k=t(1−t)/(1+t)³` with interior extrema at t = 2 ± √3.
+/// Analytic per-eigenvalue ranges of the `V′`/`V″` kernels over a monotone log-`t` window
+/// (derived above): `u=t/(1+t)` ↑, `w=t/(1+t)²` unimodal (peak ¼ at t=1), `k=t(1−t)/(1+t)³`
+/// with interior extrema at t = 2 ± √3.
 ///
-/// `v=1/(1+t)` is deliberately absent: the residual deviance is enclosed through
-/// `dp = r0 + Σ c²·u`, never through the cancelling `dp = ywy − Σ c²·v`, so no
-/// consumer needs the `v` range and carrying it would invite the cancelling form
-/// back in.
+/// `v=1/(1+t)` is absent because the residual deviance is enclosed through `dp = r0 + Σ c²·u`,
+/// never through the cancelling `dp = ywy − Σ c²·v`.
 #[derive(Clone, Copy)]
 struct KernelRange {
     u_lo: f64,
@@ -4299,47 +4199,20 @@ fn reml_deriv_enclosure_with_fixed_energy(
             dph_lo = add_down(dph_lo, fixed.lo);
             dph_hi = add_up(dph_hi, fixed.hi);
         }
-        // dp is monotone increasing, and it is enclosed through the SAME
-        // `r0 + Σ c²·u` decomposition the evaluator uses (see
-        // `dispersion_residual_parts`). Bounding the cancelling form
-        // `ywy − Σ c²·v` instead put the whole quantity below the cancellation
-        // floor on a saturated design: the outward-rounded `Σ c²·v` reaches
-        // `ywy` near the small-λ end even though the true `dp` is positive
-        // there, the bound goes non-positive, and the enclosure collapses to the
-        // entire line — a cell that can be neither pruned nor certified monotone
-        // and therefore must split. In the summed form the ρ-dependent part is a
-        // sum of non-negatives, and `r0` is ρ-independent and therefore identical
-        // in every cell.
-        // `r0` is a KNOWN CONSTANT here, not an unknown to be bracketed.
+        // dp is monotone increasing, and it is enclosed through the SAME `r0 + Σ c²·u`
+        // decomposition the evaluator uses (see `dispersion_residual_parts`). A bound on the
+        // cancelling form `ywy − Σ c²·v` goes non-positive near the small-λ end of a saturated
+        // design, and the enclosure would collapse to the entire line.
         //
-        // #2694/#2703. Bracketing it as `[max(ywy − c2_hi, 0), ywy − c2_lo]`
-        // treated the cancellation's lost digits as uncertainty in the quantity
-        // being enclosed. On a design that reproduces its response the bracket
-        // becomes `[0, ~eps·ywy]`, `dp_lo` collapses onto `Σc²·u` — the ratio
-        // NUMERATOR's own scale — and `num_hi/dp_lo` reads `1.0` whatever the
-        // data, putting `V′`'s upper bound at `g1 + half_nu`. Measured: a
-        // ZERO-WIDTH enclosure of a `V′` of `−1.0` came back `[−1.0, +4.5]`,
-        // width `5.5 = half_nu` exactly, at three separate ρ.
+        // `r0` is a CONSTANT here, the value the evaluator reads, and enters as a point (#2694,
+        // #2703). The search certifies the stationary structure of the objective AS EVALUATED:
+        // every cell is audited against the computed endpoint jets, and the returned ρ̂ builds
+        // the computed fit. A bracket over the digits lost in `ywy − Σc²` would have the same
+        // width in every cell, so no bisection could remove it: `num_hi/dp_lo` would read `1.0`
+        // whatever the data, and `V′`'s enclosure would be `half_nu` wide even at zero cell
+        // width.
         //
-        // The width equalling a STRUCTURAL CONSTANT regardless of design is the
-        // tell: the residual term contributed nothing to the bound. And it could
-        // not be bisected away — the file's own comment says why, offered as
-        // reassurance: `r0` "is ρ-independent and therefore identical in every
-        // cell". A quantity identical in every cell is a CONSTANT, and a
-        // constant belongs in an enclosure as a point.
-        //
-        // The search certifies the stationary structure of the objective AS
-        // EVALUATED: the DFS audits every cell against the computed endpoint
-        // jets (`interval_contains(dv, ea.grad)`), `refine_stationary_rho_core`
-        // brackets sign changes of the computed gradient, and the returned ρ̂
-        // builds the computed fit. So the enclosure owes a bound on the
-        // evaluator's `V′`, and for that `r0` is the single value
-        // `dispersion_residual_parts` reads: the caller's own array entry. Forming it
-        // any other way is precisely the objective↔enclosure desync this file exists
-        // to prevent.
-        //
-        // Roundoff is still priced: `conservative_interval` at the end of this
-        // function pads the accumulated bounds by the operation-count budget.
+        // Roundoff is priced by `conservative_interval` at the end of this function.
         let r0 = unpenalized_residual[j];
         let dp_lo = add_down(r0, su_lo);
         let dp_hi = add_up(r0, su_hi);
@@ -4445,18 +4318,9 @@ fn profile_search_refusal(
         iterations: 0,
         final_value: e.cost,
         projected_grad_norm: e.grad.is_finite().then_some(e.grad.abs()),
-        // This route makes NO stationarity comparison, so it reports no
-        // bound (#2458/#2530).
-        //
-        // It used to report `GRAD_TOL·(1 + |V|)`, and I labelled that a
-        // gradient band of its own. Measuring instead of reading settles it:
-        // `GRAD_TOL` occurs exactly twice in this file — its definition and
-        // that message — so nothing ever compared against it. The acceptance
-        // criterion here is `width <= resolution * scale`, a BRACKET-WIDTH test
-        // in rho, and every refusal above is a bracket, enclosure or
-        // representability failure rather than a residual weighed against a
-        // band. Naming that number a rung made a false sentence more
-        // confident, which is the defect this pair of issues exists to remove.
+        // This route makes NO stationarity comparison, so it reports no bound (#2458, #2530):
+        // it accepts on `width <= resolution * scale`, a bracket width in rho, and every
+        // refusal above is a bracket, enclosure or representability failure.
         stationarity_standard: StationarityStandard::NoComparison,
         rho_checkpoint: vec![checkpoint],
     }
@@ -4672,19 +4536,13 @@ fn enumerate_and_select_rho_with_controls(
     let cap = controls.max_depth + 4;
     let lower_eval = eval(controls.lower);
     let upper_eval = eval(controls.upper);
-    // Every cell carries the objective jets of BOTH its endpoints. A bisection
-    // shares three of its four child endpoints with the parent — (a, mid) and
-    // (mid, b) reuse `a`, `b` and the ONE newly evaluated midpoint — so the DFS
-    // evaluates each ρ point exactly once instead of re-evaluating both
-    // endpoints of every popped cell. Each evaluation is an O(p) sweep over the
-    // penalty spectrum, and on the saturated p ≈ n designs where this search
-    // subdivides hardest that redundancy was two thirds of the evaluation work.
-    // `eval` is a deterministic function of ρ over borrowed data, so the reused
-    // jets are bit-identical to the recomputed ones (#2585).
-    // Each endpoint also carries a POINT enclosure of `V′` there — `enclose(x, x)`
-    // — which has no cell-width looseness at all, only the roundoff budget. It is
-    // the anchor of the mean-value tightening below, and is cached on the stack
-    // for the same reason the jets are: a bisection introduces exactly one new ρ.
+    // Every cell carries the objective jets of BOTH its endpoints. A bisection shares three of
+    // its four child endpoints with the parent, so the DFS evaluates each ρ point exactly once;
+    // each evaluation is an O(p) sweep over the penalty spectrum (#2585).
+    //
+    // Each endpoint also carries a POINT enclosure of `V′` there, `enclose(x, x)`, which has no
+    // cell-width looseness, only the roundoff budget. It is the anchor of the mean-value
+    // tightening below.
     let lower_point = enclose(controls.lower, controls.lower).0;
     let upper_point = enclose(controls.upper, controls.upper).0;
     let mut stack = vec![
@@ -4724,26 +4582,16 @@ fn enumerate_and_select_rho_with_controls(
         let (direct_dv, dvv) = enclose(a, b);
         // Mean-value tightening of the FIRST-derivative enclosure.
         //
-        // The direct enclosure bounds `V′ = g1 + ½ν·(dp′/dp)` by bounding the
-        // ratio's numerator and denominator independently. Each is tight to the
-        // cell width `h`, but their ratio then inherits `≈ 2h` of RELATIVE
-        // slack, and `½ν` multiplies it: the enclosure's width floors at `≈ ν·h`
-        // no matter how accurate the pieces are. Where `V′` itself is far
-        // smaller than `ν·h` — the whole small-λ stretch of a saturated design,
-        // whose `V′` decays like `e^ρ` — no cell can be pruned until
-        // `h ≲ |V′|/ν`, so the search bisects a wide band of ρ down to `~1e−6`
-        // and visits `∫ν/|V′| dρ ≈ 10⁷–10⁸` cells (gam#2585: measured 10⁶ cells
-        // per 164 s, all at depth 25, marching left to right across the window).
+        // The direct enclosure bounds `V′ = g1 + ½ν·(dp′/dp)` by bounding the ratio's numerator
+        // and denominator independently, so its width floors at `≈ ν·h` for a cell of width
+        // `h`. Where `V′` itself is far smaller than `ν·h`, as on the whole small-λ stretch of
+        // a saturated design, whose `V′` decays like `e^ρ`, no cell could be pruned until
+        // `h ≲ |V′|/ν`, and the search would visit `∫ν/|V′| dρ ≈ 10⁷–10⁸` cells (gam#2585).
         //
-        // But `V′` is differentiable on the cell with `V″` inside `dvv`, and
-        // both exact endpoint jets are already in hand, so the mean value
-        // theorem gives a second sound enclosure whose width is
-        // `(dvv.hi − dvv.lo)·h` — proportional to the CURVATURE spread rather
-        // than to `ν`, and therefore vanishing with the cell. Intersecting two
-        // sound enclosures is sound, and both endpoint jets lie in the
-        // intersection by construction, so the containment audit below is
-        // unaffected. Nothing new is computed: `ea`, `eb` and `dvv` are already
-        // on hand at this point.
+        // `V″` lies inside `dvv` on the cell and both exact endpoint jets are in hand, so the
+        // mean value theorem gives a second sound enclosure of width `(dvv.hi − dvv.lo)·h`,
+        // which vanishes faster than the cell. The intersection of two sound enclosures is
+        // sound and contains both endpoint jets, so the containment audit below is unaffected.
         let dv = widen_to_include(
             intersect_intervals(
                 direct_dv,
@@ -5146,53 +4994,27 @@ mod tests {
         }
     }
 
-    /// #2694 / #2703 — a ZERO-WIDTH enclosure must SIGN an order-one `V′`.
+    /// #2694, #2703: a ZERO-WIDTH enclosure must SIGN an order-one `V′`.
     ///
-    /// `enumerate_and_select_rho_with_controls` anchors its mean-value tightening
-    /// on `enclose(x, x)` and states, at the `lower_point` / `upper_point`
-    /// bindings, that such a point enclosure "has no cell-width looseness at all,
-    /// only the roundoff budget". Both witnesses measured that false: at ZERO
-    /// cell width the enclosure of a `V′` whose exact value was `-4.0` came back
-    /// `[-4.0, +18.0]`.
+    /// `enumerate_and_select_rho_with_controls` anchors its mean-value tightening on
+    /// `enclose(x, x)`, which may carry the roundoff budget and nothing else. The ρ-independent
+    /// `r0` therefore enters the enclosure as a point: bracketed over the digits its
+    /// cancellation destroys, it would leave a width that no bisection removes.
     ///
-    /// Cause. `dp = max(ywy − Σc², 0) + Σc²·u` (see `dispersion_residual_parts`).
-    /// On a design that reproduces its response exactly the subtraction cancels;
-    /// the enclosure used to BRACKET `r0` over the digits that cancellation
-    /// destroyed, so its lower bound clamped to `0`, `dp_lo` collapsed onto
-    /// `Σc²·u` — the ratio NUMERATOR's own scale — and `num_hi / dp_lo` read
-    /// `1.0` regardless of the data, putting `V′`'s upper bound at
-    /// `g1 + half_nu`. `r0` is ρ-INDEPENDENT, so that width survived every
-    /// bisection and was present at zero width: a formula defect, not a
-    /// tightening one, which is why no amount of subdivision removed it and why
-    /// the repair is to carry `r0` as the point the evaluator already uses.
+    /// Two fixtures bound the regime from both sides:
     ///
-    /// Two fixtures, bounding the regime from BOTH sides:
+    /// * CONTROL: a perfect fit whose cancellation is EXACT (small integer design, response
+    ///   exactly in the column span), so `ywy − Σc²` is `0` and the enclosure is sharp either
+    ///   way.
+    /// * WITNESS: a CONSTANT response, in the span of the basis AND in the null space of the
+    ///   penalty, on an irrational (periodic-harmonic) basis, so the cancellation is INEXACT.
     ///
-    /// * CONTROL — a perfect fit whose cancellation is EXACT (small integer
-    ///   design, response exactly in the column span). `r0` is then `[0, 0]`:
-    ///   zero WIDTH, `dp_hi` collapses together with `dp_lo`, and the enclosure
-    ///   stays sharp. This side is measured green on #2703 and must keep passing;
-    ///   if it ever fails, the gate is broken rather than the code.
-    /// * WITNESS — the #2694 harvest regime rebuilt without gam-sae: a CONSTANT
-    ///   response, lying in the span of the basis AND in the null space of the
-    ///   penalty, on an irrational (periodic-harmonic) basis so the cancellation
-    ///   is INEXACT. This is the side the defect fired on; it is green since the
-    ///   `r0`-as-a-point repair in `reml_deriv_enclosure`.
-    ///
-    /// What the sharpness clause asserts carries no invented constant: an
-    /// enclosure whose WIDTH exceeds the magnitude of the value it encloses
-    /// cannot sign that value, and `dv.lo > 0 || dv.hi < 0` is precisely what the
-    /// branch-and-bound prunes on. `ORDER_ONE_DERIVATIVE` selects WHICH ρ the
-    /// property is asserted at — near a genuine stationary point straddling zero
-    /// is the correct answer — it is not a looseness allowance.
-    ///
-    /// NOT asserted: `r0_hi > 0` numerically. `r0_lo` / `r0_hi` are locals of
-    /// `reml_deriv_enclosure`, and recomputing them here would make the
-    /// gate a copy of the rule it guards. The regime is pinned instead by the
-    /// perfect fit itself — reported through the evaluator's own
-    /// `dispersion_residual_parts` — together with the exact-cancellation CONTROL
-    /// carried as the other side of the cliff. A fixture that drifts to a
-    /// non-interpolating design trips the regime clause rather than going green.
+    /// An enclosure wider than the magnitude of the value it encloses cannot sign that value,
+    /// and `dv.lo > 0 || dv.hi < 0` is what the branch-and-bound prunes on.
+    /// `ORDER_ONE_DERIVATIVE` selects WHICH ρ the property is asserted at (near a genuine
+    /// stationary point, straddling zero is the correct answer); it is not a looseness
+    /// allowance. The perfect fit is asserted through the evaluator's own
+    /// `dispersion_residual_parts`, so a fixture that stops interpolating fails.
     #[test]
     fn point_enclosure_must_sign_an_order_one_derivative_2694_2703() {
         // The smallest `|V′|` at which the gate demands a SIGN. It selects which
@@ -5286,13 +5108,11 @@ mod tests {
             );
         }
 
-        // ---- WITNESS: the #2694 harvest regime ------------------------------
-        // A constant response on a periodic-harmonic basis. The constant is the
-        // basis's own first column (so the fit is exact) AND spans the penalty's
-        // null space (so no penalized direction carries any mass). The basis
-        // values are irrational, so `Σc²` reaches `ywy` through a different
-        // rounding path than the direct `ywy` sum and the cancellation is
-        // INEXACT — which is the part a small integer design cannot produce.
+        // WITNESS: a constant response on a periodic-harmonic basis. The constant is the
+        // basis's own first column (so the fit is exact) AND spans the penalty's null space (so
+        // no penalized direction carries any mass). The basis values are irrational, so `Σc²`
+        // reaches `ywy` through a different rounding path than the direct `ywy` sum and the
+        // cancellation is INEXACT.
         let n = 12usize;
         let witness_x = Array2::<f64>::from_shape_fn((n, 3), |(row, col)| {
             let t = 2.0 * std::f64::consts::PI * (row as f64) / (n as f64);
@@ -5353,9 +5173,7 @@ mod tests {
             );
         }
 
-        // Engagement report. A green here is only meaningful if the sharpness
-        // property was actually asserted, so the counts are printed rather than
-        // left to be inferred from the absence of a panic.
+        // The counts show at how many ρ the sharpness property was asserted.
         println!(
             "[2694-gate] CONTROL asserted at {control_asserted} rho, WITNESS \
              asserted at {witness_asserted} rho, failed clauses {}, witness \
@@ -5382,63 +5200,8 @@ mod tests {
         );
     }
 
-    /// #2703 — the ρ enumerator must RESOLVE an objective that is flat toward the
-    /// small-λ box endpoint, and must still REFUSE structure it genuinely cannot
-    /// resolve at its own resolution.
-    ///
-    /// The six `gam-sae inference::` failures this issue was filed on all carried
-    /// ONE byte-identical refusal — "stationary structure remained non-monotone on
-    /// `[-30, -29.999999999972715]` … deepest bisection 41" — and `60/2^41` is
-    /// exactly that interval's width, so the search descended a SINGLE branch to
-    /// the resolution floor at the lower rail: at every level the right half was
-    /// pruned and the left half could not be.
-    ///
-    /// The cause was not a missing corner case in the enumerator. It was an
-    /// enclosure that could not tighten. `r0 = ywy − Σc²` was BRACKETED over the
-    /// digits its cancellation destroys; `r0` is ρ-INDEPENDENT, so that width
-    /// survived every bisection — it was present at ZERO cell width — `dp_lo`
-    /// collapsed onto the ratio numerator's own scale, `num_hi/dp_lo` read `1.0`
-    /// whatever the data, and `V′`'s enclosure came out `half_nu` wide. An
-    /// enclosure wider than the value it encloses can never satisfy
-    /// `dv.lo > 0 || dv.hi < 0`, at any depth, so nothing could prune and the
-    /// walk to the floor was structurally forced. The repair carries `r0` as the
-    /// point the evaluator itself uses (see the comment at `r0` in
-    /// `reml_deriv_enclosure`).
-    ///
-    /// The gate beside this one pins the enclosure's sharpness directly. This one
-    /// pins the CONSEQUENCE, at the enumerator, because that is where #2703 was
-    /// observed and where a future regression would surface:
-    ///
-    /// * WITNESS — an interpolating design in the same regime as the six fixtures:
-    ///   a constant response lying in the span of the basis AND in the null space
-    ///   of the penalty, on an irrational (periodic-harmonic) basis so the
-    ///   cancellation is INEXACT rather than bit-exact. The full production
-    ///   branch-and-bound must return a SELECTION on it rather than the
-    ///   unresolvable-structure refusal. A regime clause asserts the design still
-    ///   interpolates, so a fixture that drifts out of the regime fails loudly
-    ///   instead of going silently green. Measured: it selects the domain ceiling,
-    ///   a RAIL answer — reached rather than refused, which is the whole verdict
-    ///   #2703 was denied. The clause does not assert WHICH rail: the search
-    ///   certifies no interior stationary point, not a direction.
-    /// * POSITIVE CONTROL — the refusal must survive. A guard that can no longer
-    ///   fire is the defect one level up, and the enclosure repair is only safe
-    ///   because it changes the enclosure's TIGHTNESS and not when the enumerator
-    ///   returns `Ok`. An objective whose stationary points are spaced BELOW the
-    ///   search's own bracket resolution genuinely cannot be enumerated at that
-    ///   resolution, and must still be refused with that verdict.
-    /// * NEGATIVE CONTROL — the same synthetic family with the oscillation removed
-    ///   is smooth and unimodal, and must be ACCEPTED at its analytic root. Without
-    ///   it, a harness that refused everything would read as a passing positive
-    ///   control.
-    ///
-    /// Nothing here is a wall-clock budget or an invented tolerance: the positive
-    /// control's frequency is derived from `RHO_BRACKET_RESOLUTION` — the search's
-    /// own certified resolution — its amplitude from that frequency, and the
-    /// negative control's admissible offset from the search's own bracket-width
-    /// acceptance rule.
-    /// The interval the synthetic profiles below are defined on. These
-    /// fixtures are closures in ρ with no penalty spectrum behind them, so
-    /// there is no derived domain to read; the interval is the fixture's own.
+    /// The interval the synthetic profiles below are defined on: they are closures in ρ with no
+    /// penalty spectrum behind them.
     const SYNTHETIC_PROFILE_DOMAIN: (f64, f64) = (-30.0, 30.0);
 
     /// The production controls on a fixture's own derived domain.
@@ -5447,6 +5210,21 @@ mod tests {
         ProfileSearchControls::for_domain(lower, upper)
     }
 
+    /// #2703: the ρ enumerator RESOLVES an objective that is flat toward the small-λ endpoint,
+    /// and still REFUSES structure it cannot resolve at its own resolution.
+    ///
+    /// * WITNESS: an interpolating design, a constant response in the span of the basis AND in
+    ///   the null space of the penalty, on an irrational (periodic-harmonic) basis. The full
+    ///   production branch-and-bound must return a SELECTION on it. Which one is not asserted:
+    ///   the search certifies no interior stationary point, not a direction.
+    /// * POSITIVE CONTROL: an objective whose stationary points are spaced BELOW the search's
+    ///   own bracket resolution must be refused as unresolvable.
+    /// * NEGATIVE CONTROL: the same synthetic family without the oscillation is smooth and
+    ///   unimodal, and must be ACCEPTED at its analytic root.
+    ///
+    /// The positive control's frequency is derived from `RHO_BRACKET_RESOLUTION`, its amplitude
+    /// from that frequency, and the negative control's admissible offset from the search's own
+    /// bracket-width acceptance rule.
     #[test]
     fn rho_enumeration_resolves_the_small_lambda_rail_and_still_refuses_unresolvable_structure_2703()
      {
@@ -5549,14 +5327,11 @@ mod tests {
             )),
         }
 
-        // ---- the synthetic family shared by both controls -------------------
-        // `V(ρ) = ½(ρ − CENTRE)² + amplitude·sin(wavenumber·ρ)` with SOUND
-        // (superset) enclosures of `V′` and `V″` over any cell: `V′` is bounded by
-        // its linear part over `[a, b]` widened by the oscillation's own swing
-        // `|amplitude·wavenumber|`, and `V″` by `1 ± |amplitude·wavenumber²|`.
-        // Passing the enumerator an objective directly is what lets the controls
-        // state the STRUCTURE under test rather than hunt for a design that
-        // happens to have it.
+        // The synthetic family of both controls:
+        // `V(ρ) = ½(ρ − CENTRE)² + amplitude·sin(wavenumber·ρ)` with SOUND (superset)
+        // enclosures over any cell. `V′` is bounded by its linear part over `[a, b]` widened by
+        // the oscillation's own swing `|amplitude·wavenumber|`, and `V″` by
+        // `1 ± |amplitude·wavenumber²|`.
         const CENTRE: f64 = 0.5;
         let objective = |amplitude: f64, wavenumber: f64| {
             move |rho: f64| {
@@ -5591,13 +5366,10 @@ mod tests {
             }
         };
 
-        // ---- POSITIVE CONTROL: the refusal must still fire -------------------
-        // One oscillation per QUARTER of the search's own bracket resolution, so
-        // consecutive stationary points are closer together than the finest
-        // bracket the search is permitted to certify — "unresolvable" stated in
-        // the search's own units. The amplitude then follows from
-        // `amplitude·wavenumber = 1`: an order-one swing in `V′`, so the cells
-        // near `CENTRE` genuinely cannot be signed.
+        // POSITIVE CONTROL: one oscillation per QUARTER of the search's own bracket resolution,
+        // so consecutive stationary points are closer together than the finest bracket the
+        // search may certify. The amplitude follows from `amplitude·wavenumber = 1`: an
+        // order-one swing in `V′`, so the cells near `CENTRE` cannot be signed.
         let unresolvable_wavenumber = std::f64::consts::TAU / (0.25 * RHO_BRACKET_RESOLUTION);
         let unresolvable_amplitude = 1.0 / unresolvable_wavenumber;
         let mut positive_control_verdict = String::new();
@@ -5714,17 +5486,14 @@ mod tests {
         assert!(result.edf <= x.ncols() as f64 + 1.0e-10);
     }
 
-    /// #2830: assembling `X'X + exp(rho) S` in the user's coordinates loses
-    /// positive definiteness around rho=30 even when X is full rank and S is
-    /// PSD. A start on that wall must stay numerically feasible and converge.
+    /// #2830: assembling `X'X + exp(rho) S` in the user's coordinates loses positive
+    /// definiteness around rho=30 even when X is full rank and S is PSD. A start on that wall
+    /// must stay numerically feasible and converge.
     ///
-    /// The criterion has an interior minimum and, at λ → ∞ in both blocks, a
-    /// flat top, the penalty-null-space fit, whose slope and curvature decay
-    /// like `e^{-ρ}`. Certified at the criterion's statistical resolution, the
-    /// search from the wall stopped on that top. Against the profile's own
-    /// rounding bands the top is not a certified stationary point, so the
-    /// Newton trust region descends from it and both starts reach the one
-    /// interior minimum.
+    /// The criterion has an interior minimum and, at λ → ∞ in both blocks, a flat top, the
+    /// penalty-null-space fit, whose slope and curvature decay like `e^{-ρ}`. Against the
+    /// profile's own rounding bands the top is not a certified stationary point, so the Newton
+    /// trust region descends from it and both starts reach the one interior minimum.
     #[test]
     fn block_reml_large_strength_start_is_coordinate_stable_2830() {
         let mut first = Array2::<f64>::zeros((12, 2));
@@ -5857,24 +5626,16 @@ mod tests {
         assert!((fit.sigma2 - 0.5).abs() <= 1.0e-9);
     }
 
-    /// gam#2585: a SATURATED design (`p = n`, zero residual degrees of freedom)
-    /// must not lose its profiled residual to cancellation.
+    /// gam#2585: a SATURATED design (`p = n`, zero residual degrees of freedom) must not lose
+    /// its profiled residual to cancellation.
     ///
-    /// With `X = I_n` the unpenalized fit interpolates, so `r0 = ywy − Σ c²` is
-    /// exactly `0` and the whole profiled residual is `dp(ρ) = Σ c²·u(ρ)`. At the
-    /// ρ window's small-λ end that is tiny but strictly positive — here
-    /// `u ≈ 9.4e−17`, small enough that `v = 1 − u` rounds to exactly `1.0`.
-    /// Computing `dp` as the DIFFERENCE `ywy − Σ c²·v` therefore returns `0` (or
-    /// a negative rounding artefact) and destroys the quantity outright: the
-    /// domain check refuses the fit, and the interval enclosure collapses to the
-    /// entire line, which the branch-and-bound can neither prune nor certify
-    /// monotone and must therefore split.
+    /// With `X = I_n` the unpenalized fit interpolates, so `r0` is exactly `0` and the whole
+    /// profiled residual is `dp(ρ) = Σ c²·u(ρ)`. At the small-λ end that is tiny but strictly
+    /// positive, while `v = 1 − u` rounds to exactly `1.0`, so the DIFFERENCE `ywy − Σ c²·v`
+    /// would return `0` or a negative rounding artefact.
     ///
-    /// The summed decomposition `dp = r0 + Σ c²·u` has no cancellation in its
-    /// ρ-dependent part, so both survive. Pinned here on both halves: the fit
-    /// completes, and the leftmost cell's enclosure is finite AND contains the
-    /// endpoint jets the evaluator actually produces — a tight enclosure that
-    /// excluded them would be worse than a wide one.
+    /// Pinned on both halves: the fit completes, and the leftmost cell's enclosure is finite
+    /// AND contains the endpoint jets the evaluator actually produces.
     #[test]
     fn saturated_design_keeps_a_finite_small_lambda_enclosure_2585() {
         let n = 8usize;
@@ -5954,23 +5715,16 @@ mod tests {
             "saturated profiled dispersion collapsed to {sigma2:?}"
         );
 
-        // Deliberately NOT asserted: that the certified search returns a ρ̂ here.
-        // `p = n` forces `penalty_rank = p − nullity = n − nullity = ν`, and with
-        // that equality `V′(ρ) → ½(ν − rank) = 0` as ρ → −∞ identically. On this
-        // 8×8 fixture `V′(−30)` is 4e−16 — the profile is stationary at the
-        // window edge to machine precision, so no enclosure can certify a sign
-        // and a typed refusal is the honest verdict. That is a statement about
-        // the estimand, not about this file's arithmetic, and it is the reason
-        // the assertions above are about the ENCLOSURE and the JET rather than
-        // about a returned λ̂.
+        // NOT asserted: that the certified search returns a ρ̂ here. `p = n` forces
+        // `penalty_rank = p − nullity = n − nullity = ν`, and with that equality
+        // `V′(ρ) → ½(ν − rank) = 0` as ρ → −∞ identically. On this 8×8 fixture `V′(−30)` is
+        // 4e−16, so no enclosure can certify a sign and a typed refusal is the right verdict.
     }
 
-    /// Profiling must be invariant to both gauges of the same penalized
-    /// function: scaling `S -> αS` translates `rho -> rho-log(α)`, while the
-    /// coefficient-chart change `X -> X/c`, `S -> S/c²`, `β -> cβ` leaves rho
-    /// unchanged. In both cases the fitted function and REML evidence are the
-    /// same. This is a regression on the canonical certified solver, not a
-    /// second implementation of its objective or λ search.
+    /// Profiling is invariant to both gauges of the same penalized function: scaling `S -> αS`
+    /// translates `rho -> rho-log(α)`, while the coefficient-chart change `X -> X/c`,
+    /// `S -> S/c²`, `β -> cβ` leaves rho unchanged. The fitted function and REML evidence are
+    /// the same in both cases.
     #[test]
     fn profiled_gaussian_reml_is_penalty_scale_and_coefficient_chart_invariant_2496() {
         let x = array![[1.0], [0.0], [0.0]];
@@ -6220,15 +5974,12 @@ mod tests {
         (designs, penalties, y, start)
     }
 
-    /// Problems the hand-rolled block-orthogonal outer loop refused from both
-    /// the default start and a far one ("did not converge within N outer
-    /// passes": its clamped fixed-point steps stalled with the score residual
-    /// already at roundoff) are minimised by `opt`'s Newton trust region on
-    /// the exact profiled jet. Each fit is a stationary point the Newton
-    /// decrement certifies against the jet's own rounding bands, and both
-    /// starts reach the same score.
+    /// Problems on which a clamped fixed-point iteration stalls with the score residual already
+    /// at roundoff. `opt`'s Newton trust region minimises them on the exact profiled jet: each
+    /// fit is a stationary point the Newton decrement certifies against the jet's own rounding
+    /// bands, and the default start and a far one reach the same score.
     #[test]
-    fn block_orthogonal_fits_the_old_outer_loop_refused_are_certified_minima() {
+    fn block_orthogonal_fits_where_fixed_points_stall_are_certified_minima() {
         for seed in [0u64, 1, 2, 3, 8, 12, 23, 27] {
             let (designs, penalties, y, start) = random_block_orthogonal_case(seed);
             let n = y.nrows();
@@ -6388,11 +6139,10 @@ mod tests {
 
     #[test]
     fn block_orthogonal_shared_scale_fit_carries_a_score_certificate() {
-        // Two mutually orthogonal ±1 blocks (Hadamard columns) with full-rank
-        // penalties. A minted fit must satisfy the joint first-order REML
-        // score certificate at its own returned iterate — re-derived here from
-        // the same production primitives the solver certifies with, so a
-        // regression that lets an iteration cap select the estimator fails.
+        // Two mutually orthogonal ±1 blocks (Hadamard columns) with full-rank penalties. A fit
+        // must satisfy the joint first-order REML score certificate at its own returned
+        // iterate, re-derived here from the same production primitives the solver certifies
+        // with.
         let c0 = [1.0_f64; 8];
         let c1 = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0];
         let c2 = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
@@ -6495,25 +6245,24 @@ mod tests {
         assert!(err.to_string().contains("weighted cross-product"));
     }
 
-    /// #2280: the block-orthogonal profiled residual `q` resolves a residual its
-    /// defining subtraction `ywy − Σ_b rhs_bᵀ·(G_b + λ_bS_b)⁻¹·rhs_b` loses.
+    /// #2280: the block-orthogonal profiled residual `q` resolves a residual its defining
+    /// subtraction `ywy − Σ_b rhs_bᵀ·(G_b + λ_bS_b)⁻¹·rhs_b` loses.
     ///
-    /// Probe job 1162960's worst shape: two W-orthogonal blocks `U_b·Σ·Vᵀ` over
-    /// disjoint DCT-IV columns, a planted component `ρ·e` outside both, and the
-    /// response on every singular direction (`y = U·1 + ρ·e`), so the unpenalized
-    /// coefficients grow like `1/σ_min`. At `λ = e⁻⁶⁰` the penalized part stays far
-    /// below the planted residual.
+    /// Two W-orthogonal blocks `U_b·Σ·Vᵀ` over disjoint DCT-IV columns, a planted component
+    /// `ρ·e` outside both, and the response on every singular direction (`y = U·1 + ρ·e`), so
+    /// the unpenalized coefficients grow like `1/σ_min`. At `λ = e⁻⁶⁰` the penalized part stays
+    /// far below the planted residual.
     ///
-    /// The reference is independent of both routes. One SVD `X = U·Σ·Vᵀ` of the
-    /// concatenated design diagonalizes the joint problem under `S = I` in both blocks
-    /// at one `λ`, so `q = ‖y − U·Uᵀy‖² + Σ_k (u_kᵀy)²·λ/(σ_k² + λ)`.
+    /// The reference is independent of both routes. One SVD `X = U·Σ·Vᵀ` of the concatenated
+    /// design diagonalizes the joint problem under `S = I` in both blocks at one `λ`, so
+    /// `q = ‖y − U·Uᵀy‖² + Σ_k (u_kᵀy)²·λ/(σ_k² + λ)`.
     ///
     /// The band is the least-squares residual band of
-    /// `the_unpenalized_residual_survives_a_condition_number_of_1e12_2280`: a backward
-    /// error `γ` on the design and response moves `‖r‖²` by `2‖r‖·γ·(‖X‖_F·‖β‖ + ‖y‖)`
-    /// at first order, and by `γ·κ·‖r‖` inside the column space at second order. The
-    /// penalized part adds `u_max` times the rotation's `2γ·(1 + √p)·‖y‖²`. Both routes
-    /// carry the band, so their difference is allowed it twice.
+    /// `the_unpenalized_residual_survives_a_condition_number_of_1e12_2280`: a backward error
+    /// `γ` on the design and response moves `‖r‖²` by `2‖r‖·γ·(‖X‖_F·‖β‖ + ‖y‖)` at first
+    /// order, and by `γ·κ·‖r‖` inside the column space at second order. The penalized part adds
+    /// `u_max` times the rotation's `2γ·(1 + √p)·‖y‖²`. Both routes carry the band, so their
+    /// difference is allowed it twice.
     #[test]
     fn the_block_orthogonal_profiled_residual_survives_a_response_on_the_smallest_directions_2280()
     {
@@ -7535,14 +7284,10 @@ mod tests {
         }
     }
 
-    /// One-mode profiled REML has an analytic stationary point. With
-    /// `q = c²`, irreducible residual `r`, residual dof `n`, and `t = λδ`,
+    /// One-mode profiled REML has an analytic stationary point. With `q = c²`, irreducible
+    /// residual `r`, residual dof `n`, and `t = λδ`,
     ///
-    /// `dp(t) = r + q t/(1+t)` and `V'(rho)=0`
-    /// iff `t = r / ((n-1)q-r)`.
-    ///
-    /// This pins the objective actually implemented here (dispersion profiled
-    /// at every rho), not the fixed-sigma surrogate proposed in #2312.
+    /// `dp(t) = r + q t/(1+t)` and `V'(rho)=0` iff `t = r / ((n-1)q-r)`.
     #[test]
     fn profiled_one_mode_certificate_matches_analytic_root_and_ignores_seed_as_candidate() {
         let delta = 4.0;
@@ -7988,12 +7733,9 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     );
     let k_matrix = domain.certify_joint_coefficient_map(z.view(), weights, lambdas.view())?;
 
-    // The one-block forward is an exact algebraic reduction through the
-    // established scalar closed-form solver.  Its VJP must reduce through the
-    // same implementation as well: doing so preserves the scalar solver's
-    // grid-free stationary-root selection and all of its boundary semantics,
-    // rather than asking a nominally equivalent multi-block derivation to
-    // reproduce them to roundoff.
+    // The one-block forward is an exact algebraic reduction through the scalar closed-form
+    // solver, so its VJP reduces through the same implementation and shares its root selection
+    // and boundary semantics.
     if f_blocks == 1 {
         let mut upstream_lambda = grad_lambdas.map_or(0.0, |gradient| gradient[0]);
         if let Some(gradient) = grad_log_lambdas {
@@ -8484,44 +8226,25 @@ pub fn dense_fisher_gaussian_fit(
     })
 }
 
-/// #2723 — the perfect-fit refusal must be a property of the DESIGN, not of the
-/// sign of the last rounding.
+/// #2723: the perfect-fit refusal is a property of the DESIGN, not of the sign of the last
+/// rounding. With the bare bar `residual > 0.0` design A below would be accepted, at a residual
+/// of `1.8e-15` against a resolution of `4.2e-13`.
 ///
-/// Positive control, MEASURED rather than argued: with the bar reverted to the
-/// bare `residual > 0.0` and nothing else changed, the refusal tests go red and
-/// name the design the issue measured as wrongly accepted —
-///
-/// ```text
-///   A irrational basis, constant response:      residual 1.776357e-15,
-///                                               ywy 5.880000e0,   resolution 4.177991e-13
-/// ```
-///
-/// while `a_genuine_residual_is_accepted_at_every_scale` stays green, so the
-/// reverted bar fails for the reason under test rather than by refusing (or
-/// accepting) everything. The accepted residual sits two orders BELOW its own
-/// resolution — the old predicate was reading debris.
-///
-/// A response that interpolates exactly but carries mass on a PENALIZED
-/// direction is a different case, and it is not a perfect fit of the profile:
-/// at the domain's lower edge `ρ_min = ln √ε − ln δ_max` the penalized residual
-/// `Σ c²·u(ρ_min)` is `c²·√ε/(1+√ε)`, a genuine positive deviance of the
-/// penalized fit. It was once measured at `3.743049e-13` only because the
-/// search box then extended far below the resolvable domain; on the derived
-/// domain it is `5.960464e-7` for `y = X·[1, 2]`, and the bar accepts it.
+/// A response that interpolates exactly but carries mass on a PENALIZED direction is not a
+/// perfect fit of the profile: at the domain's lower edge `ρ_min = ln √ε − ln δ_max` the
+/// penalized residual `Σ c²·u(ρ_min)` is `c²·√ε/(1+√ε)`, a genuine positive deviance of the
+/// penalized fit, and the bar accepts it.
 #[cfg(test)]
 mod perfect_fit_refusal_tests {
     use super::*;
     use ndarray::array;
 
-    /// Build the three zero-profile-residual designs of #2723. Every response
-    /// lies exactly in its design's column span with no mass on a penalized
-    /// direction, so the profiled deviance is EXACTLY zero at every `ρ`. They
-    /// differ only in how the floating-point debris of `ywy − Σc²` lands — the
-    /// accident the old `residual > 0.0` bar was actually reading.
+    /// The three zero-profile-residual designs of #2723. Every response lies exactly in its
+    /// design's column span with no mass on a penalized direction, so the profiled deviance is
+    /// EXACTLY zero at every `ρ`. They differ only in how the rounding of `ywy − Σc²` lands.
     fn zero_residual_designs() -> Vec<(&'static str, Array2<f64>, Array2<f64>, Array2<f64>)> {
-        // A: constant response on an irrational (periodic-harmonic) basis. The
-        // cancellation is INEXACT and landed POSITIVE (+1.776e-15), which is the
-        // only reason the old bar accepted it.
+        // A: constant response on an irrational (periodic-harmonic) basis. The cancellation is
+        // INEXACT and lands POSITIVE (+1.776e-15).
         let n = 12usize;
         let a_x = Array2::<f64>::from_shape_fn((n, 3), |(row, col)| {
             let t = 2.0 * std::f64::consts::PI * (row as f64) / (n as f64);
@@ -8534,9 +8257,8 @@ mod perfect_fit_refusal_tests {
         let a_y = Array2::<f64>::from_elem((n, 1), 0.7);
         let a_penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-        // C: constant response on an exact integer basis, all mass in `null(S)`.
-        // Statistically identical to A; the old bar refused it purely because the
-        // integer basis put the debris on the other side and left `Σc²·u = 0`.
+        // C: constant response on an exact integer basis, all mass in `null(S)`. Statistically
+        // identical to A; here the rounding lands on the other side and `Σc²·u = 0`.
         let c_x = array![[1.0, 0.0], [1.0, 1.0], [1.0, 2.0], [1.0, 3.0], [1.0, 4.0]];
         let c_y = array![[1.0], [1.0], [1.0], [1.0], [1.0]];
         let c_penalty = array![[0.0, 0.0], [0.0, 1.0]];
@@ -8889,20 +8611,14 @@ mod perfect_fit_refusal_tests {
 
 /// #2740: one eigenvalue array, one range/null predicate.
 ///
-/// `cache.penalty_eigenvalues` used to be partitioned three different ways in
-/// this file — the relative `δ > EIGEN_REL_TOL·max|δ|` that DEFINES
-/// `penalty_rank`, an absolute `δ > 0.0`, and an absolute `δ == 0.0`. The
-/// eigensolver returns a numerically null direction as a small POSITIVE number,
-/// so those three answers disagree on exactly that direction: it is in the range
-/// set by one test, out of the null set by another, and out of the range set by
-/// the third. A `ln`-sum taken over one population and then differenced against
-/// a count taken under another is wrong by precisely the terms the two
-/// populations disagree about.
+/// The eigensolver returns a numerically null direction as a small POSITIVE number, so
+/// `δ > EIGEN_REL_TOL·max|δ|`, which defines `penalty_rank`, disagrees with `δ > 0.0` and
+/// `δ == 0.0` on exactly that direction. A `ln`-sum over one population differenced against a
+/// count of another is wrong by the terms they disagree about.
 ///
-/// Every test below is built on a spectrum that carries such a DISPUTED band —
-/// eigenvalues strictly positive and strictly below the range tolerance — so a
-/// green here cannot come from a fixture on which the predicates happen to
-/// agree; each test states its own non-vacuity control.
+/// Every test below is built on a spectrum that carries such a DISPUTED band, eigenvalues
+/// strictly positive and strictly below the range tolerance, and states its own non-vacuity
+/// control.
 #[cfg(test)]
 mod eigenvalue_range_predicate_agreement_2740_tests {
     use super::*;
@@ -8943,14 +8659,12 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
         }
     }
 
-    /// Range: `4.0` and `1.0`. Disputed (positive, below `4.0·1e-10 = 4e-10`):
-    /// `5.0e-11` and `3.2e-18` — the second is the magnitude #2739 MEASURED on an
-    /// ordinary second-difference penalty. Null: an exact `0.0`.
+    /// Range: `4.0` and `1.0`. Disputed (positive, below `4.0·1e-10 = 4e-10`): `5.0e-11` and
+    /// `3.2e-18`, the second being the magnitude an ordinary second-difference penalty leaves
+    /// (#2739). Null: an exact `0.0`.
     ///
-    /// `logdet_penalty_positive` is set to the log-determinant over the range
-    /// directions, as in the natural penalty rank calculation on a real cache:
-    /// it is the quantity the compactified limit differences
-    /// the eigenvalue sum against, so the fixture must denominate it the same way.
+    /// `logdet_penalty_positive` is the log-determinant over the range directions, as on a real
+    /// cache: the compactified limit differences the eigenvalue sum against it.
     fn disputed_band_cache() -> GaussianRemlEigenCache {
         let eigenvalues = array![0.0, 3.2e-18, 5.0e-11, 1.0, LARGEST];
         let p = eigenvalues.len();
@@ -9061,10 +8775,9 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
             term.grad
         );
 
-        // NON-VACUITY: at the domain ceiling the disputed band is saturated, so the
-        // `δ > 0.0` population would have left most of a whole mode in the
-        // gradient — the two predicates are separated here by far more than the
-        // bound above.
+        // NON-VACUITY: at the domain ceiling the disputed band is saturated, so a `δ > 0.0`
+        // population would leave most of a whole mode in the gradient, far more than the bound
+        // above.
         let disputed_trace: f64 = (0..spectrum.len())
             .filter(|index| spectrum.get(*index) == 0.0)
             .map(|index| {
