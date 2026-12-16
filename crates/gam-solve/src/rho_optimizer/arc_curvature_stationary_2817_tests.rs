@@ -22,6 +22,7 @@
 // to be left, and the most a step may buy for the rung to decide.
 
 use super::*;
+use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::array;
 use opt::OperatorObjective;
 
@@ -148,6 +149,8 @@ fn drive_arc_oracle_publishing_2817(
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Either);
     let scripted_hessian = hessian.clone();
+    let (curvatures, _) = hessian.eigh(faer::Side::Lower).expect("scripted Hessian");
+    let saddle = curvatures.iter().any(|&curvature| curvature < 0.0);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         move |_: &mut (), theta: &Array1<f64>| Ok(value(theta)),
@@ -221,6 +224,7 @@ fn drive_arc_oracle_publishing_2817(
             bridge.cost_stall.as_ref(),
             escapes,
             outcome.is_ok(),
+            saddle,
         );
         match outcome {
             Ok(value) => outcomes.push(Ok(value)),
@@ -1334,6 +1338,7 @@ fn drive_operator_oracle_2817(
             bridge.cost_stall.as_ref(),
             escapes,
             outcome.is_ok(),
+            false,
         );
         match outcome {
             Ok(value) => outcomes.push(Ok(value)),

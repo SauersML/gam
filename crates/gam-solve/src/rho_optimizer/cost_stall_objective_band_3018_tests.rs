@@ -591,6 +591,7 @@ fn drive_first_order_batches_3018(
             bridge.cost_stall.as_ref(),
             escapes,
             outcome.is_ok(),
+            false,
         );
         if outcome.is_err() {
             stopped = true;
