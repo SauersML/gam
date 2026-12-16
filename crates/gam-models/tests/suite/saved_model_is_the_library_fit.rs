@@ -2,8 +2,8 @@
 //! notes and the removed-term records of the fit the library call returns, for
 //! every family.
 //!
-//! Each case also prints one digest per saved field, so two builds can be
-//! compared field by field on the same requests.
+//! Each case also prints one digest per saved field, nested ones included, so two
+//! builds can be compared field by field on the same requests.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -99,6 +99,23 @@ fn unified(result: &FitResult) -> Option<&UnifiedFitResult> {
     }
 }
 
+/// One digest per non-null field, down to `depth` levels of nesting.
+fn push_digests(path: &str, value: &serde_json::Value, depth: usize, digests: &mut Vec<String>) {
+    match value.as_object() {
+        Some(fields) if depth > 0 => {
+            for (name, field) in fields {
+                push_digests(&format!("{path}.{name}"), field, depth - 1, digests);
+            }
+        }
+        _ if value.is_null() => {}
+        _ => {
+            let mut hasher = DefaultHasher::new();
+            value.to_string().hash(&mut hasher);
+            digests.push(format!("{}={:08x}", &path[1..], hasher.finish() as u32));
+        }
+    }
+}
+
 fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
     let data = table(n);
     let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
@@ -107,17 +124,8 @@ fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
         .unwrap_or_else(|error| panic!("{case}: the library fit failed: {error}"));
 
     let saved = serde_json::to_value(&payload).expect("a payload serializes");
-    let digests: Vec<String> = saved
-        .as_object()
-        .expect("a payload is an object")
-        .iter()
-        .filter(|(_, value)| !value.is_null())
-        .map(|(field, value)| {
-            let mut hasher = DefaultHasher::new();
-            value.to_string().hash(&mut hasher);
-            format!("{field}={:08x}", hasher.finish() as u32)
-        })
-        .collect();
+    let mut digests = Vec::new();
+    push_digests("", &saved, 4, &mut digests);
     eprintln!("[saved-model] {case}: {}", digests.join(" "));
 
     assert_eq!(payload.inference_notes, library.inference_notes.advisories, "{case}");
