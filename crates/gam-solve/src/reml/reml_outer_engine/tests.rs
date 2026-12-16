@@ -8112,14 +8112,24 @@ fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
     let response = solution.mode_response_operator();
     let dense = compute_ift_correction_trace(solution.hessian_op.as_ref(), response,
         &rhs, &v, &v, solution.deriv_provider.as_ref(), None, None, None, None, None).unwrap();
-    let kernel = OuterHessianDerivativeKernel::Callback {
-        first: Arc::new(|u| Ok(Some(DriftDerivResult::Dense(Array2::from_diag(u))))),
-        second: Arc::new(|u, _| Ok(Some(DriftDerivResult::Dense(Array2::zeros((u.len(), u.len())))))),
-    };
-    let operator = build_outer_hessian_operator(&solution, &[1.0], solution.deriv_provider.as_ref(), kernel, None, None).unwrap();
-    let implicit = operator.callback_correction_trace(&rhs, &v, &v).unwrap();
     assert_relative_eq!(dense, expected, epsilon = 1e-13);
-    assert_relative_eq!(implicit, expected, epsilon = 1e-13);
+    // An absent term is a zero drift of that term only; the other one still counts.
+    let second_trace = 1.0 / 3.0 + 1.0 / 5.0;
+    for (first_present, second_present) in [(true, true), (true, false), (false, true), (false, false)] {
+        let kernel = OuterHessianDerivativeKernel::Callback {
+            first: Arc::new(move |u| {
+                Ok(first_present.then(|| DriftDerivResult::Dense(Array2::from_diag(u))))
+            }),
+            second: Arc::new(move |u, _| {
+                Ok(second_present.then(|| DriftDerivResult::Dense(Array2::eye(u.len()))))
+            }),
+        };
+        let operator = build_outer_hessian_operator(&solution, &[1.0], solution.deriv_provider.as_ref(), kernel, None, None).unwrap();
+        let implicit = operator.callback_correction_trace(&rhs, &v, &v).unwrap();
+        let want = if first_present { expected } else { 0.0 }
+            + if second_present { second_trace } else { 0.0 };
+        assert_relative_eq!(implicit, want, epsilon = 1e-13);
+    }
 }
 
 /// gam#2765: **a constraint that holds with equality and carries a zero
