@@ -272,6 +272,18 @@ impl<'a> RemlState<'a> {
         self.block_correction_hessian_refusal().is_none()
     }
 
+    /// Why the criterion has no outer Hessian over design-moving (ψ) coordinates, or `None`
+    /// when it has one. A request for that Hessian is then served without it, the joint search
+    /// runs on gradients, and its certificate reports the curvature as unavailable.
+    pub(crate) fn psi_hessian_refusal(&self) -> Option<&'static str> {
+        (!reml_is_gaussian_identity(&self.config.likelihood)
+            && reml_robust_jeffreys_link(&self.config).is_some())
+        .then_some(
+            "the Firth Laplace correction is differentiated twice in the smoothing parameters \
+             only, so the blocks that involve a design-moving coordinate are not known",
+        )
+    }
+
     pub(crate) fn sparse_exact_beta_original(&self, pirls_result: &PirlsResult) -> Array1<f64> {
         Self::vector_in_original_basis(pirls_result, pirls_result.beta_transformed.as_ref())
     }

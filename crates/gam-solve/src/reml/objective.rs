@@ -1768,6 +1768,10 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         hyper_dirs: &[crate::estimate::reml::DirectionalHyperParam],
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
+        use super::reml_outer_engine::{EvalMode, OuterHessianAbsence};
+        let hessian_declined =
+            mode == EvalMode::ValueGradientHessian && self.psi_hessian_refusal().is_some();
+        let mode = if hessian_declined { EvalMode::ValueAndGradient } else { mode };
         let t0 = std::time::Instant::now();
         let bundle = if let Some(theta) = cache_theta {
             self.obtain_eval_bundle_for_outer_theta(rho, theta)?
@@ -1781,7 +1785,7 @@ impl<'a> RemlState<'a> {
             rho,
             &bundle,
             hyper_dirs,
-            mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
+            mode == EvalMode::ValueGradientHessian,
         )?;
         let ext_coords = tau.coords;
         // gam#2987: θ carries one ψ coordinate per direction, so a builder that
@@ -1804,7 +1808,10 @@ impl<'a> RemlState<'a> {
             assembly.rho_ext_pair_fn = Some(second_order.rho_ext_pair);
             assembly.fixed_drift_deriv = second_order.fixed_drift;
         }
-        let result = self.assemble_and_evaluate(rho, &bundle, mode, assembly);
+        let mut result = self.assemble_and_evaluate(rho, &bundle, mode, assembly)?;
+        if hessian_declined {
+            result.hessian_absence = Some(OuterHessianAbsence::DeclaredByCriterion);
+        }
         let reml_eval_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
         log::debug!(
@@ -1814,7 +1821,7 @@ impl<'a> RemlState<'a> {
             reml_eval_ms,
             t0.elapsed().as_secs_f64() * 1000.0,
         );
-        result
+        Ok(result)
     }
 
     /// Compute EFS (Extended Fellner-Schall) evaluation: runs the inner solve

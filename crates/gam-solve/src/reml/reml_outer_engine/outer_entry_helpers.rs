@@ -72,20 +72,16 @@ pub enum OuterHessianAbsence {
     /// The evaluation mode did not ask for one. Nothing is wrong and nothing
     /// was attempted.
     NotRequested,
-    /// THE CRITERION DECLARES IT HAS NONE, and this is a property of the model.
-    ///
-    /// The second derivative of a term priced on a PROFILED posterior carries
-    /// the scale's own second-order channel, which is assembled a function
-    /// away, so publishing the fixed-scale Hessian in its place would hand a
-    /// caller a matrix that is not the second derivative of the value the fit
-    /// certifies against. The criterion declares no Hessian instead and the
-    /// outer plan reads that declaration before the search starts (gam#3234).
+    /// A term of the criterion has no known second derivative over these
+    /// coordinates, which is a property of the model. The Hessian of the other
+    /// terms is not the criterion's, so none is published
+    /// (`RemlState::psi_hessian_refusal`).
     ///
     /// A consumer whose own output is DEFINED without the Hessian -- the
     /// smoothing correction, whose absence leaves the uncorrected covariance --
     /// records that it was declined and carries on. A consumer that needs the
     /// matrix refuses, naming this.
-    ProfiledCriterionDeclares,
+    DeclaredByCriterion,
     /// The envelope-gradient tripwire suppressed this evaluation's outputs, so
     /// no Hessian was assembled for a point whose gradient is already invalid
     /// as a descent direction. A numerical event at this trial, not a property
@@ -97,7 +93,7 @@ impl OuterHessianAbsence {
     /// Whether the absence is the criterion's own declaration rather than a
     /// failure or a suppression at this trial.
     pub fn is_declared_by_criterion(self) -> bool {
-        matches!(self, Self::ProfiledCriterionDeclares)
+        matches!(self, Self::DeclaredByCriterion)
     }
 }
 
