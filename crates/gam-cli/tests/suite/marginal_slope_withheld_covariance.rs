@@ -6,16 +6,8 @@
 //! empirical score measure cuts a group of equal scores, and the generated-regressor correction has
 //! no derivative there.
 
+use crate::support::Scratch;
 use std::path::Path;
-use std::process::{Command, Output};
-
-fn gam(dir: &Path, args: &[&str]) -> Output {
-    Command::new(gam_test_support::gam_binary!())
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("spawn gam")
-}
 
 /// Whether each horse of the complete rows died, and its pulse, temperature and packed cell volume,
 /// standardized.
@@ -60,56 +52,28 @@ fn write_horses(path: &Path) -> usize {
 
 #[test]
 fn a_marginal_slope_fit_without_its_covariance_is_saved_and_predicts() {
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let dir = scratch.path();
-    let rows = write_horses(&dir.join("horses.csv"));
+    let scratch = Scratch::new();
+    let rows = write_horses(&scratch.path("horses.csv"));
     let smooths = "s(temperature, bs=ps, knots=8, double_penalty=false) + \
                    s(volume, bs=ps, knots=8, double_penalty=false)";
     let formula = format!("y ~ {smooths}");
-    let run = |args: &[&str]| {
-        let done = gam(dir, args);
-        (done.status.success(), String::from_utf8_lossy(&done.stderr).into_owned())
-    };
+    let slope = ["--slope-formula", smooths, "--z-column", "pulse", "--out", "horses.gam"];
+    scratch.gam(&[&["fit", "horses.csv", &formula][..], &slope].concat());
 
-    let (saved, stderr) = run(&[
-        "fit",
-        "horses.csv",
-        &formula,
-        "--slope-formula",
-        smooths,
-        "--z-column",
-        "pulse",
-        "--out",
-        "horses.gam",
-    ]);
-    assert!(saved, "the fit is saved without its covariance: {stderr}");
+    // A withheld covariance has no band, and the refusal is the fit's own reason.
+    let predict = ["predict", "horses.gam", "horses.csv", "--out", "predicted.csv"];
+    let error = scratch.refused(&[&predict[..], &["--uncertainty"]].concat());
+    assert!(error.contains("rows are tied"), "{error}");
+    assert!(error.contains("no coefficient covariance"), "{error}");
 
-    let (refused, stderr) =
-        run(&["predict", "horses.gam", "horses.csv", "--uncertainty", "--out", "band.csv"]);
-    assert!(!refused, "a withheld covariance has no band");
+    // The posterior mean integrates over the lifted precision.
+    scratch.gam(&predict);
+    let [mean, plugin] =
+        ["posterior_mean", "mean_plugin"].map(|name| scratch.column("predicted.csv", name));
+    assert_eq!(mean.len(), rows);
+    assert!(mean.iter().chain(&plugin).all(|value| (0.0..=1.0).contains(value)));
     assert!(
-        stderr.contains("rows are tied") && stderr.contains("no coefficient covariance"),
-        "the refusal is the fit's own reason: {stderr}"
-    );
-
-    let (predicted, stderr) =
-        run(&["predict", "horses.gam", "horses.csv", "--out", "mean.csv"]);
-    assert!(predicted, "the posterior mean integrates the lifted precision: {stderr}");
-    let mut table = csv::Reader::from_path(dir.join("mean.csv")).expect("open the prediction");
-    let headers = table.headers().expect("the header row").clone();
-    let column = |name: &str| headers.iter().position(|header| header == name).expect("a column");
-    let (mean, plugin) = (column("posterior_mean"), column("mean_plugin"));
-    let pairs: Vec<[f64; 2]> = table
-        .records()
-        .map(|record| {
-            let record = record.expect("a predicted row");
-            [mean, plugin].map(|index| record[index].parse().expect("a probability"))
-        })
-        .collect();
-    assert_eq!(pairs.len(), rows);
-    assert!(pairs.iter().flatten().all(|value| (0.0..=1.0).contains(value)));
-    assert!(
-        pairs.iter().any(|[mean, plugin]| (mean - plugin).abs() > 1e-3),
+        mean.iter().zip(&plugin).any(|(mean, plugin)| (mean - plugin).abs() > 1e-3),
         "the reported mean is the plug-in one"
     );
 }
