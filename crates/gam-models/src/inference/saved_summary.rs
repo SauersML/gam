@@ -1089,6 +1089,11 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     // family resolves one or the summary refuses.
     let scale = fit.scalar_dispersion_phi()?;
     let information_criteria = summary_information_criteria(&fit)?;
+    let mut notes = summary_notes(model);
+    let constrained = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
+    if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
+        notes.push(HELD_BY_A_CONSTRAINT.to_string());
+    }
     Ok(SummaryPayload {
         formula: model.payload().formula.clone(),
         family_name: model.display_family_name(),
@@ -1130,7 +1135,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         covariance_flat: covariance.map(|(_, cov)| cov.iter().copied().collect()),
         coefficient_se_source: display_uncertainty.map(|view| view.definition.as_str().to_string()),
         convergence: Some(summary_convergence(&fit)),
-        notes: summary_notes(model),
+        notes,
     })
 }
 
@@ -1572,11 +1577,16 @@ pub struct SummaryPayload {
     pub convergence: Option<SummaryConvergence>,
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
-    /// (`informational_notes`: defaults chosen on the user's behalf). Empty
-    /// when the fit recorded none.
+    /// (`informational_notes`: defaults chosen on the user's behalf), and last
+    /// a warning about the intervals of a fit that a constraint holds.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
+
+/// Simulated 95 % intervals beside a bound that holds the curve covered as little as 53 %
+/// (docs/formulas.md, shape-constrained smooths).
+const HELD_BY_A_CONSTRAINT: &str = "A constraint holds this fit back from what the data alone \
+     would give. Where it does, the intervals can be far too narrow.";
 
 /// Every note the fit recorded, advisories first.
 fn summary_notes(model: &FittedModel) -> Vec<String> {

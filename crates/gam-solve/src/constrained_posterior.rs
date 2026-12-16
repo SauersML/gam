@@ -759,6 +759,13 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
+    /// Whether the fit without the constraints breaks one of them, so that it holds the mode.
+    pub fn holds_the_mode(&self) -> bool {
+        self.unconstrained_center.as_ref().is_some_and(|center| {
+            self.constraints.a.dot(center).iter().zip(&self.constraints.b).any(|(at, b)| at < b)
+        })
+    }
+
     pub fn unconstrained_center(&self) -> Result<&Array1<f64>, String> {
         match &self.moment_status {
             ConstrainedPosteriorMomentStatus::Available => self

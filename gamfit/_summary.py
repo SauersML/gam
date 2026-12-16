@@ -400,7 +400,8 @@ class Summary:
         advisories (the model differs from the literal request, also raised as
         :class:`gamfit.errors.GamInferenceWarning`) first, then informational notes
         on defaults the engine chose (e.g. the knot count of a default
-        B-spline smooth). Empty when the fit recorded none.
+        B-spline smooth). The last one warns that intervals can be too narrow
+        where a constraint, such as a shape, holds the fit.
     text : str or None
         The rendered report ``print(summary)`` shows: the same string
         ``gam summary MODEL`` prints, rendered in Rust from these fields.

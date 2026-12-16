@@ -190,3 +190,22 @@ fn a_constrained_fit_has_no_comparable_score_and_its_summary_says_why() {
     let text = render_summary_text(&summary);
     assert!(text.contains(&format!("({reason})")), "{text}");
 }
+
+/// Curved the way its shape forbids, a fit lies on the constraint; curved the way it asks for,
+/// it never meets it.
+#[test]
+fn the_summary_warns_of_narrow_intervals_only_where_a_constraint_holds_the_fit() {
+    for (bend, held) in [(3.0, true), (-3.0, false)] {
+        let rows = (0..ROWS).map(|i| {
+            let [x, z, _] = row(i);
+            let y = bend * (2.0 * z - 1.0).powi(2) + 0.02 * (12.9898 * i as f64).sin();
+            [x, z, y, 1.0]
+        });
+        let formula = "y ~ s(z, shape=concave)".to_string();
+        let payload = fit_formula_to_payload(formula, &encode(rows), &config("gaussian"))
+            .expect("the constrained fit certifies");
+        let summary = saved_model_summary(&FittedModel::from_payload(payload)).expect("summary");
+        let warned = render_summary_text(&summary).contains("intervals can be far too narrow");
+        assert_eq!(warned, held, "bend {bend}: {:?}", summary.notes);
+    }
+}
