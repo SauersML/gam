@@ -17,8 +17,8 @@ some wheels and not others. This script guards both ends (RELEASING.md):
     pyproject.toml wrongly dropped fails the compile. ``--locked`` also proves
     the shipped Cargo.lock still describes the shipped workspace.
 
-    Modules compiled only for another target (``#[cfg(windows)]``) would read
-    as unused here; the tree has none.
+    A module declared under a target ``cfg`` (gam-gpu's macOS-only ``metal``)
+    is compiled on that target only, so its files count as read here.
 
 ``storage DIST_DIR``
     Before any upload: ask the index what the project already holds, add every
@@ -93,6 +93,23 @@ def read_by_compiler(target_dir: pathlib.Path, tree: pathlib.Path) -> set[str]:
     return read
 
 
+_TARGET_MODULE = re.compile(
+    r"#\[cfg\((?![^\]]*\btest\b)[^\]]*\b(?:target_\w+|windows|unix)\b[^\]]*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
+)
+
+
+def target_gated(tree: pathlib.Path, read: set[str], members: list[str]) -> set[str]:
+    """Members of the modules that sources in ``read`` declare for some targets only."""
+    gated: set[str] = set()
+    for path in map(pathlib.PurePosixPath, read):
+        if path.suffix != ".rs":
+            continue
+        home = path.parent if path.stem in {"lib", "main", "mod"} else path.with_suffix("")
+        for name in _TARGET_MODULE.findall((tree / path).read_text()):
+            gated.update(m for m in members if m == f"{home / name}.rs" or m.startswith(f"{home / name}/"))
+    return gated
+
+
 def is_packaging_metadata(path: str, python_package: str, build_backend: set[str]) -> bool:
     """Files the sdist needs for what they declare, not for what rustc reads."""
     parts = pathlib.PurePosixPath(path).parts
@@ -151,9 +168,9 @@ def check_sdist(sdist: pathlib.Path, target_dir: pathlib.Path) -> None:
             cwd=tree,
             check=True,
         )
-        unread = unread_files(
-            members, read_by_compiler(target_dir, tree), module.split(".")[0], build_backend_files(pyproject)
-        )
+        read = read_by_compiler(target_dir, tree)
+        read |= target_gated(tree, read, members)
+        unread = unread_files(members, read, module.split(".")[0], build_backend_files(pyproject))
     size = sdist.stat().st_size
     print(f"{sdist.name}: {size / MIB:.2f} MiB, {len(members)} files, compiles with its Cargo.lock")
     if unread:
