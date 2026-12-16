@@ -72,6 +72,7 @@ mod rail_projection_tests;
 mod run;
 mod run_plan;
 mod inner_progress;
+mod refusal_probe;
 mod saddle_escape_latch;
 pub mod zero_smoothing_face;
 
