@@ -91,8 +91,9 @@ mod linux_impl {
     use crate::gpu::pirls_gpu::{self, cuda};
     use crate::gpu_kernels::pirls_row::{CurvatureMode, PirlsRowFamily};
     use crate::pirls::{
-        ExportedLaplaceCurvature, FirthDiagnostics, GaussianFrozenRows, HessianCurvatureKind,
-        PirlsCoordinateFrame, PirlsResult, PirlsStatus, WorkingModelPirlsResult, WorkingState,
+        ExportedLaplaceCurvature, FirthDiagnostics, GaussianFixedCache, GaussianFrozenRows,
+        HessianCurvatureKind, PirlsCoordinateFrame, PirlsResult, PirlsStatus,
+        WorkingModelPirlsResult, WorkingState,
         penalized_gradient_natural_scale, pirls_data_log_kernel_from_eta,
     };
     use gam_gpu::device_runtime::GpuRuntime;
@@ -618,10 +619,9 @@ mod linux_impl {
     /// `solve_penalized_least_squares_implicit` fast-path, so the GPU path
     /// fires first when available.
     pub(crate) struct GpuGaussianPlsInput<'a> {
-        /// Precomputed `XᵀWX` in original (pre-Qs) coordinates, p×p.
-        pub xtwx_orig: ArrayView2<'a, f64>,
-        /// Precomputed `XᵀW(y − offset)` in original coordinates, length p.
-        pub xtwy_orig: ArrayView1<'a, f64>,
+        /// `XᵀWX`, `XᵀW(y − offset)` and the residual they are read against, in original
+        /// (pre-Qs) coordinates.
+        pub fixed_cache: &'a GaussianFixedCache,
         /// Penalty `Σλₖ Sₖ` in transformed (post-Qs) coordinates, p×p.
         pub s_transformed: ArrayView2<'a, f64>,
         /// Reparameterisation matrix Qs (p×p).  `None` = identity transform.
@@ -646,10 +646,6 @@ mod linux_impl {
         pub coordinate_frame: PirlsCoordinateFrame,
         /// Linear constraints (None when cache_eligible was true).
         pub linear_constraints: Option<LinearInequalityConstraints>,
-        /// `Σᵢ wᵢ(yᵢ − offsetᵢ)²` from the fixed-design cache. With the two
-        /// Gram statistics above this determines the weighted RSS — and hence
-        /// the deviance — without touching a single row (gh#2544).
-        pub centered_weighted_y_sq: f64,
         /// Trial-invariant length-`n` row placeholders, when the caller is a
         /// value-only ρ probe. `Some` means every row field below is an O(1)
         /// `ArcArray1` clone instead of a fresh materialisation.
@@ -703,8 +699,8 @@ mod linux_impl {
         use ndarray::Array1;
 
         let pls = pirls_gpu::solve_gaussian_pls_gpu(
-            input.xtwx_orig,
-            input.xtwy_orig,
+            input.fixed_cache.xtwx_orig.view(),
+            input.fixed_cache.xtwy_orig.view(),
             input.s_transformed,
             input.qs,
         )?;
@@ -735,6 +731,7 @@ mod linux_impl {
         // cached Gram statistics and every row array is an O(1) `ArcArray1`
         // clone. One optimisation, both routes.
         let frozen = input.frozen_rows.clone();
+        let products = frozen.as_ref().map(|_| input.fixed_cache.score_and_weighted_rss(&qbeta));
         // Original-basis coefficient vectors to the transformed basis.
         let to_transformed = |v: Array1<f64>| -> Array1<f64> {
             if let Some(qs_v) = input.qs {
@@ -743,19 +740,18 @@ mod linux_impl {
                 v
             }
         };
-        let (gradient_data, score_operands, rows_eta, rows_mu, rows_z, rows_weights) = if let Some(bundle) =
-            frozen.as_ref()
+        let (gradient_data, score_operands, rows_eta, rows_mu, rows_z, rows_weights) = if let (Some(bundle), Some((grad_orig, _))) =
+            (frozen.as_ref(), products.as_ref())
         {
             // grad = Qsᵀ(XᵀWX·Qsβ − XᵀWy), identical to the row form by the
             // normal equations, evaluated entirely in coefficient space.
-            let gram_qbeta = input.xtwx_orig.dot(&qbeta);
-            let mut grad_orig = gram_qbeta.clone();
-            grad_orig -= &input.xtwy_orig;
+            let xtwy = &input.fixed_cache.xtwy_orig;
+            let gram_qbeta = grad_orig + xtwy;
             (
-                to_transformed(grad_orig),
+                to_transformed(grad_orig.clone()),
                 [
                     to_transformed(gram_qbeta),
-                    to_transformed(input.xtwy_orig.to_owned()),
+                    to_transformed(xtwy.clone()),
                 ],
                 bundle.eta.clone(),
                 bundle.eta.clone(),
@@ -819,15 +815,12 @@ mod linux_impl {
 
         let gradient_norm = array1_l2_norm(&gradient);
 
-        let (deviance, log_likelihood, max_abs_eta) = if let Some(bundle) = frozen.as_ref() {
-            // Weighted RSS from the Gram sufficient statistics:
-            //   Σw(y−off)² − 2·βᵀ(XᵀW(y−off)) + βᵀ(XᵀWX)β.
+        let (deviance, log_likelihood, max_abs_eta) = if let (Some(bundle), Some((_, weighted_rss))) =
+            (frozen.as_ref(), products.as_ref())
+        {
             // Conventional Gaussian deviance IS the raw weighted RSS, and the
             // data log-kernel and ‖η‖∞ are trial-invariant on the frozen rows.
-            let weighted_rss = (input.centered_weighted_y_sq - 2.0 * qbeta.dot(&input.xtwy_orig)
-                + qbeta.dot(&input.xtwx_orig.dot(&qbeta)))
-            .max(0.0);
-            (weighted_rss, bundle.log_likelihood, bundle.max_abs_eta)
+            (*weighted_rss, bundle.log_likelihood, bundle.max_abs_eta)
         } else {
             let eta_owned = rows_eta.to_owned();
             let deviance = calculate_deviance_from_eta(
