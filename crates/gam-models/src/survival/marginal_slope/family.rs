@@ -4,7 +4,7 @@
 //! (which optional blocks are active, where each block's coefficients live).
 
 use super::*;
-pub(crate) use super::timepoint_exact::flex_jet::SharedTaylorLayout;
+pub(crate) use super::timepoint_exact::flex_jet::{FlexRowDerivatives, SharedTaylorLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurvivalMarginalSlopeFamilyHyperAxis {
@@ -26,7 +26,7 @@ pub(crate) struct SurvivalMarginalSlopeFamilyHyperState {
     /// Kept bitwise aligned with the family tail of `CustomFamilyHyperLayout`
     /// so a workspace cannot accidentally reuse row geometry from a
     /// neighbouring outer probe.
-    family_values: Array1<f64>,
+    pub(crate) family_values: Array1<f64>,
     pub(crate) baseline_geometry:
         Option<Arc<crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry>>,
 }
@@ -237,20 +237,10 @@ pub(crate) struct SurvivalMarginalSlopeFamily {
     pub(crate) time_wiggle_knots: Option<Array1<f64>>,
     pub(crate) time_wiggle_degree: Option<usize>,
     pub(crate) time_wiggle_ncols: usize,
-    /// Per-row cache of the previous PIRLS iter's converged intercepts. Two
-    /// slots per row: `[entry_q0, exit_q1]`. Across consecutive PIRLS
-    /// iterations β changes only a little, so the previously-converged `a` is
-    /// an excellent initial guess for the calibration root and typically lets
-    /// the solver finish in ~1–2 iterations versus the rigid closed-form seed
-    /// which can be many bracket-expansion steps away. Slots are initialised
-    /// to `NaN` (sentinel for "not yet solved") and overwritten with the
-    /// converged intercept on every successful call.
-    ///
-    /// Set to `None` for unit-test fixtures that build a
-    /// `SurvivalMarginalSlopeFamily` directly without running the full fit
-    /// pipeline; production paths go through `make_family` which initialises
-    /// the cache to length-`n`. When `None`, the solver behaves exactly as it
-    /// did before the warm-start machinery was added (closed-form rigid seed).
+    /// Per-row intercepts of the previous evaluation, `[entry, exit]`, as the
+    /// first guess of the calibration root; `NaN` until solved. `None` in
+    /// fixtures that build a family directly, which seeds from the rigid
+    /// closed form.
     pub(crate) intercept_warm_starts: Option<Arc<SurvivalInterceptWarmStartCache>>,
     /// The monomial tables of the flexible rows' expansions, made once per fit: all its flexible
     /// families have the same primaries.
@@ -455,48 +445,28 @@ impl SurvivalMarginalSlopeFamily {
         }
     }
 
-    /// Whether the ψ workspace installs a second-order pair calculus for every pair of this
-    /// family's ψ coordinates beside `design_axes` design axes; see
-    /// [`second_order_psi_pairs_served`] (gam#2765).
-    pub(crate) fn psi_second_order_pairs_served(&self, design_axes: usize) -> bool {
-        second_order_psi_pairs_served(
-            self.family_hyper.baseline_axis_count,
-            self.family_hyper.log_sigma_axis.is_some(),
-            design_axes,
-            !self.per_z_slope_active() && (self.flex_active() || self.flex_timewiggle_active()),
-        )
+    /// Whether every ψ pair of a fit with `design_axes` design coordinates has exact curvature,
+    /// `armed` with the Jeffreys term or without it. The row composition serves every pair and
+    /// every ψ-mixed third information derivative of a single-slope frame, except for a learned
+    /// log σ beside another coordinate or under the Jeffreys term. The Jeffreys completion the
+    /// closed-form rigid frame prices has no chart-by-design pair. Declaring curvature where a
+    /// pair is missing would refuse every trial point that asks for it (gam#2765, gam#3201).
+    pub(crate) fn psi_curvature_served(&self, design_axes: usize, armed: bool) -> bool {
+        let charts = self.family_hyper.baseline_axis_count;
+        let sigma = self.family_hyper.log_sigma_axis.is_some();
+        let priced = armed && self.jeffreys_completion_outer_derivatives().is_some();
+        !self.per_z_slope_active()
+            && !(sigma && (armed || charts + design_axes > 0))
+            && !(priced && charts > 0 && design_axes > 0)
     }
 
-    /// Whether the rigid frame serves every ψ-mixed third information derivative an armed
-    /// Jeffreys objective's exact outer Hessian reads. Design and baseline-chart axes have
-    /// closed forms there; a learned log σ has none along a coefficient direction, and the ψ
-    /// workspace refuses it (gam#2765).
-    pub(crate) fn rigid_psi_jeffreys_third_served(&self) -> bool {
-        self.rigid_third_information_available() && self.family_hyper.log_sigma_axis.is_none()
-    }
-
-    /// Whether the ζ composition of `timewiggle_third` serves every ψ-mixed third information
-    /// derivative an armed Jeffreys objective's exact outer Hessian reads under a time wiggle.
-    /// Design axes (gam#2893) and baseline-chart axes (gam#3061) have ζ closed forms; a learned
-    /// log σ has none.
-    pub(crate) fn timewiggle_psi_jeffreys_third_served(&self) -> bool {
-        self.timewiggle_zeta_fifth_available() && self.family_hyper.log_sigma_axis.is_none()
-    }
-
-    /// Memoize the dense form of each operator-backed covariate design the
-    /// rigid row kernel reads one row at a time (gnomon#2337).
+    /// Keep one dense copy of each operator-backed covariate design that the
+    /// rigid row kernel reads row by row, shared by every clone of the design.
     ///
-    /// Every gradient, Hessian-vector product and Hessian diagonal pass reads
-    /// the marginal and time-constant slope designs row by row
-    /// (`jacobian_action`, `jacobian_transpose_action`,
-    /// `add_diagonal_quadratic`). A gauged Duchon design is a coefficient
-    /// transform over a stacked block operator, so each of those reads streams
-    /// one row through the operator stack — allocations and a one-row GEMM per
-    /// row, per design, per pass — and the allocator serializes the row-parallel
-    /// passes. The governed memo keeps one ledger-charged dense copy shared by
-    /// every clone of the design, so this family and every workspace built from
-    /// it read rows from that copy. A refusal (construction policy, byte cap or
-    /// joint-ledger pressure) keeps the streamed storage the design already had.
+    /// Streaming single rows through an operator stack allocates per row, and
+    /// the allocator then serializes the row-parallel passes. The copy is
+    /// charged to the memory ledger; where the ledger refuses it, the design
+    /// keeps its streamed storage.
     pub(crate) fn memoize_operator_backed_designs(&self) {
         let designs = std::iter::once(("marginal", &self.marginal_design)).chain(
             self.slope_layout
@@ -682,7 +652,6 @@ pub(crate) struct ThetaHints {
     pub(crate) slope_beta: Option<Array1<f64>>,
     pub(crate) score_warp_beta: Option<Array1<f64>>,
     pub(crate) link_dev_beta: Option<Array1<f64>>,
-    pub(crate) influence_beta: Option<Array1<f64>>,
 }
 
 impl SurvivalMarginalSlopeFamily {
@@ -794,54 +763,5 @@ impl SurvivalMarginalSlopeFamily {
             ));
         }
         Ok(z_tilde.row(row).dot(gamma))
-    }
-}
-
-/// Whether the survival marginal-slope ψ workspace installs a second-order pair calculus for
-/// every pair of a θ with these ψ coordinates. `second_order_terms` serves (design, design),
-/// (log σ, log σ) and (baseline chart, baseline chart) pairs, a (chart, design) pair only
-/// through the FLEX family program, and nothing for a learned log σ beside any other axis. An
-/// exact outer Hessian over such a θ reads every pair, so declaring one there would refuse
-/// every trial point that asks for curvature (gam#2765).
-pub(crate) fn second_order_psi_pairs_served(
-    baseline_axes: usize,
-    learned_log_sigma: bool,
-    design_axes: usize,
-    baseline_design_through_flex: bool,
-) -> bool {
-    !(learned_log_sigma && baseline_axes + design_axes > 0)
-        && (baseline_axes == 0 || design_axes == 0 || baseline_design_through_flex)
-}
-
-#[cfg(test)]
-mod psi_curvature_declaration_tests {
-    use super::*;
-
-    /// gam#2765: the pairs `second_order_terms` installs. Before this predicate the outer
-    /// Hessian declaration accepted every refused row below on the rigid frame, whatever the
-    /// ψ roles were.
-    #[test]
-    fn second_order_psi_pairs_served_matches_the_installed_pair_calculus_2765() {
-        // (baseline chart axes, learned log σ, design axes, chart×design through FLEX)
-        let served = [
-            ((2, false, 0, false), true), // Weibull chart alone: the #2765 recovery fixture
-            ((0, false, 3, false), true), // design axes alone
-            ((0, true, 0, false), true),  // learned log σ alone
-            ((2, false, 2, true), true),  // chart beside design through the FLEX program
-        ];
-        let refused = [
-            ((2, true, 0, false), false),  // log σ beside a chart axis
-            ((0, true, 2, false), false),  // log σ beside a design axis
-            ((2, false, 2, false), false), // rigid chart beside a design axis
-            ((2, true, 2, true), false),   // log σ refuses through FLEX too
-        ];
-        for ((baseline, sigma, design, through_flex), expected) in served.into_iter().chain(refused)
-        {
-            assert_eq!(
-                second_order_psi_pairs_served(baseline, sigma, design, through_flex),
-                expected,
-                "baseline={baseline} log_sigma={sigma} design={design} through_flex={through_flex}"
-            );
-        }
     }
 }

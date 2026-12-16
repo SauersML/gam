@@ -39,6 +39,7 @@ use super::*;
 use crate::bms::{
     EmpiricalLatentMeasureSupport, LatentLawConsumed, LatentMeasureCalibration, LatentMeasureKind,
     LatentMeasureSpec, LatentZConditionalCalibration, MovingLawArm, build_latent_measure_decision,
+    empirical_measure_sensitivity::EmpiricalZGridBuild,
     estimated_latent_law,
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
@@ -72,6 +73,9 @@ pub(crate) struct SurvivalLatentScoreCalibration {
     /// With one score whose law moves on the span, the moving-law certificate's
     /// candidates (gam#2926), taken at the converged fit; `None` otherwise.
     pub(crate) moving_law: Option<Box<crate::bms::moving_law_rule::MovingLawCandidates>>,
+    /// How the primary score's law was compressed from its calibrated residual; `None` for a law
+    /// no first stage moves.
+    pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     /// The (normalised, pre-calibration) latent scores the gate was handed.
     pub(crate) raw_scores: Array2<f64>,
     /// The conditioning span `a(C)` the conditional branch used, when it was
@@ -247,6 +251,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
             },
             certificate_laws: vec![None; k],
             moving_law: None,
+            primary_build: None,
             raw_scores: spec.z.clone(),
             conditioning: None,
         });
@@ -285,6 +290,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
         consumed,
         certificate_laws: resolved.per_score_certificate_law,
         moving_law: resolved.moving_law,
+        primary_build: resolved.primary_build,
         raw_scores: resolved.raw_scores,
         conditioning: resolved.conditioning,
     })
@@ -303,6 +309,7 @@ pub(crate) struct ResolvedLatentScoreCalibration {
     pub(crate) per_score_certificate_law: Vec<Option<crate::bms::EmpiricalZGrid>>,
     /// The moving-law certificate's candidates of a single moving score.
     pub(crate) moving_law: Option<Box<crate::bms::moving_law_rule::MovingLawCandidates>>,
+    pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     pub(crate) raw_scores: Array2<f64>,
     pub(crate) calibrated_scores: Array2<f64>,
     pub(crate) conditioning: Option<std::sync::Arc<Array2<f64>>>,
@@ -330,6 +337,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
     let mut consumed = Vec::with_capacity(k);
     let mut certificate_laws = Vec::with_capacity(k);
     let mut moving_law = None;
+    let mut primary_build = None;
     let mut calibrated_scores = scores.clone();
     for col in 0..k {
         let raw = scores.column(col).to_owned();
@@ -423,6 +431,9 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             );
         }
         calibrated_scores.column_mut(col).assign(&calibrated);
+        if col == 0 {
+            primary_build = decision.empirical_build;
+        }
         calibrations.push(decision.calibration);
         measures.push(decision.kind);
         consumed.push(decision.consumed);
@@ -437,6 +448,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
         per_score_consumed: consumed,
         per_score_certificate_law: certificate_laws,
         moving_law,
+        primary_build,
         raw_scores,
         calibrated_scores,
         conditioning,
@@ -503,11 +515,9 @@ fn route_multi_score_latent_laws(
         }
     };
     let k = measures.len();
-    // gam#2949: only a column whose fitted arm is LOCAL is beyond the joint
-    // law's transport. A location-scale arm is divided out of the score before
-    // the joint law sees it, and a pooled or residual finite law is a law of
-    // that same residual, so those columns are carried on the joint law and are
-    // no longer a reason to put every column back on the closed form.
+    // Only a column whose fitted arm is LOCAL is beyond the joint law's transport
+    // (gam#2949): a location-scale arm is divided out of the score first, and a
+    // pooled or residual finite law is a law of that residual.
     if let Some(moving) = consumed.iter().position(|decision| {
         matches!(
             decision,
@@ -570,12 +580,6 @@ fn route_multi_score_latent_laws(
 }
 
 /// Decide the score-covariance field the fit will consume (gam#2766).
-///
-/// Split out from [`fit_survival_marginal_slope_terms_impl`] for the same reason
-/// [`resolve_latent_score_calibration_from_parts`] is: the decision is about the
-/// calibrated scores, the weights and the conditioning block, and nothing else
-/// about a survival term spec bears on it — so it should be exercisable without
-/// standing up a whole fit.
 ///
 /// `scores` must be the axis the row kernel will see, i.e. AFTER
 /// [`resolve_survival_latent_score_calibration`]. `Σ` is the covariance of the
@@ -694,12 +698,8 @@ mod tests {
     }
 
     /// Under the declared conditional location-scale law the gate fires on a
-    /// conditionally shifted score, and the score it hands the kernel is the
-    /// CLEAN one — not merely centred (gam#2768, gam#2926).
-    ///
-    /// Recovering `ζ` up to sign and a common scale is the whole claim: the fit's
-    /// coefficients are then the ones the outcome was generated with, and the
-    /// influence channel `q` no longer carries `b(C)·m(C)`.
+    /// conditionally shifted score and hands the kernel the clean score, not
+    /// merely a centred one (gam#2768, gam#2926): `ζ` up to sign and scale.
     #[test]
     fn survival_gate_recovers_the_conditionally_standardized_score() {
         let n = 4000;
@@ -1297,11 +1297,10 @@ mod persistence_tests {
         .expect("only the persisted surface was calibrated");
     }
 
-    /// gam#2949: when the joint latent law carries one map per coordinate, the
-    /// single-surface payload field is EMPTY — one owner for the map a score is
-    /// read on — and a calibrated second score is no longer a refusal. The
-    /// reproducibility refusal still binds, because the span is rebuilt from the
-    /// resolved marginal spec whichever object holds the map.
+    /// Where the joint latent law carries one map per coordinate, the
+    /// single-surface payload field is empty (gam#2949). The reproducibility
+    /// refusal binds all the same, because the span is rebuilt from the resolved
+    /// marginal spec.
     #[test]
     fn a_joint_law_that_carries_the_maps_persists_none_of_them_in_the_scalar_field_2949() {
         let carried = split_persisted_latent_calibrations(

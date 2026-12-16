@@ -613,6 +613,31 @@ fn select_survival_prediction_covariance<'a>(
     }
 }
 
+/// The covariance the survival surfaces integrate. A fit that declined its
+/// covariance still has a point: the mean given its fitted first stage. No other
+/// law of such a fit exists, and the refusal gives the fit's own reason.
+fn survival_posterior_covariance(
+    fit: &UnifiedFitResult,
+    mode: SurvivalPredictionCovarianceMode,
+) -> Result<&Array2<f64>, SurvivalPredictError> {
+    use gam_solve::model_types::CovarianceDeclined::
+        SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable as FirstStageUncorrected;
+    match (fit.artifacts.covariance_declined.as_ref(), mode) {
+        (None, _) => select_survival_prediction_covariance(
+            fit.beta_covariance(),
+            fit.beta_covariance_corrected(),
+            mode,
+        ),
+        (
+            Some(FirstStageUncorrected { given_first_stage, .. }),
+            SurvivalPredictionCovarianceMode::Conditional,
+        ) => Ok(given_first_stage),
+        (Some(declined), _) => Err(SurvivalPredictError::PosteriorCovariance {
+            reason: declined.explain(),
+        }),
+    }
+}
+
 /// Exact selected posterior covariance projected onto coefficients that can
 /// affect a survival prediction. The absorbed stage-one influence block in a
 /// marginal-slope fit is persisted for inference provenance but deliberately
@@ -648,11 +673,7 @@ fn survival_prediction_posterior_factor(
             ),
         }
     })?;
-    let covariance = select_survival_prediction_covariance(
-        fit.beta_covariance(),
-        fit.beta_covariance_corrected(),
-        covariance_mode,
-    )?;
+    let covariance = survival_posterior_covariance(&fit, covariance_mode)?;
     if covariance.nrows() != fit.beta.len() || covariance.ncols() != fit.beta.len() {
         return Err(SurvivalPredictError::PosteriorCovariance {
             reason: format!(
@@ -1228,6 +1249,11 @@ fn predict_survival_posterior_mean_integrated(
     band_integration: SurvivalPosteriorIntegration,
     band_level: Option<f64>,
 ) -> Result<SurvivalPredictResult, SurvivalPredictError> {
+    if req.with_uncertainty
+        && let Some(declined) = &saved_fit_result(req.model)?.artifacts.covariance_declined
+    {
+        return Err(SurvivalPredictError::PosteriorCovariance { reason: declined.explain() });
+    }
     let point_request = SurvivalPredictRequest {
         with_uncertainty: false,
         ..req

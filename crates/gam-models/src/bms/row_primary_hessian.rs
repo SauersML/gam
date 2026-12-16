@@ -480,19 +480,6 @@ impl BernoulliMarginalSlopeFamily {
         self.build_exact_eval_cache_with_options_and_context_rows(block_states, options, None)
     }
 
-    pub(super) fn build_exact_eval_cache_for_selected_context_rows(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-        context_rows: &[usize],
-    ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
-        self.build_exact_eval_cache_with_options_and_context_rows(
-            block_states,
-            Some(options),
-            Some(context_rows),
-        )
-    }
-
     pub(super) fn build_exact_eval_cache_with_options_and_context_rows(
         &self,
         block_states: &[ParameterBlockState],
@@ -5299,9 +5286,8 @@ impl BernoulliMarginalSlopeFamily {
     /// a batched directional contraction.
     ///
     /// Shared inner cell program of
-    /// [`Self::row_primary_third_contracted_with_moments`],
-    /// [`Self::row_primary_third_contracted_many_with_moments`], and
-    /// [`Self::row_primary_third_trace_many_with_moments`]. All consumers
+    /// [`Self::row_primary_third_contracted_with_moments`] and
+    /// [`Self::row_primary_third_contracted_many_with_moments`]. Both
     /// interpret the same declarative Order2/Order3 node stream; only the
     /// diagnostic labels threaded into the deviation-basis compiler differ.
     pub(super) fn accumulate_primary_third_cell_moments(
@@ -5687,56 +5673,6 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         Ok(())
-    }
-
-    pub(super) fn row_primary_third_trace_many_with_moments(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        row_dirs: &[Array1<f64>],
-        gram: &[f64],
-    ) -> Result<Vec<f64>, String> {
-        let r = cache.primary.total;
-        if row_dirs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if gram.len() != r * r {
-            return Err(format!(
-                "bernoulli marginal-slope row trace gram length {} != {}",
-                gram.len(),
-                r * r
-            ));
-        }
-        if let Some((idx, dir)) = row_dirs.iter().enumerate().find(|(_, dir)| dir.len() != r) {
-            return Err(format!(
-                "bernoulli marginal-slope row trace direction {idx} length {} != {r}",
-                dir.len()
-            ));
-        }
-        if row_dirs.len() > 1 {
-            let trace_gradient = self.row_primary_third_trace_gradient_with_moments(
-                row,
-                block_states,
-                cache,
-                row_ctx,
-                gram,
-            )?;
-            return Ok(row_dirs
-                .iter()
-                .map(|direction| trace_gradient.dot(direction))
-                .collect());
-        }
-
-        let third = self.row_primary_third_contracted_with_moments(
-            row,
-            block_states,
-            cache,
-            row_ctx,
-            &row_dirs[0],
-        )?;
-        Ok(vec![Self::row_primary_trace_contract(&third, gram)])
     }
 
     /// Fourth-derivative tensor contracted with two directions dir_u, dir_v:

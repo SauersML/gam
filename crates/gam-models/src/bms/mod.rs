@@ -1,6 +1,6 @@
 use crate::cubic_cell_kernel as exact_kernel;
 use crate::custom_family::{
-    BatchedOuterGradientTerms, BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
+    BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
@@ -46,7 +46,6 @@ use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
     HyperOperator, InverseLink, StandardLink, WigglePenaltyConfig,
 };
-use gam_solve::estimate::reml::reml_outer_engine::{DenseSpectralOperator, HessianFactorization};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
@@ -4663,6 +4662,5 @@ pub(crate) use gradient_paths::{
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
 pub(crate) use install_flex::{
-    install_bms_flex_block_on_total_jacobian, install_compiled_flex_block_into_runtime,
-    project_monotone_feasible_beta,
+    install_bms_flex_block_on_total_jacobian, project_monotone_feasible_beta,
 };

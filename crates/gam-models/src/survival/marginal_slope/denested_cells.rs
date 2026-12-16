@@ -272,36 +272,6 @@ impl SurvivalMarginalSlopeFamily {
         Ok((tail, tail_a, tail_aa))
     }
 
-    pub(crate) fn evaluate_survival_denom_d(
-        &self,
-        row: usize,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<f64, String> {
-        // Density normalization is |F'(a)| for the same calibration equation
-        // solved by `solve_row_survival_intercept`, on the row's own law.
-        // Reusing that exact derivative convention avoids sign drift between the
-        // solver path and the direct-check path.
-        // At `q = 0` the calibration is solved on the survival side,
-        // `F = T − Φ(0)`, so `F′ = T′`.
-        let (_, f_a, _) = match self.flex_law_grid(Some(row))? {
-            Some(grid) => self.evaluate_law_survival_tail(grid, a, b, beta_h, beta_w, true)?,
-            None => self.evaluate_denested_survival_calibration(a, 0.0, b, beta_h, beta_w)?,
-        };
-        let d = f_a.abs();
-        if !d.is_finite() || d <= 0.0 {
-            return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                reason: format!(
-                    "survival marginal-slope produced non-positive calibration derivative |F'(a)|={d:.3e}"
-                ),
-            }
-            .into());
-        }
-        Ok(d)
-    }
-
     pub(crate) fn row_neglog_flex_value(
         &self,
         row: usize,

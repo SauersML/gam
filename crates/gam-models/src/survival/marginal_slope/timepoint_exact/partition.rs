@@ -66,27 +66,6 @@ impl SurvivalMarginalSlopeFamily {
         Ok(CachedPartitionCells::Gaussian(cells))
     }
 
-    /// The partition the family-direction program reads.
-    pub(crate) fn build_cached_partition(
-        &self,
-        row: usize,
-        primary: &FlexPrimarySlices,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<CachedPartitionCells, String> {
-        self.build_cached_partition_with_moment_order(
-            row,
-            primary,
-            a,
-            b,
-            beta_h,
-            beta_w,
-            super::flex_jet::moment_degree(super::flex_jet::FAMILY_DIRECTION_ORDER),
-        )
-    }
-
     /// A declared law's nodes at one timepoint (gam#2948): the score warp and
     /// its basis at every node `u_k`, and the link deviation and its basis at
     /// `U = a + b·u_k`, each as the derivative stack of its span's cubic. A basis

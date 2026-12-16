@@ -489,15 +489,24 @@ impl FlexRowDerivatives {
         self.matrix(&self.contract(3, &along_u, &v.to_vec()))
     }
 
+    /// `Σ_c ℓ_abce u_c` for every primary `e`.
+    pub(crate) fn fourth_axes(&self, u: &Array1<f64>) -> Vec<Array2<f64>> {
+        self.slices(&self.contract(4, &self.tensors[4], &u.to_vec()))
+    }
+
     /// `Σ_cd ℓ_abcde u_c v_d` for every primary `e`.
-    pub(crate) fn fifth(&self, u: &Array1<f64>, v: &Array1<f64>) -> Vec<Array2<f64>> {
+    pub(crate) fn fifth_axes(&self, u: &Array1<f64>, v: &Array1<f64>) -> Vec<Array2<f64>> {
         let along_u = self.contract(5, &self.tensors[5], &u.to_vec());
-        let along_both = self.contract(4, &along_u, &v.to_vec());
+        self.slices(&self.contract(4, &along_u, &v.to_vec()))
+    }
+
+    /// The matrices of a packed tensor of order three, one for each value of an index.
+    fn slices(&self, packed: &[f64]) -> Vec<Array2<f64>> {
         let mut unit = vec![0.0; self.primaries];
         (0..self.primaries)
             .map(|axis| {
                 unit[axis] = 1.0;
-                let matrix = self.matrix(&self.contract(3, &along_both, &unit));
+                let matrix = self.matrix(&self.contract(3, packed, &unit));
                 unit[axis] = 0.0;
                 matrix
             })
@@ -508,6 +517,7 @@ impl FlexRowDerivatives {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_math::nested_dual::Dual2;
 
     /// Two expressions with every operation the row program uses, on any carrier.
     fn program<J: FlexJet>(x: &[J]) -> J {
@@ -572,25 +582,37 @@ mod tests {
         assert!(refusal.contains("110 primaries"), "{refusal}");
     }
 
-    /// Through order three the derivatives are those of the nested jets, an independent algebra.
+    /// Through order four the derivatives are those of nested duals, an independent algebra: with
+    /// `x + s·u + t·v` the channel of `s^i t^j` is the derivative along `i` times `u` and `j`
+    /// times `v`.
     #[test]
-    fn taylor_derivatives_match_the_nested_jets_through_order_three() {
-        let layout = SharedTaylorLayout::default();
-        let row = expansion::<3>(&layout);
-        let direction = [0.6, -1.1, 0.9, 0.2];
-        let x: Vec<Jet3> = (0..4).map(|i| Jet3::primary(AT[i], i, 4, direction[i])).collect();
-        let jet = program(&x);
-        let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-13 * (1.0 + b.abs()), "{a} {b}");
-        close(row.value(), jet.value());
-        for (a, b) in row.gradient().iter().zip(&jet.base.g) {
-            close(*a, *b);
+    fn taylor_derivatives_match_nested_duals_through_order_four() {
+        let row = expansion::<4>(&SharedTaylorLayout::default());
+        let (u, v) = ([0.6, -1.1, 0.9, 0.2], [-0.4, 0.5, 0.7, 1.2]);
+        let line = |value: f64, velocity: f64| Dual2 { v: value, g: velocity, h: 0.0 };
+        let x: Vec<Dual2<Dual2<f64>>> = (0..4)
+            .map(|i| Dual2 { v: line(AT[i], v[i]), g: line(u[i], 0.0), h: line(0.0, 0.0) })
+            .collect();
+        let nested = program(&x);
+        let (u, v) = (Array1::from(u.to_vec()), Array1::from(v.to_vec()));
+        let (gradient, hessian) = (row.gradient(), row.hessian());
+        for (ours, theirs) in [
+            (row.value(), nested.v.v),
+            (gradient.dot(&u), nested.g.v),
+            (gradient.dot(&v), nested.v.g),
+            (u.dot(&hessian.dot(&v)), nested.g.g),
+            (v.dot(&hessian.dot(&v)), nested.v.h),
+            (v.dot(&row.third(&u).dot(&v)), nested.g.h),
+            (u.dot(&row.third(&u).dot(&v)), nested.h.g),
+            (v.dot(&row.fourth(&u, &u).dot(&v)), nested.h.h),
+        ] {
+            assert!((ours - theirs).abs() <= 1e-13 * (1.0 + theirs.abs()), "{ours} {theirs}");
         }
-        for (a, b) in row.hessian().iter().zip(&jet.base.h) {
-            close(*a, *b);
-        }
-        let third = row.third(&Array1::from(direction.to_vec()));
-        for (a, b) in third.iter().zip(jet.contracted_third()) {
-            close(*a, b);
+        for (axis, matrix) in row.fourth_axes(&u).iter().enumerate() {
+            let unit = Array1::from_shape_fn(4, |i| f64::from(u8::from(i == axis)));
+            for (a, b) in matrix.iter().zip(&row.fourth(&u, &unit)) {
+                assert!((a - b).abs() <= 1e-13 * (1.0 + b.abs()), "axis {axis}: {a} {b}");
+            }
         }
     }
 
@@ -616,7 +638,7 @@ mod tests {
             weights.iter().zip(&samples).fold(Array2::<f64>::zeros((4, 4)), |sum, (w, m)| sum + &(m * *w))
         };
         let fifth = row
-            .fifth(&u, &v)
+            .fifth_axes(&u, &v)
             .iter()
             .zip(&v)
             .fold(Array2::<f64>::zeros((4, 4)), |sum, (matrix, weight)| sum + &(matrix * *weight));

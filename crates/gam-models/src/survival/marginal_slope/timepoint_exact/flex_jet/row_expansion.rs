@@ -92,15 +92,14 @@ fn calibration_powers<'l, const ORDER: usize>(
                 let link = node.link_basis.iter().map(|(axis, _)| *axis);
                 let axes: Vec<usize> = std::iter::once(g).chain(score).chain(link).collect();
                 let (a, b, du) = cell_primaries::<ORDER>(layout, at, &axes, p);
-                let unit = a.constant_like(1.0);
                 let argument = law_node_argument_jet(&a, &b, node);
-                let eta = law_node_eta_jet(&argument, &b, &du, node, *scale, &unit);
+                let eta = law_node_eta_jet(&argument, &b, &du, node, *scale);
                 eta.compose_unary_order5(normal_cdf_tangent_stack(eta.value()))
                     .scale(node.weight)
                     .split_intercept(&axes, &mut mass);
                 if let Some(density) = &mut density {
                     eta.compose_unary_order5(normal_pdf_stack(eta.value()))
-                        .mul(&law_node_chi_jet(&argument, &du, node, *scale, &unit))
+                        .mul(&law_node_chi_jet(&argument, &du, node, *scale))
                         .scale(node.weight)
                         .split_intercept(&axes, density);
                 }
@@ -285,38 +284,11 @@ impl SurvivalMarginalSlopeFamily {
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        q: &SurvivalMarginalSlopeDynamicRow,
+        q: &SurvivalMarginalSlopeDynamicRowValues,
         primary: &FlexPrimarySlices,
     ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
         let row =
             self.flex_row_derivatives::<2>(row, block_states, primary, [q.q0, q.q1, q.qd1])?;
         Ok((row.value(), row.gradient(), row.hessian()))
-    }
-
-    /// `ℓ³[dir]` of a flexible row: `Σ_c ℓ_abc dir_c`.
-    pub(crate) fn row_flex_primary_third_contracted_exact(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let q = self.row_dynamic_q_values(row, block_states)?;
-        let primary = flex_primary_slices(self);
-        let row = self.flex_row_derivatives::<3>(row, block_states, &primary, [q.q0, q.q1, q.qd1])?;
-        Ok(row.third(dir))
-    }
-
-    /// `ℓ⁴[u, v]` of a flexible row: `Σ_cd ℓ_abcd u_c v_d`.
-    pub(crate) fn row_flex_primary_fourth_contracted_exact(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let q = self.row_dynamic_q_values(row, block_states)?;
-        let primary = flex_primary_slices(self);
-        let row = self.flex_row_derivatives::<4>(row, block_states, &primary, [q.q0, q.q1, q.qd1])?;
-        Ok(row.fourth(dir_u, dir_v))
     }
 }

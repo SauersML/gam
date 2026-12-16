@@ -419,13 +419,13 @@ fn anchored_flex_row_matches_finite_differences_2948() {
         let dir_u = Array1::from_iter((0..p).map(|c| 0.12 + 0.04 * c as f64 - 0.01 * (c % 2) as f64));
         let dir_v = Array1::from_iter((0..p).map(|c| -0.07 + 0.05 * (c % 3) as f64 + 0.02 * c as f64));
         let third = family
-            .row_flex_primary_third_contracted_exact(row, &states, &dir_u)
+            .flex_row_third(row, &states, &dir_u)
             .expect("contracted third");
         let t = 1e-4;
         let (_, _, hessian_plus) = parts(&(&theta + &(&dir_u * t)));
         let (_, _, hessian_minus) = parts(&(&theta - &(&dir_u * t)));
         let fourth = family
-            .row_flex_primary_fourth_contracted_exact(row, &states, &dir_u, &dir_v)
+            .flex_row_fourth(row, &states, &dir_u, &dir_v)
             .expect("contracted fourth");
         // The mixed stencil's step matches the established flex fourth-order gate.
         let s = 2e-3;
