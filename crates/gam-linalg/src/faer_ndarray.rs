@@ -3419,7 +3419,7 @@ pub trait FaerEigh {
 /// the normal range, so scaling `A` by one scales its eigenvalues and nothing
 /// else.
 pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
-    at_unit_scale(a, |matrix| self_adjoint_evd_as_given(matrix, side))
+    at_unit_scale(a, side, lower_triangle_evd)
 }
 
 /// The eigenvalues of [`self_adjoint_evd`] without its eigenvectors, at
@@ -3427,13 +3427,9 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
 /// tridiagonal reduction is partitioned at the same fixed degree, so the values
 /// are identical at every pool width.
 pub fn self_adjoint_eigenvalues(a: MatRef<'_, f64>, side: Side) -> Result<Diag<f64>, solvers::EvdError> {
-    at_unit_scale(a, |matrix| {
-        let n = matrix.nrows();
+    at_unit_scale(a, side, |lower| {
+        let n = lower.nrows();
         let par = evd_parallelism();
-        let lower = match side {
-            Side::Lower => matrix,
-            Side::Upper => matrix.transpose(),
-        };
         let mut s = Diag::<f64>::zeros(n);
         let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
             n,
@@ -3454,24 +3450,32 @@ pub fn self_adjoint_eigenvalues(a: MatRef<'_, f64>, side: Side) -> Result<Diag<f
     .map(|(s, ())| s)
 }
 
-/// Runs a self-adjoint `decompose` on `2^k·a`, largest entry in `[½, 1)`, and
-/// divides the eigenvalues back ([`self_adjoint_evd`]).
+/// Runs `decompose`, which reads a lower triangle, on `2^k` times the triangle
+/// `side` of `a`, largest entry in `[½, 1)`, and divides the eigenvalues back
+/// ([`self_adjoint_evd`]).
 fn at_unit_scale<T>(
     a: MatRef<'_, f64>,
+    side: Side,
     decompose: impl Fn(MatRef<'_, f64>) -> Result<(Diag<f64>, T), solvers::EvdError>,
 ) -> Result<(Diag<f64>, T), solvers::EvdError> {
     let n = a.nrows();
+    let lower = match side {
+        Side::Lower => a,
+        Side::Upper => a.transpose(),
+    };
     let max_abs = (0..n)
-        .flat_map(|i| (0..a.ncols()).map(move |j| (i, j)))
-        .fold(0.0_f64, |acc, (i, j)| acc.max(a[(i, j)].abs()));
+        .flat_map(|j| (j..n).map(move |i| (i, j)))
+        .fold(0.0_f64, |acc, (i, j)| acc.max(lower[(i, j)].abs()));
     if max_abs == 0.0 || !max_abs.is_finite() {
-        return decompose(a);
+        return decompose(lower);
     }
     // `2^k` itself overflows for `k > 1023`, which a subnormal matrix needs, so
     // the power is applied as two representable halves; each product is exact.
     let exponent = (-max_abs.log2().floor() - 1.0) as i32;
     let (lead, tail) = (2.0_f64.powi(exponent / 2), 2.0_f64.powi(exponent - exponent / 2));
-    let scaled = Mat::<f64>::from_fn(n, a.ncols(), |i, j| a[(i, j)] * lead * tail);
+    let scaled = Mat::<f64>::from_fn(n, n, |i, j| {
+        if i >= j { lower[(i, j)] * lead * tail } else { 0.0 }
+    });
     let (mut s, payload) = decompose(scaled.as_ref())?;
     for k in 0..n {
         let value = s.as_ref().column_vector()[k];
@@ -3480,17 +3484,12 @@ fn at_unit_scale<T>(
     Ok((s, payload))
 }
 
-/// [`self_adjoint_evd`] of `a` at its own scale.
-fn self_adjoint_evd_as_given(
-    a: MatRef<'_, f64>,
-    side: Side,
+/// [`self_adjoint_evd`] of a lower triangle at its own scale.
+fn lower_triangle_evd(
+    lower: MatRef<'_, f64>,
 ) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
-    let n = a.nrows();
+    let n = lower.nrows();
     let par = evd_parallelism();
-    let lower = match side {
-        Side::Lower => a,
-        Side::Upper => a.transpose(),
-    };
     let mut s = Diag::<f64>::zeros(n);
     let mut u = Mat::<f64>::zeros(n, n);
     let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
@@ -4619,7 +4618,7 @@ mod tests {
             (1, 1) => -quantum,
             _ => 0.0,
         });
-        let (given, _) = self_adjoint_evd_as_given(a.as_ref(), Side::Lower).expect("decomposes as given");
+        let (given, _) = lower_triangle_evd(a.as_ref()).expect("decomposes as given");
         let (scaled, _) = self_adjoint_evd(a.as_ref(), Side::Lower).expect("decomposes at unit scale");
         let (given, scaled) = (sorted_spectrum(&given), sorted_spectrum(&scaled));
         eprintln!("as given {given:?}; at unit scale {scaled:?}");
@@ -4644,13 +4643,13 @@ mod tests {
         let reference = spectrum(&self_adjoint_evd(unit.as_ref(), Side::Lower).expect("unit").0, 1.0);
         let scaled = spectrum(&self_adjoint_evd(small.as_ref(), Side::Lower).expect("small").0, f64::EPSILON);
         assert_eq!(scaled, reference);
-        let given = self_adjoint_evd_as_given(small.as_ref(), Side::Lower).expect("as given").0;
+        let given = lower_triangle_evd(small.as_ref()).expect("as given").0;
         let band = crate::roundoff::symmetric_spectrum_rounding_band(&reference);
         let error = spectrum(&given, f64::EPSILON)
             .iter()
             .zip(&reference)
             .fold(0.0_f64, |worst, (given, value)| worst.max((given - value).abs()));
-        assert!(error > band, "as given, the worst eigenvalue error {error:e} stays inside {band:e}");
+        assert!(error > band, "as given, the worst eigenvalue error {error:e} stays inside {band:e}: `at_unit_scale` can go");
     }
 
     /// A second-difference penalty `DᵀD` of rank `n − 2`, at `1e−300`, where its squared entries
