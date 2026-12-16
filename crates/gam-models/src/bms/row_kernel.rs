@@ -11,27 +11,12 @@ use crate::row_kernel::RowSet;
 use rayon::iter::IndexedParallelIterator;
 use std::sync::{Mutex, OnceLock};
 
-// ── Same-β rigid third/fourth-tensor cache ───────────────────────────
-//
-// The rigid coord_corrections (IFT Hessian-drift) path reads a per-row
-// uncontracted third-derivative tensor over ALL n rows, and the outer-Hessian
-// path reads the per-row fourth tensor likewise. A FRESH `BernoulliRigidRowKernel`
-// is constructed on every outer eval (`exact_newton_joint_hessian_workspace*`),
-// so at biobank scale (n≈3e5) the closed-form per-row jet would re-run over every
-// row each eval — the dominant REML `coord_corrections` cost. The tensors are a
-// pure function of the family/data identity and the coefficient state (block
-// β + η), exactly like the same-β exact-cache (`SharedExactCacheStore`); mirror
-// it with a FIFO-2 store so the immediate Value→ValueAndGradient pair at one β̂,
-// and any line-search ρ that maps back to a seen β̂, share one table instead of
-// rebuilding. Reuse is gated on exact byte-equality of a content fingerprint
-// over the data, the frailty scale, the base link, the latent law's own nodes
-// and weights, the deviation flags, and every block's β + η, so a hit returns an `Arc` to a table
-// whose rows are bit-identical to a fresh build (or misses).
-//
-// The store holds per-row [`RowTensors`] tables, not built vectors
-// (gam#3022): a kernel's lookup-or-insert runs under the store lock, so every
-// kernel at one β holds the same table, and each row of it is built once by its
-// first reader while concurrent readers of that row wait.
+// The rigid rows' third and fourth tensors at the last two coefficient points. Every
+// outer evaluation builds a fresh [`BernoulliRigidRowKernel`], and a value and a gradient
+// at one point, or a line search that returns to one, would each build the tensors of
+// every row again. The key is a fingerprint of all that a tensor reads. A kernel looks its
+// table up under the store lock, so every kernel at one point holds the same table, and
+// each row of it is built once, by its first reader (gam#3022).
 type RigidThirdRows = RowTensors<[[[f64; 2]; 2]; 2]>;
 type RigidFourthRows = RowTensors<[[[[f64; 2]; 2]; 2]; 2]>;
 
@@ -97,20 +82,9 @@ pub(super) struct BernoulliRigidRowKernel {
     pub(super) family: BernoulliMarginalSlopeFamily,
     pub(super) block_states: Vec<ParameterBlockState>,
     pub(super) slices: BlockSlices,
-    /// Per-row uncontracted third-derivative tensors, shared through
-    /// [`rigid_tensor_store`] by every kernel at this β and built lazily one row
-    /// at a time. Every ψ-axis directional derivative operator that consults
-    /// this kernel reads it, so the empirical-grid closed-form third tensor
-    /// (`empirical_rigid_third_full_closed_form`) runs at most once per row
-    /// across the full ext-dim sweep, instead of once per (row, ψ-axis) pair;
-    /// per-axis `row_third_contracted` is a 2×2 bilinear contraction of it.
+    /// The rows' third tensors, shared by every kernel at this coefficient point.
     pub(super) third_rows: gam_runtime::resource::RayonSafeOnce<Arc<RigidThirdRows>>,
-    /// Per-row uncontracted fourth-derivative tensors — the outer-Hessian
-    /// analogue of `third_rows`. The second-directional-derivative operator's
-    /// trace path touches every row × (u, v) pair; with this table the heavy
-    /// 8-direction empirical jet (or closed-form 5-component build) runs at
-    /// most once per row, leaving each pair with a cheap
-    /// [`contract_fourth_full`] bilinear.
+    /// The rows' fourth tensors, as `third_rows`.
     pub(super) fourth_rows: gam_runtime::resource::RayonSafeOnce<Arc<RigidFourthRows>>,
 }
 
@@ -139,16 +113,9 @@ impl BernoulliRigidRowKernel {
         self.family.rigid_row_fourth_full(row, marginal, self.block_states[1].eta[row])
     }
 
-    /// Content fingerprint of every input the per-row rigid third/fourth jet
-    /// reads: the data, frailty scale, base link and latent law
-    /// (`BernoulliMarginalSlopeFamily::mix_data_and_law`), the score-warp /
-    /// link-deviation presence flags, and every block's β + η. `rigid_row_third_full`/`rigid_row_fourth_full` are pure
-    /// functions of exactly these (the per-row build reads `block_states[*].eta`,
-    /// `self.z[row]`/`y[row]`/`weights[row]`, the frailty scale, and the latent
-    /// grid), so equal fingerprints ⇒
-    /// bit-identical tensors. The `domain` byte separates the third- and
-    /// fourth-tensor key streams. Mirrors
-    /// `BernoulliMarginalSlopeFamily::shared_exact_cache_fingerprint`.
+    /// A fingerprint of everything that a row's tensors read: the data and the latent
+    /// law, the deviations' presence, and every block's coefficients and predictor.
+    /// `domain` separates the thirds from the fourths.
     fn rigid_tensor_fingerprint(&self, domain: u8) -> u64 {
         let mut hash = Fnv1a::new();
         hash.mix_byte(domain);
@@ -404,33 +371,11 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
         Ok(contract_third_full(self.third_full(row)?, dir[0], dir[1]))
     }
 
-    /// Build the per-row tensors the eval about to run reads, in one parallel
-    /// row pass each, before the outer ext-idx `par_iter` enters. Every
-    /// ext-idx task then sweeps the rows in the same order; without this pass
-    /// the cold rows would build one at a time behind whichever task reaches
-    /// each first, the others waiting on it.
+    /// Builds the row tensors that the evaluation about to run reads, each in one
+    /// parallel pass: an outer gradient reads the thirds, an outer Hessian the fourths
+    /// too. Left to the readers, which all sweep the rows in one order, a cold row
+    /// would hold up every reader behind the first (gam#979).
     fn warm_up_directional_caches(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // gam#979: prime only the tables the eval about to run will consume.
-        //
-        //   * `ValueOnly`            → neither table (the objective is read off
-        //                              the converged inner mode; no directional
-        //                              contraction is taken). Seed screening,
-        //                              line-search cost probes, and typed reactive
-        //                              `ContinuationPath` waypoints are all
-        //                              value-only — at biobank scale each would
-        //                              otherwise pay two full `O(n)` jet passes
-        //                              (third + fourth) for tensors it never reads.
-        //   * `ValueAndGradient`     → third-derivative table only. The REML/LAML
-        //                              gradient's `coord_corrections` IFT-drift
-        //                              trace is a *first* directional derivative
-        //                              (`row_third_contracted`); the BFGS
-        //                              first-order bridge never asks for the
-        //                              outer Hessian, so the fourth table stays
-        //                              cold for the whole fit.
-        //   * `ValueGradientHessian` → both tables; the outer Hessian's second-
-        //                              directional pass reads `row_fourth_contracted`.
-        //
-        // Under-priming is safe: every row is built on its first read.
         match eval_mode {
             EvalMode::ValueOnly => Ok(()),
             EvalMode::ValueAndGradient => self.all_third_full().map(drop),
@@ -453,71 +398,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
             dir_u[1],
             dir_v[0],
             dir_v[1],
-        ))
-    }
-
-    /// BLAS-3 batched override of the generic per-row `J · F` build (see
-    /// `RowKernel::jacobian_action_matrix` for the contract and the
-    /// algebra).
-    ///
-    /// The bernoulli marginal-slope row Jacobian is a pure pair of
-    /// design-row dot products against disjoint coefficient blocks:
-    ///
-    /// ```text
-    ///   jacobian_action(r, β)[0] = marginal_design.row(r) · β[marg_range]
-    ///   jacobian_action(r, β)[1] = slope_design.row(r) · β[logs_range]
-    /// ```
-    ///
-    /// So the full `(n × 2·rank)` projection is two dense matrix-matrix
-    /// products, one per axis. For dense designs we dispatch through
-    /// ndarray's `.dot(matrix)` which hits BLAS-3 (`matrixmultiply`)
-    /// directly. For other backings we fall back to the generic per-
-    /// row path by returning `None`; the operator-backed regime where
-    /// the row kernel was deliberately matrix-free at large scale
-    /// still pays the per-row jet costs we have today.
-    ///
-    /// **Correctness contract.** Output matches the per-row reference
-    /// `jf[r, k * rank + c] = jacobian_action(r, F[:, c])[k]` exactly
-    /// (it's the same arithmetic in a different order — BLAS-3
-    /// summation reduces in-row).
-    fn jacobian_action_matrix(&self, factor: ArrayView2<'_, f64>) -> Option<Array2<f64>> {
-        let p_total = self.slices.total;
-        if factor.nrows() != p_total {
-            return None;
-        }
-        let n_rows = self.family.y.len();
-        let rank = factor.ncols();
-
-        // Slice F into the two coefficient-block factors. Standard-
-        // layout owned copies let downstream `dot` paths stride
-        // contiguous columns.
-        let f_marg = factor
-            .slice(s![self.slices.marginal.clone(), ..])
-            .as_standard_layout()
-            .into_owned();
-        let f_logs = factor
-            .slice(s![self.slices.slope.clone(), ..])
-            .as_standard_layout()
-            .into_owned();
-
-        // Compute J_block · F_block for both axes. Dense designs use BLAS-3;
-        // operator-backed/sparse designs use the shared per-column dispatcher,
-        // preserving the same arithmetic as the per-row reference.
-        let jf_marg = crate::row_kernel::row_kernel_design_jf(
-            &self.family.marginal_design,
-            f_marg.view(),
-            n_rows,
-        );
-        let jf_logs = crate::row_kernel::row_kernel_design_jf(
-            &self.family.slope_design,
-            f_logs.view(),
-            n_rows,
-        );
-
-        Some(crate::row_kernel::row_kernel_pack_jf_axes::<2>(
-            n_rows,
-            rank,
-            [(0, jf_marg), (1, jf_logs)],
         ))
     }
 
