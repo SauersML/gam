@@ -175,7 +175,7 @@ impl LatentGaussianReml {
             1.0,
             0.0,
         )?;
-        let flat = contract_input_loc_gradient(backward.grad_x.view(), &self.basis.jacobian(t)?)?;
+        let flat = contract_input_loc_gradient(backward.grad_x.view(), &self.basis.partials(t, 1)?)?;
         let mut gradient = flat
             .into_shape_with_order(t.dim())
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;

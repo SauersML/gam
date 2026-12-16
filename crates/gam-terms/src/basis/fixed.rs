@@ -310,17 +310,39 @@ mod tests {
         };
         let closed =
             || FixedBasis::closed_bspline((-0.1, 1.4), 6, 3, 2).expect("a closed spline");
-        let duchon = FixedDuchonBasis::new(scattered(9, 2, 0.0).view(), 2, &[None, None], None, None);
-        vec![
+        let line = |dim: usize| vec![None; dim];
+        // Every kernel of the constructor: (centers, m, periods, length_scale, power).
+        let duchons = [
+            (6, 1, line(1), None, None),
+            (9, 2, line(1), None, None),
+            (9, 3, line(1), None, None),
+            (9, 2, line(2), None, None),
+            (12, 3, line(2), None, None),
+            (12, 2, line(4), None, None),
+            (12, 2, line(5), None, None),
+            (12, 2, line(2), None, Some(0.0)),
+            (12, 2, line(2), Some(0.7), None),
+            (8, 2, vec![Some(1.2)], None, None),
+            (9, 2, vec![Some(1.2), None], None, None),
+            (9, 2, vec![Some(1.2), Some(1.5)], None, None),
+        ]
+        .map(|(count, m, periods, length_scale, power)| {
+            let centers = scattered(count, periods.len(), 0.0);
+            FixedDuchonBasis::new(centers.view(), m, &periods, length_scale, power)
+                .map(FixedBasis::Duchon)
+                .expect("a Duchon spline")
+        });
+        let mut bases = vec![
             open(3),
             closed(),
             FixedBasis::Tensor(vec![open(3), closed(), open(2)]),
-            FixedBasis::Duchon(duchon.expect("a Duchon spline")),
             FixedBasis::matern(scattered(6, 2, 0.2), MaternNu::FiveHalves, 0.8)
                 .expect("a Matérn basis"),
             sphere(None),
             sphere(Some(3)),
-        ]
+        ];
+        bases.extend(duchons);
+        bases
     }
 
     #[test]
@@ -329,6 +351,10 @@ mod tests {
             let dim = basis.dim();
             let points = scattered(5, dim, 1.0);
             let h = 1e-5;
+            let design = basis.partials(points.view(), 0).expect("the design");
+            let alone = basis.partials(points.slice(s![1..2, ..]), 0).expect("one row");
+            let gap = &alone.index_axis(Axis(0), 0) - &design.index_axis(Axis(0), 1);
+            assert!(gap.iter().all(|gap| gap.abs() < 1e-12), "basis {index}: the rows interact");
             for order in 1..=2 {
                 let exact = basis.partials(points.view(), order).expect("the derivatives");
                 let below = dim.pow(order as u32 - 1);

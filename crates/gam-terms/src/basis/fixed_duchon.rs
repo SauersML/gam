@@ -177,6 +177,11 @@ impl FixedDuchonBasis {
         }
     }
 
+    /// How many coordinates a point has.
+    pub fn dim(&self) -> usize {
+        self.closed.len()
+    }
+
     /// How many columns the design has.
     pub fn columns(&self) -> usize {
         self.z.ncols() + self.monomials.len()
@@ -242,24 +247,9 @@ impl FixedDuchonBasis {
         Ok(self.partials(t, 0)?.index_axis_move(Axis(2), 0))
     }
 
-    /// The derivatives of the design in the coordinates, `(rows, columns, d)`.
-    pub fn jacobian(&self, t: ArrayView2<'_, f64>) -> Result<Array3<f64>, BasisError> {
-        self.partials(t, 1)
-    }
-
-    /// The second derivatives of the design in the coordinates, `(rows, columns, d, d)`.
-    pub fn hessian(&self, t: ArrayView2<'_, f64>) -> Result<Array4<f64>, BasisError> {
-        let partials = self.partials(t, 2)?;
-        let (rows, columns, _) = partials.dim();
-        let dim = self.closed.len();
-        partials
-            .into_shape_with_order((rows, columns, dim, dim))
-            .map_err(|error| BasisError::DimensionMismatch(error.to_string()))
-    }
-
     /// All partial derivatives of one `order`, `(rows, columns, d^order)`: the axes of a partial
     /// are the base-`d` digits of its index.
-    pub(crate) fn partials(
+    pub fn partials(
         &self,
         t: ArrayView2<'_, f64>,
         order: usize,
@@ -417,86 +407,6 @@ mod tests {
         })
     }
 
-    /// Every kernel the constructor can choose: `(centers, m, periods, length_scale, power)`.
-    fn bases() -> Vec<FixedDuchonBasis> {
-        let open = |dim: usize| vec![None; dim];
-        [
-            (6, 1, open(1), None, None),
-            (9, 2, open(1), None, None),
-            (9, 3, open(1), None, None),
-            (9, 2, open(2), None, None),
-            (12, 3, open(2), None, None),
-            (12, 2, open(4), None, None),
-            (12, 2, open(5), None, None),
-            (12, 2, open(2), None, Some(0.0)),
-            (12, 2, open(2), Some(0.7), None),
-            (8, 2, vec![Some(1.2)], None, None),
-            (9, 2, vec![Some(1.2), None], None, None),
-            (9, 2, vec![Some(1.2), Some(1.5)], None, None),
-        ]
-        .into_iter()
-        .map(|(count, m, periods, length_scale, power)| {
-            let centers = scattered(count, periods.len(), 0.0);
-            FixedDuchonBasis::new(centers.view(), m, &periods, length_scale, power)
-                .expect("an admissible basis")
-        })
-        .collect()
-    }
-
-    #[test]
-    fn derivatives_match_central_differences_and_rows_do_not_interact() {
-        for (index, basis) in bases().iter().enumerate() {
-            let dim = basis.closed.len();
-            let t = scattered(5, dim, 1.0);
-            let design = basis.design(t.view()).expect("the design");
-            let first = basis.jacobian(t.view()).expect("the first derivatives");
-            let second = basis.hessian(t.view()).expect("the second derivatives");
-            assert_eq!(design.ncols(), basis.columns());
-            assert_eq!(design.ncols(), basis.penalty().expect("the penalty").ncols());
-            let h = 1e-6;
-            for a in 0..dim {
-                let shifted = |sign: f64| {
-                    let mut points = t.clone();
-                    points.column_mut(a).mapv_inplace(|value| value + sign * h);
-                    (
-                        basis.design(points.view()).expect("a shifted design"),
-                        basis.jacobian(points.view()).expect("shifted derivatives"),
-                    )
-                };
-                let ((plus, plus_first), (minus, minus_first)) = (shifted(1.0), shifted(-1.0));
-                for row in 0..t.nrows() {
-                    let alone = basis
-                        .design(t.slice(s![row..row + 1, ..]))
-                        .expect("one row");
-                    for column in 0..design.ncols() {
-                        let at = [row, column];
-                        assert_eq!(alone[[0, column]], design[at]);
-                        let check = |difference: f64, derivative: f64, name: &str| {
-                            assert!(
-                                (difference - derivative).abs() < 1e-5 * (1.0 + derivative.abs()),
-                                "basis {index}, axis {a}, row {row}, column {column}: {name} \
-                                 {derivative}, difference {difference}"
-                            );
-                        };
-                        check(
-                            (plus[at] - minus[at]) / (2.0 * h),
-                            first[[row, column, a]],
-                            "first",
-                        );
-                        for c in 0..dim {
-                            let entry = [row, column, c];
-                            check(
-                                (plus_first[entry] - minus_first[entry]) / (2.0 * h),
-                                second[[row, column, c, a]],
-                                "second",
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// In one dimension the native norm is `∫ f''²`, and `f''` of a cubic Duchon function is linear
     /// between centers, on a line and on a circle, so Simpson's rule is exact.
     #[test]
@@ -512,10 +422,9 @@ mod tests {
             let step = end / steps as f64;
             let points = Array2::from_shape_fn((steps + 1, 1), |(i, _)| i as f64 * step);
             let second = basis
-                .hessian(points.view())
+                .partials(points.view(), 2)
                 .expect("the second derivatives");
             let bend = second
-                .index_axis(Axis(3), 0)
                 .index_axis_move(Axis(2), 0)
                 .dot(&beta);
             let integral = bend
