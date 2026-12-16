@@ -9,8 +9,8 @@
 - **A constrained term is refused where the fit does not enforce it.** `shape=`,
   `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
   fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle,
-  multinomial and event-history fits accepted the term and fitted it as if it were free. They now
-  name it.
+  multinomial, event-history and response-geometry fits accepted the term and fitted it as if it
+  were free. They now name it.
 
 - **More settings a fit would ignore are refused.** Each of these fitted a different model than
   asked: coefficient groups or precision priors beside `bounded()` or a link wiggle; a family
