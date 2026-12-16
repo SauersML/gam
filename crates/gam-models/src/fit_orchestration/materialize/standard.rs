@@ -111,7 +111,6 @@ pub(crate) fn materialize_standard<'a>(
                 "latent-coordinate smooth term disappeared during formula materialization"
                     .to_string()
             })?;
-        refuse_periodic_duchon_of_latent(&spec.smooth_terms[resolved_idx].basis)?;
         coord.term_index = gam_problem::SmoothTermIdx::new(resolved_idx);
         if coord.manifold_auto {
             let inferred = natural_latent_manifold_for_basis(

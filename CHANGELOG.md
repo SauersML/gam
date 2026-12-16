@@ -1,9 +1,5 @@
 ## Unreleased
 
-- **A periodic Duchon smooth of a latent coordinate is refused.** The latent coordinate was moved
-  along the gradient of the kernel without a period, so the search followed a different design than
-  the one it fitted.
-
 - **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
   dimensions.** The default power is fractional there (one half in two dimensions), and the
   derivative with respect to the latent coordinates rounded the kernel's order down to an integer.

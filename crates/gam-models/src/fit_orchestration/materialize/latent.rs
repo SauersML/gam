@@ -1158,26 +1158,6 @@ pub(super) fn smooth_basis_feature_cols_for_latent(
     }
 }
 
-/// Refuse a periodic Duchon smooth of a latent coordinate. The coordinate's gradient is
-/// that of the kernel on the open line, so with a period the search would follow the
-/// derivative of a different design.
-pub(super) fn refuse_periodic_duchon_of_latent(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-) -> Result<(), String> {
-    use gam_terms::smooth::SmoothBasisSpec;
-    match basis {
-        SmoothBasisSpec::Duchon { spec, .. } if spec.periodic.is_some() => Err(
-            "a periodic Duchon smooth of a latent coordinate is not supported; a cyclic \
-             B-spline smooth is"
-                .to_string(),
-        ),
-        SmoothBasisSpec::BySmooth { smooth, .. } => refuse_periodic_duchon_of_latent(smooth),
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => refuse_periodic_duchon_of_latent(inner),
-        _ => Ok(()),
-    }
-}
-
 pub(super) fn natural_latent_manifold_for_basis(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     d: usize,
@@ -1195,6 +1175,16 @@ pub(super) fn natural_latent_manifold_for_basis(
             }
         }
         gam_terms::smooth::SmoothBasisSpec::Sphere { .. } => LatentManifold::Sphere { dim: d },
+        gam_terms::smooth::SmoothBasisSpec::Duchon { spec, .. }
+            if spec.periodic.is_some() && d == 1 =>
+        {
+            let period = spec
+                .periodic
+                .as_ref()
+                .and_then(|v| v.first().copied().flatten())
+                .unwrap_or(std::f64::consts::TAU);
+            LatentManifold::Circle { period }
+        }
         gam_terms::smooth::SmoothBasisSpec::TensorBSpline { spec, .. } => {
             let parts: Vec<LatentManifold> = spec
                 .marginalspecs
