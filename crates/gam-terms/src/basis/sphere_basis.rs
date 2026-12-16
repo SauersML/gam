@@ -2893,15 +2893,9 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
             + fast_atb(&center_design_psi, &center_design_psi).mapv(|value| 2.0 * value)
             + fast_atb(&center_design, &center_design_psi_psi)),
     );
-    // Complementary metric ridge (gam#2372): differentiate `N(NᵀG(ψ)N)Nᵀ`,
-    // matching the forward `duchon_native_penalty_candidates` trend block.
-    let trend_jet = function_space_subspace_trend_ridge_derivatives(
-        &trend_frame,
-        &gram,
-        &gram_psi,
-        &gram_psi,
-        &gram_psi_psi,
-    )?;
+    // Complementary metric ridge (gam#2372) of the forward `duchon_native_penalty_candidates`
+    // trend block: `N(NᵀG(ψ)N)Nᵀ` is linear in `G`, so its derivatives are the ridges of `G`'s.
+    let trend_ridge = |g: &Array2<f64>| function_space_subspace_trend_ridge(&trend_frame, g);
     // Mirror the value path's STRUCTURAL metric-consistent rebuild (#2445):
     // the shipped trend block is `F (Fᵀ R_c F) Fᵀ` with `F` the structural
     // null frame carried by the Primary — a ψ-INVARIANT frame, so the jet of
@@ -2922,15 +2916,15 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
         symmetrize(&structural_frame.dot(&middle).dot(&structural_frame.t()))
     };
     let mut trend_value = structural_sandwich(&project_penalty_matrix(
-        &trend_jet.value,
+        &trend_ridge(&gram)?,
         identifiability_transform,
     ));
     let mut trend_first = structural_sandwich(&project_penalty_matrix(
-        &trend_jet.first_a,
+        &trend_ridge(&gram_psi)?,
         identifiability_transform,
     ));
     let mut trend_second = structural_sandwich(&project_penalty_matrix(
-        &trend_jet.mixed,
+        &trend_ridge(&gram_psi_psi)?,
         identifiability_transform,
     ));
     // Put the jet on a unit working scale before normalizing it.

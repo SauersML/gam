@@ -2987,18 +2987,10 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
             + fast_atb(&center_design_psi, &center_design_psi).mapv(|value| 2.0 * value)
             + fast_atb(&center_design, &center_design_pp)),
     );
-    let ridge_jet = function_space_subspace_shrinkage_derivatives(
-        &null_frame,
-        &gram,
-        &gram_psi,
-        &gram_psi,
-        &gram_pp,
-    )?;
-    let (_, ridge_psi, ridge_pp, _) = normalize_penaltywith_psi_derivatives(
-        &ridge_jet.value,
-        &ridge_jet.first_a,
-        &ridge_jet.mixed,
-    );
+    let ridge =
+        function_space_subspace_shrinkage_derivatives(&null_frame, &gram, &gram_psi, &gram_pp)?;
+    let (_, ridge_psi, ridge_pp, _) =
+        normalize_penaltywith_psi_derivatives(&ridge.value, &ridge.first, &ridge.second);
 
     Ok((s_psi_out, s_psi_psi_out, ridge_psi, ridge_pp))
 }

@@ -3182,46 +3182,6 @@ pub(crate) fn function_space_subspace_trend_ridge(
     Ok(symmetrize_penalty(&fast_abt(&fast_ab(frame, &c), frame)))
 }
 
-/// Value + first/second `ψ`-derivatives of the complementary trend ridge
-/// `R(ψ) = N (Nᵀ G(ψ) N) Nᵀ` for a FIXED structural frame `N`. Because `N` is
-/// ψ-independent and `R` is linear in `G`, the jets are the same sandwich with
-/// `G` replaced by its ψ-derivatives — no inverse-of-a-moving-metric terms.
-/// Mirrors the shape contract of [`function_space_subspace_shrinkage_derivatives`].
-pub(crate) fn function_space_subspace_trend_ridge_derivatives(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-    gram_a: &Array2<f64>,
-    gram_b: &Array2<f64>,
-    gram_ab: &Array2<f64>,
-) -> Result<FunctionSpaceSubspaceShrinkageDerivatives, BasisError> {
-    let p = gram.nrows();
-    if gram.ncols() != p
-        || frame.nrows() != p
-        || gram_a.dim() != gram.dim()
-        || gram_b.dim() != gram.dim()
-        || gram_ab.dim() != gram.dim()
-    {
-        crate::bail_dim_basis!(
-            "function-space trend ridge derivative shape mismatch: frame={:?}, G={:?}",
-            frame.dim(),
-            gram.dim()
-        );
-    }
-    let ridge = |g: &Array2<f64>| -> Array2<f64> {
-        if frame.ncols() == 0 {
-            return Array2::<f64>::zeros((p, p));
-        }
-        let c = frame.t().dot(g).dot(frame);
-        symmetrize_penalty(&fast_abt(&fast_ab(frame, &c), frame))
-    };
-    Ok(FunctionSpaceSubspaceShrinkageDerivatives {
-        value: ridge(gram),
-        first_a: ridge(gram_a),
-        first_b: ridge(gram_b),
-        mixed: ridge(gram_ab),
-    })
-}
-
 fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
     let (sym, evals, evecs) = spectral_summary(matrix)?;
     let tol = generalized_spectral_tolerance(&evals, &sym);
@@ -3237,96 +3197,65 @@ fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError
     Ok(fast_abt(&scaled, &evecs))
 }
 
-/// Value, two first derivatives, and their mixed derivative for a fixed
-/// structural subspace under a moving function metric.
-///
-/// For hyper-coordinates `a` and `b`, callers supply `(G, G_a, G_b, G_ab)`.
-/// The subspace frame itself is structural and therefore fixed; only the basis
-/// Gram moves.  All derivatives are closed-form product/inverse rules, so κ and
-/// anisotropy optimizers remain analytic (SPEC: no production finite
-/// differences or autodiff).
-pub(crate) struct FunctionSpaceSubspaceShrinkageDerivatives {
+/// The metric projector `G N (Nᵀ G N)⁻¹ Nᵀ G` of a fixed frame `N`, and its first two
+/// derivatives along one hyper-coordinate that moves the basis Gram `G`.
+pub(crate) struct SubspaceShrinkageJet {
     pub(crate) value: Array2<f64>,
-    pub(crate) first_a: Array2<f64>,
-    pub(crate) first_b: Array2<f64>,
-    pub(crate) mixed: Array2<f64>,
+    pub(crate) first: Array2<f64>,
+    pub(crate) second: Array2<f64>,
 }
 
+/// `gram`, `gram_1` and `gram_2` are the Gram and its two derivatives.
 pub(crate) fn function_space_subspace_shrinkage_derivatives(
     frame: &Array2<f64>,
     gram: &Array2<f64>,
-    gram_a: &Array2<f64>,
-    gram_b: &Array2<f64>,
-    gram_ab: &Array2<f64>,
-) -> Result<FunctionSpaceSubspaceShrinkageDerivatives, BasisError> {
+    gram_1: &Array2<f64>,
+    gram_2: &Array2<f64>,
+) -> Result<SubspaceShrinkageJet, BasisError> {
     let p = gram.nrows();
     if gram.ncols() != p
         || frame.nrows() != p
-        || gram_a.dim() != gram.dim()
-        || gram_b.dim() != gram.dim()
-        || gram_ab.dim() != gram.dim()
+        || gram_1.dim() != gram.dim()
+        || gram_2.dim() != gram.dim()
     {
         crate::bail_dim_basis!(
-            "function-space subspace derivative shape mismatch: frame={:?}, G={:?}, G_a={:?}, G_b={:?}, G_ab={:?}",
+            "function-space subspace derivative shape mismatch: frame={:?}, G={:?}, G'={:?}, G''={:?}",
             frame.dim(),
             gram.dim(),
-            gram_a.dim(),
-            gram_b.dim(),
-            gram_ab.dim()
+            gram_1.dim(),
+            gram_2.dim()
         );
     }
     if frame.ncols() == 0 {
         let zero = || Array2::<f64>::zeros((p, p));
-        return Ok(FunctionSpaceSubspaceShrinkageDerivatives {
-            value: zero(),
-            first_a: zero(),
-            first_b: zero(),
-            mixed: zero(),
-        });
+        return Ok(SubspaceShrinkageJet { value: zero(), first: zero(), second: zero() });
     }
 
-    let w = gram.dot(frame);
-    let w_a = gram_a.dot(frame);
-    let w_b = gram_b.dot(frame);
-    let w_ab = gram_ab.dot(frame);
-    let c = frame.t().dot(&w);
-    let c_a = frame.t().dot(&w_a);
-    let c_b = frame.t().dot(&w_b);
-    let c_ab = frame.t().dot(&w_ab);
+    let [(w, c), (w_1, c_1), (w_2, c_2)] = [gram, gram_1, gram_2].map(|g| {
+        let w = g.dot(frame);
+        let c = frame.t().dot(&w);
+        (w, c)
+    });
     let inverse = strict_metric_inverse(&c)?;
-    let inverse_a = -fast_ab(&fast_ab(&inverse, &c_a), &inverse);
-    let inverse_b = -fast_ab(&fast_ab(&inverse, &c_b), &inverse);
-    let inverse_ab = fast_ab(
-        &fast_ab(&fast_ab(&fast_ab(&inverse, &c_b), &inverse), &c_a),
-        &inverse,
-    ) + fast_ab(
-        &fast_ab(&fast_ab(&fast_ab(&inverse, &c_a), &inverse), &c_b),
-        &inverse,
-    ) - fast_ab(&fast_ab(&inverse, &c_ab), &inverse);
+    let inverse_1 = -fast_ab(&fast_ab(&inverse, &c_1), &inverse);
+    let inverse_2 = fast_ab(&fast_ab(&inverse_1, &c_1), &inverse).mapv(|value| -2.0 * value)
+        - fast_ab(&fast_ab(&inverse, &c_2), &inverse);
 
     let sandwich = |left: &Array2<f64>, middle: &Array2<f64>, right: &Array2<f64>| {
         fast_abt(&fast_ab(left, middle), right)
     };
     let value = sandwich(&w, &inverse, &w);
-    let first_a =
-        sandwich(&w_a, &inverse, &w) + sandwich(&w, &inverse_a, &w) + sandwich(&w, &inverse, &w_a);
-    let first_b =
-        sandwich(&w_b, &inverse, &w) + sandwich(&w, &inverse_b, &w) + sandwich(&w, &inverse, &w_b);
-    let mixed = sandwich(&w_ab, &inverse, &w)
-        + sandwich(&w_a, &inverse_b, &w)
-        + sandwich(&w_a, &inverse, &w_b)
-        + sandwich(&w_b, &inverse_a, &w)
-        + sandwich(&w, &inverse_ab, &w)
-        + sandwich(&w, &inverse_a, &w_b)
-        + sandwich(&w_b, &inverse, &w_a)
-        + sandwich(&w, &inverse_b, &w_a)
-        + sandwich(&w, &inverse, &w_ab);
+    // The terms left out here are the transposes of those that count twice.
+    let first = sandwich(&w_1, &inverse, &w) * 2.0 + sandwich(&w, &inverse_1, &w);
+    let second = sandwich(&w_2, &inverse, &w) * 2.0
+        + sandwich(&w_1, &inverse_1, &w) * 4.0
+        + sandwich(&w_1, &inverse, &w_1) * 2.0
+        + sandwich(&w, &inverse_2, &w);
 
-    Ok(FunctionSpaceSubspaceShrinkageDerivatives {
+    Ok(SubspaceShrinkageJet {
         value: symmetrize_penalty(&value),
-        first_a: symmetrize_penalty(&first_a),
-        first_b: symmetrize_penalty(&first_b),
-        mixed: symmetrize_penalty(&mixed),
+        first: symmetrize_penalty(&first),
+        second: symmetrize_penalty(&second),
     })
 }
 
@@ -3724,26 +3653,11 @@ mod function_space_null_shrinkage_tests {
         );
     }
 
-    fn affine_chart_gram(
-        base: &Array2<f64>,
-        tangent_a: &Array2<f64>,
-        tangent_b: &Array2<f64>,
-        coordinate_a: f64,
-        coordinate_b: f64,
-    ) -> Array2<f64> {
-        let chart = base
-            + &tangent_a.mapv(|value| coordinate_a * value)
-            + &tangent_b.mapv(|value| coordinate_b * value);
-        symmetrize_penalty(&fast_ata(&chart))
-    }
-
     #[test]
     fn function_space_subspace_shrinkage_derivatives_match_independent_central_differences() {
-        // G(a,b) is induced by an explicitly moving, full-rank function chart
-        // B(a,b) = B0 + a Ba + b Bb.  The structural frame is deliberately
-        // non-coordinate and non-orthogonal, so every product/inverse-rule term
-        // contributes.  Finite differences below rebuild the VALUE projector;
-        // they do not reuse the derivative implementation under test.
+        // G(t) is the Gram of an explicitly moving, full-rank chart B(t) = B + t B'. The frame is
+        // neither a coordinate frame nor orthogonal, so every term of the product and inverse
+        // rules contributes. The differences rebuild the value from its formula.
         let base = array![
             [1.0, 0.2, -0.3],
             [0.1, 1.1, 0.4],
@@ -3751,90 +3665,39 @@ mod function_space_null_shrinkage_tests {
             [0.7, -0.8, 0.2],
             [-0.2, 0.6, -0.9],
         ];
-        let tangent_a = array![
+        let tangent = array![
             [0.2, -0.4, 0.1],
             [-0.3, 0.2, 0.5],
             [0.4, 0.1, -0.2],
             [0.1, 0.3, 0.4],
             [-0.5, 0.2, 0.3],
         ];
-        let tangent_b = array![
-            [-0.1, 0.3, 0.2],
-            [0.5, -0.2, 0.1],
-            [0.2, 0.4, -0.3],
-            [-0.4, 0.1, 0.5],
-            [0.3, -0.5, 0.2],
-        ];
         let frame = array![[1.0, 0.25], [-0.4, 1.1], [0.7, -0.3]];
-
-        let gram = affine_chart_gram(&base, &tangent_a, &tangent_b, 0.0, 0.0);
-        let gram_a =
-            symmetrize_penalty(&(fast_atb(&tangent_a, &base) + fast_atb(&base, &tangent_a)));
-        let gram_b =
-            symmetrize_penalty(&(fast_atb(&tangent_b, &base) + fast_atb(&base, &tangent_b)));
-        let gram_ab = symmetrize_penalty(
-            &(fast_atb(&tangent_a, &tangent_b) + fast_atb(&tangent_b, &tangent_a)),
-        );
-        let gram_aa = symmetrize_penalty(&fast_atb(&tangent_a, &tangent_a).mapv(|v| 2.0 * v));
-
-        let analytic = function_space_subspace_shrinkage_derivatives(
-            &frame, &gram, &gram_a, &gram_b, &gram_ab,
-        )
-        .expect("analytic mixed moving-metric projector jet");
-        let value_at = |a: f64, b: f64| {
-            let action = affine_chart_gram(&base, &tangent_a, &tangent_b, a, b).dot(&frame);
+        let gram_at =
+            |t: f64| symmetrize_penalty(&fast_ata(&(&base + &tangent.mapv(|value| t * value))));
+        let gram_1 = symmetrize_penalty(&(fast_atb(&tangent, &base) + fast_atb(&base, &tangent)));
+        let gram_2 = symmetrize_penalty(&fast_ata(&tangent)).mapv(|value| 2.0 * value);
+        let analytic =
+            function_space_subspace_shrinkage_derivatives(&frame, &gram_at(0.0), &gram_1, &gram_2)
+                .expect("analytic moving-metric projector jet");
+        let value_at = |t: f64| {
+            let action = gram_at(t).dot(&frame);
             let m = frame.t().dot(&action);
             let determinant = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
             let inverse = array![[m[[1, 1]], -m[[0, 1]]], [-m[[1, 0]], m[[0, 0]]]] / determinant;
             action.dot(&inverse).dot(&action.t())
         };
-        let value = value_at(0.0, 0.0);
+        let value = value_at(0.0);
         assert_matrix_close("value", &analytic.value, &value, 5.0e-13, 5.0e-14);
-
-        let first_step = 1.0e-5;
-        let value_a_plus = value_at(first_step, 0.0);
-        let value_a_minus = value_at(-first_step, 0.0);
-        let value_b_plus = value_at(0.0, first_step);
-        let value_b_minus = value_at(0.0, -first_step);
-        let fd_a = (&value_a_plus - &value_a_minus) / (2.0 * first_step);
-        let fd_b = (&value_b_plus - &value_b_minus) / (2.0 * first_step);
-        assert_matrix_close("first a", &analytic.first_a, &fd_a, 2.0e-7, 2.0e-10);
-        assert_matrix_close("first b", &analytic.first_b, &fd_b, 2.0e-7, 2.0e-10);
-
-        let second_step = 2.0e-4;
-        let value_aa_plus = value_at(second_step, 0.0);
-        let value_aa_minus = value_at(-second_step, 0.0);
-        let fd_aa =
-            (&value_aa_plus - &(&value * 2.0) + &value_aa_minus) / (second_step * second_step);
-        let analytic_aa = function_space_subspace_shrinkage_derivatives(
-            &frame, &gram, &gram_a, &gram_a, &gram_aa,
-        )
-        .expect("analytic diagonal moving-metric projector jet")
-        .mixed;
-        assert_matrix_close("second diagonal a", &analytic_aa, &fd_aa, 2.0e-5, 2.0e-7);
-
-        let value_pp = value_at(second_step, second_step);
-        let value_pm = value_at(second_step, -second_step);
-        let value_mp = value_at(-second_step, second_step);
-        let value_mm = value_at(-second_step, -second_step);
-        let fd_ab =
-            (&value_pp - &value_pm - &value_mp + &value_mm) / (4.0 * second_step * second_step);
-        assert_matrix_close("mixed a,b", &analytic.mixed, &fd_ab, 2.0e-5, 2.0e-7);
-
-        // These guards make the fixture discriminating: hard-coded zero first,
-        // diagonal-second, or mixed derivatives cannot satisfy the FD oracle.
-        for (label, derivative, finite_difference) in [
-            ("first a", &analytic.first_a, &fd_a),
-            ("first b", &analytic.first_b, &fd_b),
-            ("second diagonal a", &analytic_aa, &fd_aa),
-            ("mixed a,b", &analytic.mixed, &fd_ab),
-        ] {
-            assert!(
-                max_abs(derivative) > 1.0e-4 && max_abs(finite_difference) > 1.0e-4,
-                "{label} fixture must have a resolved nonzero signal; analytic={:.3e}, FD={:.3e}",
-                max_abs(derivative),
-                max_abs(finite_difference),
-            );
+        let step = 1.0e-5;
+        let first = (value_at(step) - value_at(-step)) / (2.0 * step);
+        assert_matrix_close("first", &analytic.first, &first, 2.0e-7, 2.0e-10);
+        let step = 2.0e-4;
+        let second = (value_at(step) - &value * 2.0 + value_at(-step)) / (step * step);
+        assert_matrix_close("second", &analytic.second, &second, 2.0e-5, 2.0e-7);
+        // A derivative hard-coded to zero cannot pass.
+        for (label, derivative) in [("first", &first), ("second", &second)] {
+            assert!(max_abs(derivative) > 1.0e-4, "the {label} derivative is not resolved here");
         }
     }
 
