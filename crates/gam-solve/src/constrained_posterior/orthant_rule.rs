@@ -1081,6 +1081,10 @@ impl OrthantRule {
         }
     }
 
+    pub(super) fn replicates(&self) -> usize {
+        self.shifts.len()
+    }
+
     pub(super) fn dimension(&self) -> usize {
         self.face.mean.len()
     }
