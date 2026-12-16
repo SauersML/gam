@@ -707,17 +707,20 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                     calibration,
                 });
 
-                // Smooth term partial-effect plots
+                // Smooth term partial-effect plots. A term's own `coeff_range` counts
+                // from the smooth block; the layout places it in the whole design.
+                let smooth_ranges = design.column_layout().smooth_ranges;
                 for st in &spec.smooth_terms {
                     if let Some(col) = smooth_term_primary_column(st)
                         && col < ds.values.ncols()
-                        && let Some(dt) = design.smooth.terms.iter().find(|t| t.name == st.name)
+                        && let Some((_, range)) =
+                            smooth_ranges.iter().find(|(name, _)| *name == st.name)
                     {
                         let x_col = ds.values.column(col);
                         let dense_for_smooth = design.design.to_dense();
                         let contrib = dense_for_smooth
-                            .slice(s![.., dt.coeff_range.clone()])
-                            .dot(&fit.beta.slice(s![dt.coeff_range.clone()]));
+                            .slice(s![.., range.clone()])
+                            .dot(&fit.beta.slice(s![range.clone()]));
                         let mut pairs: Vec<(f64, f64)> =
                             x_col.iter().copied().zip(contrib.iter().copied()).collect();
                         pairs.sort_by(|a, b| {
