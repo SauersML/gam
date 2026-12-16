@@ -198,8 +198,7 @@ pub enum MeasureJetIdentifiability {
     CenterSumToZero,
     /// The range screen's section: the span of [`Self::CenterSumToZero`] cut at the
     /// directions a squared design still resolves, and whitened rather than damped
-    /// ([`resolve_representer_section`]). Its realized columns are determined by the
-    /// range up to a rotation, so it is the one section with an `ln ℓ` jet
+    /// ([`resolve_representer_section`]). It is the one section with an `ln ℓ` jet
     /// ([`resolved_section_log_length_jets`]). Single-scale terms only.
     ResolvedSection,
     /// Predict-time replay: the frozen composed transform captured at fit
@@ -1163,9 +1162,10 @@ fn representer_null_section(
     Ok((weighted_affine, section))
 }
 
-/// First and second `u = ln ℓ` derivatives `(∂Z, ∂²Z)` of the resolved representer
-/// section `Z(ℓ) = N(ℓ)·T(ℓ)` ([`MeasureJetIdentifiability::ResolvedSection`]), on its
-/// representer rows and columns (`m × r`).
+/// First and second `u = ln ℓ` derivatives `(∂Z, ∂²Z)` of a representer section
+/// `Z(ℓ) = N(ℓ)·T(ℓ)` that equals the resolved one
+/// ([`MeasureJetIdentifiability::ResolvedSection`]) here and spans it at every nearby
+/// range, on its representer rows and columns (`m × r`).
 ///
 /// A frozen transform replays one coefficient chart, so its jets hold `Z` fixed. This
 /// section is realized at every range, and jets that hold it fixed differentiate a
@@ -1176,21 +1176,23 @@ fn representer_null_section(
 ///   rank. Along `N(u) = P(u)N₀(N₀ᵀP(u)N₀)^{-1/2}` with `P = I − C⁺C` and
 ///   `CN₀ = 0`: `N′ = −C⁺C′N₀` and `N″ = −2(C⁺)′C′N₀ − C⁺C″N₀ + N₀N′ᵀN′`, where
 ///   `(C⁺)′ = −C⁺C′C⁺ + C⁺C⁺ᵀC′ᵀ(I − CC⁺) + (I − C⁺C)C′ᵀC⁺ᵀC⁺`.
-/// * `T(ℓ)`, which spans the kept right singular directions of `E = K_cc·N` and
-///   whitens them. Their span is the dominant invariant subspace of `F = EᵀE`. In the
-///   graph chart `V_K(u) = V_K + V_D·X(u)` of that subspace, the invariance equation
-///   gives, in `E`'s singular basis with `λ = σ²`,
-///   `X′_dk·(λ_k − λ_d) = F′_dk` and
+/// * `T(ℓ)`, which spans the kept right singular directions of `E = K_cc·N`. Their span
+///   is the dominant invariant subspace of `F = EᵀE`. In the graph chart
+///   `V_K(u) = V_K + V_D·X(u)` of that subspace, the invariance equation gives, in `E`'s
+///   singular basis with `λ = σ²`, `X′_dk·(λ_k − λ_d) = F′_dk` and
 ///   `X″_dk·(λ_k − λ_d) = F″_dk + 2(F′_DD·X′ − X′·F′_KK)_dk`.
-///   With `Y(u) = E(u)·V_K(u)·Σ_K⁻¹` and `C = YᵀY`, the whitening is
-///   `T(u) = V_K(u)·Σ_K⁻¹·C(u)^{-1/2}`, so `C(0) = I` and
-///   `(C^{-1/2})′ = −C′/2`, `(C^{-1/2})″ = −C″/2 + ¾C′²`.
+///   `T(u) = V_K(u)·Σ_K⁻¹` holds `Σ_K` at this range.
 ///
-/// Every section whose center values are orthonormal on the kept span is this one times
-/// a rotation, so the curve is the realized section up to a rotation, which neither the
-/// profiled criterion nor a spectral cut of the design's Gram sees. That holds on any
-/// stretch of ranges where the constraint rank and the kept count do. Where either
-/// changes the realized design jumps, and no derivative describes a jump.
+/// The builder whitens at every range, so its section is this one times an invertible
+/// matrix that moves with `ℓ`. The profiled criterion does not change under an invertible
+/// change of columns, and following the whitening would cost it digits: that adds the
+/// weakest kept direction, scaled by `1/σ_k`, to every smooth column at a rate of order
+/// one, which cancels in exact arithmetic only. At `σ_k = 5e-12·‖K_cc‖` it returned
+/// `V′ = 14.00` for a slope of 14.38 (#4586).
+///
+/// The curve exists on any stretch of ranges where the constraint rank and the kept count
+/// hold. Where either changes the realized design jumps, and no derivative describes a
+/// jump.
 ///
 /// `F′` and `F″` are read off the images `E′V` and `E″V` of single directions, never as
 /// `Vᵀ(E′ᵀE + EᵀE′)V`. Forming the product first rounds at `ε·‖E′‖·‖E‖`, and dividing
@@ -1302,30 +1304,11 @@ fn resolved_section_log_length_jets(
             + 2.0 * image_first.column(lower).dot(&image_first.column(upper));
         (gram_second + 2.0 * coupling[(row, column)]) / gap(lower, upper)
     });
-    // `Y = E·V_K(u)·Σ_K⁻¹` and its jets; `E·V_D = U_D·Σ_D`.
     let scales = singular.select(Axis(0), kept);
     let dropped_basis = basis.select(Axis(1), dropped);
-    let dropped_image = left.select(Axis(1), dropped) * &singular.select(Axis(0), dropped);
-    let values = left.select(Axis(1), kept);
-    let values_first =
-        (image_first.select(Axis(1), kept) + dropped_image.dot(&graph_first)) / &scales;
-    let values_second = (image_second.select(Axis(1), kept)
-        + image_first.select(Axis(1), dropped).dot(&graph_first) * 2.0
-        + dropped_image.dot(&graph_second))
-        / &scales;
-    let symmetric = |half: Array2<f64>| -> Array2<f64> { &half + &half.t() };
-    let metric_first = symmetric(values.t().dot(&values_first));
-    let metric_second =
-        symmetric(values.t().dot(&values_second)) + values_first.t().dot(&values_first) * 2.0;
-    let whitening_first = &metric_first * -0.5;
-    let whitening_second = metric_second * -0.5 + metric_first.dot(&metric_first) * 0.75;
     let transform = resolved.transform();
-    let graph_first = dropped_basis.dot(&graph_first) / &scales;
-    let graph_second = dropped_basis.dot(&graph_second) / &scales;
-    let transform_first = &graph_first + &transform.dot(&whitening_first);
-    let transform_second = graph_second
-        + graph_first.dot(&whitening_first) * 2.0
-        + transform.dot(&whitening_second);
+    let transform_first = dropped_basis.dot(&graph_first) / &scales;
+    let transform_second = dropped_basis.dot(&graph_second) / &scales;
     let first = null_first.dot(&transform) + section.dot(&transform_first);
     let second = null_second.dot(&transform)
         + null_first.dot(&transform_first) * 2.0
@@ -4236,9 +4219,10 @@ mod tests {
     /// (#2902 rows 5 and 37, #2959, #4586), at the auto range, where every direction is
     /// kept, and at four times it, where the section drops some.
     ///
-    /// A rebuild realizes the section up to a rotation of its columns, which `X·Xᵀ` does not
-    /// see, so that is what is compared: `(XXᵀ)′ = X′Xᵀ + XX′ᵀ` and
-    /// `(XXᵀ)″ = X″Xᵀ + 2X′X′ᵀ + XX″ᵀ`.
+    /// The jets describe the design up to an invertible change of columns, so what is
+    /// compared is the projector `P = X·X⁺` onto its span. With `B = (I − P)X′X⁺`,
+    /// `P′ = B + Bᵀ` and `P″ = B′ + B′ᵀ`, where
+    /// `(X⁺)′ = −X⁺X′X⁺ + (XᵀX)⁻¹X′ᵀ(I − P)`.
     ///
     /// The bar is the differences' own error, measured on the five builds they use. Their
     /// truncation is a third of the gap between the differences at `h` and `2h`. Their
@@ -4273,7 +4257,7 @@ mod tests {
                     .design
                     .to_dense()
             };
-            let h = 1e-3_f64;
+            let h = 1e-2_f64;
             let designs: Vec<Array2<f64>> =
                 [-2.0, -1.0, 0.0, 1.0, 2.0].iter().map(|k| design_at(k * h)).collect();
             let width = designs[2].ncols();
@@ -4282,30 +4266,45 @@ mod tests {
                 "the kept count must hold across the differences for a derivative to exist"
             );
             widths.push(width);
-            let gram: Vec<Array2<f64>> = designs.iter().map(|x| x.dot(&x.t())).collect();
-            let first_near = (&gram[3] - &gram[1]) / (2.0 * h);
-            let first_far = (&gram[4] - &gram[0]) / (4.0 * h);
-            let second_near = (&gram[3] - &(&gram[2] * 2.0) + &gram[1]) / (h * h);
-            let second_far = (&gram[4] - &(&gram[2] * 2.0) + &gram[0]) / (4.0 * h * h);
+            let decomposed: Vec<_> = designs
+                .iter()
+                .map(|x| {
+                    let (left, singular, right) = x.svd(true, true).expect("design svd");
+                    (left.expect("left"), singular, right.expect("right"))
+                })
+                .collect();
+            let span: Vec<Array2<f64>> =
+                decomposed.iter().map(|(left, ..)| left.dot(&left.t())).collect();
+            let first_near = (&span[3] - &span[1]) / (2.0 * h);
+            let first_far = (&span[4] - &span[0]) / (4.0 * h);
+            let second_near = (&span[3] - &(&span[2] * 2.0) + &span[1]) / (h * h);
+            let second_far = (&span[4] - &(&span[2] * 2.0) + &span[0]) / (4.0 * h * h);
             let fourth =
-                &gram[4] + &gram[0] - (&gram[3] + &gram[1]) * 4.0 + &gram[2] * 6.0;
+                &span[4] + &span[0] - (&span[3] + &span[1]) * 4.0 + &span[2] * 6.0;
             let noise = norm(&fourth) / 70.0_f64.sqrt();
 
             let derivs = build_measure_jet_basis_psi_derivatives(data.view(), &spec_at(ell))
                 .expect("jets of the resolved section");
             assert_eq!(derivs.design_first.len(), 1, "only ln ℓ is enrolled");
-            let (x, x_first, x_second) = (
-                &designs[2],
-                &derivs.design_first[0],
-                &derivs.design_second_diag[0],
-            );
-            let half_first = x_first.dot(&x.t());
-            let half_second = x_second.dot(&x.t()) + x_first.dot(&x_first.t());
+            let (x_first, x_second) = (&derivs.design_first[0], &derivs.design_second_diag[0]);
+            let (left, singular, right) = &decomposed[2];
+            let scaled = right.t().to_owned() / singular;
+            let inverse = scaled.dot(&left.t());
+            let off_span = Array2::<f64>::eye(n) - &span[2];
+            let moved = x_first.dot(&inverse);
+            let half_first = off_span.dot(&moved);
+            let span_first = &half_first + &half_first.t();
+            let inverse_first = scaled.dot(&scaled.t()).dot(&x_first.t()).dot(&off_span)
+                - inverse.dot(&moved);
+            let half_second = off_span
+                .dot(&(x_second.dot(&inverse) + x_first.dot(&inverse_first)))
+                - span_first.dot(&moved);
+            let span_second = &half_second + &half_second.t();
             for (order, jet, near, far, rounding) in [
-                (1, &half_first + &half_first.t(), first_near, first_far, noise / h),
+                (1, span_first, first_near, first_far, noise / h),
                 (
                     2,
-                    &half_second + &half_second.t(),
+                    span_second,
                     second_near,
                     second_far,
                     4.0 * noise / (h * h),
@@ -4320,7 +4319,7 @@ mod tests {
                 );
                 assert!(
                     miss <= bar,
-                    "order-{order} jet of XXᵀ misses its difference by {miss:.3e} at {factor}x the \
+                    "order-{order} jet of the design's span misses its difference by {miss:.3e} at {factor}x the \
                      auto range, beyond the difference's own error {bar:.3e} (‖jet‖ {scale:.3e})"
                 );
             }
