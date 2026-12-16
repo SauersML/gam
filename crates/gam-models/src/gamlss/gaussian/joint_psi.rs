@@ -685,6 +685,75 @@ pub struct GaussianJointRowScalars {
     pub(crate) kappa: Array1<f64>,
 }
 
+impl GaussianJointRowScalars {
+    #[inline(always)]
+    pub(crate) fn row(&self, row: usize) -> GaussianLsRow {
+        GaussianLsRow {
+            obs_weight: self.obs_weight[row],
+            standardized_residual: self.standardized_residual[row],
+            inv_sigma: self.inv_sigma[row],
+            kappa: self.kappa[row],
+        }
+    }
+}
+
+/// One row of [`gaussian_normalized_row`] at its expansion point.
+#[derive(Clone, Copy)]
+pub(crate) struct GaussianLsRow {
+    obs_weight: f64,
+    standardized_residual: f64,
+    inv_sigma: f64,
+    kappa: f64,
+}
+
+impl GaussianLsRow {
+    #[inline(always)]
+    pub(crate) fn order2(&self) -> gam_math::jet_scalar::StaticOrder2Atom<2, 3, 3, 7> {
+        gaussian_normalized_row_order2_at_zero(
+            self.obs_weight,
+            self.standardized_residual,
+            self.inv_sigma,
+            self.kappa,
+        )
+    }
+}
+
+impl ChannelRow<2> for GaussianLsRow {
+    const TAYLOR_ORDER: [i32; 2] = [0, 0];
+
+    #[inline(always)]
+    fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
+        let atom = self.order2();
+        (
+            atom.gradient(),
+            std::array::from_fn(|c| std::array::from_fn(|d| atom.hessian_at(c, d))),
+        )
+    }
+
+    #[inline(always)]
+    fn third(&self, z: &[f64; 2]) -> [[f64; 2]; 2] {
+        gaussian_normalized_row_third_contracted_at_zero(
+            self.obs_weight,
+            self.standardized_residual,
+            self.inv_sigma,
+            self.kappa,
+            z,
+        )
+    }
+
+    #[inline(always)]
+    fn fourth(&self, z: &[f64; 2], w: &[f64; 2]) -> [[f64; 2]; 2] {
+        gaussian_normalized_row_fourth_contracted_at_zero(
+            self.obs_weight,
+            self.standardized_residual,
+            self.inv_sigma,
+            self.kappa,
+            z,
+            w,
+        )
+    }
+}
+
 /// Production [`gam_math::jet_tower::RowProgram`] for the normalized Gaussian
 /// location-scale row NLL.
 ///
@@ -712,79 +781,6 @@ impl<'a> GaussianJointRowProgram<'a> {
         }
         Ok(())
     }
-
-    /// Symbolically lowered value/gradient/Hessian for one certified row.
-    ///
-    /// The concrete sparsity bits are part of the generated function's type:
-    /// both score channels and all three packed Hessian channels are live.
-    #[inline(always)]
-    pub(crate) fn row_order2(
-        &self,
-        row: usize,
-    ) -> gam_math::jet_scalar::StaticOrder2Atom<2, 3, 3, 7> {
-        gaussian_normalized_row_order2_at_zero(
-            self.rows.obs_weight[row],
-            self.rows.standardized_residual[row],
-            self.rows.inv_sigma[row],
-            self.rows.kappa[row],
-        )
-    }
-
-    /// Symbolically lowered Hessian derivative in one predictor direction.
-    #[inline(always)]
-    pub(crate) fn row_third_contracted(&self, row: usize, direction: &[f64; 2]) -> [[f64; 2]; 2] {
-        gaussian_normalized_row_third_contracted_at_zero(
-            self.rows.obs_weight[row],
-            self.rows.standardized_residual[row],
-            self.rows.inv_sigma[row],
-            self.rows.kappa[row],
-            direction,
-        )
-    }
-
-    /// Symbolically lowered mixed derivative of the row Hessian.
-    #[inline(always)]
-    pub(crate) fn row_fourth_contracted(
-        &self,
-        row: usize,
-        direction_u: &[f64; 2],
-        direction_v: &[f64; 2],
-    ) -> [[f64; 2]; 2] {
-        gaussian_normalized_row_fourth_contracted_at_zero(
-            self.rows.obs_weight[row],
-            self.rows.standardized_residual[row],
-            self.rows.inv_sigma[row],
-            self.rows.kappa[row],
-            direction_u,
-            direction_v,
-        )
-    }
-}
-
-#[inline(always)]
-fn matrix_vector_2(matrix: &[[f64; 2]; 2], vector: &[f64; 2]) -> [f64; 2] {
-    [
-        matrix[0][0] * vector[0] + matrix[0][1] * vector[1],
-        matrix[1][0] * vector[0] + matrix[1][1] * vector[1],
-    ]
-}
-
-#[inline(always)]
-fn dot_2(left: &[f64; 2], right: &[f64; 2]) -> f64 {
-    left[0] * right[0] + left[1] * right[1]
-}
-
-#[inline(always)]
-fn add_vector_2(left: [f64; 2], right: [f64; 2]) -> [f64; 2] {
-    [left[0] + right[0], left[1] + right[1]]
-}
-
-#[inline(always)]
-fn add_matrix_2(left: [[f64; 2]; 2], right: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
-    [
-        [left[0][0] + right[0][0], left[0][1] + right[0][1]],
-        [left[1][0] + right[1][0], left[1][1] + right[1][1]],
-    ]
 }
 
 impl gam_math::jet_tower::RowProgram<2> for GaussianJointRowProgram<'_> {
@@ -812,157 +808,6 @@ impl gam_math::jet_tower::RowProgram<2> for GaussianJointRowProgram<'_> {
             self.rows.kappa[row],
         ))
     }
-}
-
-pub(crate) struct GaussianJointPsiFirstWeights {
-    pub(crate) objective_psirow: Array1<f64>,
-    pub(crate) scoremu: Array1<f64>,
-    pub(crate) score_ls: Array1<f64>,
-    pub(crate) dscoremu: Array1<f64>,
-    pub(crate) dscore_ls: Array1<f64>,
-    pub(crate) hmumu: Array1<f64>,
-    pub(crate) hmu_ls: Array1<f64>,
-    pub(crate) h_ls_ls: Array1<f64>,
-    pub(crate) dhmumu: Array1<f64>,
-    pub(crate) dhmu_ls: Array1<f64>,
-    pub(crate) dh_ls_ls: Array1<f64>,
-}
-
-pub(crate) struct GaussianJointPsiSecondWeights {
-    pub(crate) objective_psi_psirow: Array1<f64>,
-    pub(crate) d2scoremu: Array1<f64>,
-    pub(crate) d2score_ls: Array1<f64>,
-    pub(crate) d2hmumu: Array1<f64>,
-    pub(crate) d2hmu_ls: Array1<f64>,
-    pub(crate) d2h_ls_ls: Array1<f64>,
-}
-
-pub(crate) struct GaussianJointPsiMixedDriftWeights {
-    pub(crate) dhmumu_u: Array1<f64>,
-    pub(crate) dhmu_ls_u: Array1<f64>,
-    pub(crate) dh_ls_ls_u: Array1<f64>,
-    pub(crate) d2hmumu: Array1<f64>,
-    pub(crate) d2hmu_ls: Array1<f64>,
-    pub(crate) d2h_ls_ls: Array1<f64>,
-}
-
-/// Apply a Horvitz–Thompson outer-row subsample mask to every per-row array
-/// of a `GaussianJointPsiFirstWeights` in place: each sampled row's
-/// contribution is multiplied by `WeightedOuterRow.weight = 1/π_i` and all
-/// non-sampled rows are zeroed. Every downstream assembly
-/// (`gaussian_joint_psi*_fromweights`,
-/// `build_two_block_custom_family_joint_psi_operator_from_actions`) consumes
-/// these arrays row-linearly via `Xᵀ diag(W) Y` and `weighted_crossprod_psi_maps`,
-/// so the resulting first-order ψ score and Hessian remain unbiased estimators
-/// of the full-data quantities.
-pub(crate) fn apply_ht_mask_first(
-    weights: &mut GaussianJointPsiFirstWeights,
-    rows: &[crate::outer_subsample::WeightedOuterRow],
-) {
-    let n = weights.objective_psirow.len();
-    let mut obj = Array1::<f64>::zeros(n);
-    let mut smu = Array1::<f64>::zeros(n);
-    let mut sls = Array1::<f64>::zeros(n);
-    let mut dsmu = Array1::<f64>::zeros(n);
-    let mut dsls = Array1::<f64>::zeros(n);
-    let mut hmm = Array1::<f64>::zeros(n);
-    let mut hml = Array1::<f64>::zeros(n);
-    let mut hll = Array1::<f64>::zeros(n);
-    let mut dhmm = Array1::<f64>::zeros(n);
-    let mut dhml = Array1::<f64>::zeros(n);
-    let mut dhll = Array1::<f64>::zeros(n);
-    for r in rows {
-        let i = r.index;
-        let w = r.weight;
-        obj[i] = weights.objective_psirow[i] * w;
-        smu[i] = weights.scoremu[i] * w;
-        sls[i] = weights.score_ls[i] * w;
-        dsmu[i] = weights.dscoremu[i] * w;
-        dsls[i] = weights.dscore_ls[i] * w;
-        hmm[i] = weights.hmumu[i] * w;
-        hml[i] = weights.hmu_ls[i] * w;
-        hll[i] = weights.h_ls_ls[i] * w;
-        dhmm[i] = weights.dhmumu[i] * w;
-        dhml[i] = weights.dhmu_ls[i] * w;
-        dhll[i] = weights.dh_ls_ls[i] * w;
-    }
-    weights.objective_psirow = obj;
-    weights.scoremu = smu;
-    weights.score_ls = sls;
-    weights.dscoremu = dsmu;
-    weights.dscore_ls = dsls;
-    weights.hmumu = hmm;
-    weights.hmu_ls = hml;
-    weights.h_ls_ls = hll;
-    weights.dhmumu = dhmm;
-    weights.dhmu_ls = dhml;
-    weights.dh_ls_ls = dhll;
-}
-
-/// HT mask for `GaussianJointPsiSecondWeights`. Same semantics as
-/// `apply_ht_mask_first`: each per-row contribution is scaled by 1/π_i and
-/// non-sampled rows are zeroed. Consumed row-linearly by
-/// `gaussian_joint_psisecondhessian_fromweights` and the `score_psi_psi`
-/// `fast_atv(_, d2score_*)` reductions.
-pub(crate) fn apply_ht_mask_second(
-    weights: &mut GaussianJointPsiSecondWeights,
-    rows: &[crate::outer_subsample::WeightedOuterRow],
-) {
-    let n = weights.objective_psi_psirow.len();
-    let mut obj = Array1::<f64>::zeros(n);
-    let mut d2smu = Array1::<f64>::zeros(n);
-    let mut d2sls = Array1::<f64>::zeros(n);
-    let mut d2hmm = Array1::<f64>::zeros(n);
-    let mut d2hml = Array1::<f64>::zeros(n);
-    let mut d2hll = Array1::<f64>::zeros(n);
-    for r in rows {
-        let i = r.index;
-        let w = r.weight;
-        obj[i] = weights.objective_psi_psirow[i] * w;
-        d2smu[i] = weights.d2scoremu[i] * w;
-        d2sls[i] = weights.d2score_ls[i] * w;
-        d2hmm[i] = weights.d2hmumu[i] * w;
-        d2hml[i] = weights.d2hmu_ls[i] * w;
-        d2hll[i] = weights.d2h_ls_ls[i] * w;
-    }
-    weights.objective_psi_psirow = obj;
-    weights.d2scoremu = d2smu;
-    weights.d2score_ls = d2sls;
-    weights.d2hmumu = d2hmm;
-    weights.d2hmu_ls = d2hml;
-    weights.d2h_ls_ls = d2hll;
-}
-
-/// HT mask for `GaussianJointPsiMixedDriftWeights`. Same semantics as the
-/// other `apply_ht_mask_*` helpers; consumed row-linearly by
-/// `gaussian_joint_psi_mixedhessian_drift_fromweights`.
-pub(crate) fn apply_ht_mask_mixed(
-    weights: &mut GaussianJointPsiMixedDriftWeights,
-    rows: &[crate::outer_subsample::WeightedOuterRow],
-) {
-    let n = weights.dhmumu_u.len();
-    let mut dhmm_u = Array1::<f64>::zeros(n);
-    let mut dhml_u = Array1::<f64>::zeros(n);
-    let mut dhll_u = Array1::<f64>::zeros(n);
-    let mut d2hmm = Array1::<f64>::zeros(n);
-    let mut d2hml = Array1::<f64>::zeros(n);
-    let mut d2hll = Array1::<f64>::zeros(n);
-    for r in rows {
-        let i = r.index;
-        let w = r.weight;
-        dhmm_u[i] = weights.dhmumu_u[i] * w;
-        dhml_u[i] = weights.dhmu_ls_u[i] * w;
-        dhll_u[i] = weights.dh_ls_ls_u[i] * w;
-        d2hmm[i] = weights.d2hmumu[i] * w;
-        d2hml[i] = weights.d2hmu_ls[i] * w;
-        d2hll[i] = weights.d2h_ls_ls[i] * w;
-    }
-    weights.dhmumu_u = dhmm_u;
-    weights.dhmu_ls_u = dhml_u;
-    weights.dh_ls_ls_u = dhll_u;
-    weights.d2hmumu = d2hmm;
-    weights.d2hmu_ls = d2hml;
-    weights.d2h_ls_ls = d2hll;
 }
 
 pub(crate) fn gaussian_jointrow_scalars(
@@ -1027,12 +872,11 @@ pub(crate) fn gaussian_joint_first_directionalweights(
     dot_eta: &Array1<f64>,
 ) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
     let nobs = scalars.obs_weight.len();
-    let program = GaussianJointRowProgram::new(scalars);
     let mut w_u = Array1::<f64>::zeros(nobs);
     let mut c_u = Array1::<f64>::zeros(nobs);
     let mut d_u = Array1::<f64>::zeros(nobs);
     for i in 0..nobs {
-        let matrix = program.row_third_contracted(i, &[dotmu[i], dot_eta[i]]);
+        let matrix = scalars.row(i).third(&[dotmu[i], dot_eta[i]]);
         w_u[i] = matrix[0][0];
         c_u[i] = matrix[0][1];
         d_u[i] = matrix[1][1];
@@ -1050,186 +894,18 @@ pub(crate) fn gaussian_jointsecond_directionalweights(
     dot_etav: &Array1<f64>,
 ) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
     let nobs = scalars.obs_weight.len();
-    let program = GaussianJointRowProgram::new(scalars);
     let mut w_uv = Array1::<f64>::zeros(nobs);
     let mut c_uv = Array1::<f64>::zeros(nobs);
     let mut d_uv = Array1::<f64>::zeros(nobs);
     for i in 0..nobs {
-        let matrix = program.row_fourth_contracted(
-            i,
-            &[dotmu_u[i], dot_eta_u[i]],
-            &[dotmuv[i], dot_etav[i]],
-        );
+        let matrix = scalars
+            .row(i)
+            .fourth(&[dotmu_u[i], dot_eta_u[i]], &[dotmuv[i], dot_etav[i]]);
         w_uv[i] = matrix[0][0];
         c_uv[i] = matrix[0][1];
         d_uv[i] = matrix[1][1];
     }
     (w_uv, c_uv, d_uv)
-}
-
-pub(crate) fn gaussian_joint_psi_firstweights(
-    scalars: &GaussianJointRowScalars,
-    mu_a: &Array1<f64>,
-    eta_a: &Array1<f64>,
-) -> GaussianJointPsiFirstWeights {
-    let nobs = scalars.obs_weight.len();
-    let program = GaussianJointRowProgram::new(scalars);
-    let mut objective_psirow = Array1::<f64>::uninit(nobs);
-    let mut scoremu = Array1::<f64>::uninit(nobs);
-    let mut score_ls = Array1::<f64>::uninit(nobs);
-    let mut dscoremu = Array1::<f64>::uninit(nobs);
-    let mut dscore_ls = Array1::<f64>::uninit(nobs);
-    let mut hmumu = Array1::<f64>::uninit(nobs);
-    let mut hmu_ls = Array1::<f64>::uninit(nobs);
-    let mut h_ls_ls = Array1::<f64>::uninit(nobs);
-    let mut dhmumu = Array1::<f64>::uninit(nobs);
-    let mut dhmu_ls = Array1::<f64>::uninit(nobs);
-    let mut dh_ls_ls = Array1::<f64>::uninit(nobs);
-    for i in 0..nobs {
-        let direction = [mu_a[i], eta_a[i]];
-        let atom = program.row_order2(i);
-        let score = atom.gradient();
-        let hessian = [
-            [atom.hessian_at(0, 0), atom.hessian_at(0, 1)],
-            [atom.hessian_at(1, 0), atom.hessian_at(1, 1)],
-        ];
-        let score_direction = matrix_vector_2(&hessian, &direction);
-        let hessian_direction = program.row_third_contracted(i, &direction);
-        objective_psirow[i].write(dot_2(&score, &direction));
-        scoremu[i].write(score[0]);
-        score_ls[i].write(score[1]);
-        dscoremu[i].write(score_direction[0]);
-        dscore_ls[i].write(score_direction[1]);
-        hmumu[i].write(hessian[0][0]);
-        hmu_ls[i].write(hessian[0][1]);
-        h_ls_ls[i].write(hessian[1][1]);
-        dhmumu[i].write(hessian_direction[0][0]);
-        dhmu_ls[i].write(hessian_direction[0][1]);
-        dh_ls_ls[i].write(hessian_direction[1][1]);
-    }
-    // SAFETY: every `MaybeUninit` slot in each field array was written
-    // exactly once inside the `for i in 0..nobs` loop above.
-    unsafe {
-        GaussianJointPsiFirstWeights {
-            objective_psirow: objective_psirow.assume_init(),
-            scoremu: scoremu.assume_init(),
-            score_ls: score_ls.assume_init(),
-            dscoremu: dscoremu.assume_init(),
-            dscore_ls: dscore_ls.assume_init(),
-            hmumu: hmumu.assume_init(),
-            hmu_ls: hmu_ls.assume_init(),
-            h_ls_ls: h_ls_ls.assume_init(),
-            dhmumu: dhmumu.assume_init(),
-            dhmu_ls: dhmu_ls.assume_init(),
-            dh_ls_ls: dh_ls_ls.assume_init(),
-        }
-    }
-}
-
-pub(crate) fn gaussian_joint_psisecondweights(
-    scalars: &GaussianJointRowScalars,
-    mu_a: &Array1<f64>,
-    eta_a: &Array1<f64>,
-    mu_b: &Array1<f64>,
-    eta_b: &Array1<f64>,
-    mu_ab: &Array1<f64>,
-    eta_ab: &Array1<f64>,
-) -> GaussianJointPsiSecondWeights {
-    let nobs = scalars.obs_weight.len();
-    let program = GaussianJointRowProgram::new(scalars);
-    let mut objective_psi_psirow = Array1::<f64>::uninit(nobs);
-    let mut d2scoremu = Array1::<f64>::uninit(nobs);
-    let mut d2score_ls = Array1::<f64>::uninit(nobs);
-    let mut d2hmumu = Array1::<f64>::uninit(nobs);
-    let mut d2hmu_ls = Array1::<f64>::uninit(nobs);
-    let mut d2h_ls_ls = Array1::<f64>::uninit(nobs);
-    for i in 0..nobs {
-        let direction_a = [mu_a[i], eta_a[i]];
-        let direction_b = [mu_b[i], eta_b[i]];
-        let direction_ab = [mu_ab[i], eta_ab[i]];
-        let atom = program.row_order2(i);
-        let score = atom.gradient();
-        let hessian = [
-            [atom.hessian_at(0, 0), atom.hessian_at(0, 1)],
-            [atom.hessian_at(1, 0), atom.hessian_at(1, 1)],
-        ];
-        let hessian_a = program.row_third_contracted(i, &direction_a);
-        let hessian_ab = program.row_third_contracted(i, &direction_ab);
-        let hessian_a_b = program.row_fourth_contracted(i, &direction_a, &direction_b);
-        let score_second = add_vector_2(
-            matrix_vector_2(&hessian_a, &direction_b),
-            matrix_vector_2(&hessian, &direction_ab),
-        );
-        let hessian_second = add_matrix_2(hessian_a_b, hessian_ab);
-        objective_psi_psirow[i].write(
-            dot_2(&direction_a, &matrix_vector_2(&hessian, &direction_b))
-                + dot_2(&score, &direction_ab),
-        );
-        d2scoremu[i].write(score_second[0]);
-        d2score_ls[i].write(score_second[1]);
-        d2hmumu[i].write(hessian_second[0][0]);
-        d2hmu_ls[i].write(hessian_second[0][1]);
-        d2h_ls_ls[i].write(hessian_second[1][1]);
-    }
-    // SAFETY: every `MaybeUninit` slot in each field array was written
-    // exactly once inside the `for i in 0..nobs` loop above.
-    unsafe {
-        GaussianJointPsiSecondWeights {
-            objective_psi_psirow: objective_psi_psirow.assume_init(),
-            d2scoremu: d2scoremu.assume_init(),
-            d2score_ls: d2score_ls.assume_init(),
-            d2hmumu: d2hmumu.assume_init(),
-            d2hmu_ls: d2hmu_ls.assume_init(),
-            d2h_ls_ls: d2h_ls_ls.assume_init(),
-        }
-    }
-}
-
-pub(crate) fn gaussian_joint_psi_mixed_driftweights(
-    scalars: &GaussianJointRowScalars,
-    dot_mu: &Array1<f64>,
-    dot_eta: &Array1<f64>,
-    mu_a: &Array1<f64>,
-    eta_a: &Array1<f64>,
-    dot_mu_a: &Array1<f64>,
-    dot_eta_a: &Array1<f64>,
-) -> GaussianJointPsiMixedDriftWeights {
-    let nobs = scalars.obs_weight.len();
-    let program = GaussianJointRowProgram::new(scalars);
-    let mut dhmumu_u = Array1::<f64>::uninit(nobs);
-    let mut dhmu_ls_u = Array1::<f64>::uninit(nobs);
-    let mut dh_ls_ls_u = Array1::<f64>::uninit(nobs);
-    let mut d2hmumu = Array1::<f64>::uninit(nobs);
-    let mut d2hmu_ls = Array1::<f64>::uninit(nobs);
-    let mut d2h_ls_ls = Array1::<f64>::uninit(nobs);
-    for i in 0..nobs {
-        let drift = [dot_mu[i], dot_eta[i]];
-        let psi = [mu_a[i], eta_a[i]];
-        let mixed_direction = [dot_mu_a[i], dot_eta_a[i]];
-        let hessian_drift = program.row_third_contracted(i, &drift);
-        let hessian_mixed = add_matrix_2(
-            program.row_fourth_contracted(i, &drift, &psi),
-            program.row_third_contracted(i, &mixed_direction),
-        );
-        dhmumu_u[i].write(hessian_drift[0][0]);
-        dhmu_ls_u[i].write(hessian_drift[0][1]);
-        dh_ls_ls_u[i].write(hessian_drift[1][1]);
-        d2hmumu[i].write(hessian_mixed[0][0]);
-        d2hmu_ls[i].write(hessian_mixed[0][1]);
-        d2h_ls_ls[i].write(hessian_mixed[1][1]);
-    }
-    // SAFETY: every `MaybeUninit` slot in each field array was written
-    // exactly once inside the `for i in 0..nobs` loop above.
-    unsafe {
-        GaussianJointPsiMixedDriftWeights {
-            dhmumu_u: dhmumu_u.assume_init(),
-            dhmu_ls_u: dhmu_ls_u.assume_init(),
-            dh_ls_ls_u: dh_ls_ls_u.assume_init(),
-            d2hmumu: d2hmumu.assume_init(),
-            d2hmu_ls: d2hmu_ls.assume_init(),
-            d2h_ls_ls: d2h_ls_ls.assume_init(),
-        }
-    }
 }
 
 /// Canonical Gaussian location-scale OBSERVED joint-Hessian row coefficients
@@ -1257,12 +933,11 @@ pub(crate) fn gaussian_locscale_observed_joint_row_coeffs(
     rows: &GaussianJointRowScalars,
 ) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
     let n = rows.obs_weight.len();
-    let program = GaussianJointRowProgram::new(rows);
     let mut mm = Array1::<f64>::zeros(n);
     let mut ml = Array1::<f64>::zeros(n);
     let mut ll = Array1::<f64>::zeros(n);
     for row in 0..n {
-        let atom = program.row_order2(row);
+        let atom = rows.row(row).order2();
         mm[row] = atom.hessian_at(0, 0);
         ml[row] = atom.hessian_at(0, 1);
         ll[row] = atom.hessian_at(1, 1);
@@ -1310,237 +985,6 @@ pub(crate) fn gaussian_joint_hessian_from_designs(
         out += &chunk_hessian;
     }
     Ok(out)
-}
-
-pub(crate) fn gaussian_joint_psihessian_fromweights(
-    xmu: &Array2<f64>,
-    x_ls: &Array2<f64>,
-    xmu_psi: CustomFamilyPsiLinearMapRef<'_>,
-    x_ls_psi: CustomFamilyPsiLinearMapRef<'_>,
-    weights: &GaussianJointPsiFirstWeights,
-) -> Result<Array2<f64>, String> {
-    // For the symmetric blocks (hmumu, h_ls_ls), the pair
-    //   X_psi^T D X  and  X^T D X_psi
-    // are transposes of each other, so compute one and add its transpose.
-    let a_mu = weighted_crossprod_psi_maps(
-        xmu_psi,
-        weights.hmumu.view(),
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-    ).map_err(|error| error.to_string())?;
-    let hmumu = &a_mu + &a_mu.t() + &xt_diag_x_dense(xmu, &weights.dhmumu)?;
-    let hmu_ls = weighted_crossprod_psi_maps(
-        xmu_psi,
-        weights.hmu_ls.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-        weights.hmu_ls.view(),
-        x_ls_psi,
-    ).map_err(|error| error.to_string())? + &xt_diag_y_dense(xmu, &weights.dhmu_ls, x_ls)?;
-    let a_ls = weighted_crossprod_psi_maps(
-        x_ls_psi,
-        weights.h_ls_ls.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())?;
-    let h_ls_ls = &a_ls + &a_ls.t() + &xt_diag_x_dense(x_ls, &weights.dh_ls_ls)?;
-    Ok(gaussian_pack_joint_symmetrichessian(
-        &hmumu, &hmu_ls, &h_ls_ls,
-    ))
-}
-
-pub(crate) fn build_two_block_custom_family_joint_psi_operator_from_actions(
-    left_action: Option<CustomFamilyPsiDesignAction>,
-    right_action: Option<CustomFamilyPsiDesignAction>,
-    left_range: std::ops::Range<usize>,
-    right_range: std::ops::Range<usize>,
-    left_design: &Array2<f64>,
-    right_design: &Array2<f64>,
-    left_weights: &Array1<f64>,
-    cross_weights: &Array1<f64>,
-    right_weights: &Array1<f64>,
-    left_drift_weights: &Array1<f64>,
-    cross_drift_weights: &Array1<f64>,
-    right_drift_weights: &Array1<f64>,
-) -> Result<Option<std::sync::Arc<dyn gam_problem::HyperOperator>>, String> {
-    if left_action.is_none() && right_action.is_none() {
-        return Ok(None);
-    }
-
-    let total = left_design.ncols() + right_design.ncols();
-    let channels = vec![
-        CustomFamilyJointDesignChannel::new(left_range, shared_dense_arc(left_design), left_action),
-        CustomFamilyJointDesignChannel::new(
-            right_range,
-            shared_dense_arc(right_design),
-            right_action,
-        ),
-    ];
-    let pair_contributions = vec![
-        CustomFamilyJointDesignPairContribution::new(
-            0,
-            0,
-            left_weights.clone(),
-            left_drift_weights.clone(),
-        ),
-        CustomFamilyJointDesignPairContribution::new(
-            0,
-            1,
-            cross_weights.clone(),
-            cross_drift_weights.clone(),
-        ),
-        CustomFamilyJointDesignPairContribution::new(
-            1,
-            0,
-            cross_weights.clone(),
-            cross_drift_weights.clone(),
-        ),
-        CustomFamilyJointDesignPairContribution::new(
-            1,
-            1,
-            right_weights.clone(),
-            right_drift_weights.clone(),
-        ),
-    ];
-
-    Ok(Some(std::sync::Arc::new(
-        CustomFamilyJointPsiOperator::new(total, channels, pair_contributions),
-    )))
-}
-
-pub(crate) fn gaussian_joint_psisecondhessian_fromweights(
-    xmu: &Array2<f64>,
-    x_ls: &Array2<f64>,
-    xmu_i: CustomFamilyPsiLinearMapRef<'_>,
-    x_ls_i: CustomFamilyPsiLinearMapRef<'_>,
-    xmu_j: CustomFamilyPsiLinearMapRef<'_>,
-    x_ls_j: CustomFamilyPsiLinearMapRef<'_>,
-    xmu_ab: CustomFamilyPsiLinearMapRef<'_>,
-    x_ls_ab: CustomFamilyPsiLinearMapRef<'_>,
-    weights_i: &GaussianJointPsiFirstWeights,
-    weights_j: &GaussianJointPsiFirstWeights,
-    secondweights: &GaussianJointPsiSecondWeights,
-) -> Result<Array2<f64>, String> {
-    // Exploit transpose symmetry: X_a^T D X_b and X_b^T D X_a are transposes.
-    // For each such pair in the symmetric blocks (hmumu, h_ls_ls), compute one
-    // and add its transpose, halving the number of O(np²) products.
-    let a_ab_mu = weighted_crossprod_psi_maps(
-        xmu_ab,
-        weights_i.hmumu.view(),
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-    ).map_err(|error| error.to_string())?;
-    let a_ij_mu = weighted_crossprod_psi_maps(xmu_i, weights_i.hmumu.view(), xmu_j).map_err(|error| error.to_string())?;
-    let a_iwj_mu = weighted_crossprod_psi_maps(
-        xmu_i,
-        weights_j.dhmumu.view(),
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-    ).map_err(|error| error.to_string())?;
-    let a_jwi_mu = weighted_crossprod_psi_maps(
-        xmu_j,
-        weights_i.dhmumu.view(),
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-    ).map_err(|error| error.to_string())?;
-    let hmumu = &a_ab_mu
-        + &a_ab_mu.t()
-        + &a_ij_mu
-        + a_ij_mu.t()
-        + &a_iwj_mu
-        + a_iwj_mu.t()
-        + &a_jwi_mu
-        + a_jwi_mu.t()
-        + &xt_diag_x_dense(xmu, &secondweights.d2hmumu)?;
-    let hmu_ls = weighted_crossprod_psi_maps(
-        xmu_ab,
-        weights_i.hmu_ls.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(xmu_i, weights_i.hmu_ls.view(), x_ls_j).map_err(|error| error.to_string())?
-        + &weighted_crossprod_psi_maps(xmu_j, weights_i.hmu_ls.view(), x_ls_i).map_err(|error| error.to_string())?
-        + &weighted_crossprod_psi_maps(
-            xmu_i,
-            weights_j.dhmu_ls.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())?
-        + &weighted_crossprod_psi_maps(
-            xmu_j,
-            weights_i.dhmu_ls.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())?
-        + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(xmu),
-            weights_i.dhmu_ls.view(),
-            x_ls_j,
-        ).map_err(|error| error.to_string())?
-        + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(xmu),
-            weights_j.dhmu_ls.view(),
-            x_ls_i,
-        ).map_err(|error| error.to_string())?
-        + &xt_diag_y_dense(xmu, &secondweights.d2hmu_ls, x_ls)?
-        + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(xmu),
-            weights_i.hmu_ls.view(),
-            x_ls_ab,
-        ).map_err(|error| error.to_string())?;
-    let a_ab_ls = weighted_crossprod_psi_maps(
-        x_ls_ab,
-        weights_i.h_ls_ls.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())?;
-    let a_ij_ls = weighted_crossprod_psi_maps(x_ls_i, weights_i.h_ls_ls.view(), x_ls_j).map_err(|error| error.to_string())?;
-    let a_iwj_ls = weighted_crossprod_psi_maps(
-        x_ls_i,
-        weights_j.dh_ls_ls.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())?;
-    let a_jwi_ls = weighted_crossprod_psi_maps(
-        x_ls_j,
-        weights_i.dh_ls_ls.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())?;
-    let h_ls_ls = &a_ab_ls
-        + &a_ab_ls.t()
-        + &a_ij_ls
-        + a_ij_ls.t()
-        + &a_iwj_ls
-        + a_iwj_ls.t()
-        + &a_jwi_ls
-        + a_jwi_ls.t()
-        + &xt_diag_x_dense(x_ls, &secondweights.d2h_ls_ls)?;
-    Ok(gaussian_pack_joint_symmetrichessian(
-        &hmumu, &hmu_ls, &h_ls_ls,
-    ))
-}
-
-pub(crate) fn gaussian_joint_psi_mixedhessian_drift_fromweights(
-    xmu: &Array2<f64>,
-    x_ls: &Array2<f64>,
-    xmu_psi: CustomFamilyPsiLinearMapRef<'_>,
-    x_ls_psi: CustomFamilyPsiLinearMapRef<'_>,
-    mixedweights: &GaussianJointPsiMixedDriftWeights,
-) -> Result<Array2<f64>, String> {
-    let a_mu = weighted_crossprod_psi_maps(
-        xmu_psi,
-        mixedweights.dhmumu_u.view(),
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-    ).map_err(|error| error.to_string())?;
-    let hmumu = &a_mu + &a_mu.t() + &xt_diag_x_dense(xmu, &mixedweights.d2hmumu)?;
-    let hmu_ls = weighted_crossprod_psi_maps(
-        xmu_psi,
-        mixedweights.dhmu_ls_u.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-        CustomFamilyPsiLinearMapRef::Dense(xmu),
-        mixedweights.dhmu_ls_u.view(),
-        x_ls_psi,
-    ).map_err(|error| error.to_string())? + &xt_diag_y_dense(xmu, &mixedweights.d2hmu_ls, x_ls)?;
-    let a_ls = weighted_crossprod_psi_maps(
-        x_ls_psi,
-        mixedweights.dh_ls_ls_u.view(),
-        CustomFamilyPsiLinearMapRef::Dense(x_ls),
-    ).map_err(|error| error.to_string())?;
-    let h_ls_ls = &a_ls + &a_ls.t() + &xt_diag_x_dense(x_ls, &mixedweights.d2h_ls_ls)?;
-    Ok(gaussian_pack_joint_symmetrichessian(
-        &hmumu, &hmu_ls, &h_ls_ls,
-    ))
 }
 
 #[cfg(test)]
@@ -1777,7 +1221,7 @@ mod observed_single_source_oracle_tests {
     }
 
     #[test]
-    fn generated_gaussian_psi_chain_matches_generic_nested_jet_all_channels_932() {
+    fn generated_gaussian_row_matches_generic_nested_jet_932() {
         use gam_math::jet_tower::{
             program_fourth_contracted, program_row_kernel, program_third_contracted,
         };
@@ -1788,12 +1232,8 @@ mod observed_single_source_oracle_tests {
         let program = GaussianJointRowProgram::new(&rows);
         let direction_a = [0.5, -0.7];
         let direction_b = [-0.3, 0.8];
-        let direction_ab = [0.2, -0.15];
-        let drift = [0.6, 0.25];
-        let psi = [-0.4, 0.75];
-        let drift_psi = [0.12, -0.18];
 
-        let atom = program.row_order2(0);
+        let atom = rows.row(0).order2();
         let (jet_value, jet_score, jet_hessian) =
             program_row_kernel(&program, 0).expect("generic order2");
         assert_close(atom.value(), jet_value, 1e-12, "row value");
@@ -1813,164 +1253,24 @@ mod observed_single_source_oracle_tests {
 
         let jet_third_a =
             program_third_contracted(&program, 0, &direction_a).expect("generic third a");
-        let jet_third_ab =
-            program_third_contracted(&program, 0, &direction_ab).expect("generic third ab");
         let jet_fourth_ab = program_fourth_contracted(&program, 0, &direction_a, &direction_b)
             .expect("generic fourth ab");
         assert_matrix_close(
-            &program.row_third_contracted(0, &direction_a),
+            &rows.row(0).third(&direction_a),
             &jet_third_a,
             1e-9,
             "generated dH",
         );
         assert_matrix_close(
-            &program.row_fourth_contracted(0, &direction_a, &direction_b),
+            &rows.row(0).fourth(&direction_a, &direction_b),
             &jet_fourth_ab,
             1e-9,
             "generated d2H",
         );
-
-        let first = gaussian_joint_psi_firstweights(
-            &rows,
-            &array![direction_a[0]],
-            &array![direction_a[1]],
-        );
-        let expected_score_a = matrix_vector_2(&jet_hessian, &direction_a);
-        assert_close(
-            first.objective_psirow[0],
-            dot_2(&jet_score, &direction_a),
-            1e-9,
-            "first psi objective",
-        );
-        assert_close(first.scoremu[0], jet_score[0], 1e-12, "first score mu");
-        assert_close(first.score_ls[0], jet_score[1], 1e-12, "first score ls");
-        assert_close(
-            first.dscoremu[0],
-            expected_score_a[0],
-            1e-9,
-            "first dscore mu",
-        );
-        assert_close(
-            first.dscore_ls[0],
-            expected_score_a[1],
-            1e-9,
-            "first dscore ls",
-        );
-        assert_close(first.hmumu[0], jet_hessian[0][0], 1e-12, "first H mm");
-        assert_close(first.hmu_ls[0], jet_hessian[0][1], 1e-12, "first H ml");
-        assert_close(first.h_ls_ls[0], jet_hessian[1][1], 1e-12, "first H ll");
-        assert_close(first.dhmumu[0], jet_third_a[0][0], 1e-9, "first dH mm");
-        assert_close(first.dhmu_ls[0], jet_third_a[0][1], 1e-9, "first dH ml");
-        assert_close(first.dh_ls_ls[0], jet_third_a[1][1], 1e-9, "first dH ll");
-
-        let second = gaussian_joint_psisecondweights(
-            &rows,
-            &array![direction_a[0]],
-            &array![direction_a[1]],
-            &array![direction_b[0]],
-            &array![direction_b[1]],
-            &array![direction_ab[0]],
-            &array![direction_ab[1]],
-        );
-        let expected_second_score = add_vector_2(
-            matrix_vector_2(&jet_third_a, &direction_b),
-            matrix_vector_2(&jet_hessian, &direction_ab),
-        );
-        let expected_second_hessian = add_matrix_2(jet_fourth_ab, jet_third_ab);
-        assert_close(
-            second.objective_psi_psirow[0],
-            dot_2(&direction_a, &matrix_vector_2(&jet_hessian, &direction_b))
-                + dot_2(&jet_score, &direction_ab),
-            1e-9,
-            "second psi objective",
-        );
-        assert_close(
-            second.d2scoremu[0],
-            expected_second_score[0],
-            1e-9,
-            "second psi score mu",
-        );
-        assert_close(
-            second.d2score_ls[0],
-            expected_second_score[1],
-            1e-9,
-            "second psi score ls",
-        );
-        assert_close(
-            second.d2hmumu[0],
-            expected_second_hessian[0][0],
-            1e-9,
-            "second psi H mm",
-        );
-        assert_close(
-            second.d2hmu_ls[0],
-            expected_second_hessian[0][1],
-            1e-9,
-            "second psi H ml",
-        );
-        assert_close(
-            second.d2h_ls_ls[0],
-            expected_second_hessian[1][1],
-            1e-9,
-            "second psi H ll",
-        );
-
-        let mixed = gaussian_joint_psi_mixed_driftweights(
-            &rows,
-            &array![drift[0]],
-            &array![drift[1]],
-            &array![psi[0]],
-            &array![psi[1]],
-            &array![drift_psi[0]],
-            &array![drift_psi[1]],
-        );
-        let jet_third_drift =
-            program_third_contracted(&program, 0, &drift).expect("generic third drift");
-        let jet_mixed_hessian = add_matrix_2(
-            program_fourth_contracted(&program, 0, &drift, &psi).expect("generic fourth mixed"),
-            program_third_contracted(&program, 0, &drift_psi)
-                .expect("generic third mixed direction"),
-        );
-        assert_close(
-            mixed.dhmumu_u[0],
-            jet_third_drift[0][0],
-            1e-9,
-            "mixed dH mm",
-        );
-        assert_close(
-            mixed.dhmu_ls_u[0],
-            jet_third_drift[0][1],
-            1e-9,
-            "mixed dH ml",
-        );
-        assert_close(
-            mixed.dh_ls_ls_u[0],
-            jet_third_drift[1][1],
-            1e-9,
-            "mixed dH ll",
-        );
-        assert_close(
-            mixed.d2hmumu[0],
-            jet_mixed_hessian[0][0],
-            1e-9,
-            "mixed d2H mm",
-        );
-        assert_close(
-            mixed.d2hmu_ls[0],
-            jet_mixed_hessian[0][1],
-            1e-9,
-            "mixed d2H ml",
-        );
-        assert_close(
-            mixed.d2h_ls_ls[0],
-            jet_mixed_hessian[1][1],
-            1e-9,
-            "mixed d2H ll",
-        );
     }
 
     #[test]
-    fn generated_gaussian_psi_chain_matches_likelihood_finite_differences_932() {
+    fn gaussian_motion_terms_match_likelihood_finite_differences_932() {
         let y = 0.55;
         let base = [0.3, -0.4];
         let weight = 1.7;
@@ -1979,7 +1279,6 @@ mod observed_single_source_oracle_tests {
         let direction_ab = [0.2, -0.15];
         let drift = [0.6, 0.25];
         let psi = [-0.4, 0.75];
-        let drift_psi = [0.12, -0.18];
         let rows = gaussian_jointrow_scalars(
             &array![y],
             &array![base[0]],
@@ -1988,8 +1287,7 @@ mod observed_single_source_oracle_tests {
             ORACLE_SIGMA_FLOOR,
         )
         .expect("row scalars");
-        let program = GaussianJointRowProgram::new(&rows);
-        let atom = program.row_order2(0);
+        let atom = rows.row(0).order2();
 
         let normalized_value =
             0.5 * weight * rows.standardized_residual[0] * rows.standardized_residual[0];
@@ -2015,11 +1313,25 @@ mod observed_single_source_oracle_tests {
         ];
         assert_matrix_close(&atom_hessian, &hessian_fd0, 3e-6, "Hessian FD");
 
-        let first = gaussian_joint_psi_firstweights(
-            &rows,
-            &array![direction_a[0]],
-            &array![direction_a[1]],
-        );
+        // With unit designs the coefficients are the predictors, and a motion that
+        // carries values alone moves the row and not its designs.
+        let unit = array![[1.0]];
+        let channels = channel_rows::Channels::new(&[&unit, &unit], []);
+        let values = |direction: [f64; 2]| direction.map(|value| array![value]);
+        fn motion(values: &[Array1<f64>; 2]) -> channel_rows::Motion<'_, 2> {
+            channel_rows::Motion {
+                designs: [CustomFamilyPsiLinearMapRef::Zero { nrows: 1, ncols: 1 }; 2],
+                values: values.each_ref(),
+            }
+        }
+        let row = |i: usize| Ok(rows.row(i));
+        let [z_a, z_b, z_ab] = [direction_a, direction_b, direction_ab].map(values);
+        let entries = |matrix: &Array2<f64>| -> [[f64; 2]; 2] {
+            std::array::from_fn(|c| std::array::from_fn(|d| matrix[[c, d]]))
+        };
+
+        let first =
+            channel_rows::first_order(&channels, motion(&z_a), None, row).expect("first order");
         let first_step = 1e-2;
         let plus = [
             base[0] + first_step * direction_a[0],
@@ -2044,52 +1356,26 @@ mod observed_single_source_oracle_tests {
                 (hessian_plus[row][column] - hessian_minus[row][column]) / (2.0 * first_step)
             })
         });
-        assert_close(
-            first.objective_psirow[0],
-            objective_first_fd,
-            2e-4,
-            "first objective FD",
-        );
-        assert_close(
-            first.dscoremu[0],
-            score_first_fd[0],
-            2e-4,
-            "first score mu FD",
-        );
-        assert_close(
-            first.dscore_ls[0],
-            score_first_fd[1],
-            2e-4,
-            "first score ls FD",
-        );
-        assert_close(
-            first.dhmumu[0],
-            hessian_first_fd[0][0],
-            2e-3,
-            "first H mm FD",
-        );
-        assert_close(
-            first.dhmu_ls[0],
-            hessian_first_fd[0][1],
-            2e-3,
-            "first H ml FD",
-        );
-        assert_close(
-            first.dh_ls_ls[0],
-            hessian_first_fd[1][1],
-            2e-3,
-            "first H ll FD",
-        );
+        assert_close(first.objective_psi, objective_first_fd, 2e-4, "first objective FD");
+        for axis in 0..2 {
+            assert_close(
+                first.score_psi[axis],
+                score_first_fd[axis],
+                2e-4,
+                &format!("first score FD {axis}"),
+            );
+        }
+        assert_matrix_close(&entries(&first.hessian_psi), &hessian_first_fd, 2e-3, "first H FD");
 
-        let second = gaussian_joint_psisecondweights(
-            &rows,
-            &array![direction_a[0]],
-            &array![direction_a[1]],
-            &array![direction_b[0]],
-            &array![direction_b[1]],
-            &array![direction_ab[0]],
-            &array![direction_ab[1]],
-        );
+        let second = channel_rows::second_order(
+            &channels,
+            motion(&z_a),
+            motion(&z_b),
+            motion(&z_ab),
+            None,
+            row,
+        )
+        .expect("second order");
         let objective_second_fd = mixed_value_fd(
             y,
             base,
@@ -2119,105 +1405,32 @@ mod observed_single_source_oracle_tests {
             2e-2,
             1e-3,
         );
-        assert_close(
-            second.objective_psi_psirow[0],
-            objective_second_fd,
-            5e-4,
-            "second objective FD",
-        );
-        assert_close(
-            second.d2scoremu[0],
-            score_second_fd[0],
-            2e-3,
-            "second score mu FD",
-        );
-        assert_close(
-            second.d2score_ls[0],
-            score_second_fd[1],
-            2e-3,
-            "second score ls FD",
-        );
-        assert_close(
-            second.d2hmumu[0],
-            hessian_second_fd[0][0],
+        assert_close(second.objective_psi_psi, objective_second_fd, 5e-4, "second objective FD");
+        for axis in 0..2 {
+            assert_close(
+                second.score_psi_psi[axis],
+                score_second_fd[axis],
+                2e-3,
+                &format!("second score FD {axis}"),
+            );
+        }
+        assert_matrix_close(
+            &entries(&second.hessian_psi_psi),
+            &hessian_second_fd,
             3e-2,
-            "second H mm FD",
-        );
-        assert_close(
-            second.d2hmu_ls[0],
-            hessian_second_fd[0][1],
-            3e-2,
-            "second H ml FD",
-        );
-        assert_close(
-            second.d2h_ls_ls[0],
-            hessian_second_fd[1][1],
-            3e-2,
-            "second H ll FD",
+            "second H FD",
         );
 
-        let mixed = gaussian_joint_psi_mixed_driftweights(
-            &rows,
-            &array![drift[0]],
-            &array![drift[1]],
-            &array![psi[0]],
-            &array![psi[1]],
-            &array![drift_psi[0]],
-            &array![drift_psi[1]],
-        );
-        let drift_plus = [
-            base[0] + first_step * drift[0],
-            base[1] + first_step * drift[1],
-        ];
-        let drift_minus = [
-            base[0] - first_step * drift[0],
-            base[1] - first_step * drift[1],
-        ];
-        let drift_hessian_plus = hessian_fd(y, drift_plus[0], drift_plus[1], weight, 1e-3);
-        let drift_hessian_minus = hessian_fd(y, drift_minus[0], drift_minus[1], weight, 1e-3);
-        let drift_hessian_fd: [[f64; 2]; 2] = std::array::from_fn(|row| {
-            std::array::from_fn(|column| {
-                (drift_hessian_plus[row][column] - drift_hessian_minus[row][column])
-                    / (2.0 * first_step)
-            })
-        });
-        let mixed_hessian = mixed_hessian_fd(y, base, weight, drift, psi, drift_psi, 2e-2, 1e-3);
-        assert_close(
-            mixed.dhmumu_u[0],
-            drift_hessian_fd[0][0],
-            2e-3,
-            "mixed dH mm FD",
-        );
-        assert_close(
-            mixed.dhmu_ls_u[0],
-            drift_hessian_fd[0][1],
-            2e-3,
-            "mixed dH ml FD",
-        );
-        assert_close(
-            mixed.dh_ls_ls_u[0],
-            drift_hessian_fd[1][1],
-            2e-3,
-            "mixed dH ll FD",
-        );
-        assert_close(
-            mixed.d2hmumu[0],
-            mixed_hessian[0][0],
-            3e-2,
-            "mixed d2H mm FD",
-        );
-        assert_close(
-            mixed.d2hmu_ls[0],
-            mixed_hessian[0][1],
-            3e-2,
-            "mixed d2H ml FD",
-        );
-        assert_close(
-            mixed.d2h_ls_ls[0],
-            mixed_hessian[1][1],
-            3e-2,
-            "mixed d2H ll FD",
-        );
+        let mixed = channel_rows::hessian_drift(
+            &channels,
+            motion(&values(psi)),
+            &array![drift[0], drift[1]],
+            None,
+            row,
+        )
+        .expect("Hessian drift");
+        let mixed_fd = mixed_hessian_fd(y, base, weight, drift, psi, [0.0, 0.0], 2e-2, 1e-3);
+        assert_matrix_close(&entries(&mixed), &mixed_fd, 3e-2, "mixed H FD");
     }
 
     #[test]
@@ -2427,8 +1640,7 @@ mod observed_single_source_oracle_tests {
 
         /// #932 release speed gate for the Gaussian location-scale joint row.
         /// The production structure-compiled order-2/third/fourth lowerings
-        /// ([`GaussianJointRowProgram::row_order2`] /
-        /// `row_third_contracted` / `row_fourth_contracted`, all emitted from
+        /// ([`GaussianLsRow::order2`] / `third` / `fourth`, all emitted from
         /// the one [`gaussian_normalized_row`] declaration) are timed against
         /// the generic gam-math forward-mode jet tower ([`program_row_kernel`]
         /// / [`program_third_contracted`] / [`program_fourth_contracted`]) —
@@ -2491,7 +1703,7 @@ mod observed_single_source_oracle_tests {
             // Warm both paths and pin equal V/G/H plus equal contracted
             // third/fourth, so each timed pair measures equal work.
             for row in 0..ROWS {
-                let atom = program.row_order2(row);
+                let atom = rows.row(row).order2();
                 let (tower_value, tower_gradient, tower_hessian) =
                     program_row_kernel(&program, row).expect("tower warm kernel");
                 close(atom.value(), tower_value, "release-measure value parity");
@@ -2510,11 +1722,11 @@ mod observed_single_source_oracle_tests {
                         );
                     }
                 }
-                let production_third = program.row_third_contracted(row, &dir_u[row]);
+                let production_third = rows.row(row).third(&dir_u[row]);
                 let tower_third = program_third_contracted(&program, row, &dir_u[row])
                     .expect("tower warm third");
                 let production_fourth =
-                    program.row_fourth_contracted(row, &dir_u[row], &dir_v[row]);
+                    rows.row(row).fourth(&dir_u[row], &dir_v[row]);
                 let tower_fourth =
                     program_fourth_contracted(&program, row, &dir_u[row], &dir_v[row])
                         .expect("tower warm fourth");
@@ -2553,7 +1765,7 @@ mod observed_single_source_oracle_tests {
                 |nudge| {
                     let mut checksum = nudge;
                     for row in 0..ROWS {
-                        let atom = program.row_order2(row);
+                        let atom = rows.row(row).order2();
                         checksum += atom.value() + atom.gradient()[0] + atom.hessian_at(0, 0);
                     }
                     checksum
@@ -2583,7 +1795,7 @@ mod observed_single_source_oracle_tests {
                     for row in 0..ROWS {
                         let mut direction = dir_u[row];
                         direction[0] += nudge;
-                        let third = program.row_third_contracted(row, &direction);
+                        let third = rows.row(row).third(&direction);
                         checksum += third[0][0] + third[0][1] + third[1][1];
                     }
                     checksum
@@ -2615,7 +1827,7 @@ mod observed_single_source_oracle_tests {
                     for row in 0..ROWS {
                         let mut direction = dir_u[row];
                         direction[0] += nudge;
-                        let fourth = program.row_fourth_contracted(row, &direction, &dir_v[row]);
+                        let fourth = rows.row(row).fourth(&direction, &dir_v[row]);
                         checksum += fourth[0][0] + fourth[0][1] + fourth[1][1];
                     }
                     checksum

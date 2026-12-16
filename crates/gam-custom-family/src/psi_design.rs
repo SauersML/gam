@@ -1224,9 +1224,7 @@ impl PsiDesignMap {
         }
     }
 
-    /// Borrow this map as a `CustomFamilyPsiLinearMapRef`, handling every
-    /// variant. This is the zero-allocation replacement for the pattern
-    /// `first_psi_linear_map(action.as_ref(), dense.as_ref(), n, p)`.
+    /// Borrow this map as a `CustomFamilyPsiLinearMapRef`.
     pub fn as_linear_map_ref(&self) -> CustomFamilyPsiLinearMapRef<'_> {
         match self {
             Self::Zero { nrows, ncols } => CustomFamilyPsiLinearMapRef::Zero {
@@ -1238,99 +1236,10 @@ impl PsiDesignMap {
             Self::Second { action } => CustomFamilyPsiLinearMapRef::Second(action),
         }
     }
-
-    /// Return a reference to the first-derivative operator action if this map
-    /// holds one. Useful for callers that need to pass ownership of the action
-    /// into downstream operator builders.
-    pub(crate) fn as_first_action(&self) -> Option<&CustomFamilyPsiDesignAction> {
-        match self {
-            Self::First { action } => Some(action),
-            _ => None,
-        }
-    }
-
-    /// Clone the first-derivative operator action if this map holds one.
-    pub fn cloned_first_action(&self) -> Option<CustomFamilyPsiDesignAction> {
-        self.as_first_action().cloned()
-    }
 }
 
 pub(crate) fn is_zero_array(a: &Array2<f64>) -> bool {
     a.iter().all(|x| *x == 0.0)
-}
-
-pub fn weighted_crossprod_psi_maps(
-    left: CustomFamilyPsiLinearMapRef<'_>,
-    weights: ArrayView1<'_, f64>,
-    right: CustomFamilyPsiLinearMapRef<'_>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    if left.nrows() != weights.len() || right.nrows() != weights.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "psi weighted crossprod row mismatch: left={}, weights={}, right={}",
-                left.nrows(),
-                weights.len(),
-                right.nrows()
-            ),
-        });
-    }
-    let p_left = left.ncols();
-    let p_right = right.ncols();
-    if p_left == 0 || p_right == 0 {
-        return Ok(Array2::<f64>::zeros((p_left, p_right)));
-    }
-    // Zero fast path: either operand being the Zero variant makes the full product zero.
-    if matches!(left, CustomFamilyPsiLinearMapRef::Zero { .. })
-        || matches!(right, CustomFamilyPsiLinearMapRef::Zero { .. })
-    {
-        return Ok(Array2::<f64>::zeros((p_left, p_right)));
-    }
-
-    let mut out = Array2::<f64>::zeros((p_left, p_right));
-    // Stream row chunks of both operands so the weighted intermediate is never
-    // materialized at full n x p_right size. Chunk size is governed by the
-    // resource policy's row_chunk_target_bytes.
-    let policy = ResourcePolicy::default_library();
-    let rows_per_chunk = gam_runtime::resource::rows_for_target_bytes(
-        policy.row_chunk_target_bytes,
-        p_left.saturating_add(p_right).max(1),
-    );
-
-    let n = weights.len();
-    for start in (0..n).step_by(rows_per_chunk) {
-        let end = (start + rows_per_chunk).min(n);
-        let rows = start..end;
-        let xl = left.row_chunk(rows.clone())?;
-        let mut xr = right.row_chunk(rows.clone())?;
-        for local in 0..xr.nrows() {
-            let w = weights[start + local];
-            if w != 1.0 {
-                for j in 0..p_right {
-                    xr[[local, j]] *= w;
-                }
-            }
-        }
-        out += &fast_atb(&xl, &xr);
-    }
-    Ok(out)
-}
-
-pub fn first_psi_linear_map<'a>(
-    action: Option<&'a CustomFamilyPsiDesignAction>,
-    dense: Option<&'a Array2<f64>>,
-    nrows: usize,
-    ncols: usize,
-) -> CustomFamilyPsiLinearMapRef<'a> {
-    if let Some(action) = action {
-        CustomFamilyPsiLinearMapRef::First(action)
-    } else if let Some(dense) = dense
-        && dense.nrows() == nrows
-        && dense.ncols() == ncols
-    {
-        CustomFamilyPsiLinearMapRef::Dense(dense)
-    } else {
-        CustomFamilyPsiLinearMapRef::Zero { nrows, ncols }
-    }
 }
 
 pub fn second_psi_linear_map<'a>(

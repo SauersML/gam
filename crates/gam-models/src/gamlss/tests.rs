@@ -528,29 +528,23 @@ pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> Paramet
 }
 
 #[test]
-pub(crate) fn gaussian_joint_psi_firstweights_score_ls_carries_logb_chain_rule_factor() {
+pub(crate) fn gaussian_row_score_ls_carries_logb_chain_rule_factor() {
     let y = array![1.1];
     let etamu = array![0.3];
     let eta_ls = array![-0.2];
     let weights = array![2.5];
     let rows =
         gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let firstweights = gaussian_joint_psi_firstweights(&rows, &array![0.0], &array![1.0]);
+    let score_ls = rows.row(0).gradient_hessian().0[1];
     let sigma = crate::sigma_link::logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls[0]);
     let kappa = 1.0 - TEST_SIGMA_FLOOR / sigma;
     let standardized_residual = (y[0] - etamu[0]) / sigma;
     let expected = kappa * (weights[0] - weights[0] * standardized_residual.powi(2));
 
     assert!(
-        (firstweights.score_ls[0] - expected).abs() <= 1e-12,
-        "Under the logb link σ = b + exp(η_ls), d/dη_ls of weight*(ln σ + 0.5(y-μ)^2/σ^2) carries the chain-rule factor κ = 1 - b/σ, so the row score must equal κ*(weight - n_i). The helper coded {} but the κ-corrected expectation is {}.",
-        firstweights.score_ls[0],
-        expected
-    );
-    assert!(
-        (firstweights.objective_psirow[0] - expected).abs() <= 1e-12,
-        "With mu_psi=0 and eta_psi=1, the exact psi objective derivative must equal κ*(weight - n_i) (κ = 1 - b/σ from the logb chain rule). The helper coded {} but the κ-corrected expectation is {}.",
-        firstweights.objective_psirow[0],
+        (score_ls - expected).abs() <= 1e-12,
+        "Under the logb link σ = b + exp(η_ls), d/dη_ls of weight*(ln σ + 0.5(y-μ)^2/σ^2) carries the chain-rule factor κ = 1 - b/σ, so the row score must equal κ*(weight - n_i). The row gives {} but the κ-corrected expectation is {}.",
+        score_ls,
         expected
     );
 }
@@ -709,36 +703,6 @@ pub(crate) fn binomial_location_scale_loglik_uses_tail_stable_standard_links() {
     assert!(
         rel <= 1e-14,
         "cloglog tail likelihood must use exp(q) survival algebra, got {cloglog_ll}, expected {expected}"
-    );
-}
-
-#[test]
-pub(crate) fn gaussian_joint_psisecondweights_eta_ab_term_carries_logb_chain_rule_factor() {
-    let y = array![1.1];
-    let etamu = array![0.3];
-    let eta_ls = array![-0.2];
-    let weights = array![2.5];
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let secondweights = gaussian_joint_psisecondweights(
-        &rows,
-        &array![0.0],
-        &array![0.0],
-        &array![0.0],
-        &array![0.0],
-        &array![0.0],
-        &array![1.0],
-    );
-    let sigma = crate::sigma_link::logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls[0]);
-    let kappa = 1.0 - TEST_SIGMA_FLOOR / sigma;
-    let standardized_residual = (y[0] - etamu[0]) / sigma;
-    let expected = kappa * (weights[0] - weights[0] * standardized_residual.powi(2));
-
-    assert!(
-        (secondweights.objective_psi_psirow[0] - expected).abs() <= 1e-12,
-        "With only eta_psi_psi=1 active, the Gaussian second psi objective contribution from the linear η_ls term carries the logb chain-rule factor κ = 1 - b/σ, so it must equal κ*(weight - n_i). The helper coded {} but the κ-corrected expectation is {}.",
-        secondweights.objective_psi_psirow[0],
-        expected
     );
 }
 
@@ -3508,16 +3472,15 @@ pub(crate) fn gaussian_joint_static_hessian_matches_autodiff() {
 
     let rows =
         gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let weights0 =
-        gaussian_joint_psi_firstweights(&rows, &Array1::zeros(y.len()), &Array1::zeros(y.len()));
+    let (hmumu, hmu_ls, h_ls_ls) = gaussian_locscale_observed_joint_row_coeffs(&rows);
     let xmu_dense = DenseOrOperator::Borrowed(&xmu);
     let xls_dense = DenseOrOperator::Borrowed(&x_ls);
     let analytic = gaussian_joint_hessian_from_designs(
         &xmu_dense,
         &xls_dense,
-        &weights0.hmumu,
-        &weights0.hmu_ls,
-        &weights0.h_ls_ls,
+        &hmumu,
+        &hmu_ls,
+        &h_ls_ls,
     )
     .expect("gaussian joint static hessian from designs");
 
@@ -3593,7 +3556,7 @@ pub(crate) fn gaussian_joint_static_hessian_matches_autodiff() {
 
     // OBSERVED curvature contract (#1561 cutover from block-Fisher #566/#684):
     // the analytic joint Hessian is now the OBSERVED penalized Hessian at every
-    // block (`gaussian_joint_psi_firstweights` ships `hmu_ls = 2κm`,
+    // block (the row ships `hmu_ls = 2κm`,
     // `h_ls_ls = κ'(a−n)+2κ²n`), exactly what the AD ground truth differentiates.
     // The score stays the exact observed gradient (joint Newton still lands on
     // the true MLE), and the observed curvature is the LAML determinant/EDF
@@ -4021,16 +3984,34 @@ pub(crate) fn gaussian_joint_psi_second_order_terms_match_autodiff() {
 
     let rows =
         gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let secondweights = gaussian_joint_psisecondweights(
-        &rows,
-        &zmu_psi,
-        &z_ls_psi,
-        &zmu_psi,
-        &z_ls_psi,
-        &zmu_psi_psi,
-        &z_ls_psi_psi,
-    );
-    let analytic = secondweights.objective_psi_psirow.sum();
+    let column = |values: &Array1<f64>| values.clone().insert_axis(Axis(1));
+    let [x_mu0_column, x_ls0_column] = [&x_mu0, &x_ls0].map(column);
+    let [x_mu_a, x_ls_a, x_mu_ab, x_ls_ab] =
+        [&x_mu_psi, &x_ls_psi, &x_mu_psi_psi, &x_ls_psi_psi].map(column);
+    let first = channel_rows::Motion {
+        designs: [
+            CustomFamilyPsiLinearMapRef::Dense(&x_mu_a),
+            CustomFamilyPsiLinearMapRef::Dense(&x_ls_a),
+        ],
+        values: [&zmu_psi, &z_ls_psi],
+    };
+    let second = channel_rows::Motion {
+        designs: [
+            CustomFamilyPsiLinearMapRef::Dense(&x_mu_ab),
+            CustomFamilyPsiLinearMapRef::Dense(&x_ls_ab),
+        ],
+        values: [&zmu_psi_psi, &z_ls_psi_psi],
+    };
+    let analytic = channel_rows::second_order(
+        &channel_rows::Channels::new(&[&x_mu0_column, &x_ls0_column], []),
+        first,
+        first,
+        second,
+        None,
+        |i| Ok(rows.row(i)),
+    )
+    .expect("second-order design-motion terms")
+    .objective_psi_psi;
 
     // AD: differentiate the full ψ-dependent oracle twice in ψ at ψ=0.
     let (_, _, ad) = second_derivative(
