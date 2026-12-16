@@ -23,3 +23,4 @@ mod estimated_dispersion;
 mod exact_gaussian_response;
 mod names_of_families;
 mod gamma_fits;
+mod inverse_links;
