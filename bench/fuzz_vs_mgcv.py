@@ -446,8 +446,21 @@ def _prediction_sigma(predicted: typing.Any) -> np.ndarray | None:
 
 
 def _standard_deviation_from_model(model: typing.Any) -> float | None:
-    scale = model.scale
-    return math.sqrt(scale) if scale is not None and math.isfinite(scale) and scale > 0.0 else None
+    try:
+        payload = model._saved_model_payload()
+    except Exception:
+        return None
+    fit_result = payload.get("fit_result")
+    if not isinstance(fit_result, dict):
+        return None
+    sigma = fit_result.get("standard_deviation")
+    if sigma is None:
+        return None
+    try:
+        sigma_f = float(sigma)
+    except (TypeError, ValueError):
+        return None
+    return sigma_f if math.isfinite(sigma_f) and sigma_f > 0.0 else None
 
 
 def _sigma_payload(sigma: np.ndarray | float | None) -> list[float] | None:

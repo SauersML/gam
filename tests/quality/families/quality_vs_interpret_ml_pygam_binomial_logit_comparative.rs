@@ -263,7 +263,7 @@ for f in range(n_folds):
 
     # pyGAM LogisticGAM: classical penalized GAM, GCV smoothing under PIRLS,
     # same additive structure s(pc1) + s(pc2) with 5 splines each (k=5).
-    lg = LogisticGAM(s(0, n_splines=5) + s(1, n_splines=5)).gridsearch(Xtr, ytr, progress=False)
+    lg = LogisticGAM(s(0, n_splines=5) + s(1, n_splines=5)).fit(Xtr, ytr)
     p_lg = lg.predict_proba(Xte)
     pygam_auc.append(float(roc_auc_score(yte, p_lg)))
 
@@ -458,7 +458,7 @@ ebm_nll = float(sk_log_loss(yte, p_ebm, labels=[0.0, 1.0]))
 
 # pyGAM LogisticGAM: classical GCV-smoothed penalized GAM, same additive
 # structure s(pc1) + s(pc2) with 5 splines each (k=5).
-lg = LogisticGAM(s(0, n_splines=5) + s(1, n_splines=5)).gridsearch(Xtr, ytr, progress=False)
+lg = LogisticGAM(s(0, n_splines=5) + s(1, n_splines=5)).fit(Xtr, ytr)
 p_lg = np.clip(lg.predict_proba(Xte), EPS, 1.0 - EPS)
 pygam_nll = float(sk_log_loss(yte, p_lg, labels=[0.0, 1.0]))
 

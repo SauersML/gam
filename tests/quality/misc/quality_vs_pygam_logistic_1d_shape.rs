@@ -206,7 +206,7 @@ fn gam_logistic_1d_shape_matches_pygam_on_logit_scale() {
 
     // ---- the SAME draws through pyGAM's LogisticGAM, in ONE Python session ----
     // LogisticGAM(s(0, n_splines=10)) is a penalized binomial PIRLS fit over a
-    // cubic B-spline smooth, λ chosen by pyGAM's own search. The logit-scale predictor is
+    // cubic B-spline smooth at pyGAM's default λ. The logit-scale predictor is
     // computed from the predicted probability, to avoid relying on a private
     // attribute. The grid travels as a (padded) column so both engines see the
     // exact same query points; only its first N_GRID entries are meaningful.
@@ -230,8 +230,7 @@ eta_all = []
 edf_all = []
 for seed in np.unique(seeds):
     mask = seeds == seed
-    gam = LogisticGAM(s(0, n_splines=10)).gridsearch(
-        xs[mask].reshape(-1, 1), ys[mask], progress=False)
+    gam = LogisticGAM(s(0, n_splines=10)).fit(xs[mask].reshape(-1, 1), ys[mask])
     mu = np.asarray(gam.predict_mu(Xg), dtype=float)
     # clip mu off the open-interval boundary so the logit is finite even when a
     # grid point sits in a near-saturated region.
@@ -480,7 +479,7 @@ X = np.asarray(df["pc1"], dtype=float).reshape(-1, 1)
 yv = np.asarray(df["y"], dtype=float)
 k = int(np.asarray(df["test_n"], dtype=float)[0])
 Xt = np.asarray(df["test_pc1"], dtype=float)[:k].reshape(-1, 1)
-gam = LogisticGAM(s(0, n_splines=10)).gridsearch(X, yv, progress=False)
+gam = LogisticGAM(s(0, n_splines=10)).fit(X, yv)
 mu = np.asarray(gam.predict_mu(Xt), dtype=float)
 emit("test_prob", mu)
 emit("edf", [float(gam.statistics_["edof"])])

@@ -713,7 +713,7 @@ jobs:
           # is what a failed wheel build or a step that died before pytest wrote
           # a report looks like from here.
           PYTHON_TESTS_RESULT: ${{ needs.python-tests.result }}
-          # #2666: the slow + torch populations are a fourth, disjoint surface.
+          # #2666: the slow tests are a fourth, disjoint surface.
           PYTHON_POPULATIONS_RESULT: ${{ needs.python-populations.result }}
         run: |
           set -uo pipefail
@@ -980,7 +980,7 @@ jobs:
               for name, ok in (
                   (f'Python API tests (job `{python_tests_result or "?"}`)',
                    not python_not_measured),
-                  (f'Python populations, slow + torch (job '
+                  (f'Python slow tests (job '
                    f'`{python_populations_result or "?"}`)', populations_measured),
               )
               if not ok
@@ -1048,13 +1048,13 @@ jobs:
                               f'job `{pyffi_test_result or "?"}`'))
           out.append(coverage('Python API tests', not python_not_measured,
                               f'job `{python_tests_result or "?"}`'))
-          # Fourth surface (#2666): `-m slow` and tests/torch, which every other
-          # lane reaches and then filters out before anything runs. MEASURED
+          # Fourth surface (#2666): `-m slow`, which every other lane reaches and
+          # then filters out before anything runs. MEASURED
           # means the job executed, not that it was green — that job carries its
           # own assert step which fails when a population collects nothing or
           # skips everything, so a red result there is either real failures or a
           # named collection hole, never a silent zero.
-          out.append(coverage('Python populations (slow + torch)',
+          out.append(coverage('Python slow tests',
                               populations_measured,
                               f'job `{python_populations_result or "?"}`'))
           if python_count_is_lower_bound:
@@ -1480,31 +1480,13 @@ jobs:
           if-no-files-found: warn
 
   # ---------------------------------------------------------------------------
-  # The two Python populations the ordinary lanes structurally cannot measure
-  # (#2666). Both are reached by `pytest tests/` and then removed before
-  # anything runs, so neither ever produced a verdict:
-  #
-  #   * `-m slow` — both directory-level steps (here and in
-  #     python-contracts.yml) pass `-m "not slow"`, and no lane passes `-m slow`.
-  #     18 files, 46 test functions.
-  #   * `tests/torch/` — its conftest.py `collect_ignore_glob`s the whole
-  #     directory when torch is absent, and no job installed torch. 29 files.
-  #
-  # A SEPARATE JOB, not extra steps on `python-tests`. These are the expensive
-  # populations by construction: one SAE manifold fixture was measured at
-  # `[1h 31m]` inside a 300 s cap (the watchdog thread cannot preempt a Rust
-  # call that holds the GIL). Hanging them off the existing job would risk its
-  # 6-hour default cap and destroy the measurements that already work; here a
-  # wedged fixture costs only this job.
-  #
-  # It rebuilds the wheel rather than resolving a sealed artifact from another
-  # workflow. That indirection is what the previous attempt at this lane used,
-  # and all three of its population jobs failed on their last scheduled run
-  # before it was removed; ~25 min of runner time twice a day buys a lane with
-  # no cross-workflow dependency to go wrong.
+  # The slow-marked Python tests (#2666). Every directory-level step passes
+  # `-m "not slow"`, so without this lane they would be collected, dropped, and
+  # never produce a verdict. A separate job, because these are the expensive
+  # tests by construction: a wedged fixture costs only this job.
   # ---------------------------------------------------------------------------
   python-populations:
-    name: Python populations (slow + torch)
+    name: Python slow tests
     runs-on: ubuntu-latest
     # Below `python-tests`' 360-minute default on purpose: this job exists to
     # produce a verdict, and a verdict at 300 minutes with the collection step
@@ -1540,11 +1522,9 @@ jobs:
           rm -rf dist
           maturin build --release -i python3 -o dist
           python -m pip install --force-reinstall dist/*.whl
-          # Both populations run from the repo ROOT, not runner.temp: the torch
-          # suite imports `gamfit.torch`, which lives in the SOURCE package, and
-          # the source ./gamfit shadows the installed wheel from cwd. Copying the
-          # compiled extension into the source tree is what makes that shadowed
-          # import resolve — identical to the python-tests job above.
+          # The tests run from the repo ROOT, where the source ./gamfit shadows
+          # the installed wheel. Copying the compiled extension into the source
+          # tree makes that import resolve, as in the python-tests job above.
           SITE="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
           cp "$SITE"/gamfit/_rust*.so gamfit/ 2>/dev/null || true
           ls -la gamfit/_rust*.so || { echo "::error::compiled gamfit._rust extension not found in $SITE/gamfit after wheel install"; exit 1; }
@@ -1557,24 +1537,6 @@ jobs:
             'pyarrow>=14' 'polars>=1' 'matplotlib>=3.8' 'scikit-learn>=1.6' \
             'lifelines>=0.28'
 
-      - name: Install CPU torch wheel
-        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-      # THE POINT OF THIS STEP. tests/torch/conftest.py drops the entire
-      # directory when torch is missing, and the modules themselves sit behind
-      # `pytest.importorskip("torch")` / `importorskip("gamfit.torch")`. Both
-      # mechanisms are correct locally and catastrophic in CI: a failed torch
-      # install would produce a GREEN job over 29 unrun files, which is the exact
-      # "counted as passes" outcome this lane exists to prevent. Import both
-      # explicitly first, so an environment problem is an environment failure and
-      # never a silent pass.
-      - name: Prove the torch runtime is real (never let a skip read as a pass)
-        run: |
-          set -euo pipefail
-          python -c "import torch; print('torch', torch.__version__)"
-          python -c "import gamfit.torch; print('gamfit.torch imported from', gamfit.torch.__file__)"
-
-      # ── both measurements run, even after one above fails ────────────────
       - name: Run the slow-marked population (-m slow)
         if: ${{ !cancelled() }}
         shell: bash
@@ -1613,29 +1575,11 @@ jobs:
           fi
           exit "$status"
 
-      - name: Run the torch population (tests/torch)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p python-reports
-          status=0
-          python -m pytest tests/torch \
-            --timeout=1800 --timeout-method=thread \
-            -rs --tb=short -q --junitxml=python-reports/torch.xml || status=$?
-          echo "pytest (tests/torch) exit status: $status"
-          if [ "$status" -eq 5 ]; then
-            echo "::error::tests/torch collected NOTHING despite torch importing (#2666)."
-            exit 1
-          fi
-          exit "$status"
-
       # A count, not an exit code. A directory-level pytest step exiting 0 says
-      # nothing about whether anything was collected, and every prior version of
-      # these two populations "passed" by not existing. Fail if a report shows no
+      # nothing about whether anything was collected. Fail if a report shows no
       # executed test, so this lane can never join the set of channels that are
       # wired and carry nothing.
-      - name: Assert both populations actually executed
+      - name: Assert the slow tests actually executed
         if: ${{ always() }}
         shell: bash
         run: |
@@ -1645,8 +1589,7 @@ jobs:
           from pathlib import Path
 
           bad = []
-          for name, path in (('slow', 'python-reports/slow.xml'),
-                             ('torch', 'python-reports/torch.xml')):
+          for name, path in (('slow', 'python-reports/slow.xml'),):
               p = Path(path)
               if not p.is_file():
                   bad.append(f'{name}: no JUnit report at {path} — the step never produced one')
@@ -1671,7 +1614,7 @@ jobs:
               for line in bad:
                   print(f'::error::{line} (#2666)')
               sys.exit(1)
-          print('both populations executed')
+          print('slow tests executed')
           PY
 
       # Same row grammar and the same channel as every other surface, so these

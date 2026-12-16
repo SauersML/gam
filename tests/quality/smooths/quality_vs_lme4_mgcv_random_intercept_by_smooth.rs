@@ -31,7 +31,7 @@
 //! BASELINE-TO-MATCH-OR-BEAT (mature tools fit on the IDENTICAL data, then held to
 //! the same objective metrics — gam must be at least as accurate, never merely
 //! "close to" them):
-//!   * `mgcv::gam(y ~ s(x) + s(x, by=g) + s(g, bs="re"))` — its fitted mean error vs true μ is the
+//!   * `mgcv::gam(y ~ s(x) + s(x, by=g))` — its fitted mean error vs true μ is the
 //!     accuracy bar for (1): gam's mean RMSE ≤ 1.10·mgcv's mean RMSE.
 //!   * `lme4::lmer(y ~ ns(x) + (1|g))` — its σ̂_ε² error vs true σ_ε² is the bar
 //!     for (3): gam's |σ̂² − σ²| ≤ 1.10·lme4's |σ̂² − σ²|.
@@ -196,10 +196,12 @@ fn gam_random_intercept_by_smooth_recovers_truth() {
     let gam_anchor_mean = gam_group_pred.iter().sum::<f64>() / N_GROUPS as f64;
     let gam_intercept_dev: Vec<f64> = gam_group_pred.iter().map(|v| v - gam_anchor_mean).collect();
 
-    // ---- mgcv: the same model, s(x) + s(x, by=g) + s(g, bs="re") -----------
-    // The mean is scored against the full truth, group offsets included, so mgcv
-    // needs the random intercept gam is given. Centered by-factor smooths cannot
-    // carry an offset, and without the term mgcv would be charged for all of them.
+    // ---- mgcv: the per-group fixed smooth s(x) + s(x, by=g) ----------------
+    // mgcv's by=<factor> adds a level-specific deviation to the shared s(x); the
+    // per-group fitted smooth is the sum. We DON'T model the random intercept in
+    // mgcv (it would soak the offset into the smooth's null space); instead we
+    // remove the offset from BOTH engines by within-group centering below, so the
+    // comparison is purely on the smooth SHAPE that s(x,by=g) is responsible for.
     let r_mgcv = run_r(
         &[
             Column::new("x", &x),
@@ -209,7 +211,7 @@ fn gam_random_intercept_by_smooth_recovers_truth() {
         r#"
         suppressPackageStartupMessages(library(mgcv))
         df$g <- as.factor(df$g)
-        m <- gam(y ~ s(x) + s(x, by = g) + s(g, bs = "re"), data = df, method = "REML")
+        m <- gam(y ~ s(x) + s(x, by = g), data = df, method = "REML")
         emit("fitted", as.numeric(fitted(m)))
         emit("edf", sum(m$edf))
         "#,

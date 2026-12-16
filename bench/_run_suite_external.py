@@ -82,9 +82,6 @@ def _sigma_feature_terms(ds: dict[str, typing.Any], *, scenario_name: str | None
 
     * A single PC has nothing to join and uses the per-feature branch.
 
-    * For 0/1 responses gam takes linear terms only: such data identify just
-      threshold / sigma, so gam refuses a smooth scale.
-
     The DoF budget computation for mgcv/brms/bamlss counts the joint PC term
     as ONE smooth regardless of dimension; this matches the actual GAM model
     structure rather than the surface formula syntax.
@@ -92,8 +89,6 @@ def _sigma_feature_terms(ds: dict[str, typing.Any], *, scenario_name: str | None
     knot_count = _scenario_knot_count(scenario_name)
     knot_expr = f"max(1, min({knot_count}, nrow(train_df)-1))"
     features = [str(c) for c in ds.get("features", [])]
-    if backend == "rust" and ds.get("family") == "binomial":
-        return [f"linear({c})" for c in features]
     pc_features, other_features = _split_pc_columns(features)
     smoothed_pc = [c for c in pc_features if _feature_should_be_smooth(ds, c)]
     smoothed_other = [c for c in other_features if _feature_should_be_smooth(ds, c)]

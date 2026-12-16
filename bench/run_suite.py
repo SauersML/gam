@@ -74,6 +74,7 @@ _SERIAL_ENV_OVERRIDES = (
 )
 _EXPECTED_EXTERNAL_FAILURES = (RuntimeError, FileNotFoundError)
 _EXPECTED_OPTIONAL_IMPORT_FAILURES = (ImportError,)
+_EXPECTED_JSON_ARTIFACT_FAILURES = (OSError, json.JSONDecodeError, TypeError, ValueError)
 if not _FORCE_SERIAL:
     # Explicit thread controls for performance runs.
     # 0 or unset means "leave tool defaults unchanged".
@@ -1822,8 +1823,16 @@ def run_rust_scenario_cv(
             elif ds["family"] == "gaussian":
                 y_test = test_df[ds["target"]].to_numpy(dtype=float)
                 _append_supervised_plot_fold(plot_payload, test_df, pred, ds["target"])
-                scale = model.scale
-                if scale is None or not np.isfinite(scale) or scale <= 0.0:
+                try:
+                    if model_payload is None:
+                        model_payload = json.loads(model_path.read_text())
+                        if isinstance(model_payload, dict) and "payload" in model_payload:
+                            model_payload = model_payload.get("payload", {})
+                    sigma_hat_raw = model_payload.get("fit_result", {}).get(
+                        "standard_deviation", None
+                    )
+                    sigma_hat = float(sigma_hat_raw)
+                except _EXPECTED_JSON_ARTIFACT_FAILURES as e:
                     return {
                         "contender": contender_name,
                         "scenario_name": scenario_name,
@@ -1832,9 +1841,25 @@ def run_rust_scenario_cv(
                         "n_train": int(len(fold.train_idx)),
                         "n_test": int(len(fold.test_idx)),
                         "n_folds": int(len(folds)),
-                        "error": f"rust gaussian fit has no positive scale: got {scale!r}",
+                        "error": (
+                            "rust gaussian fit output missing/invalid "
+                            f"fit_result.standard_deviation: {e}"
+                        ),
                     }
-                sigma_hat = float(np.sqrt(scale))
+                if (not np.isfinite(sigma_hat)) or sigma_hat <= 0.0:
+                    return {
+                        "contender": contender_name,
+                        "scenario_name": scenario_name,
+                        "status": "failed",
+                        "fold_id": int(fold_id),
+                        "n_train": int(len(fold.train_idx)),
+                        "n_test": int(len(fold.test_idx)),
+                        "n_folds": int(len(folds)),
+                        "error": (
+                            "rust gaussian fit_result.standard_deviation must be finite and > 0; "
+                            f"got {sigma_hat!r}"
+                        ),
+                    }
                 fitted_formula = formula
                 cv_rows.append(
                     {
@@ -2310,7 +2335,7 @@ def run_rust_gamlss_marginal_slope_cv(
                     "error": (err.strip() or out.strip() or "rust gamlss marginal-slope predict failed"),
                 }
             pred_df = pd.read_csv(pred_path)
-            if "event_prob" not in pred_df.columns:
+            if "posterior_mean" not in pred_df.columns:
                 return {
                     "contender": contender_name,
                     "scenario_name": scenario_name,
@@ -2319,9 +2344,9 @@ def run_rust_gamlss_marginal_slope_cv(
                     "n_train": int(len(fold.train_idx)),
                     "n_test": int(len(fold.test_idx)),
                     "n_folds": int(len(folds)),
-                    "error": "rust gamlss marginal-slope prediction output missing 'event_prob' column",
+                    "error": "rust gamlss marginal-slope prediction output missing 'posterior_mean' column",
                 }
-            pred = pred_df["event_prob"].to_numpy(dtype=float)
+            pred = pred_df["posterior_mean"].to_numpy(dtype=float)
             y_test = test_df[ds["target"]].to_numpy(dtype=float)
             y_train = train_df[ds["target"]].to_numpy(dtype=float)
             _append_supervised_plot_fold(plot_payload, test_df, pred, ds["target"])
@@ -3344,7 +3369,7 @@ def main() -> None:
         )
         gate_rc = int(_gate_cmd_check_results(gate_args))
         if gate_rc != 0 and gate_mode == "strict":
-            deferred_exit_messages.append(f"statistical-regression gate failed (rc={gate_rc})")
+            raise SystemExit(f"benchmark statistical-regression gate failed (rc={gate_rc})")
 
     # Generate per-scenario comparison figures and bundle into a .zip.
     fig_dir = args.out.parent / "figures"

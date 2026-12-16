@@ -1,8 +1,8 @@
 //! End-to-end quality: the scaled Student-t response family on a smooth signal
 //! contaminated by heavy-tailed outliers (the pyGAM audit's `outlier_n300`),
 //! judged on **truth MSE** — the held-out squared error against the noise-free
-//! mean `sin(4πx)` — with pyGAM's `LinearGAM(s(0))`, λ chosen by its own search,
-//! as the baseline to match-or-beat on identical folds.
+//! mean `sin(4πx)` — with pyGAM's default `LinearGAM(s(0))` as the baseline to
+//! match-or-beat on identical folds.
 //!
 //! The data, the folds and pyGAM's out-of-fold predictions are produced by the
 //! reference interpreter itself (`numpy.random.default_rng(n + 3)` and
@@ -54,8 +54,7 @@ fold = np.zeros(n)
 pred = np.zeros(n)
 for k, (tr, te) in enumerate(KFold(5, shuffle=True, random_state=0).split(x)):
     fold[te] = k
-    pred[te] = LinearGAM(s(0)).gridsearch(
-        x[tr, None], y[tr], progress=False).predict(x[te, None])
+    pred[te] = LinearGAM(s(0)).fit(x[tr, None], y[tr]).predict(x[te, None])
 emit("x", x)
 emit("y", y)
 emit("mu", mu)

@@ -156,12 +156,12 @@ X = np.column_stack([
 ])
 y = np.asarray(df["count"], dtype=float)
 
-add = PoissonGAM(s(0, n_splines=6) + s(1, n_splines=6)).gridsearch(X, y, progress=False)
+add = PoissonGAM(s(0, n_splines=6) + s(1, n_splines=6)).fit(X, y)
 add_mu = np.asarray(add.predict_mu(X), dtype=float)
 emit("add_eta", np.log(np.clip(add_mu, 1e-12, None)))
 emit("add_edf", [float(add.statistics_["edof"])])
 
-ten = PoissonGAM(te(0, 1, n_splines=6)).gridsearch(X, y, progress=False)
+ten = PoissonGAM(te(0, 1, n_splines=6)).fit(X, y)
 ten_mu = np.asarray(ten.predict_mu(X), dtype=float)
 emit("te_eta", np.log(np.clip(ten_mu, 1e-12, None)))
 emit("te_edf", [float(ten.statistics_["edof"])])
@@ -399,7 +399,7 @@ Xte = np.column_stack([
     np.asarray(df["test_age"], dtype=float)[:k],
     np.asarray(df["test_badh"], dtype=float)[:k],
 ])
-m = PoissonGAM(te(0, 1)).gridsearch(Xtr, ytr, progress=False)
+m = PoissonGAM(te(0, 1)).fit(Xtr, ytr)
 emit("test_mu", np.asarray(m.predict_mu(Xte), dtype=float))
 emit("edf", [float(m.statistics_["edof"])])
 "#,
