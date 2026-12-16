@@ -1212,10 +1212,22 @@ impl HessianFactorization for DenseCholeskyOperator {
         self.cached_logdet
     }
 
-    /// The dense matrix this factorization inverts, decomposed (gam#2765): it is already held, so
-    /// naming its span costs a decomposition and no densification.
+    /// `H⁻¹ = F·Fᵀ` for the inverse root `F`, so `F`'s singular values are `1/√σ_i` and its largest
+    /// is `H`'s softest mode (gam#2765). The factor is exact for `H + δH` with
+    /// `‖H^(-1/2) δH H^(-1/2)‖₂` at most the bound `δ` of [`Self::logdet_forward_error`], so every
+    /// `σ_i` is off by at most `δ·σ_i` (Ostrowski) and the softest is resolved from zero exactly
+    /// when `δ < 1`. An eigensolver's band `p·ε·‖H‖₂` is not this factor's error: it moves with
+    /// the units of a coefficient and with the largest smoothing strength, and the solves do not.
     fn inverted_span(&self) -> Option<InvertedSpan> {
-        InvertedSpan::from_symmetric(&self.matrix)
+        use gam_linalg::faer_ndarray::FaerSvd;
+        let (basis, singular, _) = self.inverse_root.svd(true, false).ok()?;
+        let eigenvalues: Vec<f64> = singular.iter().map(|s| (s * s).recip()).collect();
+        let softest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+        Some(InvertedSpan {
+            basis: basis?,
+            eigenvalues,
+            rounding_band: softest * self.logdet_forward_error().unwrap_or(f64::INFINITY),
+        })
     }
 
     fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {

@@ -9120,6 +9120,22 @@ fn fold_fixture_solution(
     }
 }
 
+/// A Cholesky-priced mode is graded by the factor's own error, which a change of a coefficient's
+/// units does not move. In `D·A·D` with `D = diag(1e6, 1, 1e-4)` the softest curvature is
+/// `1e-8·det A / det A₁₂ = 9.07e-9`, far below the eigensolver's band `3·ε·1e12 = 6.7e-4`.
+#[test]
+fn a_cholesky_priced_mode_is_graded_in_any_units() {
+    let scale = [1.0e6, 1.0, 1.0e-4];
+    let a = array![[1.0, 0.5, 0.2], [0.5, 1.0, 0.3], [0.2, 0.3, 1.0]];
+    let h = Array2::from_shape_fn((3, 3), |(i, j)| scale[i] * a[[i, j]] * scale[j]);
+    let operator = DenseCholeskyOperator::from_positive_definite(&h).expect("an SPD matrix factors");
+    let span = operator.inverted_span().expect("a dense factor names its span");
+    let fold = grade_inner_mode_fold(&span, 1.0, None).expect("a non-empty span is graded");
+    assert!(fold.is_valid(), "{fold}");
+    assert_relative_eq!(fold.sigma, 1.0e-8 * 0.68 / 0.75, max_relative = 1.0e-6);
+    assert!(fold.rounding_band < 1.0e-12 * fold.sigma, "{fold}");
+}
+
 /// gam#2765 / gam#979: the fold record refuses only a curvature at or below its span's rounding band,
 /// and records the cubic share without refusing on it. A span whose softest eigenvalue is exactly
 /// zero is refused before `t₃` is priced. A soft, well-resolved mode (curvature `1e-7` along `e₀`,

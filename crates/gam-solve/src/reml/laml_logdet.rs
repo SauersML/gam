@@ -1041,7 +1041,8 @@ mod tests {
         let resolved = grade(InvertedSpan::from_dense_spectral(&root));
         assert!(resolved.is_valid(), "{resolved}");
         assert!((resolved.sigma / 5.0e-5 - 1.0).abs() < 1.0e-6, "{resolved}");
-        let assembled = grade(InvertedSpan::from_symmetric(&h));
+        let (values, vectors) = h.eigh(Side::Lower).expect("a finite symmetric matrix decomposes");
+        let assembled = grade(Some(InvertedSpan::from_eigenpairs(vectors, values.to_vec())));
         assert!(!assembled.is_valid(), "{assembled}");
         let exact: f64 = (0..p)
             .map(|i| (d_data[i] + lambda * d_pen.get(i).copied().unwrap_or(0.0)).ln())

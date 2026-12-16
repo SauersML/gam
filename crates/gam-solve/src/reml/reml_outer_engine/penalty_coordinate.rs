@@ -913,23 +913,6 @@ impl InvertedSpan {
         Some(span)
     }
 
-    /// From the dense matrix a factorization inverts: its full eigendecomposition.
-    pub(crate) fn from_symmetric(matrix: &Array2<f64>) -> Option<Self> {
-        match matrix.eigh(faer::Side::Lower) {
-            Ok((values, vectors)) if !values.is_empty() => {
-                Some(Self::from_eigenpairs(vectors, values.to_vec()))
-            }
-            Ok(_) => None,
-            Err(err) => {
-                log::debug!(
-                    "[inner-mode fold] the mode-response operator's dense form does not decompose \
-                     ({err}); this mode is not graded for a fold"
-                );
-                None
-            }
-        }
-    }
-
     /// From a reduced kernel `U · H⁻¹ · Uᵀ`: the eigenvalues divided by are the reciprocals of
     /// `H⁻¹`'s. A reduced inverse that does not decompose names no span.
     fn from_reduced_inverse(u: &Array2<f64>, reduced_inverse: &Array2<f64>) -> Option<Self> {
