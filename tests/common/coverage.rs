@@ -18,7 +18,8 @@ pub(crate) struct Interval {
 
 /// `replicate` simulates, fits, and returns one value with the intervals that
 /// should hold it, the same number each time. The hits of each interval must fit
-/// its average claim.
+/// its average claim. The output has the misses of each side: an interval that is too low can
+/// still have the right number of hits.
 pub(crate) fn assert_coverage(
     what: &str,
     seed: u64,
@@ -29,22 +30,25 @@ pub(crate) fn assert_coverage(
     let mut totals = Vec::new();
     for _ in 0..replications {
         let (truth, intervals) = replicate(&mut rng);
-        totals.resize(intervals.len(), (0, 0.0));
-        for ((hits, claimed), interval) in totals.iter_mut().zip(intervals) {
+        totals.resize(intervals.len(), ([0; 2], 0.0));
+        for ((missed, claimed), interval) in totals.iter_mut().zip(intervals) {
             let Interval { lower, upper, claim } = interval;
             assert!(
                 lower.is_finite() && upper.is_finite() && lower <= upper,
                 "{what}: {interval:?}"
             );
             assert!((0.0..=1.0).contains(&claim), "{what}: {interval:?}");
-            *hits += usize::from(lower <= truth && truth <= upper);
+            missed[0] += usize::from(truth < lower);
+            missed[1] += usize::from(truth > upper);
             *claimed += claim;
         }
     }
     let failures: Vec<String> = totals
         .into_iter()
-        .filter_map(|(hits, claimed)| {
+        .filter_map(|([below, above], claimed)| {
             let claim = claimed / replications as f64;
+            eprintln!("{what}, {claim:.3}: of {replications} {below} below, {above} above");
+            let hits = replications - below - above;
             if claim >= 1.0 {
                 // Each interval held everything that can happen, so no miss is luck.
                 return (hits < replications)
