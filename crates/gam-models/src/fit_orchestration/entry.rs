@@ -2616,7 +2616,7 @@ fn finish_adaptive_spatial_fit(
 /// For a one-dimensional B-spline the evidence at both sizes is read from the
 /// working model, the other terms held where the fit left them
 /// ([`gam_terms::smooth::needed_internal_knots`]). For a tensor smooth the
-/// residuals have to show structure its basis cannot represent. A term that
+/// residuals have to follow the columns that `proposed` adds. A term that
 /// neither question covers is always worth a refit.
 fn wants_refinement(
     result: &StandardFitResult,
@@ -2628,7 +2628,14 @@ fn wants_refinement(
     let next = match proposed {
         AdaptiveResolution::InternalKnots(next) => *next,
         AdaptiveResolution::TensorIntervals(_) => {
-            return Ok(may_lack_fit(&result.basis_adequacy, term));
+            let finer = finer_design(result, basis, term, data, proposed)?;
+            let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+                &result.design.design,
+                &finer.design,
+                &result.fit,
+            );
+            let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
+            return Ok(p_value.is_none_or(|p_value| p_value < level));
         }
         AdaptiveResolution::Centers(_)
         | AdaptiveResolution::PeriodicBasis(_)
@@ -2654,15 +2661,31 @@ fn wants_refinement(
         .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
 }
 
-/// Whether the residuals of a fit show, or were not tested for, structure that
-/// the basis of `term` cannot represent.
-fn may_lack_fit(
-    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+/// Smooth `term` alone, built at the size `proposed`.
+fn finer_design(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
-) -> bool {
-    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
-    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
-    !tested || lacking.any(|row| row.term_idx == term)
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
+) -> Result<TermCollectionDesign, WorkflowError> {
+    let invariant = |reason: String| raised_fit_failure(FailureCategory::Invariant, reason);
+    let values = data.values.view();
+    let mut basis = basis.clone();
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed)
+        .map_err(invariant)?;
+    let finer = TermCollectionSpec {
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
+            basis,
+            joint_null_rotation: None,
+            frozen_parametric_residualization: None,
+            ..result.resolvedspec.smooth_terms[term].clone()
+        }],
+        level: result.resolvedspec.level.clone(),
+    };
+    build_term_collection_design(values, &finer).map_err(|error| invariant(error.to_string()))
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -3075,37 +3098,60 @@ mod adaptive_spatial_resolution_tests {
         }
     }
 
-    /// Whether the default `s(x)` of 1,500 rows wants its next level.
-    fn grows(curve: fn(f64) -> f64) -> bool {
+    /// Which refinements a fit of 1,500 rows of `surface` with `noise` at the size
+    /// `start` gives a reason for, in the order they would be tried.
+    fn wanted(
+        formula: &str,
+        start: Option<AdaptiveResolution>,
+        noise: fn(i32) -> f64,
+        surface: fn(f64, f64) -> f64,
+    ) -> Vec<bool> {
         let rows = (0..1500).map(|i| {
             let x = (f64::from(i) + 0.5) / 1500.0;
-            // Faster than any basis compared here can follow.
-            let noise = if i % 2 == 0 { 0.3 } else { -0.3 };
-            StringRecord::from(vec![(curve(x) + noise).to_string(), x.to_string()])
+            let z = (0.618_033_988_749_895 * f64::from(i)).fract();
+            StringRecord::from([surface(x, z) + noise(i), x, z].map(|v| v.to_string()).to_vec())
         });
-        let headers = vec!["y".to_string(), "x".to_string()];
+        let headers = ["y", "x", "z"].map(String::from).to_vec();
         let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
-            .expect("encode the curve");
+            .expect("encode the surface");
         let config = FitConfig {
             family: Some("gaussian".to_string()),
-            adaptive_resolution: Some(Vec::new()),
+            adaptive_resolution: Some(vec![start]),
             ..FitConfig::default()
         };
-        let outcome = fit_from_formula_once_with_notes("y ~ s(x)", &data, &config);
-        let outcome = outcome.expect("the curve fits");
+        let outcome = fit_from_formula_once_with_notes(formula, &data, &config);
+        let outcome = outcome.expect("the surface fits");
         let fit = standard_result(&outcome).expect("a standard fit");
         let levels = adaptive_refinements(fit, &data, &mut [true]).expect("a matching term list");
-        assert_eq!(levels.len(), 1, "one next level");
-        levels[0].wanted
+        levels.iter().map(|level| level.wanted).collect()
     }
 
-    /// A refit is several times the cost of the first fit, so a smooth whose
-    /// basis already carries its curve must not ask for one. A curve that turns
-    /// more often than the first basis can follow must.
+    /// A refit costs more than the fit in hand, so a smooth whose basis already
+    /// carries its curve must not ask for one. A curve that turns more often than
+    /// the first basis can follow must.
     #[test]
     fn only_a_curve_the_basis_cannot_follow_asks_for_a_refit() {
-        assert!(!grows(|x| 2.0 * x));
-        assert!(grows(|x| (60.0 * x).sin()));
+        // Faster than any basis compared here can follow.
+        let noise = |i: i32| if i % 2 == 0 { 0.3 } else { -0.3 };
+        assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| 2.0 * x), [false]);
+        assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| (60.0 * x).sin()), [true]);
+    }
+
+    /// The same for a tensor smooth, along each covariate and along both. The
+    /// question has an answer for a wide basis too, where a refit takes longest.
+    #[test]
+    fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
+        let noise = |i: i32| {
+            let turns = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            0.3 * (std::f64::consts::TAU * turns).sin()
+        };
+        for start in [None, Some(AdaptiveResolution::TensorIntervals(vec![16, 16]))] {
+            let flat = wanted("y ~ te(x, z)", start, noise, |x, z| x - 0.5 * z);
+            assert_eq!(flat, [false; 3]);
+        }
+        let along_z = wanted("y ~ te(x, z)", None, noise, |x, z| x * (40.0 * z).sin());
+        assert!(along_z.iter().any(|&wanted| !wanted), "{along_z:?}");
+        assert_eq!(along_z.last(), Some(&true), "{along_z:?}");
     }
 
     #[test]

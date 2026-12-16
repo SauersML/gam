@@ -4,8 +4,8 @@
   model whose first basis was already large enough used to be fitted up to four more times, each time
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
   the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
-  residuals show structure that its basis cannot follow. Whether a larger basis is kept is decided by
-  the refit's criterion, as before.
+  residuals follow the columns this would add. Whether a larger basis is kept is decided by the
+  refit's criterion, as before.
 
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
