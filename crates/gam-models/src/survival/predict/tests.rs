@@ -1289,7 +1289,8 @@ fn cone_draws(
                     z = moved;
                     if time < left {
                         let row = cone.row(wall);
-                        velocity.scaled_add(-2.0 * row.dot(&velocity) / row.dot(&row), &row);
+                        let reflection = -2.0 * row.dot(&velocity) / row.dot(&row);
+                        velocity.scaled_add(reflection, &row);
                     }
                     left -= time;
                 }
