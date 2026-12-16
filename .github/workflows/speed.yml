@@ -1,8 +1,10 @@
 name: Speed
 
 # The speed benchmark (bench/speed) on a fresh release wheel: gam, mgcv and pyGAM on everyday
-# models. The report is the job summary; the measurements are published to bench/gha_results/speed.
-# A shared runner measures, it does not gate, so a slow result never turns this red.
+# models. The report is the job summary. The weekly run publishes its measurements to
+# bench/gha_results/speed, and only when every step finished: a run that broke off or measured a
+# selection would replace the whole table by a part of it. Its files are in the artifact.
+# A shared runner measures, it does not gate: a fit over the time limit is a line in the table.
 
 on:
   workflow_dispatch:
@@ -84,7 +86,7 @@ jobs:
           path: results
 
       - uses: ./.github/actions/publish-gha-results
-        if: always() && github.ref == 'refs/heads/main'
+        if: github.event_name == 'schedule'
         with:
           name: speed
           files: results
