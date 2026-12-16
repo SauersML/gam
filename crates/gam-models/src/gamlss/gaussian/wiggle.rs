@@ -4,6 +4,8 @@
 // resolve through the parent namespace.
 use super::*;
 
+use gam_row_macros::row_program;
+
 pub(crate) struct GaussianLocationScaleWiggleGeometry {
     pub(crate) basis: Array2<f64>,
     pub(crate) basis_d1: Array2<f64>,
@@ -15,95 +17,117 @@ pub(crate) struct GaussianLocationScaleWiggleGeometry {
     pub(crate) d4q_dq04: Array1<f64>,
 }
 
-/// The direction-independent pieces every directional Hessian operator of one workspace reads:
-/// the wiggle geometry and row scalars at the workspace's frozen states, and every design as a
-/// shared channel. The workspace builds this once, so its operators share one geometry and one
-/// pair-gram identity per design (#2940).
-pub(crate) struct GlsWiggleOperatorGeometry {
-    pub(crate) geometry: GaussianLocationScaleWiggleGeometry,
-    pub(crate) rows: Arc<GaussianJointRowScalars>,
-    pub(crate) xmu: SharedDesign,
-    pub(crate) x_ls: SharedDesign,
-    pub(crate) basis: SharedDesign,
-    pub(crate) basis_d1: SharedDesign,
-    pub(crate) basis_d2: SharedDesign,
-    pub(crate) basis_d3: SharedDesign,
+// The normalized Gaussian row loss `log σ + ½((y − q)/σ)²` in the Taylor
+// coordinates of the wiggle at the row's `q0` (see [`binomial_ls_wiggle_loss`]).
+// `ratio` is `σ(η + δ)/σ(η) = (1 − κ) + κ·e^δ`, whose derivatives are all `κ`, and
+// `residual` is `(y − q)/σ` at the row.
+row_program! {
+    pub(crate) fn gaussian_wiggle_loss(
+        q0, eta_ls, wiggle_0, wiggle_1, wiggle_2, wiggle_3;
+        slope, warp_2, warp_3, warp_4, residual, neg_inv_sigma, kappa, obs_weight
+    )
+    emit [order2, third, fourth];
+    leaves { taylor => supplied }
+    witnesses [];
+    {
+        let warped = compose(taylor, q0, 0.0, slope, warp_2, warp_3, warp_4);
+        let w0 = compose(taylor, wiggle_0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w1 = compose(taylor, wiggle_1, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w2 = compose(taylor, wiggle_2, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w3 = compose(taylor, wiggle_3, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let linear = compose(taylor, q0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let quadratic = compose(taylor, q0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let cubic = compose(taylor, q0, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let bent = add(mul(w2, quadratic), mul(w3, cubic));
+        let q = add(warped, add(w0, add(mul(w1, linear), bent)));
+        let unscaled = compose(taylor, q, residual, neg_inv_sigma, 0.0, 0.0, 0.0);
+        let ratio = compose(taylor, eta_ls, 1.0, kappa, kappa, kappa, kappa);
+        let log_ratio = compose(taylor, ratio, 0.0, 1.0, -1.0, 2.0, -6.0);
+        let inverse_ratio = compose(taylor, ratio, 1.0, -1.0, 2.0, -6.0, 24.0);
+        let standardized = mul(unscaled, inverse_ratio);
+        let half_square = scale(mul(standardized, standardized), 0.5);
+        return scale(add(log_ratio, half_square), obs_weight);
+    }
 }
 
-/// Per-row pieces of the 3-block Gaussian location-scale-wiggle joint
-/// gradient and Hessian. Both the dense path and the matrix-free workspace
-/// share these row coefficients; only the assembly differs.
-///
-/// The gradient row channels (`coeff_mw_d`, `grad_ls_row`, `dq_dq0`) are the
-/// FIRST derivatives of the same per-row jet atom the `coeff_*` Hessian
-/// channels are the second derivatives of, so the (objective, gradient,
-/// Hessian) triple this struct assembles cannot disagree with itself (#2621).
-pub(crate) struct GaussianLocationScaleWiggleHessianRowPieces {
-    pub(crate) coeff_mm: Array1<f64>,
-    pub(crate) coeff_ml: Array1<f64>,
-    pub(crate) coeff_ll: Array1<f64>,
-    pub(crate) coeff_mw_b: Array1<f64>,
-    /// `∂f/∂q` per row, `f` the row OBJECTIVE (`−log L`). It is the wiggle
-    /// block's own gradient row channel (`∂q/∂βw = basis`) and simultaneously
-    /// the `basis_d1` half of the μ/wiggle Hessian cross block.
-    pub(crate) coeff_mw_d: Array1<f64>,
-    pub(crate) coeff_lw_b: Array1<f64>,
-    pub(crate) coeff_ww: Array1<f64>,
-    /// `∂f/∂η_ls` per row — the scale block's gradient row channel.
-    pub(crate) grad_ls_row: Array1<f64>,
-    /// `∂q/∂q0 = 1 + basis_d1(q0)·βw`. The μ block reaches `q` only through
-    /// this factor, which is why the μ row channel is `(∂f/∂q)·dq_dq0` and
-    /// `coeff_mm` carries its derivative `f_qq·dq_dq0² + f_q·d2q_dq02`.
-    pub(crate) dq_dq0: Array1<f64>,
-    pub(crate) basis: Array2<f64>,
-    pub(crate) basis_d1: Array2<f64>,
+/// One row of [`gaussian_wiggle_loss`] at the current coefficients, where the
+/// wiggle channels are zero.
+#[derive(Clone, Copy)]
+pub(crate) struct GaussianWiggleRow {
+    /// Derivatives one to four of `q` in `q0`.
+    warp: [f64; 4],
+    residual: f64,
+    inv_sigma: f64,
+    kappa: f64,
+    obs_weight: f64,
 }
 
-impl GaussianLocationScaleWiggleHessianRowPieces {
-    pub(crate) fn assemble_dense(
-        &self,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let h_mm = xt_diag_x_dense(xmu, &self.coeff_mm)?;
-        let h_ml = xt_diag_y_dense(xmu, &self.coeff_ml, x_ls)?;
-        let h_ll = xt_diag_x_dense(x_ls, &self.coeff_ll)?;
-        let h_mw = xt_diag_y_dense(xmu, &self.coeff_mw_b, &self.basis)?
-            + &xt_diag_y_dense(xmu, &self.coeff_mw_d, &self.basis_d1)?;
-        let h_lw = xt_diag_y_dense(x_ls, &self.coeff_lw_b, &self.basis)?;
-        let h_ww = xt_diag_x_dense(&self.basis, &self.coeff_ww)?;
-        Ok(gaussian_pack_wiggle_joint_symmetrichessian(
-            &h_mm, &h_ml, &h_mw, &h_ll, &h_lw, &h_ww,
-        ))
+impl ChannelRow<6> for GaussianWiggleRow {
+    const TAYLOR_ORDER: [i32; 6] = [-1, 0, 0, 1, 2, 3];
+
+    fn gradient_hessian(&self) -> ([f64; 6], [[f64; 6]; 6]) {
+        let [d1, d2, d3, d4] = self.warp;
+        let (_, gradient, hessian, _) = gaussian_wiggle_loss_order2(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4,
+            self.residual, -self.inv_sigma, self.kappa, self.obs_weight,
+        );
+        (gradient, hessian)
     }
 
-    /// The joint LOG-LIKELIHOOD gradient `g = ∇_β log L`, contracted from the
-    /// same row channels `assemble_dense` uses, through the same three
-    /// `∂·/∂β` maps that appear in the Hessian blocks:
-    ///
-    /// * `∂q/∂β_mu = dq_dq0 · Xμ` — the factor `coeff_mm` differentiates a
-    ///   second time,
-    /// * `∂η_ls/∂β_ls = X_ls`,
-    /// * `∂q/∂βw = basis` — the matrix `h_ww` contracts `coeff_ww` with.
-    ///
-    /// The row channels are derivatives of the objective `−log L`, so the
-    /// log-likelihood gradient is their negation.
-    pub(crate) fn assemble_loglik_gradient(
+    fn third(&self, z: &[f64; 6]) -> [[f64; 6]; 6] {
+        let [d1, d2, d3, d4] = self.warp;
+        gaussian_wiggle_loss_third_contracted(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4,
+            self.residual, -self.inv_sigma, self.kappa, self.obs_weight, z,
+        )
+    }
+
+    fn fourth(&self, z: &[f64; 6], w: &[f64; 6]) -> [[f64; 6]; 6] {
+        let [d1, d2, d3, d4] = self.warp;
+        gaussian_wiggle_loss_fourth_contracted(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4,
+            self.residual, -self.inv_sigma, self.kappa, self.obs_weight, z, w,
+        )
+    }
+}
+
+impl WiggleRowFamily<6> for GaussianLocationScaleWiggleFamily {
+    type Row = GaussianWiggleRow;
+
+    fn likelihood_rows(
         &self,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Array1<f64>, String> {
-        let grad_eta_mu = -(&self.coeff_mw_d * &self.dq_dq0);
-        let grad_eta_ls = -&self.grad_ls_row;
-        let grad_q = -&self.coeff_mw_d;
-        let grad_mu = fast_atv(xmu, &grad_eta_mu);
-        let grad_ls = fast_atv(x_ls, &grad_eta_ls);
-        let grad_wiggle = fast_atv(&self.basis, &grad_q);
-        Ok(gaussian_pack_wiggle_joint_score(
-            &grad_mu,
-            &grad_ls,
-            &grad_wiggle,
-        ))
+        block_states: &[ParameterBlockState],
+        directions: usize,
+    ) -> Result<WiggleRows<GaussianWiggleRow>, String> {
+        validate_block_count::<GamlssError>(
+            "GaussianLocationScaleWiggleFamily",
+            3,
+            block_states.len(),
+        )?;
+        let q0 = &block_states[Self::BLOCK_MU].eta;
+        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
+        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
+        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
+        let n = self.y.len();
+        if q0.len() != n || etaw.len() != n {
+            return Err(GamlssError::DimensionMismatch {
+                reason: "GaussianLocationScaleWiggleFamily input size mismatch".to_string(),
+            }
+            .into());
+        }
+        let scalars = self.get_or_compute_row_scalars(&(q0 + etaw), eta_ls)?;
+        let (basis, warp) = self.wiggle_taylor(q0.view(), betaw.view(), directions + 2)?;
+        let rows = warp.into_iter().enumerate().map(|(i, warp)| GaussianWiggleRow {
+            warp,
+            residual: scalars.standardized_residual[i],
+            inv_sigma: scalars.inv_sigma[i],
+            kappa: scalars.kappa[i],
+            obs_weight: scalars.obs_weight[i],
+        });
+        Ok(WiggleRows {
+            rows: rows.collect(),
+            basis,
+        })
     }
 }
 
@@ -199,18 +223,6 @@ impl GaussianLocationScaleWiggleFamily {
         )?))
     }
 
-    pub(crate) fn dense_block_designs(
-        &self,
-    ) -> Result<(Cow<'_, Array2<f64>>, Cow<'_, Array2<f64>>), String> {
-        dense_locscale_block_designs_cached(
-            self.mu_design.as_ref(),
-            self.log_sigma_design.as_ref(),
-            "GaussianLocationScaleWiggleFamily",
-            "GaussianLocationScaleWiggle",
-            "mu",
-            &self.policy.material_policy(),
-        )
-    }
     pub(crate) fn exact_joint_dense_block_designs<'a>(
         &'a self,
         specs: Option<&'a [ParameterBlockSpec]>,
@@ -229,10 +241,7 @@ impl GaussianLocationScaleWiggleFamily {
     }
 }
 
-/// Row-coefficient bundle for the GLS Wiggle joint second directional
-/// derivative, shared by the matrix-free operator and the dense
-/// `_from_designs` assemblies. Holds exactly the quantities both consumers
-/// read downstream of the (identical) coefficient computation.
+/// Row coefficients of the second-order joint ψ terms.
 pub(crate) struct GlsWiggleSecondDirCoeffs {
     pub(crate) objective_uv: Array1<f64>,
     pub(crate) coeff_mm_base: Array1<f64>,
@@ -467,6 +476,24 @@ pub(crate) fn gls_wiggle_second_directional_coeffs(
 }
 
 impl GaussianLocationScaleWiggleFamily {
+    fn hessian_workspace(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
+    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
+        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(WiggleHessianWorkspace::<6, _>::new(
+            self.clone(),
+            block_states,
+            specs,
+            vec![xmu.into_owned(), x_ls.into_owned()],
+            subsample,
+        )?)))
+    }
+
     pub(crate) fn exact_newton_joint_hessian_for_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -475,7 +502,9 @@ impl GaussianLocationScaleWiggleFamily {
         let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
             return Ok(None);
         };
-        self.exact_newton_joint_hessian_from_designs(block_states, &xmu, &x_ls)
+        let rows = self.likelihood_rows(block_states, 0)?;
+        let (_, hessian) = rows.gradient_hessian(&[&xmu, &x_ls])?;
+        Ok(Some(hessian))
     }
 
     pub(crate) fn exact_newton_joint_hessian_directional_derivative_for_specs(
@@ -487,12 +516,9 @@ impl GaussianLocationScaleWiggleFamily {
         let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
             return Ok(None);
         };
-        self.exact_newton_joint_hessian_directional_derivative_from_designs(
-            block_states,
-            &xmu,
-            &x_ls,
-            d_beta_flat,
-        )
+        self.likelihood_rows(block_states, 1)?
+            .hessian_along(&[&xmu, &x_ls], d_beta_flat)
+            .map(Some)
     }
 
     pub(crate) fn exact_newton_joint_hessian_second_directional_derivative_for_specs(
@@ -505,677 +531,9 @@ impl GaussianLocationScaleWiggleFamily {
         let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
             return Ok(None);
         };
-        self.exact_newton_joint_hessiansecond_directional_derivative_from_designs(
-            block_states,
-            &xmu,
-            &x_ls,
-            d_beta_u_flat,
-            d_beta_v_flat,
-        )
-    }
-
-    /// Compute the rowwise Hessian pieces shared by the dense path and the
-    /// matrix-free workspace operator. The same coefficients reconstruct the
-    /// dense p×p matrix or apply `Hv` directly without ever forming it.
-    pub(crate) fn wiggle_hessian_row_pieces(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GaussianLocationScaleWiggleHessianRowPieces, String> {
-        validate_block_count::<GamlssError>(
-            "GaussianLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        let q0 = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if q0.len() != n || eta_ls.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "GaussianLocationScaleWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let q = q0 + etaw;
-        let geom = self.wiggle_geometry(q0.view(), betaw.view())?;
-        if geom.basis.ncols() != betaw.len() {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "GaussianLocationScaleWiggleFamily wiggle basis/beta mismatch: basis has {} columns but beta has {} entries",
-                geom.basis.ncols(),
-                betaw.len()
-            ) }.into());
-        }
-        let rows = self.get_or_compute_row_scalars(&q, eta_ls)?;
-        let generated = gaussian_row_channels(&rows);
-        let coeff_mm = &generated.hessian_mm * &geom.dq_dq0.mapv(|value| value * value)
-            + &generated.gradient_mu * &geom.d2q_dq02;
-        let coeff_ml = &generated.hessian_ml * &geom.dq_dq0;
-        let coeff_ll = generated.hessian_ll;
-        let coeff_mw_b = &generated.hessian_mm * &geom.dq_dq0;
-        let coeff_mw_d = generated.gradient_mu;
-        let coeff_lw_b = generated.hessian_ml;
-        let coeff_ww = generated.hessian_mm;
-        Ok(GaussianLocationScaleWiggleHessianRowPieces {
-            coeff_mm,
-            coeff_ml,
-            coeff_ll,
-            coeff_mw_b,
-            coeff_mw_d,
-            coeff_lw_b,
-            coeff_ww,
-            grad_ls_row: generated.gradient_ls,
-            dq_dq0: geom.dq_dq0,
-            basis: geom.basis,
-            basis_d1: geom.basis_d1,
-        })
-    }
-
-    pub(crate) fn exact_newton_joint_hessian_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let pieces = self.wiggle_hessian_row_pieces(block_states)?;
-        Ok(Some(pieces.assemble_dense(xmu, x_ls)?))
-    }
-
-    /// The exact joint log-likelihood value and gradient, from the same row
-    /// pieces as [`Self::exact_newton_joint_hessian_from_designs`].
-    ///
-    /// Without this the caller falls through to the legacy assembly in
-    /// `exact_newton_joint_gradient_from_eval`, which builds `∇ log L` out of
-    /// the per-block IRLS working responses this family reports. Those are
-    /// Gauss–Seidel responses — `z_mu = response − etaw` and
-    /// `z_wiggle = response − eta_mu` each absorb the OTHER location-channel
-    /// block's η as an offset, which is correct for a blockwise solve and is
-    /// not the gradient of the joint likelihood. A per-block directional
-    /// audit of that legacy gradient measured ratios of realized `Δℓ` to
-    /// predicted `grad·δ` of `+0.2585` on μ and `−6.5539` on the wiggle block
-    /// (wrong SIGN) while the independently-channelled scale block was
-    /// `+1.000000` — so the two blocks that are two halves of one linear
-    /// predictor were the two that disagreed (#2621).
-    pub(crate) fn exact_newton_joint_gradient_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<ExactNewtonJointGradientEvaluation, String> {
-        let pieces = self.wiggle_hessian_row_pieces(block_states)?;
-        let gradient = pieces.assemble_loglik_gradient(xmu, x_ls)?;
-        let log_likelihood = self.log_likelihood_only(block_states)?;
-        Ok(ExactNewtonJointGradientEvaluation {
-            log_likelihood,
-            gradient,
-        })
-    }
-
-    pub(crate) fn exact_newton_joint_gradient_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: Option<&[ParameterBlockSpec]>,
-    ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_gradient_from_designs(block_states, &xmu, &x_ls)
+        self.likelihood_rows(block_states, 2)?
+            .hessian_along_both(&[&xmu, &x_ls], d_beta_u_flat, d_beta_v_flat)
             .map(Some)
-    }
-
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>(
-            "GaussianLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        let pmu = xmu.ncols();
-        let p_ls = x_ls.ncols();
-        let q0 = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        let layout = GamlssBetaLayout::withwiggle(pmu, p_ls, betaw.len());
-        let (umu, u_ls, uw) = layout.split_three(
-            d_beta_flat,
-            "GaussianLocationScaleWiggleFamily exact joint directional Hessian",
-        )?;
-        if q0.len() != n || eta_ls.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "GaussianLocationScaleWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let q = q0 + etaw;
-        let geom = self.wiggle_geometry(q0.view(), betaw.view())?;
-        let rows = self.get_or_compute_row_scalars(&q, eta_ls)?;
-        let xi = fast_av(xmu, &umu);
-        let zeta = fast_av(x_ls, &u_ls);
-        let phi = fast_av(&geom.basis, &uw);
-        let mut q_u = &geom.dq_dq0 * &xi;
-        q_u += &phi;
-        let mut s1_u = &geom.d2q_dq02 * &xi;
-        s1_u += &fast_av(&geom.basis_d1, &uw);
-        let mut g2_u = &geom.d3q_dq03 * &xi;
-        g2_u += &fast_av(&geom.basis_d2, &uw);
-        let basis_u = scale_matrix_rows(&geom.basis_d1, &xi)?;
-        let basis1_u = scale_matrix_rows(&geom.basis_d2, &xi)?;
-        let GlsWiggleFirstDirCoeffs {
-            coeff_mm_u,
-            coeff_ml_u,
-            coeff_ll_u,
-            mean_wiggle_u,
-            gradient_mu_u,
-            scale_wiggle_u,
-            mean_wiggle_base,
-            gradient_mu_base,
-            scale_wiggle_base,
-            hessian_mm_base,
-            hessian_mm_u,
-            ..
-        } = gls_wiggle_first_directional_coeffs(&rows, &geom, &q_u, &zeta, &s1_u, &g2_u);
-
-        let h_mm = xt_diag_x_dense(xmu, &coeff_mm_u)?;
-        let h_ml = xt_diag_y_dense(xmu, &coeff_ml_u, x_ls)?;
-        let h_ll = xt_diag_x_dense(x_ls, &coeff_ll_u)?;
-        let h_mw = xt_diag_y_dense(xmu, &mean_wiggle_u, &geom.basis)?
-            + &xt_diag_y_dense(xmu, &mean_wiggle_base, &basis_u)?
-            + &xt_diag_y_dense(xmu, &gradient_mu_u, &geom.basis_d1)?
-            + &xt_diag_y_dense(xmu, &gradient_mu_base, &basis1_u)?;
-        let h_lw = xt_diag_y_dense(x_ls, &scale_wiggle_u, &geom.basis)?
-            + &xt_diag_y_dense(x_ls, &scale_wiggle_base, &basis_u)?;
-        let a_ww = xt_diag_y_dense(&basis_u, &hessian_mm_base, &geom.basis)?;
-        let h_ww = &a_ww + &a_ww.t() + &xt_diag_x_dense(&geom.basis, &hessian_mm_u)?;
-        Ok(Some(gaussian_pack_wiggle_joint_symmetrichessian(
-            &h_mm, &h_ml, &h_mw, &h_ll, &h_lw, &h_ww,
-        )))
-    }
-
-    /// Build a matrix-free `RowCoeffOperator` for the GLS Wiggle joint
-    /// directional derivative `D_β H_L[u]`. Output dimension is
-    /// `pmu + p_ls + pw`. Channels (in order): X_mu, X_ls, B, B', B''.
-    /// The operator geometry at `block_states`: the wiggle geometry and row scalars at those
-    /// states and every design as a shared channel, with identities minted here. A workspace
-    /// builds it once and hands it to every directional operator it builds (#2940).
-    pub(crate) fn gls_wiggle_operator_geometry(
-        &self,
-        block_states: &[ParameterBlockState],
-        xmu_arc: Arc<Array2<f64>>,
-        x_ls_arc: Arc<Array2<f64>>,
-    ) -> Result<GlsWiggleOperatorGeometry, String> {
-        validate_block_count::<GamlssError>(
-            "GaussianLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        let q0_eta = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if q0_eta.len() != n || eta_ls.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "GaussianLocationScaleWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let q = q0_eta + etaw;
-        let geometry = self.wiggle_geometry(q0_eta.view(), betaw.view())?;
-        if geometry.basis.ncols() != betaw.len() {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "GaussianLocationScaleWiggleFamily wiggle basis/beta mismatch: basis has {} columns but beta has {} entries",
-                geometry.basis.ncols(),
-                betaw.len()
-            ) }.into());
-        }
-        let rows = self.get_or_compute_row_scalars(&q, eta_ls)?;
-        Ok(GlsWiggleOperatorGeometry {
-            rows,
-            xmu: SharedDesign::from_arc(xmu_arc),
-            x_ls: SharedDesign::from_arc(x_ls_arc),
-            basis: SharedDesign::new(geometry.basis.clone()),
-            basis_d1: SharedDesign::new(geometry.basis_d1.clone()),
-            basis_d2: SharedDesign::new(geometry.basis_d2.clone()),
-            basis_d3: SharedDesign::new(geometry.basis_d3.clone()),
-            geometry,
-        })
-    }
-
-    /// The first directional Hessian operator along `d_beta_flat`, at the states
-    /// `operator_geometry` was built from, on the row measure `row_factor`
-    /// (the outer-subsample Horvitz–Thompson factor, or `None` for all rows).
-    pub(crate) fn gls_wiggle_directional_operator(
-        &self,
-        operator_geometry: &GlsWiggleOperatorGeometry,
-        d_beta_flat: &Array1<f64>,
-        row_factor: Option<&Array1<f64>>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        let GlsWiggleOperatorGeometry {
-            geometry: geom,
-            rows,
-            xmu,
-            x_ls,
-            basis,
-            basis_d1,
-            basis_d2,
-            ..
-        } = operator_geometry;
-        let pmu = xmu.matrix().ncols();
-        let p_ls = x_ls.matrix().ncols();
-        let n = self.y.len();
-        let layout = GamlssBetaLayout::withwiggle(pmu, p_ls, basis.matrix().ncols());
-        let (umu, u_ls, uw) =
-            layout.split_three(d_beta_flat, "GLS Wiggle joint dH operator d_beta")?;
-        let xi = fast_av(xmu.matrix().as_ref(), &umu);
-        let zeta = fast_av(x_ls.matrix().as_ref(), &u_ls);
-        let phi = fast_av(&geom.basis, &uw);
-        let mut q_u = &geom.dq_dq0 * &xi;
-        q_u += &phi;
-        let mut s1_u = &geom.d2q_dq02 * &xi;
-        s1_u += &fast_av(&geom.basis_d1, &uw);
-        let mut g2_u = &geom.d3q_dq03 * &xi;
-        g2_u += &fast_av(&geom.basis_d2, &uw);
-        let GlsWiggleFirstDirCoeffs {
-            coeff_mm_u,
-            coeff_ml_u,
-            coeff_ll_u,
-            mean_wiggle_u,
-            gradient_mu_u,
-            scale_wiggle_u,
-            mean_wiggle_base,
-            gradient_mu_base,
-            scale_wiggle_base,
-            hessian_mm_base,
-            hessian_mm_u,
-            ..
-        } = gls_wiggle_first_directional_coeffs(&rows, &geom, &q_u, &zeta, &s1_u, &g2_u);
-
-        // Pair-coefficient bundles. For (0=X_mu, 3=B'): combine
-        // `xt_diag_y_dense(xmu, &(w·dq_dq0), &basis_u=diag(xi)·B')`
-        // (giving coeff `w·dq_dq0·xi`) with `xt_diag_y_dense(xmu, &c_u, &B')`
-        // (coeff `c_u`).
-        let coeff_m_b1 = &(&mean_wiggle_base * &xi) + &gradient_mu_u;
-        // (0=X_mu, 4=B''): from `xt_diag_y_dense(xmu, &(-m), &basis1_u=diag(xi)·B'')`.
-        let coeff_m_b2 = &gradient_mu_base * &xi;
-        // (1=X_ls, 3=B'): observed ls↔wiggle basis drift — coeff_lw_b·δB with
-        // δB = diag(xi)·B', giving coeff 2κm·xi.
-        let coeff_ls_b1 = &scale_wiggle_base * &xi;
-        // (2=B, 3=B'): a_ww + a_ww^T where a_ww = (diag(xi)·B')^T diag(w) B
-        // = B'^T diag(w·xi) B. The symmetric pair contribution in
-        // `RowCoeffOperator` reproduces a_ww + a_ww^T with c = w·xi.
-        let coeff_b_b1 = &hessian_mm_base * &xi;
-
-        let pw = basis.matrix().ncols();
-
-        Ok(Some(Arc::new(RowCoeffOperator::from_directions(
-            vec![pmu, p_ls, pw],
-            vec![
-                (0, xmu.clone()),
-                (1, x_ls.clone()),
-                (2, basis.clone()),
-                (2, basis_d1.clone()),
-                (2, basis_d2.clone()),
-            ],
-            vec![
-                // (X_mu, X_mu) ← `xt_diag_x_dense(xmu, &coeff_mm_u)`
-                (0, 0, coeff_mm_u),
-                // (X_mu, X_ls) ← `xt_diag_y_dense(xmu, &coeff_ml_u, x_ls)`
-                (0, 1, coeff_ml_u),
-                // (X_ls, X_ls) ← `xt_diag_x_dense(x_ls, &coeff_ll_u)`
-                (1, 1, coeff_ll_u),
-                // (X_mu, B) ← `xt_diag_y_dense(xmu, &a_u, &geom.basis)`
-                (0, 2, mean_wiggle_u),
-                // (X_mu, B') ← `xt_diag_y_dense(xmu, w·dq_dq0, basis_u=diag(ξ)·B') + xt_diag_y_dense(xmu, c_u, B')`
-                (0, 3, coeff_m_b1),
-                // (X_mu, B'') ← `xt_diag_y_dense(xmu, -m, basis1_u=diag(ξ)·B'')`
-                (0, 4, coeff_m_b2),
-                // (X_ls, B) ← `xt_diag_y_dense(x_ls, &l_u, &geom.basis)`
-                (1, 2, scale_wiggle_u),
-                // (X_ls, B') ← observed ls↔wiggle basis drift 2κm·xi (coeff_lw_b·δB)
-                (1, 3, coeff_ls_b1),
-                // (B, B) ← `xt_diag_x_dense(&geom.basis, &dw_u)`
-                (2, 2, hessian_mm_u),
-                // (B, B') ← a_ww + a_ww^T = B^T diag(w·ξ) B' + B'^T diag(w·ξ) B
-                (2, 3, coeff_b_b1),
-            ],
-            n,
-        )
-        .with_row_factor(row_factor))))
-    }
-
-    /// Build a matrix-free `RowCoeffOperator` for the GLS Wiggle joint
-    /// second directional derivative `D²_β H_L[u, v]`. Channels: X_mu,
-    /// X_ls, B, B', B'', B'''. Pair list mirrors the 8-term `xt_diag_*`
-    /// assembly in `_from_designs`, with row-coefficient bundles that
-    /// absorb the `ξ_u, ξ_v, ξ_u·ξ_v` row factors arising from
-    /// `basis_u = diag(ξ_u)·B'`, `basis_uv = diag(ξ_u·ξ_v)·B''`, etc.
-    /// `row_factor` puts it on the outer-subsample row measure, as for
-    /// [`Self::gls_wiggle_directional_operator`].
-    pub(crate) fn gls_wiggle_second_directional_operator(
-        &self,
-        operator_geometry: &GlsWiggleOperatorGeometry,
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-        row_factor: Option<&Array1<f64>>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        let GlsWiggleOperatorGeometry {
-            geometry: geom,
-            rows,
-            xmu,
-            x_ls,
-            basis,
-            basis_d1,
-            basis_d2,
-            basis_d3,
-        } = operator_geometry;
-        let pmu = xmu.matrix().ncols();
-        let p_ls = x_ls.matrix().ncols();
-        let n = self.y.len();
-        let layout = GamlssBetaLayout::withwiggle(pmu, p_ls, basis.matrix().ncols());
-        let (umu, u_ls, uw) = layout.split_three(d_beta_u, "GLS Wiggle d2H operator (u)")?;
-        let (vmu, v_ls, vw) = layout.split_three(d_beta_v, "GLS Wiggle d2H operator (v)")?;
-
-        let xi_u = fast_av(xmu.matrix().as_ref(), &umu);
-        let xi_v = fast_av(xmu.matrix().as_ref(), &vmu);
-        let zeta_u = fast_av(x_ls.matrix().as_ref(), &u_ls);
-        let zeta_v = fast_av(x_ls.matrix().as_ref(), &v_ls);
-        let phi_u = fast_av(&geom.basis, &uw);
-        let phi_v = fast_av(&geom.basis, &vw);
-        let b1u = fast_av(&geom.basis_d1, &uw);
-        let b1v = fast_av(&geom.basis_d1, &vw);
-        let b2u = fast_av(&geom.basis_d2, &uw);
-        let b2v = fast_av(&geom.basis_d2, &vw);
-        let b3u = fast_av(&geom.basis_d3, &uw);
-        let b3v = fast_av(&geom.basis_d3, &vw);
-
-        let mut q_u = &geom.dq_dq0 * &xi_u;
-        q_u += &phi_u;
-        let mut q_v = &geom.dq_dq0 * &xi_v;
-        q_v += &phi_v;
-        let mut s1_u = &geom.d2q_dq02 * &xi_u;
-        s1_u += &b1u;
-        let mut s1_v = &geom.d2q_dq02 * &xi_v;
-        s1_v += &b1v;
-        let mut g2_u = &geom.d3q_dq03 * &xi_u;
-        g2_u += &b2u;
-        let mut g2_v = &geom.d3q_dq03 * &xi_v;
-        g2_v += &b2v;
-        let q_uv = &(&geom.d2q_dq02 * &(&xi_u * &xi_v)) + &(&b1u * &xi_v) + &(&b1v * &xi_u);
-        let s1_uv = &(&geom.d3q_dq03 * &(&xi_u * &xi_v)) + &(&b2u * &xi_v) + &(&b2v * &xi_u);
-        let g2_uv = &(&geom.d4q_dq04 * &(&xi_u * &xi_v)) + &(&b3u * &xi_v) + &(&b3v * &xi_u);
-        let zeta_uv = Array1::zeros(zeta_u.len());
-
-        let GlsWiggleSecondDirCoeffs {
-            coeff_mm_uv,
-            coeff_ml_uv,
-            coeff_ll_uv,
-            a_u,
-            a_v,
-            a_uv,
-            c_u,
-            c_v,
-            c_uv,
-            l_u,
-            l_v,
-            l_uv,
-            hessian_mm_base,
-            gradient_mu_base,
-            hessian_ml_base,
-            hessian_mm_u,
-            hessian_mm_v,
-            hessian_mm_uv,
-            ..
-        } = gls_wiggle_second_directional_coeffs(
-            &rows,
-            &geom,
-            &GlsWiggleDirPieces {
-                zeta_u: &zeta_u,
-                zeta_v: &zeta_v,
-                zeta_uv: &zeta_uv,
-                q_u: &q_u,
-                q_v: &q_v,
-                q_uv: &q_uv,
-                s1_u: &s1_u,
-                s1_v: &s1_v,
-                s1_uv: &s1_uv,
-                g2_u: &g2_u,
-                g2_v: &g2_v,
-                g2_uv: &g2_uv,
-            },
-        );
-
-        // Pair-coefficient bundles. Cross-block (mu, B'/B'') absorb basis_u/v/uv row scaling.
-        let xi_u_xi_v = &xi_u * &xi_v;
-        let coeff_m_b1 = &(&a_u * &xi_v) + &(&a_v * &xi_u) + &c_uv;
-        let coeff_m_b2 =
-            &(&hessian_mm_base * &geom.dq_dq0 * &xi_u_xi_v) + &(&c_u * &xi_v) + &(&c_v * &xi_u);
-        let coeff_m_b3 = &gradient_mu_base * &xi_u_xi_v;
-        // OBSERVED ls↔wiggle cross 2κm (#1561). B' channel = single-drift cross
-        // l_u·ξ_v + l_v·ξ_u (basis_{u,v} = diag(ξ)·B'); B'' channel = value coeff
-        // 2κm on the second basis drift basis_uv = diag(ξ_uξ_v)·B''.
-        let coeff_ls_b1 = &(&l_u * &xi_v) + &(&l_v * &xi_u);
-        let coeff_ls_b2 = &hessian_ml_base * &xi_u_xi_v;
-        // Wiggle-wiggle from a_ab + a_ab^T + a_ij + a_ij^T + a_iwj + a_iwj^T + a_jwi + a_jwi^T:
-        //   a_ab = B''^T diag(w·ξ_uξ_v) B    → pair (B, B'', w·ξ_uξ_v)
-        //   a_ij = B'^T diag(w·ξ_uξ_v) B'   → pair (B', B', 2·w·ξ_uξ_v)  (a_ij + a_ij^T)
-        //   a_iwj+a_jwi = B'^T diag(dw_v·ξ_u + dw_u·ξ_v) B → pair (B, B', sum)
-        let coeff_b_b1 = &(&hessian_mm_u * &xi_v) + &(&hessian_mm_v * &xi_u);
-        let coeff_b_b2 = &hessian_mm_base * &xi_u_xi_v;
-        let coeff_b1_b1 = 2.0 * &(&hessian_mm_base * &xi_u_xi_v);
-
-        let pw = basis.matrix().ncols();
-
-        Ok(Some(Arc::new(RowCoeffOperator::from_directions(
-            vec![pmu, p_ls, pw],
-            vec![
-                (0, xmu.clone()),
-                (1, x_ls.clone()),
-                (2, basis.clone()),
-                (2, basis_d1.clone()),
-                (2, basis_d2.clone()),
-                (2, basis_d3.clone()),
-            ],
-            vec![
-                // (X_mu, X_mu) ← `xt_diag_x_dense(xmu, &coeff_mm_uv)`
-                (0, 0, coeff_mm_uv),
-                // (X_mu, X_ls) ← `xt_diag_y_dense(xmu, &coeff_ml_uv, x_ls)`
-                (0, 1, coeff_ml_uv),
-                // (X_ls, X_ls) ← `xt_diag_x_dense(x_ls, &coeff_ll_uv)`
-                (1, 1, coeff_ll_uv),
-                // (X_mu, B) ← `xt_diag_y_dense(xmu, &a_uv, &geom.basis)`
-                (0, 2, a_uv),
-                // (X_mu, B') ← combined `a_u·ξ_v + a_v·ξ_u + c_uv` from
-                // `xt_diag_y_dense(xmu, a_u, basis_v) + xt_diag_y_dense(xmu,
-                // a_v, basis_u) + xt_diag_y_dense(xmu, c_uv, B')`
-                (0, 3, coeff_m_b1),
-                // (X_mu, B'') ← `xt_diag_y_dense(xmu, w·dq_dq0, basis_uv) +
-                // xt_diag_y_dense(xmu, c_u, basis1_v) + xt_diag_y_dense(xmu,
-                // c_v, basis1_u)` (basis_uv = diag(ξ_uξ_v)·B'';
-                // basis1_{u,v} = diag(ξ_{u,v})·B'')
-                (0, 4, coeff_m_b2),
-                // (X_mu, B''') ← `xt_diag_y_dense(xmu, -m, basis1_uv)`
-                // with basis1_uv = diag(ξ_uξ_v)·B'''
-                (0, 5, coeff_m_b3),
-                // (X_ls, B) ← `xt_diag_y_dense(x_ls, &l_uv, &geom.basis)`
-                (1, 2, l_uv),
-                // (X_ls, B') ← combined from `xt_diag_y_dense(x_ls, l_u,
-                // basis_v) + xt_diag_y_dense(x_ls, l_v, basis_u)` =
-                // `l_u·ξ_v + l_v·ξ_u`
-                (1, 3, coeff_ls_b1),
-                // (X_ls, B'') ← observed ls↔wiggle basis 2nd drift 2κm·ξ_uξ_v
-                (1, 4, coeff_ls_b2),
-                // (B, B) ← `xt_diag_x_dense(&geom.basis, &dw_uv)`
-                (2, 2, hessian_mm_uv),
-                // (B, B') ← combined `a_iwj + a_iwj^T + a_jwi + a_jwi^T` =
-                // B^T diag(dw_u·ξ_v + dw_v·ξ_u) B' + B'^T diag(...) B
-                (2, 3, coeff_b_b1),
-                // (B, B'') ← `a_ab + a_ab^T` with a_ab = B''^T diag(w·ξ_uξ_v) B
-                (2, 4, coeff_b_b2),
-                // (B', B') ← `a_ij + a_ij^T = 2·B'^T diag(w·ξ_uξ_v) B'`;
-                // diagonal pair coeff doubles to absorb the factor of 2
-                (3, 3, coeff_b1_b1),
-            ],
-            n,
-        )
-        .with_row_factor(row_factor))))
-    }
-
-    pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>(
-            "GaussianLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        let pmu = xmu.ncols();
-        let p_ls = x_ls.ncols();
-        let q0 = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        let layout = GamlssBetaLayout::withwiggle(pmu, p_ls, betaw.len());
-        let (umu, u_ls, uw) = layout.split_three(
-            d_beta_u_flat,
-            "GaussianLocationScaleWiggleFamily exact joint second directional Hessian (u)",
-        )?;
-        let (vmu, v_ls, vw) = layout.split_three(
-            d_beta_v_flat,
-            "GaussianLocationScaleWiggleFamily exact joint second directional Hessian (v)",
-        )?;
-        if q0.len() != n || eta_ls.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "GaussianLocationScaleWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let q = q0 + etaw;
-        let geom = self.wiggle_geometry(q0.view(), betaw.view())?;
-        let rows = self.get_or_compute_row_scalars(&q, eta_ls)?;
-
-        let xi_u = fast_av(xmu, &umu);
-        let xi_v = fast_av(xmu, &vmu);
-        let zeta_u = fast_av(x_ls, &u_ls);
-        let zeta_v = fast_av(x_ls, &v_ls);
-        let phi_u = fast_av(&geom.basis, &uw);
-        let phi_v = fast_av(&geom.basis, &vw);
-        let b1u = fast_av(&geom.basis_d1, &uw);
-        let b1v = fast_av(&geom.basis_d1, &vw);
-        let b2u = fast_av(&geom.basis_d2, &uw);
-        let b2v = fast_av(&geom.basis_d2, &vw);
-        let b3u = fast_av(&geom.basis_d3, &uw);
-        let b3v = fast_av(&geom.basis_d3, &vw);
-
-        let mut q_u = &geom.dq_dq0 * &xi_u;
-        q_u += &phi_u;
-        let mut q_v = &geom.dq_dq0 * &xi_v;
-        q_v += &phi_v;
-        let mut s1_u = &geom.d2q_dq02 * &xi_u;
-        s1_u += &b1u;
-        let mut s1_v = &geom.d2q_dq02 * &xi_v;
-        s1_v += &b1v;
-        let mut g2_u = &geom.d3q_dq03 * &xi_u;
-        g2_u += &b2u;
-        let mut g2_v = &geom.d3q_dq03 * &xi_v;
-        g2_v += &b2v;
-        let q_uv = &(&geom.d2q_dq02 * &(&xi_u * &xi_v)) + &(&b1u * &xi_v) + &(&b1v * &xi_u);
-        let s1_uv = &(&geom.d3q_dq03 * &(&xi_u * &xi_v)) + &(&b2u * &xi_v) + &(&b2v * &xi_u);
-        let g2_uv = &(&geom.d4q_dq04 * &(&xi_u * &xi_v)) + &(&b3u * &xi_v) + &(&b3v * &xi_u);
-        let zeta_uv = Array1::zeros(zeta_u.len());
-
-        let basis_u = scale_matrix_rows(&geom.basis_d1, &xi_u)?;
-        let basis_v = scale_matrix_rows(&geom.basis_d1, &xi_v)?;
-        let basis_uv = scale_matrix_rows(&geom.basis_d2, &(&xi_u * &xi_v))?;
-        let basis1_u = scale_matrix_rows(&geom.basis_d2, &xi_u)?;
-        let basis1_v = scale_matrix_rows(&geom.basis_d2, &xi_v)?;
-        let basis1_uv = scale_matrix_rows(&geom.basis_d3, &(&xi_u * &xi_v))?;
-
-        // Shared κ-aware second-directional row coefficients (κ' = κ(1−κ),
-        // κ'' = κ(1−κ)(1−2κ), κ''' = κ''(1−2κ) − 2(κ')²): identical to the
-        // matrix-free operator path, factored into one helper.
-        let GlsWiggleSecondDirCoeffs {
-            coeff_mm_uv,
-            coeff_ml_uv,
-            coeff_ll_uv,
-            a_u,
-            a_v,
-            a_uv,
-            c_u,
-            c_v,
-            c_uv,
-            l_u,
-            l_v,
-            l_uv,
-            hessian_mm_base,
-            gradient_mu_base,
-            hessian_ml_base,
-            hessian_mm_u,
-            hessian_mm_v,
-            hessian_mm_uv,
-            ..
-        } = gls_wiggle_second_directional_coeffs(
-            &rows,
-            &geom,
-            &GlsWiggleDirPieces {
-                zeta_u: &zeta_u,
-                zeta_v: &zeta_v,
-                zeta_uv: &zeta_uv,
-                q_u: &q_u,
-                q_v: &q_v,
-                q_uv: &q_uv,
-                s1_u: &s1_u,
-                s1_v: &s1_v,
-                s1_uv: &s1_uv,
-                g2_u: &g2_u,
-                g2_v: &g2_v,
-                g2_uv: &g2_uv,
-            },
-        );
-
-        let h_mm = xt_diag_x_dense(xmu, &coeff_mm_uv)?;
-        let h_ml = xt_diag_y_dense(xmu, &coeff_ml_uv, x_ls)?;
-        let h_ll = xt_diag_x_dense(x_ls, &coeff_ll_uv)?;
-        let h_mw = xt_diag_y_dense(xmu, &a_uv, &geom.basis)?
-            + &xt_diag_y_dense(xmu, &a_u, &basis_v)?
-            + &xt_diag_y_dense(xmu, &a_v, &basis_u)?
-            + &xt_diag_y_dense(xmu, &(&hessian_mm_base * &geom.dq_dq0), &basis_uv)?
-            + &xt_diag_y_dense(xmu, &c_uv, &geom.basis_d1)?
-            + &xt_diag_y_dense(xmu, &c_u, &basis1_v)?
-            + &xt_diag_y_dense(xmu, &c_v, &basis1_u)?
-            + &xt_diag_y_dense(xmu, &gradient_mu_base, &basis1_uv)?;
-        let h_lw = xt_diag_y_dense(x_ls, &l_uv, &geom.basis)?
-            + &xt_diag_y_dense(x_ls, &l_u, &basis_v)?
-            + &xt_diag_y_dense(x_ls, &l_v, &basis_u)?
-            + &xt_diag_y_dense(x_ls, &hessian_ml_base, &basis_uv)?;
-        let a_ab = xt_diag_y_dense(&basis_uv, &hessian_mm_base, &geom.basis)?;
-        let a_ij = xt_diag_y_dense(&basis_u, &hessian_mm_base, &basis_v)?;
-        let a_iwj = xt_diag_y_dense(&basis_u, &hessian_mm_v, &geom.basis)?;
-        let a_jwi = xt_diag_y_dense(&basis_v, &hessian_mm_u, &geom.basis)?;
-        let h_ww = &a_ab
-            + &a_ab.t()
-            + &a_ij
-            + a_ij.t()
-            + &a_iwj
-            + a_iwj.t()
-            + &a_jwi
-            + a_jwi.t()
-            + &xt_diag_x_dense(&geom.basis, &hessian_mm_uv)?;
-        Ok(Some(gaussian_pack_wiggle_joint_symmetrichessian(
-            &h_mm, &h_ml, &h_mw, &h_ll, &h_lw, &h_ww,
-        )))
     }
 
     pub(crate) fn exact_newton_joint_psi_terms_from_designs(
@@ -2196,12 +1554,10 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         }
         let mut d_beta_flat = Array1::<f64>::zeros(total);
         d_beta_flat.slice_mut(s![start..end]).assign(d_beta);
-        let (xmu, x_ls) = self.dense_block_designs()?;
         let d_joint = self
-            .exact_newton_joint_hessian_directional_derivative_from_designs(
+            .exact_newton_joint_hessian_directional_derivative_for_specs(
                 block_states,
-                &xmu,
-                &x_ls,
+                None,
                 &d_beta_flat,
             )?
             .ok_or_else(|| "missing Gaussian wiggle exact joint directional Hessian".to_string())?;
@@ -2245,16 +1601,24 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         )
     }
 
-    /// #2621: serve the joint score from the family's own row kernel rather
-    /// than letting the caller hand-assemble it out of this family's
-    /// Gauss–Seidel working responses. See
-    /// `Self::exact_newton_joint_gradient_from_designs`.
+    /// The joint gradient off the rows of the Hessian. The working sets below
+    /// carry Gauss–Seidel responses, `z_mu = response − etaw` and
+    /// `z_wiggle = response − eta_mu`: each absorbs the other block of the same
+    /// linear predictor as an offset, so they are right for a blockwise solve
+    /// and do not add up to the gradient of the joint likelihood (#2621).
     fn exact_newton_joint_gradient_evaluation(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        self.exact_newton_joint_gradient_for_specs(block_states, Some(specs))
+        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
+            return Ok(None);
+        };
+        let loss_gradient = self.likelihood_rows(block_states, 0)?.gradient(&[&xmu, &x_ls])?;
+        Ok(Some(ExactNewtonJointGradientEvaluation {
+            log_likelihood: self.log_likelihood_only(block_states)?,
+            gradient: -loss_gradient,
+        }))
     }
 
     fn exact_newton_joint_hessian_with_specs(
@@ -2407,357 +1771,32 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        let workspace = GaussianLocationScaleWiggleHessianWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            xmu.into_owned(),
-            x_ls.into_owned(),
-        )?;
-        Ok(Some(Arc::new(workspace)))
+        self.hessian_workspace(block_states, specs, None)
     }
 
-    /// Outer-aware joint-Hessian workspace with optional row subsample.
-    ///
-    /// When `options.outer_score_subsample` is `None`, this is byte-identical
-    /// to `exact_newton_joint_hessian_workspace`. When `Some`, the precomputed
-    /// per-row coefficient arrays in `pieces` (`coeff_mm`, `coeff_ml`,
-    /// `coeff_ll`, `coeff_mw_b`, `coeff_mw_d`, `coeff_lw_b`, `coeff_ww`) —
-    /// which every downstream assembly (`hessian_dense`, `hessian_matvec`,
-    /// `hessian_diagonal`) consumes row-linearly via `Xᵀ diag(W) Y` — are
-    /// replaced by a Horvitz–Thompson mask: each sampled row's coefficient
-    /// is multiplied by `WeightedOuterRow.weight` (the inverse-inclusion
-    /// factor 1/π_i; uniform or stratified sampling both supported), and
-    /// non-sampled rows are zeroed. The `basis`/`basis_d1` matrices are
-    /// row-weight-independent and remain unchanged. Note that the Gaussian
-    /// wiggle has one fewer cross-coefficient than the binomial wiggle
-    /// (no `coeff_lw_d`) because the wiggle enters the Gaussian likelihood
-    /// only through `q = η_μ + η_w` (no σ-chain). The resulting joint Hessian
-    /// is an unbiased estimator of the full-data joint Hessian. Inner PIRLS
-    /// never installs the option, so the inner solve continues to consume
-    /// the exact full-data Hessian.
+    /// The workspace over the outer row subsample, when `options` carries one.
+    /// Every row's weights are multiplied by its inverse inclusion probability,
+    /// so the joint Hessian is an unbiased estimate of the full-data one. The
+    /// inner solve never installs a subsample.
     fn exact_newton_joint_hessian_workspace_with_options(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        let mut workspace = GaussianLocationScaleWiggleHessianWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            xmu.into_owned(),
-            x_ls.into_owned(),
-        )?;
-        if let Some(subsample) = options.outer_score_subsample.as_ref() {
-            workspace.apply_outer_subsample(subsample.rows.as_ref());
-        }
-        Ok(Some(Arc::new(workspace)))
+        let subsample = options.outer_score_subsample.as_ref();
+        self.hessian_workspace(block_states, specs, subsample.map(|sample| sample.rows.as_slice()))
     }
 
     fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         // Same gating as the workspace impl above: matrix-free fires when
         // `exact_joint_dense_block_designs` is satisfiable, which requires
-        // both location and scale block designs to be present.  The wiggle
-        // block is folded into the operator via the per-row pieces — its
-        // presence is implied by reaching the wiggle family in the first
-        // place — so the predicate matches the non-wiggle case.
+        // both location and scale block designs to be present.
         self.exact_joint_supported()
             && matches!(
                 self.exact_joint_dense_block_designs(Some(specs)),
                 Ok(Some(_))
             )
-    }
-}
-
-/// Matrix-free joint-Hessian operator for the 3-block Gaussian
-/// location-scale wiggle family. See `GaussianLocationScaleWiggleHessianRowPieces`
-/// for the per-row weight structure. The matvec applies
-///
-///   r_μ  = D_mm u_μ + D_ml u_ls + D_mw_b (B v_w) + D_mw_d (B' v_w),
-///   r_ls = D_ml u_μ + D_ll u_ls + D_lw_b (B v_w),
-///   r_b  = D_mw_b u_μ + D_lw_b u_ls + D_ww (B v_w),
-///   r_d  = D_mw_d u_μ,
-///
-/// then forms `out_w = B^T r_b + (B')^T r_d`. The ls-wiggle cross block has
-/// no B' contribution because the wiggle enters the Gaussian likelihood only
-/// through `q = η_μ + η_w` (no σ-chain), so the Gaussian wiggle has one
-/// fewer cross-coefficient than the binomial wiggle.
-pub(crate) struct GaussianLocationScaleWiggleHessianWorkspace {
-    pub(crate) family: GaussianLocationScaleWiggleFamily,
-    pub(crate) block_states: Vec<ParameterBlockState>,
-    pub(crate) xmu: Arc<Array2<f64>>,
-    pub(crate) x_ls: Arc<Array2<f64>>,
-    pub(crate) pieces: GaussianLocationScaleWiggleHessianRowPieces,
-    /// The geometry every directional operator of this workspace shares, built on the first
-    /// request so value-only evaluations never build it (#2940).
-    pub(crate) operator_geometry: std::sync::OnceLock<GlsWiggleOperatorGeometry>,
-    /// Horvitz–Thompson row factor of the outer subsample, when one is
-    /// applied; the β-directional derivative operators are put on the same
-    /// row measure as the masked value Hessian.
-    pub(crate) outer_row_factor: Option<Array1<f64>>,
-}
-
-impl GaussianLocationScaleWiggleHessianWorkspace {
-    pub(crate) fn new(
-        family: GaussianLocationScaleWiggleFamily,
-        block_states: Vec<ParameterBlockState>,
-        xmu: Array2<f64>,
-        x_ls: Array2<f64>,
-    ) -> Result<Self, String> {
-        let pieces = family.wiggle_hessian_row_pieces(&block_states)?;
-        Ok(Self {
-            family,
-            block_states,
-            xmu: Arc::new(xmu),
-            x_ls: Arc::new(x_ls),
-            pieces,
-            operator_geometry: std::sync::OnceLock::new(),
-            outer_row_factor: None,
-        })
-    }
-
-    /// The shared operator geometry at this workspace's frozen states, built on first use. Two
-    /// concurrent first requests may both build one; `get_or_init` keeps the first, so every
-    /// operator reads one set of design identities.
-    fn shared_operator_geometry(&self) -> Result<&GlsWiggleOperatorGeometry, String> {
-        if let Some(geometry) = self.operator_geometry.get() {
-            return Ok(geometry);
-        }
-        let built = self.family.gls_wiggle_operator_geometry(
-            &self.block_states,
-            self.xmu.clone(),
-            self.x_ls.clone(),
-        )?;
-        Ok(self.operator_geometry.get_or_init(|| built))
-    }
-
-    /// Apply a Horvitz–Thompson outer-row subsample mask to the precomputed
-    /// per-row coefficient arrays in place.
-    ///
-    /// Each sampled row's `coeff_*[i]` is multiplied by its
-    /// `WeightedOuterRow.weight` (the HT inverse-inclusion factor 1/π_i —
-    /// uniform or stratified sampling both supported). All non-sampled rows
-    /// are zeroed. Because every downstream assembly (`hessian_dense`,
-    /// `hessian_matvec`, `hessian_diagonal`) is row-linear in these arrays
-    /// via `Xᵀ diag(W) Y`, the resulting joint-Hessian is an unbiased
-    /// estimator of the full-data joint Hessian. The `basis`/`basis_d1`
-    /// matrices are independent of the per-row weights and remain unchanged.
-    /// The Gaussian wiggle has 7 coefficient arrays (no `coeff_lw_d`, unlike
-    /// the binomial wiggle's 8) because the wiggle enters the Gaussian
-    /// likelihood only through `q = η_μ + η_w` (no σ-chain).
-    ///
-    /// The same factor is kept for the β-directional derivatives: the outer
-    /// gradient differentiates this masked `log|H|`, so `D_βH[u]` and
-    /// `D²_βH[u,v]` must sum over the same rows.
-    pub(crate) fn apply_outer_subsample(
-        &mut self,
-        rows: &[crate::outer_subsample::WeightedOuterRow],
-    ) {
-        let factor = outer_subsample_row_factor(rows, self.pieces.coeff_mm.len());
-        self.pieces.coeff_mm *= &factor;
-        self.pieces.coeff_ml *= &factor;
-        self.pieces.coeff_ll *= &factor;
-        self.pieces.coeff_mw_b *= &factor;
-        self.pieces.coeff_mw_d *= &factor;
-        self.pieces.coeff_lw_b *= &factor;
-        self.pieces.coeff_ww *= &factor;
-        self.outer_row_factor = Some(factor);
-    }
-}
-
-impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleWiggleHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
-    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        // Same Hv structure as `hessian_matvec`, but routed through the
-        // already-existing `assemble_dense` row-pieces helper (six GEMMs:
-        // h_mm, h_ml, h_mw_b, h_mw_d, h_lw, h_ww). Avoids `total` canonical-
-        // basis HVPs in `materialize_joint_hessian_source`,
-        // which at large scale (n≈320k, p_total≈82) costs ~568s per κ-iter
-        // versus ~1s for the dense build.
-        let dense = self
-            .pieces
-            .assemble_dense(self.xmu.as_ref(), self.x_ls.as_ref())?;
-        Ok(Some(dense))
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let pmu = self.xmu.ncols();
-        let p_ls = self.x_ls.ncols();
-        let pw = self.pieces.basis.ncols();
-        let total = pmu + p_ls + pw;
-        if v.len() != total {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "GaussianLocationScaleWiggle matvec dimension mismatch: got {}, expected {}",
-                    v.len(),
-                    total
-                ),
-            }
-            .into());
-        }
-        let v_mu = v.slice(s![0..pmu]);
-        let v_ls = v.slice(s![pmu..pmu + p_ls]);
-        let v_w = v.slice(s![pmu + p_ls..total]);
-
-        let u_mu = fast_av(self.xmu.as_ref(), &v_mu);
-        let u_ls = fast_av(self.x_ls.as_ref(), &v_ls);
-        let u_b = fast_av(&self.pieces.basis, &v_w);
-        let u_d = fast_av(&self.pieces.basis_d1, &v_w);
-
-        let r_mu = &self.pieces.coeff_mm * &u_mu
-            + &self.pieces.coeff_ml * &u_ls
-            + &self.pieces.coeff_mw_b * &u_b
-            + &self.pieces.coeff_mw_d * &u_d;
-        let r_ls = &self.pieces.coeff_ml * &u_mu
-            + &self.pieces.coeff_ll * &u_ls
-            + &self.pieces.coeff_lw_b * &u_b;
-        let r_b = &self.pieces.coeff_mw_b * &u_mu
-            + &self.pieces.coeff_lw_b * &u_ls
-            + &self.pieces.coeff_ww * &u_b;
-        let r_d = &self.pieces.coeff_mw_d * &u_mu;
-
-        let out_mu = fast_atv(self.xmu.as_ref(), &r_mu);
-        let out_ls = fast_atv(self.x_ls.as_ref(), &r_ls);
-        let out_w = fast_atv(&self.pieces.basis, &r_b) + &fast_atv(&self.pieces.basis_d1, &r_d);
-
-        let mut out = Array1::<f64>::zeros(total);
-        out.slice_mut(s![0..pmu]).assign(&out_mu);
-        out.slice_mut(s![pmu..pmu + p_ls]).assign(&out_ls);
-        out.slice_mut(s![pmu + p_ls..total]).assign(&out_w);
-        Ok(Some(out))
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        let pmu = self.xmu.ncols();
-        let p_ls = self.x_ls.ncols();
-        let pw = self.pieces.basis.ncols();
-        let total = pmu + p_ls + pw;
-        // Diagonals are independent column-wise reductions: parallelize.
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let diag_mu: Vec<f64> = (0..pmu)
-            .into_par_iter()
-            .map(|j| {
-                let col = self.xmu.column(j);
-                col.iter()
-                    .zip(self.pieces.coeff_mm.iter())
-                    .map(|(&v, &c)| c * v * v)
-                    .sum()
-            })
-            .collect();
-        let diag_ls: Vec<f64> = (0..p_ls)
-            .into_par_iter()
-            .map(|j| {
-                let col = self.x_ls.column(j);
-                col.iter()
-                    .zip(self.pieces.coeff_ll.iter())
-                    .map(|(&v, &c)| c * v * v)
-                    .sum()
-            })
-            .collect();
-        let diag_w: Vec<f64> = (0..pw)
-            .into_par_iter()
-            .map(|j| {
-                let col = self.pieces.basis.column(j);
-                col.iter()
-                    .zip(self.pieces.coeff_ww.iter())
-                    .map(|(&v, &c)| c * v * v)
-                    .sum()
-            })
-            .collect();
-        let mut diag = Array1::<f64>::zeros(total);
-        for (j, v) in diag_mu.into_iter().enumerate() {
-            diag[j] = v;
-        }
-        for (j, v) in diag_ls.into_iter().enumerate() {
-            diag[pmu + j] = v;
-        }
-        for (j, v) in diag_w.into_iter().enumerate() {
-            diag[pmu + p_ls + j] = v;
-        }
-        Ok(Some(diag))
-    }
-
-    fn directional_derivative(
-        &self,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if self.outer_row_factor.is_some() {
-            // The family's dense path sums every row; under a subsample the
-            // masked operator is the derivative of the masked value Hessian.
-            return Ok(self
-                .directional_derivative_operator(d_beta_flat)?
-                .map(|operator| operator.to_dense()));
-        }
-        self.family
-            .exact_newton_joint_hessian_directional_derivative_from_designs(
-                &self.block_states,
-                self.xmu.as_ref(),
-                self.x_ls.as_ref(),
-                d_beta_flat,
-            )
-    }
-
-    fn directional_derivative_operator(
-        &self,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        self.family.gls_wiggle_directional_operator(
-            self.shared_operator_geometry()?,
-            d_beta_flat,
-            self.outer_row_factor.as_ref(),
-        )
-    }
-
-    fn second_directional_derivative(
-        &self,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if self.outer_row_factor.is_some() {
-            return Ok(self
-                .second_directional_derivative_operator(d_beta_u_flat, d_beta_v_flat)?
-                .map(|operator| operator.to_dense()));
-        }
-        self.family
-            .exact_newton_joint_hessiansecond_directional_derivative_from_designs(
-                &self.block_states,
-                self.xmu.as_ref(),
-                self.x_ls.as_ref(),
-                d_beta_u_flat,
-                d_beta_v_flat,
-            )
-    }
-
-    fn second_directional_derivative_operator(
-        &self,
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        self.family.gls_wiggle_second_directional_operator(
-            self.shared_operator_geometry()?,
-            d_beta_u,
-            d_beta_v,
-            self.outer_row_factor.as_ref(),
-        )
     }
 }
 

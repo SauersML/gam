@@ -21,6 +21,17 @@ impl<R: Copy + Sync> WiggleRows<R> {
         move |i| Ok(self.rows[i])
     }
 
+    /// The gradient of the loss.
+    pub(crate) fn gradient<const K: usize>(
+        &self,
+        blocks: &[&Array2<f64>],
+    ) -> Result<Array1<f64>, String>
+    where
+        R: ChannelRow<K>,
+    {
+        channel_rows::gradient::<K, R>(&self.channels(blocks), self.row())
+    }
+
     /// The gradient and Hessian of the loss.
     pub(crate) fn gradient_hessian<const K: usize>(
         &self,

@@ -2912,12 +2912,10 @@ pub(crate) fn gls_wiggle_joint_loglik_gradient_matches_finite_difference_and_leg
     );
 }
 
-/// #932. `GaussianLocationScaleWiggleFamily` reads its predictor-space row tower from
-/// the generated `gaussian_normalized_row` atom, then pulls it back through the warp
-/// `q = q₀ + Σ_j βw_j B_j(q₀)` by hand: `gls_wiggle_first_directional_coeffs`,
-/// `gls_wiggle_second_directional_coeffs` and the dense `_from_designs` blocks. Nothing
-/// compared that pullback with the likelihood it differentiates. This test takes exact
-/// nested num-dual derivatives in β of
+/// #932. `GaussianLocationScaleWiggleFamily` reads its Hessian and directional
+/// derivatives off `gaussian_wiggle_loss`, one row in the Taylor coordinates of the
+/// warp `q = q₀ + Σ_j βw_j B_j(q₀)`. This test takes exact nested num-dual derivatives
+/// in β of
 /// `f(β) = Σ_i w_i (½ (y_i − q_i)² / σ_i² + log σ_i)`, `σ = TEST_SIGMA_FLOOR + e^{η_ls}`,
 /// and requires the dense observed Hessian and its first and second directional
 /// derivatives to match to rounding.

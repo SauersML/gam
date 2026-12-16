@@ -303,6 +303,9 @@ fn assemble<const K: usize, const F: usize, const P: usize, const M: usize>(
                     score_c += &fast_atv(left, &coefficients);
                 }
 
+                if pairs.iter().all(|pair| pair.0 != f) {
+                    continue;
+                }
                 // Only the fixed pair has `X` on the left, and of it only the
                 // part from the diagonal block on.
                 let first = if f == 0 { range.start } else { 0 };
@@ -345,6 +348,20 @@ fn assemble<const K: usize, const F: usize, const P: usize, const M: usize>(
     }
     let hessian = &half + &half.t();
     Ok((value, score, hessian))
+}
+
+/// `s`.
+pub(crate) fn gradient<const K: usize, R: ChannelRow<K>>(
+    channels: &Channels<'_>,
+    row: impl Fn(usize) -> Result<R, String> + Sync,
+) -> Result<Array1<f64>, String> {
+    let (_, gradient, _) = assemble(channels, STILL, [], None, |i| {
+        Ok(RowTerms::<K, 1, 0> {
+            score: [row(i)?.gradient_hessian().0],
+            ..RowTerms::ZERO
+        })
+    })?;
+    Ok(gradient)
 }
 
 /// `s` and `H`.
