@@ -139,7 +139,7 @@ pub fn formula_without_automatic_term(formula: &str) -> Result<String, FormulaDs
     Ok(assemble_formula(&response, &explicit))
 }
 
-fn assemble_formula(response: &str, terms: &[&str]) -> String {
+pub(crate) fn assemble_formula(response: &str, terms: &[&str]) -> String {
     if terms.is_empty() {
         format!("{response} ~ 1")
     } else {
