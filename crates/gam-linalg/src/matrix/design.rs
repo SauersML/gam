@@ -1,11 +1,11 @@
 //! [`DesignMatrix`](super::DesignMatrix), the dense-or-sparse design a fit is given.
 
-use crate::faer_ndarray::{fast_atv, fast_xt_diag_x_with_parallelism, pool_parallelism};
+use crate::faer_ndarray::fast_atv;
 use super::block_design::{BlockDesignOperator, DesignBlock};
 use super::dense_design::DenseDesignMatrix;
 use super::gram::{
-    certify_signed_weights, dense_diag_gram, sparse_diag_gram, sparse_matvec,
-    sparse_transpose_matvec, sparse_xt_diag_x, streaming_sparse_csc_xt_diag_x,
+    certify_signed_weights, dense_diag_gram, filled_sparse_gram, sparse_diag_gram, sparse_matvec,
+    sparse_transpose_matvec, sparse_xt_diag_x,
 };
 use super::materialize::{
     dense_materialization_chunk_rows, governed_dense_operator_to_dense_by_chunks,
@@ -94,57 +94,11 @@ impl LinearOperator for DesignMatrix {
 
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         certify_signed_weights("DesignMatrix::diag_xtw_x", weights, self.nrows())?;
-        let p = self.ncols();
         match self {
             Self::Dense(x) => x.diag_xtw_x(weights),
             Self::Sparse(xs) => {
-                // Two regimes for sparse-stored designs:
-                //
-                //   (A) Numerically dense — Matern / Duchon radial bases place
-                //       a nonzero in every column for every row, so XᵀWX has
-                //       O(p²) fills and the scalar row-loop is dominated by
-                //       memory traffic over O(n·nnz_row²) ≈ O(n·p²) ops.  Faer
-                //       hand-tuned BLAS3 runs parallel + SIMD over either the
-                //       cached dense design or bounded CSC-materialized row
-                //       chunks, depending on the dense materialization policy.
-                //
-                //   (B) Genuinely sparse — B-spline / banded bases keep
-                //       nnz_row at a small constant (4–6), so the per-row
-                //       O(nnz_row²) work is ~25× fewer FLOPs than the dense
-                //       matmul and densification is a regression.  Run a
-                //       row-parallel scalar accumulation in that regime.
-                //
-                // Heuristic: average nnz_per_row >= p/4 picks (A).  In practice
-                // the upstream `should_use_sparse_native_pirls` already routes
-                // banded sparse XᵀWX designs to a separate sparse-native PIRLS
-                // path that does NOT call this function, so the (A) branch
-                // covers every actual call site we have today; the (B) branch
-                // is a correctness-preserving safety net for future callers.
-                let n = self.nrows();
-                let nnz_x = xs.as_ref().val().len();
-                let avg_nnz_row = if n > 0 { nnz_x / n } else { p };
-                let dense_regime = 4 * avg_nnz_row >= p;
-                if dense_regime {
-                    // Reserve-or-stream: the dense BLAS route runs only while
-                    // its full dense footprint is admitted by the process-wide
-                    // governor; a refusal picks the bounded streaming CSC path.
-                    if let Ok(xd) =
-                        xs.try_to_dense_governed("DesignMatrix::diag_xtw_x dense sparse route")
-                    {
-                        return Ok(fast_xt_diag_x_with_parallelism(&**xd, weights, pool_parallelism()));
-                    }
-                    let mut xtwx = Array2::<f64>::zeros((p, p));
-                    let (symbolic, values) = xs.parts();
-                    streaming_sparse_csc_xt_diag_x(
-                        symbolic.col_ptr(),
-                        symbolic.row_idx(),
-                        values,
-                        n,
-                        p,
-                        weights.view(),
-                        &mut xtwx,
-                    );
-                    return Ok(xtwx);
+                if let Some(gram) = filled_sparse_gram(xs, weights) {
+                    return Ok(gram);
                 }
                 let csr = xs
                     .to_csr_arc()

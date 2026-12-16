@@ -174,7 +174,7 @@ use super::{
     RowwiseKroneckerOperator, SparseDesignMatrix, TensorProductDesignOperator,
 };
 use super::gram::{
-    streaming_sparse_csc_xt_diag_x, weighted_crossprod_dense,
+    streamed_sparse_gram, weighted_crossprod_dense,
 };
 use super::materialize::dense_operator_to_dense_by_chunks;
 use super::operator::certified_quadratic_form_diag;
@@ -463,7 +463,7 @@ fn ledger_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
 }
 
 #[test]
-fn streaming_sparse_csc_xt_diag_x_matches_dense_signed_weights() {
+fn streamed_sparse_gram_matches_dense_signed_weights() {
     let sparse = SparseColMat::try_new_from_triplets(
         4,
         3,
@@ -486,17 +486,7 @@ fn streaming_sparse_csc_xt_diag_x_matches_dense_signed_weights() {
     assert_eq!(*ledger, (), "ledger read guard is held for this test");
     let dense = design.to_dense_arc();
     let weights = array![1.0, -2.0, 0.5, -1.5];
-    let (symbolic, values) = sparse.parts();
-    let mut got = Array2::<f64>::zeros((3, 3));
-    streaming_sparse_csc_xt_diag_x(
-        symbolic.col_ptr(),
-        symbolic.row_idx(),
-        values,
-        4,
-        3,
-        weights.view(),
-        &mut got,
-    );
+    let got = streamed_sparse_gram(&sparse, &weights);
 
     let mut expected = Array2::<f64>::zeros((3, 3));
     for row in 0..4 {

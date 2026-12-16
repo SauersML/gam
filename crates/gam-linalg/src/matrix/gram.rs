@@ -2,17 +2,18 @@
 //! sparse rows. Weights may be signed. No result depends on the thread count.
 
 use crate::faer_ndarray::{
-    FaerArrayView, array2_to_matmut, fast_xt_diag_y, in_nested_parallel_region,
+    fast_xt_diag_x_with_parallelism, fast_xt_diag_y, in_nested_parallel_region, pool_parallelism,
+    stream_weighted_crossprod_into,
 };
 use crate::pairwise_reduce::{par_deterministic_block_fold, par_deterministic_block_fold_by_work};
 use crate::parallel::{row_reduction_chunk_count, row_reduction_chunk_rows};
 use super::MatrixError;
 use super::materialize::dense_materialization_chunk_rows;
+use super::sparse_design::SparseDesignMatrix;
 use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
-use faer::linalg::matmul::matmul;
 use faer::sparse::{SparseColMat, SparseRowMat};
-use ndarray::{Array1, Array2, ArrayView1, ShapeBuilder, Zip, s};
+use ndarray::{Array1, Array2, ArrayView1, Zip, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 use std::ops::Range;
@@ -222,64 +223,53 @@ pub(super) fn sparse_transpose_matvec(
     out.into()
 }
 
-pub(super) fn streaming_sparse_csc_xt_diag_x(
-    col_ptr: &[usize],
-    row_idx: &[usize],
-    vals: &[f64],
-    n: usize,
-    p: usize,
-    weights: ArrayView1<'_, f64>,
-    out: &mut Array2<f64>,
-) {
-    if n == 0 || p == 0 {
-        return;
+/// `Xᵀ·diag(w)·X` of a sparse-stored design whose Gram matrix fills in, or `None`
+/// for one that is worth accumulating entry by entry.
+///
+/// A radial basis stores a nonzero in nearly every column of every row, where
+/// GEMM over dense rows wins. A B-spline or banded basis keeps four to six per
+/// row, which costs about 25 times fewer multiply-adds than the dense product.
+/// The dense copy is kept while the process-wide memory governor admits it;
+/// otherwise its rows are formed a chunk at a time.
+pub(super) fn filled_sparse_gram(
+    x: &SparseDesignMatrix,
+    weights: &Array1<f64>,
+) -> Option<Array2<f64>> {
+    let (n, p) = (x.nrows(), x.ncols());
+    if n > 0 && 4 * (x.val().len() / n) < p {
+        return None;
     }
+    Some(match x.try_to_dense_governed("sparse design Gram") {
+        Ok(dense) => fast_xt_diag_x_with_parallelism(&**dense, weights, pool_parallelism()),
+        Err(_) => streamed_sparse_gram(x, weights),
+    })
+}
 
+/// `Xᵀ·diag(w)·X` with one chunk of dense rows in memory at a time.
+pub(super) fn streamed_sparse_gram(x: &SparseColMat<usize, f64>, weights: &Array1<f64>) -> Array2<f64> {
+    let (n, p) = (x.nrows(), x.ncols());
+    let (col_ptr, row_idx, vals) = (x.symbolic().col_ptr(), x.symbolic().row_idx(), x.val());
     let chunk_rows = dense_materialization_chunk_rows(n, p);
-    let par = crate::faer_ndarray::matmul_parallelism(p, p, n);
-    let mut x_chunk = Array2::<f64>::zeros((chunk_rows, p).f());
-    let mut wx_chunk = Array2::<f64>::zeros((chunk_rows, p).f());
-
-    {
-        let mut out_view = array2_to_matmut(out);
-
-        for start in (0..n).step_by(chunk_rows) {
-            let rows = (n - start).min(chunk_rows);
-            {
-                let mut x_slice = x_chunk.slice_mut(s![0..rows, ..]);
-                let mut wx_slice = wx_chunk.slice_mut(s![0..rows, ..]);
-                x_slice.fill(0.0);
-                wx_slice.fill(0.0);
-                let end = start + rows;
-                for col in 0..p {
-                    let col_start = col_ptr[col];
-                    let col_end = col_ptr[col + 1];
-                    let rows_for_col = &row_idx[col_start..col_end];
-                    let local_start = rows_for_col.partition_point(|&row| row < start);
-                    let local_end = rows_for_col.partition_point(|&row| row < end);
-                    for local_ptr in local_start..local_end {
-                        let ptr = col_start + local_ptr;
-                        let row = row_idx[ptr];
-                        let local = row - start;
-                        let wi = weights[row];
-                        let value = vals[ptr];
-                        x_slice[[local, col]] += value;
-                        wx_slice[[local, col]] += wi * value;
-                    }
-                }
+    let mut out = Array2::<f64>::zeros((p, p));
+    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
+    for start in (0..n).step_by(chunk_rows) {
+        let end = (start + chunk_rows).min(n);
+        chunk.fill(0.0);
+        for col in 0..p {
+            let entries = col_ptr[col]..col_ptr[col + 1];
+            let rows = &row_idx[entries.clone()];
+            let within = rows.partition_point(|&row| row < start)..rows.partition_point(|&row| row < end);
+            for (&row, &value) in rows[within.clone()].iter().zip(&vals[entries][within]) {
+                chunk[[row - start, col]] += value;
             }
-            let x_slice = x_chunk.slice(s![0..rows, ..]);
-            let wx_slice = wx_chunk.slice(s![0..rows, ..]);
-            let x_view = FaerArrayView::new(&x_slice);
-            let wx_view = FaerArrayView::new(&wx_slice);
-            matmul(
-                out_view.as_mut(),
-                Accum::Add,
-                x_view.as_ref().transpose(),
-                wx_view.as_ref(),
-                1.0,
-                par,
-            );
         }
+        stream_weighted_crossprod_into(
+            &chunk.slice(s![..end - start, ..]),
+            &weights.slice(s![start..end]),
+            &mut out,
+            Accum::Add,
+            pool_parallelism(),
+        );
     }
+    out
 }

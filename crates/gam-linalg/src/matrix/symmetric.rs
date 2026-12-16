@@ -1,10 +1,8 @@
 //! Symmetric-matrix container and `XᵀWX` Gram assembly.
 
-use crate::faer_ndarray::{
-    FaerCholesky, fast_ab, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
-};
+use crate::faer_ndarray::{FaerCholesky, fast_ab, fast_av};
 use super::design::DesignMatrix;
-use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, streaming_sparse_csc_xt_diag_x};
+use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, filled_sparse_gram};
 use super::operator::FactorizedSystem;
 use super::sparse_hessian::SparseHessianAccumulator;
 use super::weights::FiniteSignedWeightsView;
@@ -420,57 +418,10 @@ fn xt_diag_x_symmetric(
     match design {
         DesignMatrix::Dense(x) => Ok(SymmetricMatrix::Dense(x.diag_xtw_x(diag)?)),
         DesignMatrix::Sparse(xs) => {
-            // The macOS sample profile of matern60 fingered this function as
-            // 58% of main-thread cycles, all in
-            // `SparseHessianAccumulator::from_multi_csr → BTreeSet::insert`:
-            // every PIRLS Newton iteration was rebuilding the symbolic upper
-            // pattern from scratch via O(nnz²·log) BTreeSet insertions, even
-            // though the symbolic pattern depends only on X (not on the
-            // weights). For a Matern radial design at n=10K it dominates over
-            // the actual numeric assembly.
-            //
-            // Two regimes:
-            //   (A) Numerically dense — Matern / Duchon: every column has a
-            //       nonzero, so XᵀWX fills in completely. Use the BLAS path
-            //       when policy permits materializing the dense design, or a
-            //       bounded CSC-to-dense-row-chunk BLAS path when it does not.
-            //       Both avoid the symbolic sparse-Hessian build and scalar
-            //       accumulation.
-            //   (B) Genuinely sparse — B-spline / banded: per-row work is
-            //       O(nnz_row²) at small constant factor; the sparse
-            //       row-parallel accumulator is the right tool.
-            // Heuristic: avg_nnz_per_row · 4 ≥ p picks (A). The sparse-native
-            // PIRLS path upstream already routes truly-sparse Hessians around
-            // this function, so (A) is the dominant call site we have today.
-            let n = xs.nrows();
-            let p = xs.ncols();
-            let nnz_x = xs.val().len();
-            let avg_nnz_row = if n > 0 { nnz_x / n } else { p };
-            let dense_regime = 4 * avg_nnz_row >= p;
-            if dense_regime {
-                // Reserve-or-stream: the dense BLAS route runs only while its
-                // full dense footprint is admitted by the process-wide
-                // governor; a refusal picks the bounded streaming CSC path.
-                if let Ok(xd) = xs.try_to_dense_governed("xt_diag_x_symmetric dense sparse route") {
-                    let gram = fast_xt_diag_x_with_parallelism(&**xd, diag, pool_parallelism());
-                    return Ok(SymmetricMatrix::Dense(gram));
-                }
-                let mut xtwx = Array2::<f64>::zeros((p, p));
-                let (symbolic, values) = xs.parts();
-                streaming_sparse_csc_xt_diag_x(
-                    symbolic.col_ptr(),
-                    symbolic.row_idx(),
-                    values,
-                    n,
-                    p,
-                    diag.view(),
-                    &mut xtwx,
-                );
-                return Ok(SymmetricMatrix::Dense(xtwx));
+            if let Some(gram) = filled_sparse_gram(xs, diag) {
+                return Ok(SymmetricMatrix::Dense(gram));
             }
-            // Genuinely-sparse fallback: row-parallel accumulator that
-            // shares the symbolic pattern via Arc, so the BTreeSet build
-            // happens once and the values buffers are zero-init per chunk.
+            let n = xs.nrows();
             let csr = xs
                 .to_csr_arc()
                 .ok_or_else(|| "xt_diag_x_symmetric: failed to obtain CSR view".to_string())?;
@@ -478,14 +429,8 @@ fn xt_diag_x_symmetric(
             let row_ptr = sym.row_ptr();
             let col_idx = sym.col_idx();
             let vals = csr.val();
-            // Built once per design, not once per assembly: the comment above
-            // identified the repeated symbolic build as the dominant cost but
-            // the fix only routed the DENSE regime around it, leaving the
-            // genuinely-sparse arm here rebuilding the same pattern on every
-            // Newton iteration. The design owns the memo, so the pattern is
-            // shared by every later assembly against this same `X`.
-            // The memo is built for `self.ncols()`, which IS `p` here, so the
-            // template's dimension needs no separate check.
+            // The pattern is built once per design: it depends on `X` alone, and
+            // building it for every Newton iteration took 58% of a fit.
             let acc_template = xs
                 .hessian_accumulator_template()
                 .ok_or_else(|| "xt_diag_x_symmetric: failed to obtain CSR view".to_string())?;
@@ -799,6 +744,7 @@ mod tests {
     /// diagnose from the outside.
     #[test]
     fn both_xtwx_routes_agree_so_the_memory_governor_cannot_change_the_answer() {
+        use crate::faer_ndarray::{fast_xt_diag_x_with_parallelism, pool_parallelism};
         use faer::sparse::{SparseColMat, Triplet};
 
         // Dense-regime shape (`4·avg_nnz_row ≥ p`), and wide enough that the
@@ -822,17 +768,7 @@ mod tests {
 
         let via_dense = fast_xt_diag_x_with_parallelism(&dense, &w, pool_parallelism());
 
-        let (symbolic, values) = sparse.parts();
-        let mut via_sparse = Array2::<f64>::zeros((p, p));
-        streaming_sparse_csc_xt_diag_x(
-            symbolic.col_ptr(),
-            symbolic.row_idx(),
-            values,
-            n,
-            p,
-            w.view(),
-            &mut via_sparse,
-        );
+        let via_sparse = super::super::gram::streamed_sparse_gram(&sparse, &w);
 
         let mut worst = 0.0_f64;
         let mut worst_at = (0, 0);
