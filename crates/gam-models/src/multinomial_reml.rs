@@ -6369,7 +6369,7 @@ mod tests {
             let materialized = family
                 .assemble_all_axis_third_directional_derivatives(eta.view(), &u, &v)
                 .expect("materialized third information derivatives");
-            let expected = gam_model_api::jeffreys_rotated_axis_rows(&materialized, basis.view())
+            let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&materialized, basis.view())
                 .expect("rotated materialized axes");
             let actual = family
                 .assemble_rotated_all_axis_third_directional_derivatives(
@@ -6424,7 +6424,7 @@ mod tests {
             let materialized = family
                 .assemble_all_axis_second_directional_derivatives(eta.view(), &u)
                 .expect("materialized second information derivatives");
-            let expected = gam_model_api::jeffreys_rotated_axis_rows(&materialized, basis.view())
+            let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&materialized, basis.view())
                 .expect("rotated materialized axes");
             let probs = family.row_probabilities(eta.view());
             let actual = family
@@ -6472,7 +6472,7 @@ mod tests {
                 0.31 * ((r + 3 * c + 1) as f64).sin() + 0.07 * ((2 * r + c + 2) as f64).cos()
             });
             let materialized = family.assemble_all_axis_directional_derivatives(eta.view());
-            let expected = gam_model_api::jeffreys_rotated_axis_rows(&materialized, basis.view())
+            let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&materialized, basis.view())
                 .expect("rotated materialized axes");
             let probs = family.row_probabilities(eta.view());
             let actual = family

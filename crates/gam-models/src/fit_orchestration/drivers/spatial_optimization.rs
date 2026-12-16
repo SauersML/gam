@@ -2159,8 +2159,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         // and once again when the gauge performs its fixed-chart placement.
         //
         // MEASURED, when the freeze still wrote the composition, on the
-        // `kappa_loop_n_scaling` fixture's own spec
-        // (`examples/probe_2760_replay_gauge_double_apply`, 12 centers, n = 600,
+        // `kappa_loop_n_scaling` fixture's own spec (12 centers, n = 600,
         // one Duchon term, `arm=Delete`, `C = [1]`, replay chart
         // `FrozenTransform(12, 11)`) — the orthogonality residual of the
         // singly-charted rebuild against the gauge's own block:
@@ -3943,7 +3942,7 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     analytic_joint_hessian_available: bool,
     disable_fixed_point: bool,
     walk_signals: Option<crate::exact_mode_branch::OuterWalkSignals>,
-    outer_derivative_policy: gam_model_api::families::custom_family::OuterDerivativePolicy,
+    outer_derivative_policy: gam_problem::custom_family::OuterDerivativePolicy,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
     mut exact_efs_fn: ExactEfsFn,

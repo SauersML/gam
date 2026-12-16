@@ -8,7 +8,7 @@
 //!
 //! The block-diagonal trait-default assemblers (`exact_newton_joint_hessian_*`
 //! from exact blocks / working sets and the cross-block coupling probe) are
-//! single-sourced in `gam_model_api::families::custom_family::joint_newton_defaults`,
+//! single-sourced in `gam_problem::custom_family::joint_newton_defaults`,
 //! where the `CustomFamily` trait that consumes them lives.
 
 use super::*;
@@ -1480,28 +1480,12 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
     refresh_all_block_etas(family, specs, states)?;
     let ranges = block_param_ranges(specs);
     let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    // Universal full-span robustness: the outer REML logdet of the
-    // penalized Hessian must use the SAME Jeffreys-augmented Hessian
-    // `H + S_λ + H_Φ` the inner Newton converged on, or the LAML score and its
-    // analytic derivatives describe a different objective. Compute `H_Φ` once
-    // over the full-span basis `Z_J` and add it into whichever
-    // logdet path runs below. `None` ⇒ no logdet-H contribution (logdet-S only).
-    // Cheap matrix-free conditioning pre-check for the OUTER logdet H_Φ. When a
-    // matrix-free workspace exposes the Hessian-vector product, bound the joint
-    // information's spectrum from a few matvecs (no dense H, no O(p³) eigh): if it
-    // certifies well-conditioned the exact gate is certain to return H_Φ = 0, so
-    // we skip the whole dense formation and use `None` (no logdet-H Jeffreys
-    // contribution), byte-identical to the gated-off path. This keeps the outer
-    // LAML logdet consistent with the inner solve (which also gated the term off
-    // on the same well-conditioned geometry) while preserving the matrix-free path
-    // at outer-eval scale. Returns `false`/unsure ⇒ exact formation below.
-    //
-    // EXPECTED-INFORMATION GUARD (gam#1020): the matvec certifies the
-    // OBSERVED Hessian's conditioning; when the family overrides the Jeffreys
-    // information with the expected Fisher information the certificate does
-    // not transfer (observed grows on saturated rows where expected decays),
-    // so the pre-check is bypassed and the exact gate always runs.
-    let outer_precheck_eligible = cached_jeffreys_hphi.is_none()
+    // The outer logdet carries the curvature `H + S_λ + H_Φ` the inner solve converged on, so the
+    // LAML score and its derivatives describe one objective. As in the inner cycle, a proof that the
+    // Jeffreys term is zero skips its formation. The proof reads the OBSERVED Hessian and does not
+    // transfer to a family whose Jeffreys information is the expected one (gam#1020).
+    let outer_precheck_eligible = family.joint_jeffreys_term_required()
+        && cached_jeffreys_hphi.is_none()
         && include_logdet_h
         && total > 0
         && family.joint_jeffreys_information_matches_observed_hessian();

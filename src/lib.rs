@@ -7,12 +7,12 @@
 //! posterior sampling uses NUTS where supported with a Gaussian Laplace
 //! fallback elsewhere.
 //!
-//! ## Two interfaces
+//! ## Other front ends
 //!
-//! - **Rust CLI (`gam`)** — fit, predict, report, diagnose, sample,
-//!   generate. Built from `src/main.rs`.
-//! - **Python library (`gamfit`)** — PyO3 bindings on top of this
-//!   crate. See <https://gamfit.readthedocs.io/>.
+//! - **CLI (`gam`)**: fit, predict, report, diagnose, sample, generate
+//!   (the `gam-cli` crate).
+//! - **Python (`gamfit`)**: PyO3 bindings (the `gam-pyffi` crate). See
+//!   <https://gamfit.readthedocs.io/>.
 //!
 //! ## Smooth zoo
 //!
@@ -46,21 +46,11 @@
 /// Joint latent event histories, reference populations, and forecasting.
 pub use gam_event_history as event_history;
 
-/// A compiled copy of the [Rust getting-started guide](crate::getting_started).
-///
-/// Its documentation is sourced from the repository guide so the example is
-/// checked as a rustdoc test; the module also exposes the formula-fit entry
-/// point used by that example.
+/// The Rust getting-started guide, compiled as a doc test.
 #[doc = include_str!("../docs/rust-library-surface.md")]
 pub mod getting_started {
     pub use crate::fit_from_formula;
 }
-
-// `config_resolve` was extracted from `src/main/` so the CLI driver and the
-// Python FFI (gam-pyffi) can share the same JSON → FitConfig resolver; pull
-// the current crate in under the `gam` alias so the file can keep using
-// `gam::…` paths and stay drop-in for both compilation units.
-extern crate self as gam;
 
 /// Register the engine's cross-crate hooks (GPU dispatch, the higher-order
 /// LAML corrector, the rho-posterior escalator). Idempotent: only the first
@@ -139,143 +129,61 @@ mod hook_tests {
     }
 }
 
-pub use gam_config as config_resolve;
-pub use gam_runtime::parallel;
 pub use gam_geometry as geometry;
 pub use gam_gpu as gpu;
 pub use gam_identifiability as identifiability;
 pub use gam_inference as inference;
 pub use gam_linalg as linalg;
 pub use gam_models as families;
+pub use gam_models::fit_request as config_resolve;
+pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.
-///
-/// The implementation lives in the upper-layer `gam-predict` crate and is exposed
-/// as a namespace instead of flattening its large API into the `gam` crate root.
 pub use gam_predict as predict;
-pub mod model_types;
-pub use gam_report as report;
-/// Lower-layer Pareto-smoothed importance-sampling primitive. Self-contained
-/// (no solver/inference deps); descended into `gam-solve` (#1521) and
-/// re-exported here so existing `crate::psis` / `gam::psis` callers (including
-/// `inference::{rho_posterior, model_comparison}`) resolve it downward.
-pub use gam_solve::psis;
-/// `gam::solver` — the estimation-engine public surface.
-///
-/// Almost everything is the `gam-solve` crate, re-exported wholesale. The one
-/// exception is `gam::solver::fit_orchestration`: the fit/predict orchestration
-/// layer (`FitConfig`, `FitResult`, `fit_model`, `fit_from_formula`,
-/// `materialize`, `WorkflowError`, …) used to live in the solver, but the #1521
-/// carve lifted it up into `gam-models` (which sits ABOVE `gam-solve`, so
-/// `gam-solve` cannot host it without inverting the dependency). The CLI↔FFI
-/// fit-parity and warm-start regression tests still import it as
-/// `gam::solver::fit_orchestration::{…}`, so preserve that path by shadowing the
-/// (absent) glob entry with a compat module re-exporting the relocated layer.
+pub use gam_problem::types;
+pub use gam_runtime::{parallel, resource, warm_start};
+pub use gam_solve::{model_types, psis};
+/// Estimation: PIRLS, REML/LAML and the outer optimizer, plus the formula-level
+/// fit orchestration that sits above them.
 pub mod solver {
+    pub use gam_models::fit_orchestration;
     pub use gam_solve::*;
-    /// Compatibility namespace for the high-level fit orchestration API.
-    pub mod fit_orchestration {
-        pub use gam_models::fit_orchestration::*;
-    }
 }
 /// Smooth-term construction.
 pub mod terms {
     pub use gam_terms::*;
 }
-/// Shared test-support helpers (FD harness, fixtures, reference-tool + CLI
-/// harnesses) carved into the `gam-test-support` crate under #1521 so the
-/// workspace's other crates can reach them cross-crate. Re-exported here as
-/// `gam::test_support` (and the `gam_binary!` macro below) so the integration
-/// tests under `tests/` keep their `gam::test_support::*` / `gam::gam_binary!`
-/// paths unchanged. The `assert_central_difference_array!` derivative-check
-/// macro is used only by in-crate `#[cfg(test)]` unit tests, which call it
-/// through its defining-crate path
-/// `gam_linalg_test_support::assert_central_difference_array!` (it lives in that
-/// dev-only leaf so crates needing it no longer pull the model layer into their
-/// test builds), so it is intentionally NOT re-exported onto the public surface.
+/// Finite-difference harness, fixtures and reference-tool runners for the tests.
 pub use gam_test_support as test_support;
 pub use gam_test_support::gam_binary;
-pub mod types;
 
 pub use gam_data as data;
 pub use gam_data::{encode_recordswith_inferred_schema, load_csvwith_inferred_schema};
-pub use geometry::{
-    CircleManifold, EuclideanManifold, GeometryError, GeometryResult,
-    GrassmannManifold, ManifoldSpec, ProductManifold, RiemannianManifold, RiemannianObjective,
-    RiemannianTrustRegion, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
-};
-pub use gpu::GpuPolicy;
-pub use inference::{
-    alo, generative, higher_order, model_comparison, polya_gamma, probability, quadrature,
-    rho_posterior, sample, smooth_test,
-};
-// The NUTS/HMC engine module was renamed `inference::hmc` -> `inference::hmc_io`.
-// Its public types/functions (NutsConfig, NutsResult, FamilyNutsInputs,
-// run_nuts_sampling_flattened_family, ...) are still consumed as `gam::hmc::*`
-// by the sampling integration tests and downstream callers, so keep that path
-// stable by re-exporting the renamed module under its old name.
 pub use gam_linalg::{faer_ndarray, matrix, utils};
-pub use inference::hmc_io as hmc;
-pub use solver::estimate::reml::reml_outer_engine::PenaltySubspaceTrace;
 pub use gam_problem::{
-    DeclaredHessianForm, Derivative, EfsEval, ErrorCategory, FailureCategory,
-    HessianMaterialization,
-    HessianOperator,
-    HessianValue, IndexedResponseError, ObjectiveEvalError, OuterEval, OuterStrategyError,
-    SeparableCellMeasure, TerminalInnerModeEvidence, checked_exp_log_strength,
-    checked_log_strength,
+    ErrorCategory, FailureCategory, InverseLink, SeparableCellMeasure, StandardLink,
+    TerminalInnerModeEvidence, checked_exp_log_strength, checked_log_strength,
 };
-pub use gam_runtime::resource::{
-    ByteLruCache, DerivativeStorageMode, MaterializationPolicy, MatrixMaterializationError,
-    ProblemHints, ResidentBytes, ResourcePolicy,
+pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};
+pub use geometry::{
+    CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
+    RiemannianManifold, RiemannianObjective, RiemannianTrustRegion, SpdManifold, SphereManifold,
+    StiefelManifold, TorusManifold,
 };
-// Also keep the module path `gam::resource::…` reachable (it was previously
-// `gam::resource`, before the move into the `gam-runtime` foundation crate).
-// Integration tests and downstream code import the policy surface by module
-// path (e.g. `gam::resource::STRICT_POLICY_NROWS_THRESHOLD`, which is not in
-// the flattened re-export above); mirror the `warm_start` module re-export
-// below so both the flattened items and the module path stay stable.
-pub use gam_runtime::resource;
-// The warm-start store (WarmStartStore, Fingerprinter, StoreOptions, ...) was
-// relocated into the `gam-runtime` foundation crate. It was previously reachable
-// as `gam::warm_start`; keep that path stable by re-exporting the module from
-// the crate that now owns it (a normal, non-cyclic dependency).
-pub use gam_runtime::warm_start;
-pub use gam_spec::{InverseLink, StandardLink};
-pub use gam_problem::outer_subsample::{OuterScoreSubsample, RowSet, WeightedOuterRow};
-// #986 frontier ρ-scaling: the per-atom decoupled EFS outer engine. `run_outer`
-// auto-routes to it at frontier rho dimension.
-pub use solver::estimate::reml::per_atom_efs::{PerAtomEfsConfig, run_per_atom_efs};
+pub use inference::hmc_io as hmc;
+pub use inference::{generative, model_comparison, probability, quadrature, sample};
 pub use solver::{
-    estimate, gaussian_reml, mixture_link, pirls, progress_log, seeding, topology_selector,
+    estimate, gaussian_reml, mixture_link, pirls, progress_log, topology_selector,
 };
 pub use terms::{basis, construction, term_builder};
 
-/// `gam::smooth` — the smooth-term public surface.
-///
-/// The basis/term-spec machinery lives in `gam_terms::smooth`; the
-/// term-collection **design builders** (`build_term_collection_design` and the
-/// joint variants) were relocated to `gam_models::fit_orchestration::drivers`
-/// in the #1521 carve. Re-export both here so the long-standing public path
-/// `gam::smooth::build_term_collection_design` — used by the design/predict call
-/// sites and ~300 integration tests — keeps resolving after the move.
+/// Smooth-term specs and designs, plus the drivers that fit a term collection.
 pub mod smooth {
     pub use crate::terms::smooth::*;
-    // `build_term_collection_design` is re-exported by the `crate::terms::smooth`
-    // glob above (it now lives in `gam_terms::smooth::term_design`). The
-    // term-collection *fit/design drivers* — the joint builders, the per-spec
-    // fit/curvature/LR-inference entry points, the coefficient-group and
-    // penalty-block-gamma-prior fit variants, the spatial length-scale optimizer
-    // (and its timing record), the fixed-κ profiled-REML score, and the
-    // constant-curvature κ accessor — stayed in (or descended to)
-    // `gam_models::fit_orchestration::drivers` in the #1521 carve and are NOT
-    // surfaced by the `gam_terms::smooth` glob. Name them here so the
-    // long-standing flat `gam::smooth::{…}` paths — imported across the
-    // inference/curvature/coefficient-group integration tests — keep resolving.
     pub use gam_models::fit_orchestration::drivers::{
-        CurvatureInference, FittedTermCollectionWithSpec, SmoothLrCorrection,
+        CurvatureInference, FittedTermCollectionWithSpec, SmoothLrCorrection, SmoothLrPValue,
         SmoothLrProfiledScale, SmoothLrReferenceDf, SmoothLrReferenceSource, SmoothLrSelection,
-        SmoothLrPValue, SmoothLrSelectionDecline, SmoothLrUnavailable, SmoothTermLrInference,
-        SmoothTermLrReport, SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
+        SmoothLrSelectionDecline, SmoothLrUnavailable, SmoothTermLrInference, SmoothTermLrReport,
+        SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
         build_term_collection_designs_and_freeze_joint, build_term_collection_designs_joint,
         curvature_inference_forspec, fit_term_collection_forspec,
         fit_term_collection_with_coefficient_groups,
@@ -288,22 +196,12 @@ pub mod smooth {
 
 pub use families::custom_family;
 pub use families::gamlss;
-pub use families::protocol::{LatentScoreSemantics, MarginalSlopeCalibrationProtocol};
 pub use families::transformation_normal;
 pub use gam_models::fit_orchestration::{
-    BernoulliMarginalSlopeFitRequest, BinomialLocationScaleFitRequest,
-    CtnStage1Recipe, DispersionLocationScaleFitRequest, DispersionLocationScaleFitResult,
-    FitConfig, FitRequest, FitResult, FormulaFitResult, GaussianLocationScaleFitRequest,
-    LatentBinaryFitRequest, LatentSurvivalFitRequest, LinkWiggleConfig, MaterializedModel,
-    PreparedSurvivalTimeStack, ResidualCascadeInputs, ResidualCascadeSignature, SplineScanInputs,
-    StandardBinomialWiggleConfig, StandardFitRequest, StandardFitResult,
-    SurvivalLocationScaleFitRequest, SurvivalLocationScaleFitResult,
-    SurvivalMarginalSlopeFitRequest, SurvivalTransformationFitRequest,
-    SurvivalTransformationFitResult, SurvivalTransformationTermSpec,
-    TransformationNormalFitRequest, WorkflowError, fit_residual_cascade_from_formula,
-    fit_spline_scan_from_formula, is_binary_response, materialize, prepare_survival_time_stack,
-    residual_cascade_fast_path,
+    BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
+    FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
+    StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
+    SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
+    fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
-    resolve_offset_column, resolve_weight_column, response_column_kind, spline_scan_fast_path,
 };
-pub use gpu::GpuDeviceInfo;

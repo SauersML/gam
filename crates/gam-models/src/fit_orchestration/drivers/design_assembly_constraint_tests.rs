@@ -11,7 +11,7 @@
 // `FrozenTermCollectionIncrementalRealizer`) live in this `drivers` module
 // post-carve, and the cross-crate `crate::` paths the fixture used are rewritten to their carved
 // homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
-// `gam_model_api::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
+// `gam_problem::custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
 // the non-test build.
 #[cfg(test)]
 mod design_assembly_constraint_tests {
@@ -2347,7 +2347,7 @@ pub(super) fn run_two_block_exact_joint_optimize(
 
     let mean_terms = spatial_length_scale_term_indices(meanspec);
     let noise_terms = spatial_length_scale_term_indices(noisespec);
-    let policy = gam_model_api::families::custom_family::OuterDerivativePolicy {
+    let policy = gam_problem::custom_family::OuterDerivativePolicy {
         capability: gam_problem::ExactOuterDerivativeOrder::Second,
     };
     optimize_spatial_length_scale_exact_joint_typed(
@@ -2571,7 +2571,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
     let eval_at = |theta: &Array1<f64>,
                    cache: &mut SingleBlockExactJointDesignCache<'_>,
                    evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-                   order: gam_model_api::OuterEvalOrder| {
+                   order: gam_problem::OuterEvalOrder| {
         cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "theta applied", e));
         let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
             data.view(),
@@ -2598,7 +2598,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
         &theta,
         &mut cache,
         &mut evaluator,
-        gam_model_api::OuterEvalOrder::ValueGradientHessian,
+        gam_problem::OuterEvalOrder::ValueGradientHessian,
     );
     let hessian = hessian_result
         .materialize_dense()
@@ -2627,7 +2627,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
 /// have to be built as well.
 #[test]
 fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
-    use gam_model_api::OuterEvalOrder;
+    use gam_problem::OuterEvalOrder;
     let n = 60usize;
     let data = Array2::from_shape_fn((n, 3), |(i, axis)| match axis {
         0 => i as f64 / (n as f64 - 1.0),
@@ -3490,7 +3490,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 rho_dim,
                 build_hyper_dirs(),
                 None,
-                gam_model_api::OuterEvalOrder::ValueGradientHessian,
+                gam_problem::OuterEvalOrder::ValueGradientHessian,
                 None,
             )
             .expect("reused eval");
@@ -3517,7 +3517,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 rho_dim,
                 build_hyper_dirs(),
                 None,
-                gam_model_api::OuterEvalOrder::ValueGradientHessian,
+                gam_problem::OuterEvalOrder::ValueGradientHessian,
                 None,
             )
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "fresh eval", e));

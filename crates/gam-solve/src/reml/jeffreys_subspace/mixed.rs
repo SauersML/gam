@@ -1536,7 +1536,7 @@ impl JeffreysHphiDriftBase {
         if axes.len() != self.p || axes.iter().any(|a| a.dim() != (self.p, self.p)) {
             return Err("Jeffreys mixed drift requires one full information derivative per coefficient axis".into());
         }
-        gam_model_api::jeffreys_rotated_axis_rows(axes, self.ambient_eigenbasis.view())
+        gam_problem::custom_family::jeffreys_rotated_axis_rows(axes, self.ambient_eigenbasis.view())
     }
 
     /// Apply Df, D²f[E,.], or D³f[E,F,.] to every axis matrix.
