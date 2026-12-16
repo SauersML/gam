@@ -45,6 +45,7 @@ impl Model {
         data: &EncodedDataset,
         config: &FitConfig,
     ) -> Result<Self, WorkflowError> {
+        crate::init_parallelism();
         if config
             .family
             .as_deref()
