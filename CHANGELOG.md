@@ -6,6 +6,11 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **`timewiggle(...)` changes the fit of transformation and Weibull survival models.** The
+  likelihood read zero columns for the wiggle while prediction read the real ones, so the term
+  never moved the fit. The wiggle now warps the fitted parametric baseline, with nonnegative
+  coefficients. Saved models with a `timewiggle(...)` have to be fitted again.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
