@@ -6885,7 +6885,6 @@ mod tests {
             &family,
             &specs,
             &summand_floor_options(budget),
-            None,
         )
         .unwrap_or_else(|error| {
             panic!("a multinomial mode on its summand floor must settle on its measured band: {error}")
@@ -6943,7 +6942,6 @@ mod tests {
             &family,
             &specs,
             &summand_floor_options(2),
-            None,
         ) {
             Ok(_) => panic!(
                 "a two-cycle solve from the uniform start must not settle: every state's summand \

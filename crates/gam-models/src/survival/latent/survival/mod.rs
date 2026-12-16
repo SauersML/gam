@@ -800,7 +800,7 @@ pub(crate) fn fit_latent_survival_terms(
         // Fixed-λ surrogate: no outer smoothing loop runs here, and the inner
         // solve is convergence-gated inside `fit_custom_family_fixed_log_lambdas`,
         // so the assembled surrogate fit is (vacuously) outer-converged.
-        let warm_fit = fit_custom_family_fixed_log_lambdas(&warm_family, &blocks, options, None)
+        let warm_fit = fit_custom_family_fixed_log_lambdas(&warm_family, &blocks, options)
             .map_err(|surrogate_error| {
                 // The surrogate's solver error, carried whole (#2937).
                 FitFailure::from(surrogate_error).context(format!(

@@ -2954,7 +2954,6 @@ fn traced_fixed_lambda_inner_solve_on_the_null_cohort() {
         &Traced(family),
         &specs,
         &options,
-        None,
     );
     match result {
         Ok(fit) => println!("[trace] converged: latent={:?}", fit.block_states[1].beta),
@@ -3107,7 +3106,7 @@ fn traced_fixed_lambda_inner_solve_on_the_loaded_cohort_reports_its_cost() {
     let clock = std::time::Instant::now();
     let traced = Traced(family);
     let result =
-        gam_custom_family::fit_custom_family_fixed_log_lambdas(&traced, &specs, &options, None);
+        gam_custom_family::fit_custom_family_fixed_log_lambdas(&traced, &specs, &options);
     match result {
         Ok(fit) => {
             emit(&format!(

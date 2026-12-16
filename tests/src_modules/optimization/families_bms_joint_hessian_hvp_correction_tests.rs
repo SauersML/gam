@@ -4048,7 +4048,7 @@ fn bms_true_hessian_fixed_theta_c12_probe() {
         ..BlockwiseFitOptions::default()
     };
     let fit =
-        crate::custom_family::fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None)
+        crate::custom_family::fit_custom_family_fixed_log_lambdas(&family, &specs, &options)
             .expect("fixed-theta c12 BMS mode must converge and certify M_true");
     assert!(
         fit.inner_cycles < options.inner_max_cycles,

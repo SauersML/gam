@@ -4279,7 +4279,7 @@ impl Zz2155Problem {
         fam.frozen_warp_design = Some(Arc::new(bda));
         let options = BlockwiseFitOptions::default();
         let fit = crate::custom_family::fit_custom_family_fixed_log_lambdas(
-            &fam, &specs, &options, None,
+            &fam, &specs, &options,
         )
         .map_err(|e| format!("fixed-λ inner solve (cycle {cycle}): {e:?}"))?;
         let new_beta_eta = fit.block_states[BinomialMeanWiggleFamily::BLOCK_ETA]

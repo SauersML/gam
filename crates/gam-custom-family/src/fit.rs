@@ -4,6 +4,7 @@
 //! rho-bound machinery.
 
 use super::*;
+use std::borrow::Cow;
 
 /// A descending ray's direction lifted from the inner solve's reduced coordinates
 /// to raw joint order through the identifiability gauge: `d = T·δ`, with no affine
@@ -103,39 +104,17 @@ fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
     })
 }
 
-fn fixed_lambda_warm_start_for_reduced_specs<'a>(
-    warm_start: Option<&'a CustomFamilyWarmStart>,
-    canonical: &crate::identifiability::canonical::CanonicalSpecs,
-) -> Option<&'a ConstrainedWarmStart> {
-    let warm = warm_start?;
-    if !canonical.gauge.is_identity() {
-        return None;
-    }
-    if warm.inner.block_beta.len() != canonical.reduced_specs.len() {
-        return None;
-    }
-    let widths_match = warm
-        .inner
-        .block_beta
-        .iter()
-        .zip(canonical.reduced_specs.iter())
-        .all(|(beta, spec)| beta.len() == spec.design.ncols());
-    widths_match.then_some(&warm.inner)
-}
-
 /// Give every block the output channel its family declares in
 /// [`CustomFamily::output_channel_assignment`], so the identifiability audit does
 /// not read a covariate basis shared by two predictors as an alias (#558). A block
 /// with its own `jacobian_callback` keeps it.
-///
-/// `None` means there is nothing to add.
-pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
+fn wire_output_channels<'a, F: CustomFamily + ?Sized>(
     family: &F,
-    specs: &[ParameterBlockSpec],
-) -> Result<Option<Vec<ParameterBlockSpec>>, CustomFamilyError> {
+    specs: &'a [ParameterBlockSpec],
+) -> Result<Cow<'a, [ParameterBlockSpec]>, CustomFamilyError> {
     validate_blockspecs(specs)?;
     let Some(channels) = family.output_channel_assignment(specs) else {
-        return Ok(None);
+        return Ok(Cow::Borrowed(specs));
     };
     if channels.len() != specs.len() {
         return Err(CustomFamilyError::DimensionMismatch {
@@ -148,10 +127,10 @@ pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
     }
     let n_family_outputs = channels.iter().copied().max().map(|m| m + 1).unwrap_or(1);
     if n_family_outputs <= 1 {
-        return Ok(None);
+        return Ok(Cow::Borrowed(specs));
     }
     if specs.iter().all(|s| s.jacobian_callback.is_some()) {
-        return Ok(None);
+        return Ok(Cow::Borrowed(specs));
     }
     let mut wired = specs.to_vec();
     for (idx, spec) in wired.iter_mut().enumerate() {
@@ -170,9 +149,8 @@ pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
             n_family_outputs,
         }));
     }
-    Ok(Some(wired))
+    Ok(Cow::Owned(wired))
 }
-
 
 pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
@@ -180,8 +158,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    let wired = wire_output_channels(family, specs)?;
-    let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
+    let raw_specs = &*wire_output_channels(family, specs)?;
     validate_blockspecs(raw_specs)?;
 
     // Every blockwise fit passes here, so this is the one place where directions
@@ -683,12 +660,10 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     family: &F,
     raw_specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
-    warm_start: Option<&CustomFamilyWarmStart>,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
     // The same channel wiring the outer entry installs (#558): without it a
     // multi-output family's shared constant columns read as cross-block aliases.
-    let wired = wire_output_channels(family, raw_specs)?;
-    let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(raw_specs);
+    let raw_specs = &*wire_output_channels(family, raw_specs)?;
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
@@ -707,7 +682,6 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
         )?));
     }
     let options = &fixed_options;
-    let reduced_warm_start = fixed_lambda_warm_start_for_reduced_specs(warm_start, &canonical);
     let OuterObjectiveEvalResult {
         objective: penalized_objective,
         inner,
@@ -718,7 +692,7 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
         options,
         &penalty_counts,
         &rho,
-        reduced_warm_start,
+        None,
     )
     .map_err(|refusal| refusal_in_raw_frame(&canonical, refusal))?;
     assemble_fit_at_mode(
@@ -810,8 +784,7 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     // channels are installed first (#558). Without them the latent survival
     // family's constant log-σ column reads as an alias of the mean intercept and
     // a certified mode is refused as still needing reduction (#2714).
-    let wired = wire_output_channels(family, specs)?;
-    let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
+    let raw_specs = &*wire_output_channels(family, specs)?;
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     if !canonical.gauge.is_identity() {
         return Err(refused(
@@ -921,8 +894,7 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     options: &BlockwiseFitOptions,
 ) -> Result<(Vec<Array1<f64>>, bool, usize), CustomFamilyError> {
     // The same channel wiring the outer entry installs (#558).
-    let wired = wire_output_channels(family, raw_specs)?;
-    let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(raw_specs);
+    let raw_specs = &*wire_output_channels(family, raw_specs)?;
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;

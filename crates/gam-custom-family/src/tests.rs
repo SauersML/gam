@@ -1958,7 +1958,7 @@ pub(crate) fn a_workspace_family_never_materializes_its_declared_curvature_979()
     let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
     let specs = declared_dense_quartic_specs();
     let options = declared_dense_quartic_options();
-    fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None)
+    fit_custom_family_fixed_log_lambdas(&family, &specs, &options)
         .expect("the fixed-lambda quartic fit assembles");
     fit_custom_family(&family, &specs, &options).expect("the quartic REML fit must certify");
     assert_eq!(family.dense_declarations.load(Ordering::Relaxed), 0);
@@ -3576,7 +3576,6 @@ fn an_uncertified_fixed_lambda_fit_records_its_cycle_budget_2943() {
         },
         &[spec],
         &options,
-        None,
     ) {
         Err(refusal) => refusal,
         Ok(_) => panic!("one Newton cycle from beta = 0 cannot certify the quartic's mode"),
@@ -4597,7 +4596,6 @@ pub(crate) fn fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_
             compute_covariance: true,
             ..BlockwiseFitOptions::default()
         },
-        None,
     )
     .expect("certified lower-truncated quadratic fit");
     let constrained = fit
