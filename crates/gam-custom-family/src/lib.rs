@@ -160,6 +160,7 @@ mod outer_objective;
 mod penalty_labels;
 mod psi_design;
 mod psi_hyper;
+mod soft_line;
 mod warm_start;
 
 // `pub use ...::*` preserves each item's own visibility (pub stays pub,
