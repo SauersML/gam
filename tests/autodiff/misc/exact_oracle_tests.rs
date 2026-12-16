@@ -55,7 +55,6 @@ fn logit_opts(firth: bool) -> ExternalOptimOptions {
         linear_constraints: None,
         firth_bias_reduction: Some(firth),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

@@ -172,7 +172,6 @@ fn large_scale_convergence_regression() {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
     )
     .expect("large-scale dense Bernoulli-logit fit must succeed");

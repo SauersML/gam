@@ -13,7 +13,6 @@
 //! falls back to BFGS or an EFS variant instead of synthesizing second-order
 //! curvature numerically.
 
-use gam_runtime::warm_start::Session as CacheSession;
 
 use crate::estimate::EstimationError;
 use gam_problem::CustomFamilyError;

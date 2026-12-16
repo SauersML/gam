@@ -16,9 +16,8 @@ use std::fmt;
 pub struct Fingerprint([u8; 32]);
 
 impl Serialize for Fingerprint {
-    /// Serialize as the canonical 64-char lowercase hex string so on-disk
-    /// payloads carrying a `Fingerprint` (e.g. the cross-fit `FitArtifact`
-    /// term identities) are stable and human-readable.
+    /// Serialize as the canonical 64-char lowercase hex string so
+    /// payloads carrying a `Fingerprint` are stable and human-readable.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_hex())
     }

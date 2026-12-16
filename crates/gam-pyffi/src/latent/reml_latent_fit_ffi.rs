@@ -276,7 +276,6 @@ fn glm_reml_fit_latent_impl(
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: RhoPrior::Flat,
-        persistent_warm_start_store: None,
     };
     // `init_lambda` is a smoothing strength at the Python boundary, as on every
     // sibling latent fit; the outer search reads its seed as a log strength.

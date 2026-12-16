@@ -199,7 +199,6 @@ fn glm_reml_outer_row() -> Vec<GradientChannel> {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = array![0.15, 0.1501];
     let analytic = evaluate_externalgradient(
@@ -313,7 +312,6 @@ fn glm_reml_binomial_noncanonical_outer_row() -> Vec<GradientChannel> {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     // Moderate-smoothing ρ: keeps the fit away from both the λ→0 (interpolating,
     // ill-conditioned) and λ→∞ (degenerate null-space) corners.

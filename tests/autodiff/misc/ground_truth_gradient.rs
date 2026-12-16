@@ -197,7 +197,6 @@ fn test_lamlgradient_nonfirthwell_conditioned() {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = array![0.0];
     let analytic = evaluate_externalgradient(
@@ -270,7 +269,6 @@ fn test_lamlgradient_logitwith_firthwell_conditioned() {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = array![0.0];
     let analytic = evaluate_externalgradient(
@@ -344,7 +342,6 @@ fn stress_test_firthgradientvs_conditioning() {
             linear_constraints: None,
             firth_bias_reduction: None,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         };
         let rho = array![0.0];
         let Ok(analytic) = evaluate_externalgradient(

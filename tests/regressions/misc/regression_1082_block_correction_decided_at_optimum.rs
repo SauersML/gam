@@ -115,7 +115,6 @@ fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str)
             linear_constraints: design.linear_constraints.clone(),
             firth_bias_reduction: Some(false),
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
     }
 }

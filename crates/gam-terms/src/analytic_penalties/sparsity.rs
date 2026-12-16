@@ -761,11 +761,6 @@ impl SparsityPenalty {
         self.learnable_weight
     }
 
-    #[must_use]
-    pub fn learns_smoothing(&self) -> bool {
-        self.learnable_smoothing
-    }
-
     /// Local ρ index of the smoothing log-scale, which follows the strength axis
     /// when that axis exists.
     fn smoothing_rho_index(&self) -> usize {

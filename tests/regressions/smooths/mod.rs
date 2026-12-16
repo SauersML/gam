@@ -1,6 +1,5 @@
 mod beta_phi_smooth_plus_parametric;
 mod by_factor_smooth_column_not_loaded_from_cli;
-mod concave_shape_smooth_depends_on_warm_start_store;
 mod constrained_corrected_covariance_is_psd_2705;
 mod convex_shape_smooth_parks_in_linear_corner_1654;
 mod cyclic_bs_cc_outer_loop_terminates;

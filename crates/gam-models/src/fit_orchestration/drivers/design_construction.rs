@@ -297,7 +297,6 @@ fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign
         // Propagate user-supplied rho_prior so the baseline/refit and the
         // joint optimizer minimize the same REML objective.
         rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
     }
 }
 
@@ -4022,7 +4021,6 @@ fn external_opts_for_design(
         linear_constraints: design.linear_constraints.clone(),
         firth_bias_reduction: Some(options.firth_bias_reduction),
         rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
     }
 }
 

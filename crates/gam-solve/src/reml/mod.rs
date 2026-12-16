@@ -36,63 +36,6 @@ mod sparse_exact_penalty;
 
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 
-pub(crate) const PERSISTENT_LATENT_VALUES_CACHE_CAPACITY: usize = 8;
-
-#[derive(Debug)]
-pub(crate) struct PersistentLatentValuesCache {
-    pub(crate) entries: HashMap<String, Array2<f64>>,
-    pub(crate) lru: VecDeque<String>,
-    pub(crate) capacity: usize,
-}
-
-impl Default for PersistentLatentValuesCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
-            capacity: PERSISTENT_LATENT_VALUES_CACHE_CAPACITY,
-        }
-    }
-}
-
-impl PersistentLatentValuesCache {
-    pub(crate) fn lookup(
-        &mut self,
-        key: &str,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        let values = self.entries.get(key)?;
-        if values.dim() != (n_obs, latent_dim) {
-            return None;
-        }
-        let values = values.clone();
-        self.touch(key.to_string());
-        Some(values)
-    }
-
-    pub(crate) fn insert(&mut self, key: String, values: Array2<f64>) {
-        if values.iter().any(|value| !value.is_finite()) {
-            return;
-        }
-        self.entries.insert(key.clone(), values);
-        self.touch(key);
-        while self.entries.len() > self.capacity {
-            let Some(evicted) = self.lru.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evicted);
-        }
-    }
-
-    pub(crate) fn touch(&mut self, key: String) {
-        if let Some(index) = self.lru.iter().position(|queued| queued == &key) {
-            self.lru.remove(index);
-        }
-        self.lru.push_back(key);
-    }
-}
-
 /// Cached state from the most recent successful PIRLS solve, populated by
 /// `updatewarm_start_from` and consumed by the IFT-based warm-start
 /// predictor (`RemlState::predict_warm_start_beta_ift_with_outcome`).
@@ -6750,27 +6693,6 @@ pub(crate) struct RemlState<'a> {
     /// joint pressure skips caching (the streamed path remains available).
     pub(crate) flat_glm_first_step_gram:
         RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
-    /// Stable disk-cache key for the current realized REML surface. Computed
-    /// lazily because it hashes the row-chunked design and data vectors.
-    pub(crate) persistent_warm_start_key: RwLock<Option<String>>,
-    pub(crate) persistent_latent_values_fingerprint: Option<u64>,
-    pub(crate) persistent_latent_values_cache: RwLock<PersistentLatentValuesCache>,
-    pub(crate) analytic_penalty_registry_fingerprint: u64,
-    /// Ensures the process attempts at most one disk restore per surface.
-    pub(crate) persistent_warm_start_loaded: AtomicBool,
-    /// Scoped counter disabling all disk persistence from canonical anchors and
-    /// cost-only posterior/probe evaluations. In-memory warm starts still
-    /// update; loads, writes, and eviction sweeps are suppressed together so a
-    /// probe cannot inherit cache history or mutate it.
-    pub(crate) persistent_warm_start_store_suppression: AtomicUsize,
-    /// Caller-configured cross-process warm-start capability.
-    ///
-    /// Empty by default: in-memory warm starts remain on, while no ambient
-    /// filesystem root is discovered. The estimate constructor attaches the
-    /// explicit capability at most once after nuisance anchoring; clones of the
-    /// capability share its lazy/opened store.
-    pub(crate) persistent_warm_start_store:
-        std::sync::OnceLock<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// #1033: memoized fit-invariant O(n) response/weight scalars.
     ///
     /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),

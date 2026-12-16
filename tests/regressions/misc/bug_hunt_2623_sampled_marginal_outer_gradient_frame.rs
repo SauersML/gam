@@ -93,7 +93,6 @@ fn fixture(n: usize, k: usize, amp: f64) -> Fixture {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     Fixture {
         y,

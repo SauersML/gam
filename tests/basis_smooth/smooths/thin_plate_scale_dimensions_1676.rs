@@ -59,7 +59,6 @@ fn minimal_fit_options() -> FitOptions {
         linear_constraints: None,
         firth_bias_reduction: false,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

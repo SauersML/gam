@@ -976,8 +976,7 @@ pub enum EstimationError {
          {inner_status}, outer status {outer_status}, after {outer_iterations} outer \
          iteration(s); final objective {}; stationarity {stationarity}, \
          step {step}. The best rho checkpoint is \
-         {rho_checkpoint:?} and the resume token is {resume_token:?}; no fitted-model \
-         API was constructed.",
+         {rho_checkpoint:?}; no fitted-model API was constructed.",
         .final_value.map_or_else(
             || "unavailable (this fit has no criterion value)".to_string(),
             |value| format!("{value:.6e}"),
@@ -1006,9 +1005,6 @@ pub enum EstimationError {
         step: FitStationarityEvidence,
         /// Work-preserving smoothing checkpoint; this is not a fit.
         rho_checkpoint: Vec<f64>,
-        /// Opaque durable-cache resume token, when checkpoint persistence was
-        /// enabled for the failed run.
-        resume_token: Option<String>,
     },
 
     #[error("{context}: unified evaluator returned no gradient in {mode} mode")]

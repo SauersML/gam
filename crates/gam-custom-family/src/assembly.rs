@@ -2660,36 +2660,6 @@ impl InnerObjectiveState {
         }
     }
 
-    /// Round-trip form for the on-disk warm-start record. A persisted mode is
-    /// only reusable if the state it was solved at travels with it, so both
-    /// smoothing halves are serialized rather than re-derived from the record's
-    /// ρ (which carries no block/joint split).
-    ///
-    /// `τ` is deliberately NOT part of this pair: it reaches the persisted
-    /// record through the cache KEY
-    /// (`persistent_custom_family_key`), so a record that loads at all was
-    /// written by a family with the identical strength, and `from_parts` takes
-    /// that strength from the loading family. Serializing it as well would give
-    /// the same fact two homes that could disagree.
-    pub(crate) fn to_parts(&self) -> (Vec<Vec<f64>>, Vec<f64>) {
-        (
-            self.block.iter().map(|b| b.to_vec()).collect(),
-            self.joint.clone(),
-        )
-    }
-
-    pub(crate) fn from_parts<F: CustomFamily + ?Sized>(
-        family: &F,
-        block: Vec<Vec<f64>>,
-        joint: Vec<f64>,
-    ) -> Self {
-        Self {
-            block: block.into_iter().map(Array1::from_vec).collect(),
-            joint,
-            jeffreys_strength: family.joint_jeffreys_term_strength(),
-        }
-    }
-
     /// The augmentation strength this state was recorded at. Read by the reuse
     /// gate's own diagnostics so a refusal can say WHICH half of the state
     /// differed.

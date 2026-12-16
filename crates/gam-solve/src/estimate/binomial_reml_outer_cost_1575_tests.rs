@@ -358,7 +358,6 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -542,7 +541,6 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -711,7 +709,6 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -935,7 +932,6 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")

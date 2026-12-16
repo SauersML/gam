@@ -151,7 +151,6 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
         linear_constraints: None,
         firth_bias_reduction,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = Array1::from(vec![0.0_f64, 0.5]);
     let weights = Array1::<f64>::ones(n);

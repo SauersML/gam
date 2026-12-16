@@ -112,7 +112,6 @@ fn aniso_matern_recovers_signal_axis() {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
         kappa_options,
         wiggle: None,

@@ -1823,37 +1823,17 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
 
     // ── Pilot fit: rigid (zero-penalty) to seed coefficients ────────────
     //
-    // The pilot is only a cold-start coefficient initializer. If the caller
-    // supplied a warm-start cache session, the outer optimizer will consume
-    // that ρ seed and the first real inner solve will immediately overwrite
-    // these hints at the cached smoothing point.
-    // Running the rigid pilot in that regime is pure latency at large scale
-    // (the log shows ~15s for n≈196k), and worse, it seeds β at ρ=0 while the
-    // cached outer seed may be far from ρ=0. Loading is read-only, so this
-    // check leaves the entry for the outer optimizer's own `Session::load`.
+    // The pilot is only a cold-start coefficient initializer. Sample size is no
+    // reason to skip it: the coupled objective remains non-concave at small n,
+    // and the n=800 outer-gradient audit demonstrates that its one-step
+    // operating-point hint can still lie outside every startup seed's basin.
     //
-    // The check must use the same validity criterion as the outer optimizer's
-    // cache loader. A poisoned all-boundary checkpoint is not a usable seed:
-    // skipping the pilot for such an entry leaves the subsequent cold seed
-    // validation without coefficient hints, which is exactly the failure mode
-    // this pilot exists to prevent. Sample size is not a substitute for this
-    // evidence: the coupled objective remains non-concave at small n, and the
-    // n=800 outer-gradient audit demonstrates that its one-step operating-point
-    // hint can still lie outside every startup seed's basin.
-    //
-    // A re-solve is not a cold start either (gam#2926). It starts from its
+    // A re-solve is not a cold start (gam#2926). It starts from its
     // converged fit's mode, which the pilot would replace with the optimum of
     // another problem (ρ = 0, no flex blocks), at the pilot's full cost (19.6 s
     // at n = 10000). A block the re-solve drops (the slope, when the chosen arm
     // reads another axis) keeps the one-step pilot's seed above, the #808
     // device for exactly that block.
-    let outer_cache_seed_available = options
-        .cache_session
-        .as_ref()
-        .and_then(|session| session.load())
-        .is_some_and(|entry| {
-            gam_solve::rho_optimizer::cache_entry_would_help_outer(&entry, setup.rho_dim())
-        });
     let kappa_options_ref: &SpatialLengthScaleOptimizationOptions = kappa_options;
     // gam#2994, gam#2995: one objective per model, whatever route the driver
     // takes. The route below (pilot, capability probe, outer search, final fit)

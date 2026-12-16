@@ -97,9 +97,6 @@ pub(crate) fn survival_blockwise_fit_options(
         // the survival family's projected-KKT stationarity contract.
         inner_tol: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
         compute_covariance: true,
-        cache_session: spec.cache_session.clone(),
-        persistent_warm_start_store: spec.persistent_warm_start_store.clone(),
-        cache_mirror_sessions: spec.cache_mirror_sessions.clone(),
         ..BlockwiseFitOptions::default()
     }
 }

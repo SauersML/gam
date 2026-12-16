@@ -114,7 +114,6 @@ fn fit_options(skip_rho_posterior_inference: bool) -> FitOptions {
         linear_constraints: None,
         firth_bias_reduction: false,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

@@ -19,8 +19,7 @@ use gam_data::EncodedDataset;
 /// values) and every field of its request that defines the model, a frozen CTN's
 /// fitted transform included. Two fits with one fingerprint optimize the same
 /// criteria, which is what lets a certified point of the one resume the other.
-/// Left out are the warm start itself, the persistence store, the container type
-/// of the training table and the resource policy: none of them changes a
+/// Left out are the warm start itself, the container type of the training table and the resource policy: none of them changes a
 /// criterion. `None` when an input cannot be fingerprinted; such a fit's point
 /// can only join a later search, never resume one.
 pub fn fit_input_fingerprint(
@@ -30,7 +29,6 @@ pub fn fit_input_fingerprint(
 ) -> Option<String> {
     let mut request = config.clone();
     request.warm_start = None;
-    request.persistent_warm_start_store = None;
     request.training_table_kind = String::new();
     request.resource_policy = None;
     let mut fingerprint = gam_runtime::warm_start::Fingerprinter::new();

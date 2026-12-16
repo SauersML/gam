@@ -24,7 +24,6 @@ fn fit_options(rho_prior: RhoPrior) -> FitOptions {
         linear_constraints: None,
         firth_bias_reduction: false,
         rho_prior,
-        persistent_warm_start_store: None,
     }
 }
 

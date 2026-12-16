@@ -140,7 +140,6 @@ fn large_scale_dense_logit_regression_guard() {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
     )
     .expect("large-scale dense Bernoulli-logit fit must succeed");

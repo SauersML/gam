@@ -20,8 +20,6 @@
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
-//! - `custom_family_persistent_warm_start` — the persistent warm-start cache
-//!   (hosted at crate root since #1521; re-exported into the prelude here).
 //!
 //! Cross-submodule items are `pub(crate)`; each submodule pulls the shared
 //! crate-internal imports below in via `use super::*;`.
@@ -33,12 +31,6 @@
 pub(crate) use gam_problem::{bail_dim_custom, bail_invalid_estim};
 
 // --- crate-internal (gam-solve) imports ---------------------------------
-pub(crate) use crate::custom_family_persistent_warm_start::{
-    capture_fit_artifact,
-    consume_fit_artifact,
-    load_persistent_custom_family_warm_start,
-    store_persistent_custom_family_warm_start,
-};
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
@@ -133,16 +125,6 @@ pub use gam_problem::{
 // `whitened_spectrum` is a submodule hosted inside `joint_newton`; re-export it
 // at the carrier scope so the trust-region tests reach it through `super::*`.
 pub(crate) use joint_newton::whitened_spectrum;
-
-// #1521 carve: the persistent (on-disk) warm-start cache descended into this
-// crate alongside the carrier (was crate-root `custom_family_persistent_warm_start`
-// in gam-solve). Its three entry points are re-imported into the prelude above
-// via `crate::custom_family_persistent_warm_start::{...}`.
-mod custom_family_persistent_warm_start;
-// The one design-matrix hash of the persistent warm-start key, for families
-// whose `persistent_warm_start_fingerprint` covers designs held outside the
-// block specs (gam#3002).
-pub use crate::custom_family_persistent_warm_start::hash_cf_design_matrix;
 
 mod assembly;
 mod block_spec;

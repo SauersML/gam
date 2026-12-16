@@ -970,9 +970,6 @@ fn prepare_model_accepts_time_initializer_when_offset_completes_guard() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -1044,9 +1041,6 @@ fn prepare_model_seeds_structural_time_initializer_when_offset_equals_guard() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -1115,9 +1109,6 @@ fn prepare_model_assigns_distinct_descending_gauge_priorities() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -1199,9 +1190,6 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 

@@ -21,9 +21,6 @@
 pub(crate) use super::*;
 
 pub(crate) use super::sparse_penalty_block_count_from_canonical;
-pub(crate) use crate::persistent_warm_start::{
-    PersistentWarmStartRecord, load_record, store_record,
-};
 pub(crate) use crate::pirls::PirlsWorkspace;
 pub(crate) use gam_linalg::utils::symmetric_spectrum_condition_number;
 pub(crate) use gam_problem::{

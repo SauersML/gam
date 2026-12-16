@@ -1,16 +1,9 @@
 //! On-disk warm-start store.
 //!
-//! Persists periodic checkpoints of in-progress fits so a subsequent run
-//! (possibly after a SIGKILL or weeks later) auto-resumes from the
-//! best-known iterate. Keyed on a SHA-256 fingerprint of the data + fit
-//! spec, so re-fitting the same model on the same data reuses the matching
-//! persisted warm-start entry.
-//!
-//! The store does not choose its own root — [`WarmStartStore::open`] takes one.
-//! High-level fitting accepts an explicit root and carries it through
-//! [`ConfiguredWarmStartStore`]. There is no ambient temp/cache-directory
-//! lookup and no implicit cross-process persistence: omitting the root keeps a
-//! fit disk-silent.
+//! Persists checkpoints of a long optimization so a later run can resume from
+//! the best-known iterate. Keyed on a SHA-256 fingerprint of the data and the
+//! problem's spec. [`WarmStartStore::open`] takes the store's root; there is no
+//! ambient cache directory.
 //!
 //! Layout under that root:
 //!
@@ -59,12 +52,8 @@
 //! oldest entries are evicted to fit. Entries older than
 //! [`StoreOptions::ttl`] (default 30 days) are dropped on every save.
 
-mod configured;
 pub mod key;
-pub mod session;
 pub mod store;
 
-pub use configured::ConfiguredWarmStartStore;
 pub use key::{Fingerprint, Fingerprinter};
-pub use session::Session;
 pub use store::{EntryKind, StoreError, StoreOptions, WarmStartEntry, WarmStartStore};

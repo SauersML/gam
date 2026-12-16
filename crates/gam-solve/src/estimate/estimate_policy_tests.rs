@@ -128,7 +128,6 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             linear_constraints: None,
             firth_bias_reduction: None,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         };
         let fit = optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
             y.view(),
@@ -466,7 +465,6 @@ fn binomial_arming_options(link: InverseLink, sas_link: Option<SasLinkSpec>) -> 
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 
@@ -1734,7 +1732,6 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
 
     let theta = array![0.10, 0.12, -0.18];
@@ -1977,7 +1974,6 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
 
     let theta = array![0.10, 0.12, -0.18];
@@ -2142,7 +2138,6 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
 
     let theta = array![0.10, 0.12, -0.18];
@@ -2401,10 +2396,9 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
     // #2363. The λ-search holds the estimated nuisance ψ fixed so that
     // `F(ρ) = REML(ρ, ψ)` is stationary in ρ (#1074 / #1477 / #2369). Which
     // value gets frozen therefore DEFINES the criterion the outer search
-    // minimizes — so if it is captured at whatever solve the persistent
-    // warm-start cache happened to steer the search into first, a cold machine
-    // and a warm machine minimize different criteria and legitimately report
-    // different fits (measured: the same Beta fit at REML −6.382e2 cold and
+    // minimizes — so if it is captured at whatever solve a donated
+    // start steers the search into first, a cold and a warm-started fit
+    // minimize different criteria and report different fits (measured: the same Beta fit at REML −6.382e2 cold and
     // −7.408e2 warm).
     //
     // The contract this pins is the repair: ψ is anchored at the symmetric
@@ -2442,8 +2436,8 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         "the anchored Beta precision must be a finite positive value; got {anchored_phi}"
     );
 
-    // A caller-supplied warm β and a different heuristic λ are exactly what the
-    // persistent cache donates. Neither may move the frozen value by one ulp.
+    // A caller-supplied warm β and a different heuristic λ are exactly what a
+    // warm start donates. Neither may move the frozen value by one ulp.
     let seeded = beta_precision_anchor_state(&y, &w, &x, &cfg);
     let donated_beta = array![0.35, -1.7, 2.4];
     seeded.setwarm_start_original_beta(Some(donated_beta.view()));
@@ -2485,349 +2479,6 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
             .map(|value| value.to_bits())
             .collect::<Vec<_>>(),
         "the predictor the anchor hands the search must not depend on the donated warm β either"
-    );
-
-    // And it must refuse to run at all once the on-disk session is open: from
-    // that point the inner solve reloads the cached β, so an anchor taken there
-    // would be cache-dependent again.
-    let attached = beta_precision_anchor_state(&y, &w, &x, &cfg);
-    let directory = tempfile::tempdir().expect("create explicit warm-start root");
-    attached.attach_persistent_warm_start_store(
-        crate::persistent_warm_start::configured_store(directory.path().join("warm")),
-    );
-    let refusal = freeze_lambda_search_nuisance_at_canonical_anchor(
-        &attached,
-        &resolved,
-        1,
-        None,
-    );
-    assert!(
-        matches!(refusal, Err(EstimationError::InvalidInput(_))),
-        "anchoring after the persistent layer is attached must be a typed refusal, not a \
-         silently cache-dependent freeze; got {refusal:?}"
-    );
-    assert_eq!(
-        attached.frozen_beta_phi.load(Ordering::Relaxed),
-        0,
-        "a refused anchor must not leave a partially-established freeze behind"
-    );
-}
-
-/// One arm of the cold/prime/warm cache-invariance matrix: a complete
-/// production fit through the external-design entry point, with the on-disk
-/// persistent warm-start layer either structurally disabled or engaged.
-fn cache_invariance_arm(
-    family: &LikelihoodSpec,
-    y: &Array1<f64>,
-    w: &Array1<f64>,
-    x: &Array2<f64>,
-    persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-) -> ExternalOptimResult {
-    let offset = Array1::<f64>::zeros(y.len());
-    let s_list: Vec<PenaltySpec> = one_penalty_non_intercept(x.ncols())
-        .into_iter()
-        .map(PenaltySpec::Dense)
-        .collect();
-    let opts = ExternalOptimOptions {
-        family: family.clone(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        skip_rho_posterior_inference: true,
-        max_iter: 80,
-        tol: 1e-7,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: persistent_warm_start_store.clone(),
-    };
-    optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
-        y.view(),
-        w.view(),
-        x.clone(),
-        offset.view(),
-        s_list,
-        None,
-        None,
-        &opts,
-    )
-    .unwrap_or_else(|error| {
-        panic!(
-            "a fit must succeed regardless of cache state (persist={}): \
-             {error:?}",
-            persistent_warm_start_store.is_some()
-        )
-    })
-}
-
-/// Signed ulp distance between two finite `f64`s, using the standard
-/// monotone-ordering trick so the count is meaningful across zero.
-fn ulp_distance(left: f64, right: f64) -> i128 {
-    let order = |value: f64| -> i128 {
-        let bits = value.to_bits() as i64;
-        if bits < 0 {
-            (i64::MIN - bits) as i128
-        } else {
-            bits as i128
-        }
-    };
-    order(left) - order(right)
-}
-
-/// Describe the first coordinate at which two arms disagree BITWISE, or `None`
-/// when every coordinate is bit-identical. The description carries the ulp
-/// distance so a regression report says how far the value moved, not just that
-/// it moved.
-fn first_bitwise_gap(cold: &[f64], warm: &[f64]) -> Option<String> {
-    if cold.len() != warm.len() {
-        return Some(format!(
-            "layout differs: cold len={} warm len={}",
-            cold.len(),
-            warm.len()
-        ));
-    }
-    cold.iter()
-        .zip(warm.iter())
-        .enumerate()
-        .find(|(_, (a, b))| a.to_bits() != b.to_bits())
-        .map(|(index, (a, b))| {
-            format!(
-                "coordinate {index}: cold={a:.17e} warm={b:.17e} ulps={} |Δ|={:.3e}",
-                ulp_distance(*a, *b),
-                (a - b).abs()
-            )
-        })
-}
-
-/// Deterministic `n`-row covariate grid shared by the estimated-nuisance
-/// cache-invariance fixtures.
-fn nuisance_invariance_design(n: usize) -> (Array2<f64>, Vec<f64>) {
-    let mut x = Array2::<f64>::zeros((n, 4));
-    let mut grid = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = (i as f64 + 0.5) / n as f64;
-        x[[i, 0]] = 1.0;
-        x[[i, 1]] = 2.0 * t - 1.0;
-        x[[i, 2]] = (2.0 * std::f64::consts::PI * t).sin();
-        x[[i, 3]] = (2.0 * std::f64::consts::PI * t).cos();
-        grid.push(t);
-    }
-    (x, grid)
-}
-
-#[test]
-fn estimated_nuisance_fits_land_in_the_same_place_cold_and_warm_2363() {
-    // #2363, the OUTCOME half of the contract the mechanism test above pins:
-    // a fit must be a function of (data, model spec) alone. The persistent
-    // warm-start cache may change how fast the search gets there — it donates a
-    // ρ seed and a warm β — but never where it lands.
-    //
-    // The three families here are the ones whose outer criterion carries an
-    // ESTIMATED nuisance frozen across the λ-search (Gamma shape, Tweedie φ,
-    // Beta precision). Freezing a value the cache had steered the search into
-    // made cold and warm machines minimize different criteria; this asserts
-    // they now minimize the same one and report the same fit.
-    //
-    // Each family runs against one test-owned empty root: cold arms carry no
-    // capability, the priming arm writes through the explicit capability, and
-    // the warm arm reuses the same clone-shared store. No machine history or
-    // concurrent lane can enter the attribution.
-    //
-    // The comparison is BITWISE on the criterion, on β and on the certified
-    // log-λ. Approximate agreement is the wrong contract here: the defect this
-    // guards agreed to three or four digits on two of the three families and was
-    // still a different objective, so any tolerance wide enough to absorb solver
-    // wobble is also wide enough to absorb the next instance of the bug.
-    let n = 160usize;
-    let (x, grid) = nuisance_invariance_design(n);
-    let w = Array1::<f64>::ones(n);
-
-    let gamma_y = Array1::from_iter(grid.iter().enumerate().map(|(i, t)| {
-        let mu = (0.3 + 0.9 * (2.0 * std::f64::consts::PI * t).sin()).exp();
-        mu * if i % 3 == 0 { 0.72 } else { 1.18 }
-    }));
-    let tweedie_y = Array1::from_iter(grid.iter().enumerate().map(|(i, t)| {
-        let mu = (0.1 + 1.1 * (2.0 * std::f64::consts::PI * t).sin()).exp();
-        if i % 5 == 0 {
-            0.0
-        } else {
-            mu * if i % 2 == 0 { 0.62 } else { 1.31 }
-        }
-    }));
-    let beta_y = Array1::from_iter(grid.iter().enumerate().map(|(i, t)| {
-        let eta = 1.8 * (2.0 * std::f64::consts::PI * t).sin();
-        let mu = 1.0 / (1.0 + (-eta).exp());
-        (mu + if i % 2 == 0 { 0.07 } else { -0.07 }).clamp(0.02, 0.98)
-    }));
-
-    let cases: [(&str, LikelihoodSpec, &Array1<f64>); 3] = [
-        (
-            "gamma_estimated_shape",
-            LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            &gamma_y,
-        ),
-        (
-            "tweedie_estimated_phi",
-            LikelihoodSpec::new(
-                ResponseFamily::Tweedie { p: 1.5 },
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            &tweedie_y,
-        ),
-        (
-            "beta_estimated_precision",
-            LikelihoodSpec::new(
-                ResponseFamily::Beta { phi: 8.0 },
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            &beta_y,
-        ),
-    ];
-
-    let mut failures: Vec<String> = Vec::new();
-    for (name, family, y) in &cases {
-        let cache_directory = tempfile::tempdir().expect("create private cache root");
-        let cache = crate::persistent_warm_start::configured_store(
-            cache_directory.path().join("warm"),
-        );
-        let cold = cache_invariance_arm(family, y, &w, &x, None);
-        // CONTROL, before the cache is involved at all: a second cold arm.
-        //
-        // Every difference below is attributed to the cache, and that
-        // attribution is only sound if the fit is bitwise reproducible with the
-        // cache held fixed. If cold-vs-cold already differs, the subject is not
-        // cache invariance at all and no amount of work on the cache would
-        // close it. Measured here rather than assumed, because this test's
-        // whole claim is an attribution.
-        let failures_before_case = failures.len();
-        let cold_again = cache_invariance_arm(family, y, &w, &x, None);
-        if let Some(gap) = first_bitwise_gap(
-            cold.beta.as_slice().expect("contiguous cold β"),
-            cold_again.beta.as_slice().expect("contiguous second cold β"),
-        ) {
-            failures.push(format!(
-                "[{name}] CONTROL FAILED — two COLD fits differ, so the differences below \
-                 are not attributable to the cache: {gap}"
-            ));
-        }
-        if let Some(gap) = first_bitwise_gap(
-            cold.log_lambdas.as_slice().expect("contiguous cold log-λ"),
-            cold_again
-                .log_lambdas
-                .as_slice()
-                .expect("contiguous second cold log-λ"),
-        ) {
-            failures.push(format!(
-                "[{name}] CONTROL FAILED — two COLD fits' log-λ differ: {gap}"
-            ));
-        }
-        drop(cache_invariance_arm(
-            family,
-            y,
-            &w,
-            &x,
-            Some(cache.clone()),
-        ));
-        let warm = cache_invariance_arm(
-            family,
-            y,
-            &w,
-            &x,
-            Some(cache.clone()),
-        );
-
-        if cold.outer_converged != warm.outer_converged {
-            failures.push(format!(
-                "[{name}] the convergence verdict depends on cache state: cold={} warm={}",
-                cold.outer_converged, warm.outer_converged
-            ));
-        }
-        // BITWISE, not "close". Numerically close state is not interchangeable
-        // provenance for a profiled objective: the whole failure mode this issue
-        // documents is two runs that agreed to several digits and still sat on
-        // different criteria. An approximate bound would have to be set above
-        // whatever wobble the current solver happens to produce, and would then
-        // stop measuring the invariant and start measuring the wobble. The
-        // reports carry the ulp distance so a regression says how far it moved.
-        match (cold.reml_score, warm.reml_score) {
-            (Some(cold_score), Some(warm_score)) => {
-                if let Some(gap) = first_bitwise_gap(
-                    std::slice::from_ref(&cold_score),
-                    std::slice::from_ref(&warm_score),
-                ) {
-                    failures.push(format!(
-                        "[{name}] the outer criterion depends on cache state: {gap}"
-                    ));
-                }
-            }
-            // Presence itself is part of the invariant: a fit that has a
-            // criterion cold and none warm (or the reverse) is exactly the
-            // cache-dependent provenance this guard exists to catch.
-            (Some(_), None) | (None, Some(_)) => {
-                let (cold_score, warm_score) = (cold.reml_score, warm.reml_score);
-                failures.push(format!(
-                    "[{name}] the outer criterion's EXISTENCE depends on cache state: \
-                     cold={cold_score:?} warm={warm_score:?}"
-                ));
-            }
-            // Neither arm reported a criterion: the absence agrees, so there is
-            // no cache-dependent provenance to report here.
-            (None, None) => {}
-        }
-        if let Some(gap) = first_bitwise_gap(
-            cold.beta.as_slice().expect("contiguous cold β"),
-            warm.beta.as_slice().expect("contiguous warm β"),
-        ) {
-            failures.push(format!(
-                "[{name}] the coefficients depend on cache state: {gap}"
-            ));
-        }
-        if let Some(gap) = first_bitwise_gap(
-            cold.log_lambdas.as_slice().expect("contiguous cold log-λ"),
-            warm.log_lambdas.as_slice().expect("contiguous warm log-λ"),
-        ) {
-            failures.push(format!(
-                "[{name}] the certified log-λ depends on cache state: {gap}"
-            ));
-        }
-        // PROVENANCE for whatever differed above: did the warm arm SEARCH from
-        // the seeded optimum, or re-certify it in place?
-        //
-        // The cache hit logs `action=resume-and-recertify` and installs the
-        // prior fit's ρ as `initial_rho`
-        // (`rho_optimizer/run.rs`, the `CacheSeedDecision::ExactFinal` arm),
-        // plus the prior β as an inner seed. If that point is already
-        // certified, the outer search has nothing to do and must return it
-        // unchanged -- so a warm arm reporting ANY outer iterations is
-        // re-deriving a point it was handed, and the ~1e-9 drift in the
-        // certified log-λ follows from that rather than from the cache
-        // carrying wrong state.
-        //
-        // Two readings, opposite fixes, and the iteration count separates them:
-        // warm iterations == 0 means the seed was returned and the difference
-        // is elsewhere; warm iterations > 0 means it searched. Reported only
-        // when this case actually failed, so a green run stays quiet.
-        if failures.len() > failures_before_case {
-            failures.push(format!(
-                "[{name}] PROVENANCE: cold iters={} |g|={:.6e} | warm iters={} |g|={:.6e} \
-                 (a warm arm that re-certifies a seeded optimum in place must report 0 \
-                 outer iterations; anything else re-derived a point it was given)",
-                cold.iterations, cold.finalgrad_norm, warm.iterations, warm.finalgrad_norm,
-            ));
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "a warm cache changed WHERE the fit landed, not just how fast it got there:\n{}",
-        failures.join("\n")
     );
 }
 

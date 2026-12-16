@@ -42,4 +42,3 @@ gam-linalg-test-support = { path = "../gam-linalg-test-support" }
 num-dual = "0.14.1"
 rand = "0.10.1"
 rand_distr = "0.6.0"
-tempfile = "3.27.0"

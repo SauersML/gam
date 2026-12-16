@@ -507,35 +507,10 @@ pub struct BlockwiseFitOptions {
     /// When `outer_score_subsample` is already `Some(...)` the auto
     /// path is bypassed entirely (caller-provided masks always win).
     pub auto_outer_subsample: bool,
-    /// Optional persistent warm-start cache session. When `Some`, the
-    /// outer smoothing optimizer consults the on-disk cache before
-    /// starting (to seed θ from the last accepted iterate) and writes
-    /// checkpoints + a final entry on completion. When `None`, the fit
-    /// runs cold and writes nothing — the default for unit tests and
-    /// any caller that pinned a deterministic optimum.
-    ///
-    /// Callers that need cross-process reuse must supply the session
-    /// explicitly; ordinary workflow fits leave this empty so refit-heavy
-    /// loops do not touch the shared on-disk store.
-    pub cache_session: Option<Arc<gam_runtime::warm_start::Session>>,
     /// A prior fit's certified outer point to start from (`warm_start_from`,
     /// gam#3002). Every outer driver that reads options takes it through
     /// `OuterProblem::with_warm_start`; see [`WarmStart`].
     pub warm_start: Option<WarmStart>,
-    /// Explicit fit-owned cross-process store. Unlike `cache_session`, which is
-    /// one caller-keyed outer-iterate stream, this capability owns the shared
-    /// response-keyed record and descriptor-keyed artifact namespaces too.
-    ///
-    /// `None` is disk-silent. The high-level configuration constructs this
-    /// lazily from an explicit root; no custom-family fit discovers ambient
-    /// temp/cache state.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Optional mirror sessions that receive a copy of the final-result
-    /// finalize() write. Callers can use this to broadcast a converged ρ to
-    /// additional keyspace(s) so future fits with related structure can
-    /// warm-start from this run. Writes still pass through the session rate
-    /// limiter, so mirroring checkpoints does not add unbounded I/O.
-    pub cache_mirror_sessions: Vec<Arc<gam_runtime::warm_start::Session>>,
     /// Optional bundle of cross-block (full-width) penalties, paired with
     /// their current `log λ` values from the outer ρ vector. When `Some`,
     /// the inner joint-Newton primitives add the contributions
@@ -627,10 +602,7 @@ impl Default for BlockwiseFitOptions {
             early_exit_threshold: None,
             outer_score_subsample: None,
             auto_outer_subsample: true,
-            cache_session: None,
             warm_start: None,
-            persistent_warm_start_store: None,
-            cache_mirror_sessions: Vec::new(),
             joint_penalties: None,
         }
     }

@@ -246,7 +246,6 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
         kappa_options: SpatialLengthScaleOptimizationOptions {
             enabled: true,
@@ -377,7 +376,6 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
         kappa_options: SpatialLengthScaleOptimizationOptions {
             enabled: true,

@@ -288,7 +288,6 @@ fn duchon_gaussian_smooth_baseline_is_fast() {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         },
     );
     let elapsed = start.elapsed().as_secs_f64();

@@ -86,7 +86,6 @@ pub fn canonical_standard_fit_options(
         rho_prior: Default::default(),
         // Explicit opt-in only. Clones share the same lazy/opened store handle;
         // no formula fit consults ambient process state.
-        persistent_warm_start_store: config.persistent_warm_start_store.clone(),
     }
 }
 

@@ -82,7 +82,6 @@ fn options() -> ExternalOptimOptions {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

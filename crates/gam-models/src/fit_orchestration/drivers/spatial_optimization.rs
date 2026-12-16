@@ -7081,9 +7081,6 @@ fn try_exact_joint_latent_coord_optimization(
                 .hyper_dirs()
                 .map_err(EstimationError::InvalidInput)?;
             let design_revision = Some(self.cache.design_revision());
-            let registry_for_key = self.cache.analytic_penalties();
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
             let mut eval = evaluate_joint_reml_outer_eval_at_theta(
                 &mut self.evaluator,
                 self.cache.design(),
@@ -7122,11 +7119,10 @@ fn try_exact_joint_latent_coord_optimization(
             self.cache
                 .ensure_theta(theta)
                 .map_err(EstimationError::InvalidInput)?;
-            let registry_for_key = self.cache.analytic_penalties();
             let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
             if latent_joint_criterion_has_driver_terms(
                 latent.id_mode(),
-                registry_for_key.is_some(),
+                self.cache.analytic_penalties().is_some(),
             ) {
                 // The outer problem disables the fixed point for this
                 // criterion (see `latent_joint_criterion_has_driver_terms`),
@@ -7141,8 +7137,6 @@ fn try_exact_joint_latent_coord_optimization(
                 .cache
                 .hyper_dirs()
                 .map_err(EstimationError::InvalidInput)?;
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
             evaluate_joint_reml_efs_at_theta(
                 &mut self.evaluator,
                 self.cache.design(),
@@ -7162,9 +7156,6 @@ fn try_exact_joint_latent_coord_optimization(
                 return f64::INFINITY;
             }
             let design_revision = Some(self.cache.design_revision());
-            let registry_for_key = self.cache.analytic_penalties();
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
             let result = {
                 let design = self.cache.design();
                 self.evaluator.evaluate_cost_only(
@@ -7240,24 +7231,6 @@ fn try_exact_joint_latent_coord_optimization(
             "latent-coordinate-joint",
         )?,
     };
-    let registry_for_key = ctx.cache.analytic_penalties();
-    ctx.evaluator
-        .set_analytic_penalty_registry(registry_for_key.as_deref());
-    ctx.evaluator
-        .set_persistent_latent_values_fingerprint(latent.values.id_mode());
-    if let Some(cached_t) = ctx
-        .evaluator
-        .load_persistent_latent_values(latent.values.n_obs(), latent.values.latent_dim())
-    {
-        let cached_t: Array2<f64> = cached_t;
-        for (dst, src) in theta0
-            .slice_mut(s![rho_dim..rho_dim + latent_flat_dim])
-            .iter_mut()
-            .zip(cached_t.iter())
-        {
-            *dst = *src;
-        }
-    }
     let (auxiliary_lower, auxiliary_upper) = latent_joint_auxiliary_domain(
         theta0.slice(s![rho_dim..]),
         latent_flat_dim,
@@ -7363,13 +7336,10 @@ fn try_exact_joint_latent_coord_optimization(
     let flat_t = theta_star
         .slice(s![rho_dim..rho_dim + latent_flat_dim])
         .to_owned();
-    let mut fitted_latent_values =
-        Array2::<f64>::zeros((latent.values.n_obs(), latent.values.latent_dim()));
     for n in 0..latent.values.n_obs() {
         for axis in 0..latent.values.latent_dim() {
-            let value = flat_t[n * latent.values.latent_dim() + axis];
-            fitted_latent_values[[n, axis]] = value;
-            final_data[[n, latent.feature_cols[axis]]] = value;
+            final_data[[n, latent.feature_cols[axis]]] =
+                flat_t[n * latent.values.latent_dim() + axis];
         }
     }
     let optimized = fit_term_collection_forspecwith_heuristic_log_lambdas(
@@ -7382,8 +7352,6 @@ fn try_exact_joint_latent_coord_optimization(
         family,
         options,
     )?;
-    ctx.evaluator
-        .store_persistent_latent_values(&fitted_latent_values);
     let mut fit = optimized.fit;
     fit.set_criterion(Some(result.final_value));
     Ok(FittedTermCollectionWithSpec {

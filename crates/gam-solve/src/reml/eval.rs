@@ -376,14 +376,14 @@ impl<'a> RemlState<'a> {
             }
         };
         let cost = |rho: &Array1<f64>| {
-            self.without_persistent_warm_start_store(|| self.compute_cost(rho))
+            self.compute_cost(rho)
                 .map_err(|error| error.to_string())
         };
         // NUTS leapfrog gradients need the criterion value and gradient at the
         // same rho; compute them through one value+gradient outer evaluation so
         // the inner PIRLS solve and IFT state are shared by construction.
         let cost_and_gradient = |rho: &Array1<f64>| {
-            self.without_persistent_warm_start_store(|| self.compute_cost_and_gradient(rho))
+            self.compute_cost_and_gradient(rho)
                 .map_err(|error| error.to_string())
         };
         let outcome = match escalator.rho_posterior_adequacy(

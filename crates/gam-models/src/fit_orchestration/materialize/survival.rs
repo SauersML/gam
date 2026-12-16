@@ -956,9 +956,6 @@ pub(crate) fn materialize_survival<'a>(
             timewiggle_block: prepared.timewiggle_block,
             linkwiggle_block: None,
             baseline_chart,
-            cache_session: None,
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: Vec::new(),
         };
         Ok::<_, String>(SurvivalLocationScaleFitRequest {
             data: data.values.view(),
@@ -1262,7 +1259,6 @@ pub(crate) fn materialize_survival<'a>(
                     weibull_seed,
                     penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
                 },
-                persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             })
         }
         SurvivalLikelihoodMode::LocationScale => {

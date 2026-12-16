@@ -100,7 +100,6 @@ fn fit_options(request_rho_posterior: bool) -> FitOptions {
         linear_constraints: None,
         firth_bias_reduction: false,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

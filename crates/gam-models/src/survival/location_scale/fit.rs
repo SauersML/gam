@@ -821,9 +821,6 @@ pub(crate) fn fit_survival_location_scale_terms(
             timewiggle_block: spec.timewiggle_block.clone(),
             linkwiggle_block,
             baseline_theta_tangents: baseline.map(|b| Arc::new(b.tangents.clone())),
-            cache_session: spec.cache_session.clone(),
-            persistent_warm_start_store: spec.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: spec.cache_mirror_sessions.clone(),
         })
     };
     // The ρ domain of every block that owns a ρ coordinate (time, threshold,

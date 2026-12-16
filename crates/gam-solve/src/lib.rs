@@ -22,7 +22,6 @@ pub mod model_types;
 pub mod objective_base;
 pub mod parallel_strategy;
 pub mod penalty_invariance;
-pub mod persistent_warm_start;
 pub mod pirls;
 pub(crate) mod priority_selection;
 pub mod progress_log;
@@ -43,8 +42,6 @@ pub mod structure_search;
 pub mod topology_formula;
 pub mod topology_selector;
 pub mod topology_stack_gaussian;
-pub mod warm_start_artifact;
-pub mod warm_start_transfer;
 
 pub use evidence::{
     StackingCertificate, StackingCheckpoint, StackingConfig, StackingError, StackingWeights,
