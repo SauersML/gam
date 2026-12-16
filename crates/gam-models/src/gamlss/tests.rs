@@ -12,14 +12,7 @@
 use super::*;
 // Helpers exercised only by these tests; imported here (not at module scope)
 // so they are not flagged unused in a non-test `--lib` build.
-use super::binomial_q_derivs::{
-    binomial_neglog_q_derivatives_cloglog_closed_form,
-    binomial_neglog_q_derivatives_logit_closed_form,
-    binomial_neglog_q_derivatives_probit_closed_form,
-    binomial_neglog_q_fourth_derivative_cloglog_closed_form,
-    binomial_neglog_q_fourth_derivative_logit_closed_form,
-    binomial_neglog_q_fourth_derivative_probit_closed_form,
-};
+use super::binomial_q_derivs::{cloglog_stack, logit_stack, probit_stack};
 use super::dispersion_family::dispersion_row_kernel;
 
 use super::test_support::{binomial_location_scale_nll_tower, dispersion_tweedie_nll_generic};
@@ -237,7 +230,6 @@ pub(crate) fn binomial_location_scale_joint_hessian_matches_single_sourced_tower
                 jet.d2,
                 jet.d3,
                 &link,
-                true,
             )
             .expect("row tower");
 
@@ -528,42 +520,32 @@ pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> Paramet
 }
 
 #[test]
-pub(crate) fn gaussian_joint_psi_firstweights_score_ls_carries_logb_chain_rule_factor() {
+pub(crate) fn gaussian_row_score_ls_carries_logb_chain_rule_factor() {
     let y = array![1.1];
     let etamu = array![0.3];
     let eta_ls = array![-0.2];
     let weights = array![2.5];
     let rows =
         gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let firstweights = gaussian_joint_psi_firstweights(&rows, &array![0.0], &array![1.0]);
+    let score_ls = rows.row(0).gradient_hessian().0[1];
     let sigma = crate::sigma_link::logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls[0]);
     let kappa = 1.0 - TEST_SIGMA_FLOOR / sigma;
     let standardized_residual = (y[0] - etamu[0]) / sigma;
     let expected = kappa * (weights[0] - weights[0] * standardized_residual.powi(2));
 
     assert!(
-        (firstweights.score_ls[0] - expected).abs() <= 1e-12,
-        "Under the logb link σ = b + exp(η_ls), d/dη_ls of weight*(ln σ + 0.5(y-μ)^2/σ^2) carries the chain-rule factor κ = 1 - b/σ, so the row score must equal κ*(weight - n_i). The helper coded {} but the κ-corrected expectation is {}.",
-        firstweights.score_ls[0],
-        expected
-    );
-    assert!(
-        (firstweights.objective_psirow[0] - expected).abs() <= 1e-12,
-        "With mu_psi=0 and eta_psi=1, the exact psi objective derivative must equal κ*(weight - n_i) (κ = 1 - b/σ from the logb chain rule). The helper coded {} but the κ-corrected expectation is {}.",
-        firstweights.objective_psirow[0],
+        (score_ls - expected).abs() <= 1e-12,
+        "Under the logb link σ = b + exp(η_ls), d/dη_ls of weight*(ln σ + 0.5(y-μ)^2/σ^2) carries the chain-rule factor κ = 1 - b/σ, so the row score must equal κ*(weight - n_i). The row gives {} but the κ-corrected expectation is {}.",
+        score_ls,
         expected
     );
 }
 
 #[test]
 pub(crate) fn cloglog_binomial_right_tail_derivatives_stay_finite() {
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_cloglog_closed_form(1.0, 1.0, 1000.0);
-    let m4 = binomial_neglog_q_fourth_derivative_cloglog_closed_form(1.0, 1.0, 300.0);
-
-    assert_eq!(m1, 0.0);
-    assert_eq!(m2, 0.0);
-    assert_eq!(m3, 0.0);
-    assert_eq!(m4, 0.0);
+    for q in [300.0, 1000.0] {
+        assert_eq!(cloglog_stack(1.0, 1.0, q), [0.0; 4], "q={q}");
+    }
 }
 
 #[test]
@@ -572,8 +554,7 @@ pub(crate) fn cloglog_binomial_fractional_right_tail_keeps_y0_branch() {
     let weight = 2.0;
     let q = 300.0;
     let expected = weight * (1.0 - y) * q.exp();
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_cloglog_closed_form(y, weight, q);
-    let m4 = binomial_neglog_q_fourth_derivative_cloglog_closed_form(y, weight, q);
+    let [m1, m2, m3, m4] = cloglog_stack(y, weight, q);
 
     assert!(m1.is_finite());
     assert!(m2.is_finite());
@@ -596,8 +577,7 @@ pub(crate) fn logit_binomial_tail_derivatives_are_exact_not_clipped() {
     let denom = 1.0 + t;
     let s_exact = t / (denom * denom);
 
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_logit_closed_form(1.0, 1.0, q);
-    let m4 = binomial_neglog_q_fourth_derivative_logit_closed_form(1.0, 1.0, q);
+    let [m1, m2, m3, m4] = logit_stack(1.0, 1.0, q);
 
     // The clipped surrogate would have reported ~1e-10; the exact value is
     // ~1.9e-22, twelve orders of magnitude smaller.
@@ -627,8 +607,7 @@ pub(crate) fn logit_binomial_tail_derivatives_are_exact_not_clipped() {
 #[test]
 pub(crate) fn probit_binomial_incompatible_tail_keeps_mills_score() {
     let q = 40.0;
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_probit_closed_form(0.0, 1.0, q);
-    let m4 = binomial_neglog_q_fourth_derivative_probit_closed_form(0.0, 1.0, q);
+    let [m1, m2, m3, m4] = probit_stack(0.0, 1.0, q);
 
     assert!(
         m1 > 39.0 && m1 < 41.0,
@@ -709,36 +688,6 @@ pub(crate) fn binomial_location_scale_loglik_uses_tail_stable_standard_links() {
     assert!(
         rel <= 1e-14,
         "cloglog tail likelihood must use exp(q) survival algebra, got {cloglog_ll}, expected {expected}"
-    );
-}
-
-#[test]
-pub(crate) fn gaussian_joint_psisecondweights_eta_ab_term_carries_logb_chain_rule_factor() {
-    let y = array![1.1];
-    let etamu = array![0.3];
-    let eta_ls = array![-0.2];
-    let weights = array![2.5];
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let secondweights = gaussian_joint_psisecondweights(
-        &rows,
-        &array![0.0],
-        &array![0.0],
-        &array![0.0],
-        &array![0.0],
-        &array![0.0],
-        &array![1.0],
-    );
-    let sigma = crate::sigma_link::logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls[0]);
-    let kappa = 1.0 - TEST_SIGMA_FLOOR / sigma;
-    let standardized_residual = (y[0] - etamu[0]) / sigma;
-    let expected = kappa * (weights[0] - weights[0] * standardized_residual.powi(2));
-
-    assert!(
-        (secondweights.objective_psi_psirow[0] - expected).abs() <= 1e-12,
-        "With only eta_psi_psi=1 active, the Gaussian second psi objective contribution from the linear η_ls term carries the logb chain-rule factor κ = 1 - b/σ, so it must equal κ*(weight - n_i). The helper coded {} but the κ-corrected expectation is {}.",
-        secondweights.objective_psi_psirow[0],
-        expected
     );
 }
 
@@ -1886,44 +1835,6 @@ pub(crate) fn gaussian_log_sigmaweight_directional_derivative_matches_finite_dif
 
     let fd = (w_plus - w_minus) / (2.0 * eps);
     assert!((dw[0] - fd).abs() < 1e-6, "dw={} fd={}", dw[0], fd);
-}
-
-#[test]
-pub(crate) fn gaussian_sigma_helper_matches_exact_exp_link() {
-    let eta0 = 701.0_f64;
-    let eta = array![eta0];
-    let (sigma, d1, d2, d3, d4) = exp_sigma_derivs_up_to_fourth_array(eta.view());
-    let coded_sigma = safe_exp(eta0);
-    assert!(
-        (sigma[0] - coded_sigma).abs() < 1e-30,
-        "Gaussian sigma helper should evaluate the exact exp sigma link at eta={eta0}; got {} vs {}",
-        sigma[0],
-        coded_sigma
-    );
-    assert!(
-        (d1[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper first derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d1[0],
-        sigma[0]
-    );
-    assert!(
-        (d2[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper second derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d2[0],
-        sigma[0]
-    );
-    assert!(
-        (d3[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper third derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d3[0],
-        sigma[0]
-    );
-    assert!(
-        (d4[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper fourth derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d4[0],
-        sigma[0]
-    );
 }
 
 #[test]
@@ -3457,37 +3368,6 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
 
 // Sibling oracle: μ also depends on ψ. Used by the joint psi-second-order
 // guardrail; the original oracle leaves μ fixed in ψ.
-pub(crate) fn gaussian_negloglik_log_sigma_psi_full_numdual<D: DualNum<f64> + Copy>(
-    beta_mu: D,
-    beta_ls: D,
-    psi: D,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    x_mu0: &Array1<f64>,
-    x_ls0: &Array1<f64>,
-    x_mu_psi: &Array1<f64>,
-    x_ls_psi: &Array1<f64>,
-    x_mu_psi_psi: &Array1<f64>,
-    x_ls_psi_psi: &Array1<f64>,
-) -> D {
-    let half = D::from(0.5);
-    let mut out = D::zero();
-    for i in 0..y.len() {
-        let x_mu = D::from(x_mu0[i])
-            + psi * D::from(x_mu_psi[i])
-            + half * psi * psi * D::from(x_mu_psi_psi[i]);
-        let eta_mu = x_mu * beta_mu;
-        let x_ls = D::from(x_ls0[i])
-            + psi * D::from(x_ls_psi[i])
-            + half * psi * psi * D::from(x_ls_psi_psi[i]);
-        let eta_ls = x_ls * beta_ls;
-        let sigma = D::from(TEST_SIGMA_FLOOR) + eta_ls.exp();
-        let resid = D::from(y[i]) - eta_mu;
-        out += D::from(weights[i]) * (half * (resid / sigma).powi(2) + sigma.ln());
-    }
-    out
-}
-
 // Oracle with multi-column designs (β vectors). Used by the joint
 // static-Hessian guardrail and its directional derivatives.
 pub(crate) fn gaussian_negloglik_logb_dense_numdual<D: DualNum<f64> + Copy>(
@@ -3546,16 +3426,15 @@ pub(crate) fn gaussian_joint_static_hessian_matches_autodiff() {
 
     let rows =
         gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let weights0 =
-        gaussian_joint_psi_firstweights(&rows, &Array1::zeros(y.len()), &Array1::zeros(y.len()));
+    let (hmumu, hmu_ls, h_ls_ls) = gaussian_locscale_observed_joint_row_coeffs(&rows);
     let xmu_dense = DenseOrOperator::Borrowed(&xmu);
     let xls_dense = DenseOrOperator::Borrowed(&x_ls);
     let analytic = gaussian_joint_hessian_from_designs(
         &xmu_dense,
         &xls_dense,
-        &weights0.hmumu,
-        &weights0.hmu_ls,
-        &weights0.h_ls_ls,
+        &hmumu,
+        &hmu_ls,
+        &h_ls_ls,
     )
     .expect("gaussian joint static hessian from designs");
 
@@ -3631,7 +3510,7 @@ pub(crate) fn gaussian_joint_static_hessian_matches_autodiff() {
 
     // OBSERVED curvature contract (#1561 cutover from block-Fisher #566/#684):
     // the analytic joint Hessian is now the OBSERVED penalized Hessian at every
-    // block (`gaussian_joint_psi_firstweights` ships `hmu_ls = 2κm`,
+    // block (the row ships `hmu_ls = 2κm`,
     // `h_ls_ls = κ'(a−n)+2κ²n`), exactly what the AD ground truth differentiates.
     // The score stays the exact observed gradient (joint Newton still lands on
     // the true MLE), and the observed curvature is the LAML determinant/EDF
@@ -4033,73 +3912,6 @@ pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
     );
 }
 
-#[test]
-pub(crate) fn gaussian_joint_psi_second_order_terms_match_autodiff() {
-    // ψ-coupled scenario: both μ and η_ls depend on ψ via per-row
-    // first/second drift vectors, with non-trivial coefficients.
-    let y = array![0.25, -0.4, 1.1, 0.05, -0.2];
-    let weights = array![1.0, 0.7, 1.3, 0.9, 1.1];
-    let x_mu0 = array![1.0, -0.35, 0.6, 0.1, 0.45];
-    let x_ls0 = array![0.8, -0.25, 0.45, -0.1, 0.3];
-    let x_mu_psi = array![0.2, 0.15, -0.1, 0.05, 0.3];
-    let x_ls_psi = array![0.18, -0.12, 0.25, -0.2, 0.07];
-    let x_mu_psi_psi = array![0.04, -0.03, 0.05, 0.06, -0.02];
-    let x_ls_psi_psi = array![0.05, -0.03, 0.04, 0.07, -0.04];
-    // β_ls chosen so η_ls ≈ −0.4 (κ ≈ 0.985, noticeably less than 1).
-    let beta_mu0 = 0.35_f64;
-    let beta_ls0 = -0.4_f64;
-
-    // Per-row predictor drifts.
-    let etamu = &x_mu0 * beta_mu0;
-    let eta_ls = &x_ls0 * beta_ls0;
-    let zmu_psi = &x_mu_psi * beta_mu0;
-    let z_ls_psi = &x_ls_psi * beta_ls0;
-    let zmu_psi_psi = &x_mu_psi_psi * beta_mu0;
-    let z_ls_psi_psi = &x_ls_psi_psi * beta_ls0;
-
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let secondweights = gaussian_joint_psisecondweights(
-        &rows,
-        &zmu_psi,
-        &z_ls_psi,
-        &zmu_psi,
-        &z_ls_psi,
-        &zmu_psi_psi,
-        &z_ls_psi_psi,
-    );
-    let analytic = secondweights.objective_psi_psirow.sum();
-
-    // AD: differentiate the full ψ-dependent oracle twice in ψ at ψ=0.
-    let (_, _, ad) = second_derivative(
-        |psi| {
-            gaussian_negloglik_log_sigma_psi_full_numdual(
-                num_dual::Dual2::from_re(beta_mu0),
-                num_dual::Dual2::from_re(beta_ls0),
-                psi,
-                &y,
-                &weights,
-                &x_mu0,
-                &x_ls0,
-                &x_mu_psi,
-                &x_ls_psi,
-                &x_mu_psi_psi,
-                &x_ls_psi_psi,
-            )
-        },
-        0.0,
-    );
-
-    let diff = (analytic - ad).abs();
-    assert!(
-        diff <= 1e-10,
-        "Gaussian joint ψ-ψ objective mismatch (κ < 1, μ and σ both ψ-dependent): analytic={} ad={} diff={}",
-        analytic,
-        ad,
-        diff
-    );
-}
-
 pub(crate) fn assert_close_matrix(a: &Array2<f64>, b: &Array2<f64>, tol: f64, label: &str) {
     assert_eq!(a.dim(), b.dim(), "{label} shape mismatch");
     let max_err = a
@@ -4246,8 +4058,9 @@ impl Zz2155Problem {
             .map_err(|e| format!("wiggle design: {e}"))?;
         let mut curvature = Array1::<f64>::zeros(n);
         for row in 0..n {
-            let (_, m2, _) = base_family
-                .neglog_q_derivatives(base_family.y[row], base_family.weights[row], working_q[row])
+            let (y, weight) = (base_family.y[row], base_family.weights[row]);
+            let [_, m2, ..] = base_family
+                .loss_derivatives(y, weight, working_q[row], false)
                 .map_err(|e| format!("row curvature: {e}"))?;
             curvature[row] = if m2.is_finite() && m2 > 0.0 { m2 } else { 0.0 };
         }
@@ -4524,7 +4337,6 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
                     &v,
                 )
                 .expect("second information derivative")
-                .expect("second information derivative present")
         };
         let mut scale = 0.0_f64;
         let mut worst = 0.0_f64;
