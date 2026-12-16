@@ -415,9 +415,9 @@ fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
 }
 
 /// Whether a solve that read `oldest` one window ago cannot meet `targets` in the
-/// cycles left at the rate it held since. The targets scale with the gradient and the objective, so both ends
-/// are measured against the current ones: against its own, an iterate whose gradient
-/// falls by a constant factor per cycle would show no progress.
+/// cycles left at the rate it held since. The targets scale with the gradient and the
+/// objective, so both ends are measured against the current ones: against its own, an
+/// iterate whose gradient falls by a constant factor per cycle would show no progress.
 fn contracts_too_slowly(
     oldest: &[f64; 3],
     reading: &[f64; 3],
