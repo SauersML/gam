@@ -19,9 +19,10 @@
 //! (gam#2680).
 
 use super::{
-    ISplineBoundary, initializewiggle_knots_from_seed, ispline_modelling_interval,
+    ISplineBoundary, ispline_modelling_interval,
     ispline_value_and_first_derivative, standard_normal_quantile,
 };
+use gam_terms::basis::{auto_knot_vector_1d_quantile, quantile_knot_support};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
 
@@ -232,9 +233,11 @@ pub fn ctn_scores(h: &Array1<f64>) -> Result<Array1<f64>, String> {
     Ok(h.mapv(|value| value.clamp(lower, upper)))
 }
 
-/// The clamped knot vector for a response column. Interior knots come from the
-/// wiggle seed, in units of the span so that they move with the unit of the
-/// response; the boundary knots sit at `[min − guard, max + guard]`.
+/// The clamped knot vector for a response column. The interior knots sit at
+/// quantiles of the distinct responses, so a skewed or heavy-tailed response
+/// has its knots where its rows are; the boundary knots sit at
+/// `[min − guard, max + guard]`. A response with fewer distinct values than
+/// requested knots gets one knot per value.
 pub(crate) fn ctn_response_knots(
     response: ArrayView1<'_, f64>,
     response_degree: usize,
@@ -243,21 +246,28 @@ pub(crate) fn ctn_response_knots(
     let interior = response_num_internal_knots.checked_sub(2).ok_or_else(|| {
         format!("response_num_internal_knots must be at least 2, got {response_num_internal_knots}")
     })?;
-    let response_min = response.iter().copied().fold(f64::INFINITY, f64::min);
-    let response_max = response.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let span = response_max - response_min;
-    if !(span > 0.0 && span.is_finite()) {
-        return Err(format!("the response spans no interval: [{response_min}, {response_max}]"));
-    }
-    let unit = response.mapv(|y| (y - response_min) / span);
+    let mut sorted = response.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let (response_min, response_max) = match sorted[..] {
+        [min, .., max] if max > min && (max - min).is_finite() => (min, max),
+        _ => return Err("the response needs two distinct finite values".to_string()),
+    };
+    let interior = interior.min(quantile_knot_support(&sorted).len());
     // The value basis has degree `response_degree + 1`.
-    let mut knots = initializewiggle_knots_from_seed(unit.view(), response_degree + 1, interior)?
-        .mapv(|u| response_min + span * u);
-    let guard = span * CTN_RESPONSE_SUPPORT_GUARD_FRACTION;
-    let repeats = response_degree + 2;
-    let upper = knots.len() - repeats;
+    let degree = response_degree + 1;
+    let placed = auto_knot_vector_1d_quantile(response, interior, degree).map_err(|e| e.to_string())?;
+    if placed.degree != degree {
+        return Err(format!(
+            "a transformation of degree {degree} needs at least {} rows, got {}",
+            degree + 1,
+            response.len()
+        ));
+    }
+    let mut knots = placed.knots;
+    let guard = (response_max - response_min) * CTN_RESPONSE_SUPPORT_GUARD_FRACTION;
+    let upper = knots.len() - (degree + 1);
     knots
-        .slice_mut(ndarray::s![..repeats])
+        .slice_mut(ndarray::s![..=degree])
         .fill(response_min - guard);
     knots
         .slice_mut(ndarray::s![upper..])
@@ -361,6 +371,26 @@ mod tests {
             assert!((value - 1.0e-8).abs() < 1e-20 && (slope * unit * 9.018 - 1.0e-8).abs() < 1e-20);
         }
         assert!(ctn_response_knots(aview1(&[2.0; 5]), 3, 5).is_err());
+    }
+
+    #[test]
+    fn the_knots_of_a_skewed_response_split_its_rows_evenly() {
+        let rows = 1000;
+        let response = Array1::from_shape_fn(rows, |i| {
+            standard_normal_quantile((i as f64 + 0.5) / rows as f64).expect("a quantile").exp()
+        });
+        let knots = ctn_response_knots(response.view(), 3, 10).expect("response knots");
+        let inner = &knots.as_slice().expect("contiguous")[4..knots.len() - 4];
+        assert_eq!(inner.len(), 8 + 2);
+        for pair in inner.windows(2) {
+            let held = response.iter().filter(|&&y| pair[0] <= y && y < pair[1]).count();
+            assert!(held.abs_diff(rows / 9) <= 1, "{held} rows in {pair:?}");
+        }
+        // Ties: one knot at the one value between the extremes, none for two values.
+        let count = |y: &[f64]| ctn_response_knots(aview1(y), 3, 10).expect("knots").len() - 2 * 5;
+        assert_eq!(count(&[0.0, 1.0, 1.0, 1.0, 0.0, 2.0]), 1);
+        assert_eq!(count(&[0.0, 1.0, 1.0, 1.0, 0.0]), 0);
+        assert!(ctn_response_knots(aview1(&[0.0, 1.0, 2.0]), 3, 10).is_err());
     }
 
     #[test]
