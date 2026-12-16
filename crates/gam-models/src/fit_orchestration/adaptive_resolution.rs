@@ -100,26 +100,13 @@ fn complete_fit(
         Some(standard) if standard.evidence_only => {
             let complete = FitConfig {
                 evidence_only: false,
-                start_log_strengths: log_strengths(standard),
+                start_log_strengths: standard.log_strengths(),
                 ..config.clone()
             };
             fit_once(formula, data, &complete)
         }
         _ => Ok(evidence),
     }
-}
-
-/// The strengths `result` ended at ([`FitOptions::start_log_strengths`]).
-fn log_strengths(result: &StandardFitResult) -> Option<Vec<f64>> {
-    let blocks = &result.design.penaltyinfo;
-    let log_lambdas = &result.fit.log_lambdas;
-    (log_lambdas.len() == blocks.len()).then(|| {
-        log_lambdas
-            .iter()
-            .zip(blocks)
-            .map(|(log_lambda, block)| log_lambda - block.penalty.normalization_scale.ln())
-            .collect()
-    })
 }
 
 /// The next size of `current` whose evidence is certified better, with the
@@ -153,7 +140,7 @@ fn certified_refinement(
         .as_ref()
         .is_some_and(|certificate| !certificate.lambdas_railed.is_empty());
     let config = FitConfig {
-        start_log_strengths: log_strengths(current_standard).filter(|_| !railed),
+        start_log_strengths: current_standard.log_strengths().filter(|_| !railed),
         ..config.clone()
     };
     let term_count = current_standard.adaptive_bases.len();

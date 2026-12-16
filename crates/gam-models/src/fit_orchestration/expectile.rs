@@ -745,7 +745,7 @@ pub(super) fn fit_expectile_laws(
         offset,
         spec,
         family: materialized_family,
-        options,
+        mut options,
         kappa_options,
         wiggle,
         coefficient_groups,
@@ -904,6 +904,9 @@ pub(super) fn fit_expectile_laws(
         }
         last_kkt = (kkt, kkt_bound);
         last_rho_checkpoint = result.fit.log_lambdas.to_vec();
+        // The next weights differ from these in the rows that changed sides, so
+        // its search starts where this one ended.
+        options.start_log_strengths = result.log_strengths();
         let target_asymmetry = Array1::from_shape_fn(n, |i| if sign[i] { tau } else { 1.0 - tau });
         let (entered_at, cycle_length) = match generalized_since {
             Some(entered) => entered,
