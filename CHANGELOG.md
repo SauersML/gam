@@ -114,6 +114,10 @@
   and node. The cumulative incidence is a Gauss-Legendre integral split at the baseline's knots,
   and it completes to one with the overall survival exactly.
 
+- **A transformation-normal model predicts the posterior mean, and its observation interval works.**
+  `predict` and `gam predict` returned the mean at the fitted coefficients, without the correction
+  for their uncertainty. `predict(..., interval=0.95, observation_interval=True)`, which the
+  documentation describes, was refused for every such model.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard

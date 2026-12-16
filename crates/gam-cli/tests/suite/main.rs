@@ -24,6 +24,7 @@ mod regression_predict_cli_surfaces_covariance_provenance;
 mod predict_uncertainty_keeps_the_mean;
 mod regression_separated_binomial_predict_round_trips_2273;
 mod report_smooth_curve;
+mod transformation_normal_prediction;
 mod royston_parmar_survival_band_3560;
 mod spline_scan_persistence_acceptance_2302;
 mod support;

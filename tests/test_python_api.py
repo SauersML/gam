@@ -827,6 +827,23 @@ def test_transformation_normal_predicts_without_raw_pgs(
     assert np.all(np.isfinite(cond_mean))
 
 
+def test_transformation_normal_returns_its_observation_interval() -> None:
+    """The documented call: the quantiles of a fresh response beside the posterior mean."""
+    _require_extension()
+    y = np.exp(np.random.default_rng(0).standard_normal(256))
+    model = gamfit.fit({"y": y}, "y ~ 1", transformation_normal=True)
+
+    point = np.asarray(model.predict({"y": y[:3]}), dtype=float)
+    band = model.predict(
+        {"y": y[:3]}, interval=0.95, observation_interval=True, return_type="dict"
+    )
+
+    np.testing.assert_array_equal(band["mean"], point)
+    assert np.all(np.asarray(band["observation_lower"], dtype=float) < point)
+    assert np.all(point < np.asarray(band["observation_upper"], dtype=float))
+    assert "std_error" not in band and "mean_lower" not in band
+
+
 def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
     synthetic_large_scale_factory: typing.Any, tmp_path: typing.Any
 ) -> None:
