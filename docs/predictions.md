@@ -54,6 +54,7 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 | `mean_plugin` | The mean at the estimated coefficients. Slightly different under a curved link. |
 | `linear_predictor_plugin` | The linear predictor at the estimated coefficients. |
 | `posterior_mean_standard_error` | Standard error on the response scale. |
+| `linear_predictor_standard_error` | Standard error of the linear predictor. |
 | `noise_scale` | The fitted scale, for [location-scale models](location-scale.md). |
 
 [Marginal-slope](marginal-slope.md) models name the prediction `mean`, and
