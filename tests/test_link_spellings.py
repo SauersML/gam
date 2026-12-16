@@ -1,4 +1,4 @@
-"""A link can be named in the formula and by ``link=``.
+"""A link can be named in the formula, by ``link=`` or in both.
 
 A spelling that a fit does not read, or that disagrees with another one, once made no difference
 and no error (#3014, #3298).
@@ -64,8 +64,8 @@ def data():
             ["single-component mixture"],
         ),
         (
-            f"{SURVIVAL} + link(type=cauchit)",
-            {"survival_likelihood": "location-scale", "link": "flexible(cauchit)"},
+            f"{SURVIVAL} + link(type=flexible(cauchit))",
+            {"survival_likelihood": "location-scale"},
             ["single-component mixture"],
         ),
         (
