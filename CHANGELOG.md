@@ -31,6 +31,11 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **`duchon(x1, x2, x3)` fits past about 190,000 rows.** A Gaussian Duchon smooth of that size went
+  to a different estimator, the residual cascade, which refused in 3-D and was slower and less
+  accurate in 2-D. It now keeps its own basis at every size. At n = 525,000 the 3-D fit takes 12
+  minutes and 19 GB, and the 2-D fit 14 s instead of 50 s.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

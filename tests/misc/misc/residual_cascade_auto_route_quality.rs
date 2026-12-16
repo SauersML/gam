@@ -252,7 +252,7 @@ fn past_cliff_fit_from_formula_propagates_refinement_proof_capacity() {
     );
     let data = sample(3, n);
     let cfg = gaussian_config();
-    let error = match fit_from_formula("y ~ duchon(x1, x2, x3)", &data, &cfg) {
+    let error = match fit_from_formula("y ~ matern(x1, x2, x3)", &data, &cfg) {
         Ok(_) => panic!("automatic refinement must propagate its proof capacity"),
         Err(error) => error,
     };
