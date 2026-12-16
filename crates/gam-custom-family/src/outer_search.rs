@@ -83,12 +83,9 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     use gam_solve::model_types::CoefficientModeSelection;
     match coefficient_objective_homotopy_seed(family, specs, options, layout, rho_prior, rho0) {
         Ok(Some(seed)) => {
-            log::debug!("[OUTER] objective homotopy: {:?}", seed.certificate);
             return (
                 Some(seed.warm_start),
-                CoefficientModeSelection::ObjectiveHomotopy {
-                    steps: seed.certificate.steps,
-                },
+                CoefficientModeSelection::ObjectiveHomotopy { steps: seed.steps },
             );
         }
         Ok(None) => {}
@@ -98,19 +95,21 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
         return (caller, CoefficientModeSelection::UniqueMode);
     }
     match anchored_continuation_seed(family, specs, options, layout, rho_prior, rho_anchor, rho0) {
-        Ok(seed) => {
-            log::debug!("[OUTER] anchored continuation: {:?}", seed.certificate);
-            (
-                Some(seed.warm_start),
-                CoefficientModeSelection::AnchoredContinuation {
-                    steps: seed.certificate.steps,
-                    endpoint_discrepancy: seed.certificate.endpoint_discrepancy,
-                },
-            )
-        }
+        Ok(seed) => (
+            Some(seed.warm_start),
+            CoefficientModeSelection::AnchoredContinuation {
+                steps: seed.steps,
+                endpoint_discrepancy: seed.endpoint_discrepancy,
+            },
+        ),
         Err(refusal) => {
             log::debug!("[OUTER] anchored continuation declined: {refusal}");
-            (caller, declined_continuation_selection(&refusal))
+            (
+                caller,
+                CoefficientModeSelection::SeedSelected {
+                    reason: refusal.to_string(),
+                },
+            )
         }
     }
 }

@@ -4,8 +4,8 @@
 //! nonconvex its `argmin` is a set, so `V` is a function of ρ only once a
 //! selection rule fixes which element is meant. `anchored_continuation_seed`
 //! supplies that rule: `θ̂(ρ)` is the endpoint of the continuation from the
-//! effective-df-floor anchor, where the term sits on its penalty nullspace and
-//! the mode is unique.
+//! most smoothed point, where the term sits on its penalty nullspace and the
+//! mode is unique.
 //!
 //! These tests are built on a fixture whose two modes are known in closed form,
 //! and — critically — they include a CONTROL that proves the fixture actually
@@ -13,8 +13,8 @@
 //! no matter what the code did.
 use super::*;
 use crate::anchored_continuation::{
-    AnchoredContinuationRefusal, ContinuationRefinement, anchored_continuation_seed,
-    coefficient_objective_homotopy_seed, continuation_refinement_decision,
+    AnchoredContinuationRefusal, ContinuationSeed, MAX_REFINEMENTS, SweptEndpoint,
+    anchored_continuation_seed, coefficient_objective_homotopy_seed, settle_on_one_mode,
 };
 use crate::penalty_labels::penalty_label_layout_with_joint;
 use crate::test_support::outerobjectivegradienthessian_labeled;
@@ -204,310 +204,57 @@ impl CustomFamily for TiltedDoubleWellFamily {
 
 const TILT: f64 = 0.3;
 
-/// A continuation path with a SCRIPTED endpoint sequence.
-///
-/// The ladder's stopping rule is a property of the sequence of endpoints, not of
-/// any one comparison, so the fixtures below drive the whole ladder rather than
-/// a single decision. Scripting the criterion values is what lets the #2612
-/// shape — an agreement that a further refinement leaves — be asserted without
-/// a nonconvex fixture that takes minutes to produce it.
-struct ScriptedContinuationPath {
-    /// Criterion value returned for the sweep at `2^k` steps, index `k`. The
-    /// last entry repeats for any deeper refinement.
-    criterion_by_refinement: Vec<f64>,
-    sweeps: std::cell::RefCell<Vec<usize>>,
-    /// The depth this witness declares, or `None` to be priced by the production
-    /// corrector budget (gam#2612).
-    refinement_budget: Option<usize>,
-}
-
-impl ScriptedContinuationPath {
-    /// A scripted path priced by the production corrector budget, for the fixtures that
-    /// assert what that budget buys.
-    fn new(criterion_by_refinement: Vec<f64>) -> Self {
-        Self {
-            criterion_by_refinement,
-            sweeps: std::cell::RefCell::new(Vec::new()),
-            refinement_budget: None,
-        }
-    }
-
-    /// A scripted path refined through its WHOLE script: one rung per entry, so
-    /// `len - 1` refinements (gam#2612).
-    ///
-    /// A script is a witness, not a fit. It runs no correctors — [`Self::sweep`] returns a
-    /// canned criterion value — so the corrector budget does not price it, and a script
-    /// written to show a shape needs exactly the rungs that shape takes. `ecfd2c33ee`
-    /// obtained this by passing `outer_max_iter = 100` to the then-parameterized budget,
-    /// which is `floor(log2 100) - 1 = 5`, the depth its six-rung trail needs; the depth is
-    /// now taken from the script itself so it cannot drift from it.
-    fn walking_its_whole_script(criterion_by_refinement: Vec<f64>) -> Self {
-        let refinement_budget = Some(criterion_by_refinement.len().saturating_sub(1));
-        Self {
-            criterion_by_refinement,
-            sweeps: std::cell::RefCell::new(Vec::new()),
-            refinement_budget,
-        }
-    }
-
-    fn criterion_for(&self, steps: usize) -> f64 {
-        let index = steps.trailing_zeros() as usize;
-        let last = self.criterion_by_refinement.len() - 1;
-        self.criterion_by_refinement[index.min(last)]
-    }
-}
-
-impl crate::anchored_continuation::RefinedContinuationPath for ScriptedContinuationPath {
-    fn sweep(
-        &self,
-        steps: usize,
-    ) -> Result<crate::anchored_continuation::SweptEndpoint, AnchoredContinuationRefusal> {
-        self.sweeps.borrow_mut().push(steps);
-        let criterion = self.criterion_for(steps);
-        Ok(crate::anchored_continuation::SweptEndpoint {
+/// Refine a path whose sweep at `2^k` steps ends at the criterion value `script[k]`. Also
+/// returns the step counts it was swept with.
+fn follow_script(
+    script: &[f64],
+    max_refinements: usize,
+) -> (Result<ContinuationSeed, AnchoredContinuationRefusal>, Vec<usize>) {
+    // The criterion is resolved to `1/(2n) = 1e-6`.
+    let observations = 500_000;
+    let mut sweeps = Vec::new();
+    let seed = settle_on_one_mode(observations, max_refinements, |steps| {
+        sweeps.push(steps);
+        let criterion = script[steps.trailing_zeros() as usize];
+        Ok(SweptEndpoint {
             warm_start: crate::assembly::ConstrainedWarmStart {
                 rho: array![0.0],
-                // The endpoint's state stands in for the mode; it tracks the
-                // criterion so the state discrepancy and the criterion
-                // agreement move together, as they do on a real path.
                 block_beta: vec![array![criterion]],
                 active_sets: vec![None],
                 cached_inner: None,
             },
-            criterion_value: criterion,
+            predictors: vec![criterion],
+            criterion,
         })
-    }
-
-    fn resolves_steps(&self, refined_steps: usize) -> bool {
-        1.0 / refined_steps as f64 > f64::EPSILON
-    }
-
-    fn endpoint_discrepancy(
-        &self,
-        steps: usize,
-        coarser: &crate::assembly::ConstrainedWarmStart,
-        finer: &crate::assembly::ConstrainedWarmStart,
-    ) -> Result<f64, AnchoredContinuationRefusal> {
-        // The scripted endpoints carry the criterion in their own state, so the
-        // discrepancy is a function of the two endpoints alone. `steps` is
-        // still the rung the ladder is asking about, and the ladder refines
-        // only by doubling — asserting that here is what keeps this stand-in
-        // honest about the contract it stands in for, rather than discarding
-        // the one input it does not otherwise read.
-        assert!(
-            steps.is_power_of_two(),
-            "the refinement ladder asked for an endpoint discrepancy at {steps} steps, which is \
-             not a doubling of the anchored sweep"
-        );
-        Ok((coarser.block_beta[0][0] - finer.block_beta[0][0]).abs())
-    }
-
-    fn label(&self) -> &'static str {
-        "scripted"
-    }
-
-    fn refinement_budget(&self) -> usize {
-        self.refinement_budget
-            .unwrap_or_else(crate::anchored_continuation::continuation_refinement_budget)
-    }
-
-    fn observation_count(&self) -> usize {
-        SCRIPTED_OBSERVATIONS
-    }
+    });
+    (seed, sweeps)
 }
 
-/// The observation count the scripted criterion is summed over. The ladder is
-/// judged in the criterion's own units against `τ_stat = 1/(2n)`, so this sets
-/// the resolution the fixtures below are written against: `1e-6`.
-const SCRIPTED_OBSERVATIONS: usize = 500_000;
-
-/// #2661's guarantee, asserted as the property it actually is: **the refinement
-/// loop terminates in bounded work**, whatever the sequence does.
-///
-/// The original form of this test asserted a per-refinement contraction ratio,
-/// which #2612 measured cannot read this ladder at all — the endpoint sequence
-/// is mode-valued, so its discrepancies alternate between `O(1)` and the
-/// corrector's floor and never exhibit a rate. The requirement #2661 stated
-/// ("each round doubles the number of full corrector solves, so accepting
-/// arbitrarily slow progress makes the loop operationally unbounded") is
-/// preserved exactly, and is now bounded as the resource it is.
+/// Each refinement doubles the solves, so a path that creeps toward its limit must end within
+/// its budget (#2661).
 #[test]
-fn arbitrarily_slow_progress_still_terminates_in_bounded_work_2661() {
-    // A criterion that creeps toward its limit by a factor 0.999 per refinement:
-    // strictly improving, never agreeing to `τ_stat = 1e-6`.
+fn a_creeping_path_ends_within_its_budget_2661() {
     let script: Vec<f64> = (0..40).map(|k| 1.0 + 0.999_f64.powi(k)).collect();
-    let path = ScriptedContinuationPath::new(script);
-    let options = double_well_options();
-    let budget = crate::anchored_continuation::continuation_refinement_budget();
-    let refusal = match crate::anchored_continuation::certify_refined_continuation(&path, &options, false) {
-        Ok(certified) => panic!(
-            "a creeping criterion must terminate with a typed refusal, not a certificate at \
-             {} steps",
-            certified.certificate.steps
-        ),
-        Err(refusal) => refusal,
-    };
-    match refusal {
-        AnchoredContinuationRefusal::RefinementBudgetExhausted {
-            refinements,
-            max_refinements,
-            ..
-        } => {
-            assert_eq!(max_refinements, budget);
-            assert_eq!(refinements, budget);
+    let (seed, sweeps) = follow_script(&script, MAX_REFINEMENTS);
+    match seed.map(|seed| seed.steps) {
+        Err(AnchoredContinuationRefusal::NotSettled { trail, .. }) => {
+            assert_eq!(trail.len(), MAX_REFINEMENTS);
         }
-        other => panic!("a creeping criterion produced the wrong typed refusal: {other:?}"),
+        other => panic!("a creeping criterion gave {other:?}"),
     }
-    // The bound is on WORK, so the work is what is asserted: the ladder ran the
-    // budgeted number of refinements and not one sweep more.
-    assert_eq!(
-        *path.sweeps.borrow(),
-        (0..=budget).map(|k| 1usize << k).collect::<Vec<_>>(),
-        "the ladder must run exactly the sweeps its budget allows"
-    );
+    assert_eq!(sweeps, (0..=MAX_REFINEMENTS).map(|k| 1 << k).collect::<Vec<usize>>());
 }
 
-/// The bound is the seed ladder's own declared corrector budget, and the outer
-/// search's stop cannot move it (#4566).
+/// The measured path of #2612: 2 and 4 steps agree on a mode that 8 steps leave, and from
+/// there on the endpoint stays. The early agreement must neither certify nor refuse.
 #[test]
-fn the_refinement_budget_is_the_seed_ladders_corrector_budget_2661() {
-    let budget = crate::anchored_continuation::continuation_refinement_budget();
-    let correctors = (1usize << (budget + 1)) - 1;
-    assert!(
-        correctors <= crate::anchored_continuation::CONTINUATION_SEED_CORRECTOR_BUDGET,
-        "a ladder through D={budget} refinements runs {correctors} correctors, which must fit \
-         in the declared seed budget {}",
-        crate::anchored_continuation::CONTINUATION_SEED_CORRECTOR_BUDGET
-    );
-    assert!(
-        ((1usize << (budget + 2)) - 1) > crate::anchored_continuation::CONTINUATION_SEED_CORRECTOR_BUDGET,
-        "D={budget} must be the LARGEST depth the declared seed budget affords, otherwise the \
-         ladder is refusing paths the budget can pay for"
-    );
-    assert!(
-        budget >= crate::anchored_continuation::REQUIRED_CONSECUTIVE_AGREEMENTS + 1,
-        "a budget below the fewest refinements that can produce a verdict is a disablement, \
-         not a budget: D={budget}"
-    );
-
-    // The decoupling itself is the signature: the budget reads no outer count,
-    // so no outer stop -- bounded or unbounded -- can move the ladder's depth.
-    // Read through the retired expression `floor(log2(outer_max_iter)) - 1`, the
-    // shipped unbounded outer search would give D = 62, a ladder of 2^63
-    // correctors, which is the operationally unbounded loop #2661 closed. The
-    // two brackets above are the whole verdict: D is the largest depth the
-    // declared corrector budget pays for, whatever that budget is set to.
-}
-
-/// The #2612 shape, from the direction the penguins fixture cannot be run in
-/// under a second: **an agreement that a further refinement LEAVES must not be
-/// certified, and must not be refused either.**
-///
-/// Scripted from the measured stride-4 trail — two coarse sweeps landing on one
-/// mode, the next refinement landing on another, then a plateau — so the assert
-/// is on the exact sequence that used to produce
-/// `endpoint discrepancy violates the dyadic contraction premise:
-///  1.713372e0 / 3.328619e-5`.
-#[test]
-fn a_plateau_a_later_refinement_leaves_is_neither_certified_nor_refused_2612() {
-    // steps 1, 2, 4 : one mode        (an agreement at 2->4)
-    // steps 8, 16, 32: another mode   (disagreement at 8, then agreements)
-    let script = vec![10.607, 11.387, 11.387, 10.594, 10.594, 10.594];
-    let path = ScriptedContinuationPath::walking_its_whole_script(script);
-    let options = double_well_options();
-    let certified = crate::anchored_continuation::certify_refined_continuation(&path, &options, false).expect(
-        "a ladder that changes branch and then settles must certify, not refuse: the coarse \
-         pair's agreement was never a discretization error, so it cannot be a contraction \
-         baseline",
-    );
-    // Certification must NOT have happened at the coarse plateau (4 steps): the
-    // whole point is that a further refinement left it.
-    assert_eq!(
-        certified.certificate.steps, 32,
-        "the ladder certified at the plateau a later refinement left"
-    );
-    assert!(
-        certified.certificate.consecutive_agreements >= 2,
-        "certification must rest on more than one refinement agreeing"
-    );
-    assert!(
-        certified.certificate.criterion_agreement <= certified.certificate.criterion_resolution,
-        "the certificate's own claim must hold: {:.3e} <= {:.3e}",
-        certified.certificate.criterion_agreement,
-        certified.certificate.criterion_resolution,
-    );
-    // And the state discrepancy at that point is NOT what certified it — on this
-    // script it is exactly zero, but on the real fixture it sits at `5.4e-5`
-    // against an `inner_tol` of `1e-5`, which is why it cannot be the verdict.
-    assert_eq!(
-        *path.sweeps.borrow(),
-        vec![1, 2, 4, 8, 16, 32],
-        "the ladder must have refined past the coarse plateau"
-    );
-}
-
-/// One agreement is not a certificate. Pinned separately so a future change that
-/// drops [`REQUIRED_CONSECUTIVE_AGREEMENTS`] to one has to argue with the
-/// measured counterexample rather than with a comment.
-#[test]
-fn a_single_agreement_does_not_certify_2612() {
-    let path = ScriptedContinuationPath::walking_its_whole_script(vec![
-        10.607, 11.387, 11.387, 10.594, 10.594, 10.594,
-    ]);
-    let options = double_well_options();
-    let certified = crate::anchored_continuation::certify_refined_continuation(&path, &options, false)
-        .expect("this script settles");
-    assert!(
-        certified.certificate.steps > 4,
-        "a single agreement (2 -> 4) certified, which the measured stride-4 trail shows is \
-         wrong: the 8-step sweep leaves that mode"
-    );
-}
-
-/// The decision function is still the place the certificate is minted, so its
-/// contract is pinned directly too.
-#[test]
-fn the_decision_certifies_only_on_enough_consecutive_agreements_2612() {
-    let refine = continuation_refinement_decision(
-        crate::anchored_continuation::ContinuationRefinementReading {
-            steps: 4,
-            discrepancy: 1e-9,
-            previous_discrepancy: Some(1.0),
-            criterion_agreement: 1e-12,
-            consecutive_agreements: 1,
-        },
-        1e-12,
-        1e-6,
-    )
-    .expect("a valid reading");
-    assert_eq!(
-        refine,
-        ContinuationRefinement::Refine,
-        "one agreement, however tight, is not a limit"
-    );
-    let certified = continuation_refinement_decision(
-        crate::anchored_continuation::ContinuationRefinementReading {
-            steps: 8,
-            discrepancy: 1e-9,
-            previous_discrepancy: Some(1e-9),
-            criterion_agreement: 1e-12,
-            consecutive_agreements: 2,
-        },
-        1e-12,
-        1e-6,
-    )
-    .expect("a valid reading");
-    match certified {
-        ContinuationRefinement::Certified(certificate) => {
-            assert_eq!(certificate.steps, 8);
-            assert_eq!(certificate.consecutive_agreements, 2);
-            // The ratio is reported, and it is 1.0 here — a sequence that has
-            // stalled at the corrector's floor, which the old rule would have
-            // refused outright.
-            assert_eq!(certificate.observed_contraction_factor, Some(1.0));
-        }
-        other => panic!("two consecutive agreements did not certify: {other:?}"),
-    }
+fn an_agreement_that_a_refinement_leaves_does_not_settle_the_path_2612() {
+    let script = [10.607, 11.387, 11.387, 10.594, 10.594, 10.594];
+    let (seed, sweeps) = follow_script(&script, script.len() - 1);
+    let seed = seed.expect("the path settles after its last change of branch");
+    assert_eq!(seed.steps, 32);
+    assert_eq!(seed.warm_start.block_beta[0][0], 10.594);
+    assert_eq!(sweeps, [1, 2, 4, 8, 16, 32]);
 }
 
 fn double_well_spec(initial_beta: f64) -> ParameterBlockSpec {
@@ -706,8 +453,9 @@ fn continuation_mode(
     )
     .expect("the continuation from the maximally-smoothed anchor must reach the target rho");
     assert!(
-        certified.certificate.endpoint_discrepancy <= certified.certificate.inner_tolerance,
-        "a returned continuation seed must carry its endpoint-invariance certificate"
+        certified.endpoint_discrepancy <= options.inner_tol,
+        "the last two sweeps end {} apart",
+        certified.endpoint_discrepancy
     );
     certified.warm_start.block_beta[0][0]
 }
@@ -921,56 +669,8 @@ fn anchored_continuation_selects_the_anchor_branch_2366() {
     );
 }
 
-/// gam#2928: the ladder keeps the anchor's corrected mode for its later sweeps,
-/// and the kept mode answers only the anchor it was solved at. A different
-/// anchor, one rounding step away, a different width, or a zero of the other
-/// sign, is solved rather than read.
-#[test]
-fn the_kept_anchor_mode_answers_only_its_own_anchor_2928() {
-    let anchor = array![8.0, 3.5];
-    let kept = crate::anchored_continuation::AnchorWaypointMode::new(
-        &anchor,
-        crate::assembly::ConstrainedWarmStart {
-            rho: anchor.clone(),
-            block_beta: vec![array![-0.25]],
-            active_sets: vec![None],
-            cached_inner: None,
-        },
-    );
-    let read = kept.at(&anchor).expect("the anchor it was solved at");
-    assert_eq!(read.block_beta[0][0].to_bits(), (-0.25_f64).to_bits());
-    for other in [
-        array![8.0, f64::from_bits(3.5_f64.to_bits() + 1)],
-        array![8.0],
-        array![8.0, 3.5, 0.0],
-        array![8.0, -3.5],
-    ] {
-        assert!(
-            kept.at(&other).is_none(),
-            "anchor {other} read the mode kept for {anchor}"
-        );
-    }
-    assert!(
-        crate::anchored_continuation::AnchorWaypointMode::new(&array![0.0], kept.at(&anchor).expect("kept").clone())
-            .at(&array![-0.0])
-            .is_none(),
-        "a zero of the other sign is a different anchor"
-    );
-}
-
-/// gam#2661/#2928: the objective-homotopy ladder solves its ZERO member ONCE, not once
-/// per refinement.
-///
-/// `2c68304d2c` established this for the sibling anchored ladder: every sweep's step 0
-/// corrects the same problem from the same cold start, so each refinement repeated one
-/// deterministic computation. The homotopy ladder's step 0 has the identical property —
-/// the member at progress `0.0`, at the same `ρ`, with no predecessor to carry, since
-/// step 0 is where the carry begins — and did not have the fix.
-///
-/// Counting member CONSTRUCTIONS counts zero-member solves exactly: a sweep builds the
-/// member immediately before correcting it, and a sweep that reads the kept mode builds
-/// nothing. One construction belongs to the seed's own availability gate, so the ladder's
-/// zero-member solves are `zero − 1`.
+/// Every sweep starts at the mode of the homotopy's zero member, so that member is built and
+/// solved once per path and not once per refinement (gam#2661, gam#2928).
 #[test]
 fn the_homotopy_ladder_solves_its_zero_member_once_2661() {
     let builds = Arc::new(AtomicUsize::new(0));
@@ -991,38 +691,29 @@ fn the_homotopy_ladder_solves_its_zero_member_once_2661() {
         &array![-2.0],
     );
     let verdict = match &seed {
-        Ok(Some(certified)) => format!("certified at {} steps", certified.certificate.steps),
+        Ok(Some(certified)) => format!("certified at {} steps", certified.steps),
         Ok(None) => "no homotopy offered".to_string(),
         Err(refusal) => format!("declined: {refusal}"),
     };
     let total = builds.load(Ordering::Relaxed);
     let zero = zero_builds.load(Ordering::Relaxed);
 
-    // CONTROL, and it does not read the ladder's verdict — the count below must
-    // discriminate whether the ladder certifies or spends its budget. A sweep at `s`
-    // steps builds members at progress `1/s … (s−1)/s`, since the target waypoint uses
-    // the family itself, plus the zero member on whichever sweep solves it. So sweeps at
-    // 1, 2 and 4 steps build `1 (gate) + 1 (zero) + 0 + 1 + 3 = 6`, while two sweeps
-    // build 3. More than four constructions therefore proves at least three sweeps ran,
-    // and an unfixed ladder would have solved the zero member once in each of them.
+    // Sweeps in 1, 2 and 4 steps build 0, 1 and 3 members besides the zero member, so more
+    // than two constructions prove that at least three sweeps ran.
     assert!(
-        total > 4,
-        "the ladder must run more than two sweeps or this test cannot discriminate \
-         (member constructions: {total}, {verdict})"
+        total > 2,
+        "too few sweeps to tell (member constructions: {total}, {verdict})"
     );
     assert_eq!(
-        zero, 2,
-        "the zero member must be built twice — once by the seed's availability gate and \
-         once by the ladder's single solve — but was built {zero} times across {total} \
-         member constructions ({verdict})"
+        zero, 1,
+        "the zero member was built {zero} times across {total} member constructions ({verdict})"
     );
 }
 
 /// gam#2661: the rule that selected a fit's coefficient mode is recorded on the
 /// fit, so a caller reads it rather than a log line. A certified anchored
 /// continuation records itself. A nonconvex fit with no smoothing parameter has
-/// no anchor, so it records that the caller's seed selected its mode. A declined
-/// continuation records its refusal, which `require_rule_selected` names.
+/// no anchor, so it records that the caller's seed selected its mode.
 #[test]
 fn the_fit_records_which_rule_selected_its_mode_2661() {
     use gam_solve::model_types::CoefficientModeSelection;
@@ -1061,21 +752,6 @@ fn the_fit_records_which_rule_selected_its_mode_2661() {
             .is_err()
     );
 
-    let refusal = AnchoredContinuationRefusal::EmptySweep { steps: 1 };
-    let declined = crate::anchored_continuation::declined_continuation_selection(&refusal);
-    assert_eq!(
-        declined,
-        CoefficientModeSelection::SeedSelected {
-            reason: refusal.to_string()
-        }
-    );
-    let refused = declined
-        .require_rule_selected("declined")
-        .expect_err("a seed-selected mode is refused");
-    assert!(
-        refused.contains(&refusal.to_string()),
-        "the refusal is named: {refused}"
-    );
     assert!(
         CoefficientModeSelection::NotRecorded
             .require_rule_selected("old payload")
