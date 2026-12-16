@@ -48,3 +48,11 @@ pub mod triangular;
 pub mod utils;
 
 pub use error::LinalgError;
+
+#[cfg(test)]
+mod red_on_purpose {
+    #[test]
+    fn a_failing_test_turns_the_run_red() {
+        assert_eq!(1 + 1, 3);
+    }
+}
