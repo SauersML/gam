@@ -3481,6 +3481,53 @@ fn arc_bridge_finite_cost_stall_defers_at_bound_separation() {
     assert_eq!(published.value, 1.0);
 }
 
+/// Two smoothing parameters held at their lower bound while a third still descends: every
+/// accepted step lowers the criterion, so the checkpoint a later stop falls back to is the
+/// last one, not the point the search started from.
+#[test]
+fn the_checkpoint_follows_accepted_steps_beside_bound_pinned_coordinates() {
+    let cost = |rho: &Array1<f64>| 0.5 * rho[2] * rho[2];
+    let problem = OuterProblem::new(3)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Either);
+    let mut obj = problem.build_objective(
+        (),
+        move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
+        move |_: &mut (), rho: &Array1<f64>| {
+            Ok(OuterEval {
+                cost: cost(rho),
+                gradient: array![1.0, 1.0, rho[2]],
+                hessian: HessianValue::Dense(Array2::eye(3)),
+                inner_beta_hint: None,
+            })
+        },
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
+    let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let mut bridge = OuterSecondOrderBridge {
+        obj: &mut obj,
+        layout: OuterThetaLayout::new(3, 0),
+        hessian_source: HessianSource::Analytic,
+        eval_count: 0,
+        inner_progress: None,
+        last_value_grad_rho: None,
+        cost_stall: Some(CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone())),
+        cost_stall_bounds: Some((Array1::from_elem(3, -10.0), Array1::from_elem(3, 10.0))),
+        curvature_stationary_resolution: None,
+        accepted_trials: AcceptedTrialGate::new(Arc::clone(&ledger)),
+        decrement_verdict_config: None,
+    };
+    for (iter, last) in [4.0, 2.0, 1.0].into_iter().enumerate() {
+        let point = array![-10.0, -10.0, last];
+        eval_accepted_hessian_3017(&mut bridge, &ledger, &point, iter)
+            .expect("an accepted step reaches the solver");
+        let published = exit.lock().unwrap().clone().expect("a published checkpoint");
+        assert_eq!((published.rho, published.value), (point.clone(), cost(&point)));
+    }
+}
+
 /// #979: a finite cost/gradient stall at an interior strict saddle must never
 /// intercept the analytic Hessian. ARC needs the negative eigenvalue to take its
 /// cubic hard-case step; a first-order bridge sentinel would strand the search at
