@@ -98,7 +98,7 @@ fn sparse_xtwx_cache_matches_per_call_recompute_bitwise() {
     let s_lambda = ridge_penalty(p, 1.5);
 
     // Baseline: per-call SpGEMM recompute (precomputed_xtwx = None).
-    let mut workspace_no_cache = PirlsWorkspace::new(N, p);
+    let mut workspace_no_cache = PirlsWorkspace::default();
     let h_no_cache = assemble_and_factor_sparse_penalized_system(
         &mut workspace_no_cache,
         &x,
@@ -110,7 +110,7 @@ fn sparse_xtwx_cache_matches_per_call_recompute_bitwise() {
 
     // Cached: precompute XᵀWX once, then assemble using the cache.
     let precomp = SparseXtwxPrecomputed::build(&x, &weights).expect("build precomp");
-    let mut workspace_cached = PirlsWorkspace::new(N, p);
+    let mut workspace_cached = PirlsWorkspace::default();
     let h_cached = assemble_and_factor_sparse_penalized_system(
         &mut workspace_cached,
         &x,
