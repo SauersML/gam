@@ -163,10 +163,13 @@ pub(crate) fn fit_survival_marginal_slope_terms(
 }
 
 /// What a converged survival fit whose certificate prefers another law hands the
-/// re-solve on that law (gam#2926): the law, recorded with the certificate that chose
-/// it, and the coefficients it starts from.
+/// re-solve on that law (gam#2926): each score's calibration and law, the label the
+/// re-solved fit records, which carries the certificate that chose it, and the
+/// coefficients it starts from.
 pub(crate) struct SurvivalClosedFormFallback {
-    law: LatentLawChoice,
+    calibrations: Vec<crate::bms::LatentMeasureCalibration>,
+    measures: Vec<crate::bms::LatentMeasureKind>,
+    consumed: crate::bms::LatentLawConsumed,
     hints: ThetaHints,
 }
 
@@ -208,44 +211,51 @@ pub(crate) enum SurvivalCertifiedFit {
 /// refuses (gam#2928).
 const DECLARED_LAW_COMPRESSION_REFINEMENTS: usize = 3;
 
-/// The converged slope coefficients a re-solve starts from when it reads score `j` on
-/// the axis `to[j]` and the converged fit read it on `from[j]`, each `(m, s)` with the
-/// score `(z − m)/s`, or `None` for the row-varying calibrated `ζ` axis (gam#3477,
-/// gam#4331). A slope is `s` times the slope on the score as given, so it carries over
-/// scaled by `s_to/s_from` between two fixed axes (a shift is absorbed by the row
-/// intercept) and not at all to or from `ζ`; per-score channel `j` scales by its own
-/// factor, in the identity coordinates the layout is materialised in. A shared channel
-/// over several scores reads one slope on the drive, which a different factor per
-/// score cannot carry, so it starts afresh.
+/// The converged slope coefficients a re-solve starts from when it reads the
+/// score on the axis `to` and the converged fit read it on `from`, each `(m, s)`
+/// with the score `(z − m)/s`, or `None` for the row-varying calibrated `ζ` axis
+/// (gam#3477). The slope is `s` times the slope on the score as given, so it
+/// carries over scaled by `s_to/s_from` between two fixed axes (a shift is
+/// absorbed by the row intercept) and not at all to or from `ζ`.
 fn slope_hint_across_score_axes(
-    topology: &SlopeTopology,
-    from: &[Option<(f64, f64)>],
-    to: &[Option<(f64, f64)>],
+    from: Option<(f64, f64)>,
+    to: Option<(f64, f64)>,
     beta: &Array1<f64>,
 ) -> Option<Array1<f64>> {
-    if from == to {
-        return Some(beta.clone());
+    match (from, to) {
+        _ if from == to => Some(beta.clone()),
+        (Some((_, sd_from)), Some((_, sd_to))) => Some(beta.mapv(|b| b * (sd_to / sd_from))),
+        _ => None,
     }
-    let factors = from
-        .iter()
-        .zip(to)
-        .map(|(from, to)| match (from, to) {
-            (Some((_, sd_from)), Some((_, sd_to))) => Some(sd_to / sd_from),
-            _ => (from == to).then_some(1.0),
-        })
-        .collect::<Option<Vec<f64>>>()?;
-    match (topology, &factors[..]) {
-        (SlopeTopology::Shared, &[factor]) => Some(beta * factor),
-        (SlopeTopology::Shared, _) => None,
-        (SlopeTopology::PerScore { raw_ranges }, _) => {
-            let covers = raw_ranges.len() == factors.len()
+}
+
+/// The converged slope coefficients of a closed form, which reads every score as
+/// given, carried onto a re-solve that reads score `j` on its standard units
+/// `(z_j − m_j)/s_j` (gam#4331). A per-score channel's slope on the standardised
+/// score is `s_j` times its slope on the score as given, so the raw coefficients
+/// of channel `j` (in the identity coordinates the layout is materialised in)
+/// scale by their own `s_j`; a shift is absorbed by the row intercept. A shared
+/// channel over several scores reads one slope on the drive, which a different
+/// factor per score cannot carry, so it starts afresh.
+fn slope_hint_onto_score_units(
+    topology: &SlopeTopology,
+    score_units: &[(f64, f64)],
+    beta: &Array1<f64>,
+) -> Option<Array1<f64>> {
+    match topology {
+        SlopeTopology::Shared if score_units.len() == 1 => {
+            slope_hint_across_score_axes(Some((0.0, 1.0)), Some(score_units[0]), beta)
+        }
+        SlopeTopology::Shared => None,
+        SlopeTopology::PerScore { raw_ranges } => {
+            let covers = raw_ranges.len() == score_units.len()
                 && raw_ranges.last().is_some_and(|range| range.end == beta.len());
             covers.then(|| {
                 let mut carried = beta.clone();
-                for (range, &factor) in raw_ranges.iter().zip(&factors) {
+                for (range, &(_, sd)) in raw_ranges.iter().zip(score_units) {
                     carried
                         .slice_mut(ndarray::s![range.clone()])
-                        .mapv_inplace(|coefficient| coefficient * factor);
+                        .mapv_inplace(|coefficient| coefficient * sd);
                 }
                 carried
             })
@@ -295,7 +305,12 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
 ) -> Result<(SurvivalCertifiedFit, Vec<DesignPoint>), FitFailure> {
     let fit_started = std::time::Instant::now();
     let (fallback_law, fallback_hints) = match fallback {
-        Some(SurvivalClosedFormFallback { law, hints }) => (Some(law), Some(hints)),
+        Some(SurvivalClosedFormFallback {
+            calibrations,
+            measures,
+            consumed,
+            hints,
+        }) => (Some((calibrations, measures, consumed)), Some(hints)),
         None => (None, None),
     };
     let mut spec = spec;
@@ -581,7 +596,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         // estimated law anchors on that law, and records why.
         // With several scores it anchors on their joint law, transported on the
         // same conditioning span the gate used, and persists each score's own law.
-        Some(LatentLawChoice { calibrations, measures, consumed }) => {
+        Some((calibrations, measures, consumed)) => {
             let k = spec.z.ncols();
             if measures.len() != k || calibrations.len() != k {
                 return Err(FitFailure::invariant(format!(
@@ -672,11 +687,13 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             .per_score_measure
             .iter()
             .any(|measure| !matches!(measure, crate::bms::LatentMeasureKind::StandardNormal));
-    if let Some(arms) = latent_calibration.moving_law.as_mut() {
-        arms.set_standard_units(&score_units);
-    }
     let mut fit_units = vec![(0.0, 1.0); score_count];
     if score_count == 1 || joint_law_requested {
+        if score_count == 1
+            && let Some(candidates) = latent_calibration.moving_law.as_mut()
+        {
+            candidates.set_standard_units(score_units[0].0, score_units[0].1);
+        }
         for col in 0..score_count {
             let measure = std::mem::replace(
                 &mut latent_calibration.per_score_measure[col],
@@ -756,6 +773,12 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             .iter()
             .any(|measure| !matches!(measure, crate::bms::LatentMeasureKind::StandardNormal))
         {
+            if let Some(reason) = joint_latent_law_measure_refusal(
+                spec.z.ncols(),
+                &latent_calibration.per_score_measure,
+            ) {
+                return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration { reason }.into());
+            }
             let (persisted, runtime) = build_joint_latent_law(
                 spec.z.view(),
                 spec.weights.view(),
@@ -2865,20 +2888,18 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                 );
                 return Ok((
                     SurvivalCertifiedFit::ReSolve(SurvivalClosedFormFallback {
-                        law: LatentLawChoice {
-                            calibrations: vec![
-                                crate::bms::LatentMeasureCalibration::None;
-                                laws.len()
-                            ],
-                            measures: laws
-                                .into_iter()
-                                .map(|grid| crate::bms::LatentMeasureKind::GlobalEmpirical { grid })
-                                .collect(),
-                            consumed: crate::bms::LatentLawConsumed::EstimatedGlobalByResidual {
-                                evidence: evidence.clone(),
-                                adequacy: adequacy.clone(),
-                                residual: certificate,
-                            },
+                        calibrations: vec![
+                            crate::bms::LatentMeasureCalibration::None;
+                            laws.len()
+                        ],
+                        measures: laws
+                            .into_iter()
+                            .map(|grid| crate::bms::LatentMeasureKind::GlobalEmpirical { grid })
+                            .collect(),
+                        consumed: crate::bms::LatentLawConsumed::EstimatedGlobalByResidual {
+                            evidence: evidence.clone(),
+                            adequacy: adequacy.clone(),
+                            residual: certificate,
                         },
                         // The closed form reads every score as given; the finite
                         // law is solved in each score's standard units. A flex
@@ -2887,10 +2908,9 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                         hints: ThetaHints {
                             time_beta: Some(block_states[0].beta.clone()),
                             marginal_beta: Some(block_states[1].beta.clone()),
-                            slope_beta: slope_hint_across_score_axes(
+                            slope_beta: slope_hint_onto_score_units(
                                 &slope_topology,
-                                &vec![Some((0.0, 1.0)); score_count],
-                                &score_units.iter().copied().map(Some).collect::<Vec<_>>(),
+                                &score_units,
                                 &block_states[2].beta,
                             ),
                             score_warp_beta,
@@ -2907,9 +2927,13 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         }
     }
     // gam#2926: certify the arm a moving law was fitted on against the other arms,
-    // by their cross-fitted cross-entropy at the converged fit. When the rule prefers
-    // another arm, the fit is re-solved on it from these coefficients.
-    if let Some(arms) = latent_calibration.moving_law.as_ref() {
+    // by their cross-fitted cross-entropy at the converged fit, over each row's exit
+    // and entry anchors, both read at its partner's times (the row's own times are an
+    // outcome of its score). An entry anchor whose survival is one to rounding
+    // weighs its arms' tails by the row's own vanishing event probability, so it
+    // costs nothing it does not observe. When the rule prefers another arm, the fit
+    // is re-solved on it from these coefficients.
+    if let Some(candidates) = latent_calibration.moving_law.as_ref() {
         let certificate_family = make_family(
             &solved.designs[0],
             &solved.designs[1],
@@ -2920,15 +2944,39 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         let block_states = &solved.fit.block_states;
         let losses = (0..n)
             .into_par_iter()
-            .map(|row| {
-                if spec.weights[row] > 0.0 {
-                    arms.row_losses(&certificate_family, block_states, row)
-                } else {
-                    Ok(None)
+            .map(|row| -> Result<Option<Vec<f64>>, crate::bms::moving_law_rule::MovingLawError> {
+                if !(spec.weights[row] > 0.0) {
+                    return Ok(None);
                 }
+                let partner = candidates.partner(row);
+                // The row's own score as a one-point law: its survival
+                // probabilities at the anchors are what each arm's are scored on.
+                let own = certificate_family.moving_law_certificate_anchors(
+                    row,
+                    partner,
+                    block_states,
+                    &crate::bms::moving_law_rule::MovingLawRowLaw::Finite(crate::bms::EmpiricalZGrid {
+                        nodes: vec![candidates.own_score(row)],
+                        weights: vec![1.0],
+                    }),
+                )?;
+                let arms = candidates
+                    .row_laws(row)?
+                    .iter()
+                    .map(|law| {
+                        certificate_family.moving_law_certificate_anchors(row, partner, block_states, law)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let anchors: Vec<crate::bms::moving_law_rule::MovingLawAnchor> = (0..2)
+                    .map(|anchor| crate::bms::moving_law_rule::MovingLawAnchor {
+                        arms: arms.iter().map(|arm| arm[anchor]).collect(),
+                        own: own[anchor],
+                    })
+                    .collect();
+                crate::bms::moving_law_rule::moving_law_row_losses(&anchors)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let certificate = arms.certify(&spec.weights, &losses)?;
+        let certificate = candidates.certify(&spec.weights, &losses)?;
         if certificate.chosen == certificate.fitted {
             log::debug!(
                 "[survival-marginal-slope latent-z] the {} law is certified at the converged fit: \
@@ -2951,20 +2999,16 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                 certificate.chosen.label(),
                 certificate.summary()
             );
-            let fitted_axes = arms.score_axes(certificate.fitted);
-            let chosen_axes = arms.score_axes(certificate.chosen);
-            let slope_beta = slope_hint_across_score_axes(
-                &slope_topology,
-                &fitted_axes,
-                &chosen_axes,
-                &block_states[2].beta,
-            );
+            let fitted_axis = candidates.score_axis(certificate.fitted);
+            let chosen_axis = candidates.score_axis(certificate.chosen);
+            let slope_beta =
+                slope_hint_across_score_axes(fitted_axis, chosen_axis, &block_states[2].beta);
             // The warp and deviation bases are read AT the score on the fitted
             // axis, so an arm on another axis evaluates every basis function at
             // a different point and no rescaling of the coefficients carries
             // them. They carry exactly when the axis is unchanged and start
             // afresh otherwise (gam#2948).
-            let (score_warp_beta, link_dev_beta) = if fitted_axes == chosen_axes {
+            let (score_warp_beta, link_dev_beta) = if fitted_axis == chosen_axis {
                 flex_block_hints(
                     block_states,
                     score_warp_prepared.is_some(),
@@ -2973,9 +3017,13 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             } else {
                 (None, None)
             };
+            let chosen = certificate.chosen;
+            let decision = candidates.decision_for(chosen, Some(certificate))?;
             return Ok((
                 SurvivalCertifiedFit::ReSolve(SurvivalClosedFormFallback {
-                law: arms.choice(certificate)?,
+                calibrations: vec![decision.calibration],
+                measures: vec![decision.kind],
+                consumed: decision.consumed,
                 hints: ThetaHints {
                     time_beta: Some(block_states[0].beta.clone()),
                     marginal_beta: Some(block_states[1].beta.clone()),

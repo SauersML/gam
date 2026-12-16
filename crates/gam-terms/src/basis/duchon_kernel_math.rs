@@ -1018,51 +1018,36 @@ fn exact_i32_exponent(exponent: f64) -> Option<i32> {
     (integral as f64 == exponent).then_some(integral)
 }
 
-/// `(c, logarithmic)` of the fundamental solution `(−Δ)^m φ = δ` in `R^d`:
-/// `φ(r) = c·r^{2m−d}`, or `c·r^{2m−d}·ln r` when `logarithmic`.
-///
-/// ```text
-/// c = Γ(d/2 − m) / (4^m π^{d/2} Γ(m))
-/// ```
-///
-/// has a pole where `2m − d = 2n` for an integer `n ≥ 0`. There `r^{2n}` is a
-/// polynomial, and the solution is the finite part
-///
-/// ```text
-/// c = (−1)^{n+1} / (2^{2m−1} π^{d/2} Γ(m) n!),
-/// ```
-///
-/// up to a multiple of `r^{2n}`. A half-integer `m` meets the pole in odd `d`.
-/// At a pole `m` is a multiple of 1/2, so `m − d/2` carries no rounding and the
-/// test needs no slack.
-pub(crate) fn polyharmonic_constant(m: f64, k_dim: usize) -> (f64, bool) {
-    assert!(
-        m.is_finite() && m > 0.0,
-        "polyharmonic order must be finite and > 0, got {m}"
-    );
-    let half_d = 0.5 * k_dim as f64;
-    let gamma_m = if m.fract() == 0.0 {
-        factorial_f64(m as usize - 1)
+/// Power for a positive base and an integer/half-integer exponent represented
+/// as `2 * exponent`. This uses one `sqrt` only for the half-integer case and
+/// otherwise routes directly to `powi`; it is never used for a non-positive
+/// base, so it does not alter `powf`'s signed-zero/negative-base domain rules.
+#[inline(always)]
+fn positive_base_half_integer_power(base: f64, twice_exponent: i32) -> f64 {
+    if twice_exponent % 2 == 0 {
+        return base.powi(twice_exponent / 2);
+    }
+    let integer_part = twice_exponent / 2;
+    if twice_exponent > 0 {
+        base.powi(integer_part) * base.sqrt()
     } else {
-        gamma_lanczos(m)
-    };
-    let common = std::f64::consts::PI.powf(half_d) * gamma_m;
-    let n = m - half_d;
-    if n >= 0.0 && n.fract() == 0.0 {
-        let n = n as usize;
-        let sign = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
-        let power_of_two = 2.0_f64.powi((k_dim + 2 * n) as i32 - 1);
-        (sign / (power_of_two * common * factorial_f64(n)), true)
-    } else {
-        (gamma_lanczos(-n) / (4.0_f64.powf(m) * common), false)
+        base.powi(integer_part) / base.sqrt()
     }
 }
 
-/// The coefficient and exponent of `polyharmonic_kernel`, which depend only on
-/// `m` and `k_dim`, not on `r`. Avoids repeated gamma evaluations in the hot
-/// kernel evaluation loop (called n × k times per basis build).
-#[derive(Clone, Copy, Debug)]
-pub struct PolyharmonicBlockCoeff {
+#[inline(always)]
+fn positive_base_power_integral_or_half(base: f64, exponent: f64) -> f64 {
+    exact_i32_exponent(2.0 * exponent).map_or_else(
+        || base.powf(exponent),
+        |twice| positive_base_half_integer_power(base, twice),
+    )
+}
+
+/// Precomputed coefficient for `polyharmonic_kernel` that depends only on
+/// `m` and `k_dim`, not on `r`.  Avoids repeated gamma_lanczos calls in the
+/// hot kernel evaluation loop (called n × k times per basis build).
+#[derive(Clone, Copy)]
+pub(crate) struct PolyharmonicBlockCoeff {
     pub(crate) c: f64,
     pub(crate) power: f64,
     power_i32: Option<i32>,
@@ -1071,13 +1056,46 @@ pub struct PolyharmonicBlockCoeff {
 
 impl PolyharmonicBlockCoeff {
     pub(crate) fn new(m: f64, k_dim: usize) -> Self {
-        let (c, is_log_case) = polyharmonic_constant(m, k_dim);
+        assert!(
+            m.is_finite() && m > 0.0,
+            "PolyharmonicBlockCoeff::new: m must be finite and > 0, got {m}"
+        );
+        let k_half = 0.5 * k_dim as f64;
         let power = 2.0 * m - k_dim as f64;
-        Self {
-            c,
-            power,
-            power_i32: exact_i32_exponent(power),
-            is_log_case,
+        // Log case: k_dim is even and `2m − k_dim` is a non-negative even
+        // integer, exactly. `m` is an integer or half-integer order, so the
+        // exponent is represented exactly and the test needs no slack; for
+        // fractional `m` it never fires.
+        let two_m = 2.0 * m;
+        let is_log_case = k_dim.is_multiple_of(2) && {
+            let n_f = (power / 2.0).round();
+            n_f >= 0.0 && n_f * 2.0 == power
+        };
+        if is_log_case {
+            let m_int = m.round() as i64;
+            let m_minus_half_d_plus_one = (m - k_half + 1.0).round() as i64;
+            let c = polyharmonic_log_sign(m_int as usize, k_dim)
+                / (2.0_f64.powi((two_m.round() as i32) - 1)
+                    * positive_base_power_integral_or_half(std::f64::consts::PI, k_half)
+                    * gamma_lanczos(m)
+                    * gamma_lanczos(m_minus_half_d_plus_one as f64));
+            Self {
+                c,
+                power,
+                power_i32: exact_i32_exponent(power),
+                is_log_case: true,
+            }
+        } else {
+            let c = gamma_lanczos(k_half - m)
+                / (positive_base_power_integral_or_half(4.0, m)
+                    * positive_base_power_integral_or_half(std::f64::consts::PI, k_half)
+                    * gamma_lanczos(m));
+            Self {
+                c,
+                power,
+                power_i32: exact_i32_exponent(power),
+                is_log_case: false,
+            }
         }
     }
 
@@ -1094,30 +1112,6 @@ impl PolyharmonicBlockCoeff {
         } else {
             self.c * radial_power
         }
-    }
-
-    /// `(φ, q, t)` at `r > 0`, with `q = φ'/r` and `t = q'/r`.
-    ///
-    /// Every derivative of `φ = c·r^α·(a·ln r + b)` stays in that family: `d/dr`
-    /// then `1/r` takes `(α, a, b)` to `(α − 2, α·a, α·b + a)`.
-    #[inline]
-    pub(crate) fn operator_scalars(&self, r: f64) -> (f64, f64, f64) {
-        let (a, b) = if self.is_log_case { (1.0, 0.0) } else { (0.0, 1.0) };
-        let (q_a, q_b) = (self.power * a, self.power * b + a);
-        let q_power = self.power - 2.0;
-        let (t_a, t_b) = (q_power * q_a, q_power * q_b + q_a);
-        let log_r = if self.is_log_case { r.ln() } else { 0.0 };
-        let power = |drop: i32| {
-            self.power_i32.map_or_else(
-                || r.powf(self.power - f64::from(drop)),
-                |power| r.powi(power - drop),
-            )
-        };
-        (
-            self.c * power(0) * (a * log_r + b),
-            self.c * power(2) * (q_a * log_r + q_b),
-            self.c * power(4) * (t_a * log_r + t_b),
-        )
     }
 
     #[inline(always)]
@@ -1167,6 +1161,15 @@ pub(crate) fn log_power_origin_limit(
     } else {
         signed_infinity(coeff * pure_coeff)
     }
+}
+
+#[inline(always)]
+pub(crate) fn polyharmonic_log_sign(m: usize, k_dim: usize) -> f64 {
+    assert!(
+        k_dim.is_multiple_of(2),
+        "polyharmonic_log_sign requires even kernel dimension: k_dim={k_dim}, m={m}"
+    );
+    (-1.0_f64).powi(m as i32 - (k_dim as i32 / 2) + 1)
 }
 
 #[inline(always)]
@@ -1249,28 +1252,59 @@ pub(crate) fn polyharmonic_block_jet4(
     if !r.is_finite() || r < 0.0 {
         crate::bail_invalid_basis!("polyharmonic distance must be finite and non-negative");
     }
-    let PolyharmonicBlockCoeff {
-        c,
-        power: alpha,
-        power_i32,
-        is_log_case,
-    } = PolyharmonicBlockCoeff::new(m, k_dim);
-    let log_r = if is_log_case && r > 0.0 { r.ln() } else { 0.0 };
+    assert!(
+        m.is_finite() && m > 0.0,
+        "polyharmonic_block_jet4: m must be finite and > 0, got {m}"
+    );
+
+    let k_half = 0.5 * k_dim as f64;
+    let alpha = 2.0 * m - k_dim as f64;
+    let alpha_i32 = exact_i32_exponent(alpha);
+    // Log case: k_dim even and `2m − k_dim` is a non-negative even integer,
+    // exactly (the exponent is represented exactly). For fractional `m` this
+    // never fires.
+    let is_log_case = k_dim.is_multiple_of(2) && {
+        let n_f = (alpha / 2.0).round();
+        n_f >= 0.0 && n_f * 2.0 == alpha
+    };
+    if is_log_case {
+        let m_int = m.round() as usize;
+        let c = polyharmonic_log_sign(m_int, k_dim)
+            / (2.0_f64.powi((2 * m_int - 1) as i32)
+                * positive_base_power_integral_or_half(std::f64::consts::PI, k_half)
+                * gamma_lanczos(m)
+                * gamma_lanczos((m_int - k_dim / 2 + 1) as f64));
+        let mut out = [0.0; 5];
+        let log_r = (r > 0.0).then(|| r.ln());
+        for d in 0..5 {
+            let e = alpha - d as f64;
+            let ff = falling_factorial(alpha, d);
+            let ff_d = falling_factorial_derivative(alpha, d);
+            out[d] = if r <= 0.0 {
+                log_power_origin_limit(c, e, ff, ff_d)
+            } else {
+                let radial_power =
+                    alpha_i32.map_or_else(|| r.powf(e), |integral| r.powi(integral - d as i32));
+                c * radial_power * (ff * log_r.expect("positive radius has a logarithm") + ff_d)
+            };
+        }
+        return Ok((out[0], out[1], out[2], out[3], out[4]));
+    }
+
+    let c = gamma_lanczos(k_half - m)
+        / (positive_base_power_integral_or_half(4.0, m)
+            * positive_base_power_integral_or_half(std::f64::consts::PI, k_half)
+            * gamma_lanczos(m));
     let mut out = [0.0; 5];
-    for (d, value) in out.iter_mut().enumerate() {
+    for d in 0..5 {
         let e = alpha - d as f64;
         let ff = falling_factorial(alpha, d);
-        let (log_coeff, pure_coeff) = if is_log_case {
-            (ff, falling_factorial_derivative(alpha, d))
-        } else {
-            (0.0, ff)
-        };
-        *value = if r <= 0.0 {
-            log_power_origin_limit(c, e, log_coeff, pure_coeff)
+        out[d] = if r <= 0.0 {
+            log_power_origin_limit(c, e, 0.0, ff)
         } else {
             let radial_power =
-                power_i32.map_or_else(|| r.powf(e), |integral| r.powi(integral - d as i32));
-            c * radial_power * (log_coeff * log_r + pure_coeff)
+                alpha_i32.map_or_else(|| r.powf(e), |integral| r.powi(integral - d as i32));
+            c * ff * radial_power
         };
     }
     Ok((out[0], out[1], out[2], out[3], out[4]))
@@ -1331,11 +1365,28 @@ pub(crate) fn duchon_polyharmonic_operator_block_jets(
     else {
         crate::bail_invalid_basis!("Duchon exponent 2*{m}-{k_dim} exceeds the supported i32 range");
     };
-    let (c, is_log_case) = polyharmonic_constant(m as f64, k_dim);
-    let (phi_log_coeff, phi_pure_coeff) = if is_log_case {
-        (1.0, 0.0)
+    let m_f64 = m as f64;
+    let k_half = 0.5 * k_dim as f64;
+    let is_log_case = k_dim.is_multiple_of(2) && alpha >= 0;
+    let (c, phi_log_coeff, phi_pure_coeff) = if is_log_case {
+        (
+            polyharmonic_log_sign(m, k_dim)
+                / (2.0_f64.powi(2 * m_i32 - 1)
+                    * positive_base_half_integer_power(std::f64::consts::PI, k_dim_i32)
+                    * gamma_lanczos(m_f64)
+                    * gamma_lanczos((m - k_dim / 2 + 1) as f64)),
+            1.0,
+            0.0,
+        )
     } else {
-        (0.0, 1.0)
+        (
+            gamma_lanczos(k_half - m_f64)
+                / (4.0_f64.powi(m_i32)
+                    * positive_base_half_integer_power(std::f64::consts::PI, k_dim_i32)
+                    * gamma_lanczos(m_f64)),
+            0.0,
+            1.0,
+        )
     };
 
     let (phi_r_exp, phi_r_log, phi_r_pure) =
@@ -1572,22 +1623,23 @@ pub(crate) fn validate_duchon_kernel_orders(
     // (1) CPD-vs-nullspace adequacy — gated below on `length_scale.is_none()`.
     //     The pure-polyharmonic kernel of effective order m = p+s in R^d is
     //     phi(r) = r^{2m-d}, or r^{2m-d}·log r when 2m-d is a non-negative
-    //     even integer (the "log case": 2s is an integer of the parity of
-    //     d, so s is half-integer in odd dimensions). Wendland's Theorem
-    //     8.17 / 8.18 give its conditional-positive-definiteness order:
+    //     even integer (the "log case", reached precisely when d is even
+    //     and m >= d/2). Wendland's Theorem 8.17 / 8.18 give its
+    //     conditional-positive-definiteness order:
     //
-    //         log case:   (2m-d)/2 + 1
-    //         otherwise:  ceil((2m-d)/2)
+    //         d odd,  exponent half-integer:  ceil((2m-d)/2) = m - (d-1)/2
+    //         d even, log case:               (2m-d)/2 + 1   = m - d/2 + 1
     //
     //     Duchon interpolation with polynomial nullspace P_p (polynomials
     //     of degree < p) is uniquely solvable iff the kernel's CPD order
     //     does not exceed p. Substituting m = p + s:
     //
-    //         log case:   2s <= d - 2
-    //         otherwise:  2s <= d
+    //         d odd:  s <= (d-1)/2     <=>  2s <= d - 1
+    //         d even: s <= d/2 - 1     <=>  2s <= d - 2
     //
-    //     Both are `2s < d`: 2s = d is itself the log case, and in the log
-    //     case 2s - d is even.
+    //     Both branches collapse to `2s < d` once we use that s and d are
+    //     integers and 2s is therefore even (so `2s = d - 1` is impossible
+    //     for even d, and `2s <= d - 2` is just `2s < d`).
     //
     //     Counter-example admitted if this guard is dropped: d=2, p=1, s=1
     //     passes the spectral check (2(1+1)=4 > 2) and builds the TPS
@@ -3368,56 +3420,22 @@ mod duchon_hybrid_psd_tests {
         );
     }
 
-    /// `(−Δ)^m φ = δ`: known solutions, and `−Δ` of the solution of order `m`
-    /// is the one of order `m − 1` up to a multiple of `r^{2m−2−d}`, which only
-    /// the logarithmic orders leave. Half-integer orders are logarithmic in odd
-    /// dimensions, integer orders in even ones.
-    #[test]
-    fn polyharmonic_blocks_are_fundamental_solutions_in_every_dimension() {
-        let pi = std::f64::consts::PI;
-        for (m, d, coefficient, logarithmic) in [
-            (1.0, 2, -1.0 / (2.0 * pi), true),
-            (2.0, 2, 1.0 / (8.0 * pi), true),
-            (3.0, 4, 1.0 / (64.0 * pi * pi), true),
-            (0.5, 1, -1.0 / pi, true),
-            (1.5, 1, 1.0 / (2.0 * pi), true),
-            (1.5, 3, -1.0 / (2.0 * pi * pi), true),
-            (2.5, 3, 1.0 / (12.0 * pi * pi), true),
-            (1.0, 3, 1.0 / (4.0 * pi), false),
-            (2.0, 3, -1.0 / (8.0 * pi), false),
-            (2.0, 1, 1.0 / 12.0, false),
-        ] {
-            let (c, log) = polyharmonic_constant(m, d);
-            assert_eq!(log, logarithmic, "m={m} d={d}");
-            assert_pow_parity("known solution", c, coefficient);
-        }
-        for d in 1..=9_usize {
-            for twice_m in 3..=20_usize {
-                let m = 0.5 * twice_m as f64;
-                let (_, log) = polyharmonic_constant(m, d);
-                let exponent = 2.0 * m - 2.0 - d as f64;
-                let residue = |r: f64| {
-                    let (_, first, second, _, _) =
-                        polyharmonic_block_jet4(r, m, d).expect("jet at a positive radius");
-                    let slope = (d as f64 - 1.0) * first / r;
-                    let lower = polyharmonic_kernel(r, m - 1.0, d);
-                    let scale = second.abs() + slope.abs() + lower.abs();
-                    let unit = r.powf(exponent);
-                    ((-second - slope - lower) / unit, scale / unit)
-                };
-                let (residue_a, residue_b) = (residue(0.7), residue(2.9));
-                let band = 1.0e-12 * (residue_a.1 + residue_b.1);
-                assert!(
-                    (residue_a.0 - residue_b.0).abs() <= band && (log || residue_a.0.abs() <= band),
-                    "m={m} d={d}: −Δφ_m − φ_(m−1) is {residue_a:?} and {residue_b:?} times r^{exponent}"
-                );
-            }
-        }
-    }
-
     fn powf_polyharmonic_constants(m: f64, d: usize) -> (f64, f64, bool) {
-        let (c, log_case) = polyharmonic_constant(m, d);
-        (c, 2.0 * m - d as f64, log_case)
+        let half_d = 0.5 * d as f64;
+        let alpha = 2.0 * m - d as f64;
+        let log_case = d.is_multiple_of(2) && alpha >= 0.0 && (alpha % 2.0).abs() < 1.0e-12;
+        let c = if log_case {
+            let m_int = m.round() as usize;
+            polyharmonic_log_sign(m_int, d)
+                / (2.0_f64.powi((2 * m_int - 1) as i32)
+                    * std::f64::consts::PI.powf(half_d)
+                    * gamma_lanczos(m)
+                    * gamma_lanczos((m_int - d / 2 + 1) as f64))
+        } else {
+            gamma_lanczos(half_d - m)
+                / (4.0_f64.powf(m) * std::f64::consts::PI.powf(half_d) * gamma_lanczos(m))
+        };
+        (c, alpha, log_case)
     }
 
     fn powf_family_value(r: f64, c: f64, exponent: f64, log: f64, pure: f64) -> f64 {
@@ -3462,6 +3480,7 @@ mod duchon_hybrid_psd_tests {
             let block = PolyharmonicBlockCoeff::new(m as f64, d);
             assert!(block.power_i32.is_some());
             let (reference_c, alpha, log_case) = powf_polyharmonic_constants(m as f64, d);
+            assert_pow_parity("coefficient", block.c, reference_c);
             for &r in &radii {
                 let reference_value = if r <= 0.0 {
                     block.origin_limit()

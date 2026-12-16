@@ -236,7 +236,7 @@ impl BinomialLocationScaleFamily {
             .into_par_iter()
             .map(|i| -> Result<_, String> {
                 let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let [f, ..] = binomial_expected_q_information(
+                let (f, _, _) = binomial_expected_q_information_derivatives(
                     self.weights[i],
                     core.q0[i],
                     &self.link_kind,
@@ -244,7 +244,6 @@ impl BinomialLocationScaleFamily {
                     core.dmu_dq[i],
                     core.d2mu_dq2[i],
                     core.d3mu_dq3[i],
-                    false,
                 )?;
                 Ok((f * q.q_t * q.q_t, f * q.q_t * q.q_ls, f * q.q_ls * q.q_ls))
             })
@@ -321,7 +320,7 @@ impl BinomialLocationScaleFamily {
             .map(|i| -> Result<_, String> {
                 let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
                 let u = nonwiggle_q_directional(q, d_eta_t[i], d_eta_ls[i]);
-                let [f, f1, ..] = binomial_expected_q_information(
+                let (f, f1, _) = binomial_expected_q_information_derivatives(
                     self.weights[i],
                     core.q0[i],
                     &self.link_kind,
@@ -329,7 +328,6 @@ impl BinomialLocationScaleFamily {
                     core.dmu_dq[i],
                     core.d2mu_dq2[i],
                     core.d3mu_dq3[i],
-                    false,
                 )?;
                 let tt = f1 * u.delta_q * q.q_t * q.q_t + 2.0 * f * q.q_t * u.delta_q_t;
                 let tl = f1 * u.delta_q * q.q_t * q.q_ls
@@ -413,7 +411,7 @@ impl BinomialLocationScaleFamily {
             .into_par_iter()
             .map(|i| -> Result<_, String> {
                 let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let [f, f1, f2, ..] = binomial_expected_q_information(
+                let (f, f1, f2) = binomial_expected_q_information_derivatives(
                     self.weights[i],
                     core.q0[i],
                     &self.link_kind,
@@ -421,7 +419,6 @@ impl BinomialLocationScaleFamily {
                     core.dmu_dq[i],
                     core.d2mu_dq2[i],
                     core.d3mu_dq3[i],
-                    false,
                 )?;
                 Ok(binomial_expected_location_scale_second_coefficients(
                     q,
@@ -510,7 +507,16 @@ impl BinomialLocationScaleFamily {
         let rows = (0..n)
             .into_par_iter()
             .map(|i| -> Result<[(f64, f64, f64); 2], String> {
-                let [f, f1, f2, f3] = binomial_expected_q_information(
+                let d4 = gam_solve::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
+                    &self.link_kind,
+                    core.q0[i],
+                )
+                .map_err(|error| {
+                    format!(
+                        "binomial location-scale inverse-link fourth derivative failed at row {i}: {error}"
+                    )
+                })?;
+                let (f, f1, f2, f3) = binomial_expected_q_information_third_derivatives(
                     self.weights[i],
                     core.q0[i],
                     &self.link_kind,
@@ -518,7 +524,7 @@ impl BinomialLocationScaleFamily {
                     core.dmu_dq[i],
                     core.d2mu_dq2[i],
                     core.d3mu_dq3[i],
-                    true,
+                    d4,
                 )
                 .map_err(|error| format!("binomial location-scale row {i}: {error}"))?;
                 let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
@@ -635,7 +641,7 @@ impl BinomialLocationScaleFamily {
                     }
                 }
                 let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let [f, f1, f2, ..] = binomial_expected_q_information(
+                let (f, f1, f2) = binomial_expected_q_information_derivatives(
                     self.weights[i],
                     core.q0[i],
                     &self.link_kind,
@@ -643,7 +649,6 @@ impl BinomialLocationScaleFamily {
                     core.dmu_dq[i],
                     core.d2mu_dq2[i],
                     core.d3mu_dq3[i],
-                    false,
                 )?;
                 let (tt_tt, tt_tl, tt_ll) = binomial_expected_location_scale_second_coefficients(
                     q, f, f1, f2, 1.0, 0.0, 1.0, 0.0,
