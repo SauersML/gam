@@ -1739,37 +1739,6 @@ pub(crate) fn gaussian_joint_psi_mixedhessian_drift_fromweights(
     ))
 }
 
-#[inline]
-pub(crate) fn exp_sigma_derivs_up_to_fourth_array(
-    eta: ArrayView1<'_, f64>,
-) -> (
-    Array1<f64>,
-    Array1<f64>,
-    Array1<f64>,
-    Array1<f64>,
-    Array1<f64>,
-) {
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let n = eta.len();
-    let tuples: Vec<(f64, f64, f64, f64, f64)> = (0..n)
-        .into_par_iter()
-        .map(|i| exp_sigma_derivs_up_to_fourth_scalar(eta[i]))
-        .collect();
-    let mut sigma = Array1::<f64>::zeros(n);
-    let mut d1 = Array1::<f64>::zeros(n);
-    let mut d2 = Array1::<f64>::zeros(n);
-    let mut d3 = Array1::<f64>::zeros(n);
-    let mut d4 = Array1::<f64>::zeros(n);
-    for (i, (s_i, d1_i, d2_i, d3_i, d4_i)) in tuples.into_iter().enumerate() {
-        sigma[i] = s_i;
-        d1[i] = d1_i;
-        d2[i] = d2_i;
-        d3[i] = d3_i;
-        d4[i] = d4_i;
-    }
-    (sigma, d1, d2, d3, d4)
-}
-
 #[cfg(test)]
 mod observed_single_source_oracle_tests {
     //! #932 doctrine oracle for the generated Gaussian location-scale row

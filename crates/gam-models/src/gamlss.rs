@@ -46,9 +46,9 @@ use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 use crate::parameter_block::ParameterBlockInput;
 
 use crate::sigma_link::{
-    SigmaJet1, exp_sigma_derivs_up_to_fourth_scalar, exp_sigma_derivs_up_to_third,
-    exp_sigma_from_eta_scalar, exp_sigma_jet1_scalar, gaussian_resolution_sigma_floor,
-    logb_sigma_from_eta_scalar, logb_sigma_jet1_scalar, safe_exp,
+    SigmaJet1, exp_sigma_from_eta_scalar, exp_sigma_jet1_scalar,
+    gaussian_resolution_sigma_floor, logb_sigma_from_eta_scalar, logb_sigma_jet1_scalar,
+    safe_exp,
 };
 
 use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
@@ -147,7 +147,7 @@ mod design_motion;
 
 mod weighted_design_products;
 use weighted_design_products::{
-    mirror_upper_to_lower, scaled_outer_add, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
+    mirror_upper_to_lower, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
     xt_diag_y_design,
 };
 

@@ -132,6 +132,92 @@ row_program! {
     }
 }
 
+// The row loss `ℓ(q)` in the same coordinates, one Taylor order further because
+// the loss contributes a derivative of its own. `slope` and `warp_d` are the
+// derivatives of `q` in `q0`, `m_k` those of `ℓ` in `q`.
+row_program! {
+    pub(crate) fn binomial_ls_wiggle_loss(
+        eta_t, eta_ls, wiggle_0, wiggle_1, wiggle_2, wiggle_3;
+        inv_sigma, slope, warp_2, warp_3, warp_4, m1, m2, m3, m4
+    )
+    emit [order2, third, fourth];
+    leaves { taylor => supplied }
+    witnesses [];
+    {
+        let log_inv_sigma = neg(eta_ls);
+        let inv = compose(
+            taylor, log_inv_sigma, inv_sigma, inv_sigma, inv_sigma, inv_sigma, inv_sigma
+        );
+        let q0 = neg(mul(eta_t, inv));
+        let warped = compose(taylor, q0, 0.0, slope, warp_2, warp_3, warp_4);
+        let w0 = compose(taylor, wiggle_0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w1 = compose(taylor, wiggle_1, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w2 = compose(taylor, wiggle_2, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let w3 = compose(taylor, wiggle_3, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let linear = compose(taylor, q0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let quadratic = compose(taylor, q0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let cubic = compose(taylor, q0, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let bent = add(mul(w2, quadratic), mul(w3, cubic));
+        let q = add(warped, add(w0, add(mul(w1, linear), bent)));
+        return compose(taylor, q, 0.0, m1, m2, m3, m4);
+    }
+}
+
+/// One row of [`binomial_ls_wiggle_loss`] at the current coefficients, where
+/// the wiggle channels are zero.
+pub(crate) struct BinomialLsWiggleRow {
+    eta_t: f64,
+    eta_ls: f64,
+    inv_sigma: f64,
+    /// Derivatives one to four of `q` in `q0`.
+    warp: [f64; 4],
+    /// Derivatives one to four of the loss in `q`.
+    loss: [f64; 4],
+}
+
+impl BinomialLsWiggleRow {
+    /// A row without loss contributes nothing, even where `1/σ` overflowed.
+    fn is_void(&self) -> bool {
+        self.loss == [0.0; 4]
+    }
+}
+
+impl design_motion::ChannelRow<6> for BinomialLsWiggleRow {
+    fn gradient_hessian(&self) -> ([f64; 6], [[f64; 6]; 6]) {
+        if self.is_void() {
+            return ([0.0; 6], [[0.0; 6]; 6]);
+        }
+        let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
+        let (_, gradient, hessian, _) = binomial_ls_wiggle_loss_order2(
+            self.eta_t, self.eta_ls, 0.0, 0.0, 0.0, 0.0, self.inv_sigma, d1, d2, d3, d4, m1, m2,
+            m3, m4,
+        );
+        (gradient, hessian)
+    }
+
+    fn third(&self, z: &[f64; 6]) -> [[f64; 6]; 6] {
+        if self.is_void() {
+            return [[0.0; 6]; 6];
+        }
+        let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
+        binomial_ls_wiggle_loss_third_contracted(
+            self.eta_t, self.eta_ls, 0.0, 0.0, 0.0, 0.0, self.inv_sigma, d1, d2, d3, d4, m1, m2,
+            m3, m4, z,
+        )
+    }
+
+    fn fourth(&self, z: &[f64; 6], w: &[f64; 6]) -> [[f64; 6]; 6] {
+        if self.is_void() {
+            return [[0.0; 6]; 6];
+        }
+        let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
+        binomial_ls_wiggle_loss_fourth_contracted(
+            self.eta_t, self.eta_ls, 0.0, 0.0, 0.0, 0.0, self.inv_sigma, d1, d2, d3, d4, m1, m2,
+            m3, m4, z, w,
+        )
+    }
+}
+
 /// Evaluate the one canonical predictor expression over an arbitrary scalar
 /// algebra.  Operation closures let both const-width `JetScalar` and
 /// runtime-width `RuntimeJetScalar` instantiate this exact body.
@@ -293,6 +379,41 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
             self.core().d2mu_dq2[row],
             self.core().d3mu_dq3[row],
         )
+    }
+
+    /// The designs of the channels of [`binomial_ls_wiggle_loss`]. The four
+    /// wiggle channels read the same coefficients.
+    fn motion_channels<'b>(
+        &'b self,
+        x_t: &'b Array2<f64>,
+        x_ls: &'b Array2<f64>,
+    ) -> design_motion::Channels<'b, 6> {
+        let [b0, b1, b2, b3] = std::array::from_fn(|order| &self.basis_derivatives()[order]);
+        let ls = x_t.ncols()..x_t.ncols() + x_ls.ncols();
+        let wiggle = ls.end..ls.end + b0.ncols();
+        design_motion::Channels {
+            designs: [x_t, x_ls, b0, b1, b2, b3],
+            ranges: [
+                0..x_t.ncols(),
+                ls,
+                wiggle.clone(),
+                wiggle.clone(),
+                wiggle.clone(),
+                wiggle,
+            ],
+        }
+    }
+
+    fn motion_row(&self, row: usize) -> Result<BinomialLsWiggleRow, String> {
+        let [_, d1, d2, d3, d4] = self.linear_basis_stack(row, self.beta_w.view(), None);
+        let [_, loss @ ..] = self.objective_stack(row, self.derivative_order)?;
+        Ok(BinomialLsWiggleRow {
+            eta_t: self.eta_t[row],
+            eta_ls: self.eta_ls[row],
+            inv_sigma: self.core().sigma[row].recip(),
+            warp: [1.0 + d1, d2, d3, d4],
+            loss,
+        })
     }
 
     /// One coefficient direction in the coordinates of [`binomial_ls_wiggle_information`].
@@ -677,112 +798,6 @@ impl BinomialLocationScaleWiggleFamily {
         Ok((n, eta_t, eta_ls, etaw))
     }
 
-    pub(crate) fn wiggle_basiswith_options(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        basis_options: BasisOptions,
-    ) -> Result<Array2<f64>, String> {
-        monotone_wiggle_basis_with_derivative_order(
-            q0,
-            &self.wiggle_knots,
-            self.wiggle_degree,
-            basis_options.derivative_order,
-        )
-    }
-
-    pub(crate) fn wiggle_design(&self, q0: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-        self.wiggle_basiswith_options(q0, BasisOptions::value())
-    }
-
-    pub(crate) fn wiggle_dq_dq0(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d_constrained = self.wiggle_basiswith_options(q0, BasisOptions::first_derivative())?;
-        if d_constrained.ncols() != beta_link_wiggle.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "wiggle derivative col mismatch: got {}, expected {}",
-                    d_constrained.ncols(),
-                    beta_link_wiggle.len()
-                ),
-            }
-            .into());
-        }
-        Ok(d_constrained.dot(&beta_link_wiggle) + 1.0)
-    }
-
-    pub(crate) fn wiggle_d2q_dq02(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d2_constrained =
-            self.wiggle_basiswith_options(q0, BasisOptions::second_derivative())?;
-        if d2_constrained.ncols() != beta_link_wiggle.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "wiggle second-derivative col mismatch: got {}, expected {}",
-                    d2_constrained.ncols(),
-                    beta_link_wiggle.len()
-                ),
-            }
-            .into());
-        }
-        Ok(d2_constrained.dot(&beta_link_wiggle))
-    }
-
-    pub(crate) fn wiggle_d3q_dq03(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d3_constrained = self.wiggle_d3basis_constrained(q0)?;
-        if d3_constrained.ncols() != beta_link_wiggle.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "wiggle third-derivative col mismatch: got {}, expected {}",
-                    d3_constrained.ncols(),
-                    beta_link_wiggle.len()
-                ),
-            }
-            .into());
-        }
-        Ok(d3_constrained.dot(&beta_link_wiggle))
-    }
-
-    pub(crate) fn wiggle_d3basis_constrained(
-        &self,
-        q0: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        monotone_wiggle_basis_with_derivative_order(q0, &self.wiggle_knots, self.wiggle_degree, 3)
-    }
-
-    pub(crate) fn wiggle_d4q_dq04(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d4 = monotone_wiggle_basis_with_derivative_order(
-            q0,
-            &self.wiggle_knots,
-            self.wiggle_degree,
-            4,
-        )?;
-        if d4.ncols() != beta_link_wiggle.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "wiggle fourth-derivative col mismatch: got {}, expected {}",
-                    d4.ncols(),
-                    beta_link_wiggle.len()
-                ),
-            }
-            .into());
-        }
-        Ok(d4.dot(&beta_link_wiggle))
-    }
-
     pub(crate) fn dense_block_designs(
         &self,
     ) -> Result<(Cow<'_, Array2<f64>>, Cow<'_, Array2<f64>>), String> {
@@ -885,55 +900,6 @@ impl BinomialLocationScaleWiggleFamily {
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if self
-            .exact_newton_joint_psi_direction(
-                block_states,
-                derivative_blocks,
-                psi_index,
-                x_t,
-                x_ls,
-                &self.policy,
-            )?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            Some(etaw),
-            &self.link_kind,
-        )?;
-        let base_core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let b0 = self.wiggle_design(base_core.q0.view())?;
-        let d0 =
-            self.wiggle_basiswith_options(base_core.q0.view(), BasisOptions::first_derivative())?;
-        let dd0 =
-            self.wiggle_basiswith_options(base_core.q0.view(), BasisOptions::second_derivative())?;
-        let d3q = self.wiggle_d3q_dq03(base_core.q0.view(), betaw.view())?;
-        let m = d0.dot(betaw) + 1.0;
-        let g2 = self.wiggle_d2q_dq02(base_core.q0.view(), betaw.view())?;
-        let g3 = d3q;
-        let (sigma, ..) = exp_sigma_derivs_up_to_third(eta_ls.view());
-
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let pw = b0.ncols();
-        let total = pt + pls + pw;
         let Some(dir_a) = self.exact_newton_joint_psi_direction(
             block_states,
             derivative_blocks,
@@ -945,399 +911,14 @@ impl BinomialLocationScaleWiggleFamily {
         else {
             return Ok(None);
         };
-        let (z_t_psi, z_ls_psi) = (&dir_a.z_primary_psi, &dir_a.z_ls_psi);
-        let mut objective_psi = 0.0;
-
-        let mut score_t_xa = Array1::<f64>::zeros(n);
-        let mut score_t_x = Array1::<f64>::zeros(n);
-        let mut score_ls_xa = Array1::<f64>::zeros(n);
-        let mut score_ls_x = Array1::<f64>::zeros(n);
-        let mut score_w_b = Array1::<f64>::zeros(n);
-        let mut score_w_d1 = Array1::<f64>::zeros(n);
-
-        let mut coeff_tt_w = Array1::<f64>::zeros(n);
-        let mut coeff_tt_d = Array1::<f64>::zeros(n);
-        let mut coeff_tl_w = Array1::<f64>::zeros(n);
-        let mut coeff_tl_d = Array1::<f64>::zeros(n);
-        let mut coeff_ll_w = Array1::<f64>::zeros(n);
-        let mut coeff_ll_d = Array1::<f64>::zeros(n);
-        let mut coeff_tw_b_w = Array1::<f64>::zeros(n);
-        let mut coeff_tw_b_d = Array1::<f64>::zeros(n);
-        let mut coeff_tw_d1_w = Array1::<f64>::zeros(n);
-        let mut coeff_tw_d1_d = Array1::<f64>::zeros(n);
-        let mut coeff_tw_d2_d = Array1::<f64>::zeros(n);
-        let mut coeff_lw_b_w = Array1::<f64>::zeros(n);
-        let mut coeff_lw_b_d = Array1::<f64>::zeros(n);
-        let mut coeff_lw_d1_w = Array1::<f64>::zeros(n);
-        let mut coeff_lw_d1_d = Array1::<f64>::zeros(n);
-        let mut coeff_lw_d2_d = Array1::<f64>::zeros(n);
-        let mut coeff_ww_bb = Array1::<f64>::zeros(n);
-        let mut coeff_ww_db = Array1::<f64>::zeros(n);
-
-        // Exact likelihood-only joint psi terms for the probit wiggle family.
-        //
-        // This helper is intentionally the same generic rowwise kernel as the
-        // non-wiggle family. The only difference is the location-side row:
-        //
-        //   gamma = [beta_t; betaw],
-        //   delta = beta_ls,
-        //   z_r   = [x_{t,r}; B_r(q0)],
-        //   x_r   = x_{ls,r},
-        //   a_r   = z_r^T gamma,
-        //   ell_r = x_r^T delta,
-        //   q_r   = -a_r * exp(-ell_r).
-        //
-        // In this wiggle family we realize the same kernel through the chain
-        //
-        //   q = q0 + betaw^T B(q0),
-        //   q0 = -eta_t * exp(-eta_ls),
-        //   m  = dq/dq0   = 1 + betaw^T B'(q0),
-        //   g2 = d²q/dq0² = betaw^T B''(q0),
-        //   g3 = d³q/dq0³ = betaw^T B'''(q0).
-        //
-        // For a realized hyperdirection psi_a:
-        //
-        //   h_a     = q_{psi_a},
-        //   c_a     = q_{beta psi_a},
-        //   R_a     = q_{beta beta psi_a},
-        //
-        // and the generic scalar-loss identities are
-        //
-        //   D_a            = sum_r r_r h_{r,a},
-        //   D_{beta a}     = sum_r [ w_r h_{r,a} b_r + r_r c_{r,a} ],
-        //   D_{beta beta a}
-        //                  = sum_r [ nu_r h_{r,a} b_r b_r^T
-        //                              + w_r(c_{r,a} b_r^T + b_r c_{r,a}^T + h_{r,a} Q_r)
-        //                              + r_r R_{r,a} ].
-        //
-        // Generic exact-joint code adds all realized penalty motion S_a after
-        // the fact, so this family hook must stay likelihood-only.
-        //
-        // The rowwise objects below are the wiggle specialization of the same
-        // q_r = -a_r exp(-ell_r) kernel. All wiggle-specific complexity is
-        // localized to the realized row B_r(q0) and its q0-derivatives.
-        for row in 0..n {
-            let q0 = base_core.q0[row];
-            let q = q0 + etaw[row];
-            let q0_geom = nonwiggle_q_derivs(eta_t[row], sigma[row]);
-            let r_sigma = 1.0 / sigma[row];
-            let q0_a = -r_sigma * z_t_psi[row] - q0 * z_ls_psi[row];
-            let q0_t_a = q0_geom.q_tl * z_ls_psi[row];
-            let q0_ls_a = q0_geom.q_tl * z_t_psi[row] + q0_geom.q_ll * z_ls_psi[row];
-            let q0_tl_a = q0_geom.q_tl_ls * z_ls_psi[row];
-            let q0_ll_a = q0_geom.q_tl_ls * z_t_psi[row] + q0_geom.q_ll_ls * z_ls_psi[row];
-
-            let q_t = m[row] * q0_geom.q_t;
-            let q_ls = m[row] * q0_geom.q_ls;
-            let q_tt = g2[row] * q0_geom.q_t * q0_geom.q_t;
-            let q_tl = g2[row] * q0_geom.q_t * q0_geom.q_ls + m[row] * q0_geom.q_tl;
-            let q_ll = g2[row] * q0_geom.q_ls * q0_geom.q_ls + m[row] * q0_geom.q_ll;
-            let q_t_a = g2[row] * q0_a * q0_geom.q_t + m[row] * q0_t_a;
-            let q_ls_a = g2[row] * q0_a * q0_geom.q_ls + m[row] * q0_ls_a;
-            let q_tt_a =
-                g3[row] * q0_a * q0_geom.q_t * q0_geom.q_t + g2[row] * (2.0 * q0_geom.q_t * q0_t_a);
-            let q_tl_a = g3[row] * q0_a * q0_geom.q_t * q0_geom.q_ls
-                + g2[row] * (q0_t_a * q0_geom.q_ls + q0_geom.q_t * q0_ls_a + q0_a * q0_geom.q_tl)
-                + m[row] * q0_tl_a;
-            let q_ll_a = g3[row] * q0_a * q0_geom.q_ls * q0_geom.q_ls
-                + g2[row] * (2.0 * q0_geom.q_ls * q0_ls_a + q0_a * q0_geom.q_ll)
-                + m[row] * q0_ll_a;
-
-            let (loss_1, loss_2, loss_3) = binomial_neglog_q_derivatives_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            );
-            let alpha = m[row] * q0_a;
-            objective_psi += loss_1 * alpha;
-
-            score_t_xa[row] = loss_1 * q_t;
-            score_t_x[row] = loss_2 * alpha * q_t + loss_1 * q_t_a;
-            score_ls_xa[row] = loss_1 * q_ls;
-            score_ls_x[row] = loss_2 * alpha * q_ls + loss_1 * q_ls_a;
-            score_w_b[row] = loss_2 * alpha;
-            score_w_d1[row] = loss_1 * q0_a;
-
-            coeff_tt_w[row] = loss_2 * q_t * q_t + loss_1 * q_tt;
-            coeff_tt_d[row] = loss_3 * alpha * q_t * q_t
-                + 2.0 * loss_2 * q_t * q_t_a
-                + loss_2 * alpha * q_tt
-                + loss_1 * q_tt_a;
-            coeff_tl_w[row] = loss_2 * q_t * q_ls + loss_1 * q_tl;
-            coeff_tl_d[row] = loss_3 * alpha * q_t * q_ls
-                + loss_2 * (q_t_a * q_ls + q_t * q_ls_a)
-                + loss_2 * alpha * q_tl
-                + loss_1 * q_tl_a;
-            coeff_ll_w[row] = loss_2 * q_ls * q_ls + loss_1 * q_ll;
-            coeff_ll_d[row] = loss_3 * alpha * q_ls * q_ls
-                + 2.0 * loss_2 * q_ls * q_ls_a
-                + loss_2 * alpha * q_ll
-                + loss_1 * q_ll_a;
-
-            coeff_tw_b_w[row] = loss_2 * q_t;
-            coeff_tw_b_d[row] = loss_3 * alpha * q_t + loss_2 * q_t_a;
-            coeff_tw_d1_w[row] = loss_1 * q0_geom.q_t;
-            coeff_tw_d1_d[row] = loss_2 * (q_t * q0_a + alpha * q0_geom.q_t) + loss_1 * q0_t_a;
-            coeff_tw_d2_d[row] = loss_1 * q0_a * q0_geom.q_t;
-
-            coeff_lw_b_w[row] = loss_2 * q_ls;
-            coeff_lw_b_d[row] = loss_3 * alpha * q_ls + loss_2 * q_ls_a;
-            coeff_lw_d1_w[row] = loss_1 * q0_geom.q_ls;
-            coeff_lw_d1_d[row] = loss_2 * (q_ls * q0_a + alpha * q0_geom.q_ls) + loss_1 * q0_ls_a;
-            coeff_lw_d2_d[row] = loss_1 * q0_a * q0_geom.q_ls;
-
-            coeff_ww_bb[row] = loss_3 * alpha;
-            coeff_ww_db[row] = loss_2 * q0_a;
-        }
-        let x_t_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_ls_map = dir_a.x_ls_psi.as_linear_map_ref();
-        let score_t = x_t_map.transpose_mul(score_t_xa.view()) + fast_atv(x_t, &score_t_x);
-        let score_ls = x_ls_map.transpose_mul(score_ls_xa.view()) + fast_atv(x_ls, &score_ls_x);
-        let score_w = fast_atv(&b0, &score_w_b) + fast_atv(&d0, &score_w_d1);
-        let mut score_psi = Array1::<f64>::zeros(total);
-        score_psi.slice_mut(s![0..pt]).assign(&score_t);
-        score_psi.slice_mut(s![pt..pt + pls]).assign(&score_ls);
-        score_psi.slice_mut(s![pt + pls..total]).assign(&score_w);
-
-        let x_t_action_opt = dir_a.x_primary_psi.cloned_first_action();
-        let x_ls_action_opt = dir_a.x_ls_psi.cloned_first_action();
-        if x_t_action_opt.is_some() || x_ls_action_opt.is_some() {
-            let basis_arc = Arc::new(b0.clone());
-            let basis_d1_arc = Arc::new(d0.clone());
-            let basis_d2_arc = Arc::new(dd0.clone());
-            let zeros = Array1::<f64>::zeros(n);
-            let operator = CustomFamilyJointPsiOperator::new(
-                total,
-                vec![
-                    CustomFamilyJointDesignChannel::new(
-                        0..pt,
-                        shared_dense_arc(x_t),
-                        x_t_action_opt,
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        pt..pt + pls,
-                        shared_dense_arc(x_ls),
-                        x_ls_action_opt,
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        pt + pls..total,
-                        Arc::clone(&basis_arc),
-                        None,
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        pt + pls..total,
-                        Arc::clone(&basis_d1_arc),
-                        None,
-                    ),
-                    CustomFamilyJointDesignChannel::new(
-                        pt + pls..total,
-                        Arc::clone(&basis_d2_arc),
-                        None,
-                    ),
-                ],
-                vec![
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        0,
-                        coeff_tt_w.clone(),
-                        coeff_tt_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        1,
-                        coeff_tl_w.clone(),
-                        coeff_tl_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        0,
-                        coeff_tl_w.clone(),
-                        coeff_tl_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        1,
-                        coeff_ll_w.clone(),
-                        coeff_ll_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        2,
-                        coeff_tw_b_w.clone(),
-                        coeff_tw_b_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        2,
-                        0,
-                        coeff_tw_b_w.clone(),
-                        coeff_tw_b_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        3,
-                        coeff_tw_d1_w.clone(),
-                        coeff_tw_d1_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        3,
-                        0,
-                        coeff_tw_d1_w.clone(),
-                        coeff_tw_d1_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        0,
-                        4,
-                        zeros.clone(),
-                        coeff_tw_d2_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        4,
-                        0,
-                        zeros.clone(),
-                        coeff_tw_d2_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        2,
-                        coeff_lw_b_w.clone(),
-                        coeff_lw_b_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        2,
-                        1,
-                        coeff_lw_b_w.clone(),
-                        coeff_lw_b_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        3,
-                        coeff_lw_d1_w.clone(),
-                        coeff_lw_d1_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        3,
-                        1,
-                        coeff_lw_d1_w.clone(),
-                        coeff_lw_d1_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        1,
-                        4,
-                        zeros.clone(),
-                        coeff_lw_d2_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        4,
-                        1,
-                        zeros.clone(),
-                        coeff_lw_d2_d.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        2,
-                        2,
-                        zeros.clone(),
-                        coeff_ww_bb.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(
-                        3,
-                        2,
-                        zeros.clone(),
-                        coeff_ww_db.clone(),
-                    ),
-                    CustomFamilyJointDesignPairContribution::new(2, 3, zeros, coeff_ww_db.clone()),
-                ],
-            );
-            return Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
-                objective_psi,
-                score_psi,
-                hessian_psi: Array2::zeros((0, 0)),
-                hessian_psi_operator: Some(std::sync::Arc::new(operator)),
-            }));
-        }
-        let h_tt_block = weighted_crossprod_psi_maps(
-            x_t_map,
-            coeff_tt_w.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-            coeff_tt_w.view(),
-            x_t_map,
-        ).map_err(|error| error.to_string())? + &xt_diag_x_dense(x_t, &coeff_tt_d)?;
-        let h_tl_block = weighted_crossprod_psi_maps(
-            x_t_map,
-            coeff_tl_w.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(x_t),
-            coeff_tl_w.view(),
-            x_ls_map,
-        ).map_err(|error| error.to_string())? + &xt_diag_y_dense(x_t, &coeff_tl_d, x_ls)?;
-        let h_ll_block = weighted_crossprod_psi_maps(
-            x_ls_map,
-            coeff_ll_w.view(),
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-        ).map_err(|error| error.to_string())? + &weighted_crossprod_psi_maps(
-            CustomFamilyPsiLinearMapRef::Dense(x_ls),
-            coeff_ll_w.view(),
-            x_ls_map,
-        ).map_err(|error| error.to_string())? + &xt_diag_x_dense(x_ls, &coeff_ll_d)?;
-        let h_tw = weighted_crossprod_psi_maps(
-            x_t_map,
-            coeff_tw_b_w.view(),
-            CustomFamilyPsiLinearMapRef::Dense(&b0),
-        ).map_err(|error| error.to_string())? + &xt_diag_y_dense(x_t, &coeff_tw_b_d, &b0)?
-            + &weighted_crossprod_psi_maps(
-                x_t_map,
-                coeff_tw_d1_w.view(),
-                CustomFamilyPsiLinearMapRef::Dense(&d0),
-            ).map_err(|error| error.to_string())?
-            + &xt_diag_y_dense(x_t, &coeff_tw_d1_d, &d0)?
-            + &xt_diag_y_dense(x_t, &coeff_tw_d2_d, &dd0)?;
-        let h_lw = weighted_crossprod_psi_maps(
-            x_ls_map,
-            coeff_lw_b_w.view(),
-            CustomFamilyPsiLinearMapRef::Dense(&b0),
-        ).map_err(|error| error.to_string())? + &xt_diag_y_dense(x_ls, &coeff_lw_b_d, &b0)?
-            + &weighted_crossprod_psi_maps(
-                x_ls_map,
-                coeff_lw_d1_w.view(),
-                CustomFamilyPsiLinearMapRef::Dense(&d0),
-            ).map_err(|error| error.to_string())?
-            + &xt_diag_y_dense(x_ls, &coeff_lw_d1_d, &d0)?
-            + &xt_diag_y_dense(x_ls, &coeff_lw_d2_d, &dd0)?;
-        let a_ww = xt_diag_y_dense(&d0, &coeff_ww_db, &b0)?;
-        let h_ww = xt_diag_x_dense(&b0, &coeff_ww_bb)? + &a_ww + a_ww.t();
-
-        let mut hessian_psi = Array2::<f64>::zeros((total, total));
-        hessian_psi.slice_mut(s![0..pt, 0..pt]).assign(&h_tt_block);
-        hessian_psi
-            .slice_mut(s![0..pt, pt..pt + pls])
-            .assign(&h_tl_block);
-        hessian_psi
-            .slice_mut(s![pt..pt + pls, pt..pt + pls])
-            .assign(&h_ll_block);
-        hessian_psi
-            .slice_mut(s![0..pt, pt + pls..total])
-            .assign(&h_tw);
-        hessian_psi
-            .slice_mut(s![pt..pt + pls, pt + pls..total])
-            .assign(&h_lw);
-        hessian_psi
-            .slice_mut(s![pt + pls..total, pt + pls..total])
-            .assign(&h_ww);
-        mirror_upper_to_lower(&mut hessian_psi);
-
-        Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator: None,
-        }))
+        let program = BinomialLocationScaleWiggleRowProgram::new(self, block_states, 3)?;
+        design_motion::first_order(
+            &program.motion_channels(x_t, x_ls),
+            dir_a.motion(),
+            None,
+            |row| program.motion_row(row),
+        )
+        .map(Some)
     }
 
     pub(crate) fn exact_newton_joint_psisecond_order_terms_from_designs(
@@ -1349,17 +930,6 @@ impl BinomialLocationScaleWiggleFamily {
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        validate_block_count::<GamlssError>(
-            "BinomialLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        if derivative_blocks.len() != 3 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleWiggleFamily joint psi second-order terms expect 3 derivative block lists, got {}",
-                derivative_blocks.len()
-            ) }.into());
-        }
         let Some(dir_a) = self.exact_newton_joint_psi_direction(
             block_states,
             derivative_blocks,
@@ -1411,722 +981,15 @@ impl BinomialLocationScaleWiggleFamily {
             x_t,
             x_ls,
         )?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            Some(etaw),
-            &self.link_kind,
-        )?;
-        let base_core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
+        let program = BinomialLocationScaleWiggleRowProgram::new(self, block_states, 4)?;
+        design_motion::second_order(
+            &program.motion_channels(x_t, x_ls),
+            dir_a.motion(),
+            dir_b.motion(),
+            second_drifts.motion(x_t, x_ls),
             None,
-            &self.link_kind,
-        )?;
-        let b0 = self.wiggle_design(base_core.q0.view())?;
-        let d0 =
-            self.wiggle_basiswith_options(base_core.q0.view(), BasisOptions::first_derivative())?;
-        let dd0 =
-            self.wiggle_basiswith_options(base_core.q0.view(), BasisOptions::second_derivative())?;
-        let d3_basis = self.wiggle_d3basis_constrained(base_core.q0.view())?;
-        let d3q = self.wiggle_d3q_dq03(base_core.q0.view(), betaw.view())?;
-        let d4q = self.wiggle_d4q_dq04(base_core.q0.view(), betaw.view())?;
-        if b0.ncols() != betaw.len()
-            || d0.ncols() != betaw.len()
-            || dd0.ncols() != betaw.len()
-            || d3_basis.ncols() != betaw.len()
-        {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "wiggle derivative/beta mismatch in joint psi psi terms: B={} B'={} B''={} B'''={} betaw={}",
-                b0.ncols(),
-                d0.ncols(),
-                dd0.ncols(),
-                d3_basis.ncols(),
-                betaw.len()
-            ) }.into());
-        }
-        let m = d0.dot(betaw) + 1.0;
-        let g2 = dd0.dot(betaw);
-        let g3 = d3q;
-        let g4 = d4q;
-        let (sigma, ds, d2s, d3s) = exp_sigma_derivs_up_to_third(eta_ls.view());
-
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let pw = b0.ncols();
-        let total = pt + pls + pw;
-        let x_t_a_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_t_b_map = dir_b.x_primary_psi.as_linear_map_ref();
-        let x_ls_a_map = dir_a.x_ls_psi.as_linear_map_ref();
-        let x_ls_b_map = dir_b.x_ls_psi.as_linear_map_ref();
-        let x_t_ab_map = second_psi_linear_map(
-            second_drifts.x_primary_ab_action.as_ref(),
-            second_drifts.x_primary_ab.as_ref(),
-            n,
-            pt,
-        );
-        let x_ls_ab_map = second_psi_linear_map(
-            second_drifts.x_ls_ab_action.as_ref(),
-            second_drifts.x_ls_ab.as_ref(),
-            n,
-            pls,
-        );
-        let mut objective_psi_psi = 0.0;
-        let mut score_psi_psi = Array1::<f64>::zeros(total);
-        let mut hessian_psi_psi = Array2::<f64>::zeros((total, total));
-
-        // Likelihood-only exact psi/psi terms for the wiggle family.
-        //
-        // This is the same generic second-order kernel as the non-wiggle path,
-        // still over the flattened coefficients beta = [beta_t; beta_ls; betaw].
-        // The family provides only the likelihood-side fixed-beta objects
-        //
-        //   D_ab, D_{beta ab}, D_{beta beta ab},
-        //
-        // while generic exact-joint code in custom_family.rs adds all realized
-        // penalty motion S_ab.
-        //
-        // Using the generic rowwise notation
-        //
-        //   h_a   = q_{psi_a},      h_b   = q_{psi_b},
-        //   h_ab  = q_{psi_a psi_b},
-        //   c_a   = q_{beta psi_a}, c_b   = q_{beta psi_b},
-        //   c_ab  = q_{beta psi_a psi_b},
-        //   R_a   = q_{beta beta psi_a},
-        //   R_b   = q_{beta beta psi_b},
-        //   R_ab  = q_{beta beta psi_a psi_b},
-        //
-        // the exact scalar-loss kernel is
-        //
-        //   D_ab
-        //   = sum_r [ w_r h_{r,a} h_{r,b} + r_r h_{r,ab} ],
-        //
-        //   D_{beta ab}
-        //   = sum_r [
-        //       r_r c_{r,ab}
-        //       + w_r h_{r,b} c_{r,a}
-        //       + w_r h_{r,a} c_{r,b}
-        //       + (w_r h_{r,ab} + nu_r h_{r,a} h_{r,b}) b_r
-        //     ],
-        //
-        //   D_{beta beta ab}
-        //   = sum_r [
-        //       r_r R_{r,ab}
-        //       + w_r h_{r,b} R_{r,a}
-        //       + w_r h_{r,a} R_{r,b}
-        //       + w_r(c_{r,ab} b_r^T + b_r c_{r,ab}^T
-        //             + c_{r,a} c_{r,b}^T + c_{r,b} c_{r,a}^T
-        //             + h_{r,ab} Q_r)
-        //       + nu_r h_{r,b}(c_{r,a} b_r^T + b_r c_{r,a}^T)
-        //       + nu_r h_{r,a}(c_{r,b} b_r^T + b_r c_{r,b}^T)
-        //       + nu_r h_{r,a} h_{r,b} Q_r
-        //       + (tau_r h_{r,a} h_{r,b} + nu_r h_{r,ab}) b_r b_r^T
-        //     ].
-        //
-        // The wiggle specialization enters only through the rowwise q-objects
-        // built below from the combined location-side row z_r = [x_{t,r}; B_r(q0)].
-        let mut b = Array1::<f64>::zeros(total);
-        let mut c_a = Array1::<f64>::zeros(total);
-        let mut c_b = Array1::<f64>::zeros(total);
-        let mut c_ab = Array1::<f64>::zeros(total);
-        let mut q_mat = Array2::<f64>::zeros((total, total));
-        let mut r_a = Array2::<f64>::zeros((total, total));
-        let mut r_b = Array2::<f64>::zeros((total, total));
-        let mut r_ab = Array2::<f64>::zeros((total, total));
-        let mut qw_a = Array1::<f64>::zeros(pw);
-        let mut qw_b = Array1::<f64>::zeros(pw);
-        let mut qw_ab = Array1::<f64>::zeros(pw);
-        let mut q_tw_a = Array1::<f64>::zeros(pw);
-        let mut q_tw_b = Array1::<f64>::zeros(pw);
-        let mut q_lw_a = Array1::<f64>::zeros(pw);
-        let mut q_lw_b = Array1::<f64>::zeros(pw);
-        let mut d0_ab = Array1::<f64>::zeros(pw);
-        let mut q_tw_ab = Array1::<f64>::zeros(pw);
-        let mut q_lw_ab = Array1::<f64>::zeros(pw);
-        for row in 0..n {
-            let q0 = base_core.q0[row];
-            let q = q0 + etaw[row];
-            let q0_geom = nonwiggle_q_derivs(eta_t[row], sigma[row]);
-            let s_safe = sigma[row];
-            let s2 = s_safe * s_safe;
-            let s3 = s2 * s_safe;
-            let s4 = s3 * s_safe;
-            let q0_tl_ls_ls =
-                d3s[row] / s2 - 6.0 * ds[row] * d2s[row] / s3 + 6.0 * ds[row].powi(3) / s4;
-            let r_sigma = 1.0 / s_safe;
-
-            let q0_a = -r_sigma * dir_a.z_primary_psi[row] - q0 * dir_a.z_ls_psi[row];
-            let q0_b = -r_sigma * dir_b.z_primary_psi[row] - q0 * dir_b.z_ls_psi[row];
-            let q0_ab = -r_sigma * second_drifts.z_primary_ab[row]
-                + r_sigma
-                    * (dir_a.z_primary_psi[row] * dir_b.z_ls_psi[row]
-                        + dir_b.z_primary_psi[row] * dir_a.z_ls_psi[row])
-                + q0 * (dir_a.z_ls_psi[row] * dir_b.z_ls_psi[row] - second_drifts.z_ls_ab[row]);
-
-            let q0_t_a = q0_geom.q_tl * dir_a.z_ls_psi[row];
-            let q0_t_b = q0_geom.q_tl * dir_b.z_ls_psi[row];
-            let q0_t_ab = q0_geom.q_tl_ls * dir_a.z_ls_psi[row] * dir_b.z_ls_psi[row]
-                + q0_geom.q_tl * second_drifts.z_ls_ab[row];
-            let q0_ls_a =
-                q0_geom.q_tl * dir_a.z_primary_psi[row] + q0_geom.q_ll * dir_a.z_ls_psi[row];
-            let q0_ls_b =
-                q0_geom.q_tl * dir_b.z_primary_psi[row] + q0_geom.q_ll * dir_b.z_ls_psi[row];
-            let q0_ls_ab = -q0_ab;
-            let q0_tl_a = q0_geom.q_tl_ls * dir_a.z_ls_psi[row];
-            let q0_tl_b = q0_geom.q_tl_ls * dir_b.z_ls_psi[row];
-            let q0_tl_ab = q0_tl_ls_ls * dir_a.z_ls_psi[row] * dir_b.z_ls_psi[row]
-                + q0_geom.q_tl_ls * second_drifts.z_ls_ab[row];
-            let q0_ll_a =
-                q0_geom.q_tl_ls * dir_a.z_primary_psi[row] + q0_geom.q_ll_ls * dir_a.z_ls_psi[row];
-            let q0_ll_b =
-                q0_geom.q_tl_ls * dir_b.z_primary_psi[row] + q0_geom.q_ll_ls * dir_b.z_ls_psi[row];
-            let q0_ll_ab = q0_ab;
-
-            let m_a = g2[row] * q0_a;
-            let m_b = g2[row] * q0_b;
-            let m_ab = g3[row] * q0_a * q0_b + g2[row] * q0_ab;
-            let g2_a = g3[row] * q0_a;
-            let g2_b = g3[row] * q0_b;
-            let g2_ab = g4[row] * q0_a * q0_b + g3[row] * q0_ab;
-
-            let q_a = m[row] * q0_a;
-            let q_b = m[row] * q0_b;
-            let q_ab = m[row] * q0_ab + g2[row] * q0_a * q0_b;
-            let q_t = m[row] * q0_geom.q_t;
-            let q_ls = m[row] * q0_geom.q_ls;
-            let q_tt = g2[row] * q0_geom.q_t * q0_geom.q_t;
-            let q_tl = g2[row] * q0_geom.q_t * q0_geom.q_ls + m[row] * q0_geom.q_tl;
-            let q_ll = g2[row] * q0_geom.q_ls * q0_geom.q_ls + m[row] * q0_geom.q_ll;
-            let q_t_a = m_a * q0_geom.q_t + m[row] * q0_t_a;
-            let q_t_b = m_b * q0_geom.q_t + m[row] * q0_t_b;
-            let q_ls_a = m_a * q0_geom.q_ls + m[row] * q0_ls_a;
-            let q_ls_b = m_b * q0_geom.q_ls + m[row] * q0_ls_b;
-            let q_t_ab = m_ab * q0_geom.q_t + m_a * q0_t_b + m_b * q0_t_a + m[row] * q0_t_ab;
-            let q_ls_ab = m_ab * q0_geom.q_ls + m_a * q0_ls_b + m_b * q0_ls_a + m[row] * q0_ls_ab;
-            let q_tt_a = g2_a * q0_geom.q_t * q0_geom.q_t + g2[row] * 2.0 * q0_geom.q_t * q0_t_a;
-            let q_tt_b = g2_b * q0_geom.q_t * q0_geom.q_t + g2[row] * 2.0 * q0_geom.q_t * q0_t_b;
-            let q_tt_ab = g2_ab * q0_geom.q_t * q0_geom.q_t
-                + g2_a * 2.0 * q0_geom.q_t * q0_t_b
-                + g2_b * 2.0 * q0_geom.q_t * q0_t_a
-                + g2[row] * (2.0 * q0_t_a * q0_t_b + 2.0 * q0_geom.q_t * q0_t_ab);
-            let q_tl_a = g2_a * q0_geom.q_t * q0_geom.q_ls
-                + g2[row] * (q0_t_a * q0_geom.q_ls + q0_geom.q_t * q0_ls_a)
-                + m_a * q0_geom.q_tl
-                + m[row] * q0_tl_a;
-            let q_tl_b = g2_b * q0_geom.q_t * q0_geom.q_ls
-                + g2[row] * (q0_t_b * q0_geom.q_ls + q0_geom.q_t * q0_ls_b)
-                + m_b * q0_geom.q_tl
-                + m[row] * q0_tl_b;
-            let q_tl_ab = g2_ab * q0_geom.q_t * q0_geom.q_ls
-                + g2_a * (q0_t_b * q0_geom.q_ls + q0_geom.q_t * q0_ls_b)
-                + g2_b * (q0_t_a * q0_geom.q_ls + q0_geom.q_t * q0_ls_a)
-                + g2[row]
-                    * (q0_t_ab * q0_geom.q_ls
-                        + q0_t_a * q0_ls_b
-                        + q0_t_b * q0_ls_a
-                        + q0_geom.q_t * q0_ls_ab)
-                + m_ab * q0_geom.q_tl
-                + m_a * q0_tl_b
-                + m_b * q0_tl_a
-                + m[row] * q0_tl_ab;
-            let q_ll_a = g2_a * q0_geom.q_ls * q0_geom.q_ls
-                + g2[row] * 2.0 * q0_geom.q_ls * q0_ls_a
-                + m_a * q0_geom.q_ll
-                + m[row] * q0_ll_a;
-            let q_ll_b = g2_b * q0_geom.q_ls * q0_geom.q_ls
-                + g2[row] * 2.0 * q0_geom.q_ls * q0_ls_b
-                + m_b * q0_geom.q_ll
-                + m[row] * q0_ll_b;
-            let q_ll_ab = g2_ab * q0_geom.q_ls * q0_geom.q_ls
-                + g2_a * 2.0 * q0_geom.q_ls * q0_ls_b
-                + g2_b * 2.0 * q0_geom.q_ls * q0_ls_a
-                + g2[row] * (2.0 * q0_ls_a * q0_ls_b + 2.0 * q0_geom.q_ls * q0_ls_ab)
-                + m_ab * q0_geom.q_ll
-                + m_a * q0_ll_b
-                + m_b * q0_ll_a
-                + m[row] * q0_ll_ab;
-
-            let brow = b0.row(row);
-            let drow = d0.row(row);
-            let ddrow = dd0.row(row);
-            let d3row = d3_basis.row(row);
-            qw_a.fill(0.0);
-            qw_a.scaled_add(q0_a, &drow);
-            qw_b.fill(0.0);
-            qw_b.scaled_add(q0_b, &drow);
-            qw_ab.fill(0.0);
-            qw_ab.scaled_add(q0_a * q0_b, &ddrow);
-            qw_ab.scaled_add(q0_ab, &drow);
-            q_tw_a.fill(0.0);
-            q_tw_a.scaled_add(q0_a * q0_geom.q_t, &ddrow);
-            q_tw_a.scaled_add(q0_t_a, &drow);
-            q_tw_b.fill(0.0);
-            q_tw_b.scaled_add(q0_b * q0_geom.q_t, &ddrow);
-            q_tw_b.scaled_add(q0_t_b, &drow);
-            q_lw_a.fill(0.0);
-            q_lw_a.scaled_add(q0_a * q0_geom.q_ls, &ddrow);
-            q_lw_a.scaled_add(q0_ls_a, &drow);
-            q_lw_b.fill(0.0);
-            q_lw_b.scaled_add(q0_b * q0_geom.q_ls, &ddrow);
-            q_lw_b.scaled_add(q0_ls_b, &drow);
-            d0_ab.fill(0.0);
-            d0_ab.scaled_add(q0_a * q0_b, &d3row);
-            d0_ab.scaled_add(q0_ab, &ddrow);
-            q_tw_ab.fill(0.0);
-            q_tw_ab.scaled_add(q0_geom.q_t, &d0_ab);
-            q_tw_ab.scaled_add(q0_b * q0_t_a, &ddrow);
-            q_tw_ab.scaled_add(q0_a * q0_t_b, &ddrow);
-            q_tw_ab.scaled_add(q0_t_ab, &drow);
-            q_lw_ab.fill(0.0);
-            q_lw_ab.scaled_add(q0_geom.q_ls, &d0_ab);
-            q_lw_ab.scaled_add(q0_b * q0_ls_a, &ddrow);
-            q_lw_ab.scaled_add(q0_a * q0_ls_b, &ddrow);
-            q_lw_ab.scaled_add(q0_ls_ab, &drow);
-
-            let (loss_1, loss_2, loss_3) = binomial_neglog_q_derivatives_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            );
-            let loss_4 = binomial_neglog_q_fourth_derivative_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            )?;
-            objective_psi_psi += loss_2 * q_a * q_b + loss_1 * q_ab;
-
-            let xtr = x_t.row(row);
-            let xlsr = x_ls.row(row);
-            let xta = x_t_a_map.row_vector(row).map_err(|error| error.to_string())?;
-            let xtb = x_t_b_map.row_vector(row).map_err(|error| error.to_string())?;
-            let xlsa = x_ls_a_map.row_vector(row).map_err(|error| error.to_string())?;
-            let xlsb = x_ls_b_map.row_vector(row).map_err(|error| error.to_string())?;
-            let xtab = x_t_ab_map.row_vector(row).map_err(|error| error.to_string())?;
-            let xlsab = x_ls_ab_map.row_vector(row).map_err(|error| error.to_string())?;
-
-            b.fill(0.0);
-            b.slice_mut(s![0..pt]).scaled_add(q_t, &xtr);
-            b.slice_mut(s![pt..pt + pls]).scaled_add(q_ls, &xlsr);
-            b.slice_mut(s![pt + pls..]).assign(&brow);
-            c_a.fill(0.0);
-            c_a.slice_mut(s![0..pt]).scaled_add(q_t_a, &xtr);
-            c_a.slice_mut(s![0..pt]).scaled_add(q_t, &xta.view());
-            c_a.slice_mut(s![pt..pt + pls]).scaled_add(q_ls_a, &xlsr);
-            c_a.slice_mut(s![pt..pt + pls])
-                .scaled_add(q_ls, &xlsa.view());
-            c_a.slice_mut(s![pt + pls..]).assign(&qw_a);
-            c_b.fill(0.0);
-            c_b.slice_mut(s![0..pt]).scaled_add(q_t_b, &xtr);
-            c_b.slice_mut(s![0..pt]).scaled_add(q_t, &xtb.view());
-            c_b.slice_mut(s![pt..pt + pls]).scaled_add(q_ls_b, &xlsr);
-            c_b.slice_mut(s![pt..pt + pls])
-                .scaled_add(q_ls, &xlsb.view());
-            c_b.slice_mut(s![pt + pls..]).assign(&qw_b);
-            c_ab.fill(0.0);
-            c_ab.slice_mut(s![0..pt]).scaled_add(q_t_ab, &xtr);
-            c_ab.slice_mut(s![0..pt]).scaled_add(q_t_b, &xta.view());
-            c_ab.slice_mut(s![0..pt]).scaled_add(q_t_a, &xtb.view());
-            c_ab.slice_mut(s![0..pt]).scaled_add(q_t, &xtab.view());
-            c_ab.slice_mut(s![pt..pt + pls]).scaled_add(q_ls_ab, &xlsr);
-            c_ab.slice_mut(s![pt..pt + pls])
-                .scaled_add(q_ls_b, &xlsa.view());
-            c_ab.slice_mut(s![pt..pt + pls])
-                .scaled_add(q_ls_a, &xlsb.view());
-            c_ab.slice_mut(s![pt..pt + pls])
-                .scaled_add(q_ls, &xlsab.view());
-            c_ab.slice_mut(s![pt + pls..]).assign(&qw_ab);
-
-            score_psi_psi.scaled_add(loss_1, &c_ab);
-            score_psi_psi.scaled_add(loss_2 * q_b, &c_a);
-            score_psi_psi.scaled_add(loss_2 * q_a, &c_b);
-            score_psi_psi.scaled_add(loss_2 * q_ab + loss_3 * q_a * q_b, &b);
-
-            q_mat.fill(0.0);
-            r_a.fill(0.0);
-            r_b.fill(0.0);
-            r_ab.fill(0.0);
-            scaled_outer_add(q_mat.slice_mut(s![0..pt, 0..pt]), q_tt, xtr, xtr);
-            scaled_outer_add(q_mat.slice_mut(s![0..pt, pt..pt + pls]), q_tl, xtr, xlsr);
-            scaled_outer_add(
-                q_mat.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                q_mat.slice_mut(s![0..pt, pt + pls..]),
-                q0_geom.q_t,
-                xtr,
-                drow,
-            );
-            scaled_outer_add(
-                q_mat.slice_mut(s![pt..pt + pls, pt + pls..]),
-                q0_geom.q_ls,
-                xlsr,
-                drow,
-            );
-            mirror_upper_to_lower(&mut q_mat);
-
-            scaled_outer_add(r_a.slice_mut(s![0..pt, 0..pt]), q_tt_a, xtr, xtr);
-            scaled_outer_add(r_a.slice_mut(s![0..pt, 0..pt]), q_tt, xta.view(), xtr);
-            scaled_outer_add(r_a.slice_mut(s![0..pt, 0..pt]), q_tt, xtr, xta.view());
-            scaled_outer_add(r_a.slice_mut(s![0..pt, pt..pt + pls]), q_tl_a, xtr, xlsr);
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xta.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_a,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsa.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt + pls..]),
-                q0_geom.q_t,
-                xta.view(),
-                drow,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                q_tw_a.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt + pls..]),
-                q0_geom.q_ls,
-                xlsa.view(),
-                drow,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                q_lw_a.view(),
-            );
-            mirror_upper_to_lower(&mut r_a);
-
-            scaled_outer_add(r_b.slice_mut(s![0..pt, 0..pt]), q_tt_b, xtr, xtr);
-            scaled_outer_add(r_b.slice_mut(s![0..pt, 0..pt]), q_tt, xtb.view(), xtr);
-            scaled_outer_add(r_b.slice_mut(s![0..pt, 0..pt]), q_tt, xtr, xtb.view());
-            scaled_outer_add(r_b.slice_mut(s![0..pt, pt..pt + pls]), q_tl_b, xtr, xlsr);
-            scaled_outer_add(
-                r_b.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtb.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtr,
-                xlsb.view(),
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_b,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsb.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsr,
-                xlsb.view(),
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![0..pt, pt + pls..]),
-                q0_geom.q_t,
-                xtb.view(),
-                drow,
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                q_tw_b.view(),
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![pt..pt + pls, pt + pls..]),
-                q0_geom.q_ls,
-                xlsb.view(),
-                drow,
-            );
-            scaled_outer_add(
-                r_b.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                q_lw_b.view(),
-            );
-            mirror_upper_to_lower(&mut r_b);
-
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt_ab, xtr, xtr);
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt_b, xta.view(), xtr);
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt_b, xtr, xta.view());
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt_a, xtb.view(), xtr);
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt_a, xtr, xtb.view());
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt, xtab.view(), xtr);
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, 0..pt]), q_tt, xtr, xtab.view());
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, 0..pt]),
-                q_tt,
-                xta.view(),
-                xtb.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, 0..pt]),
-                q_tt,
-                xtb.view(),
-                xta.view(),
-            );
-
-            scaled_outer_add(r_ab.slice_mut(s![0..pt, pt..pt + pls]), q_tl_ab, xtr, xlsr);
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl_b,
-                xta.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl_b,
-                xtr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl_a,
-                xtb.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl_a,
-                xtr,
-                xlsb.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtab.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtr,
-                xlsab.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xta.view(),
-                xlsb.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtb.view(),
-                xlsa.view(),
-            );
-
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_ab,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_b,
-                xlsa.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_b,
-                xlsr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_a,
-                xlsb.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_a,
-                xlsr,
-                xlsb.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsab.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsr,
-                xlsab.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsa.view(),
-                xlsb.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsb.view(),
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt + pls..]),
-                q0_geom.q_t,
-                xtab.view(),
-                drow,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xta.view(),
-                q_tw_b.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtb.view(),
-                q_tw_a.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                q_tw_ab.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt + pls..]),
-                q0_geom.q_ls,
-                xlsab.view(),
-                drow,
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsa.view(),
-                q_lw_b.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsb.view(),
-                q_lw_a.view(),
-            );
-            scaled_outer_add(
-                r_ab.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                q_lw_ab.view(),
-            );
-            mirror_upper_to_lower(&mut r_ab);
-
-            hessian_psi_psi.scaled_add(loss_1, &r_ab);
-            hessian_psi_psi.scaled_add(loss_2 * q_b, &r_a);
-            hessian_psi_psi.scaled_add(loss_2 * q_a, &r_b);
-            scaled_outer_add(hessian_psi_psi.view_mut(), loss_2, c_ab.view(), b.view());
-            scaled_outer_add(hessian_psi_psi.view_mut(), loss_2, b.view(), c_ab.view());
-            scaled_outer_add(hessian_psi_psi.view_mut(), loss_2, c_a.view(), c_b.view());
-            scaled_outer_add(hessian_psi_psi.view_mut(), loss_2, c_b.view(), c_a.view());
-            hessian_psi_psi.scaled_add(loss_2 * q_ab, &q_mat);
-            scaled_outer_add(
-                hessian_psi_psi.view_mut(),
-                loss_3 * q_b,
-                c_a.view(),
-                b.view(),
-            );
-            scaled_outer_add(
-                hessian_psi_psi.view_mut(),
-                loss_3 * q_b,
-                b.view(),
-                c_a.view(),
-            );
-            scaled_outer_add(
-                hessian_psi_psi.view_mut(),
-                loss_3 * q_a,
-                c_b.view(),
-                b.view(),
-            );
-            scaled_outer_add(
-                hessian_psi_psi.view_mut(),
-                loss_3 * q_a,
-                b.view(),
-                c_b.view(),
-            );
-            hessian_psi_psi.scaled_add(loss_3 * q_a * q_b, &q_mat);
-            scaled_outer_add(
-                hessian_psi_psi.view_mut(),
-                loss_4 * q_a * q_b + loss_3 * q_ab,
-                b.view(),
-                b.view(),
-            );
-        }
-
-        Ok(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi,
-            score_psi_psi,
-            hessian_psi_psi,
-            hessian_psi_psi_operator: None,
-        })
+            |row| program.motion_row(row),
+        )
     }
 
     pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_parts(
@@ -2137,522 +1000,14 @@ impl BinomialLocationScaleWiggleFamily {
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            Some(etaw),
-            &self.link_kind,
-        )?;
-        let base_core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let b0 = self.wiggle_design(base_core.q0.view())?;
-        let d0 =
-            self.wiggle_basiswith_options(base_core.q0.view(), BasisOptions::first_derivative())?;
-        let dd0 =
-            self.wiggle_basiswith_options(base_core.q0.view(), BasisOptions::second_derivative())?;
-        let d3_basis = self.wiggle_d3basis_constrained(base_core.q0.view())?;
-        let d4q = self.wiggle_d4q_dq04(base_core.q0.view(), betaw.view())?;
-        let pw = b0.ncols();
-        let layout = GamlssBetaLayout::withwiggle(pt, pls, pw);
-        let (u_t, u_ls, uw) = layout.split_three(
+        let program = BinomialLocationScaleWiggleRowProgram::new(self, block_states, 4)?;
+        design_motion::hessian_drift(
+            &program.motion_channels(x_t, x_ls),
+            dir_a.motion(),
             d_beta_flat,
-            "wiggle joint psi hessian directional derivative",
-        )?;
-        let total = pt + pls + pw;
-        if d0.ncols() != betaw.len()
-            || dd0.ncols() != betaw.len()
-            || d3_basis.ncols() != betaw.len()
-        {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "wiggle derivative/beta mismatch in joint psi mixed drift: B'={} B''={} B'''={} betaw={}",
-                d0.ncols(),
-                dd0.ncols(),
-                d3_basis.ncols(),
-                betaw.len()
-            ) }.into());
-        }
-        let xi_t = x_t.dot(&u_t);
-        let xi_ls = x_ls.dot(&u_ls);
-        let x_t_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_ls_map = dir_a.x_ls_psi.as_linear_map_ref();
-        let m = d0.dot(betaw) + 1.0;
-        let g2 = dd0.dot(betaw);
-        let g3 = self.wiggle_d3q_dq03(base_core.q0.view(), betaw.view())?;
-        let g4 = d4q;
-        let (sigma, ds, d2s, d3s, d4s) = exp_sigma_derivs_up_to_fourth_array(eta_ls.view());
-
-        // Exact likelihood-side mixed drift T_a[u] = D_beta H_{psi_a}^{(D)}[u].
-        //
-        // The unified outer Hessian in custom_family.rs uses
-        //   ddot H_ij = H_ij + T_i[beta_j] + T_j[beta_i]
-        //             + D_beta H[beta_ij] + D_beta^2 H[beta_i, beta_j].
-        //
-        // For wiggle we still use the same scalar-loss row kernel as non-wiggle;
-        // only the location-side row changes to z_r = [x_{t,r}; B_r(q0)] with
-        // q = q0 + betaw^T B(q0), q0 = -eta_t * exp(-eta_ls).
-        let mut out = Array2::<f64>::zeros((total, total));
-        let mut b = Array1::<f64>::zeros(total);
-        let mut c_a = Array1::<f64>::zeros(total);
-        let mut gamma = Array1::<f64>::zeros(total);
-        let mut gamma_a = Array1::<f64>::zeros(total);
-        let mut q_mat = Array2::<f64>::zeros((total, total));
-        let mut r_a = Array2::<f64>::zeros((total, total));
-        let mut c_u = Array2::<f64>::zeros((total, total));
-        let mut delta_a = Array2::<f64>::zeros((total, total));
-        let mut q_tw = Array1::<f64>::zeros(pw);
-        let mut q_lw = Array1::<f64>::zeros(pw);
-        let mut qw_a = Array1::<f64>::zeros(pw);
-        let mut q_tw_a = Array1::<f64>::zeros(pw);
-        let mut q_lw_a = Array1::<f64>::zeros(pw);
-        let mut dq_tw_u = Array1::<f64>::zeros(pw);
-        let mut dq_lw_u = Array1::<f64>::zeros(pw);
-        let mut dq_tw_a_u = Array1::<f64>::zeros(pw);
-        let mut dq_lw_a_u = Array1::<f64>::zeros(pw);
-        for row in 0..n {
-            let q = core.q0[row] + etaw[row];
-            let (loss_1, loss_2, loss_3) = binomial_neglog_q_derivatives_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            );
-            let loss_4 = binomial_neglog_q_fourth_derivative_dispatch(
-                self.y[row],
-                self.weights[row],
-                q,
-                core.mu[row],
-                core.dmu_dq[row],
-                core.d2mu_dq2[row],
-                core.d3mu_dq3[row],
-                &self.link_kind,
-            )?;
-            let q0 = nonwiggle_q_derivs(eta_t[row], sigma[row]);
-            let s_safe = sigma[row];
-            let s2 = s_safe * s_safe;
-            let s3 = s2 * s_safe;
-            let s4 = s3 * s_safe;
-            let s5 = s4 * s_safe;
-            let q0_tl_ls_ls = d3s[row] / s2 - 6.0 * ds[row] * d2s[row] / s3
-                + 6.0 * ds[row] * ds[row] * ds[row] / s4;
-            let q0_tl_ls_ls_ls =
-                d4s[row] / s2 - 8.0 * ds[row] * d3s[row] / s3 - 6.0 * d2s[row] * d2s[row] / s3
-                    + 36.0 * ds[row] * ds[row] * d2s[row] / s4
-                    - 24.0 * ds[row] * ds[row] * ds[row] * ds[row] / s5;
-            let q0_ll_ls_ls = eta_t[row] * q0_tl_ls_ls_ls;
-
-            let xtr = x_t.row(row);
-            let xlsr = x_ls.row(row);
-            let xta = x_t_map.row_vector(row).map_err(|error| error.to_string())?;
-            let xlsa = x_ls_map.row_vector(row).map_err(|error| error.to_string())?;
-            let br = b0.row(row);
-            let dr = d0.row(row);
-            let ddr = dd0.row(row);
-            let d3r = d3_basis.row(row);
-
-            let xi_t_i = xi_t[row];
-            let xi_ls_i = xi_ls[row];
-            let xi_ta_i = xta.dot(&u_t);
-            let xi_lsa_i = xlsa.dot(&u_ls);
-            let d_dot_u = dr.dot(&uw);
-            let dd_dot_u = ddr.dot(&uw);
-            let d3_dot_u = d3r.dot(&uw);
-
-            let dq0_u = q0.q_t * xi_t_i + q0.q_ls * xi_ls_i;
-            let dq0_t_u = q0.q_tl * xi_ls_i;
-            let dq0_ls_u = q0.q_tl * xi_t_i + q0.q_ll * xi_ls_i;
-            let dq0_tl_u = q0.q_tl_ls * xi_ls_i;
-            let dq0_ll_u = q0.q_tl_ls * xi_t_i + q0.q_ll_ls * xi_ls_i;
-            let dq0_tl_ls_u = q0_tl_ls_ls * xi_ls_i;
-            let dq0_ll_ls_u = q0_tl_ls_ls * xi_t_i + q0_ll_ls_ls * xi_ls_i;
-
-            let q0_a = -q0.q_t * dir_a.z_primary_psi[row] - q0.q_ls * dir_a.z_ls_psi[row];
-            let q0_t_a = q0.q_tl_ls * dir_a.z_ls_psi[row];
-            let q0_ls_a = q0.q_tl_ls * dir_a.z_primary_psi[row] + q0.q_ll_ls * dir_a.z_ls_psi[row];
-            let q0_tl_a = q0.q_tl_ls * dir_a.z_ls_psi[row];
-            let q0_ll_a = q0.q_tl_ls * dir_a.z_primary_psi[row] + q0.q_ll_ls * dir_a.z_ls_psi[row];
-            let dq0_a_u = q0_t_a * xi_t_i + q0_ls_a * xi_ls_i;
-            let dq0_t_a_u = dq0_tl_ls_u * dir_a.z_ls_psi[row];
-            let dq0_ls_a_u =
-                dq0_tl_ls_u * dir_a.z_primary_psi[row] + dq0_ll_ls_u * dir_a.z_ls_psi[row];
-            let dq0_tl_a_u = dq0_tl_ls_u * dir_a.z_ls_psi[row];
-            let dq0_ll_a_u =
-                dq0_tl_ls_u * dir_a.z_primary_psi[row] + dq0_ll_ls_u * dir_a.z_ls_psi[row];
-
-            let q_t = m[row] * q0.q_t;
-            let q_ls = m[row] * q0.q_ls;
-            let q_tt = g2[row] * q0.q_t * q0.q_t;
-            let q_tl = g2[row] * q0.q_t * q0.q_ls + m[row] * q0.q_tl;
-            let q_ll = g2[row] * q0.q_ls * q0.q_ls + m[row] * q0.q_ll;
-            q_tw.fill(0.0);
-            q_tw.scaled_add(q0.q_t, &dr);
-            q_lw.fill(0.0);
-            q_lw.scaled_add(q0.q_ls, &dr);
-
-            let dm_u = g2[row] * dq0_u + d_dot_u;
-            let dg2_u = g3[row] * dq0_u + dd_dot_u;
-            let dg3_u = g4[row] * dq0_u + d3_dot_u;
-
-            let q_a = m[row] * q0_a;
-            let q_t_a = g2[row] * q0_a * q0.q_t + m[row] * q0_t_a;
-            let q_ls_a = g2[row] * q0_a * q0.q_ls + m[row] * q0_ls_a;
-            let q_tt_a = g3[row] * q0_a * q0.q_t * q0.q_t + g2[row] * (2.0 * q0.q_t * q0_t_a);
-            let q_tl_a = g3[row] * q0_a * q0.q_t * q0.q_ls
-                + g2[row] * (q0_t_a * q0.q_ls + q0.q_t * q0_ls_a + q0_a * q0.q_tl)
-                + m[row] * q0_tl_a;
-            let q_ll_a = g3[row] * q0_a * q0.q_ls * q0.q_ls
-                + g2[row] * (2.0 * q0.q_ls * q0_ls_a + q0_a * q0.q_ll)
-                + m[row] * q0_ll_a;
-            qw_a.fill(0.0);
-            qw_a.scaled_add(q0_a, &dr);
-            q_tw_a.fill(0.0);
-            q_tw_a.scaled_add(q0_a * q0.q_t, &ddr);
-            q_tw_a.scaled_add(q0_t_a, &dr);
-            q_lw_a.fill(0.0);
-            q_lw_a.scaled_add(q0_a * q0.q_ls, &ddr);
-            q_lw_a.scaled_add(q0_ls_a, &dr);
-
-            let dq_tt_u = dg2_u * q0.q_t * q0.q_t + g2[row] * (2.0 * q0.q_t * dq0_t_u);
-            let dq_tl_u = dg2_u * q0.q_t * q0.q_ls
-                + g2[row] * (dq0_t_u * q0.q_ls + q0.q_t * dq0_ls_u)
-                + dm_u * q0.q_tl
-                + m[row] * dq0_tl_u;
-            let dq_ll_u = dg2_u * q0.q_ls * q0.q_ls
-                + g2[row] * (2.0 * q0.q_ls * dq0_ls_u)
-                + dm_u * q0.q_ll
-                + m[row] * dq0_ll_u;
-            dq_tw_u.fill(0.0);
-            dq_tw_u.scaled_add(dq0_u * q0.q_t, &ddr);
-            dq_tw_u.scaled_add(dq0_t_u, &dr);
-            dq_lw_u.fill(0.0);
-            dq_lw_u.scaled_add(dq0_u * q0.q_ls, &ddr);
-            dq_lw_u.scaled_add(dq0_ls_u, &dr);
-
-            let dq_tt_a_u = dg3_u * q0_a * q0.q_t * q0.q_t
-                + g3[row] * (dq0_a_u * q0.q_t * q0.q_t + 2.0 * q0_a * q0.q_t * dq0_t_u)
-                + dg2_u * (2.0 * q0.q_t * q0_t_a)
-                + g2[row] * (2.0 * dq0_t_u * q0_t_a + 2.0 * q0.q_t * dq0_t_a_u);
-            let dq_tl_a_u = dg3_u * q0_a * q0.q_t * q0.q_ls
-                + g3[row]
-                    * (dq0_a_u * q0.q_t * q0.q_ls
-                        + q0_a * dq0_t_u * q0.q_ls
-                        + q0_a * q0.q_t * dq0_ls_u)
-                + dg2_u * (q0_t_a * q0.q_ls + q0.q_t * q0_ls_a + q0_a * q0.q_tl)
-                + g2[row]
-                    * (dq0_t_a_u * q0.q_ls
-                        + q0_t_a * dq0_ls_u
-                        + dq0_t_u * q0_ls_a
-                        + q0.q_t * dq0_ls_a_u
-                        + dq0_a_u * q0.q_tl
-                        + q0_a * dq0_tl_u)
-                + dm_u * q0_tl_a
-                + m[row] * dq0_tl_a_u;
-            let dq_ll_a_u = dg3_u * q0_a * q0.q_ls * q0.q_ls
-                + g3[row] * (dq0_a_u * q0.q_ls * q0.q_ls + 2.0 * q0_a * q0.q_ls * dq0_ls_u)
-                + dg2_u * (2.0 * q0.q_ls * q0_ls_a + q0_a * q0.q_ll)
-                + g2[row]
-                    * (2.0 * dq0_ls_u * q0_ls_a
-                        + 2.0 * q0.q_ls * dq0_ls_a_u
-                        + dq0_a_u * q0.q_ll
-                        + q0_a * dq0_ll_u)
-                + dm_u * q0_ll_a
-                + m[row] * dq0_ll_a_u;
-            dq_tw_a_u.fill(0.0);
-            dq_tw_a_u.scaled_add(dq0_u * q0_a * q0.q_t, &d3r);
-            dq_tw_a_u.scaled_add(dq0_a_u * q0.q_t + q0_a * dq0_t_u + dq0_u * q0_t_a, &ddr);
-            dq_tw_a_u.scaled_add(dq0_t_a_u, &dr);
-            dq_lw_a_u.fill(0.0);
-            dq_lw_a_u.scaled_add(dq0_u * q0_a * q0.q_ls, &d3r);
-            dq_lw_a_u.scaled_add(dq0_a_u * q0.q_ls + q0_a * dq0_ls_u + dq0_u * q0_ls_a, &ddr);
-            dq_lw_a_u.scaled_add(dq0_ls_a_u, &dr);
-
-            b.fill(0.0);
-            b.slice_mut(s![0..pt]).scaled_add(q_t, &xtr);
-            b.slice_mut(s![pt..pt + pls]).scaled_add(q_ls, &xlsr);
-            b.slice_mut(s![pt + pls..]).assign(&br);
-
-            c_a.fill(0.0);
-            c_a.slice_mut(s![0..pt]).scaled_add(q_t_a, &xtr);
-            c_a.slice_mut(s![0..pt]).scaled_add(q_t, &xta.view());
-            c_a.slice_mut(s![pt..pt + pls]).scaled_add(q_ls_a, &xlsr);
-            c_a.slice_mut(s![pt..pt + pls])
-                .scaled_add(q_ls, &xlsa.view());
-            c_a.slice_mut(s![pt + pls..]).assign(&qw_a);
-
-            gamma.fill(0.0);
-            gamma
-                .slice_mut(s![0..pt])
-                .scaled_add(q_tt * xi_t_i + q_tl * xi_ls_i + q0.q_t * d_dot_u, &xtr);
-            gamma
-                .slice_mut(s![pt..pt + pls])
-                .scaled_add(q_tl * xi_t_i + q_ll * xi_ls_i + q0.q_ls * d_dot_u, &xlsr);
-            gamma.slice_mut(s![pt + pls..]).scaled_add(dq0_u, &dr);
-
-            let q_tw_a_dot_u = q_tw_a.dot(&uw);
-            let q_lw_a_dot_u = q_lw_a.dot(&uw);
-            gamma_a.fill(0.0);
-            gamma_a.slice_mut(s![0..pt]).scaled_add(
-                q_tt_a * xi_t_i
-                    + q_tt * xi_ta_i
-                    + q_tl_a * xi_ls_i
-                    + q_tl * xi_lsa_i
-                    + q_tw_a_dot_u,
-                &xtr,
-            );
-            gamma_a.slice_mut(s![0..pt]).scaled_add(
-                q_tt * xi_t_i + q_tl * xi_ls_i + q0.q_t * d_dot_u,
-                &xta.view(),
-            );
-            gamma_a.slice_mut(s![pt..pt + pls]).scaled_add(
-                q_tl_a * xi_t_i
-                    + q_tl * xi_ta_i
-                    + q_ll_a * xi_ls_i
-                    + q_ll * xi_lsa_i
-                    + q_lw_a_dot_u,
-                &xlsr,
-            );
-            gamma_a.slice_mut(s![pt..pt + pls]).scaled_add(
-                q_tl * xi_t_i + q_ll * xi_ls_i + q0.q_ls * d_dot_u,
-                &xlsa.view(),
-            );
-            gamma_a
-                .slice_mut(s![pt + pls..])
-                .scaled_add(xi_t_i, &q_tw_a);
-            gamma_a.slice_mut(s![pt + pls..]).scaled_add(xi_ta_i, &q_tw);
-            gamma_a
-                .slice_mut(s![pt + pls..])
-                .scaled_add(xi_ls_i, &q_lw_a);
-            gamma_a
-                .slice_mut(s![pt + pls..])
-                .scaled_add(xi_lsa_i, &q_lw);
-
-            let alpha = b.dot(d_beta_flat);
-            let alpha_a = c_a.dot(d_beta_flat);
-
-            q_mat.fill(0.0);
-            scaled_outer_add(q_mat.slice_mut(s![0..pt, 0..pt]), q_tt, xtr, xtr);
-            scaled_outer_add(q_mat.slice_mut(s![0..pt, pt..pt + pls]), q_tl, xtr, xlsr);
-            scaled_outer_add(
-                q_mat.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                q_mat.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                q_tw.view(),
-            );
-            scaled_outer_add(
-                q_mat.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                q_lw.view(),
-            );
-            mirror_upper_to_lower(&mut q_mat);
-
-            r_a.fill(0.0);
-            scaled_outer_add(r_a.slice_mut(s![0..pt, 0..pt]), q_tt_a, xtr, xtr);
-            scaled_outer_add(r_a.slice_mut(s![0..pt, 0..pt]), q_tt, xta.view(), xtr);
-            scaled_outer_add(r_a.slice_mut(s![0..pt, 0..pt]), q_tt, xtr, xta.view());
-            scaled_outer_add(r_a.slice_mut(s![0..pt, pt..pt + pls]), q_tl_a, xtr, xlsr);
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xta.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt..pt + pls]),
-                q_tl,
-                xtr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll_a,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsa.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                q_ll,
-                xlsr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xta.view(),
-                q_tw.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                q_tw_a.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsa.view(),
-                q_lw.view(),
-            );
-            scaled_outer_add(
-                r_a.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                q_lw_a.view(),
-            );
-            mirror_upper_to_lower(&mut r_a);
-
-            c_u.fill(0.0);
-            scaled_outer_add(c_u.slice_mut(s![0..pt, 0..pt]), dq_tt_u, xtr, xtr);
-            scaled_outer_add(c_u.slice_mut(s![0..pt, pt..pt + pls]), dq_tl_u, xtr, xlsr);
-            scaled_outer_add(
-                c_u.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                dq_ll_u,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                c_u.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                dq_tw_u.view(),
-            );
-            scaled_outer_add(
-                c_u.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                dq_lw_u.view(),
-            );
-            mirror_upper_to_lower(&mut c_u);
-
-            delta_a.fill(0.0);
-            scaled_outer_add(delta_a.slice_mut(s![0..pt, 0..pt]), dq_tt_a_u, xtr, xtr);
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, 0..pt]),
-                dq_tt_u,
-                xta.view(),
-                xtr,
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, 0..pt]),
-                dq_tt_u,
-                xtr,
-                xta.view(),
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, pt..pt + pls]),
-                dq_tl_a_u,
-                xtr,
-                xlsr,
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, pt..pt + pls]),
-                dq_tl_u,
-                xta.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, pt..pt + pls]),
-                dq_tl_u,
-                xtr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                dq_ll_a_u,
-                xlsr,
-                xlsr,
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                dq_ll_u,
-                xlsa.view(),
-                xlsr,
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![pt..pt + pls, pt..pt + pls]),
-                dq_ll_u,
-                xlsr,
-                xlsa.view(),
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xta.view(),
-                dq_tw_u.view(),
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![0..pt, pt + pls..]),
-                1.0,
-                xtr,
-                dq_tw_a_u.view(),
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsa.view(),
-                dq_lw_u.view(),
-            );
-            scaled_outer_add(
-                delta_a.slice_mut(s![pt..pt + pls, pt + pls..]),
-                1.0,
-                xlsr,
-                dq_lw_a_u.view(),
-            );
-            mirror_upper_to_lower(&mut delta_a);
-
-            out.scaled_add(loss_1, &delta_a);
-            out.scaled_add(loss_2 * alpha, &r_a);
-            out.scaled_add(loss_2 * q_a, &c_u);
-            scaled_outer_add(out.view_mut(), loss_2, gamma_a.view(), b.view());
-            scaled_outer_add(out.view_mut(), loss_2, b.view(), gamma_a.view());
-            scaled_outer_add(out.view_mut(), loss_2, gamma.view(), c_a.view());
-            scaled_outer_add(out.view_mut(), loss_2, c_a.view(), gamma.view());
-            out.scaled_add(loss_2 * alpha_a, &q_mat);
-            scaled_outer_add(out.view_mut(), loss_3 * alpha * q_a, b.view(), b.view());
-            scaled_outer_add(out.view_mut(), loss_3 * q_a, gamma.view(), b.view());
-            scaled_outer_add(out.view_mut(), loss_3 * q_a, b.view(), gamma.view());
-            scaled_outer_add(out.view_mut(), loss_3 * alpha, c_a.view(), b.view());
-            scaled_outer_add(out.view_mut(), loss_3 * alpha, b.view(), c_a.view());
-            out.scaled_add(loss_3 * alpha * q_a, &q_mat);
-            scaled_outer_add(
-                out.view_mut(),
-                loss_4 * alpha * q_a + loss_3 * alpha_a,
-                b.view(),
-                b.view(),
-            );
-        }
-        mirror_upper_to_lower(&mut out);
-        Ok(out)
+            None,
+            |row| program.motion_row(row),
+        )
     }
 
     /// Lower the canonical runtime-width row program to the eight structured

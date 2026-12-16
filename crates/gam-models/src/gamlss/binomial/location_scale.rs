@@ -393,7 +393,6 @@ impl BinomialLocationScaleFamily {
         };
         self.exact_newton_joint_psi_terms_from_designs(
             block_states,
-            specs,
             derivative_blocks,
             psi_index,
             &x_t,
@@ -786,20 +785,11 @@ impl BinomialLocationScaleFamily {
     pub(crate) fn exact_newton_joint_psi_terms_from_designs(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
         psi_index: usize,
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        if specs.len() != 2 || derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleFamily joint psi terms expect 2 specs and 2 derivative blocks, got {} and {}",
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
         let Some(dir_a) = self.exact_newton_joint_psi_direction(
             block_states,
             derivative_blocks,

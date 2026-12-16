@@ -1889,44 +1889,6 @@ pub(crate) fn gaussian_log_sigmaweight_directional_derivative_matches_finite_dif
 }
 
 #[test]
-pub(crate) fn gaussian_sigma_helper_matches_exact_exp_link() {
-    let eta0 = 701.0_f64;
-    let eta = array![eta0];
-    let (sigma, d1, d2, d3, d4) = exp_sigma_derivs_up_to_fourth_array(eta.view());
-    let coded_sigma = safe_exp(eta0);
-    assert!(
-        (sigma[0] - coded_sigma).abs() < 1e-30,
-        "Gaussian sigma helper should evaluate the exact exp sigma link at eta={eta0}; got {} vs {}",
-        sigma[0],
-        coded_sigma
-    );
-    assert!(
-        (d1[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper first derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d1[0],
-        sigma[0]
-    );
-    assert!(
-        (d2[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper second derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d2[0],
-        sigma[0]
-    );
-    assert!(
-        (d3[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper third derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d3[0],
-        sigma[0]
-    );
-    assert!(
-        (d4[0] - sigma[0]).abs() / sigma[0] < 1e-12,
-        "Gaussian sigma helper fourth derivative should equal exp(eta) at eta={eta0}; got {} vs {}",
-        d4[0],
-        sigma[0]
-    );
-}
-
-#[test]
 pub(crate) fn gaussian_diagonal_log_sigma_block_uses_fisher_score_step_in_far_tail() {
     let family = GaussianLocationScaleFamily {
         y: array![0.0],

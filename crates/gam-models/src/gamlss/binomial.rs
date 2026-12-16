@@ -53,4 +53,7 @@ mod wiggle_workspace;
 pub(crate) use wiggle_workspace::*;
 
 #[cfg(test)]
+mod design_motion_tests;
+
+#[cfg(test)]
 mod information_rows_932_tests;
