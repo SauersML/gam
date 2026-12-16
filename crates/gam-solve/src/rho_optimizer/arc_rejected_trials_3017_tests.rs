@@ -378,7 +378,7 @@ fn a_search_stopped_by_refused_trials_names_the_refusal() {
         .with_fallback_policy(FallbackPolicy::Disabled);
     fn within(theta: &Array1<f64>) -> Result<f64, EstimationError> {
         if theta[0] > SEED_3017 {
-            return Err(EstimationError::RemlOptimizationFailed(REFUSAL.to_string()));
+            return Err(EstimationError::TrialPointRefused { reason: REFUSAL.to_string() });
         }
         Ok(theta[0])
     }
