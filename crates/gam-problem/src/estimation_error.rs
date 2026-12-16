@@ -705,8 +705,7 @@ pub enum EstimationError {
     #[error(
         "Pre-fit rank deficiency: some unpenalized terms carry the same information, so their coefficients \
         are not determined (rank {rank} < {num_unpenalized_columns} columns; min eigenvalue {min_eigenvalue:.3e}, \
-        tolerance {tolerance:.3e}, design columns {column_indices:?}). Look for a column that is constant, a copy \
-        or a sum of others, and remove one of them."
+        tolerance {tolerance:.3e}, design columns {column_indices:?})."
     )]
     PrefitRankDeficientDesignDetected {
         rank: usize,
@@ -1253,8 +1252,6 @@ impl EstimationError {
         const PREFIT_SEPARATION: &str = "Fix the SAS or mixture link parameters instead of \
              optimizing them so the Jeffreys prior can be fitted, remove or regularize the \
              separating predictor, or switch link via link(type=...).";
-        const CONDITIONING: &str = "Check for collinear or constant predictors and overly \
-             complex smooth bases.";
         const NOT_CONVERGED: &str = "There is no model, because the fit stopped before it reached \
              an optimum. Try fewer terms or a smaller k, and look for a separated outcome, extreme \
              values, or two columns that carry the same information. If that does not help, please \
@@ -1289,7 +1286,8 @@ impl EstimationError {
                  that force the mean to the boundary."
             )),
             Self::PrefitRankDeficientDesignDetected { column_indices, .. } => Some(format!(
-                "Matrix conditioning issue in unpenalized columns {column_indices:?}. {CONDITIONING}"
+                "Look among design columns {column_indices:?} for one that is constant, a copy or a \
+                 sum of others, and remove it."
             )),
             Self::ModelIsUnidentified { .. }
             | Self::InnerSolveUnresolvedAtRho { .. }
@@ -1297,9 +1295,11 @@ impl EstimationError {
             | Self::SymbolicFactorizationFailed { .. }
             | Self::HessianNotPositiveDefinite { .. }
             | Self::LinearSystemSolveFailed(_)
-            | Self::EigendecompositionFailed(_) => Some(format!(
-                "Matrix conditioning issue detected. {CONDITIONING}"
-            )),
+            | Self::EigendecompositionFailed(_) => Some(
+                "Look for predictors that are constant or carry the same information, and try a \
+                 smaller k."
+                    .to_string(),
+            ),
             _ => matches!(
                 self.failure_category(),
                 FailureCategory::Convergence | FailureCategory::StartupSeeds

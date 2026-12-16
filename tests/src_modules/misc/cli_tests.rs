@@ -3751,7 +3751,7 @@ fn cli_error_carries_the_typed_advice_of_a_conditioning_refusal_and_none_for_bar
         },
     );
     let advice = err.advice().expect("a rank-deficiency refusal carries advice");
-    assert!(advice.contains("conditioning"), "{advice}");
+    assert!(advice.contains("constant"), "{advice}");
     assert!(advice.contains("[2]"), "{advice}");
     // A message with no typed identity is printed as it is, with no guessed
     // remediation — even when it happens to contain "dimension".
