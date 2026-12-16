@@ -459,6 +459,12 @@ y ~ s(x) + link(type=flexible(probit)) + linkwiggle(internal_knots=8, penalty_or
 See [formulas.md](formulas.md#linkwiggle-flexible-link-offset) for
 `linkwiggle` options.
 
+**The fitted link can fall in places.** The spline offset only rises, but
+its straight part is moved into the coefficients, and the slope left there
+can be negative. A fit whose link falls says so in a warning and in its
+summary, with the range of the linear predictor where it happens, and says
+separately when that range lies beyond the data.
+
 **Intervals in the tails are less certain than stated.** The table gives how
 often 95% intervals covered the truth in simulated data: two uniform
 covariates, `y ~ x1 + x2 + link(type=flexible(probit))`, the conditional
