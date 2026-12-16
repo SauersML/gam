@@ -47,6 +47,16 @@ sloped1 <- function() {
   f <- function(x) drop(cos(outer(x, j * pi) + rep(p, each = length(x))) %*% a)
   unit(f, f(seq(0, 1, length.out = 400)))
 }
+# Nothing for a coarse basis to find: one tone of 8 to 16 waves, or a narrow bump on a smooth curve.
+tone1 <- function() {
+  w <- runif(1, 8, 16); p <- runif(1, 0, 2 * pi); f <- function(x) sin(2 * pi * w * x + p)
+  unit(f, f(seq(0, 1, length.out = 2000)))
+}
+bump1 <- function() {
+  g <- smooth1(); m <- runif(1, 0.15, 0.85); s <- runif(1, 0.03, 0.06)
+  f <- function(x) 0.5 * g(x) + 3 * exp(-0.5 * ((x - m) / s)^2)
+  unit(f, f(seq(0, 1, length.out = 2000)))
+}
 smooth2 <- function() {
   jk <- expand.grid(j = 0:6, k = 0:6)[-1, ]
   a <- rnorm(nrow(jk)) * (1 + jk$j^2 + jk$k^2)^(-runif(1, 1, 1.75))
@@ -152,7 +162,9 @@ scenarios <- list(
   random_sloped_gaussian_n200 = s1("gaussian", 200L, loguniform(0.2, 2), 0, 1, one(0, 1, sloped1)),
   random_sloped_binomial_n500 = s1("binomial", 500L, fixed(NA), 0, 1, one(0, 1, sloped1)),
   random_add_sloped_gaussian = add("gaussian", 400L, loguniform(0.3, 3), 0, 1, sloped1),
-  random_add_sloped_poisson = add("poisson", 400L, fixed(NA), 0.5, 0.4, sloped1))
+  random_add_sloped_poisson = add("poisson", 400L, fixed(NA), 0.5, 0.4, sloped1),
+  random_tone_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1, one(0, 1, tone1)),
+  random_bump_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1, one(0, 1, bump1)))
 
 # ---- one draw ----------------------------------------------------------------------
 rmse <- function(a, b) sqrt(mean((a - b)^2))
