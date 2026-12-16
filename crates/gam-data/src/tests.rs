@@ -907,6 +907,36 @@ fn numeric_valued_dictionary_column_classifies_and_decodes_as_numeric() {
     );
 }
 
+/// Integers are a factor to the fit because of the column's role in the
+/// formula, and to a prediction because the model's schema says so.
+#[test]
+fn a_parquet_factor_stored_as_numbers_loads_against_the_schema_of_its_fit() {
+    use arrow::array::Int64Array;
+    use parquet::arrow::ArrowWriter;
+
+    let region: ArrayRef = Arc::new(Int64Array::from(vec![10, 2, 0, 2]));
+    let batch = RecordBatch::try_from_iter([("region", region)]).expect("record batch");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("region.parquet");
+    let file = std::fs::File::create(&path).expect("create parquet");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("parquet writer");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close writer");
+
+    let roles = HashSet::from(["region"]);
+    let fit = load_dataset_projected_with_categorical_roles(&path, &[], &roles).expect("fit");
+    let predict = |schema: &DataSchema| {
+        load_datasetwith_schema_projected(&path, schema, UnseenCategoryPolicy::Error, &[])
+    };
+    assert_eq!(fit.schema.columns[0].levels, vec!["0", "2", "10"]);
+    assert_eq!(predict(&fit.schema).expect("the rows of the fit").values, fit.values);
+
+    let mut smaller = fit.schema.clone();
+    smaller.columns[0].levels.pop();
+    let refusal = predict(&smaller).expect_err("10 is not a level of this model").to_string();
+    assert!(refusal.contains("'region'") && refusal.contains("10"), "{refusal}");
+}
+
 #[test]
 fn a_missing_categorical_parquet_cell_takes_the_unseen_code_or_is_refused() {
     use arrow::array::{Float64Array, StringArray};

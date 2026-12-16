@@ -5564,7 +5564,7 @@ fn test_normalize_penaltywith_psi_derivatives_matchesfd() {
     let h = 1e-6;
     let eval_snorm = |psi: f64| {
         let s_eval = &s0 + &(s1.mapv(|v| psi * v)) + &(s2.mapv(|v| 0.5 * psi * psi * v));
-        let c = trace_of_product(&s_eval, &s_eval).sqrt();
+        let c = (&s_eval * &s_eval).sum().sqrt();
         s_eval.mapv(|v| v / c)
     };
     let sn = eval_snorm(psi0);

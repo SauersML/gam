@@ -333,4 +333,3 @@ pub fn canonical_level_bits(v: f64) -> u64 {
         v.to_bits()
     }
 }
-
