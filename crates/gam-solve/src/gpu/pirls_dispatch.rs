@@ -63,7 +63,8 @@ pub(crate) fn solve_on_device(
 }
 
 /// The CPU loop's report of `mode`: its state is `model`'s own at `mode.beta`, with only `XᵀWX + S_λ` taken from
-/// the device. `None` when the state cannot be built or is not stationary by the CPU loop's test.
+/// the device. `None` when the state cannot be built, is not stationary by the CPU loop's test, or has another
+/// Hessian than the device.
 fn certify_device_mode(
     model: &mut GamWorkingModel<'_>,
     options: &WorkingModelPirlsOptions,
@@ -78,7 +79,9 @@ fn certify_device_mode(
         return Ok(None);
     };
     let gradient_norm = array1_l2_norm(&state.gradient);
-    if !state.certifies_kkt(gradient_norm, options.convergence_tolerance) {
+    if !state.certifies_kkt(gradient_norm, options.convergence_tolerance)
+        || !state.hessian.as_dense().is_some_and(|hessian| is_hessian_of(model, hessian))
+    {
         return Ok(None);
     }
     let exported_laplace_curvature = match curvature {
@@ -110,6 +113,29 @@ fn certify_device_mode(
     }))
 }
 
+/// Whether `hessian` is `XᵀWX + S_λ` at `model`'s own curvature weights, by its product with one vector. The
+/// gradient does not depend on this matrix, but `log|H|` and the standard errors are read from it.
+fn is_hessian_of(model: &GamWorkingModel<'_>, hessian: &Array2<f64>) -> bool {
+    let weights = &model.lasthessian_weights;
+    let scale = hessian.diag().mapv(f64::sqrt);
+    // Every column takes part in proportion to its own size.
+    let probe = Array1::from_shape_fn(scale.len(), |j| (1.0 + (j as f64).sin().abs()) / scale[j]);
+    let mut rows = Array1::zeros(weights.len());
+    model.transformed_matvec_array_into(&probe, &mut rows);
+    rows *= weights;
+    let PirlsPenalty::Dense { s_transformed, .. } = &model.penalty;
+    let expected = model.transformed_transpose_matvec(&rows) + s_transformed.dot(&probe);
+    // Entry `(i, j)` is at most `scale_i·scale_j`, and each of the two products accumulates over the rows and the
+    // columns twice.
+    let rounding = 4.0
+        * gam_linalg::roundoff::accumulation_growth(weights.len() + scale.len())
+        * probe.dot(&scale);
+    (hessian.dot(&probe) - expected)
+        .iter()
+        .zip(&scale)
+        .all(|(gap, scale)| gap.abs() <= rounding * scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,7 +148,8 @@ mod tests {
 
     /// A mode proposed by another engine is reported as the CPU loop reports its own: same score weights, working
     /// response, gradient scale, deviance and curvature label. Probit, complementary log-log and Gamma-log score
-    /// with Fisher weights but curve with observed ones. A point that is not the mode is declined.
+    /// with Fisher weights but curve with observed ones. A point that is not the mode is declined, and so is
+    /// a Hessian that is not the model's.
     #[test]
     fn a_device_mode_is_certified_and_reported_as_the_cpu_loop_reports_its_own() {
         let n = 400;
@@ -245,6 +272,12 @@ mod tests {
                 "{link:?}: a point that is not stationary was accepted"
             );
             assert!(elsewhere.assembled_hessian.is_none());
+
+            let mut miscounted = mode(expected.beta.as_ref());
+            miscounted.penalized_hessian[[1, 1]] *= 1.0 + 1e-8;
+            let declined = certify_device_mode(&mut model(), &options, curvature, miscounted)
+                .expect("a decline is not an error");
+            assert!(declined.is_none(), "{link:?}: a wrong Hessian was accepted");
         }
     }
 }
