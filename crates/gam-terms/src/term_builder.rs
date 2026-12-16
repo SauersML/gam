@@ -439,14 +439,15 @@ pub fn build_termspec(
         notes: &mut *inference_notes,
         linear_terms: vec![],
         random_terms: vec![],
+        interactions: vec![],
         smooth_terms: vec![],
         constant_in: None,
     };
     for term in terms {
         reader.read(term)?;
     }
-    let TermReader { linear_terms, random_terms, mut smooth_terms, constant_in, .. } = reader;
-    push_factor_level_slope_terms(ds, &linear_terms, &mut smooth_terms)?;
+    reader.complete_interactions();
+    let TermReader { linear_terms, random_terms, smooth_terms, constant_in, .. } = reader;
 
     let removed = terms.iter().any(|term| matches!(term, ParsedTerm::NoIntercept));
     let level = match constant_in {
@@ -504,6 +505,8 @@ struct TermReader<'a, Notes> {
     notes: &'a mut Notes,
     linear_terms: Vec<LinearTermSpec>,
     random_terms: Vec<RandomEffectTermSpec>,
+    /// The interactions with factors, until [`Self::complete_interactions`].
+    interactions: Vec<RandomEffectTermSpec>,
     smooth_terms: Vec<SmoothTermSpec>,
     /// The first term whose columns span the constant. With one, a formula that removes the
     /// intercept describes the same model as without that ([`ModelLevel`]).
@@ -707,33 +710,24 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         double_penalty: bool,
     ) -> Result<(), TermBuilderError> {
         let label = vars.join(":");
-        let (mut factors, mut factor_cols, mut numeric_cols) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut factor_cols, mut numeric_cols) = (Vec::new(), Vec::new());
         for var in vars {
             let (col, kind) = self.column(var)?;
-            if kind == ColumnKindTag::Categorical {
-                factors.push(var);
-                factor_cols.push(col);
-            } else {
-                numeric_cols.push(col);
-            }
+            let cols = match kind {
+                ColumnKindTag::Categorical => &mut factor_cols,
+                _ => &mut numeric_cols,
+            };
+            cols.push(col);
         }
-        let term = RandomEffectTermSpec {
-            name: label.clone(),
-            factor_cols,
-            numeric_cols,
-            parents: self.parents_of(vars, &factors),
-            frozen: None,
-            lenient_unseen: false,
-        };
-        let observed = term.observed_cells(self.ds.values.view());
-        if observed.is_empty() {
+        let mut rows = self.ds.values.outer_iter();
+        if rows.all(|row| numeric_cols.iter().any(|&col| row[col] == 0.0)) {
             return Err(TermBuilderError::degenerate_data(format!(
                 "interaction `{label}` is zero in every row, so the data say nothing about its \
                  effect; drop the term or check the data"
             )));
         }
-        if factors.is_empty() {
-            self.linear_terms.push(linear_term(label, term.numeric_cols, double_penalty));
+        if factor_cols.is_empty() {
+            self.linear_terms.push(linear_term(label, numeric_cols, double_penalty));
             return Ok(());
         }
         if !double_penalty {
@@ -742,42 +736,75 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
                  much they differ. double_penalty=false is only for a product of numeric columns"
             )));
         }
-        self.advise_of_unseen_cells(&term, &observed);
-        if term.coding(&observed.into_iter().collect::<Vec<_>>()).0.is_empty() {
-            self.notes.advise(format!(
-                "`{label}` is left out: the other terms describe all of it on these data"
-            ));
-            return Ok(());
-        }
-        if term.numeric_cols.is_empty() && term.parents.is_empty() {
-            self.constant_in.get_or_insert_with(|| format!("interaction `{label}`"));
-        }
-        self.random_terms.push(term);
+        self.interactions.push(RandomEffectTermSpec::interaction(label, factor_cols, numeric_cols));
         Ok(())
     }
 
-    /// The terms that describe a part of the interaction of `vars`, each by the places of its
-    /// variables among `factors` ([`RandomEffectTermSpec::parents`]). For `x:g:h` these are
-    /// `x:g`, `x:h` and `x`, but not `g`, which has no slope in `x`.
-    fn parents_of(&self, vars: &[String], factors: &[&String]) -> Vec<Vec<usize>> {
-        self.terms
-            .iter()
-            .filter_map(|term| match term {
-                ParsedTerm::Linear { name, .. }
-                | ParsedTerm::BoundedLinear { name, .. }
-                | ParsedTerm::RandomEffect { name, .. } => Some(std::slice::from_ref(name)),
-                ParsedTerm::Interaction { vars, .. } => Some(&vars[..]),
-                ParsedTerm::Smooth { .. } | ParsedTerm::NoIntercept => None,
-            })
-            .filter(|parent| {
-                parent.len() < vars.len()
-                    && parent.iter().all(|var| vars.contains(var))
-                    && vars.iter().all(|var| factors.contains(&var) || parent.contains(var))
-            })
-            .map(|parent| {
-                (0..factors.len()).filter(|&place| parent.contains(factors[place])).collect()
-            })
-            .collect()
+    /// Adds `x:g` for the slopes that the curves of `s(x, by=g)` leave to it beside a linear `x`.
+    ///
+    /// No penalty on the curvature of a curve charges its slope. A ridge of its own on the slope
+    /// of each level would give strengths that the data cannot tell apart, and a singular outer
+    /// Hessian (docs/convergence_theory, Thm 4.1). The slopes of all levels share one instead.
+    fn add_slopes_of_curves_per_level(&mut self) {
+        for smooth in &self.smooth_terms {
+            let SmoothBasisSpec::ByVariable { by_col, .. } = &smooth.basis else {
+                continue;
+            };
+            for axis in crate::smooth::factor_by_level_slope_axes(&self.linear_terms, smooth) {
+                let mut names = [&self.ds.headers[*by_col], &self.ds.headers[axis]];
+                names.sort();
+                let name = names.map(String::as_str).join(":");
+                let slopes = RandomEffectTermSpec::interaction(name, vec![*by_col], vec![axis]);
+                if self.interactions.iter().all(|term| term.name != slopes.name) {
+                    self.interactions.push(slopes);
+                }
+            }
+        }
+    }
+
+    /// Adds the interactions with factors to the model. What such a term describes depends on the
+    /// other terms, those included that a smooth brings along.
+    fn complete_interactions(&mut self) {
+        let written = self.interactions.len();
+        self.add_slopes_of_curves_per_level();
+        let interactions = std::mem::take(&mut self.interactions);
+        let linear = self.linear_terms.iter().map(|term| (vec![], term.feature_cols.clone()));
+        let with_factors = self.random_terms.iter().chain(&interactions);
+        let columns: Vec<(Vec<usize>, Vec<usize>)> = linear
+            .chain(with_factors.map(|term| (term.factor_cols.clone(), term.numeric_cols.clone())))
+            .collect();
+        for (at, mut term) in interactions.into_iter().enumerate() {
+            // For `x:g:h` the parents are `x:g`, `x:h` and `x`, but not `g`: it has no slope in `x`.
+            let place_of = |col: &usize| term.factor_cols.iter().position(|other| other == col);
+            let parents: Vec<Vec<usize>> = columns
+                .iter()
+                .filter(|(factors, numeric)| {
+                    *numeric == term.numeric_cols && factors.len() < term.factor_cols.len()
+                })
+                .filter_map(|(factors, _)| factors.iter().map(place_of).collect())
+                .collect();
+            term.beside_levels = !term.numeric_cols.is_empty()
+                && columns.contains(&(term.factor_cols.clone(), Vec::new()));
+            term.parents = parents;
+            let observed = term.observed_cells(self.ds.values.view());
+            let cells: Vec<Vec<u64>> = observed.iter().cloned().collect();
+            let empty = term.coding(&cells).0.is_empty();
+            if at < written && empty {
+                self.notes.advise(format!(
+                    "`{}` is left out: the other terms describe all of it on these data",
+                    term.name
+                ));
+            } else if at < written {
+                self.advise_of_unseen_cells(&term, &observed);
+            }
+            if empty {
+                continue;
+            }
+            if term.numeric_cols.is_empty() && term.parents.is_empty() {
+                self.constant_in.get_or_insert_with(|| format!("interaction `{}`", term.name));
+            }
+            self.random_terms.push(term);
+        }
     }
 
     /// Says which combinations of levels have no effect because no row could tell it.
@@ -815,81 +842,6 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             names.join(", ")
         ));
     }
-}
-
-/// Carry the per-level slope deviations of every factor-by smooth `s(x, by=g)`
-/// beside a linear `x` in ONE term per `(g, x)`.
-///
-/// Each level smooth hands its linear direction `x·1_g` off (see
-/// `factor_by_level_slope_axes`); what the `G` levels handed off is the span
-/// `{x·1_g}`, of which the linear `x` main effect already carries the common
-/// slope. The remaining `G − 1` directions are the slope deviations `b_g − b̄`,
-/// and they are exchangeable across levels, so they share one strength: the
-/// `LevelSlopes` block `(x − c)·Q[g, ·]` with `Q` orthonormal Helmert contrasts
-/// and penalty `I_{G−1}`, i.e. `Σ_g (b_g − b̄)²`.
-fn push_factor_level_slope_terms(
-    ds: &Dataset,
-    linear_terms: &[LinearTermSpec],
-    smooth_terms: &mut Vec<SmoothTermSpec>,
-) -> Result<(), TermBuilderError> {
-    let mut pairs = Vec::<(usize, usize)>::new();
-    for term in smooth_terms.iter() {
-        let SmoothBasisSpec::ByVariable { by_col, .. } = &term.basis else {
-            continue;
-        };
-        for axis in crate::smooth::factor_by_level_slope_axes(linear_terms, term) {
-            if !pairs.contains(&(*by_col, axis)) {
-                pairs.push((*by_col, axis));
-            }
-        }
-    }
-    for (by_col, axis) in pairs {
-        let n_levels = ds
-            .values
-            .column(by_col)
-            .iter()
-            .map(|&value| gam_data::canonical_level_bits(value))
-            .collect::<BTreeSet<_>>()
-            .len();
-        if n_levels < 2 {
-            continue;
-        }
-        let (minv, maxv) = col_minmax(ds.values.column(axis))?;
-        let header = |col: usize| {
-            ds.headers
-                .get(col)
-                .cloned()
-                .unwrap_or_else(|| format!("col{col}"))
-        };
-        smooth_terms.push(SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: format!("level_slopes({},{})", header(axis), header(by_col)),
-            basis: SmoothBasisSpec::FactorSmooth {
-                spec: FactorSmoothSpec {
-                    feature_col: axis,
-                    group_col: by_col,
-                    marginal: BSplineBasisSpec {
-                        degree: 1,
-                        penalty_order: 1,
-                        knotspec: BSplineKnotSpec::Generate {
-                            data_range: (minv, maxv),
-                            num_internal_knots: 0,
-                        },
-                        double_penalty: false,
-                        identifiability: BSplineIdentifiability::None,
-                        boundary: OneDimensionalBoundary::Open,
-                        boundary_conditions: BSplineBoundaryConditions::default(),
-                    },
-                    flavour: FactorSmoothFlavour::LevelSlopes,
-                    group_frozen_levels: None,
-                    // A level slope is one linear piece per level by construction.
-                    adaptive: false,
-                },
-            },
-            shape: ShapeSpec::None,
-        });
-    }
-    Ok(())
 }
 
 /// A product of numbers and of `pi` or `tau`, such as `24`, `2*pi`, `-pi` or `0.5tau`.

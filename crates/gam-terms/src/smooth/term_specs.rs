@@ -368,15 +368,6 @@ pub enum FactorSmoothFlavour {
     Fs,
     Sz,
     Re,
-    /// Per-level slope deviations of a factor-by smooth `s(x, by=g) + x`
-    /// (docs/convergence_theory, Thm 4.1). Each level's smooth is centered
-    /// against its own `[1_g, x·1_g]`, so the per-level linear directions live
-    /// here instead: the design is `(x − c)·1_g` contrasted by an orthonormal
-    /// Helmert `Q` (`G×(G−1)`, `1ᵀQ = 0`), under ONE identity penalty. In level
-    /// coordinates `b = Qγ` that penalty is `‖γ‖² = Σ_g (b_g − b̄)²`, the
-    /// exchangeable random-slope prior with a flat mean, the mean slope being
-    /// the linear `x` term. Built by the term builder, never parsed.
-    LevelSlopes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6141,8 +6132,7 @@ fn factor_smooth_null_component_penalties(
         .collect()
 }
 
-/// Build a factor smooth: `bs="fs"`, `"sz"`, `"re"`, or the level slopes of a
-/// factor `by=` smooth.
+/// Build a factor smooth: `bs="fs"`, `"sz"` or `"re"`.
 ///
 /// Every flavour repeats one marginal design `B` in the covariate over the
 /// levels of the factor, through a coding matrix `C` with one row per level.
@@ -6156,7 +6146,6 @@ fn factor_smooth_null_component_penalties(
 /// | `fs` | `I` | spline | curvature and null components, summed |
 /// | `sz` | `[I; −1ᵀ]` | spline | curvature per level, null components summed |
 /// | `re` | `I` | `[1, x − c]` | one ridge per column |
-/// | level slopes | Helmert | `x − c` | one ridge |
 ///
 /// `sz` takes the last level as minus the sum of the others, so the curves sum
 /// to zero at every covariate value. Its levels have one curvature λ each
@@ -6169,13 +6158,11 @@ fn factor_smooth_null_component_penalties(
 /// levels and the spread of the slopes are different variances; the split is
 /// made in function space, so it does not depend on the coefficient chart.
 ///
-/// `re` and the level slopes use the model matrix of `(1 + x | g)` rather than a
-/// degree-one spline, which is not that matrix outside its boundary knots. Their
-/// identity penalties are the function penalty: `c` is the midpoint of the
-/// domain, where the constant and the slope are orthogonal, and the scale of
-/// each is absorbed by its λ. On the level slopes the ridge is
-/// `Σ_g (b_g − b̄)²`; the common slope `b̄` is the linear `x` term, so no second
-/// strength can trade against this one (docs/convergence_theory, Thm 4.1).
+/// `re` uses the model matrix of `(1 + x | g)` rather than a degree-one spline,
+/// which is not that matrix outside its boundary knots. Its identity penalties
+/// are the function penalty: `c` is the midpoint of the domain, where the
+/// constant and the slope are orthogonal, and the scale of each is absorbed by
+/// its λ.
 ///
 /// The levels are read from the data at the fit and frozen in the metadata. A
 /// prediction leaves out the penalties, which its design does not need.
@@ -6186,7 +6173,7 @@ pub(crate) fn build_factor_smooth(
     workspace: &mut crate::basis::BasisWorkspace,
     realize_penalties: bool,
 ) -> Result<LocalSmoothTermBuild, BasisError> {
-    use FactorSmoothFlavour::{Fs, LevelSlopes, Re, Sz};
+    use FactorSmoothFlavour::{Fs, Re, Sz};
     let FactorSmoothSpec { feature_col, group_col, .. } = *spec;
     if feature_col >= data.ncols() || group_col >= data.ncols() {
         crate::bail_dim_basis!(
@@ -6267,25 +6254,16 @@ pub(crate) fn build_factor_smooth(
             .column(feature_col)
             .mapv(|x| x - center)
             .insert_axis(Axis(1));
-        if matches!(spec.flavour, Re) {
-            ndarray::concatenate![Axis(1), Array2::<f64>::ones((n, 1)), slope]
-        } else {
-            slope
-        }
+        ndarray::concatenate![Axis(1), Array2::<f64>::ones((n, 1)), slope]
     };
-    // `CᵀC` is the Gram of `summed`, which is `C` or, where `C` is orthonormal, `I`.
-    let (coding, summed) = match spec.flavour {
-        Fs | Re => (Array2::eye(n_levels), Array2::eye(n_levels)),
+    let coding = match spec.flavour {
+        Fs | Re => Array2::eye(n_levels),
         Sz => {
             let mut coding = Array2::<f64>::zeros((n_levels, n_levels - 1));
             coding.diag_mut().fill(1.0);
             coding.row_mut(n_levels - 1).fill(-1.0);
-            (coding.clone(), coding)
+            coding
         }
-        LevelSlopes => (
-            orthonormal_helmert_contrasts(n_levels),
-            Array2::eye(n_levels - 1),
-        ),
     };
 
     let p = base.ncols();
@@ -6328,7 +6306,7 @@ pub(crate) fn build_factor_smooth(
         });
     };
     let mut dropped_penalties = Vec::new();
-    let summed = quadratic(summed)?;
+    let summed = quadratic(coding.clone())?;
     if realize_penalties && matches!(spec.flavour, Fs | Sz) {
         let over_levels = if matches!(spec.flavour, Sz) {
             let levels = coding.outer_iter().map(|level| level.insert_axis(Axis(0)).to_owned());
@@ -6383,7 +6361,7 @@ pub(crate) fn build_factor_smooth(
 }
 
 /// Midpoint `c` of a factor smooth's frozen marginal domain `[a, b]`, the
-/// centering point of the `re` and level-slope columns `x − c`.
+/// centering point of the `re` column `x − c`.
 fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
     match metadata {
         BasisMetadata::BSpline1D { knots, .. } if !knots.is_empty() => {
@@ -6391,23 +6369,6 @@ fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
         }
         _ => 0.0,
     }
-}
-
-/// Orthonormal Helmert contrasts: a `G×(G−1)` matrix `Q` with `1ᵀQ = 0` and
-/// `QᵀQ = I`, so `QQᵀ = I − 11ᵀ/G`. Column `k` is
-/// `(1, …, 1, −(k+1), 0, …)/√((k+1)(k+2))` with `k + 1` leading ones. It
-/// depends only on `G`, so a replay on the frozen levels rebuilds it exactly.
-pub(crate) fn orthonormal_helmert_contrasts(n_levels: usize) -> Array2<f64> {
-    let mut q = Array2::<f64>::zeros((n_levels, n_levels.saturating_sub(1)));
-    for k in 0..n_levels.saturating_sub(1) {
-        let m = (k + 1) as f64;
-        let norm = (m * (m + 1.0)).sqrt();
-        for j in 0..=k {
-            q[[j, k]] = 1.0 / norm;
-        }
-        q[[k + 1, k]] = -m / norm;
-    }
-    q
 }
 
 /// Resolve the grouping levels for a factor smooth: replay the frozen level

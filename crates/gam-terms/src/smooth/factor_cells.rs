@@ -20,6 +20,11 @@ pub struct RandomEffectTermSpec {
     /// alone. The effects are then the deviations from what those terms can describe: beside
     /// `x:g`, `x` is the average slope of the levels, and no level of `g` is a reference.
     pub parents: Vec<Vec<usize>>,
+    /// Whether the model has the effects of the same cells without the numeric columns, as `g`
+    /// beside `x:g`. The slopes are then measured from the mean of `x`, and the effects of `g`
+    /// are those at that mean. At `x = 0`, for a year the year 0, they could lie far outside the
+    /// data, and the fit would depend on where `x` has its zero.
+    pub beside_levels: bool,
     /// What the fit has fixed. A prediction must use the same cells.
     pub frozen: Option<FrozenCells>,
     /// Whether a level that the fit never saw is predicted from the prior, with the effect zero,
@@ -38,8 +43,11 @@ pub struct FrozenCells {
     /// The levels of each cell, as the canonical bit patterns of their values in the order of
     /// `factor_cols`. The cells are sorted, so that they do not depend on the order of the rows.
     pub cells: Vec<Vec<u64>>,
-    /// The mean square of the product of the numeric columns over the rows of the fit, and one
-    /// without such columns. It scales the ridge, so that the smoothing parameter has no units.
+    /// What is subtracted from the product of the numeric columns: its mean over the rows of the
+    /// fit where the model has the effects of the cells themselves, and zero otherwise.
+    pub center: f64,
+    /// The mean square of the centred product over the rows of the fit, and one without numeric
+    /// columns. It scales the ridge, so that the smoothing parameter has no units.
     pub function_mass: f64,
 }
 
@@ -54,20 +62,30 @@ impl FrozenCells {
 impl RandomEffectTermSpec {
     /// The effects of the levels of one factor.
     pub fn of_factor(name: impl Into<String>, column: usize, lenient_unseen: bool) -> Self {
+        Self { lenient_unseen, ..Self::interaction(name, vec![column], Vec::new()) }
+    }
+
+    /// The effects of the cells of an interaction, in a model without other terms.
+    pub fn interaction(
+        name: impl Into<String>,
+        factor_cols: Vec<usize>,
+        numeric_cols: Vec<usize>,
+    ) -> Self {
         Self {
             name: name.into(),
-            factor_cols: vec![column],
-            numeric_cols: Vec::new(),
+            factor_cols,
+            numeric_cols,
             parents: Vec::new(),
+            beside_levels: false,
             frozen: None,
-            lenient_unseen,
+            lenient_unseen: false,
         }
     }
 
     /// The effects of one factor as a fit to these levels has them.
     pub fn with_levels(self, levels: &[f64]) -> Self {
         let cells = levels.iter().map(|&level| vec![gam_data::canonical_level_bits(level)]).collect();
-        Self { frozen: Some(FrozenCells { cells, function_mass: 1.0 }), ..self }
+        Self { frozen: Some(FrozenCells { cells, center: 0.0, function_mass: 1.0 }), ..self }
     }
 
     /// The factor whose main effect this term is, or `None` for an interaction.
@@ -82,13 +100,24 @@ impl RandomEffectTermSpec {
         self.factor_cols.iter().map(|&col| gam_data::canonical_level_bits(row[col])).collect()
     }
 
-    /// The cells in whose rows the numeric columns are not all zero. No other cell has an effect
-    /// that the data could tell.
+    /// The cells with an effect that the data can tell: the product of the numeric columns is not
+    /// zero in all of their rows or, where the cells have effects of their own, not constant.
     pub(crate) fn observed_cells(&self, data: ArrayView2<'_, f64>) -> BTreeSet<Vec<u64>> {
-        data.outer_iter()
-            .filter(|row| self.numeric_cols.iter().all(|&col| row[col] != 0.0))
-            .map(|row| self.cell(row))
-            .collect()
+        let mut first_product = BTreeMap::new();
+        let mut observed = BTreeSet::new();
+        for row in data.outer_iter() {
+            let cell = self.cell(row);
+            let product: f64 = self.numeric_cols.iter().map(|&col| row[col]).product();
+            let without_effect = if self.beside_levels {
+                *first_product.entry(cell.clone()).or_insert(product)
+            } else {
+                0.0
+            };
+            if product != without_effect {
+                observed.insert(cell);
+            }
+        }
+        observed
     }
 
     /// The cell that each coefficient is named after, and the effect of every cell as a
@@ -172,7 +201,7 @@ pub struct RandomEffectBlock {
     /// The number of coefficients.
     pub width: usize,
     pub frozen: FrozenCells,
-    /// The product of the numeric columns in each row, if there are any.
+    /// The centred product of the numeric columns in each row, if there are any.
     product: Option<Array1<f64>>,
     /// The effect of every cell as a combination of the coefficients
     /// ([`RandomEffectTermSpec::coding`]).
@@ -236,14 +265,22 @@ pub fn build_random_effect_block(
     };
     let frozen = match &spec.frozen {
         Some(frozen) => frozen.clone(),
-        None => FrozenCells {
-            cells: spec.observed_cells(data).into_iter().collect(),
-            function_mass: match &product {
-                Some(product) => linear_function_mass(product.view(), &spec.name)?,
-                None => 1.0,
-            },
-        },
+        None => {
+            let center = match &product {
+                Some(product) if spec.beside_levels => product.mean().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            FrozenCells {
+                cells: spec.observed_cells(data).into_iter().collect(),
+                center,
+                function_mass: match &product {
+                    Some(product) => linear_function_mass((product - center).view(), &spec.name)?,
+                    None => 1.0,
+                },
+            }
+        }
     };
+    let product = product.map(|product| product - frozen.center);
     if frozen.cells.is_empty() {
         crate::bail_invalid_basis!("random-effect term '{}' has no observed levels", spec.name);
     }
@@ -327,7 +364,7 @@ mod tests {
             factor_cols: factor_cols.to_vec(),
             numeric_cols: numeric_cols.to_vec(),
             parents: parents.to_vec(),
-            ..RandomEffectTermSpec::of_factor("cells", 0, false)
+            ..RandomEffectTermSpec::interaction("cells", Vec::new(), Vec::new())
         }
     }
 
@@ -352,6 +389,31 @@ mod tests {
             let wanted = data[[row, 0]] * slopes[data[[row, 1]] as usize];
             assert!((fitted - wanted).abs() < 1e-14, "row {row}");
         }
+    }
+
+    /// Beside `g` the slopes of `x:g` do not know where `x` has its zero, and a level with a single
+    /// value of `x` has none.
+    #[test]
+    fn slopes_beside_the_levels_do_not_depend_on_the_zero_of_x() {
+        let columns_from = |start: f64| {
+            let mut data = incomplete_cross();
+            for mut row in data.outer_iter_mut() {
+                row[0] = if row[1] == 2.0 { start } else { row[0] + start };
+            }
+            let spec =
+                RandomEffectTermSpec { beside_levels: true, ..cells_of(&[1], &[0], &[vec![]]) };
+            let block = build_random_effect_block(data.view(), &spec).unwrap();
+            assert_eq!((block.frozen.cells.len(), block.width), (2, 1), "from {start}");
+            let replay = RandomEffectTermSpec { frozen: Some(block.frozen.clone()), ..spec };
+            let columns = |block: &RandomEffectBlock| {
+                block.columns(block.product.as_ref().expect("a numeric column").view())
+            };
+            let again = build_random_effect_block(data.view(), &replay).unwrap();
+            assert_eq!(columns(&again), columns(&block), "a prediction uses the center of the fit");
+            columns(&block)
+        };
+        let gap = columns_from(2000.0) - columns_from(0.0);
+        assert!(gap.iter().all(|gap| gap.abs() < 1e-10), "{gap}");
     }
 
     /// The cells of `g:h` beside `g` and `h` leave the average of every level of either to them,

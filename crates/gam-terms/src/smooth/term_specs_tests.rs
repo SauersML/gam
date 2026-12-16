@@ -1393,6 +1393,7 @@ mod frozen_factor_level_collection_tests {
                             vec![0.0_f64.to_bits(), 1.0_f64.to_bits()],
                             vec![(-0.0_f64).to_bits(), 2.0_f64.to_bits()],
                         ],
+                        center: 0.0,
                         function_mass: 1.0,
                     }),
                     ..RandomEffectTermSpec::of_factor("cells", 0, false)

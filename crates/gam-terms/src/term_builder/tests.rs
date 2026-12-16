@@ -2734,41 +2734,40 @@ fn a_stray_string_in_a_numeric_column_is_reported_with_its_row() {
 
 /// With `s(x, by=g) + x` the penalty of a level's curve leaves the level's slope `x·1_g` free. A
 /// ridge on each slope gave strengths that the data can't tell apart, and a singular outer
-/// Hessian. The slopes are therefore one term, `G - 1` contrasts of `x` under one ridge, and
-/// each curve is orthogonal to its level's constant and slope.
+/// Hessian. The slopes are therefore the term `x:g` with one ridge, written or not, and each curve
+/// is orthogonal to its level's constant and slope.
 #[test]
-fn factor_by_level_slopes_share_one_strength_orthogonal_to_parametric_slope_thm41() {
+fn curves_per_level_leave_their_slopes_to_the_interaction_thm41() {
     let ds = curve_and_factor(&["a", "b"], (0..40).map(|i| (i as f64 / 39.0, i % 2)));
     let (design, frozen) = fitted_and_frozen("y ~ s(x, by=g) + x", &ds);
-    let overlap = |term: usize, level: Option<f64>| {
-        let columns = Array2::from_shape_fn((40, 2), |(row, power)| {
-            let inside = level.is_none_or(|level| ds.values[[row, 2]] == level);
-            f64::from(u8::from(inside)) * if power == 0 { 1.0 } else { ds.values[[row, 1]] }
-        });
-        crate::smooth::orthogonality_relative_residual_for_design(
-            &design.smooth.term_designs[term],
-            columns.view(),
-        )
-        .expect("the same rows")
-    };
-    let mut slopes = 0;
+    assert_eq!(design.smooth.terms.len(), 2);
     for (index, term) in design.smooth.terms.iter().enumerate() {
         let name = &term.name;
         assert!(term.active_penalties.iter().all(|penalty| penalty.nullity == 0), "{name}");
-        if name == "level_slopes(x,g)" {
-            slopes += 1;
-            assert_eq!((term.coeff_range.len(), term.active_penalties.len()), (1, 1));
-            assert!(overlap(index, None) <= 1e-10, "{name}");
-        } else {
-            for level in [0.0, 1.0] {
-                assert!(overlap(index, Some(level)) <= 1e-10, "{name}, level {level}");
-            }
+        for level in [0.0, 1.0] {
+            let line = Array2::from_shape_fn((40, 2), |(row, power)| {
+                let inside = f64::from(u8::from(ds.values[[row, 2]] == level));
+                inside * if power == 0 { 1.0 } else { ds.values[[row, 1]] }
+            });
+            let overlap = crate::smooth::orthogonality_relative_residual_for_design(
+                &design.smooth.term_designs[index],
+                line.view(),
+            )
+            .expect("the same rows");
+            assert!(overlap <= 1e-10, "{name}, level {level}");
         }
     }
-    assert_eq!((slopes, design.smooth.terms.len()), (1, 3));
+    let effects: Vec<(&str, usize)> = design
+        .random_effect_ranges
+        .iter()
+        .map(|(name, range)| (name.as_str(), range.len()))
+        .collect();
+    assert_eq!(effects, [("g", 2), ("g:x", 1)]);
     let rebuilt = crate::smooth::build_term_collection_design(ds.values.view(), &frozen)
         .expect("the frozen spec builds");
     assert!(largest_gap(&rebuilt.design.to_dense(), &design.design.to_dense()) <= 1e-12);
+    let (written, _) = fitted_and_frozen("y ~ s(x, by=g) + x + x:g", &ds);
+    assert_eq!(written.design.to_dense(), design.design.to_dense());
 }
 
 /// In `s(x) + te(x, z)` the tensor's coefficients are placed so that they whiten its design. Its

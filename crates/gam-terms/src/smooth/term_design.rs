@@ -1676,15 +1676,9 @@ pub(super) fn parametric_products(
 /// gated level indicator instead removes the within-level constant cleanly,
 /// leaving the per-group level entirely to the factor main effect.
 ///
-/// The per-level LINEAR direction `x·1_g` is the same story one degree up, for
-/// every slope axis [`factor_by_level_slope_axes`] reports. Left in the level
-/// smooth it sits in that smooth's penalty null space, where only the level's
-/// own null-space ridge prices it — so `G` level smooths carry `G` independent
-/// slope strengths, while the likelihood sees only the one combination the
-/// shared `+ x` term does not already fix, and the outer Hessian is singular
-/// in the rest. The slope deviations are therefore projected out of each level
-/// smooth too, and carried once, by the `LevelSlopes` term `build_termspec`
-/// adds: `G − 1` contrast columns `(x − c)·Q[g, ·]` under ONE strength.
+/// The same holds for the per-level line `x·1_g` on every axis that
+/// [`factor_by_level_slope_axes`] reports: the slopes belong to `x` and to the
+/// interaction `x:g`, which the term builder adds.
 pub(super) fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     match &termspec.basis {
         SmoothBasisSpec::ByVariable {
@@ -1712,7 +1706,7 @@ fn factor_by_level_indicator(
 }
 
 /// The continuous axes whose per-level linear direction `x·1_g` a factor-by
-/// level smooth hands to the collection's `LevelSlopes` term.
+/// level smooth hands to the interaction `x:g`.
 ///
 /// An axis qualifies only when BOTH halves of the hand-off hold:
 /// * the level smooth's inner basis carries `x` in its penalty null space — an
@@ -1723,8 +1717,8 @@ fn factor_by_level_indicator(
 ///   the deviations are measured from is in the model.
 ///
 /// A shape-constrained smooth keeps its own geometry and hands off nothing.
-/// `build_termspec` (which adds the `LevelSlopes` term) and the constraint
-/// block below read this one predicate, so the two can never disagree.
+/// The term builder (which adds `x:g`) and the constraint block below read this
+/// one predicate, so the two can never disagree.
 pub(crate) fn factor_by_level_slope_axes(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
@@ -1781,7 +1775,7 @@ fn build_parametric_constraint_block_for_term(
     // Factor-by-level smooth: center against the gated level indicator `1_g`
     // so the within-level constant is removed (it belongs to the
     // treatment-coded factor main effect), and against `x·1_g` for every
-    // handed-off slope axis (it belongs to the `LevelSlopes` term) — not
+    // handed-off slope axis (it belongs to the interaction `x:g`) — not
     // against the global `[1 | overlapping axes]`.
     if let Some(indicator) = factor_by_level_indicator(data, termspec)? {
         let slope_axes = factor_by_level_slope_axes(linear_terms, termspec);

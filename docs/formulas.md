@@ -18,9 +18,10 @@ With a factor, an interaction has one effect per level, or per combination of
 levels of several factors, and one ridge that finds out how much they differ.
 Beside `x`, the slopes of `x:g` are deviations from their average, and that
 average is `x`; in `g*h` the main effects are averages in the same way. No
-level is a reference, so the fit does not depend on how the levels are named. A
-combination without rows, or one whose rows all have `x = 0` in `x:g`, has no
-effect. The fit warns and names it.
+level is a reference, so the fit does not depend on how the levels are named. In
+`x*g` the slopes are measured from the mean of `x`, so the effects of `g` are the
+differences there and not at `x = 0`. A combination without rows, or one whose
+rows cannot tell its slope, has no effect. The fit warns and names it.
 
 Function-call terms such as `s(x)` are opaque to those operators; use
 multivariate smooths (`s(x1, x2)`, `matern(...)`, `duchon(...)`),
