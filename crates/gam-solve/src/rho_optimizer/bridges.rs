@@ -1374,7 +1374,7 @@ impl OuterSecondOrderBridge<'_> {
                     projected_norm,
                     &decision.verdict,
                 )
-                .map(|(bound, _)| (decision.verdict, bound))
+                .map(|standard| (decision.verdict, standard.bound))
             });
         let rung = match verdict_decided {
             Some((verdict, bound)) => {

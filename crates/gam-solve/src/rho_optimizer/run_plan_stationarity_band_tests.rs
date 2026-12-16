@@ -967,7 +967,6 @@ fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
         StationarityBoundSource::NewtonDecrement,
         StationarityBoundSource::NewtonDecrementUndecided,
         StationarityBoundSource::RepresentabilityFace,
-        StationarityBoundSource::NewtonBacktrackUnresolved,
     ];
     let derived: Vec<&'static str> = rungs
         .iter()
@@ -1011,7 +1010,6 @@ fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
         | StationarityBoundSource::FixedPointResidual
         | StationarityBoundSource::NewtonDecrement
         | StationarityBoundSource::NewtonDecrementUndecided
-        | StationarityBoundSource::RepresentabilityFace
-        | StationarityBoundSource::NewtonBacktrackUnresolved) = rung;
+        | StationarityBoundSource::RepresentabilityFace) = rung;
     }
 }
