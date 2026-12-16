@@ -50,7 +50,8 @@ from . import additive, families, triage
 BENCH_DIR = Path(__file__).resolve().parent.parent
 try:  # imported as bench.convergence_fuzz
     from .. import isolated
-except ImportError:  # ``bench/`` itself is on the path
+except ImportError:  # imported as a top-level package (pytest's importlib mode)
+    sys.path.insert(0, str(BENCH_DIR))
     import isolated  # type: ignore[no-redef]
 
 N_GRID: tuple[int, ...] = (30, 100, 1_000, 10_000)
