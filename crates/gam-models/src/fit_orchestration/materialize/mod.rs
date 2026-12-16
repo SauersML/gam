@@ -2,7 +2,6 @@ use super::*;
 
 mod columns;
 mod family;
-mod latent;
 mod location_scale;
 mod marginal_slope;
 mod response;
@@ -43,7 +42,6 @@ pub(crate) use validation::{
     reject_unrealized_precision_priors, requests_bernoulli_marginal_slope,
 };
 
-use latent::*;
 use response::{ResponseModel, resolve_response_model};
 use secondary::*;
 use validation::*;

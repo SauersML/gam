@@ -18,7 +18,7 @@ The abort is a column-projection defect in the Python (PyFFI) predict path, not
 a data problem. ``dataset_with_model_schema``
 (``crates/gam-pyffi/src/manifold_and_posterior_ffi.rs:3551``) calls
 ``project_frame_to_model_columns`` (same file, line 3948), which narrows the
-frame to ``prediction_consumable_columns`` = (required prediction columns) ∪
+frame to the columns it could read = (required prediction columns) ∪
 {response}. An intercept-only model references **no** covariate column, so the
 consumable set is just ``{"y"}``; a held-out frame that omits ``y`` is projected
 to **zero** columns, and ``string_records_from_rows`` (line 3977) then rejects

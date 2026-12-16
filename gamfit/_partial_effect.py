@@ -99,41 +99,16 @@ class PartialEffect:
     held: dict[str, Any]
 
     @classmethod
-    def _from_rust(cls, raw: dict[str, Any]) -> "PartialEffect":
-        axis_values = raw["axis_values"]
-        return cls(
-            term=str(raw["term"]),
-            axes=tuple(str(axis) for axis in raw["axes"]),
-            grid=np.asarray(raw["grid"], dtype=float),
-            axis_levels=tuple(
-                None
-                if levels is None
-                else AxisLevels(
-                    values=np.asarray(levels["values"], dtype=float),
-                    labels=tuple(str(label) for label in levels["labels"]),
-                )
-                for levels in raw["axis_levels"]
-            ),
-            axis_values=None
-            if axis_values is None
-            else tuple(np.asarray(values, dtype=float) for values in axis_values),
-            fit=np.asarray(raw["fit"], dtype=float),
-            se=np.asarray(raw["se"], dtype=float),
-            lower=np.asarray(raw["lower"], dtype=float),
-            upper=np.asarray(raw["upper"], dtype=float),
-            simultaneous_lower=np.asarray(raw["simultaneous_lower"], dtype=float),
-            simultaneous_upper=np.asarray(raw["simultaneous_upper"], dtype=float),
-            level=float(raw["level"]),
-            pointwise_critical=float(raw["pointwise_critical"]),
-            simultaneous_critical=float(raw["simultaneous_critical"]),
-            simulations=int(raw["simulations"]),
-            seed=int(raw["seed"]),
-            covariance_source=str(raw["covariance_source"]),
-            scale=str(raw["scale"]),
-            quantity=str(raw["quantity"]),
-            contribution=str(raw["contribution"]),
-            held=dict(raw["held"]),
+    def _from_rust(cls, record: dict[str, Any]) -> "PartialEffect":
+        swept = record["axis_values"]
+        fields = {name: np.array(record[name], dtype=float) for name in ("grid", *_SERIES)}
+        fields["axes"] = tuple(record["axes"])
+        fields["axis_values"] = None if swept is None else tuple(map(np.array, swept))
+        fields["axis_levels"] = tuple(
+            levels and AxisLevels(np.array(levels["values"]), tuple(levels["labels"]))
+            for levels in record["axis_levels"]
         )
+        return cls(**(record | fields))
 
     @property
     def x(self) -> np.ndarray:

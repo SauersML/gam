@@ -129,19 +129,9 @@
         }
     }
 
-    /// Regression (frailty scale block deletion): a learnable-σ latent-survival
-    /// fit routes the pre-fit identifiability audit CHANNEL-AWARE, so the
-    /// `log_sigma` scale block — realised as a single constant-of-ones column —
-    /// is never aliased against the `mean` intercept and dropped. Before the
-    /// `output_channel_assignment` override the family used the trait default
-    /// (every block → channel 0); the flat single-channel RRQR then saw the two
-    /// constant columns (mean intercept, log-σ constant) as a cross-block alias,
-    /// attributed the drop to the lowest-priority `log_sigma` block, and deleted
-    /// the ONLY handle on the frailty scale — which both froze σ and left the
-    /// reduced spec width one short of the family's raw joint Hessian, aborting
-    /// every outer LAML eval with `joint exact-newton Hessian validation … got
-    /// 15x15, expected 14x14`. The contract this guards: the scale channel must
-    /// be distinct from the location (mean) channel.
+    /// The log-σ block is one column of ones. On the mean's output channel the
+    /// identifiability audit would take it for the mean intercept and drop it, and
+    /// with it the only handle on the frailty scale.
     #[test]
     fn latent_survival_learnable_sigma_block_lives_on_a_distinct_output_channel() {
         let family = learnable_sigma_test_family();
@@ -168,7 +158,7 @@
 
         let (time_ch, mean_ch, log_sigma_ch) = (channels[0], channels[1], channels[2]);
         // The load-bearing assertion: the scale channel is NOT the location
-        // channel, so the channel-aware audit never aliases σ's constant column
+        // channel, so the audit never aliases σ's constant column
         // against the mean intercept.
         assert_ne!(
             log_sigma_ch, mean_ch,
@@ -716,8 +706,7 @@
 
     /// The latent-survival time-block ridge must COVER the monotone baseline's
     /// unpenalized affine null direction — the exact direction whose flat MAP
-    /// makes the interval-censored warm-start refuse
-    /// (`check_map_uniqueness`: `nᵀ S n < tol`, dominant block `time_transform`).
+    /// makes the interval-censored warm-start refuse.
     ///
     /// The I-spline value-space penalty leaves a 1-D null space spanned by the
     /// constant coefficient direction (`constant γ ↦ affine log Λ`). We stand it

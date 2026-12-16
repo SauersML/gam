@@ -41,7 +41,7 @@ tempfile = "3.27.0"
 # absolute path from the compiling machine, which does not exist on the
 # `cargo nextest archive` runner that later executes the extracted archive.
 # No dependency cycle: gam-test-support depends on gam-linalg/models/problem/
-# runtime/terms only -- neither gam-cli nor the root `gam` crate.
+# runtime/math only -- neither gam-cli nor the root `gam` crate.
 gam-test-support = { path = "../gam-test-support" }
 gam-math = { path = "../gam-math" }
 

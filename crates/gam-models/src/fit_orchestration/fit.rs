@@ -117,8 +117,7 @@ fn resolved_wiggle_inverse_link(
 
 type StandardBaseFit = crate::fit_orchestration::drivers::FittedTermCollectionWithSpec;
 
-/// Run the base standard fit: the three-way latent / coefficient-group /
-/// spatial dispatch.
+/// Run the base standard fit: with coefficient groups or by the spatial search.
 ///
 /// `realized_design` is the design already realized from `request.spec`,
 /// `request.data` and `options.resource_policy`, when a caller holds one. Only
@@ -136,26 +135,7 @@ fn fit_standard_base(
                 .to_string(),
         ));
     }
-    if let Some(latent_coord) = request.latent_coord.as_ref() {
-        if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
-        {
-            return Err(gam_solve::estimate::EstimationError::InvalidInput(
-                "latent-coordinate standard fits do not support coefficient_groups or \
-                 penalty_block_gamma_priors in the same request"
-                    .to_string(),
-            ));
-        }
-        fit_term_collectionwith_latent_coord_optimization(
-            request.data.view(),
-            request.y.as_ref().clone(),
-            request.weights.as_ref().clone(),
-            request.offset.as_ref().clone(),
-            &request.spec,
-            latent_coord,
-            family.clone(),
-            options,
-        )
-    } else if !request.coefficient_groups.is_empty() {
+    if !request.coefficient_groups.is_empty() {
         let fitted = fit_term_collection_with_priors(
             request.data.view(),
             request.y.view(),
@@ -3154,31 +3134,8 @@ fn fit_cause_specific_hazards(
                 .with_precision_label(cause_specific_penalty_label(cause, idx))
             })
             .collect();
-        // Cause-specific blocks share the same time-basis design `x_exit`
-        // (the same I-spline evaluated at the same observed event times), so
-        // the joint design carries K block-pairs of (near-)identical
-        // columns. The model is identifiable because the cause-specific
-        // likelihood routes each cause to disjoint risk sets and
-        // event-indicator masks
-        // (`CauseSpecificRoystonParmarFamily::likelihood_blocks_uncoupled =
-        // true`), but the identifiability audit operates on the unweighted
-        // joint design. With every cause carrying the same `gauge_priority`
-        // and no Jacobian callback to declare channel ownership, the audit's
-        // `hard_alias_pair` gate fires on the strongest cross-block pair and
-        // refuses the full-rank fit even when `joint_rank == p_total`.
-        //
-        // Mirror the multinomial-class block convention: assign descending
-        // priorities (cause 0 highest, cause K-1 lowest) so the audit's
-        // `pa != pb` filter on cross-block alias pairs always succeeds, and
-        // attach an `AdditiveBlockJacobian` with `own_output = cause` so the
-        // channel-aware audit treats each cause's contribution as occupying
-        // its own output-channel rows. The Jacobian callback also takes the
-        // canonical-gauge orthogonalisation pass out of play (the
-        // family-owned-geometry guard defers when any block exposes a
-        // callback), so the shared near-aliased column is not residualised
-        // into a degenerate near-zero column behind the family's back; the
-        // penalty + line search at solve time still resolves any residual
-        // near-collinearity.
+        // The causes share one time-basis design, but the likelihood sends each to
+        // its own risk set and event mask, so each gets its own output channel.
         block_specs.push(ParameterBlockSpec {
             name: format!("time_cause_{}", cause + 1),
             design: gam_linalg::matrix::DesignMatrix::from(std::sync::Arc::clone(&x_exit)),

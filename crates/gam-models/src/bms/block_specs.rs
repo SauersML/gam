@@ -35,27 +35,16 @@ pub(crate) const BMS_PROBIT_SEPARATION_ETA_INF: f64 = 35.0;
 
 // ── Canonical-gauge priority ladder (issue #322) ─────────────────────────────
 //
-// The priority-ordered RRQR in `canonicalize_for_identifiability_with_operating_scalars` presents
-// higher-priority blocks first and routes any shared cross-block alias drop
-// into the lowest-priority block that still spans the aliased direction. The
-// values below form a single ordered ladder so the relationships that the
-// architecture depends on (anchors > parametric surfaces > flex deviations,
-// marginal > slope, score_warp > link_dev) are expressed once here rather
-// than re-derived from comments at each `gauge_priority:` site. The ladder
-// mirrors the survival marginal-slope entry (time=200 / marginal=150 /
-// slope=120 / score_warp=80 / link_dev=60).
+// `canonicalize_for_identifiability_with_operating_scalars` drops a direction two
+// blocks share from the block of lower priority. One ordered ladder fixes who
+// yields (parametric surfaces > flex deviations, marginal > slope, score_warp >
+// link_dev), as in the survival marginal-slope entry.
 
-/// Audit-only anchor blocks sit at the top of the ladder so the candidate
-/// flex block always yields to them in the cross-block identifiability audit.
-pub(super) const GAUGE_PRIORITY_ANCHOR: u8 = 200;
 /// Marginal surface: strictly above the slope surface so a shared affine
 /// direction is demoted out of slope, never out of marginal.
 pub(super) const GAUGE_PRIORITY_MARGINAL: u8 = 150;
 /// Slope surface: one rung below the marginal surface.
 pub(super) const GAUGE_PRIORITY_SLOPE: u8 = 120;
-/// Candidate flex block under audit: below every parametric anchor so the
-/// audit demotes the candidate when it aliases an anchor.
-pub(super) const GAUGE_PRIORITY_CANDIDATE_FLEX: u8 = 100;
 /// `score_warp_dev`: above `link_dev` because in mixed-flex configurations
 /// link_dev is the residualised block and should yield first.
 pub(super) const GAUGE_PRIORITY_SCORE_WARP_DEV: u8 = 80;
@@ -86,11 +75,9 @@ pub(super) const GAUGE_PRIORITY_LINK_DEV: u8 = 60;
 //   Slope block  → ∂η_i/∂β_s = (q_i · s²·g_i / c_i + s·z_i) · G_i
 //     (G_i = slope_design row i)
 //
-// score_warp_dev and link_dev blocks use IFT-corrected η, but their
-// contribution to the identifiability audit is captured by the raw design
-// columns (the IFT correction adds a direction already in the anchor span at
-// compile time). These blocks leave jacobian_callback = None and rely on
-// effective_design (= raw design) for the flat audit.
+// score_warp_dev and link_dev use IFT-corrected η, but the correction adds only a
+// direction already in the anchor span, so the identifiability audit reads their
+// raw design columns (`jacobian_callback = None`).
 
 /// β-dependent Jacobian for the BMS marginal block.
 ///
@@ -1819,7 +1806,6 @@ mod runaway_tests {
         let state = FamilyLinearizationState {
             beta: &beta,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: s,
         };
 
@@ -1905,18 +1891,8 @@ pub(crate) fn build_marginal_blockspec_bms(
         nullspace_dims: design.nullspace_dims.clone(),
         initial_log_lambdas: rho,
         initial_beta: beta_hint,
-        // Canonical-gauge architecture (issue #322): give marginal_surface
-        // strictly higher priority than slope_surface so the priority-
-        // ordered RRQR in `canonicalize_for_identifiability_with_operating_scalars` presents
-        // marginal columns first and routes any cross-block alias drop into
-        // slope.  Equal priorities (the previous default of 100/100)
-        // produced a same-priority `hard_alias_pair` whenever a
-        // high-dimensional smooth — e.g. `s(x, bs=duchon, centers>=6)`
-        // in the location block — accidentally spanned the slope basis
-        // direction, leaving the joint Hessian with a structural null and
-        // the spectral Newton solve refusing to step.  The values mirror
-        // the canonical-gauge entry for survival marginal-slope
-        // (marginal=150, slope=120).
+        // A high-dimensional smooth here can span a direction of the slope basis;
+        // the slope block yields it (#322).
         gauge_priority: GAUGE_PRIORITY_MARGINAL,
         jacobian_callback: Some(callback),
         stacked_design: None,
@@ -1961,13 +1937,6 @@ pub(crate) fn build_slope_blockspec_bms(
         nullspace_dims: design.nullspace_dims.clone(),
         initial_log_lambdas: rho,
         initial_beta: beta_hint,
-        // Canonical-gauge architecture (issue #322): slope is strictly
-        // lower priority than marginal so the priority-ordered RRQR in
-        // `canonicalize_for_identifiability_with_operating_scalars` demotes a shared cross-block
-        // direction here, not in marginal.  Mirrors the survival-mgs
-        // value (marginal=150, slope=120).  See the matching comment
-        // on `build_marginal_blockspec_bms` for the failure mode this
-        // resolves.
         gauge_priority: GAUGE_PRIORITY_SLOPE,
         jacobian_callback: Some(callback),
         stacked_design: None,
@@ -1991,15 +1960,8 @@ pub(crate) fn build_deviation_aux_blockspec(
         })
         .transpose()?;
     let mut spec = block.intospec(name)?;
-    // Deviation auxiliary blocks (score_warp_dev, link_dev, and any
-    // future flex block routed through this builder) model pure
-    // shape modifications on top of parametric anchors. They must
-    // never own a shared affine direction with the parametric
-    // (time / marginal / slope) blocks. The canonical-gauge
-    // selector drops shared directions from blocks with lower
-    // gauge_priority first; assigning a value below the parametric
-    // default (GAUGE_PRIORITY_CANDIDATE_FLEX) realises that contract
-    // automatically.
+    // Deviation blocks model pure shape modifications on top of the parametric
+    // blocks, so they yield every direction they share with one.
     spec.gauge_priority = match name {
         "link_dev" => GAUGE_PRIORITY_LINK_DEV,
         // score_warp_dev gets a slightly higher priority than link_dev
@@ -2931,7 +2893,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     // Record via the structured channel. Keep the original
                     // (non-compiled) design so the unified audit sees score_warp_dev
                     // and attributes the drop via dropped_columns (gauge_priority=80
-                    // is below marginal=150 / slope=120, so RRQR correctly
+                    // is below marginal=150 / slope=120, so the audit
                     // demotes score_warp_dev when it aliases those blocks).
                     cross_block_warnings.push(CrossBlockIdentifiabilityWarning {
                         candidate_label: "score_warp",

@@ -6,20 +6,10 @@
 //! evidence on `artifacts.jeffreys_arming_evidence`.
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
+use gam_test_support::rng::TestRng;
 
 /// `separated`: y = 1[z > x] exactly, with the fixed marginal offset
 /// `off = −x`. The true marginal index is then exactly the offset, and the
@@ -33,15 +23,15 @@ fn dataset(separated: bool) -> gam_data::EncodedDataset {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let mut state = 0x3164u64;
+    let mut rng = TestRng::new(0x3164);
     let rows = (0..400)
         .map(|_| {
-            let x = next_gauss(&mut state);
-            let z = next_gauss(&mut state);
+            let x = rng.normal();
+            let z = rng.normal();
             let y = if separated {
                 u8::from(z > x)
             } else {
-                u8::from(next_unit(&mut state) < normal_cdf(-0.2 + 0.4 * x + 0.7 * z))
+                u8::from(rng.unit() < normal_cdf(-0.2 + 0.4 * x + 0.7 * z))
             };
             let off = if separated { -x } else { 0.0 };
             StringRecord::from(vec![

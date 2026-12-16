@@ -40,18 +40,10 @@ pub mod seeding;
 pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub(crate) mod startup_stats;
-pub mod topology_selector;
-pub mod topology_stack_gaussian;
 
 pub use evidence::{
     StackingCertificate, StackingCheckpoint, StackingConfig, StackingError, StackingWeights,
-    TopologyScoreScale, solve_stacking_weights,
-};
-pub use topology_selector::{
-    TopologyCandidateEvidence, TopologyCandidateFailure, TopologyCandidateFailureStage,
-    TopologyCandidateOutcome, TopologyCandidateRanked, TopologyCandidateSelectionResult,
-    TopologySelectionScoreKind, TopologySelectionScoreScale, select_topology_candidate_lifecycle,
-    tk_normalized_score,
+    solve_stacking_weights,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.

@@ -46,11 +46,9 @@
 //! value (not railed to the Poisson-limit clamp), so the NB θ path is actually
 //! engaged and the alternation had a real fixed point to reach.
 
-use csv::StringRecord;
+use crate::common::{dataset, fit_standard};
 use gam::types::LikelihoodScaleMetadata;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Poisson, Uniform};
@@ -103,11 +101,7 @@ fn owed_1448_negbin_theta_lambda_alternation_reaches_joint_fixed_point() {
         y[i] = sample_negbin(mu, THETA_TRUE, &mut rng);
     }
 
-    let headers = vec!["x".to_string(), "y".to_string()];
-    let rows: Vec<StringRecord> = (0..N)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode negbin dataset");
+    let ds = dataset(&[("x", &x), ("y", &y)]);
 
     // ---- Fit A: ESTIMATED theta (negative_binomial_theta = None) -----------
     // This is the #1448 regime: the inner solve ML-estimates θ, the λ-search
@@ -119,11 +113,7 @@ fn owed_1448_negbin_theta_lambda_alternation_reaches_joint_fixed_point() {
         ..FitConfig::default()
     };
     let formula = format!("y ~ s(x, k={SPLINE_K})");
-    let FitResult::Standard(fit_est) =
-        fit_from_formula(&formula, &ds, &cfg_estimated).expect("gam estimated-θ NB fit")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit_est = fit_standard(&formula, &ds, &cfg_estimated);
     let theta_hat = fit_est
         .fit
         .likelihood_scale
@@ -157,11 +147,7 @@ fn owed_1448_negbin_theta_lambda_alternation_reaches_joint_fixed_point() {
         negative_binomial_theta: Some(theta_hat),
         ..FitConfig::default()
     };
-    let FitResult::Standard(fit_fixed) =
-        fit_from_formula(&formula, &ds, &cfg_fixed).expect("gam fixed-θ̂ NB fit")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit_fixed = fit_standard(&formula, &ds, &cfg_fixed);
     assert!(
         !matches!(
             fit_fixed.fit.likelihood_scale,

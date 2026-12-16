@@ -191,7 +191,7 @@ fn transformation_normal() {
     round_trips(
         "y ~ s(x, k=5)",
         PredictModelClass::TransformationNormal,
-        FitConfig { transformation_normal: true, ..FitConfig::default() },
+        FitConfig { family: Some("transformation-normal".to_string()), ..FitConfig::default() },
     );
 }
 

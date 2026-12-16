@@ -281,6 +281,25 @@ pub enum SmoothBasisSpec {
 }
 
 impl SmoothBasisSpec {
+    /// The kind of basis, as messages name it.
+    pub fn structural_kind(&self) -> &'static str {
+        match self {
+            Self::ByVariable { .. } => "by_variable",
+            Self::FactorSumToZero { .. } => "factor_sum_to_zero",
+            Self::BSpline1D { .. } => "bspline_1d",
+            Self::BySmooth { .. } => "by_smooth",
+            Self::FactorSmooth { .. } => "factor_smooth",
+            Self::ThinPlate { .. } => "thin_plate",
+            Self::Sphere { .. } => "sphere",
+            Self::ConstantCurvature { .. } => "constant_curvature",
+            Self::Matern { .. } => "matern",
+            Self::MeasureJet { .. } => "measurejet",
+            Self::Duchon { .. } => "duchon",
+            Self::Pca { .. } => "pca",
+            Self::TensorBSpline { .. } => "tensor_bspline",
+        }
+    }
+
     /// True for a tensor-product smooth that is only *marginally* centered
     /// (`ti(...)`, [`TensorBSplineIdentifiability::MarginalSumToZero`]): its
     /// per-margin sum-to-zero reparameterization `(B_xZ_x)⊗(B_zZ_z)` has ALREADY
@@ -2719,14 +2738,6 @@ impl TermCollectionDesign {
 // `FittedTermCollectionWithSpec` were relocated with the GAM fit-orchestration
 // drivers to `gam-models` (`crate::fit_orchestration::drivers`) — they hold a
 // `gam_solve::UnifiedFitResult` and are consumed only by those drivers (#1521).
-
-#[derive(Clone)]
-pub struct StandardLatentCoordConfig {
-    pub values: std::sync::Arc<crate::latent::LatentCoordValues>,
-    pub term_index: gam_problem::types::SmoothTermIdx,
-    pub feature_cols: Vec<usize>,
-    pub analytic_penalties: Option<std::sync::Arc<crate::AnalyticPenaltyRegistry>>,
-}
 
 #[derive(Debug, Clone)]
 pub struct LinearColumnConditioning {

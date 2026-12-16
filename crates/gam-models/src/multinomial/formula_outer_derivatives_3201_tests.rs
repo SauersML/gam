@@ -35,7 +35,7 @@ const CLASSES: usize = 3;
 const OUTER_COORDINATES: usize = 27;
 
 /// Central-difference step and relative bars: the constants
-/// `crates/gam-models/tests/multinomial_outer_derivatives_1082.rs` grades the
+/// `crates/gam-models/tests/suite/multinomial_outer_derivatives_1082.rs` grades the
 /// six-coordinate criterion with.
 const STEP: f64 = 2e-4;
 const GRADIENT_RELATIVE_TOLERANCE: f64 = 1e-5;

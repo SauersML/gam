@@ -691,24 +691,3 @@ pub(super) fn append_deviation_function_penalty(
     block.nullspace_dims.push(nullity);
     Ok(())
 }
-
-// Cross-block identifiability for the BMS family's parametric and flex
-// blocks. Each deviation block's basis is individually orthogonal to its
-// own smoothness-penalty null space (`smoothness_nullspace_orthogonal_complement`
-// inside `DeviationRuntime::try_new`), but that only makes each block
-// identifiable in isolation. Two flex blocks of overlapping argument
-// classes (or a flex block whose column span at training rows reproduces
-// parametric features) leave a near-null direction in the joint penalised
-// Hessian: a linear combination of `β` across blocks produces zero net
-// η-contribution at training rows yet costs only the (penalised) basis
-// norm. Newton steps blow up along that direction and the inner solver
-// either drifts indefinitely along the null mode or, at large scale,
-// breaks the constrained QP active-set iteration once `W = p(1−p)` further
-// degrades the data Hessian.
-//
-// The fix is the standard GAM identifiability convention (Wood, §5.4 / mgcv
-// `gam.side`) for a union of anchors: with the anchors stacked into `A` and
-// `P_A^{(W)} = A (AᵀWA)⁻¹ AᵀW`, a later block `C` keeps the directions `V` whose
-// residual `(I − P_A^{(W)}) C V` stands above the numerical noise floor. The
-// test is on that residual: `null(AᵀC) = ∅` does not imply `span(C) ⊆ span(A)`
-// (`A = e₁`, `C = e₁ + e₂`). See `install_bms_flex_block_on_total_jacobian`.

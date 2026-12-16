@@ -38,7 +38,6 @@ pub mod joint_penalty;
 mod linear_constraints;
 pub mod log_strength;
 pub mod model_spec;
-pub mod monotone_root_error;
 pub mod outer_subsample;
 pub mod penalty_coordinate;
 pub mod penalty_matrix;
@@ -77,7 +76,6 @@ pub use block_spec::{
     BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
-    FamilyChannelHessian,
     FamilyLinearizationState,
     GaugeComposedJacobian,
     ParameterBlockSpec,
@@ -139,12 +137,9 @@ use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
 pub use gauge::Gauge;
 pub use identifiability_audit::{
-    AliasedPair,
     BlockIdentity,
     DroppedColumn,
     IdentifiabilityAudit,
-    JointRankCertificate,
-    MapUniquenessError,
 };
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
@@ -165,7 +160,6 @@ pub use log_strength::{
     validate_log_strength,
     validate_log_strengths,
 };
-pub use monotone_root_error::MonotoneRootError;
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };

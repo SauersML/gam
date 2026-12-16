@@ -307,7 +307,7 @@ fn a_cli_forecast_refuses_a_bad_model_file_with_its_category() {
         ("not a saved model", "is not a model document"),
         (
             r#"{"kind": "gam", "version": 1, "model": {}}"#,
-            r#"of kind Some("gam")"#,
+            r#"of kind "gam""#,
         ),
     ] {
         let refused = forecast(&write("refused.json", text));
