@@ -157,7 +157,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
     ) -> Result<Vec<Array2<f64>>, String> {
         let unit_measure = vec![1.0; self.family.n];
         self.check_request("third information derivative", None, &unit_measure, &[u, v])?;
-        self.primary_third_information_all_axes(&unit_measure, |row| {
+        self.primary_third_information_all_axes_from(&unit_measure, |row| {
             let pair = (self.jacobian_action(row, u), self.jacobian_action(row, v));
             Ok(RowDirections { pair: Some(pair), single: None })
         })
@@ -170,7 +170,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
     /// The directions are primary-space vectors rather than coefficient directions
     /// because a baseline-chart coordinate moves the location index's offsets and
     /// leaves the coefficient map `J` fixed (gam#2765).
-    pub(crate) fn primary_third_information_all_axes(
+    pub(crate) fn primary_third_information_all_axes_from(
         &self,
         row_weights: &[f64],
         directions: impl Fn(usize) -> Result<RowDirections<P>, String> + Sync,
@@ -178,14 +178,24 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         self.check_request("third information derivative", None, row_weights, &[])?;
         let tensors = (0..self.family.n)
             .into_par_iter()
-            .map(|row| match row_weights[row] {
-                0.0 => Ok([[[0.0; P]; P]; P]),
-                weight => self
-                    .contracted_row_derivative(row, 3, weight, directions(row)?)
-                    .map(|list| list.tensor()),
-            })
+            .map(|row| self.primary_third_row_tensor(row, row_weights[row], &directions))
             .collect::<Result<Vec<_>, String>>()?;
         self.all_axes_primary_tensor_pullback(&RowSet::All, &tensors)
+    }
+
+    /// One row of [`Self::primary_third_information_all_axes_from`], out of line so that its
+    /// frame is not part of Rayon's split frame (gam#2967).
+    #[inline(never)]
+    fn primary_third_row_tensor(
+        &self,
+        row: usize,
+        weight: f64,
+        directions: &impl Fn(usize) -> Result<RowDirections<P>, String>,
+    ) -> Result<[[[f64; P]; P]; P], String> {
+        if weight == 0.0 {
+            return Ok([[[0.0; P]; P]; P]);
+        }
+        Ok(self.contracted_row_derivative(row, 3, weight, directions(row)?)?.tensor())
     }
 
     /// `{D_β_a D_β ∂_ψ H[v]}` along every coefficient axis `a` for a design
@@ -204,7 +214,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         self.check_request("design ψ third information derivative", None, row_weights, &[v])?;
         let beta = flat_beta(&self.block_states)?;
         let v = ArrayView1::from(v);
-        let mut axes = self.primary_third_information_all_axes(row_weights, |row| {
+        let mut axes = self.primary_third_information_all_axes_from(row_weights, |row| {
             let motion = self.design_motion(&axis, row)?;
             let along = self.row_jacobian(row).dot(&v);
             Ok(RowDirections {
@@ -244,7 +254,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         };
         self.check_request("design ψ-pair third information derivative", None, row_weights, &[])?;
         let beta = flat_beta(&self.block_states)?;
-        let mut axes = self.primary_third_information_all_axes(row_weights, |row| {
+        let mut axes = self.primary_third_information_all_axes_from(row_weights, |row| {
             let shift = |axis| -> Result<[f64; P], String> {
                 primary_direction(self.design_motion(axis, row)?.dot(&beta).view())
             };
@@ -334,7 +344,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         weight: &Array2<f64>,
         fourth: &[G::Derivative],
     ) -> Result<Array2<f64>, String> {
-        self.trace_pullback(weight, |row, projected| Ok(fourth[row].trace(projected).matrix()))
+        self.chunked_pullback_reduce(weight, |row, projected| Ok(fourth[row].trace(projected).matrix()))
     }
 
     /// `Σ_r w_r·Jᵀ⟨JWJᵀ, T⁶[x_r, y_r] + T⁵[z_r]⟩J`: the trace-contracted Hessian
@@ -348,60 +358,12 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         directions: impl Fn(usize) -> Result<RowDirections<P>, String> + Sync,
     ) -> Result<Array2<f64>, String> {
         self.check_request("contracted trace Hessian derivative", None, row_weights, &[])?;
-        self.trace_pullback(weight, |row, projected| match row_weights[row] {
+        self.chunked_pullback_reduce(weight, |row, projected| match row_weights[row] {
             0.0 => Ok([[0.0; P]; P]),
             row_weight => self
                 .contracted_row_derivative(row, 4, row_weight, directions(row)?)
                 .map(|list| list.trace(projected).matrix()),
         })
-    }
-
-    /// `Σ_r Jᵀ K_r J` with `K_r = kernel(r, JWJᵀ)`.
-    ///
-    /// Rows run in fixed blocks, each three matrix products with the block's
-    /// Jacobian rows, and the blocks sum in order, so the result does not depend
-    /// on the pool width.
-    fn trace_pullback(
-        &self,
-        weight: &Array2<f64>,
-        kernel: impl Fn(usize, &[[f64; P]; P]) -> Result<[[f64; P]; P], String> + Sync,
-    ) -> Result<Array2<f64>, String> {
-        use crate::outer_subsample::{ARROW_ROW_CHUNK, arrow_row_chunk_count};
-        let (n, p) = (self.family.n, self.slices.total);
-        if weight.dim() != (p, p) {
-            return Err(format!(
-                "survival contracted trace Hessian: trace weight {:?}, expected ({p}, {p})",
-                weight.dim()
-            ));
-        }
-        let identity = Array2::<f64>::eye(p);
-        let blocks = (0..arrow_row_chunk_count(n))
-            .into_par_iter()
-            .map(|block| -> Result<Array2<f64>, String> {
-                let start = block * ARROW_ROW_CHUNK;
-                let end = (start + ARROW_ROW_CHUNK).min(n);
-                let jacobian = self
-                    .jacobian_action_matrix_rows(identity.view(), start, end)
-                    .into_shape_with_order(((end - start) * P, p))
-                    .map_err(|error| format!("survival contracted trace Hessian: {error}"))?;
-                let weighted = jacobian.dot(weight);
-                let mut pulled = Array2::<f64>::zeros(jacobian.dim());
-                for row in start..end {
-                    let at = (row - start) * P;
-                    let projected = std::array::from_fn(|a| {
-                        std::array::from_fn(|b| weighted.row(at + a).dot(&jacobian.row(at + b)))
-                    });
-                    let kernel = kernel(row, &projected)?;
-                    for a in 0..P {
-                        for b in 0..P {
-                            pulled.row_mut(at + a).scaled_add(kernel[a][b], &jacobian.row(at + b));
-                        }
-                    }
-                }
-                Ok(jacobian.t().dot(&pulled))
-            })
-            .collect::<Result<Vec<Array2<f64>>, String>>()?;
-        Ok(blocks.into_iter().fold(Array2::zeros((p, p)), |total, block| total + block))
     }
 
     /// `⟨W, ∂_ψ H²[e_a, e_b]⟩` for a design hyperparameter `ψ`, or

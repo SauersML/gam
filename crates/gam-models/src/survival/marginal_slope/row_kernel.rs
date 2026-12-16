@@ -1303,6 +1303,67 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
 }
 
 impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
+    /// `Σ_r Jᵀ K_r J` with `K_r = per_row(r, JWJᵀ)` and `J` the row's Jacobian.
+    ///
+    /// Rows run in fixed blocks, each three matrix products with the block's
+    /// Jacobian rows, and the blocks sum in order, so the result does not depend
+    /// on the pool width.
+    pub(super) fn chunked_pullback_reduce(
+        &self,
+        weight: &Array2<f64>,
+        per_row: impl Fn(usize, &[[f64; P]; P]) -> Result<[[f64; P]; P], String> + Sync,
+    ) -> Result<Array2<f64>, String> {
+        use crate::outer_subsample::{ARROW_ROW_CHUNK, arrow_row_chunk_count};
+        let (n, p) = (self.family.n, self.slices.total);
+        if weight.dim() != (p, p) {
+            return Err(format!(
+                "survival contracted trace Hessian: trace weight {:?}, expected ({p}, {p})",
+                weight.dim()
+            ));
+        }
+        let identity = Array2::<f64>::eye(p);
+        let blocks = (0..arrow_row_chunk_count(n))
+            .into_par_iter()
+            .map(|block| {
+                let start = block * ARROW_ROW_CHUNK;
+                let rows = start..(start + ARROW_ROW_CHUNK).min(n);
+                self.pullback_chunk(rows, identity.view(), weight, &per_row)
+            })
+            .collect::<Result<Vec<Array2<f64>>, String>>()?;
+        Ok(blocks.into_iter().fold(Array2::zeros((p, p)), |total, block| total + block))
+    }
+
+    /// One block of [`Self::chunked_pullback_reduce`], out of line so that `per_row`'s
+    /// row program is not part of Rayon's split frame (gam#2967).
+    #[inline(never)]
+    fn pullback_chunk(
+        &self,
+        rows: core::ops::Range<usize>,
+        identity: ArrayView2<'_, f64>,
+        weight: &Array2<f64>,
+        per_row: &impl Fn(usize, &[[f64; P]; P]) -> Result<[[f64; P]; P], String>,
+    ) -> Result<Array2<f64>, String> {
+        let jacobian = self
+            .jacobian_action_matrix_rows(identity, rows.start, rows.end)
+            .into_shape_with_order((rows.len() * P, self.slices.total))
+            .map_err(|error| format!("survival contracted trace Hessian: {error}"))?;
+        let weighted = jacobian.dot(weight);
+        let mut pulled = Array2::<f64>::zeros(jacobian.dim());
+        for (position, row) in rows.enumerate() {
+            let at = position * P;
+            let projected = std::array::from_fn(|a| {
+                std::array::from_fn(|b| weighted.row(at + a).dot(&jacobian.row(at + b)))
+            });
+            let kernel = per_row(row, &projected)?;
+            for a in 0..P {
+                for b in 0..P {
+                    pulled.row_mut(at + a).scaled_add(kernel[a][b], &jacobian.row(at + b));
+                }
+            }
+        }
+        Ok(jacobian.t().dot(&pulled))
+    }
+
     /// Pull back a symmetric primary third tensor along every coefficient axis.
     /// Higher information derivatives first contract their fixed directions
     /// into this tensor, so all orders share the same assembly

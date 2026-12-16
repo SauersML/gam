@@ -4,6 +4,37 @@
 use super::*;
 
 impl SurvivalMarginalSlopeFamily {
+    /// Evaluate one admitted rigid row's likelihood derivatives of total order
+    /// `order` into `out`; read through [`rigid_row_derivative`].
+    ///
+    /// Out of line on purpose (gam#2967): inlined into a Rayon closure, the row
+    /// program's frame would be reserved again at every split level.
+    #[inline(never)]
+    pub(crate) fn write_primary_tower<const P: usize, G: SlopeRowGeometry<P>>(
+        order: usize,
+        primaries: &[f64; P],
+        inputs: &RigidRowInputs,
+        out: &mut G::Derivative,
+    ) -> Result<(), String> {
+        let [neg_eta0, neg_eta1, rate] = rigid_row_admission_witnesses::<P, G>(primaries, inputs);
+        validate_rigid_row_admission::<P, G>(
+            primaries[PRIMARY_QD1],
+            inputs,
+            neg_eta0,
+            neg_eta1,
+            rate,
+        )?;
+        let neg_etas = [neg_eta0, neg_eta1];
+        *out = match order {
+            3 => G::row_derivative::<4>(primaries, inputs, neg_etas),
+            4 => G::row_derivative::<5>(primaries, inputs, neg_etas),
+            5 => G::row_derivative::<6>(primaries, inputs, neg_etas),
+            6 => G::row_derivative::<7>(primaries, inputs, neg_etas),
+            _ => Err(format!("a rigid row has no likelihood derivative list of order {order}")),
+        }?;
+        Ok(())
+    }
+
     /// Compute per-row primary gradient and Hessian from the direct symbolic
     /// lowering of the single-source rigid row program. The hot inner
     /// computation uses stack arrays only; conversion to Array1/Array2 happens

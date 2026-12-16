@@ -369,11 +369,8 @@ impl SurvivalMarginalSlopeFamily {
         if self.effective_flex_active(block_states)? || self.flex_timewiggle_active() {
             return Ok(None);
         }
-        // The batched tower is instantiated at `STATIC_SLOPE_PRIMARIES` and its
-        // per-axis contraction writes an `N_PRIMARY × N_PRIMARY` block; a
-        // follow-up-varying slope runs the six-primary frame, so this fast path
-        // does not cover it and the per-axis route (which sizes every
-        // primary-space vector from `core_primary_dimension`) does (#2765).
+        // This batched pass is written for the four-primary frames; a
+        // follow-up-varying slope takes the per-axis route (#2765).
         if self.slope_is_follow_up_varying() {
             return Ok(None);
         }

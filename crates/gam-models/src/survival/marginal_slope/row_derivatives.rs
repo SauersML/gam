@@ -235,29 +235,22 @@ impl RowDerivative<DYNAMIC_SLOPE_PRIMARIES> for FollowUpDerivative {
 }
 
 /// Every derivative of total order `order` (three to six) of the rigid row's
-/// negative log-likelihood at `primaries`, on the row the value path admits.
-///
-/// Out of line, so that a Rayon split frame of a caller does not hold the row
-/// program (gam#2967).
-#[inline(never)]
+/// negative log-likelihood at `primaries`.
 pub(crate) fn rigid_row_derivative<const P: usize, G: SlopeRowGeometry<P>>(
     order: usize,
     primaries: &[f64; P],
     inputs: &RigidRowInputs,
 ) -> Result<G::Derivative, String> {
-    if inputs.wi == 0.0 {
-        return Ok(G::Derivative::zero(order));
+    let mut derivative = G::Derivative::zero(order);
+    if inputs.wi != 0.0 {
+        SurvivalMarginalSlopeFamily::write_primary_tower::<P, G>(
+            order,
+            primaries,
+            inputs,
+            &mut derivative,
+        )?;
     }
-    let [neg_eta0, neg_eta1, rate] = rigid_row_admission_witnesses::<P, G>(primaries, inputs);
-    validate_rigid_row_admission::<P, G>(primaries[PRIMARY_QD1], inputs, neg_eta0, neg_eta1, rate)?;
-    let neg_etas = [neg_eta0, neg_eta1];
-    match order {
-        3 => G::row_derivative::<4>(primaries, inputs, neg_etas),
-        4 => G::row_derivative::<5>(primaries, inputs, neg_etas),
-        5 => G::row_derivative::<6>(primaries, inputs, neg_etas),
-        6 => G::row_derivative::<7>(primaries, inputs, neg_etas),
-        _ => Err(format!("a rigid row has no likelihood derivative list of order {order}")),
-    }
+    Ok(derivative)
 }
 
 impl SurvivalMarginalSlopeFamily {

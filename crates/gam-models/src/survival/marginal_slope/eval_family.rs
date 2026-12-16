@@ -999,7 +999,7 @@ impl SurvivalMarginalSlopeFamily {
                 self.clone(),
                 block_states.to_vec(),
             );
-            kernel.primary_third_information_all_axes(&row_weights, |row| {
+            kernel.primary_third_information_all_axes_from(&row_weights, |row| {
                 let shift = Self::rigid_baseline_primary_first(geometry, row, axis)?;
                 Ok(RowDirections {
                     pair: Some((shift, kernel.jacobian_action(row, d_beta))),
@@ -1037,7 +1037,7 @@ impl SurvivalMarginalSlopeFamily {
                 self.clone(),
                 block_states.to_vec(),
             );
-            kernel.primary_third_information_all_axes(&row_weights, |row| {
+            kernel.primary_third_information_all_axes_from(&row_weights, |row| {
                 Self::rigid_baseline_pair_shifts(geometry, row, axis, other_axis)
             })
         })
