@@ -14,14 +14,17 @@
 
 use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
 use gam_geometry::response_geometry::{ResponseManifold, exp_map, fit_response_curvature, log_map};
-use gam_models::fit_orchestration::{FitConfig, FitRequest, WorkflowError, materialize};
+use gam_models::fit_orchestration::{
+    FitConfig, FitRequest, WorkflowError, drop_zero_weight_rows, materialize,
+};
 use gam_models::inference::model::FittedModel;
-use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
 use gam_models::response_geometry::{
     SharedTangentPenalty, SharedTangentRemlRequest, fit_shared_tangent_reml,
 };
 use gam_solve::estimate::EstimationError;
-use ndarray::{Array1, Array2, ArrayView3};
+use gam_terms::smooth::TermCollectionDesign;
+use ndarray::{Array1, Array2, Array3, Axis};
 use serde::{Deserialize, Serialize};
 
 /// Schema tag of the saved response-geometry container.
@@ -236,7 +239,7 @@ pub fn fit_shared_tangent_formula(
     formula: &str,
     tangent: &Array2<f64>,
     fit_config: &FitConfig,
-    fisher_rao_w: Option<ArrayView3<'_, f64>>,
+    fisher_rao_w: Option<Array3<f64>>,
 ) -> Result<SharedTangentFormulaFit, ResponseGeometryError> {
     let config = gaussian_identity(fit_config);
     let materialized = materialize(formula, dataset, &config).map_err(|err| err.to_string())?;
@@ -260,11 +263,22 @@ pub fn fit_shared_tangent_formula(
             "response geometry shared REML does not support offsets".to_string(),
         ));
     }
-    // The engine consumes the design through bounded row chunks and streams the exact
-    // joint sufficient statistics, so neither the stacked `(N·D) × (K·D)` system nor the
-    // `Sᵇ ⊗ I_D` penalties are materialized here.
     let design = gam_terms::smooth::build_term_collection_design(standard.data.view(), &standard.spec)
         .map_err(|err| format!("failed to build formula design matrix: {err}"))?;
+    fit_shared_tangent_design(design, tangent.clone(), (*standard.weights).clone(), fisher_rao_w)
+}
+
+/// The joint tangent REML on a realized design.
+///
+/// The engine consumes the design through bounded row chunks and streams the exact joint
+/// sufficient statistics, so neither the stacked `(N·D) × (K·D)` system nor the
+/// `Sᵇ ⊗ I_D` penalties are materialized here.
+fn fit_shared_tangent_design(
+    design: TermCollectionDesign,
+    tangent: Array2<f64>,
+    weights: Array1<f64>,
+    fisher_rao_w: Option<Array3<f64>>,
+) -> Result<SharedTangentFormulaFit, ResponseGeometryError> {
     if design.affine_offset.iter().any(|value| *value != 0.0) {
         return Err(ResponseGeometryError::Invalid(
             "shared-tangent Gaussian REML fitting does not support non-zero smooth anchors: the \
@@ -278,13 +292,8 @@ pub fn fit_shared_tangent_formula(
         .iter()
         .map(|penalty| SharedTangentPenalty::new(penalty.col_range.start, penalty.local.clone()))
         .collect();
-    let request = SharedTangentRemlRequest::new(
-        design.design,
-        tangent.clone(),
-        (*standard.weights).clone(),
-        fisher_rao_w.map(|metric| metric.to_owned()),
-        penalties,
-    );
+    let request =
+        SharedTangentRemlRequest::new(design.design, tangent, weights, fisher_rao_w, penalties);
     let fit = fit_shared_tangent_reml(request).map_err(ResponseGeometryError::Engine)?;
     let finite = fit.reml_score.is_finite()
         && fit.coefficients.iter().all(|value| value.is_finite())
@@ -467,17 +476,28 @@ pub fn fit_response_geometry(
         })
         .transpose()?;
     let augmented = with_column(dataset, TEMPLATE_RESPONSE_COLUMN, &tangent.column(0).to_owned())?;
-    let template_formula = format!("{TEMPLATE_RESPONSE_COLUMN} ~ {}", formula_rhs(formula)?);
-    let template = FittedModel::from_payload(
-        fit_formula_to_payload(template_formula.clone(), &augmented, &gaussian_identity(fit_config))
-            .map_err(ResponseGeometryError::Fit)?,
-    );
-    let joint = fit_shared_tangent_formula(
+    // A zero-weight row is a deleted row, for the template and for the joint fit.
+    let augmented = drop_zero_weight_rows(&augmented, fit_config).map_err(ResponseGeometryError::Fit)?;
+    let rows: Vec<usize> = match &weights {
+        Some(weights) => (0..weights.len()).filter(|&row| weights[row] != 0.0).collect(),
+        None => (0..tangent.nrows()).collect(),
+    };
+    let row_weights = weights.map_or_else(|| Array1::ones(rows.len()), |w| w.select(Axis(0), &rows));
+    // The joint coefficients act on the template's design, so they are fitted on the design
+    // the template realized. Its bases are the provisioned ones: a resolution grown for the
+    // first tangent coordinate would be the wrong one for the others.
+    let (design, payload) = fit_provisioned_standard_formula(
+        format!("{TEMPLATE_RESPONSE_COLUMN} ~ {}", formula_rhs(formula)?),
         &augmented,
-        &template_formula,
-        &tangent,
-        fit_config,
-        fisher.as_ref().map(|metric| metric.view()),
+        &gaussian_identity(fit_config),
+    )
+    .map_err(ResponseGeometryError::Fit)?;
+    let template = FittedModel::from_payload(payload);
+    let joint = fit_shared_tangent_design(
+        design,
+        tangent.select(Axis(0), &rows),
+        row_weights,
+        fisher.map(|metric| metric.select(Axis(0), &rows)),
     )?;
     if joint.report.status != ok_status() {
         return Err(ResponseGeometryError::Invalid(format!(
