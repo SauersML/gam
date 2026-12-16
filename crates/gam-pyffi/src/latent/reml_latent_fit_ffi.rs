@@ -99,15 +99,8 @@ fn posterior_credible_interval(
     Ok(intervals.into_pyarray(py).unbind())
 }
 
-/// #944 curvature-as-an-estimand report for every `curv(...)` constant-curvature
-/// smooth in a fitted model: κ̂, its profile-likelihood CI, the interior κ = 0
-/// likelihood-ratio flatness test, and the sign-of-CI geometry verdict.
-///
-/// Unlike `summary_json` (κ̂ only — a pure read), the CI and flatness test
-/// re-profile the criterion `V_p(κ)` and so need the model's training data
-/// (`headers`/`rows` for its training formula). The fitted κ̂ comes from the
-/// model's saved (frozen) `resolved_termspec`; the data only supply the
-/// responses/weights/offset the per-κ profile refits need.
+/// The estimate, interval and flatness test of the curvature of every `curv(...)` smooth (#944),
+/// as JSON. `rows` are the training data, for the refits along the profile.
 #[pyfunction]
 fn curvature_inference_json(
     py: Python<'_>,
@@ -116,24 +109,15 @@ fn curvature_inference_json(
     level: Option<f64>,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.dataset.clone();
+    let training = rows.training_rows(py, &model)?;
     detach_py_result(py, "curvature_inference_json", move || {
-        curvature_inference_dataset_json_impl(&model, dataset, level.unwrap_or(0.95))
+        curvature_inference_dataset_json_impl(&model, &training, level.unwrap_or(0.95))
     })
 }
 
-/// #1063 per-term LR significance report for every penalized smooth term:
-/// `statistic_lr`, `ref_df`, `bartlett_factor`, `statistic_corrected`,
-/// `p_value_uncorrected`, `p_value_corrected`, `correction_provenance`
-/// (`"lawley_lr_fixed_lambda"` | `"none"`), and exactly one of `p_value`,
-/// `p_value_upper_bound` or `unavailable_reason` (with `unavailable_message`).
-/// Every row carries every key.
-///
-/// Unlike `summary_json` (Wood rank-truncated **Wald** χ²), this computes a
-/// genuine **likelihood-ratio** statistic by a constrained refit dropping each
-/// smooth term, then magic-Bartlett-corrects it with the exact Lawley factor.
-/// Needs the model's training data (`headers`/`rows`) for the per-term null
-/// refits, exactly as `curvature_inference_json` does.
+/// The likelihood-ratio test of every penalized smooth (#1063), as JSON. A tested term has every
+/// key, and exactly one of `p_value`, `p_value_upper_bound` and `unavailable_reason`. `rows` are
+/// the training data, for the null fits.
 #[pyfunction]
 fn smooth_term_lr_inference_json(
     py: Python<'_>,
@@ -141,9 +125,9 @@ fn smooth_term_lr_inference_json(
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.dataset.clone();
+    let training = rows.training_rows(py, &model)?;
     detach_py_result(py, "smooth_term_lr_inference_json", move || {
-        smooth_term_lr_inference_dataset_json_impl(&model, dataset)
+        smooth_term_lr_inference_dataset_json_impl(&model, &training)
     })
 }
 
@@ -163,332 +147,48 @@ fn basis_adequacy_json(
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
-    let dataset = rows.dataset.clone();
+    let training = rows.training_rows(py, &model)?;
     detach_py_result(py, "basis_adequacy_json", move || {
-        basis_adequacy_dataset_json_impl(&model, dataset)
+        basis_adequacy_dataset_json_impl(&model, &training)
     })
 }
 
-/// #1055 Riesz-representer debiased / Neyman-orthogonal estimate of a smooth
-/// functional of a fitted standard GAM model. Requires training `data` to
-/// compute per-row score contributions; eligible for Gaussian-identity and any
-/// model whose saved fit carries a dense penalized Hessian and weighted Gram.
-///
-/// `target_spec_json` is a JSON object with:
-/// * `"target"` — one of `"point"`, `"contrast"`, `"average_derivative"`,
-///   `"average_value"`, `"linear"`.
-/// * For `"point"` / `"linear"`: `"x0"` — the query row dict (same column
-///   names as training data); the design row at `x0` is evaluated from the
-///   saved model's design map.
-/// * For `"contrast"`: `"x0"` and `"x1"` — two query row dicts; the
-///   functional is `m(x0) − m(x1)`.
-/// * For `"average_value"`: uses the value design matrix at the training data
-///   rows (already materialized from `headers`/`rows`).
-/// * For `"average_derivative"`: uses the basis-DERIVATIVE design `∂φ_j/∂x` at
-///   the training rows (built analytically by differentiating each smooth term's
-///   basis in closed form and replaying the same frozen identifiability chart),
-///   differentiating with respect to the model's single smooth covariate, or the
-///   column named by an optional `"deriv_var"` key when the model has smooths
-///   over more than one covariate.
-/// * Both averaged targets accept an optional `"weights"` key: a list of
-///   per-row weights.
-///
-/// Returns `{"target", "theta_plugin", "theta_debiased", "se",
-/// "penalty_bias", "ci_lower", "ci_upper", "ci_level"}`.
-#[pyfunction]
-fn model_debiased_functional_json(
+/// [`gam::inference::debiased_functional::debiased_functional`] with the training data `rows`.
+/// `queries` holds the row of a point or the two rows of a contrast.
+#[pyfunction(signature = (model, rows, target, queries = None, weights = None, deriv_var = None))]
+fn model_debiased_functional(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
     rows: PyRef<'_, PyEncodedTable>,
-    target_spec_json: String,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    let dataset = rows.dataset.clone();
-    detach_py_result(py, "model_debiased_functional_json", move || {
-        model_debiased_functional_dataset_json_impl(&model, dataset, &target_spec_json)
-    })
-}
-
-/// Build the design row `X(x0)` for a single `point`/`contrast` query under the
-/// model's FULL training-schema column layout — the same order as the training
-/// design `standard.data` that the saved [`TermCollectionSpec`] indexes into.
-///
-/// The saved spec resolves each term's feature column by its TRAINING-schema
-/// offset (a smooth over the 2nd training column reads data column 1), so the
-/// query design must be laid out against that full schema, NOT just the keys of
-/// `x0`. Encoding only the `x0` keys put the predictor at position 0 of a
-/// 1-column frame, so a model trained from a `[y, x]` frame asked for column 1
-/// of 1 column and aborted with "feature column out of bounds" whenever the
-/// response column preceded the predictor (#1621) — a silent, column-order
-/// dependent failure of `point`/`contrast` for the natural `{y, x}` dataframe.
-///
-/// `training_headers` is the exact column order the training rows were ingested
-/// in (which `standard.data` inherits verbatim). Columns named in `x0` take
-/// their query value; every other column — the response and any unreferenced
-/// bookkeeping column — is filled with a neutral placeholder that never enters
-/// the mean design (the design reads only predictor / `by=` columns; the family
-/// is already validated Gaussian/identity, so a continuous-response placeholder
-/// always encodes). Every required prediction column must be supplied in `x0`,
-/// mirroring `predict`'s input contract, so the plug-in equals `predict(x0)`.
-struct DebiasedQueryDesign {
-    design_row: ndarray::Array1<f64>,
-    affine_offset: f64,
-}
-
-fn debiased_query_design_full_schema(
-    model: &FittedModel,
-    training_headers: &[String],
-    x0: &serde_json::Map<String, serde_json::Value>,
-    spec: &TermCollectionSpec,
-    label: &str,
-) -> Result<DebiasedQueryDesign, String> {
-    // A partial `x0` cannot define m(x0); it would silently evaluate the
-    // unspecified smooths at a placeholder. Reject it up front with a clear
-    // message instead of the old out-of-bounds abort.
-    let required = model.prediction_required_columns()?;
-    let mut missing: Vec<String> = required
-        .iter()
-        .filter(|name| !x0.contains_key(name.as_str()))
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        missing.sort();
-        return Err(format!(
-            "debiased_functional: {label} must specify a value for every model predictor \
-             column; missing {missing:?}"
-        ));
-    }
-    let field_for = |value: &serde_json::Value| -> String {
-        value
-            .as_f64()
-            .map(|v| format!("{v}"))
-            .or_else(|| value.as_str().map(|s| s.to_string()))
-            .unwrap_or_default()
-    };
-    // One row in the FULL training-header order; "0" placeholder for any column
-    // `x0` does not name (response + any extra column). The placeholder never
-    // reaches the mean design.
-    let row: Vec<String> = training_headers
-        .iter()
-        .map(|h| x0.get(h).map(field_for).unwrap_or_else(|| "0".to_string()))
-        .collect();
-    let headers_vec = training_headers.to_vec();
-    // Encode against the SAVED schema (correct categorical level codes) WITHOUT
-    // the predict-time column projection, so the encoded width and order match
-    // `standard.data` exactly — the invariant `build_term_collection_design`
-    // relies on.
-    let records = string_records_from_rows(&headers_vec, std::slice::from_ref(&row))?;
-    let schema = model.require_data_schema()?;
-    // Lenient (unseen-OK) encoding for every column that did NOT receive a real
-    // query value — i.e. every column not in `required`, which is exactly the
-    // set carrying the neutral "0" placeholder (the response + any unreferenced
-    // bookkeeping column). Without this, a training frame that carried an
-    // unrelated CATEGORICAL bookkeeping column (e.g. a `group`/`color`/`id`
-    // label fit under `y ~ s(x)`) would strict-encode that column's "0"
-    // placeholder against the saved levels and abort with `unseen level '0'`,
-    // re-introducing the very #840 foot-gun `predict` avoids by projecting the
-    // frame to the model's columns (`project_frame_to_model_columns`). The
-    // placeholder never reaches the mean design, so encoding it as an unknown
-    // level is harmless and order-preserving. Random-effect group columns stay
-    // lenient too (they may be required yet still want the held-out-group
-    // policy), matching the predict-time encode.
-    let mut lenient: std::collections::HashSet<String> = training_headers
-        .iter()
-        .filter(|h| !required.contains(h.as_str()))
-        .cloned()
-        .collect();
-    lenient.extend(model.random_effect_group_columns());
-    let policy = UnseenCategoryPolicy::encode_unknown_for_columns(lenient);
-    let q_dataset = encode_recordswith_schema(headers_vec, records, schema, policy)?;
-    let q_design = build_term_collection_design(q_dataset.values.view(), spec)
-        .map_err(|e| format!("debiased_functional: {label} design failed: {e}"))?;
-    let qx = q_design
-        .design
-        .try_to_dense_arc(&format!("debiased_functional {label}"))
-        .map_err(|e| format!("debiased_functional: {label} densification failed: {e}"))?;
-    if qx.nrows() != 1 {
-        return Err(format!(
-            "debiased_functional: {label} query produced {} design rows, expected 1",
-            qx.nrows()
-        ));
-    }
-    let affine_offset = *q_design.affine_offset.first().ok_or_else(|| {
-        format!("debiased_functional: {label} query produced no affine offset row")
-    })?;
-    if !affine_offset.is_finite() {
-        return Err(format!(
-            "debiased_functional: {label} query produced a non-finite affine offset"
-        ));
-    }
-    Ok(DebiasedQueryDesign {
-        design_row: qx.row(0).to_owned(),
-        affine_offset,
-    })
-}
-
-/// The optional per-row importance weights of an average functional. An
-/// absent `"weights"` means unweighted. A present value must be an
-/// array of numbers: a malformed entry is refused rather than replaced, which
-/// would report a different estimand than the one asked for (#4277).
-fn debiased_functional_weights(
-    spec_val: &serde_json::Value,
-) -> Result<Option<ndarray::Array1<f64>>, String> {
-    let entries = match spec_val.get("weights") {
-        None => return Ok(None),
-        Some(value) => value.as_array().ok_or_else(|| {
-            format!("debiased_functional: \"weights\" must be an array of numbers, got {value}")
-        })?,
-    };
-    entries
-        .iter()
-        .enumerate()
-        .map(|(row, value)| {
-            value.as_f64().ok_or_else(|| {
-                format!("debiased_functional: weights[{row}] must be a number, got {value}")
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|weights| Some(ndarray::Array1::from(weights)))
-}
-
-/// The training-frame column an `average_derivative` differentiates, when the
-/// caller named one. Resolving a column NAME against a frame is this layer's
-/// job; `None` leaves the choice to the model's own smooth terms, which
-/// `gam::inference::debiased_functional` resolves (#4550).
-fn debiased_functional_derivative_column(
-    dataset: &EncodedDataset,
-    spec_val: &serde_json::Value,
-) -> Result<Option<usize>, String> {
-    let Some(value) = spec_val.get("deriv_var") else {
-        return Ok(None);
-    };
-    let name = value.as_str().ok_or_else(|| {
-        format!(
-            "debiased_functional: average_derivative \"deriv_var\" must be a column \
-             name string, got {value}"
-        )
-    })?;
-    dataset
-        .column_map()
-        .get(name)
-        .copied()
-        .map(Some)
-        .ok_or_else(|| {
-            format!(
-                "debiased_functional: average_derivative \"deriv_var\" '{name}' \
-                 is not a column of the training data"
-            )
-        })
-}
-
-fn model_debiased_functional_dataset_json_impl(
-    model: &FittedModel,
-    dataset: EncodedDataset,
-    target_spec_json: &str,
-) -> Result<String, String> {
+    target: String,
+    queries: Option<PyRef<'_, PyEncodedTable>>,
+    weights: Option<PyReadonlyArray1<'_, f64>>,
+    deriv_var: Option<String>,
+) -> PyResult<Py<PyDict>> {
     use gam::inference::debiased_functional::{DebiasedFunctionalTarget, debiased_functional};
-
-    // #4550: everything below the request is `gam::inference::debiased_functional`.
-    // What is left here is the two things that ARE a binding concern: reading the
-    // caller's JSON, and encoding a query frame into a design row under the
-    // Python frame conventions this crate owns.
-    let spec_val: serde_json::Value = serde_json::from_str(target_spec_json)
-        .map_err(|e| format!("debiased_functional: invalid target_spec_json: {e}"))?;
-    let target_name = spec_val
-        .get("target")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            "debiased_functional: target_spec_json must contain \"target\"".to_string()
-        })?;
-
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| {
-            "debiased_functional: model is missing resolved_termspec; refit to enable".to_string()
-        })?
-        .clone();
-    // The training-frame column order, before the dataset is handed on. The
-    // saved spec resolves every term's feature column by its offset in THIS
-    // layout, so a query design must be built against the same full layout and
-    // not against the columns `x0` happens to name (#1621).
-    let training_headers = dataset.headers.clone();
-    let fit_config = postfit_standard_materialization_config(model)?;
-
-    let query_row = |key: &str| -> Result<DebiasedQueryDesign, String> {
-        let row_obj = spec_val
-            .get(key)
-            .ok_or_else(|| {
-                format!("debiased_functional: target \"{target_name}\" requires \"{key}\" in spec")
-            })?
-            .as_object()
-            .ok_or_else(|| format!("debiased_functional: \"{key}\" must be an object"))?;
-        debiased_query_design_full_schema(model, &training_headers, row_obj, &spec, key)
-    };
-
-    // The query designs outlive the target, which borrows their rows.
-    let (single, pair) = match target_name {
-        "point" | "linear" => (Some(query_row("x0")?), None),
-        "contrast" => (None, Some((query_row("x0")?, query_row("x1")?))),
-        "average_value" | "average_derivative" => (None, None),
-        other => {
-            return Err(format!(
-                "debiased_functional: unknown target {other:?}; expected one of \
-                 \"point\", \"contrast\", \"average_derivative\", \"average_value\", \"linear\""
-            ));
-        }
-    };
-
-    let target = match target_name {
-        "point" => {
-            let query = single.as_ref().expect("point carries one query row");
-            DebiasedFunctionalTarget::Point {
-                design_row: query.design_row.view(),
-                affine_offset: query.affine_offset,
-            }
-        }
-        "linear" => {
-            let query = single.as_ref().expect("linear carries one query row");
-            DebiasedFunctionalTarget::Linear {
-                design_row: query.design_row.view(),
-                affine_offset: query.affine_offset,
-            }
-        }
-        "contrast" => {
-            let (row_a, row_b) = pair.as_ref().expect("contrast carries two query rows");
-            DebiasedFunctionalTarget::Contrast {
-                design_row_a: row_a.design_row.view(),
-                affine_offset_a: row_a.affine_offset,
-                design_row_b: row_b.design_row.view(),
-                affine_offset_b: row_b.affine_offset,
-            }
-        }
-        "average_value" => DebiasedFunctionalTarget::AverageValue {
-            weights: debiased_functional_weights(&spec_val)?,
-        },
-        // An explicit `deriv_var` is a COLUMN NAME, and resolving a name against
-        // a frame is this layer's job. Absent, the library resolves the column
-        // from the model's own smooth terms.
-        _ => DebiasedFunctionalTarget::AverageDerivative {
-            weights: debiased_functional_weights(&spec_val)?,
-            derivative_column: debiased_functional_derivative_column(&dataset, &spec_val)?,
-        },
-    };
-
-    let report = debiased_functional(model, &fit_config, &dataset, &target)?;
-    let out = serde_json::json!({
-        "target": report.target,
-        "theta_plugin": report.theta_plugin,
-        "theta_debiased": report.theta_debiased,
-        "se": report.se,
-        "penalty_bias": report.penalty_bias,
-        "ci_lower": report.ci_lower,
-        "ci_upper": report.ci_upper,
-        "ci_level": report.ci_level,
-    });
-    serde_json::to_string(&out)
-        .map_err(|e| format!("debiased_functional: serialization failed: {e}"))
+    let model = Arc::clone(&model.model);
+    let training = rows.training_rows(py, &model)?;
+    let queries = queries.map(|queries| queries.for_model(py, &model)).transpose()?;
+    let weights = weights.map(|weights| weights.as_array().to_owned());
+    let report = detach_py_result(py, "model_debiased_functional", move || {
+        let target = DebiasedFunctionalTarget::new(
+            &target,
+            queries.as_ref(),
+            weights.as_ref().map(|weights| weights.view()),
+            deriv_var.as_deref(),
+        )?;
+        debiased_functional(&model, &training, &target)
+    })?;
+    let out = PyDict::new(py);
+    out.set_item("target", report.target)?;
+    out.set_item("theta_plugin", report.theta_plugin)?;
+    out.set_item("theta_debiased", report.theta_debiased)?;
+    out.set_item("se", report.se)?;
+    out.set_item("penalty_bias", report.penalty_bias)?;
+    out.set_item("ci_lower", report.ci_lower)?;
+    out.set_item("ci_upper", report.ci_upper)?;
+    out.set_item("ci_level", report.ci_level)?;
+    Ok(out.unbind())
 }
 
 /// The summary as a Python dict. The saved payload's row-major
@@ -772,8 +472,13 @@ fn difference_smooth_rows(
     seed: Option<u64>,
     marginalise_random: bool,
     group_means: bool,
-    template: Option<BTreeMap<String, String>>,
+    template: Option<PyRef<'_, PyEncodedTable>>,
 ) -> PyResult<PyObject> {
+    let model = Arc::clone(&model.model);
+    let template = match template {
+        Some(rows) => rows.first_row(&model).map_err(frame_error_to_pyerr)?,
+        None => BTreeMap::new(),
+    };
     let request = gam::inference::difference_smooth::DifferenceSmoothRequest {
         view,
         group,
@@ -787,7 +492,6 @@ fn difference_smooth_rows(
         group_means,
         template,
     };
-    let model = Arc::clone(&model.model);
     let rows = detach_py_result(py, "difference_smooth_rows", move || {
         difference_smooth_impl(&model, request)
     })?;

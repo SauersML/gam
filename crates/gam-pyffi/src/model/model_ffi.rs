@@ -593,6 +593,31 @@ impl PyEncodedTable {
         py.detach_on_pool(|| project_to_model_schema(model, &self.dataset))
             .map_err(frame_error_to_pyerr)
     }
+
+    /// These rows as training data: with the response and the prior weights too.
+    fn training_rows(&self, py: Python<'_>, model: &FittedModel) -> PyResult<EncodedDataset> {
+        py.detach_on_pool(|| {
+            let columns = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
+            project_columns_to_model_schema(model, &self.dataset, &columns)
+        })
+        .map_err(frame_error_to_pyerr)
+    }
+
+    /// The first row as the model codes it, by column. It may lack columns of the model.
+    fn first_row(&self, model: &FittedModel) -> Result<BTreeMap<String, f64>, ModelFrameError> {
+        let table = &self.dataset;
+        let mut columns = model.prediction_required_columns().map_err(ModelFrameError::Other)?;
+        columns.retain(|name| table.headers.contains(name));
+        let first = EncodedDataset {
+            headers: table.headers.clone(),
+            values: table.values.slice(s![..table.values.nrows().min(1), ..]).to_owned(),
+            schema: table.schema.clone(),
+            column_kinds: table.column_kinds.clone(),
+        };
+        let row = project_columns_to_model_schema(model, &first, &columns)?;
+        // A table without rows leaves the vector empty, and so the map.
+        Ok(row.headers.into_iter().zip(row.values.iter().copied()).collect())
+    }
 }
 
 fn schema_check_encoded(
@@ -1040,7 +1065,7 @@ fn latent_conditional_residual_table<'py>(
             let columns = model
                 .latent_conditional_residual_columns()
                 .map_err(ModelFrameError::Other)?;
-            let dataset = gam_predict::model_frame::project_columns_to_model_schema(
+            let dataset = project_columns_to_model_schema(
                 &model, source, &columns,
             )?;
             model

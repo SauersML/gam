@@ -258,9 +258,14 @@ fn difference_smooth_impl(
                 .map_err(|error| error.to_string())?,
         },
         request,
-        |headers, rows| {
-            let dataset = dataset_with_model_schema(&model, headers, rows)?;
-            gam_predict::partial_effect::standard_mean_design(&model, dataset)
+        |values| {
+            let rows = EncodedDataset {
+                headers: schema.columns.iter().map(|column| column.name.clone()).collect(),
+                values,
+                schema: schema.clone(),
+                column_kinds: schema.columns.iter().map(|column| column.kind).collect(),
+            };
+            gam_predict::partial_effect::standard_mean_design(model, rows)
         },
     )?;
     serde_json::to_value(rows)
@@ -447,15 +452,11 @@ fn curvature_verdict_label(v: gam::geometry::CurvatureVerdict) -> &'static str {
     }
 }
 
-/// #944: re-profile `V_p(κ)` for every `curv(...)` smooth and emit κ̂ + profile
-/// CI + κ = 0 flatness test. The κ̂ lives in the saved (fitted) spec; the data
-/// supply the responses/weights/offset the per-κ profile refits read. We
-/// materialize a Standard fit request from the model's training formula + data,
-/// then swap in the model's fitted spec and family so the profile oracle refits
-/// at the EXACT estimand the model was fitted under — only κ moves.
+/// For every `curv(...)` smooth the estimate of its curvature, the interval from the profile
+/// `V_p(κ)` and the test of κ = 0 (#944). Only κ moves: the terms and the family are the fit's.
 fn curvature_inference_dataset_json_impl(
     model: &FittedModel,
-    dataset: EncodedDataset,
+    training: &EncodedDataset,
     level: f64,
 ) -> Result<String, String> {
     use gam::terms::smooth::SmoothBasisSpec;
@@ -464,50 +465,21 @@ fn curvature_inference_dataset_json_impl(
             "curvature_inference: confidence level must be in (0, 1), got {level}"
         ));
     }
-    let formula = model.payload().formula.clone();
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| {
-            "curvature_inference requires the saved resolved_termspec (carries κ̂); refit"
-                .to_string()
-        })?
-        .clone();
-    // Fast bail: no constant-curvature term ⇒ empty report (no refit, no data
-    // materialization needed).
-    let has_curv = spec
-        .smooth_terms
-        .iter()
-        .any(|t| matches!(t.basis, SmoothBasisSpec::ConstantCurvature { .. }));
-    if !has_curv {
-        let payload = CurvatureInferencePayload {
+    let has_curvature = model.resolved_termspec.as_ref().is_some_and(|spec| {
+        spec.smooth_terms
+            .iter()
+            .any(|term| matches!(term.basis, SmoothBasisSpec::ConstantCurvature { .. }))
+    });
+    if !has_curvature {
+        return serde_json::to_string(&CurvatureInferencePayload {
             level,
             curvature_terms: Vec::new(),
-        };
-        return serde_json::to_string(&payload)
-            .map_err(|err| format!("failed to serialize curvature inference: {err}"));
+        })
+        .map_err(|err| format!("failed to serialize curvature inference: {err}"));
     }
-
-    // Materialize responses/weights/offset/options from the training data under
-    // the model's own family. We replace the materialized (default-κ) spec with
-    // the FITTED spec so the V_p oracle profiles around κ̂ — only κ moves.
-    let fit_config = postfit_standard_materialization_config(&model)?;
-    let materialized = materialize(&formula, &dataset, &fit_config)?;
-    let standard = match materialized.request {
-        FitRequest::Standard(request) => request,
-        _ => {
-            return Err(
-                "curvature_inference: only standard (non marginal-slope / non survival) \
-                 models carry a profileable κ; this model uses a specialized fit request"
-                    .to_string(),
-            );
-        }
-    };
-
-    let family = model.likelihood();
+    let standard = standard_training_request(model, training, "curvature_inference")?;
     let mut terms_out = Vec::<CurvatureInferenceRow>::new();
-    for (term_idx, term) in spec.smooth_terms.iter().enumerate() {
+    for (term_idx, term) in standard.spec.smooth_terms.iter().enumerate() {
         if !matches!(term.basis, SmoothBasisSpec::ConstantCurvature { .. }) {
             continue;
         }
@@ -516,9 +488,9 @@ fn curvature_inference_dataset_json_impl(
             standard.y.view(),
             standard.weights.view(),
             standard.offset.view(),
-            &spec,
+            &standard.spec,
             term_idx,
-            family.clone(),
+            standard.family.clone(),
             level,
         )
         .map_err(|e| format!("curvature_inference for term {term_idx}: {e}"))?;
@@ -548,62 +520,28 @@ fn curvature_inference_dataset_json_impl(
         .map_err(|err| format!("failed to serialize curvature inference: {err}"))
 }
 
-/// #1063: per-term likelihood-ratio significance for every penalized smooth term
-/// in a fitted model, Bartlett-corrected by default. The summary table reports
-/// Wood's rank-truncated **Wald** statistic, which the Lawley LR factor would
-/// correct wrongly under penalization; this entry computes a genuine LR
-/// statistic by a constrained fit (the smooth's block fixed at zero, every
-/// other smoothing parameter held at the full fit's `λ̂`) and corrects *that*.
-///
-/// Like `curvature_inference_json`, the honest LR needs the model's training
-/// data: we materialize a Standard fit request from the model's training formula
-/// + data, swap in the model's fitted (frozen) spec and family, then run the
-/// core LR + Bartlett driver. The fitted spec carries the exact estimand the
-/// model was fitted under.
+/// The likelihood-ratio test of every penalized smooth, Bartlett-corrected (#1063). The null fit
+/// holds the smooth's block at zero and every other smoothing parameter at the full fit's `λ̂`.
+/// The summary's Wald statistic is another one, which that correction would not fit.
 fn smooth_term_lr_inference_dataset_json_impl(
     model: &FittedModel,
-    dataset: EncodedDataset,
+    training: &EncodedDataset,
 ) -> Result<String, String> {
-    let formula = model.payload().formula.clone();
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| {
-            "smooth_term_lr_inference requires the saved resolved_termspec; refit".to_string()
-        })?
-        .clone();
-    // Fast bail: no smooth terms ⇒ empty report (no refit, no data needed).
-    if spec.smooth_terms.is_empty() {
-        let payload = SmoothTermLrPayload {
+    if model.resolved_termspec.as_ref().is_some_and(|spec| spec.smooth_terms.is_empty()) {
+        return serde_json::to_string(&SmoothTermLrPayload {
             smooth_terms: Vec::new(),
             unavailable: Vec::new(),
-        };
-        return serde_json::to_string(&payload)
-            .map_err(|err| format!("failed to serialize smooth-term LR inference: {err}"));
+        })
+        .map_err(|err| format!("failed to serialize smooth-term LR inference: {err}"));
     }
-
-    let fit_config = postfit_standard_materialization_config(&model)?;
-    let materialized = materialize(&formula, &dataset, &fit_config)?;
-    let standard = match materialized.request {
-        FitRequest::Standard(request) => request,
-        _ => {
-            return Err(
-                "smooth_term_lr_inference: only standard (non marginal-slope / non survival) \
-                 models carry a per-term central-χ² LR; this model uses a specialized fit request"
-                    .to_string(),
-            );
-        }
-    };
-
-    let family = model.likelihood();
+    let standard = standard_training_request(model, training, "smooth_term_lr_inference")?;
     let reports = gam::families::fit_orchestration::drivers::smooth_term_lr_inference_forspec(
         standard.data.view(),
         standard.y.view(),
         standard.weights.view(),
         standard.offset.view(),
-        &spec,
-        family,
+        &standard.spec,
+        standard.family.clone(),
         &standard.options,
     )
     .map_err(|e| format!("smooth_term_lr_inference: {e}"))?;
@@ -658,7 +596,7 @@ fn smooth_term_lr_inference_dataset_json_impl(
         .collect::<Vec<_>>();
 
     let unavailable =
-        gam::families::fit_orchestration::drivers::smooth_term_lr_unavailable_forspec(&spec)
+        gam::families::fit_orchestration::drivers::smooth_term_lr_unavailable_forspec(&standard.spec)
             .into_iter()
             .map(|r| SmoothTermLrUnavailableRow {
                 name: r.name,
@@ -716,49 +654,30 @@ struct BasisAdequacyPayload {
 /// wants the check against rows other than the ones a summary happens to carry.
 fn basis_adequacy_dataset_json_impl(
     model: &FittedModel,
-    dataset: EncodedDataset,
+    training: &EncodedDataset,
 ) -> Result<String, String> {
-    let formula = model.payload().formula.clone();
-    let spec = model
-        .payload()
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| "basis_adequacy requires the saved resolved_termspec; refit".to_string())?
-        .clone();
-    if spec.smooth_terms.is_empty() {
+    if model.resolved_termspec.as_ref().is_some_and(|spec| spec.smooth_terms.is_empty()) {
         return serde_json::to_string(&BasisAdequacyPayload {
             level: gam::families::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL,
             basis_checks: Vec::new(),
         })
         .map_err(|err| format!("failed to serialize basis adequacy: {err}"));
     }
-
-    let fit_config = postfit_standard_materialization_config(&model)?;
-    let materialized = materialize(&formula, &dataset, &fit_config)?;
-    let standard = match materialized.request {
-        FitRequest::Standard(request) => request,
-        _ => {
-            return Err(
-                "basis_adequacy: only standard (non marginal-slope / non survival) models carry                  a per-smooth residual lack-of-fit report; this model uses a specialized fit                  request"
-                    .to_string(),
-            );
-        }
-    };
-    let family = model.likelihood();
+    let standard = standard_training_request(model, training, "basis_adequacy")?;
     // The refit below is a plain standard fit at the frozen spec — no link
     // wiggle and no latent-coordinate estimation — so its row law is the
     // canonical family's whenever the likelihood is.
     let canonical_family =
         gam::families::fit_orchestration::drivers::basis_adequacy_canonical_family(
-            &family, false, false,
+            &standard.family, false, false,
         );
     let fitted = gam::families::fit_orchestration::drivers::fit_term_collection_forspec(
         standard.data.view(),
         standard.y.view(),
         standard.weights.view(),
         standard.offset.view(),
-        &spec,
-        family,
+        &standard.spec,
+        standard.family.clone(),
         &standard.options,
     )
     .map_err(|err| format!("basis_adequacy refit at the frozen spec: {err}"))?;
@@ -766,7 +685,7 @@ fn basis_adequacy_dataset_json_impl(
     let rows = gam::families::fit_orchestration::drivers::basis_adequacy_report(
         standard.data.view(),
         &fitted.design,
-        &spec,
+        &standard.spec,
         &fitted.fit,
         &gam::families::fit_orchestration::drivers::BasisAdequacyResponse {
             y: standard.y.view(),
@@ -794,13 +713,6 @@ fn basis_adequacy_dataset_json_impl(
     };
     serde_json::to_string(&payload)
         .map_err(|err| format!("failed to serialize basis adequacy: {err}"))
-}
-
-fn postfit_standard_materialization_config(model: &FittedModel) -> Result<FitConfig, String> {
-    let mut fit_config = parse_fit_config(None)?;
-    fit_config.weight_column = model.weight_column.clone();
-    fit_config.offset_column = model.offset_column.clone();
-    Ok(fit_config)
 }
 
 fn report_html_impl(model: &FittedModel) -> Result<String, String> {
@@ -941,35 +853,6 @@ fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str) {
             "dispersion location-scale",
         ),
     }
-}
-
-fn dataset_with_model_schema(
-    model: &FittedModel,
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<EncodedDataset, String> {
-    // Headers-only validation up-front (mirrors the missing-column path in
-    // schema_check). We deliberately skip the schema_check call here because
-    // schema_check would otherwise do a full encode internally, doubling the
-    // O(N·p) FFI ingest cost. Any encoding errors below surface directly.
-    let expected_names = model.prediction_required_columns()?;
-    let present_names = headers.iter().cloned().collect::<BTreeSet<_>>();
-    let missing = expected_names
-        .difference(&present_names)
-        .map(|name| format!("missing required column '{name}'"))
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(missing.join(" "));
-    }
-    // Drop columns the model does not reference *before* encoding, so an
-    // unrelated ID/label column with a held-out categorical level is ignored
-    // rather than aborting predict against the training schema (#840).
-    let (headers, rows) = project_frame_to_model_columns(model, headers, rows)?;
-    let schema = model.require_data_schema()?;
-    let records = string_records_from_rows(&headers, &rows)?;
-    let policy =
-        UnseenCategoryPolicy::encode_unknown_for_columns(model.random_effect_group_columns());
-    encode_recordswith_schema(headers, records, schema, policy)
 }
 
 fn dataset_from_xy_arrays(
@@ -1198,94 +1081,6 @@ fn saved_model_class_traits(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> 
     out.set_item("point_column", model.predict_model_class().point_column())?;
     out.set_item("model_class", label)?;
     Ok(out.unbind())
-}
-
-/// Project a prediction frame onto the columns the model actually references,
-/// preserving the input column order.
-///
-/// A fitted GAM is a function of exactly the variables in its formula (+
-/// offset / weights / response). Columns the model never references must not
-/// participate in prediction: in particular they must *not* be strictly
-/// re-encoded against the training schema. Without this projection, an
-/// unrelated categorical column — e.g. a `color`/`group`/`id` label kept in
-/// the frame for downstream bookkeeping — is re-validated against the training
-/// levels, so a held-out CV fold carrying a brand-new level aborts predict
-/// with `unseen level '…' in categorical column '…'` (the classic
-/// leave-one-group-out foot-gun, #840). Dropping such columns here mirrors
-/// mgcv / glm / scikit-learn `Pipeline` semantics, where extra frame columns
-/// are simply ignored.
-///
-/// All downstream prediction machinery resolves columns *by name* (the term
-/// spec is remapped through `training_headers` → name → prediction `col_map`,
-/// and offset/clip resolution look columns up by name with a graceful skip),
-/// so narrowing the encoded dataset to a subset of named columns is safe.
-fn project_frame_to_model_columns(
-    model: &FittedModel,
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
-    let consumable = prediction_consumable_columns(model)?;
-    let keep: Vec<usize> = headers
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| consumable.contains(name.as_str()))
-        .map(|(idx, _)| idx)
-        .collect();
-    // Keep the frame verbatim when there is nothing to drop (the common case
-    // where the caller passes exactly the model's columns), or when a row's
-    // width disagrees with the header count — in the latter case we defer to
-    // the canonical width validation in `string_records_from_rows` instead of
-    // risking an out-of-bounds projection here.
-    let width_consistent = rows.iter().all(|row| row.len() == headers.len());
-    // Never collapse the frame to zero columns: a covariate-free model
-    // (`y ~ 1`) consumes none of the held-out frame's columns, but the frame
-    // still carries the one thing prediction needs — its row count. Dropping
-    // every column hands `string_records_from_rows` an empty table and aborts
-    // with "table must have at least one column" on a perfectly valid frame
-    // (#1316). Keeping the frame verbatim is safe because every downstream
-    // consumer resolves columns by name and an intercept-only model references
-    // none of them.
-    if keep.is_empty() || keep.len() == headers.len() || !width_consistent {
-        return Ok((headers.to_vec(), rows.to_vec()));
-    }
-    let filtered_headers = keep.iter().map(|&i| headers[i].clone()).collect::<Vec<_>>();
-    let filtered_rows = rows
-        .iter()
-        .map(|row| keep.iter().map(|&i| row[i].clone()).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    Ok((filtered_headers, filtered_rows))
-}
-
-fn string_records_from_rows(
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<Vec<StringRecord>, String> {
-    if headers.is_empty() {
-        return Err("table must have at least one column".to_string());
-    }
-    if headers.iter().any(|header| header.trim().is_empty()) {
-        return Err("table headers must be non-empty strings".to_string());
-    }
-    let mut unique_headers = BTreeSet::<String>::new();
-    for header in headers {
-        if !unique_headers.insert(header.clone()) {
-            return Err(format!("duplicate column name '{header}'"));
-        }
-    }
-    rows.iter()
-        .enumerate()
-        .map(|(index, row)| {
-            if row.len() != headers.len() {
-                return Err(format!(
-                    "row {} has width {} but expected {}",
-                    index + 1,
-                    row.len(),
-                    headers.len()
-                ));
-            }
-            Ok(StringRecord::from(row.as_slice()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -6,8 +6,6 @@
 //! `pub(crate)` so the glob is visible to sibling FFI modules but never
 //! escapes the crate.
 
-pub(crate) use csv::StringRecord;
-
 pub(crate) use gam::solver::estimate::{
     EstimationError,
 };
@@ -17,8 +15,7 @@ pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for
 pub(crate) use gam::sample::{NutsConfig, NutsResult};
 
 pub(crate) use gam::data::{
-    ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn, UnseenCategoryPolicy,
-    encode_recordswith_schema,
+    ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn,
 };
 
 pub(crate) use gam::inference::model::{
@@ -26,22 +23,20 @@ pub(crate) use gam::inference::model::{
 };
 
 pub(crate) use gam::inference::model_extension::ExtendGroupRequest;
+pub(crate) use gam::inference::training_request::standard_training_request;
 
 pub(crate) use gam_predict::posterior_bands;
 
 pub(crate) use gam_predict::FittedModelPredictExt;
 pub(crate) use gam_predict::model_frame::{
-    ModelFrameError, prediction_consumable_columns, project_to_model_schema,
+    ModelFrameError, prediction_consumable_columns, project_columns_to_model_schema,
+    project_to_model_schema,
 };
 pub(crate) use gam_predict::input::{
     build_predict_input_for_model, build_transformation_normal_observed_scores,
 };
 
 pub(crate) use gam::report::render_html;
-
-pub(crate) use gam::terms::smooth::TermCollectionSpec;
-// #1521: relocated DOWN into gam_terms::smooth (was families::...::drivers).
-pub(crate) use gam::terms::smooth::build_term_collection_design;
 
 pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors as build_analytic_penalty_registry_from_json;
 
@@ -52,7 +47,7 @@ pub(crate) use gam::terms::{
 pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitRequest, WorkflowError, materialize, materialize_structural,
+    FitConfig, FitRequest, WorkflowError, materialize_structural,
     resolve_offset_column, resolve_weight_column,
 };
 

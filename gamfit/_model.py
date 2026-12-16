@@ -936,28 +936,20 @@ class Model:
         *,
         x0: dict[str, Any] | None = None,
         x1: dict[str, Any] | None = None,
-        weights: list[float] | None = None,
+        weights: Sequence[float] | NDArray[np.float64] | None = None,
         deriv_var: str | None = None,
-    ) -> dict[str, float]:
-        """Riesz-representer debiased / Neyman-orthogonal estimate of a smooth
-        functional (#1055).
+    ) -> dict[str, Any]:
+        """A functional of the fitted mean ``m`` without the bias of the penalty (#1055).
 
-        Computes a second-order-accurate point estimate of a smooth functional
-        ``θ = g(m)`` using the Riesz-representer one-step bias correction —
-        the standard Neyman-orthogonal / doubly-robust estimator for penalized
-        regression functionals. The orthogonal correction is always applied
-        (it strictly improves coverage under regularization; no flag).
-
-        Currently restricted to Gaussian/identity-link models (exact per-row
-        score contributions). For other families supply raw arrays via the
-        low-level ``gamfit._rust.debiased_functional(...)`` call.
+        One step along the functional's Riesz representer removes the bias to
+        first order, which makes the estimate Neyman-orthogonal. For Gaussian
+        models with the identity link.
 
         Parameters
         ----------
         data : table-like
-            The **training** data used to fit this model, in any format
-            accepted by :meth:`predict`. Required to reconstruct the per-row
-            score contributions ``∂nll_i/∂β``.
+            The **training** data, for the scores of the rows. Columns are found
+            by name.
         target : str
             The named functional estimand:
 
@@ -969,10 +961,12 @@ class Model:
               Optional ``weights``.
             * ``"average_derivative"`` — ``mean_i w_i (∂m/∂x)(x_i)`` over
               training rows. Optional ``weights``.
+
+            ``m`` includes the model's offset, as :meth:`predict` does.
         x0, x1 : dict or None
-            Query-point column dicts for ``"point"`` and ``"contrast"``
-            targets.  Keys must match the model's predictor column names.
-        weights : list of float or None
+            The rows of ``"point"`` and ``"contrast"``: a value for every column
+            that :meth:`predict` needs.
+        weights : sequence of float or None
             Per-row importance weights for ``"average_value"`` /
             ``"average_derivative"`` (length == number of training rows).
         deriv_var : str or None
@@ -984,26 +978,26 @@ class Model:
         Returns
         -------
         dict
-            ``theta_plugin`` (plug-in estimate without debiasing),
+            ``target``, ``theta_plugin`` (plug-in estimate without debiasing),
             ``theta_debiased`` (Neyman-orthogonal one-step estimate),
             ``se`` (influence-function standard error),
             ``penalty_bias`` (estimated regularization bias removed),
-            ``ci_lower`` / ``ci_upper`` (95% normal-approximation CI).
+            ``ci_lower`` / ``ci_upper`` (normal approximation, at ``ci_level``).
         """
         rows, _ = self._table(data)
-        spec: dict[str, Any] = {"target": target}
-        if x0 is not None:
-            spec["x0"] = {k: v for k, v in x0.items()}
-        if x1 is not None:
-            spec["x1"] = {k: v for k, v in x1.items()}
-        if weights is not None:
-            spec["weights"] = list(weights)
-        if deriv_var is not None:
-            spec["deriv_var"] = deriv_var
-        raw = rust_module().model_debiased_functional_json(
-            self._prediction_model, rows, json.dumps(spec)
+        queries = [row for row in (x0, x1) if row is not None]
+        query_rows = None
+        if queries:
+            shared = [name for name in queries[0] if all(name in row for row in queries)]
+            query_rows, _ = self._table({name: [row[name] for row in queries] for name in shared})
+        return rust_module().model_debiased_functional(
+            self._prediction_model,
+            rows,
+            target,
+            query_rows,
+            None if weights is None else np.asarray(weights, dtype=np.float64),
+            deriv_var,
         )
-        return dict(json.loads(raw))
 
     def report(self, path: str | Path | None = None) -> str:
         """Generate a standalone HTML report of the fitted model."""
@@ -1190,13 +1184,12 @@ class Model:
         data: Any | None = None,
         return_type: str | None = None,
     ) -> Any:
-        """Covariance-aware pairwise difference smooths (Rust-backed)."""
-        template: dict[str, str] = {}
-        if data is not None:
-            rows, _ = self._table(data)
-            if rows:
-                first = rows[0]
-                template = dict(zip(rows.headers, map(str, first), strict=True))
+        """The difference of the fitted curve in ``view`` between levels of ``group``.
+
+        The first row of ``data`` says where the other columns are held; one that
+        it lacks is held at its first level, at zero, or in the middle of its
+        training range.
+        """
         rows_out = rust_module().difference_smooth_rows(
             self._prediction_model,
             view,
@@ -1209,7 +1202,7 @@ class Model:
             seed,
             marginalise_random,
             group_means,
-            template or None,
+            None if data is None else self._table(data)[0],
         )
         if return_type == "list":
             return rows_out
