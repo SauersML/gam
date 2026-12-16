@@ -4,7 +4,7 @@
 //!
 //! - `constants`        — module-level numeric tuning constants and guard policy.
 //! - `error`            — the [`SurvivalLocationScaleError`] type and conversions.
-//! - `residual_dist`    — residual distribution, its derivative ops, link mapping,
+//! - `residual_dist`    — residual distribution, link mapping,
 //!                          and the probit / q0 scalar numeric primitives.
 //! - `spec`             — public input / spec / result / predict-IO types, the
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
@@ -72,8 +72,7 @@ use gam_linalg::matrix::{
 };
 
 use gam_solve::mixture_link::{
-    component_inverse_link_jet, inverse_link_jet_for_inverse_link,
-    inverse_link_pdffourth_derivative_for_inverse_link,
+    inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
     inverse_link_pdfthird_derivative_for_inverse_link,
 };
 
