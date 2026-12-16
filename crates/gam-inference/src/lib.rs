@@ -16,7 +16,6 @@ pub use gam_terms::inference::lawley;
 pub use hmc_io as hmc;
 pub mod model_comparison;
 pub mod partial_dependence;
-pub use gam_solve::inference::pg_moments;
 pub mod posterior;
 pub use gam_models::inference::{
     ctn, full_conformal, full_conformal_glm, generative, model, model_extension,

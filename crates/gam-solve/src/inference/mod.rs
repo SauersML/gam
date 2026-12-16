@@ -16,12 +16,6 @@ pub mod alo;
 /// `compare_models` ranking.
 pub mod information_criteria;
 
-/// Closed-form Pólya–Gamma moments (#1016). Pure functions of `(b, c)` with no
-/// RNG. Descended from the monolith `inference::pg_moments` (#1521); the
-/// monolith crate root re-exports it so `gam::inference::pg_moments` resolves
-/// unchanged.
-pub mod pg_moments;
-
 /// Closed-form Riesz representers and one-step debiasing for linear functionals
 /// of a fitted smooth.
 pub mod riesz;
