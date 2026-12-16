@@ -228,7 +228,7 @@ impl FittedModel {
             let context = "variance of an unseen group";
             let design = build_term_collection_design(data.slice(s![0..1, ..]), &spec)
                 .map_err(|error| format!("{context}: {error}"))?;
-            saved_lambdas_index_rebuilt_layout(&spec, design.penalties.len(), fit, context)
+            saved_lambdas_index_rebuilt_layout(design.penalties.len(), fit, context)
                 .map_err(|error| error.to_string())?;
             let center = factor_smooth_marginal_center(&design.smooth.terms[index].metadata);
             let mut variances = [0.0; 2];
