@@ -227,7 +227,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
         // The mode was priced before, and that evaluation took the term.
         None if inner.certified_curvature()?.jeffreys.is_some() => {
-            OuterJeffreys::at(family, &inner.block_states, specs, &ranges)?
+            OuterJeffreys::at(family, &inner.block_states, specs)?
         }
         None => None,
     };

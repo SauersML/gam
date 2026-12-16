@@ -69,12 +69,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        ranges: &[(usize, usize)],
     ) -> Result<Option<Self>, CustomFamilyError> {
         if !family.joint_jeffreys_term_required() {
             return Ok(None);
         }
-        let Some(basis) = build_joint_jeffreys_subspace(family, specs, ranges)? else {
+        let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();
+        let Some(basis) = build_joint_jeffreys_subspace(family, total_p)? else {
             return Ok(None);
         };
         let Some(information) = JeffreysInformation::at(family, states, specs, &basis)? else {

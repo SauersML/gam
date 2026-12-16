@@ -5,6 +5,7 @@
 use super::*;
 use gam_solve::estimate::reml::jeffreys_subspace::{
     JointJeffreysHessianMotion, JointJeffreysPlan, JointJeffreysTerm,
+    jeffreys_subspace_from_penalty,
 };
 
 pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, usize)> {
@@ -14,135 +15,38 @@ pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, us
         .collect()
 }
 
-/// Build the joint Jeffreys/Firth basis `Z_J` for the universal robustness
-/// term — the directions the term is allowed to act on.
+/// The orthonormal basis `Z_J` of the directions the Jeffreys term may act on, or `None`
+/// where there are none.
 ///
-/// Three routes, in precedence order:
+/// A family that measured the directions it fails to bound states them
+/// ([`CustomFamily::jeffreys_span_basis`]). One whose smoothing rides on joint penalties states
+/// their sum, and the span is its kernel ([`CustomFamily::jeffreys_span_aggregate_penalty`]).
+/// Both are constant in `β` and `ρ`, so every derivative of `Φ` holds `Z_J` fixed (gam#2612).
 ///
-/// * a family that has MEASURED the directions it fails to bound states them
-///   directly through [`CustomFamily::jeffreys_span_basis`] (gam#2612);
-/// * a family whose smoothing rides on a JOINT penalty bundle (gam#1587) leaves
-///   every per-block `penalties` list empty, so it states the aggregate whose
-///   kernel is the span through
-///   [`CustomFamily::jeffreys_span_aggregate_penalty`] (gam#2612);
-/// * otherwise each block contributes its FULL identifiable span, `Z_J = I_p`,
-///   and the bases are embedded block-diagonally into the joint
-///   `total_p x m_total` matrix.
-///
-/// The last route is not `ker(S)`. The Jeffreys penalty is self-limiting: its
-/// score is `O(1)` against the data's `O(n)` Fisher information, so on a
-/// data-identified direction its only effect is the `O(1/n)` Firth correction.
-/// It bites only where `I(β)` is near-singular, whether that direction lies in
-/// `ker(S)` or in `range(S)`, and a `ker(S)` span could not reach a
-/// near-separation along a penalized spline direction (see
-/// `jeffreys_subspace_from_penalty` in gam-solve).
-///
-/// Returns `None` for an empty system, and when a family's measured or aggregate
-/// route leaves nothing for the term to bound.
-///
-/// The Jeffreys conditioning gate then decides whether this basis contributes
-/// at the current iterate.
+/// For every other family the span is the whole space and not `ker(S)`: a near-separation can
+/// lie along a penalized direction. The term limits itself, since its score is `O(1)` against
+/// the data's `O(n)` information, and the conditioning gate decides whether it acts at all.
 pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     family: &F,
-    specs: &[ParameterBlockSpec],
-    ranges: &[(usize, usize)],
+    total_p: usize,
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
-    let total_p = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    if total_p == 0 {
-        return Ok(None);
+    let refuse = |reason: String| CustomFamilyError::DimensionMismatch { reason };
+    let basis = if let Some(measured) = family.jeffreys_span_basis().map_err(refuse)? {
+        measured
+    } else if let Some(penalty) = family.jeffreys_span_aggregate_penalty().map_err(refuse)? {
+        jeffreys_subspace_from_penalty(penalty.view())
+            .map_err(refuse)?
+            .columns
+    } else {
+        Array2::eye(total_p)
+    };
+    if basis.nrows() != total_p {
+        return Err(refuse(format!(
+            "the family's Jeffreys span has {} rows, expected the raw joint width {total_p}",
+            basis.nrows()
+        )));
     }
-    // gam#2612: a family that has MEASURED the directions it fails to bound
-    // states them directly, and that statement wins over anything derived from a
-    // penalty's kernel — see `CustomFamily::jeffreys_span_basis` for why a kernel
-    // is the wrong object to derive the span from, and for the constancy contract
-    // the family is promising by returning `Some` here.
-    if let Some(basis) = family
-        .jeffreys_span_basis()
-        .map_err(|reason| CustomFamilyError::DimensionMismatch { reason })?
-    {
-        if basis.nrows() != total_p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "jeffreys span basis has {} rows, expected the raw joint width {total_p}",
-                    basis.nrows()
-                ),
-            });
-        }
-        if basis.ncols() == 0 {
-            // The model bounds every direction at the smoothing it selected, so
-            // there is nothing for this term to bound — the same exit the
-            // aggregate route takes when every direction is penalised.
-            return Ok(None);
-        }
-        return Ok(Some(basis));
-    }
-    // gam#2612: a family whose smoothing rides on a JOINT penalty bundle
-    // (gam#1587) leaves every per-block `penalties` list empty, so the
-    // block-diagonal assembly below sees no penalty and hands back the full
-    // identifiable span — and the term then acts on every direction the joint
-    // penalty already bounds. `jeffreys_span_aggregate_penalty` is that family's
-    // own statement of which directions its penalty reaches. It is λ-free (any
-    // positive combination of the joint specs has the same kernel), hence
-    // constant in `β` and `ρ`, so every `Φ` derivative formula below and
-    // downstream is unchanged in form: they all differentiate through `H` with
-    // `Z_J` held fixed.
-    if let Some(aggregate) = family
-        .jeffreys_span_aggregate_penalty()
-        .map_err(|reason| CustomFamilyError::DimensionMismatch { reason })?
-    {
-        if aggregate.dim() != (total_p, total_p) {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "jeffreys span aggregate penalty is {:?}, expected ({total_p}, {total_p})",
-                    aggregate.dim()
-                ),
-            });
-        }
-        let subspace =
-            gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(
-                aggregate.view(),
-            )?;
-        if subspace.span_dim() == 0 {
-            // Every direction is reached by some smoothing parameter, so the
-            // model already carries a proper prior everywhere and there is
-            // nothing for this term to bound.
-            return Ok(None);
-        }
-        return Ok(Some(subspace.columns));
-    }
-    let mut per_block: Vec<Array2<f64>> = Vec::with_capacity(specs.len());
-    let mut m_total = 0usize;
-    for (b, _spec) in specs.iter().enumerate() {
-        let (start, end) = ranges[b];
-        let p_block = end - start;
-        // Full identifiable-span Jeffreys: `Z_J = I_{p_block}` over the entire
-        // reduced block coefficient space. The aggregate penalty only fixes the
-        // block dimension; the span no longer depends on `ker(S)`.
-        let aggregate = Array2::<f64>::zeros((p_block, p_block));
-        let subspace =
-            gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(
-                aggregate.view(),
-            )?;
-        m_total += subspace.span_dim();
-        per_block.push(subspace.columns);
-    }
-    if m_total == 0 {
-        return Ok(None);
-    }
-    let mut z_joint = Array2::<f64>::zeros((total_p, m_total));
-    let mut col_cursor = 0usize;
-    for (b, columns) in per_block.iter().enumerate() {
-        let (start, _) = ranges[b];
-        let m_block = columns.ncols();
-        let p_block = columns.nrows();
-        for j in 0..m_block {
-            for i in 0..p_block {
-                z_joint[[start + i, col_cursor + j]] = columns[[i, j]];
-            }
-        }
-        col_cursor += m_block;
-    }
-    Ok(Some(z_joint))
+    Ok((basis.ncols() > 0).then_some(basis))
 }
 
 /// Whether the Hessian at an iterate proves that the conditioning gate holds the Jeffreys term

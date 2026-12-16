@@ -664,7 +664,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         load_joint_gradient_evaluation(family, specs, options, &states, use_workspace, None)?;
     let mut hessian_source: Option<JointHessianSource> = None;
     let jeffreys_basis = if family.joint_jeffreys_term_required() {
-        build_joint_jeffreys_subspace(family, specs, &ranges)?
+        build_joint_jeffreys_subspace(family, total_p)?
     } else {
         None
     };

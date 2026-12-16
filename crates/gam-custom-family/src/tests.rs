@@ -21,7 +21,7 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
     jeffreys_rows: JeffreysPsiWorkspace,
     second_order: bool,
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
-    let jeffreys = OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))?
+    let jeffreys = OuterJeffreys::at(family, states, specs)?
         .map(|jeffreys| jeffreys.calculus);
     let unpenalized: Vec<Array2<f64>> = specs
         .iter()
@@ -2391,7 +2391,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         .expect("subsampled terms")
         .expect("subsampled terms present");
 
-    let z = build_joint_jeffreys_subspace(&family, &specs, &block_param_ranges(&specs))
+    let z = build_joint_jeffreys_subspace(&family, information.nrows())
         .expect("Jeffreys span")
         .expect("Jeffreys span present");
     let phi = |h: &Array2<f64>| {
@@ -3319,9 +3319,8 @@ fn outer_jeffreys_geometry_is_derivative_order_invariant() {
     };
     let specs = vec![jeffreys_seam_spec(1)];
     let states = vec![jeffreys_seam_state(array![0.0])];
-    let ranges = block_param_ranges(&specs);
 
-    OuterJeffreys::at(&family, &states, &specs, &ranges)
+    OuterJeffreys::at(&family, &states, &specs)
         .expect("Jeffreys term")
         .expect("active Jeffreys term");
     assert_eq!(
@@ -5850,7 +5849,7 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
         beta: beta.clone(),
         eta: specs[0].design.apply(&beta),
     }];
-    let phi = OuterJeffreys::at(&family, &states, &specs, &block_param_ranges(&specs))
+    let phi = OuterJeffreys::at(&family, &states, &specs)
         .expect("Jeffreys profile probe")
         .expect("absolute curvature below one must arm the Jeffreys profile")
         .value;
@@ -6283,7 +6282,7 @@ fn active_jeffreys_calculus<F: CustomFamily + Clone + Send + Sync + 'static>(
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
 ) -> Arc<JeffreysCalculus<F>> {
-    OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))
+    OuterJeffreys::at(family, states, specs)
         .expect("Jeffreys term")
         .expect("an active Jeffreys term")
         .calculus
@@ -6295,14 +6294,13 @@ fn active_jeffreys_calculus<F: CustomFamily + Clone + Send + Sync + 'static>(
 fn outer_jeffreys_hphi_drift_matches_a_central_difference_of_hphi_2765() {
     let family = BetaDependentJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let beta = array![0.7, -0.4];
     let direction = array![0.35, 0.22];
 
     let hphi_at = |t: f64| -> Array2<f64> {
         let states = vec![jeffreys_seam_state(&beta + &(&direction * t))];
         // The drift is `D_β H_Φ`; the mode-response completion does not enter it.
-        OuterJeffreys::at(&family, &states, &specs, &ranges)
+        OuterJeffreys::at(&family, &states, &specs)
             .expect("Jeffreys term")
             .expect("the small information keeps the conditioning gate active")
             .curvature
@@ -6878,7 +6876,6 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let family = GateBandCompletionFamily;
-    let ranges = block_param_ranges(&specs);
     let states_at = |beta: &Array1<f64>| {
         let eta = specs[0].design.apply(beta);
         vec![ParameterBlockState {
@@ -6890,7 +6887,7 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
         let information = family
             .exact_newton_joint_hessian_with_specs(states, &specs)
             .ok()??;
-        let jeffreys = OuterJeffreys::at(&family, states, &specs, &ranges).ok()??;
+        let jeffreys = OuterJeffreys::at(&family, states, &specs).ok()??;
         Some(&information + &jeffreys.curvature + &jeffreys.completion)
     };
     let candidates = [
