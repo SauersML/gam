@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **A population effect beside random curves has the right standard error.** In
+  `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
+  was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors
+  and bands then left out how much the groups differ, and were less than half as wide as they should
+  be on data like the sleep study.
+  The test of `x` projects the random curves out and so has no p-value here any more, where it had one
+  that was far too small; the estimate and its standard error stay.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard

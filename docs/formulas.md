@@ -232,6 +232,11 @@ grouping column. The column may be string- or integer-valued. Random slopes are
 supported with `s(x, group, bs="re")`, usually paired with `group(group)` for
 random intercepts.
 
+A population effect beside random curves, as in `y ~ x + s(x, g, bs="re")` or
+`y ~ s(x) + fs(x, g)`, has the standard error for the population that the groups were drawn
+from: it includes how much the groups differ. For the groups in the data alone, use
+`sz(g, x)`.
+
 ### How categorical terms are estimated {#factor-terms}
 
 A bare string column (`+ site`), `factor(site)` and `group(site)` all build

@@ -232,6 +232,12 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         random_effect_levels.push((block.name.clone(), block.kept_levels.clone()));
         col_cursor = end;
     }
+    for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
+        if spec.basis.is_random_curve() {
+            let range = &term.coeff_range;
+            exchangeable_ranges.push(col_cursor + range.start..col_cursor + range.end);
+        }
+    }
 
     // ── Assemble the full DesignMatrix ────────────────────────────────
     //
@@ -2079,12 +2085,17 @@ fn design_cross_relative_residual(
 /// A factor does not count. `x:g` has a slope for every level unless `x` is a term of its
 /// own, so its columns carry `x` together.
 ///
+/// A random curve gives up nothing ([`SmoothBasisSpec::is_random_curve`]).
+///
 /// The value design stacks the block and the derivative design differentiates it in this
 /// order, so a row of the correction means the same column in both.
 fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
 ) -> Vec<Vec<usize>> {
+    if termspec.basis.is_random_curve() {
+        return Vec::new();
+    }
     let feature_cols = smooth_term_feature_cols(termspec);
     let mut products = Vec::new();
     for linear in linear_terms {
@@ -2799,13 +2810,16 @@ fn apply_global_smooth_identifiability(
 /// in the rest. The slope deviations are therefore projected out of each level
 /// smooth too, and carried once, by the `LevelSlopes` term `build_termspec`
 /// adds: `G − 1` contrast columns `(x − c)·Q[g, ·]` under ONE strength.
+///
+/// `None` for random curves within the level too: the average of the curves is part of the draw
+/// ([`SmoothBasisSpec::is_random_curve`]), and the level's effect must not take it over.
 fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     match &termspec.basis {
         SmoothBasisSpec::ByVariable {
             by_col,
             by: ByVariableSpec::Level { value_bits, .. },
             ..
-        } => Some((*by_col, *value_bits)),
+        } if !termspec.basis.is_random_curve() => Some((*by_col, *value_bits)),
         _ => None,
     }
 }
