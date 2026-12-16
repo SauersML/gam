@@ -62,11 +62,9 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"conjugate-gaussian"` | Gaussian models | the exact posterior |
-| `"polya-gamma"`, `"polya-gamma-jeffreys"` | Logistic regression, without and with the Jeffreys prior | the exact posterior |
-| `"nuts"` | Other GLMs and most survival models | the exact posterior |
-| `"laplace"` | Location-scale, binary marginal-slope, transformation-normal and latent survival models | a normal approximation |
-| `"truncated-laplace"` | Shape-constrained smooths | a normal approximation, cut to the constraint |
+| `"hmc"` | Every GLM but the Gaussian with identity link, and Royston-Parmar and Weibull survival models with one kind of event | the exact posterior |
+| `"laplace"` | Gaussian models, for which it is exact given the residual variance, and location-scale, binary marginal-slope and the other survival models | a normal approximation |
+| `"truncated-laplace"` | Shape-constrained smooths and transformation-normal models | a normal approximation, cut to the constraint |
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
 the draws are then widened to include smoothing uncertainty where the fit has it;

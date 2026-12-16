@@ -288,13 +288,9 @@ fn predict_columns(
     // a requirement and refuses when the fit cannot supply it.
     let covariance_mode = options.covariance_mode
         .unwrap_or_else(|| fit.published_covariance_mode());
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows;
-    // the predict input above clips the design input to the training ranges.
-    // Only an interval consumes it.
-    let extrapolation_variance = if options.interval.is_some() {
-        model
-            .measure_jet_extrapolation_variance(dataset.values.view(), &col_map)
-            .map_err(String::from)?
+    // Over the raw rows: the predict input above clips its design to the training ranges.
+    let extrapolation_variance = if options.interval.is_some() || uses_posterior_mean {
+        model.extrapolation_variance(dataset.values.view(), &col_map)?
     } else {
         None
     };
@@ -1000,6 +996,8 @@ fn affine_design_table(
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
+    let center = affine.covariances.center.map(|center| center.into_pyarray(py));
+    out.set_item("posterior_center", center)?;
     for (name, covariance) in [
         ("covariance_conditional", affine.covariances.conditional),
         ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),

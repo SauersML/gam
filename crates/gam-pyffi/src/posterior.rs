@@ -35,8 +35,12 @@ fn sample_table(
     let model = Arc::clone(&model.model);
     let dataset = rows.training_rows(py, &model)?;
     let model_class = prediction_model_class_label(&model);
+    let default = NutsConfig::default();
+    let config = NutsConfig {
+        n_samples: samples.unwrap_or(default.n_samples),
+        seed: seed.unwrap_or(default.seed),
+    };
     let (draws, config, names) = detach_py_result(py, "sample_table", move || {
-        let config = resolve_nuts_config(&model, samples, seed);
         let draws = gam::inference::sample::sample_saved_model(
             &model,
             dataset.values.view(),
@@ -67,26 +71,6 @@ fn sample_table(
     out.set_item("exact", draws.sampler.targets_exact_posterior())?;
     out.set_item("covariance_source", draws.covariance.as_str())?;
     Ok(out.unbind())
-}
-
-fn resolve_nuts_config(
-    model: &FittedModel,
-    samples: Option<usize>,
-    seed: Option<u64>,
-) -> NutsConfig {
-    // Mirror the CLI's adaptive sizing: NUTS draws needed grow with the
-    // coefficient count, so we anchor on the saved beta length.
-    let n_base_params = model
-        .fit_result
-        .as_ref()
-        .map(|fr| fr.beta.len())
-        .unwrap_or(0);
-    let adaptive = NutsConfig::for_dimension(n_base_params);
-    NutsConfig {
-        n_samples: samples.unwrap_or(adaptive.n_samples),
-        seed: seed.unwrap_or(adaptive.seed),
-        ..adaptive
-    }
 }
 
 /// The fields of `gamfit.results.PosteriorPredictive`.

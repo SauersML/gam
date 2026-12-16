@@ -32,9 +32,8 @@
 //! both engines fit the same coefficients in the same basis.
 
 use gam::estimate::Dispersion;
-use gam::hmc::{
-    FamilyNutsInputs, GlmFlatInputs, NutsConfig, NutsResult, run_nuts_sampling_flattened_family,
-};
+use gam::inference::glm_posterior::{GlmFlatInputs, sample_glm_posterior};
+use gam::sample::{NUTS_CHAINS, NutsConfig, NutsResult};
 use gam::smooth::{build_term_collection_design, weighted_blockwise_penalty_sum};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
@@ -81,10 +80,7 @@ fn synthetic_binomial() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 /// Penalized binomial-logit IRLS at a *fixed* penalty `S = λP`. Returns the MAP
 /// coefficient (the posterior mode) and the penalized Hessian `XᵀWX + S` at that
-/// mode. These seed gam's sampler (the auto-selected Pólya-Gamma Gibbs path for
-/// unit-weight Bernoulli logit re-equilibrates from any reasonable start, but a
-/// genuine MAP keeps the warmup short and the Hessian is the exact curvature the
-/// NUTS-family dispatcher whitens against for non-Gibbs links).
+/// mode, the Laplace approximation gam's sampler is split around.
 fn penalized_logit_mode(
     x: &Array2<f64>,
     y: &Array1<f64>,
@@ -303,10 +299,10 @@ fn gam_penalized_binomial_posterior_matches_pymc_and_concentrates_with_lambda() 
             weighted_blockwise_penalty_sum(&design.penalties, &vec![lam; n_penalty_blocks], p);
         let (mode, hessian) = penalized_logit_mode(&x_dense, &y_arr, &s_lambda);
 
-        let res: NutsResult = run_nuts_sampling_flattened_family(
+        let res: NutsResult = sample_glm_posterior(
             likelihood.clone(),
-            FamilyNutsInputs::Glm(GlmFlatInputs {
-                x: x_dense.view(),
+            &GlmFlatInputs {
+                x: &x_dense,
                 y: y_arr.view(),
                 weights: weights.view(),
                 penalty_matrix: s_lambda.view(),
@@ -316,7 +312,7 @@ fn gam_penalized_binomial_posterior_matches_pymc_and_concentrates_with_lambda() 
                 dispersion: Dispersion::known(1.0).expect("unit known dispersion is valid"),
                 firth_bias_reduction: false,
                 offset: None,
-            }),
+            },
             &nuts_cfg,
         )
         .expect("gam binomial posterior sampling");
@@ -327,7 +323,7 @@ fn gam_penalized_binomial_posterior_matches_pymc_and_concentrates_with_lambda() 
             "gam posterior failed to converge at lambda={lam}: R-hat={:.4}",
             res.rhat
         );
-        let total_draws = (nuts_cfg.n_samples * gam::hmc::NUTS_CHAINS) as f64;
+        let total_draws = (nuts_cfg.n_samples * NUTS_CHAINS) as f64;
         assert!(
             res.ess > 0.05 * total_draws,
             "gam effective sample size too low at lambda={lam}: ess={:.1} of {total_draws} draws",

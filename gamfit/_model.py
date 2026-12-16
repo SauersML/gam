@@ -59,6 +59,11 @@ class AffineDesign:
     the three covariances share. Each of them is optional: an unavailable
     smoothing-corrected covariance is never replaced by a conditional one.
 
+    ``posterior_center`` is the centre of the posterior they are the covariances
+    of. ``coefficients`` are its mode, and under a curved link the two differ:
+    :meth:`Model.predict` averages around the centre. It is ``None`` where the
+    data say too little for one, and ``predict`` refuses there.
+
     ``matrix`` is also ``d eta / d coefficients``, so it pairs with the
     covariances::
 
@@ -72,6 +77,7 @@ class AffineDesign:
     matrix: NDArray[np.float64]
     coefficients: NDArray[np.float64]
     coefficient_frame: AffineCoefficientFrame
+    posterior_center: NDArray[np.float64] | None
     covariance_conditional: NDArray[np.float64] | None
     covariance_smoothing_corrected: NDArray[np.float64] | None
     covariance_frequentist: NDArray[np.float64] | None
@@ -296,7 +302,9 @@ class Model:
         ``link^{-1}(linear_predictor_plugin)``. For Gaussian / identity-link
         GLMs all three explicit estimands are numerically identical. For a
         curved inverse link, ``posterior_mean`` generally differs from
-        ``mean_plugin`` by Jensen's term. The names intentionally expose that
+        ``mean_plugin`` by a term of the order of the posterior variance, and the
+        averages of the training rows add up to their responses as the plug-in
+        values do under a canonical link. The names intentionally expose that
         distinction instead of presenting two different estimands as a generic
         ``linear_predictor`` / ``mean`` pair.
         """
@@ -777,7 +785,7 @@ class Model:
         dict
             ``target``, ``theta_plugin`` (plug-in estimate without debiasing),
             ``theta_debiased`` (Neyman-orthogonal one-step estimate),
-            ``se`` (influence-function standard error),
+            ``se`` (influence-function standard error of ``theta_debiased``),
             ``penalty_bias`` (estimated regularization bias removed),
             ``ci_lower`` / ``ci_upper`` (normal approximation, at ``ci_level``).
         """
@@ -813,7 +821,7 @@ class Model:
         samples: int | None = None,
         seed: int | None = None,
     ) -> PosteriorSamples:
-        """Draw from the model's posterior, given the table it was fitted to."""
+        """Draw from the posterior of the coefficients, given the table the model was fitted to."""
         rows, _ = self._table(data)
         payload = rust_module().sample_table(
             self._prediction_model, rows, samples, seed

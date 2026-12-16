@@ -55,6 +55,7 @@ use gam::predict::input::build_predict_input_for_model;
 use gam::predict::input::{
     build_transformation_normal_observed_scores, build_transformation_normal_quantile_grid,
 };
+use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
 use gam::predict::{
     FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions, SavedGenerativeInput,
     generative_spec_for_saved_model,
@@ -514,4 +515,67 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
         }
         previous = Some((lower, upper));
     }
+}
+
+/// What `gam predict` and Python's `predict` publish. Both ask the model which mean is its default,
+/// and that used to be the plug-in; the observation band was refused with every interval.
+#[test]
+fn ctn_prediction_publishes_the_posterior_mean_and_the_observation_band() {
+    let fixture = fit_lognormal_ctn(1.0);
+    let (rows, zero) = (3, Array1::<f64>::zeros(3));
+    let input = build_predict_input_for_model(
+        &fixture.model,
+        fixture.frame(rows).view(),
+        &fixture.col_map,
+        fixture.model.training_headers.as_ref(),
+        &zero,
+        &zero,
+        false,
+    )
+    .expect("CTN predict input");
+    let predictor = fixture.model.predictor().expect("a CTN predictor");
+    let publish = |interval: Option<f64>, observation_interval: bool| {
+        resolve_prediction_request(
+            &*predictor,
+            &input,
+            fixture.model.unified().expect("a saved CTN fit"),
+            fixture.model.prediction_uses_posterior_mean(),
+            &PredictionRequest {
+                interval,
+                covariance_mode: InferenceCovarianceMode::Conditional,
+                observation_interval,
+                observation_prior_weights: None,
+                extrapolation_variance: None,
+            },
+        )
+    };
+    let correction = input.auxiliary_scalar.as_ref().expect("the posterior-mean correction");
+    assert!(correction.iter().all(|value| *value != 0.0), "nothing to tell apart: {correction}");
+
+    let point = publish(None, false).expect("the point");
+    let mean = point.posterior_mean.expect("a posterior mean");
+    assert_eq!(point.mean_plugin, input.offset);
+    assert_eq!(mean, &input.offset + correction);
+
+    let band = publish(Some(0.95), true).expect("the point with its observation band");
+    assert_eq!(band.posterior_mean.as_ref(), Some(&mean), "an interval moved the point");
+    let lower = band.observation_lower.expect("a lower limit");
+    let upper = band.observation_upper.expect("an upper limit");
+    for row in 0..rows {
+        assert!(
+            lower[row].is_finite() && lower[row] < mean[row] && mean[row] < upper[row],
+            "row {row}: {} in [{}, {}]",
+            mean[row],
+            lower[row],
+            upper[row]
+        );
+    }
+    assert!(upper.iter().all(|value| value.is_finite()));
+    assert_eq!(band.uncertainty_covariance_source, Some(InferenceCovarianceMode::Conditional));
+    // The spread of the mean is not known. It is left out, not reported as zero.
+    assert!(band.posterior_mean_standard_error.is_none() && band.posterior_mean_lower.is_none());
+    assert!(band.linear_predictor_standard_error.is_none());
+
+    let refusal = publish(Some(0.95), false).err().expect("no band of the mean").to_string();
+    assert!(refusal.contains("no response-scale standard error"), "{refusal}");
 }

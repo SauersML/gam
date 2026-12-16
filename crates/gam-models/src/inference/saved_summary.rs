@@ -1699,39 +1699,19 @@ fn residual_cascade_report_input(
     feature_columns: &[String],
     fit: &gam_solve::residual_cascade::ResidualCascadeFit,
 ) -> ReportInput {
-    use gam_solve::residual_cascade::LogdetMethod;
     let lambda = fit.lambda();
     let mut notes = vec![format!(
-        "Exact O(n log n) multiresolution residual cascade for s({features}): \
-         λ={lambda:.4e}, σ²={sigma2:.4e}, levels={levels}, centers={centers}, \
-         coeffs={coeffs}. CG backward error={cg_resid:.2e} over {cg_iters} \
-         iterations. The cascade retains the multilevel Wendland posterior, not \
-         a dense design/Gram, so no coefficient table is shown.",
+        "Multiresolution residual cascade for s({features}): λ={lambda:.4e}, \
+         σ²={sigma2:.4e}, levels={levels}, centers={centers}, coeffs={coeffs}. \
+         Coefficients, log-determinant and posterior variance come from one exact \
+         sparse Cholesky factor. The coefficients weight nested bumps and have no \
+         reading one by one, so no coefficient table is shown.",
         features = feature_columns.join(", "),
         sigma2 = fit.sigma2,
         levels = fit.num_levels(),
         centers = fit.num_centers(),
         coeffs = fit.num_coeffs(),
-        cg_resid = fit.certificate.solve_rel_residual,
-        cg_iters = fit.certificate.solve_iters,
     )];
-    // Which machinery selected λ is a property of the fit a reader cannot infer
-    // from the numbers above: past the dense sizing cap the profiled residual and
-    // its λ derivatives come from a Golub–Meurant quadrature whose own convergence
-    // admitted it, or — when none did — from a solve at every λ. Those are
-    // different criteria and the report says which one this fit was selected on.
-    notes.push(
-        match fit.certificate.logdet_method {
-            LogdetMethod::DenseExact | LogdetMethod::SparseExact => {
-                "The smoothing criterion was computed exactly."
-            }
-            LogdetMethod::Slq => {
-                "The smoothing criterion uses a randomized estimate of a log-determinant, with \
-                 fixed random numbers."
-            }
-        }
-        .to_string(),
-    );
     if let Some(refinement) = fit.refinement.as_ref() {
         notes.push(format!(
             "Refinement stopped because one more level would improve the penalized objective by \

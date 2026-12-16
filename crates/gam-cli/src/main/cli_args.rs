@@ -113,7 +113,7 @@ pub(crate) enum Command {
     Residuals(ResidualsArgs),
     /// Rank models by corrected AIC, as JSON.
     Compare(CompareArgs),
-    /// Draw from the posterior, with NUTS where available and a Laplace approximation otherwise.
+    /// Draw from the posterior, with HMC where available and a Laplace approximation otherwise.
     Sample(SampleArgs),
     /// Simulate responses for given covariates.
     Generate(GenerateArgs),
@@ -551,7 +551,7 @@ pub(crate) struct SampleArgs {
     #[arg(
         long = "samples",
         value_parser = parse_positive_usize_cli,
-        help = "Post-warmup draws per chain (default: family-dependent)"
+        help = "Post-warmup draws per chain (default: 1000)"
     )]
     pub(crate) samples: Option<usize>,
     #[arg(

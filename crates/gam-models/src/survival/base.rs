@@ -3,7 +3,7 @@ use crate::custom_family::{
     projected_linear_constraint_stationarity_vector,
 };
 use crate::model_types::EstimationError;
-use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_xt_diag_x, fast_xt_diag_y};
+use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_av_into, fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::{Coefficients, LinearPredictor};
 use gam_row_macros::row_atom;
@@ -1489,6 +1489,60 @@ impl SurvivalWorkspace {
     }
 }
 
+/// Buffers of [`WorkingModelSurvival::log_posterior_and_gradient`]. Each thread
+/// that evaluates the posterior owns one.
+#[derive(Debug)]
+pub struct SurvivalPosteriorWorkspace {
+    rows: SurvivalWorkspace,
+    covariate_predictor: Array1<f64>,
+    eta_entry: Array1<f64>,
+    eta_exit: Array1<f64>,
+    derivative: Array1<f64>,
+    bands: PredictorBands,
+    exit_score: Array1<f64>,
+}
+
+/// The accumulated rounding of each row's exit, entry and derivative predictor.
+#[derive(Debug)]
+struct PredictorBands {
+    exit: Array1<f64>,
+    entry: Array1<f64>,
+    derivative: Array1<f64>,
+}
+
+impl PredictorBands {
+    fn new(n: usize) -> Self {
+        Self {
+            exit: Array1::zeros(n),
+            entry: Array1::zeros(n),
+            derivative: Array1::zeros(n),
+        }
+    }
+}
+
+/// `Σ_j |x_j β_j|`, summed in eight lanes so the loop vectorizes.
+fn absolute_dot(row: ArrayView1<'_, f64>, beta: ArrayView1<'_, f64>) -> f64 {
+    let (Some(row), Some(beta)) = (row.as_slice(), beta.as_slice()) else {
+        return row.iter().zip(beta).map(|(x, b)| (x * b).abs()).sum();
+    };
+    const LANES: usize = 8;
+    let mut lanes = [0.0_f64; LANES];
+    let row_chunks = row.chunks_exact(LANES);
+    let beta_chunks = beta.chunks_exact(LANES);
+    let tail: f64 = row_chunks
+        .remainder()
+        .iter()
+        .zip(beta_chunks.remainder())
+        .map(|(x, b)| (x * b).abs())
+        .sum();
+    for (x, b) in row_chunks.zip(beta_chunks) {
+        for lane in 0..LANES {
+            lanes[lane] += (x[lane] * b[lane]).abs();
+        }
+    }
+    lanes.iter().sum::<f64>() + tail
+}
+
 /// Per-observation gradients of the unpenalized survival NLL with respect
 /// to each additive offset channel, at a given β. See
 /// [`WorkingModelSurvival::offset_channel_residuals`] for the algebra.
@@ -1766,27 +1820,52 @@ impl WorkingModelSurvival {
     /// roundoff; multiplying it by `u` again made every band `~u²·magnitude`,
     /// so each guard compared against zero. One `O(n·p)` pass per state
     /// evaluation, the cost of one more design product.
-    fn predictor_bands(&self, beta: &Array1<f64>) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-        let n = self.nrows();
-        let p = self.coefficient_dim();
-        let growth = gam_linalg::roundoff::accumulation_growth(p + 1);
-        let mut exit = Array1::<f64>::zeros(n);
-        let mut entry = Array1::<f64>::zeros(n);
-        let mut derivative = Array1::<f64>::zeros(n);
-        let mut row = vec![0.0_f64; p];
-        let magnitude = |row: &[f64], beta: &Array1<f64>| -> f64 {
-            row.iter().zip(beta.iter()).map(|(x, b)| (x * b).abs()).sum::<f64>()
-        };
-        for i in 0..n {
-            self.fill_exit_row(i, &mut row);
-            exit[i] = growth * (magnitude(&row, beta) + self.offset_eta_exit[i].abs());
-            self.fill_entry_row(i, &mut row);
-            entry[i] = growth * (magnitude(&row, beta) + self.offset_eta_entry[i].abs());
-            self.fill_derivative_row(i, &mut row);
-            derivative[i] =
-                growth * (magnitude(&row, beta) + self.offset_derivative_exit[i].abs());
+    fn predictor_bands(&self, beta: &Array1<f64>) -> PredictorBands {
+        let mut bands = PredictorBands::new(self.nrows());
+        self.predictor_bands_into(beta, &mut bands);
+        bands
+    }
+
+    /// The entry, exit and derivative designs of the leading coefficients, and the
+    /// covariate design of the rest when entry and exit share one.
+    fn design_blocks(
+        &self,
+    ) -> (&Array2<f64>, &Array2<f64>, &Array2<f64>, Option<&Array2<f64>>) {
+        match &self.design {
+            SurvivalDesign::Flat {
+                x_entry,
+                x_exit,
+                x_derivative,
+            } => (x_entry, x_exit, x_derivative, None),
+            SurvivalDesign::TimeCovariateShared {
+                time_entry,
+                time_exit,
+                time_derivative,
+                covariates,
+            } => (time_entry, time_exit, time_derivative, Some(covariates)),
         }
-        (exit, entry, derivative)
+    }
+
+    fn predictor_bands_into(&self, beta: &Array1<f64>, bands: &mut PredictorBands) {
+        let growth = gam_linalg::roundoff::accumulation_growth(self.coefficient_dim() + 1);
+        let (x_entry, x_exit, x_derivative, covariates) = self.design_blocks();
+        let (time_beta, covariate_beta) = beta.view().split_at(Axis(0), x_exit.ncols());
+        for i in 0..self.nrows() {
+            // The covariates enter both hazard predictors and not the derivative.
+            let shared =
+                covariates.map_or(0.0, |design| absolute_dot(design.row(i), covariate_beta));
+            bands.exit[i] = growth
+                * (absolute_dot(x_exit.row(i), time_beta)
+                    + shared
+                    + self.offset_eta_exit[i].abs());
+            bands.entry[i] = growth
+                * (absolute_dot(x_entry.row(i), time_beta)
+                    + shared
+                    + self.offset_eta_entry[i].abs());
+            bands.derivative[i] = growth
+                * (absolute_dot(x_derivative.row(i), time_beta)
+                    + self.offset_derivative_exit[i].abs());
+        }
     }
 
     /// The floor an observed derivative must clear at a row with band `band`
@@ -2485,63 +2564,31 @@ impl WorkingModelSurvival {
         )
     }
 
-    pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
-        if beta.len() != self.coefficient_dim() {
-            crate::bail_invalid_estim!("survival beta dimension mismatch");
-        }
-
+    /// The unpenalized NLL at one set of row predictors, and the absolute sum of
+    /// its pieces before they cancel: the `w·exp(η)` cumulative-hazard pieces and
+    /// each event row's log terms. The per-row weights of the score and of the
+    /// curvature are left in `rows`. A row whose hazard or cumulative hazard is
+    /// not one of a survival function is refused.
+    fn accumulate_rows(
+        &self,
+        eta_entry: &Array1<f64>,
+        eta_exit: &Array1<f64>,
+        derivative_raw: &Array1<f64>,
+        bands: &PredictorBands,
+        rows: &mut SurvivalWorkspace,
+    ) -> Result<(f64, f64), EstimationError> {
         let n = self.nrows();
-        let p = self.coefficient_dim();
-
-        // Royston-Parmar contract used throughout the engine:
-        //   eta(t) = log(H(t)), where H(t) is cumulative hazard.
-        //
-        // With row-vectors (per subject i):
-        //   a1_i^T := x_exit_i^T,  a0_i^T := x_entry_i^T,  d_i^T := x_derivative_i^T
-        // and scalars:
-        //   eta1_i = a1_i^T beta,  eta0_i = a0_i^T beta,  s_i = d_i^T beta.
-        //
-        // The per-subject negative log-likelihood used below is
-        //   NLL_i(beta) = exp(eta1_i) - exp(eta0_i) - delta_i * (eta1_i + log(s_i)),
-        // with delta_i = event_target_i.
-        //
-        // This is exactly the form whose derivatives are:
-        //   grad_i = exp(eta1_i) a1_i - exp(eta0_i) a0_i - delta_i * (a1_i + d_i / s_i)
-        //   Hess_i = exp(eta1_i) a1_i a1_i^T - exp(eta0_i) a0_i a0_i^T
-        //            + delta_i * (d_i d_i^T) / s_i^2.
-        //
-        // Monotonicity is enforced through linear inequality constraints on the
-        // derivative design. This keeps the baseline smoothing penalty on the
-        // actual spline coefficients and preserves zero-deviation as beta=0.
-        //
-        // The loop below computes exact beta-space derivatives and then adds penalties.
-        // Total predictor = target offset + learned deviation.
-        // This is the same architecture used for flexible binary links:
-        // principled default, plus penalized wiggle/deviation.
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
-
         let mut nll = 0.0;
-        // The absolute sum of the NLL's per-row pieces before they cancel: the
-        // `w·exp(η)` cumulative-hazard pieces and each event row's log terms.
         let mut nll_magnitude = 0.0_f64;
         let derivative_guard = self.derivative_guard();
-        let (exit_band, entry_band, derivative_band) = self.predictor_bands(beta);
-        let mut workspace = self
-            .workspace
-            .lock()
-            .expect("survival workspace mutex was not poisoned by a panicking holder");
-        workspace.reset(n);
+        rows.reset(n);
         let SurvivalWorkspace {
             w_event,
             w_event_inv_deriv,
             w_event_outer,
             w_hess_exit,
             w_hess_entry,
-        } = &mut *workspace;
-
-        // Phase 1: Scalar loop — compute per-observation weights, NLL, validation.
+        } = rows;
         for i in 0..n {
             let w = self.sampleweight[i];
             if w <= 0.0 {
@@ -2571,7 +2618,7 @@ impl WorkingModelSurvival {
             let interval_scaled = h_e_scaled - h_s_scaled;
             let interval = Self::scaled_exp_component(interval_scale, interval_scaled)?;
             let (deriv, deriv_slope) = self
-                .stabilized_structural_derivative(derivative_raw[i], derivative_band[i])
+                .stabilized_structural_derivative(derivative_raw[i], bands.derivative[i])
                 .unwrap_or((derivative_raw[i], 1.0));
             // Monotonicity of η(t) = log H(t) is a structural property of the
             // whole Royston-Parmar spline. If d_eta/dt is *strictly negative*
@@ -2582,7 +2629,7 @@ impl WorkingModelSurvival {
             // their NLL contains `deriv.ln()` and `1.0 / deriv`; censored rows
             // do not, so a value that is zero to within rounding is feasible
             // there. The floors are the row's own rounding band (#2469).
-            let mono_floor = self.derivative_floor(d > 0.0, derivative_band[i]);
+            let mono_floor = self.derivative_floor(d > 0.0, bands.derivative[i]);
             // An event row takes `ln(deriv)` and `1/deriv`, so a derivative that
             // is not strictly positive (a zero band with a zero derivative clears a
             // zero floor) is an event of likelihood `−∞`, refused here rather than
@@ -2591,7 +2638,7 @@ impl WorkingModelSurvival {
                 return Err(EstimationError::ParameterConstraintViolation(format!(
                     "survival monotonicity violated at row {}: d_eta/dt={:.3e} <= tolerance={:.3e} \
                      (band {:.3e})",
-                    i, deriv, derivative_guard, derivative_band[i]
+                    i, deriv, derivative_guard, bands.derivative[i]
                 )));
             }
             if has_entry_interval {
@@ -2601,8 +2648,8 @@ impl WorkingModelSurvival {
                 // decrease inside that band is arithmetic, beyond it the
                 // cumulative hazard genuinely decreased and S(t) is not a
                 // survival function (#2469; this was a `1e-10·scale` constant).
-                let increment_guard = h_e_scaled * exit_band[i]
-                    + h_s_scaled * entry_band[i]
+                let increment_guard = h_e_scaled * bands.exit[i]
+                    + h_s_scaled * bands.entry[i]
                     + gam_linalg::roundoff::UNIT_ROUNDOFF * (h_e_scaled + h_s_scaled);
                 if interval_scaled + increment_guard < 0.0 {
                     return Err(EstimationError::ParameterConstraintViolation(format!(
@@ -2643,6 +2690,140 @@ impl WorkingModelSurvival {
                 w_event_outer[i] = w * inv_deriv * inv_deriv;
             }
         }
+        Ok((nll, nll_magnitude))
+    }
+
+    /// Buffers for [`Self::log_posterior_and_gradient`].
+    pub fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
+        let n = self.nrows();
+        SurvivalPosteriorWorkspace {
+            rows: SurvivalWorkspace::new(n),
+            covariate_predictor: Array1::zeros(n),
+            eta_entry: Array1::zeros(n),
+            eta_exit: Array1::zeros(n),
+            derivative: Array1::zeros(n),
+            bands: PredictorBands::new(n),
+            exit_score: Array1::zeros(n),
+        }
+    }
+
+    /// `log π(β | λ, y)` up to its normalizing constant, the log likelihood less
+    /// the penalty energy `½βᵀS_λβ`, with its gradient written into `gradient`.
+    ///
+    /// The likelihood is the one [`Self::update_state`] fits. That method also
+    /// forms the `O(n·p²)` curvature; a sampler needs only the value and the
+    /// gradient, `O(n·p)`, at each step. A `β` at which the model is not a
+    /// survival function is refused with the error `update_state` gives.
+    pub fn log_posterior_and_gradient(
+        &self,
+        beta: &Array1<f64>,
+        workspace: &mut SurvivalPosteriorWorkspace,
+        gradient: &mut Array1<f64>,
+    ) -> Result<f64, EstimationError> {
+        let p = self.coefficient_dim();
+        if beta.len() != p || gradient.len() != p {
+            crate::bail_invalid_estim!("survival beta dimension mismatch");
+        }
+        let (x_entry, x_exit, x_derivative, covariates) = self.design_blocks();
+        let p_time = x_exit.ncols();
+        let (time_beta, covariate_beta) = beta.view().split_at(Axis(0), p_time);
+        fast_av_into(x_entry, &time_beta, &mut workspace.eta_entry);
+        fast_av_into(x_exit, &time_beta, &mut workspace.eta_exit);
+        fast_av_into(x_derivative, &time_beta, &mut workspace.derivative);
+        if let Some(design) = covariates.filter(|design| design.ncols() > 0) {
+            fast_av_into(design, &covariate_beta, &mut workspace.covariate_predictor);
+            workspace.eta_entry += &workspace.covariate_predictor;
+            workspace.eta_exit += &workspace.covariate_predictor;
+        }
+        workspace.eta_entry += &self.offset_eta_entry;
+        workspace.eta_exit += &self.offset_eta_exit;
+        workspace.derivative += &self.offset_derivative_exit;
+        self.predictor_bands_into(beta, &mut workspace.bands);
+        let (nll, _) = self.accumulate_rows(
+            &workspace.eta_entry,
+            &workspace.eta_exit,
+            &workspace.derivative,
+            &workspace.bands,
+            &mut workspace.rows,
+        )?;
+
+        // ∂ log L/∂η_exit = δw − w·e^{η_exit}, ∂ log L/∂η_entry = w·e^{η_entry},
+        // ∂ log L/∂s = δw/s.
+        let rows = &workspace.rows;
+        workspace.exit_score.assign(&rows.w_event);
+        workspace.exit_score -= &rows.w_hess_exit;
+        let mut time_score = fast_atv(x_exit, &workspace.exit_score);
+        time_score += &fast_atv(x_entry, &rows.w_hess_entry);
+        time_score += &fast_atv(x_derivative, &rows.w_event_inv_deriv);
+        gradient
+            .slice_mut(ndarray::s![..p_time])
+            .assign(&time_score);
+        if let Some(design) = covariates.filter(|design| design.ncols() > 0) {
+            workspace.exit_score += &rows.w_hess_entry;
+            gradient
+                .slice_mut(ndarray::s![p_time..])
+                .assign(&fast_atv(design, &workspace.exit_score));
+        }
+        *gradient -= &self.penalties.gradient(beta);
+        Ok(-nll - self.penalties.deviance(beta))
+    }
+
+    pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
+        if beta.len() != self.coefficient_dim() {
+            crate::bail_invalid_estim!("survival beta dimension mismatch");
+        }
+
+        let n = self.nrows();
+        let p = self.coefficient_dim();
+
+        // Royston-Parmar contract used throughout the engine:
+        //   eta(t) = log(H(t)), where H(t) is cumulative hazard.
+        //
+        // With row-vectors (per subject i):
+        //   a1_i^T := x_exit_i^T,  a0_i^T := x_entry_i^T,  d_i^T := x_derivative_i^T
+        // and scalars:
+        //   eta1_i = a1_i^T beta,  eta0_i = a0_i^T beta,  s_i = d_i^T beta.
+        //
+        // The per-subject negative log-likelihood used below is
+        //   NLL_i(beta) = exp(eta1_i) - exp(eta0_i) - delta_i * (eta1_i + log(s_i)),
+        // with delta_i = event_target_i.
+        //
+        // This is exactly the form whose derivatives are:
+        //   grad_i = exp(eta1_i) a1_i - exp(eta0_i) a0_i - delta_i * (a1_i + d_i / s_i)
+        //   Hess_i = exp(eta1_i) a1_i a1_i^T - exp(eta0_i) a0_i a0_i^T
+        //            + delta_i * (d_i d_i^T) / s_i^2.
+        //
+        // Monotonicity is enforced through linear inequality constraints on the
+        // derivative design. This keeps the baseline smoothing penalty on the
+        // actual spline coefficients and preserves zero-deviation as beta=0.
+        //
+        // The loop below computes exact beta-space derivatives and then adds penalties.
+        // Total predictor = target offset + learned deviation.
+        // This is the same architecture used for flexible binary links:
+        // principled default, plus penalized wiggle/deviation.
+        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
+        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
+        let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
+
+        let bands = self.predictor_bands(beta);
+        let mut workspace = self
+            .workspace
+            .lock()
+            .expect("survival workspace mutex was not poisoned by a panicking holder");
+        let (nll, nll_magnitude) = self.accumulate_rows(
+            &eta_entry,
+            &eta_exit,
+            &derivative_raw,
+            &bands,
+            &mut workspace,
+        )?;
+        let SurvivalWorkspace {
+            w_event,
+            w_event_inv_deriv,
+            w_event_outer,
+            w_hess_exit,
+            w_hess_entry,
+        } = &mut *workspace;
 
         // Phase 2: BLAS-accelerated Hessian and gradient via faer.
         //   H_interval = X_exit^T diag(w_exit) X_exit - X_entry^T diag(w_entry) X_entry
@@ -2771,7 +2952,7 @@ impl WorkingModelSurvival {
         let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
         let deriv_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
         let guard = self.derivative_guard();
-        let (_, _, derivative_band) = self.predictor_bands(beta);
+        let derivative_band = self.predictor_bands(beta).derivative;
 
         let mut row_exit = vec![0.0_f64; p];
         let mut row_entry = vec![0.0_f64; p];
@@ -2843,7 +3024,7 @@ impl WorkingModelSurvival {
         let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
         let deriv_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
         let guard = self.derivative_guard();
-        let (_, _, derivative_band) = self.predictor_bands(beta);
+        let derivative_band = self.predictor_bands(beta).derivative;
 
         let mut row_exit = vec![0.0_f64; p];
         let mut row_entry = vec![0.0_f64; p];
@@ -2973,7 +3154,7 @@ impl WorkingModelSurvival {
         let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
         let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
 
-        let (_, _, derivative_band) = self.predictor_bands(beta);
+        let derivative_band = self.predictor_bands(beta).derivative;
         let mut r_exit = Array1::<f64>::zeros(n);
         let mut r_entry = Array1::<f64>::zeros(n);
         let mut r_deriv = Array1::<f64>::zeros(n);
@@ -5931,7 +6112,11 @@ mod tests {
             .expect("nonnegative derivative design and offsets");
         let beta = array![10.0, 5.0];
         let growth = gam_linalg::roundoff::accumulation_growth(3);
-        let (exit, entry, derivative) = model.predictor_bands(&beta);
+        let PredictorBands {
+            exit,
+            entry,
+            derivative,
+        } = model.predictor_bands(&beta);
         for (label, band, magnitude) in [
             ("exit", exit[0], 57.0),
             ("entry", entry[0], 22.0),
@@ -5958,6 +6143,118 @@ mod tests {
             None,
             "a derivative beyond its band must still be refused"
         );
+    }
+
+    /// The sampler's posterior evaluation is the fit's: the value and gradient
+    /// `update_state` reports, for the flat and the shared-covariate layouts, with
+    /// delayed entry, case weights, offsets and penalties all in force.
+    #[test]
+    fn log_posterior_and_gradient_is_the_working_state_objective() {
+        let n = 23;
+        let age_entry = Array1::from_shape_fn(n, |i| if i % 3 == 0 { 0.0 } else { 0.2 + 0.01 * i as f64 });
+        let age_exit = Array1::from_shape_fn(n, |i| 0.8 + 0.11 * i as f64);
+        let event_target = Array1::from_shape_fn(n, |i| u8::from(i % 2 == 0));
+        let event_competing = Array1::<u8>::zeros(n);
+        let sampleweight = Array1::from_shape_fn(n, |i| if i == 4 { 0.0 } else { 0.5 + 0.1 * i as f64 });
+        let time = |t: f64| [(1.0 + t).ln(), t * t / 10.0];
+        let time_entry = Array2::from_shape_fn((n, 2), |(i, j)| time(age_entry[i])[j]);
+        let time_exit = Array2::from_shape_fn((n, 2), |(i, j)| time(age_exit[i])[j]);
+        let time_derivative = Array2::from_shape_fn((n, 2), |(i, j)| {
+            [1.0 / (1.0 + age_exit[i]), age_exit[i] / 5.0][j]
+        });
+        let covariates = Array2::from_shape_fn((n, 11), |(i, j)| ((i * (j + 2)) as f64).sin());
+        let offset_entry = Array1::from_shape_fn(n, |i| -0.3 + 0.02 * i as f64);
+        let offset_exit = Array1::from_shape_fn(n, |i| -0.1 + 0.02 * i as f64);
+        let offset_derivative = Array1::from_elem(n, 0.05);
+        let penalties = || {
+            PenaltyBlocks::new(vec![
+                PenaltyBlock {
+                    matrix: array![[2.0, -1.0], [-1.0, 1.0]],
+                    lambda: 0.7,
+                    range: 0..2,
+                    nullspace_dim: 0,
+                },
+                PenaltyBlock {
+                    matrix: Array2::eye(11),
+                    lambda: 1.3,
+                    range: 2..13,
+                    nullspace_dim: 0,
+                },
+            ])
+        };
+        let offsets = || SurvivalBaselineOffsets {
+            eta_entry: offset_entry.view(),
+            eta_exit: offset_exit.view(),
+            derivative_exit: offset_derivative.view(),
+        };
+        let stack = |time: &Array2<f64>, covariates: &Array2<f64>| {
+            ndarray::concatenate(Axis(1), &[time.view(), covariates.view()]).expect("stack")
+        };
+        let x_entry = stack(&time_entry, &covariates);
+        let x_exit = stack(&time_exit, &covariates);
+        let x_derivative = stack(&time_derivative, &Array2::zeros((n, 11)));
+        let flat = survival_model_with_offsets(
+            survival_inputs(
+                &age_entry,
+                &age_exit,
+                &event_target,
+                &event_competing,
+                &sampleweight,
+                &x_entry,
+                &x_exit,
+                &x_derivative,
+            ),
+            Some(offsets()),
+            penalties(),
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
+            SurvivalSpec::Net,
+        )
+        .expect("flat model");
+        let shared = WorkingModelSurvival::from_time_covariate_inputswith_offsets(
+            SurvivalTimeCovarInputs {
+                age_entry: age_entry.view(),
+                age_exit: age_exit.view(),
+                event_target: event_target.view(),
+                event_competing: event_competing.view(),
+                sampleweight: sampleweight.view(),
+                time_entry,
+                time_exit,
+                time_derivative,
+                covariates: Arc::new(covariates),
+                monotonicity_constraint_rows: None,
+                monotonicity_constraint_offsets: None,
+            },
+            Some(offsets()),
+            penalties(),
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
+            SurvivalSpec::Net,
+        )
+        .expect("shared model");
+        let beta = Array1::from_shape_fn(13, |j| if j < 2 { 0.4 + j as f64 } else { 0.1 * (j as f64).cos() });
+        for model in [&flat, &shared] {
+            let state = model.update_state(&beta).expect("working state");
+            let mut workspace = model.posterior_workspace();
+            let mut gradient = Array1::<f64>::zeros(13);
+            // A second evaluation in the same buffers must not see the first.
+            for _ in 0..2 {
+                let value = model
+                    .log_posterior_and_gradient(&beta, &mut workspace, &mut gradient)
+                    .expect("log posterior");
+                let expected = state.log_likelihood - 0.5 * state.penalty_term;
+                assert!((value - expected).abs() <= 1e-12 * expected.abs().max(1.0));
+                for (actual, negated) in gradient.iter().zip(&state.gradient) {
+                    assert!((actual + negated).abs() <= 1e-11 * negated.abs().max(1.0));
+                }
+            }
+            let mut decreasing = beta.clone();
+            decreasing[1] = -5.0;
+            assert!(
+                model
+                    .log_posterior_and_gradient(&decreasing, &mut workspace, &mut gradient)
+                    .is_err(),
+                "a decreasing cumulative hazard has no posterior density"
+            );
+        }
     }
 
     #[test]
