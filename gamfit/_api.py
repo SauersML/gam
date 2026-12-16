@@ -176,7 +176,6 @@ def fit(
         Binomial/Bernoulli link spellings accept
         ``"-logit"``, ``"-probit"``, ``"-cloglog"``, or a parenthesized link
         such as ``"bernoulli(probit)"``. Specialized values include
-        ``"gaussian-location-scale"`` when ``noise_formula`` is supplied,
         ``"bernoulli-marginal-slope"``, ``"royston-parmar"``, and
         ``"transformation-normal"``, a conditional transformation model
         ``h(Y | x) ~ N(0, 1)``. With ``family="auto"`` (the default) the
@@ -321,6 +320,13 @@ def fit(
         not use it. The model notes say which. A model of another formula, or
         one recording no point (fitted before this version: refit it), is
         refused by name.
+    precision_hyperpriors:
+        Gamma priors on the smoothing parameters, as ``{label: (shape, rate)}``. A label is
+        the name of a term, such as ``"g"`` for ``group(g)``, or ``"g:0"`` for the first of its
+        penalties. An unknown label is refused with a list of the known ones. ``(1, 0)`` is
+        the flat prior that every other penalty has, and a large shape holds the smoothing
+        parameter near ``shape / rate``. Read by standard fits and by the survival
+        likelihoods ``"transformation"`` and ``"weibull"``; other fits refuse it.
     config:
         Request fields that have no dedicated keyword, such as
         ``group_metadata``. A key that
