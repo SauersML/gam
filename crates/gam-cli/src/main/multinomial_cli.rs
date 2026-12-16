@@ -1,69 +1,23 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MULTINOMIAL_MODEL_CLASS, MultinomialFitRequest, MultinomialModelEnvelope,
-    MultinomialSavedModel, MultinomialSpreadDecline, fit_penalized_multinomial_formula,
-    predict_multinomial_formula, predict_multinomial_formula_with_se,
+    MultinomialSavedModel, MultinomialSpreadDecline, predict_multinomial_formula,
+    predict_multinomial_formula_with_se,
 };
 
-/// Peek a model file's JSON discriminator to detect a persisted multinomial
-/// envelope before committing to a full `SavedModel` deserialize. Returns
-/// `false` for a standard `SavedModel` file (no matching discriminator) and for
-/// an unreadable / non-JSON file — in the latter case the caller's own
-/// `SavedModel::load_from_path` surfaces the real error.
-pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    value.get("model_class").and_then(|v| v.as_str()) == Some(MULTINOMIAL_MODEL_CLASS)
-}
-
-/// Reject a multinomial model at the entry of a post-fit command that has no
-/// multinomial path (`diagnose` / `sample` / `generate` / `report`). The Python
-/// surface exposes only `fit`/`predict`/`summary` for the multinomial family, so
-/// this is a clean parity boundary rather than a deferral — it turns the
-/// otherwise-cryptic `SavedModel` JSON parse failure into a directed message.
-pub(crate) fn reject_multinomial_model(path: &Path, command: &str) -> Result<(), String> {
-    if is_multinomial_model_file(path) {
-        return Err(format!(
+/// Load a model for a command that has no multinomial form.
+pub(crate) fn load_formula_model(path: &Path, command: &str) -> CliResult<SavedModel> {
+    match Model::load(path)? {
+        Model::Formula(model) => Ok(model),
+        Model::Multinomial(_) => Err(format!(
             "`gam {command}` does not support multinomial models; multinomial supports `fit` and \
              `predict` (per-class softmax probabilities)"
-        ));
+        )
+        .into()),
     }
-    Ok(())
 }
 
-fn load_multinomial_model(path: &Path) -> Result<MultinomialSavedModel, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read multinomial model '{}': {e}", path.display()))?;
-    let envelope = MultinomialModelEnvelope::from_json_bytes(&bytes).map_err(|e| {
-        format!(
-            "failed to parse multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
-    Ok(envelope.saved)
-}
-
-fn write_multinomial_model(path: &Path, saved: MultinomialSavedModel) -> Result<(), String> {
-    let bytes = MultinomialModelEnvelope::new(saved)
-        .map_err(|e| e.to_string())?
-        .to_json_bytes()
-        .map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| {
-        format!(
-            "failed to write multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
-    cli_out!("saved model: {}", path.display());
-    Ok(())
-}
-
-fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
+pub(crate) fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
     let reference = saved.class_levels.last().map(String::as_str).unwrap_or("?");
     cli_out!(
         "multinomial fit | classes={} | reference={} | p_per_class={} | iterations={} | \
@@ -100,72 +54,18 @@ fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
     }
 }
 
-/// Fit a penalized multinomial-logit GAM from a Wilkinson formula through the
-/// same `fit_penalized_multinomial_formula` driver the Python surface uses, then
-/// persist the resulting model. Dispatched from `run_fit` before the standard
-/// service because the multinomial artifact is a softmax multi-output model, not
-/// a scalar `SavedModel`.
-pub(crate) fn run_fit_multinomial(
-    data: &Path,
-    out: &Path,
-    formula: &str,
-    fit_config: &FitConfig,
-) -> CliResult<()> {
-    // Refusals of settings the softmax family cannot use. They read the resolved
-    // configuration, so a `--request` document meets the same refusals as the flags.
-    // The softmax link is fixed and the fit runs
-    // a single joint softmax likelihood, so the location-scale / marginal-slope
-    // / link-deviation controls have no meaning here; reject rather than
-    // silently ignore.
-    if fit_config.noise_formula.is_some() {
-        return Err("--predict-noise is not supported for --family multinomial".into());
-    }
-    if fit_config.slope_formula.is_some() || fit_config.z_column.is_some() {
-        return Err("--slope-formula/--z-column is not supported for --family multinomial".into());
-    }
-    if fit_config.transformation_normal {
-        return Err("--transformation-normal conflicts with --family multinomial".into());
-    }
-    if fit_config.firth {
-        return Err(
-            "--firth is not accepted for --family multinomial: the Firth/Jeffreys separation \
-             stabilizer is armed automatically when the fit detects complete separation"
-                .into(),
-        );
-    }
-    if fit_config.frailty != gam::families::survival::lognormal_kernel::FrailtySpec::None {
-        return Err("frailty options are not supported for --family multinomial".into());
-    }
-    // Case weights (`--weights-column` → `fit_config.weight_column`) are
-    // honored by the shared driver; offsets, every link spelling and the other
-    // config fields the softmax family cannot consume are rejected with a typed
-    // error inside `fit_penalized_multinomial_formula`, shared with the Python
-    // surface.
-    let dataset = load_fit_dataset(data, formula, fit_config, true)?;
-    let automatic = gam::families::fit_orchestration::expand_automatic_fit_formula(
-        formula, &dataset, fit_config,
-    )?;
-    print_inference_summary(&automatic.notes, &[]);
-    let saved = fit_penalized_multinomial_formula(&MultinomialFitRequest::new(
-        &dataset,
-        &automatic.formula,
-        fit_config,
-    ))
-    .map_err(|error| CliError::from(error).context("multinomial fit failed"))?;
-    print_multinomial_fit_summary(&saved);
-    Ok(write_multinomial_model(out, saved)?)
-}
-
 /// Predict per-class softmax probabilities for a persisted multinomial model.
-/// Dispatched from `run_predict` on the multinomial file discriminator. Emits a
+/// Emits a
 /// CSV with one `prob_<class>` column per training class (columns aligned to the
 /// saved `class_levels` order); with `--uncertainty`, appends per-class
 /// delta-method standard-error columns `prob_se_<class>` when the saved model
 /// carries the joint coefficient covariance, and a `prob_se_decline` column. A
 /// row with no publishable standard error leaves its `prob_se_<class>` cells
 /// empty and names why in `prob_se_decline`; every other row publishes (#1082).
-pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> {
-    let saved = load_multinomial_model(&args.model)?;
+pub(crate) fn run_predict_multinomial(
+    args: &PredictArgs,
+    saved: &MultinomialSavedModel,
+) -> Result<(), String> {
     let parsed = parse_formula(&saved.formula)?;
 
     // Prediction is for label-free new data: request the formula's feature
@@ -203,7 +103,7 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
                     .to_string(),
             );
         }
-        let (probs, prob_se) = predict_multinomial_formula_with_se(&saved, &ds)
+        let (probs, prob_se) = predict_multinomial_formula_with_se(saved, &ds)
             .map_err(|e| format!("multinomial predict failed: {e}"))?;
         (probs, Some(prob_se))
     } else {
@@ -212,7 +112,7 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
         // surface reports (SPEC: never MAP). The plug-in softmax at the
         // posterior mode stays a library function for its callers, but it is
         // not a CLI estimand.
-        let probs = predict_multinomial_formula(&saved, &ds)
+        let probs = predict_multinomial_formula(saved, &ds)
             .map_err(|e| format!("multinomial predict failed: {e}"))?;
         (probs, None)
     };

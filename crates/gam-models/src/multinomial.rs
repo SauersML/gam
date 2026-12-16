@@ -1805,9 +1805,11 @@ fn fit_penalized_multinomial_firth(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultinomialSavedModel {
-    /// The training formula, verbatim. Stored so Python's `summary()` and
-    /// any round-trip persistence path can echo what was fit.
+    /// The fitted formula, with an automatic `.` term written out.
     pub formula: String,
+    /// Where the fitted model differs from the literal request.
+    #[serde(default)]
+    pub inference_notes: Vec<String>,
     /// Names of the *training* response levels in canonical order. The last
     /// entry is the reference class (η = 0); the first `K - 1` carry the
     /// active linear-predictor blocks. Class permutations are forbidden:
@@ -3108,6 +3110,16 @@ pub struct MultinomialModelEnvelope {
     pub saved: MultinomialSavedModel,
 }
 
+/// Whether `bytes` are a saved multinomial model, by the document's class tag.
+pub fn is_saved_multinomial(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Tag {
+        model_class: Option<String>,
+    }
+    serde_json::from_slice::<Tag>(bytes)
+        .is_ok_and(|tag| tag.model_class.as_deref() == Some(MULTINOMIAL_MODEL_CLASS))
+}
+
 impl MultinomialModelEnvelope {
     /// Wrap a fitted model with the canonical `model_class` tag.
     pub fn new(saved: MultinomialSavedModel) -> Result<Self, EstimationError> {
@@ -3924,15 +3936,22 @@ fn multinomial_joint_penalty_operator(
 pub fn fit_penalized_multinomial_formula(
     request: &MultinomialFitRequest<'_>,
 ) -> Result<MultinomialSavedModel, EstimationError> {
-    if let std::borrow::Cow::Owned(kept) =
-        crate::fit_orchestration::drop_zero_weight_rows(request.data, request.config)
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-    {
-        return fit_penalized_multinomial_formula(&MultinomialFitRequest {
-            data: &kept,
-            ..*request
-        });
-    }
+    let invalid = |error: crate::fit_orchestration::WorkflowError| {
+        EstimationError::InvalidInput(error.to_string())
+    };
+    let rows = crate::fit_orchestration::drop_zero_weight_rows(request.data, request.config)
+        .map_err(invalid)?;
+    let automatic = crate::fit_orchestration::expand_automatic_fit_formula(
+        request.formula,
+        &rows,
+        request.config,
+    )
+    .map_err(invalid)?;
+    let request = &MultinomialFitRequest {
+        data: &rows,
+        formula: &automatic.formula,
+        ..*request
+    };
     let PenalizedMultinomialFormulaParts {
         family,
         blocks,
@@ -4750,6 +4769,7 @@ pub fn fit_penalized_multinomial_formula(
 
     Ok(MultinomialSavedModel {
         formula: formula.to_string(),
+        inference_notes: automatic.notes,
         class_levels: class_levels.clone(),
         reference_class_index: class_levels.len() - 1,
         resolved_termspec: spec,

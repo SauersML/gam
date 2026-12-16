@@ -484,65 +484,7 @@ fn fit_penalized_multinomial_pyfunc<'py>(
     Ok(out.unbind())
 }
 
-// ---------------------------------------------------------------------------
-// Formula-driven multinomial pipeline (Slice A of #328)
-// ---------------------------------------------------------------------------
-//
-// The high-level `gamfit.fit(data, formula, family='multinomial')` Python
-// entry routes through `fit_table`, which calls `fit_multinomial_dataset`
-// below. The Rust core
-// in `gam::families::multinomial::fit_penalized_multinomial_formula` parses
-// the formula, materialises the term-collection design + penalty blocks the
-// same way the standard workflow does, one-hot-encodes the categorical
-// response, and runs `fit_penalized_multinomial` at a uniform initial
-// smoothing parameter. REML / LAML λ selection is the next slice.
-//
-// Round-trip format: `serde_json::to_vec(&MultinomialModelEnvelope { ... })`
-// keyed by `model_class = "multinomial"` so the Python `_model.load` path
-// can dispatch by inspecting the JSON discriminator without deserialising
-// the whole `FittedModel` struct.
-
-// The multinomial persistence envelope (the `model_class`-discriminated wrapper
-// that lets the Python load path tell a `MultinomialSavedModel` apart from the
-// scalar `FittedModel` payload) is defined once in the core so the CLI and the
-// FFI share one on-disk contract.
 use gam::families::multinomial::MultinomialModelEnvelope;
-
-/// Fit a penalized multinomial-logit GAM from a Wilkinson formula against an
-/// encoded table and return the serde-JSON `MultinomialModelEnvelope` that
-/// `gamfit.MultinomialModel` stores under `_model_bytes`.
-///
-/// `fit_table` calls this when the config family names the multinomial
-/// family (`is_multinomial_family_name`), the same predicate the CLI routes
-/// on. `fit_config` is the canonical fit-config document every formula family
-/// consumes; the typed core request honors `weights` as per-row case weights
-/// and rejects fields the softmax family cannot consume (offsets, noise
-/// formulas, manual Firth, ...) instead of silently dropping them. An automatic
-/// `.` term is expanded with the engine rule every front door shares.
-fn fit_multinomial_dataset(
-    dataset: &EncodedDataset,
-    formula: &str,
-    fit_config: &FitConfig,
-) -> PyResult<Vec<u8>> {
-    let automatic =
-        gam::families::fit_orchestration::expand_automatic_fit_formula(formula, dataset, fit_config)
-            .map_err(|err| py_value_error(err.to_string()))?;
-    // Typed engine path: `EstimationError` → matching `gamfit.*Error`
-    // subclass via `estimation_error_to_pyerr` (issue #343). The request
-    // carries the same defaults the CLI's `run_fit_multinomial` uses.
-    let saved = gam::families::multinomial::fit_penalized_multinomial_formula(
-        &gam::families::multinomial::MultinomialFitRequest::new(
-            dataset,
-            &automatic.formula,
-            fit_config,
-        ),
-    )
-    .map_err(estimation_error_to_pyerr)?;
-    MultinomialModelEnvelope::new(saved)
-        .map_err(estimation_error_to_pyerr)?
-        .to_json_bytes()
-        .map_err(estimation_error_to_pyerr)
-}
 
 /// Predict class probabilities for a saved multinomial model. The returned
 /// `(N_new, K)` numpy array column-aligns with `MultinomialSavedModel.class_levels`.

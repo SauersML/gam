@@ -16,12 +16,6 @@ pub(crate) fn fixed_hazard_multiplier_from_saved_family(
     fixed_latent_hazard_frailty(frailty, "saved latent survival/binary model")
 }
 
-pub(crate) fn write_model_json(path: &Path, model: &SavedModel) -> Result<(), String> {
-    model.save_to_path(path)?;
-    cli_out!("saved model: {}", path.display());
-    Ok(())
-}
-
 /// Report a fit's notes. Advisories (the model differs from the literal
 /// request) go to stderr; informational notes (defaults chosen on the user's
 /// behalf) are logged at debug level, shown with `-v`, and stay in the saved

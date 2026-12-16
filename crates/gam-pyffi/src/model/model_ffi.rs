@@ -1339,39 +1339,6 @@ fn fit_table(
     // SIGALRM handlers, etc.) can run while the Rust solver is in progress.
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
-    // The multinomial-logit family is a vector-response fit with its own
-    // driver and persistence envelope; route it here on the same predicate the
-    // CLI uses, so callers read the model kind off the returned bytes
-    // (`saved_model_kind`) instead of re-deriving it from the family name.
-    // A refused configuration is an `InvalidConfigurationError` here exactly as
-    // it is once the fit runs (`fit_dataset_impl`), not a bare `GamfitError`.
-    let fit_config = parse_fit_config(config_json.as_deref())
-        .map_err(|reason| {
-            workflow_error_to_pyerr(
-                py,
-                gam::families::fit_orchestration::WorkflowError::InvalidConfig { reason },
-            )
-        })?;
-    if fit_config
-        .family
-        .as_deref()
-        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name)
-    {
-        if warm_start_model.is_some() {
-            return Err(py_value_error(
-                "warm_start_from is not supported for multinomial fits".to_string(),
-            ));
-        }
-        if fisher_rao_w.is_some() {
-            return Err(py_value_error(
-                "fisher_rao_w is not supported for multinomial fits".to_string(),
-            ));
-        }
-        let model_bytes = detach_pyresult(py, "fit_multinomial", move || {
-            fit_multinomial_dataset(&dataset, &formula, &fit_config)
-        })?;
-        return Ok(PyBytes::new(py, &model_bytes).unbind());
-    }
     let fisher_values = fisher_rao_w.as_ref().map(|w| w.as_array().to_owned());
     let model_bytes = detach_workflow_result(py, "fit_table", move || {
         fit_dataset_impl(
@@ -1480,23 +1447,18 @@ fn saved_model_kind(model_bytes: Vec<u8>) -> String {
         return kind;
     }
     #[derive(Deserialize)]
-    struct ContainerTags {
-        #[serde(default)]
+    struct ContainerTag {
         schema: Option<String>,
-        #[serde(default)]
-        model_class: Option<String>,
     }
-    let gam_kind = gam::inference::model::SAVED_MODEL_KIND.to_string();
-    let Ok(tags) = serde_json::from_slice::<ContainerTags>(&model_bytes) else {
-        return gam_kind;
-    };
-    if tags.schema.as_deref() == Some(RESPONSE_GEOMETRY_SCHEMA) {
+    if serde_json::from_slice::<ContainerTag>(&model_bytes)
+        .is_ok_and(|tag| tag.schema.as_deref() == Some(RESPONSE_GEOMETRY_SCHEMA))
+    {
         return "response_geometry".to_string();
     }
-    if tags.model_class.as_deref() == Some(gam::families::multinomial::MULTINOMIAL_MODEL_CLASS) {
+    if gam::families::multinomial::is_saved_multinomial(&model_bytes) {
         return "multinomial".to_string();
     }
-    gam_kind
+    gam::inference::model::SAVED_MODEL_KIND.to_string()
 }
 
 /// Write a saved gamfit model's bytes to `path` through the one saved-model

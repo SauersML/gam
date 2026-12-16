@@ -1595,23 +1595,23 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
             .to_string()
             .into());
     }
-    // A multinomial model persists as its own softmax-envelope file, not a
-    // scalar `SavedModel`; dispatch on the file discriminator before the
-    // standard load so `SavedModel::load_from_path` is never handed one.
-    if is_multinomial_model_file(&args.model) {
-        if args.conformal {
-            return Err("--conformal supports standard models only".to_string().into());
-        }
-        if args.observation_interval {
-            return Err("--observation-interval supports standard models only: a \
-                        multinomial prediction publishes no observation band"
-                .to_string()
-                .into());
-        }
-        return run_predict_multinomial(&args).map_err(CliError::from);
-    }
     let phase_start = std::time::Instant::now();
-    let model = SavedModel::load_from_path(&args.model)?;
+    let loaded = Model::load(&args.model)?;
+    let model = match loaded {
+        Model::Formula(model) => model,
+        Model::Multinomial(saved) => {
+            if args.conformal {
+                return Err("--conformal supports standard models only".to_string().into());
+            }
+            if args.observation_interval {
+                return Err("--observation-interval supports standard models only: a \
+                            multinomial prediction publishes no observation band"
+                    .to_string()
+                    .into());
+            }
+            return Ok(run_predict_multinomial(&args, &saved)?);
+        }
+    };
     log::debug!(
         "[PHASE] predict load-model done elapsed={:.3}s",
         phase_start.elapsed().as_secs_f64()
@@ -1705,7 +1705,7 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
 /// ordinary CTM prediction is the response-scale conditional mean and does not
 /// consume the observed response.
 pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResult<()> {
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "transformation-score")?;
     if model.predict_model_class() != PredictModelClass::TransformationNormal {
         return Err(format!(
             "gam transformation-score requires a transformation-normal model; got {}",
@@ -1777,7 +1777,7 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
 /// (gam#3016). gamfit returns the same values from
 /// `Model.latent_conditional_residual`.
 pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "latent-residual")?;
     let columns = model
         .latent_conditional_residual_columns()?
         .into_iter()

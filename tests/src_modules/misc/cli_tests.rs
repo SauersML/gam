@@ -11,7 +11,7 @@ use super::{
 };
 use super::{
     Cli, Command, FitArgs, InferenceCovarianceMode, PredictArgs, SampleArgs, log_level_for_verbosity,
-    run_fit, run_partial_effect, run_predict, run_sample, write_model_json,
+    run_fit, run_partial_effect, run_predict, run_sample,
 };
 use crate::config_resolve::{
     SurvivalInverseLinkInput, parse_survival_inverse_link as parse_config_survival_inverse_link,
@@ -1303,7 +1303,8 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
     payload.data_schema = Some(bounded_cli_schema());
     payload.resolved_termspec = Some(bounded_cli_termspec());
     payload.set_training_feature_metadata(vec!["x".to_string(), "y".to_string()], vec![]);
-    write_model_json(&model_path, &SavedModel::from_payload(payload))
+    SavedModel::from_payload(payload)
+        .save_to_path(&model_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write model", e));
 
     let err = run_sample(SampleArgs {
@@ -1956,10 +1957,10 @@ fn cli_request_document_marginal_slope_settings_reach_the_route() {
     );
 }
 
-/// `run_fit_multinomial` refused the settings a softmax fit cannot use by reading
+/// The multinomial fit refused the settings a softmax fit cannot use by reading
 /// the flags, which conflict with `--request`. A request document's settings
 /// therefore got past those refusals. The refusal must be the same whichever entry
-/// point supplied the setting, and it comes before the data is read.
+/// point supplied the setting.
 #[test]
 fn cli_request_document_firth_is_refused_for_multinomial() {
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
@@ -1992,7 +1993,7 @@ fn cli_request_document_firth_is_refused_for_multinomial() {
         .expect_err("multinomial must refuse Firth")
         .to_string();
     assert!(
-        from_flags.contains("--firth is not accepted for --family multinomial"),
+        from_flags.contains("manual firth is not accepted for the multinomial family"),
         "unexpected refusal from flags: {from_flags}"
     );
 
@@ -2010,7 +2011,7 @@ fn cli_request_document_firth_is_refused_for_multinomial() {
         .expect_err("multinomial must refuse a request document's Firth setting")
         .to_string();
     assert!(
-        from_request.contains("--firth is not accepted for --family multinomial"),
+        from_request.contains("manual firth is not accepted for the multinomial family"),
         "a --request document's firth must meet the multinomial refusal: {from_request}"
     );
 }
@@ -3560,7 +3561,8 @@ fn posterior_mean_prediction_for_model(model: &SavedModel) -> f64 {
     let model_path = td.path().join("model.json");
     let data_path = td.path().join("new_data.csv");
     let out_path = td.path().join("pred.csv");
-    write_model_json(&model_path, model)
+    model
+        .save_to_path(&model_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write saved model", e));
     fs::write(&data_path, "unused\n0\n")
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write prediction data", e));
@@ -4823,7 +4825,8 @@ fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
             "build bernoulli marginal-slope saved model", e
         )
     });
-    write_model_json(&model_path, &model)
+    model
+        .save_to_path(&model_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write saved marginal-slope model", e));
     fs::write(&data_path, "z\n3.0\n")
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "write prediction data", e));

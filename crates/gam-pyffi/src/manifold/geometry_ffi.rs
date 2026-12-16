@@ -3644,6 +3644,18 @@ fn fit_dataset_impl(
     // Solver progress (`[OUTER step]`, …) reaches Python as `debug` records on
     // the `gamfit` logger (`ffi::python_log`).
     let mut fit_config = parse_fit_config(config_json)?;
+    let multinomial = fit_config
+        .family
+        .as_deref()
+        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name);
+    for (given, name) in [
+        (fisher_rao_w.is_some(), "fisher_rao_w"),
+        (warm_start_model.is_some(), "warm_start_from"),
+    ] {
+        if multinomial && given {
+            return Err(format!("{name} is not supported for multinomial fits").into());
+        }
+    }
     if let Some(w) = fisher_rao_w {
         inject_scalar_fisher_rao_weight(&mut dataset, &mut fit_config, w)?;
     }
@@ -3658,15 +3670,10 @@ fn fit_dataset_impl(
             &fit_config,
         )?);
     }
-    let payload = gam::inference::model_payload_builders::fit_formula_to_payload(
-        formula,
-        &dataset,
-        &fit_config,
-    )?;
-    let model = FittedModel::from_payload(payload);
+    let model = gam::Model::fit(&formula, &dataset, &fit_config)?;
     // A fitted model the engine cannot serialize breaks its own persistence
     // contract; it is not a solver failure of the fit (#2937).
-    model.to_saved_bytes().map_err(|err| {
+    model.to_bytes().map_err(|err| {
         gam::families::fit_orchestration::WorkflowError::Fit(
             gam::families::fit_orchestration::FitFailure::raised(
                 gam::FailureCategory::Invariant,

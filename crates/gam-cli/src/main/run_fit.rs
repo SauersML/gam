@@ -105,24 +105,21 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         .out
         .as_ref()
         .ok_or("fit requires --out; refusing to run a training job that writes no model")?;
-    if fit_config
+    let categorical_response = fit_config
         .family
         .as_deref()
-        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name)
-    {
-        return run_fit_multinomial(&args.data, out, &formula, &fit_config);
+        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name);
+    let dataset = load_fit_dataset(&args.data, &formula, &fit_config, categorical_response)?;
+    let model = Model::fit(&formula, &dataset, &fit_config)
+        .map_err(|error| CliError::from(error).context("formula fit failed"))?;
+    print_inference_summary(model.notes(), &[]);
+    match &model {
+        Model::Formula(model) => print_fit_line(model)?,
+        Model::Multinomial(model) => print_multinomial_fit_summary(model),
     }
-    let dataset = load_fit_dataset(&args.data, &formula, &fit_config, false)?;
-    let payload = gam::inference::model_payload_builders::fit_formula_to_payload(
-        formula,
-        &dataset,
-        &fit_config,
-    )
-    .map_err(|error| CliError::from(error).context("formula fit failed"))?;
-    print_inference_summary(&payload.inference_notes, &payload.informational_notes);
-    let model = SavedModel::from_payload(payload);
-    print_fit_line(&model)?;
-    Ok(write_model_json(out, &model)?)
+    model.save(out)?;
+    cli_out!("saved model: {}", out.display());
+    Ok(())
 }
 
 /// One line on a finished fit: what was fitted, how it ended and its criterion.

@@ -45,6 +45,8 @@ pub(crate) use gam_predict::{
     predict_gam_posterior_meanwith_backend, predict_gamwith_uncertainty,
 };
 
+pub(crate) use gam::Model;
+
 pub(crate) use gam::report;
 
 pub(crate) use gam::probability::{inverse_gaussian_cdf, standard_normal_quantile};

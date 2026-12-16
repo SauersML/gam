@@ -79,8 +79,7 @@ fn saved_alo_report_data(
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     validate_positive_optional_usize("--samples", args.samples)?;
-    reject_multinomial_model(&args.model, "sample")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "sample")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
@@ -224,8 +223,7 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "generate")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "generate")?;
 
     let ds = load_datasetwith_model_schema(&args.data, &model)?;
     require_dataset_rows("generate", &args.data, ds.values.nrows())?;
@@ -363,8 +361,7 @@ pub(crate) fn run_generate_unified(
 }
 
 pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "summary")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "summary")?;
     let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
     // `--json` prints the payload itself, the document gamfit's
     // `Model.summary()` reads; otherwise one renderer owns the text, and
@@ -383,8 +380,7 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "report")?;
-    let model = SavedModel::load_from_path(&args.model)?;
+    let model = load_formula_model(&args.model, "report")?;
     // The report card of the saved model has one owner, which gamfit's
     // `Model.report()` renders too. This command adds only what the data it is
     // given can show.
