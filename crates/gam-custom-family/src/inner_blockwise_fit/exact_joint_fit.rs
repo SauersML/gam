@@ -42,10 +42,10 @@ fn stationarity_bands(
     Ok(data)
 }
 
-/// The band of `∇ℓ` where the workspace measures the row summands of its gradient (#2976), with
-/// the error they inherit from their predictors where it measures that as well. Near a mode the
-/// gradient is small while its rows are not, so a band read off the gradient is too narrow.
-fn measured_gradient_bands(
+/// The band of `∇ℓ` from the sum over its rows, where the workspace measures their magnitudes
+/// (#2976). Near a mode the gradient is small while its rows are not, so a band read off the
+/// gradient is too narrow.
+fn row_sum_bands(
     workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     total_p: usize,
 ) -> Result<Option<Array1<f64>>, CustomFamilyError> {
@@ -55,25 +55,32 @@ fn measured_gradient_bands(
     let Some(accumulation) = workspace.joint_gradient_accumulation()? else {
         return Ok(None);
     };
-    let growth = gam_linalg::roundoff::accumulation_growth(accumulation.accumulation_depth);
-    let mut bands = accumulation.absolute_sums.mapv(|sum| growth * sum);
-    let formation = workspace.joint_gradient_formation_bands()?;
-    if bands.len() != total_p || formation.as_ref().is_some_and(|band| band.len() != total_p) {
+    if accumulation.absolute_sums.len() != total_p {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
-                "joint Newton: the measured gradient bands do not have {total_p} coordinates"
+                "joint Newton: the measured gradient sums do not have {total_p} coordinates"
             ),
         });
     }
-    if let Some(formation) = formation {
-        bands += &formation;
-    }
-    Ok(Some(bands))
+    let growth = gam_linalg::roundoff::accumulation_growth(accumulation.accumulation_depth);
+    Ok(Some(accumulation.absolute_sums * growth))
+}
+
+/// The band of `∇ℓ` from the rounding of the predictors it is evaluated at.
+///
+/// `η = Xβ` is formed to within `γ_{p+1}|X||β|`, and an error `δη` moves the score by `XᵀWδη`. For
+/// `W ⪰ 0` Cauchy and Schwarz bound that by `γ_{p+1}·√H_ii·Σ_j |β_j|√H_jj` with `H = XᵀWX`, so the
+/// diagonal of the likelihood's Hessian is enough. Where that curvature is indefinite the band is an
+/// estimate. Rounding in the offsets is not in it.
+fn predictor_rounding_bands(hessian: &Array2<f64>, beta: &Array1<f64>) -> Array1<f64> {
+    let root = hessian.diag().mapv(|curvature| curvature.abs().sqrt());
+    let size = root.dot(&beta.mapv(f64::abs));
+    root * (gam_linalg::roundoff::accumulation_growth(beta.len() + 1) * size)
 }
 
 #[cfg(test)]
 mod rounding_tests {
-    use super::{inf_norm, stationarity_bands};
+    use super::{inf_norm, predictor_rounding_bands, stationarity_bands};
     use gam_problem::{JointPenaltyBundle, JointPenaltySpec};
     use ndarray::{Array1, Array2, array};
     use std::sync::Arc;
@@ -109,6 +116,33 @@ mod rounding_tests {
             0.0,
             "matrix norm alone must not certify a nonstationary mode",
         );
+    }
+
+    /// Two predictors of one row are coupled, and their weights lie twelve decades apart.
+    #[test]
+    fn the_predictor_band_holds_the_rounding_of_every_row_4592() {
+        let design = array![[1.0, 0.3, -2.0], [1.0, -0.7, 0.5], [1.0, 1.1, 40.0]];
+        let output = [0, 1, 1];
+        let weights = [
+            [[1e12, 9e5], [9e5, 1.0]],
+            [[2.0, -1.0], [-1.0, 3e6]],
+            [[0.0, 0.0], [0.0, 5.0]],
+        ];
+        let beta = array![12.0, -7.0, 0.01];
+        let weighted = |row: usize, i: usize, j: usize| {
+            design[[row, i]] * weights[row][output[i]][output[j]] * design[[row, j]]
+        };
+        let hessian = Array2::from_shape_fn((3, 3), |(i, j)| {
+            (0..3).map(|row| weighted(row, i, j)).sum::<f64>()
+        });
+        let bands = predictor_rounding_bands(&hessian, &beta);
+        for i in 0..3 {
+            let moved: f64 = (0..3)
+                .flat_map(|row| (0..3).map(move |j| (row, j)))
+                .map(|(row, j)| (weighted(row, i, j) * beta[j]).abs())
+                .sum();
+            assert!(bands[i] >= gam_linalg::roundoff::accumulation_growth(4) * moved, "{i}");
+        }
     }
 }
 
@@ -1186,10 +1220,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
 
         // ---- the certificate
         let spectrum = &model.spectrum;
-        let measured = measured_gradient_bands(at.workspace.as_ref(), total_p)?;
-        let rows_are_measured = measured.is_some();
+        let row_bands = row_sum_bands(at.workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
         let gradient_bands = stationarity_bands(
-            measured.unwrap_or(assembled_band),
+            row_bands + predictor_rounding_bands(&likelihood, &beta),
             s_lambdas,
             &beta,
             joint_bundle,
@@ -1214,8 +1247,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // With both decrements at their resolution, a true gradient within the bands of the
         // computed one may meet the target where the computed one does not (#2976). The band
         // enters per coordinate: a norm would let one settle on another's rounding.
-        if rows_are_measured
-            && residual > residual_tol
+        if residual > residual_tol
             && decrement <= bands.identified
             && weak_decrement <= bands.weakly_identified
         {
