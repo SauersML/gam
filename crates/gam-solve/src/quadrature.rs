@@ -1,172 +1,23 @@
-//! Gauss-Hermite Quadrature for Posterior Mean Predictions
+//! Expectations under a normal linear predictor: posterior means and variances of a
+//! response, and the integrated inverse-link derivatives a fit with a latent or uncertain
+//! predictor needs.
 //!
-//! This module provides functions to compute the posterior mean of predictions
-//! by integrating over the uncertainty in the linear predictor using
-//! Gauss-Hermite quadrature.
+//! `g⁻¹(μ)` is not the mean of `g⁻¹(η)` for `η ~ N(μ, σ²)`. For smooth `f`,
+//! `d/dμ E[f(η)] = E[f′(η)]`, so one evaluator per link gives the mean and its derivatives:
 //!
-//! # Background
+//! - identity, log and square root: closed forms;
+//! - probit: `E[Φ(η)] = Φ(μ/√(1 + σ²))` and its derivatives;
+//! - logit: an accelerated series with a uniform error bound (`logit_posterior_jet`);
+//! - complementary log-log and the Royston–Parmar survival `e^{−e^η}`: the Laplace transform
+//!   at one of a lognormal variable, `S(μ, σ) = E[exp(−e^η)]`, in log space
+//!   (`log_survival_jet`). Shifting and tilting the normal give the rest:
+//!   `E[exp(−z·e^η)] = S(μ + ln z, σ)` and `−dS/dμ = exp(μ + σ²/2)·S(μ + σ², σ)`;
+//! - the reciprocal links: Dawson's integral and its relatives;
+//! - every other link: the trapezoid rule, halved until it settles (`settled_trapezoid`).
 //!
-//! Standard predictions return `g⁻¹(η̂)` where `η̂` is the point estimate (mode).
-//! For curved link functions like logit or survival transforms, this differs from
-//! the posterior mean `E[g⁻¹(η)]` where `η ~ N(η̂, σ²)`.
-//!
-//! The posterior mean:
-//! - Is more conservative at extreme predictions
-//! - Accounts for parameter uncertainty in the final probability
-//!
-//! # Implementation
-//!
-//! We use Gauss-Hermite quadrature with adaptive node counts (7/15/21 points)
-//! based on latent uncertainty scale. This preserves speed in well-identified
-//! regions and improves tail accuracy for high-variance nonlinear transforms.
-//!
-//! The nodes and weights are computed at compile time using the Golub-Welsch
-//! algorithm, which finds eigenvalues of the symmetric tridiagonal Jacobi matrix.
-//!
-//! # Key Assumptions and Limitations
-//!
-//! Gaussian linear predictor: GHQ assumes the linear predictor η follows a
-//! Gaussian distribution. Under a multivariate normal posterior for β (from the
-//! Hessian), any linear combination η = Xβ is exactly Gaussian. This assumption
-//! is consistent with LAML (Laplace Approximate Marginal Likelihood) used for
-//! smoothing parameter selection.
-//!
-//! Non-Gaussian risk output: GHQ does NOT assume the risk is Gaussian. It
-//! correctly integrates through nonlinear link functions (sigmoid, survival
-//! transforms) to capture skewed risk distributions.
-//!
-//! Survival sensitivity: For survival models with double-exponential transforms
-//! (e.g., 1 - exp(-exp(η))), small differences in η are amplified in the tails.
-//! At extreme horizons, this tail sensitivity means GHQ-based intervals may be
-//! slightly underconfident. HMC would provide marginally more accurate tail
-//! quantiles at significant computational cost.
-//!
-//! B-spline local support: At any evaluation point, only ~k+1 spline basis
-//! functions are nonzero (typically 4 for cubic splines). However, the linear
-//! predictor can include main and interaction effects, so
-//! the total remains a sum of many terms.
-//!
-//! # Alternative: HMC
-//!
-//! For cases where the Gaussian assumption on η is questionable (very rare
-//! diseases with <500 cases, extreme non-Gaussianity in the coefficient
-//! posterior), Hamiltonian Monte Carlo could sample β directly and compute
-//! risk for each sample. This is 100-1000x more expensive but makes no
-//! distributional assumptions.
-//!
-//! Practical scope of "exact" special-function formulas:
-//! - Logistic-normal mean/variance can be written exactly with Faddeeva-series
-//!   representations and are useful as oracle references.
-//! - These formulas are mathematically exact representations distinct from the
-//!   GHQ-based moment computations used elsewhere in this module.
-//!
-//! Roadmap for replacing GHQ in integrated PIRLS / uncertainty propagation:
-//!
-//! 1. Probit:
-//!    If eta ~ N(mu, sigma^2), then
-//!      E[Phi(eta)] = Phi(mu / sqrt(1 + sigma^2))
-//!    exactly, with derivative
-//!      d/dmu E[Phi(eta)] = phi(mu / sqrt(1 + sigma^2)) / sqrt(1 + sigma^2).
-//!    This identity is already used by `probit_posterior_mean` below and is the
-//!    model for how integrated IRLS should eventually avoid GHQ entirely for
-//!    probit-linked updates.
-//!
-//! 2. Logit:
-//!    The logistic-normal mean admits exact convergent special-function
-//!    representations (Faddeeva / erfcx series). Those are ideal for the hot
-//!    integrated-IRLS path because they replace per-row GHQ loops with a small,
-//!    deterministic series and exact derivatives with respect to the Gaussian
-//!    mean.
-//!
-//! 3. Cloglog / survival transforms:
-//!    The complementary log-log mean under Gaussian eta does not simplify to an
-//!    elementary closed form, but it does admit exact non-GHQ representations:
-//!    - as the Laplace transform of a lognormal variable,
-//!    - as characteristic-function inversion with Gamma(1 - i t),
-//!    - or as rapidly convergent erfc / asymptotic series on subdomains.
-//!    These are the natural replacements for repeated GHQ calls in
-//!    cloglog and survival-specific cubature paths.
-//!
-//! Derivative identity used by integrated PIRLS:
-//! If eta = mu + sigma * Z with Z ~ N(0, 1), then for any smooth inverse-link f,
-//!   d/dmu E[f(eta)] = E[f'(eta)].
-//! This matters because integrated IRLS needs both
-//!   mu_bar = E[g^{-1}(eta)]
-//! and
-//!   dmu_bar / deta = d/dmu E[g^{-1}(eta)].
-//! Once a link-specific exact evaluator can return those two quantities, the
-//! PIRLS update no longer needs any quadrature-node loop in the hot path.
-//!
-//! In particular:
-//! - Probit:
-//!     f(x) = Phi(x)
-//!     E[f(eta)] = Phi(mu / sqrt(1 + sigma^2))
-//!     d/dmu E[f(eta)]
-//!       = phi(mu / sqrt(1 + sigma^2)) / sqrt(1 + sigma^2).
-//! - Cloglog:
-//!     f(x) = 1 - exp(-exp(x))
-//!     E[f(eta)] = 1 - E[exp(-X)], X = exp(eta) ~ LogNormal(mu, sigma^2),
-//!   so the mean is the complement of the lognormal Laplace transform at z = 1.
-//!   The derivative is
-//!     d/dmu E[f(eta)] = E[exp(eta - exp(eta))].
-//! - Logit:
-//!     f(x) = sigmoid(x)
-//!     d/dmu E[f(eta)] = E[sigmoid(eta) * (1 - sigmoid(eta))],
-//!   and both the mean and derivative admit exact convergent special-function
-//!   representations via Faddeeva / erfcx expansions.
-//!
-//! The current GHQ implementations remain because they are robust and general,
-//! but the intended direction is to move integrated PIRLS away from repeated
-//! quadrature-node loops whenever a link-specific exact or special-function
-//! representation is available.
-//!
-//! # Exact Object Behind Cloglog / Survival
-//!
-//! For the cloglog and Royston-Parmar-style survival transforms, the exact
-//! shared scalar object is the lognormal Laplace transform
-//!
-//!   L(z; mu, sigma) = E[exp(-z exp(eta))],   eta ~ N(mu, sigma^2),  z > 0.
-//!
-//! Writing `X = exp(eta)`, this is `E[exp(-z X)]` with
-//! `X ~ LogNormal(mu, sigma^2)`. Two exact identities organize the whole
-//! implementation:
-//!
-//! 1. Shift reduction in `z`:
-//!      L(z; mu, sigma) = L(1; mu + ln z, sigma)
-//!    because `z exp(eta) = exp(eta + ln z)`.
-//!
-//! 2. Gaussian tilting / derivative identity:
-//!      -d/dmu L(z; mu, sigma)
-//!        = z * exp(mu + sigma^2 / 2) * L(z; mu + sigma^2, sigma).
-//!
-//! These imply:
-//!
-//! - survival mean:
-//!     E[exp(-exp(eta))] = L(1; mu, sigma)
-//! - cloglog mean:
-//!     E[1 - exp(-exp(eta))] = 1 - L(1; mu, sigma)
-//! - exact derivative for integrated PIRLS:
-//!     d/dmu E[1 - exp(-exp(eta))]
-//!       = exp(mu + sigma^2 / 2) * L(1; mu + sigma^2, sigma)
-//! - second moment used in posterior variance:
-//!     E[exp(-2 exp(eta))] = L(2; mu, sigma) = L(1; mu + ln 2, sigma)
-//!
-//! So all integrated cloglog/survival quantities are just algebra on top of the
-//! same `L(z; mu, sigma)` object.
-//!
-//! # Representation Classes Used Here
-//!
-//! For `L(z; mu, sigma)`, there is no simple elementary closed form. The useful
-//! exact representations in this module are:
-//!
-//! - a real-line Gaussian expectation
-//! - a Mellin-Barnes / Bromwich contour representation involving `Gamma`
-//! - an erfc-gated Miles series in tail-dominated regimes
-//! - a real-line Clenshaw-Curtis evaluator for the central regime
-//!
-//! The production routing therefore chooses the numerically best exact or
-//! controlled representation for each regime rather than pretending that one
-//! universal formula dominates everywhere.
+//! The variance of a response is taken about `g⁻¹(μ)`, separately on each side of it, since
+//! `E[p²] − E[p]²` cancels where `p` saturates. An expectation over several predictors uses a
+//! tensor Gauss–Hermite rule.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -182,8 +33,6 @@ use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LinkComponent, LinkFunction, MixtureLinkState, ResponseFamily,
     SasLinkState, StandardLink,
 };
-/// Number of quadrature points (7-point rule is exact for polynomials up to degree 13)
-const N_POINTS: usize = 7;
 const SQRT_2: f64 = std::f64::consts::SQRT_2;
 const QUADRATURE_EXP_LOG_MAX: f64 = 700.0;
 
@@ -210,9 +59,7 @@ pub struct QuadratureContext {
     gh21_cache: OnceLock<GaussHermiteRule>,
     gh31_cache: OnceLock<GaussHermiteRule>,
     gh51_cache: OnceLock<GaussHermiteRule>,
-    // Clenshaw-Curtis rules are constructed on demand because the node count is
-    // chosen from the certified truncation/ellipse heuristic rather than from a
-    // tiny fixed family like the GHQ rules above.
+    // By node count, which follows from the panel.
     cc_cache: Mutex<HashMap<usize, Arc<ClenshawCurtisRule>>>,
 }
 
@@ -252,17 +99,6 @@ pub struct IntegratedInverseLinkJet {
     pub d1: f64,
     pub d2: f64,
     pub d3: f64,
-    pub mode: IntegratedExpectationMode,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct IntegratedInverseLinkJet5 {
-    pub mean: f64,
-    pub d1: f64,
-    pub d2: f64,
-    pub d3: f64,
-    pub d4: f64,
-    pub d5: f64,
     pub mode: IntegratedExpectationMode,
 }
 
@@ -320,23 +156,8 @@ const CLOGLOG_JET_MOMENT_SIGMA_MAX: f64 = 1.0;
 // structure (`ln(1−e^{−u})` is concave in `z`), and is used where `S → 1` so
 // `ln S` stays RELATIVELY accurate instead of merely absolutely accurate.
 //
-// What this replaces, and why it had to be replaced rather than re-thresholded:
-// `ln S` used to be assembled from a value-space ladder (Taylor / extreme
-// asymptotic / Miles erfc-series / CC / Gamma / GHQ) and then logged, with a
-// fixed-window Gumbel-mixing quadrature on `η ∈ [−40, 6]` as an underflow
-// escape hatch. Graded against a 60-digit reference on
-// `μ ∈ [−20, 12] × σ ∈ [0.002, 60]`, the worst absolute error of that composite
-// in `ln S` was **4.4e+06**, and the three worst rows came off three DIFFERENT
-// routes — the escape hatch (4.4e+06 at `(12, 0.002)`, its `Φ((η−μ)/σ)`
-// transition unresolved by a pinned 513-node grid), the Miles/CC value route
-// (82.0 at `(12, 1.0)`), and the rare-event asymptotic (`ln1p(−e^{μ+σ²/2})`,
-// 20.8× wrong at `(−50, 8)`, where `rare_log = −18` is on the gate but the
-// higher cumulants are not small). No threshold between those routes can work,
-// because no two of them are accurate on either side of a common cut; and an
-// analytic derivative cannot be the derivative of a surface whose error is a
-// step function of `(μ,σ)`, which is the #2714 stall.
-//
-// The panel rule's worst absolute error in `ln S` on the same grid is
+// Against a 60-digit reference on `μ ∈ [−20, 12] × σ ∈ [0.002, 60]` the worst
+// absolute error in `ln S` is
 // **9.3e-10** — at `ln S = −5.7e6`, i.e. `1.6e-16` relative, the f64
 // representation floor of the answer itself.
 //
@@ -404,12 +225,6 @@ pub(crate) const LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER: usize = 8;
 /// `ε·e^cond` as the model says (`≤ 1.1e-7` below 20, `≤ 1.8e-5` below 25), and
 /// every admitted row lands at `2.9e-11` or better — which is itself the f64
 /// ulp of the largest `ln|·|` on the grid, not a quadrature error.
-///
-/// This replaces a `σ ≥ 8` gate, which asked a chosen constant to stand in for
-/// exactly this quantity. The replacement is a strict superset of it: all 132
-/// grid rows with `σ ≥ 8` are admitted here, plus the moderate-σ / positive-μ
-/// region where the tower is equally well conditioned and the rung basis was
-/// being used only because `σ < 8`.
 const LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION: f64 = 6.1;
 
 impl QuadratureContext {
@@ -424,21 +239,17 @@ impl QuadratureContext {
         }
     }
 
-    fn gauss_hermite(&self) -> &GaussHermiteRule {
-        self.gh_cache.get_or_init(compute_gauss_hermite)
-    }
-
-    fn gauss_hermite_n(&self, n: usize) -> &GaussHermiteRule {
-        match n {
-            // The fixed 7-point cache is served via `gauss_hermite()`. If a caller
-            // ends up here with n=7 anyway, fall back to the 15-point rule.
-            7 => self.gh15_cache.get_or_init(|| compute_gauss_hermite_n(15)),
-            15 => self.gh15_cache.get_or_init(|| compute_gauss_hermite_n(15)),
-            21 => self.gh21_cache.get_or_init(|| compute_gauss_hermite_n(21)),
-            31 => self.gh31_cache.get_or_init(|| compute_gauss_hermite_n(31)),
-            51 => self.gh51_cache.get_or_init(|| compute_gauss_hermite_n(51)),
-            _ => self.gh21_cache.get_or_init(|| compute_gauss_hermite_n(21)),
-        }
+    /// The rule for one axis of a tensor product whose widest axis has the SD `max_sd`, of
+    /// at most `max_n` nodes.
+    fn gauss_hermite(&self, max_sd: f64, max_n: usize) -> &GaussHermiteRule {
+        let (cache, order) = match adaptive_point_count_from_sd(max_sd).min(max_n) {
+            ..=7 => (&self.gh_cache, 7),
+            8..=15 => (&self.gh15_cache, 15),
+            16..=21 => (&self.gh21_cache, 21),
+            22..=31 => (&self.gh31_cache, 31),
+            _ => (&self.gh51_cache, 51),
+        };
+        cache.get_or_init(|| gauss_hermite_rule(order).expect("a small order has its rule"))
     }
 
     fn clenshaw_curtis_n(&self, n: usize) -> Arc<ClenshawCurtisRule> {
@@ -549,86 +360,15 @@ fn compute_clenshaw_curtis_n(n: usize) -> ClenshawCurtisRule {
     ClenshawCurtisRule { nodes, weights }
 }
 
-/// Fixed production rule built by the shared `O(n²)`-time, `O(n)`-space
-/// Golub-Welsch implementation.
-fn compute_gauss_hermite() -> GaussHermiteRule {
-    compute_gauss_hermite_n(N_POINTS)
-}
-
-pub(crate) fn compute_gauss_hermite_n(n: usize) -> GaussHermiteRule {
-    // SAFETY: every production caller selects n from the positive, hard-coded
-    // GHQ family {7,15,21,31,51}. A failure here means the shared deterministic
-    // eigensolver violated that construction invariant; no alternate numerical
-    // rule has been certified for the caller to recover with.
-    gauss_hermite_rule(n)
-        .unwrap_or_else(|error| panic!("shared Gauss-Hermite construction failed: {error}"))
-}
-
-/// Computes the integrated probability AND its derivative with respect to eta.
-///
-/// For IRLS, we need both:
-/// - μ = ∫ σ(η) × N(η; m, SE²) dη
-/// - dμ/dm = ∫ σ'(η) × N(η; m, SE²) dη = ∫ σ(η)(1-σ(η)) × N(η; m, SE²) dη
-///
-/// Both come from one pass of the accelerated moment series in
-/// `logit_posterior_meanwith_deriv_exact`, accurate to working precision at
-/// every finite `(eta, se_eta)`.
-///
-/// Returns: (μ, dμ/dm)
+/// `E[σ(η)]` and its derivative `E[σ′(η)]` in the mean of `η ~ N(eta, se_eta²)`, to working
+/// precision at every finite `(eta, se_eta)`.
 #[inline]
 pub fn logit_posterior_meanwith_deriv(
     eta: f64,
     se_eta: f64,
 ) -> Result<(f64, f64), EstimationError> {
-    let out = logit_posterior_meanwith_deriv_exact(eta, se_eta)?;
-    Ok((out.mean, out.dmean_dmu))
-}
-
-#[inline]
-pub(crate) fn probit_posterior_meanwith_deriv_exact(mu: f64, sigma: f64) -> IntegratedMeanDerivative {
-    // Exact Gaussian-probit convolution.
-    //
-    // If eta ~ N(mu, sigma^2), then
-    //
-    //   E[Phi(eta)] = Phi(mu / sqrt(1 + sigma^2)).
-    //
-    // A clean derivation is to introduce an independent Z ~ N(0, 1):
-    //
-    //   E[Phi(eta)]
-    //     = E[P(Z <= eta | eta)]
-    //     = P(Z - eta <= 0).
-    //
-    // Because Z - eta is Gaussian with mean -mu and variance 1 + sigma^2, the
-    // probability is exactly the standard normal CDF evaluated at
-    //   mu / sqrt(1 + sigma^2).
-    //
-    // Differentiating with respect to the location parameter mu gives
-    //
-    //   d/dmu E[Phi(eta)]
-    //     = phi(mu / sqrt(1 + sigma^2)) / sqrt(1 + sigma^2),
-    //
-    // which is also the integrated slope E[phi(eta)] by the general identity
-    //
-    //   d/dmu E[f(mu + sigma Z)] = E[f'(mu + sigma Z)].
-    //
-    // So this path is genuinely exact: no node count, no truncation, and no
-    // approximation regime split.
-    if !(mu.is_finite() && sigma.is_finite()) {
-        let mean = gam_math::probability::normal_cdf(mu);
-        let dmean_dmu = gam_math::probability::normal_pdf(mu);
-        return IntegratedMeanDerivative {
-            mean,
-            dmean_dmu,
-            mode: IntegratedExpectationMode::ExactClosedForm,
-        };
-    }
-    let denom = (1.0 + sigma * sigma).sqrt();
-    let z = mu / denom;
-    IntegratedMeanDerivative {
-        mean: gam_math::probability::normal_cdf(z),
-        dmean_dmu: gam_math::probability::normal_pdf(z) / denom,
-        mode: IntegratedExpectationMode::ExactClosedForm,
-    }
+    let jet = logit_posterior_jet(eta, se_eta)?;
+    Ok((jet.mean, jet.d1))
 }
 
 // ── Logistic-normal integral (F7) ───────────────────────────────────────────
@@ -814,19 +554,6 @@ fn logit_posterior_jet(mu: f64, sigma: f64) -> Result<IntegratedInverseLinkJet, 
         d2: series.curvature,
         d3: series.third,
         mode: IntegratedExpectationMode::ExactSpecialFunction,
-    })
-}
-
-/// The mean and slope of [`logit_posterior_jet`].
-pub(crate) fn logit_posterior_meanwith_deriv_exact(
-    mu: f64,
-    sigma: f64,
-) -> Result<IntegratedMeanDerivative, EstimationError> {
-    let jet = logit_posterior_jet(mu, sigma)?;
-    Ok(IntegratedMeanDerivative {
-        mean: jet.mean,
-        dmean_dmu: jet.d1,
-        mode: jet.mode,
     })
 }
 
@@ -1585,45 +1312,22 @@ fn hermite_he(n: usize, x: f64) -> f64 {
     current
 }
 
-/// Canonical log-space survival evaluator: returns `ln S(μ,σ)` with its routing
-/// mode. This is the log-domain twin of [`survival_posterior_mean`].
-///
-/// Every kernel quantity that multiplies `S` by an `exp(kμ + ½k²σ²)` prefix —
-/// the integrated cloglog derivative, the latent-cloglog jet, the lognormal
-/// kernel bundle — must form the product in log space through this function, so
-/// the genuine (but f64-unrepresentable) magnitude of `S` is preserved instead
-/// of underflowing to a hard zero that zeroes the derivative (#798).
-///
-/// It is ONE surface (#2714). There is deliberately no `.ln()` of a value-space
-/// result here and no threshold between competing approximations: `ln S` is
-/// accumulated in log space on the panel of [`log_survival_jet`] at every
-/// `(μ, σ)` with `σ > 0`, and the only other branch is the exact `σ = 0` closed
-/// form. What used to live here — a rare-event asymptotic, a value-route
-/// logarithm, and a fixed-window quadrature as an underflow escape — disagreed
-/// with each other by up to `4.4e+06` in `ln S`, and their disagreement was a
-/// step function of `(μ, σ)`, which no analytic derivative can follow.
-pub(crate) fn cloglog_log_survival_term_controlled(
-    ctx: &QuadratureContext,
-    mu: f64,
-    sigma: f64,
-) -> (f64, IntegratedExpectationMode) {
-    let jet = log_survival_jet(ctx, mu, sigma, 0);
-    (jet.log_survival, jet.mode)
-}
-
 /// Standardized half-width of the adaptive Gaussian window: `φ(15)/φ(0) =
 /// e^{-112.5}`, far below f64 resolution of any integral it bounds.
 const NORMAL_ADAPTIVE_HALF_WIDTH: f64 = 15.0;
 
-/// `ln E[exp(−X)] = ln S(shifted_mu, σ)` for `X ~ LogNormal(shifted_mu, σ²)`, read by the
-/// lognormal kernel bundle so its magnitudes survive value-space underflow (#798).
+/// `ln E[exp(−X)] = ln S(shifted_mu, σ)` for `X ~ LogNormal(shifted_mu, σ²)`.
+///
+/// Whatever multiplies `S` by `exp(kμ + ½k²σ²)` forms the product from this logarithm: `S`
+/// itself underflows where the product is of order one (#798).
 #[inline]
 pub fn lognormal_laplace_unit_log_term_shared(
     ctx: &QuadratureContext,
     shifted_mu: f64,
     sigma: f64,
 ) -> (f64, IntegratedExpectationMode) {
-    cloglog_log_survival_term_controlled(ctx, shifted_mu, sigma)
+    let jet = log_survival_jet(ctx, shifted_mu, sigma, 0);
+    (jet.log_survival, jet.mode)
 }
 
 /// The integrated cloglog location derivative by the exact Gaussian tilting
@@ -1657,22 +1361,8 @@ pub(crate) fn cloglog_posterior_meanwith_deriv_controlled(
     mu: f64,
     sigma: f64,
 ) -> IntegratedMeanDerivative {
-    // Integrated cloglog under Gaussian latent uncertainty:
-    //
-    //   mean(mu, sigma)  = E[1 - exp(-exp(eta))] = 1 - S(mu, sigma),
-    //   dmean/dmu        = E[exp(eta - exp(eta))]
-    //                    = exp(mu + sigma^2/2) * S(mu + sigma^2, sigma),
-    //   eta ~ N(mu, sigma^2),
-    //
-    // the second line by Gaussian tilting. Both read the one log-space survival
-    // surface `ln S` of the #2714 panel at every sigma > 0: the mean as
-    // `-expm1(ln S)`, the derivative with its `exp(mu + sigma^2/2)` prefix added
-    // in log space. There is no second evaluator to route to or to check against.
-    // The value-space ladder this replaces (heat-kernel Taylor, extreme-input
-    // asymptotics, Miles / Clenshaw-Curtis / Gamma series, adaptive Simpson, and
-    // a drift check between them) was wrong by 336% relative in the mean at
-    // (mu, sigma) = (-35, 5.9) and by 26% in the derivative at (8, 1) against a
-    // 50-digit reference (#2469), and its absolute drift tolerances saw neither.
+    // `mean = 1 − S(μ, σ)` and `dmean/dμ = E[e^{η − e^η}] = e^{μ + σ²/2}·S(μ + σ², σ)`, both
+    // from `ln S`, the derivative with its prefix added in log space.
     if !(mu.is_finite() && sigma.is_finite()) || sigma <= CLOGLOG_SIGMA_DEGENERATE {
         return IntegratedMeanDerivative {
             mean: component_mean(LinkComponent::CLogLog, mu),
@@ -1680,9 +1370,9 @@ pub(crate) fn cloglog_posterior_meanwith_deriv_controlled(
             mode: IntegratedExpectationMode::ExactClosedForm,
         };
     }
-    let (log_base, base_mode) = cloglog_log_survival_term_controlled(ctx, mu, sigma);
+    let (log_base, base_mode) = lognormal_laplace_unit_log_term_shared(ctx, mu, sigma);
     let (log_shift, shift_mode) =
-        cloglog_log_survival_term_controlled(ctx, mu + sigma * sigma, sigma);
+        lognormal_laplace_unit_log_term_shared(ctx, mu + sigma * sigma, sigma);
     // mean = 1 − S = −expm1(ln S), stable for S near both 0 and 1.
     let mean = (-log_base.exp_m1()).clamp(0.0, 1.0);
     let dmean = cloglog_shift_identity_derivative_log(mu, sigma, log_shift);
@@ -1693,61 +1383,19 @@ pub(crate) fn cloglog_posterior_meanwith_deriv_controlled(
     }
 }
 
+/// `E[g⁻¹(η)]` and its derivative in `mu` for `η ~ N(mu, sigma²)`. The complementary
+/// log-log link has its own route, which skips the higher derivatives' integrals.
 pub fn integrated_inverse_link_mean_and_derivative(
     quadctx: &QuadratureContext,
     link: LinkFunction,
     mu: f64,
     sigma: f64,
 ) -> Result<IntegratedMeanDerivative, EstimationError> {
-    // Canonical dispatcher for Gaussian-uncertain inverse-link expectations.
-    //
-    // Every integrated PIRLS and posterior-mean prediction path reduces to the
-    // same mathematical contract:
-    //
-    //   input:
-    //     eta ~ N(mu, sigma^2)
-    //
-    //   output:
-    //     mean      = E[g^{-1}(eta)]
-    //     dmean/dmu = E[(g^{-1})'(eta)].
-    //
-    // The location-family identity
-    //
-    //   d/dmu E[f(mu + sigma Z)] = E[f'(mu + sigma Z)]
-    //
-    // is what makes this sufficient for PIRLS. Once a link-specific backend can
-    // return these two quantities, the generic Fisher weight and working
-    // response formulas do not care whether they came from:
-    //
-    // - exact closed form,
-    // - exact/special-function evaluation,
-    // - a controlled asymptotic approximation,
-    // - or GHQ fallback.
-    //
-    // Centralizing the routing here keeps all link-specific special-function
-    // mathematics local to one module instead of leaking into PIRLS or
-    // prediction code.
-    match link {
-        LinkFunction::Probit => Ok(probit_posterior_meanwith_deriv_exact(mu, sigma)),
-        LinkFunction::Logit => logit_posterior_meanwith_deriv_exact(mu, sigma),
-        LinkFunction::CLogLog => Ok(cloglog_posterior_meanwith_deriv_controlled(quadctx, mu, sigma)),
-        LinkFunction::Log
-        | LinkFunction::LogLog
-        | LinkFunction::Cauchit
-        | LinkFunction::Sas
-        | LinkFunction::BetaLogistic
-        | LinkFunction::Identity
-        | LinkFunction::Sqrt
-        | LinkFunction::Inverse
-        | LinkFunction::InverseSquared => {
-            let jet = integrated_inverse_link_jet(quadctx, link, mu, sigma)?;
-            Ok(IntegratedMeanDerivative {
-                mean: jet.mean,
-                dmean_dmu: jet.d1,
-                mode: jet.mode,
-            })
-        }
+    if link == LinkFunction::CLogLog {
+        return Ok(cloglog_posterior_meanwith_deriv_controlled(quadctx, mu, sigma));
     }
+    let jet = integrated_inverse_link_jet(quadctx, link, mu, sigma)?;
+    Ok(IntegratedMeanDerivative { mean: jet.mean, dmean_dmu: jet.d1, mode: jet.mode })
 }
 
 /// Posterior mean of the square-root link's inverse `μ = η²` under
@@ -2652,33 +2300,7 @@ fn cloglog_inverse_link_controlled_values(
     (values, mode)
 }
 
-#[inline]
-pub(crate) fn latent_cloglog_inverse_link_jet5_controlled(
-    ctx: &QuadratureContext,
-    mu: f64,
-    sigma: f64,
-) -> IntegratedInverseLinkJet5 {
-    let (values, mode) = cloglog_inverse_link_controlled_values(ctx, mu, sigma, 5);
-    IntegratedInverseLinkJet5 {
-        mean: values[0],
-        d1: values[1],
-        d2: values[2],
-        d3: values[3],
-        d4: values[4],
-        d5: values[5],
-        mode,
-    }
-}
-
-/// Fifth-order latent-cloglog inverse-link jet.
-///
-/// Relocated here from `families::survival::lognormal_kernel` (#1135): this is
-/// the public face of the latent-cloglog link jet, and its analytic backend
-/// (`latent_cloglog_inverse_link_jet5_controlled`) already lives in this
-/// quadrature module. Hosting the wrapper here lets the `solver` link layer
-/// (`mixture_link`, `pirls`) name it via `crate::quadrature::*` instead of
-/// importing *up* into `families::survival`. `lognormal_kernel` re-exports these
-/// names so the in-family callers keep working.
+/// Mean and first five derivatives of the latent complementary log-log inverse link.
 #[derive(Clone, Copy, Debug)]
 pub struct LatentCLogLogJet5 {
     pub mean: f64,
@@ -2709,21 +2331,9 @@ pub fn latent_cloglog_jet5(
     sigma: f64,
 ) -> Result<LatentCLogLogJet5, EstimationError> {
     validate_latent_cloglog_inputs(eta, sigma)?;
-    // Authoritative latent cloglog backend:
-    //
-    // - mean through d5 are all derived from the same lognormal-Laplace kernel
-    //   terms K_{k,1}(eta, sigma),
-    // - every derivative order uses the same routed analytic kernel backend.
-    let jet = latent_cloglog_inverse_link_jet5_controlled(quadctx, eta, sigma);
-    Ok(LatentCLogLogJet5 {
-        mean: jet.mean,
-        d1: jet.d1,
-        d2: jet.d2,
-        d3: jet.d3,
-        d4: jet.d4,
-        d5: jet.d5,
-        mode: jet.mode,
-    })
+    let ([mean, d1, d2, d3, d4, d5, _], mode) =
+        cloglog_inverse_link_controlled_values(quadctx, eta, sigma, 5);
+    Ok(LatentCLogLogJet5 { mean, d1, d2, d3, d4, d5, mode })
 }
 
 #[inline]
@@ -2781,7 +2391,7 @@ fn latent_cloglog_kernel_terms(
         // IRLS working slope), even though the huge exp(½σ²) prefix makes the
         // product finite and O(1) (#798).
         let (log_survival, term_mode) =
-            cloglog_log_survival_term_controlled(ctx, shifted_mu, sigma);
+            lognormal_laplace_unit_log_term_shared(ctx, shifted_mu, sigma);
         mode = worse_integrated_expectation_mode(mode, term_mode);
 
         let log_value = kf * mu + 0.5 * kf * kf * sigma2 + log_survival;
@@ -2851,21 +2461,6 @@ fn adaptive_point_count_from_sd(max_sd: f64) -> usize {
     }
 }
 
-#[inline]
-fn with_gh_nodesweights<R>(
-    ctx: &QuadratureContext,
-    n: usize,
-    f: impl FnOnce(&[f64], &[f64]) -> R,
-) -> R {
-    if n == 7 {
-        let gh = ctx.gauss_hermite();
-        f(&gh.nodes, &gh.weights)
-    } else {
-        let gh = ctx.gauss_hermite_n(n);
-        f(&gh.nodes, &gh.weights)
-    }
-}
-
 /// Stack-allocated Cholesky factor of a `D x D` symmetric positive semidefinite
 /// covariance, with no heap allocation: per-row GHQ runs it once per observation.
 ///
@@ -2910,100 +2505,12 @@ fn cholesky_static<const D: usize>(cov: &[[f64; D]; D]) -> Option<[[f64; D]; D]>
     Some(l)
 }
 
-#[inline]
-fn adaptive_point_countwith_cap(max_sd: f64, max_n: usize) -> usize {
-    adaptive_point_count_from_sd(max_sd).min(max_n)
-}
-
-#[inline]
-fn ghq_nd_integrate_try<const D: usize, F, R, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    max_n: usize,
-    f: F,
-) -> Result<Option<R>, E>
-where
-    F: Fn([f64; D]) -> Result<R, E>,
-    R: GhqValue,
-{
-    let mut maxvar = 0.0_f64;
-    for (i, row) in cov.iter().enumerate() {
-        maxvar = maxvar.max(row[i]).max(0.0);
-    }
-    let n = adaptive_point_countwith_cap(maxvar.sqrt(), max_n);
-
-    // Sanitize variances on the stack (clamp negative diagonal to 0),
-    // then run the stack-allocated semidefinite Cholesky. This avoids the
-    // `Vec<Vec<f64>>` per-row allocation that previously serialized
-    // through the global allocator inside parallel workers.
-    let mut cov_arr = cov;
-    for i in 0..D {
-        cov_arr[i][i] = cov_arr[i][i].max(0.0);
-    }
-    let Some(l) = cholesky_static::<D>(&cov_arr) else {
-        return Ok(None);
-    };
-    let norm = 1.0 / std::f64::consts::PI.powf(0.5 * D as f64);
-
-    with_gh_nodesweights(ctx, n, |nodes, weights| {
-        let mut acc = R::zero();
-        let mut idx = [0usize; D];
-        loop {
-            let mut z = [0.0_f64; D];
-            let mut weight = 1.0_f64;
-            for d in 0..D {
-                z[d] = SQRT_2 * nodes[idx[d]];
-                weight *= weights[idx[d]];
-            }
-
-            let mut x = mu;
-            for row in 0..D {
-                let mut dot = 0.0_f64;
-                for (col, zc) in z.iter().enumerate().take(row + 1) {
-                    dot += l[row][col] * *zc;
-                }
-                x[row] += dot;
-            }
-            acc.addweighted(weight, f(x)?);
-
-            let mut carry = true;
-            for d in (0..D).rev() {
-                idx[d] += 1;
-                if idx[d] < n {
-                    carry = false;
-                    break;
-                }
-                idx[d] = 0;
-            }
-            if carry {
-                break;
-            }
-        }
-        Ok(Some(acc.scale(norm)))
-    })
-}
-
-#[inline]
-fn ghq_nd_integrate_result<const D: usize, F, R, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    max_n: usize,
-    f: F,
-) -> Result<Option<R>, E>
-where
-    F: Fn([f64; D]) -> Result<R, E>,
-    R: GhqValue,
-{
-    ghq_nd_integrate_try::<D, _, R, E>(ctx, mu, cov, max_n, f)
-}
-
-/// Fallible adaptive N-dimensional GHQ expectation for correlated Gaussian latents.
+/// `E[f(X)]` for `X ~ N(mu, cov)` by a tensor Gauss–Hermite rule of at most `max_n` nodes
+/// per axis. A `cov` that is not positive semidefinite to rounding gives `f(mu)`.
 pub fn normal_expectation_nd_adaptive_result<const D: usize, F, R, E>(
     ctx: &QuadratureContext,
     mu: [f64; D],
-    cov: [[f64; D]; D],
+    mut cov: [[f64; D]; D],
     max_n: usize,
     f: F,
 ) -> Result<R, E>
@@ -3011,9 +2518,46 @@ where
     F: Fn([f64; D]) -> Result<R, E>,
     R: GhqValue,
 {
-    match ghq_nd_integrate_result::<D, _, R, E>(ctx, mu, cov, max_n, &f)? {
-        Some(v) => Ok(v),
-        None => f(mu),
+    let mut max_variance = 0.0_f64;
+    for i in 0..D {
+        cov[i][i] = cov[i][i].max(0.0);
+        max_variance = max_variance.max(cov[i][i]);
+    }
+    let Some(l) = cholesky_static::<D>(&cov) else {
+        return f(mu);
+    };
+    let rule = ctx.gauss_hermite(max_variance.sqrt(), max_n);
+    let mut acc = R::zero();
+    let mut idx = [0usize; D];
+    loop {
+        let mut z = [0.0_f64; D];
+        let mut weight = 1.0_f64;
+        for d in 0..D {
+            z[d] = SQRT_2 * rule.nodes[idx[d]];
+            weight *= rule.weights[idx[d]];
+        }
+        let mut x = mu;
+        for row in 0..D {
+            let mut dot = 0.0_f64;
+            for col in 0..=row {
+                dot += l[row][col] * z[col];
+            }
+            x[row] += dot;
+        }
+        acc.addweighted(weight, f(x)?);
+
+        let mut carry = true;
+        for d in (0..D).rev() {
+            idx[d] += 1;
+            if idx[d] < rule.nodes.len() {
+                carry = false;
+                break;
+            }
+            idx[d] = 0;
+        }
+        if carry {
+            return Ok(acc.scale(std::f64::consts::PI.powf(-0.5 * D as f64)));
+        }
     }
 }
 
@@ -3110,30 +2654,6 @@ where
         }
         BivariateNormalSupport::Point => f(mu[0], mu[1]),
     }
-}
-
-/// Closed-form posterior mean under probit link when eta is Gaussian:
-/// E[Phi(Z)] for Z ~ N(eta, se_eta^2) = Phi(eta / sqrt(1 + se_eta^2)).
-///
-/// This is the template for the "integrated PIRLS without quadrature" idea:
-/// unlike logit/cloglog, the Gaussian convolution of a probit inverse link is
-/// analytically closed and cheap enough to evaluate as a plain vectorized
-/// transformation. Any integrated probit update path should use this exact
-/// identity rather than GHQ or cubature.
-///
-/// Derivation:
-/// Let U ~ N(0, 1) independent of Z ~ N(eta, se_eta^2). Then
-///   E[Phi(Z)] = P(U <= Z) = P(Z - U >= 0).
-/// Since Z - U ~ N(eta, 1 + se_eta^2),
-///   P(Z - U >= 0) = Phi(eta / sqrt(1 + se_eta^2)).
-/// Differentiating with respect to eta gives
-///   d/deta E[Phi(Z)]
-///   = phi(eta / sqrt(1 + se_eta^2)) / sqrt(1 + se_eta^2),
-/// which is exactly the integrated derivative IRLS would need.
-#[inline]
-pub(crate) fn probit_posterior_mean(eta: f64, se_eta: f64) -> f64 {
-    let denom = (1.0 + se_eta * se_eta).sqrt();
-    gam_math::probability::normal_cdf(eta / denom)
 }
 
 /// E-folds by which a lobe has fallen at the ends of its window: `e^{−40}` is below the
@@ -3311,7 +2831,7 @@ pub fn logit_posterior_meanvariance(eta: f64, se_eta: f64) -> Result<(f64, f64),
 /// closed-form mean and the central-moment lobe variance of
 /// `log_concave_link_posterior_variance`.
 pub fn probit_posterior_meanvariance(eta: f64, se_eta: f64) -> (f64, f64) {
-    let mean = probit_posterior_mean(eta, se_eta);
+    let mean = integrated_probit_jet(eta, se_eta).mean;
     let var = log_concave_link_posterior_variance(se_eta, 0.0, |u| probit_gap_jet(eta, u));
     (mean, var)
 }
@@ -3400,39 +2920,6 @@ mod tests {
     }
 
     #[test]
-    fn test_computed_nodes_symmetric() {
-        // Verify computed nodes are symmetric around zero
-        let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
-        for i in 0..N_POINTS / 2 {
-            let j = N_POINTS - 1 - i;
-            assert_relative_eq!(gh.nodes[i], -gh.nodes[j], epsilon = 1e-12);
-        }
-        // Middle node is expected to be zero
-        assert_relative_eq!(gh.nodes[N_POINTS / 2], 0.0, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn test_computedweights_symmetric() {
-        // Verify computed weights are symmetric
-        let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
-        for i in 0..N_POINTS / 2 {
-            let j = N_POINTS - 1 - i;
-            assert_relative_eq!(gh.weights[i], gh.weights[j], epsilon = 1e-12);
-        }
-    }
-
-    #[test]
-    fn testweights_sum_to_sqrt_pi() {
-        // Verify weights sum to sqrt(pi) for physicist's Hermite
-        let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
-        let sum: f64 = gh.weights.iter().sum();
-        assert_relative_eq!(sum, std::f64::consts::PI.sqrt(), epsilon = 1e-10);
-    }
-
-    #[test]
     fn test_clenshaw_curtisweights_are_symmetric_and_integrate_constants() {
         let rule = compute_clenshaw_curtis_n(33);
         let m = rule.weights.len() - 1;
@@ -3445,74 +2932,14 @@ mod tests {
     }
 
     #[test]
-    fn test_matches_abramowitz_stegun_7_point_gauss_hermite_constants() {
-        // Abramowitz & Stegun 25.4, 7-point Gauss-Hermite rule for the
-        // physicist's weight exp(-x^2). This pins both the Jacobi matrix and
-        // the eigenvector orientation used for Golub-Welsch weights.
-        let known_nodes = [
-            -2.651_961_356_835_233_4,
-            -1.673_551_628_767_471_4,
-            -0.816_287_882_858_964_7,
-            0.0,
-            0.816_287_882_858_964_7,
-            1.673_551_628_767_471_4,
-            2.651_961_356_835_233_4,
-        ];
-        let knownweights = [
-            0.000_971_781_245_099_519_1,
-            0.054_515_582_819_127_03,
-            0.425_607_252_610_127_8,
-            0.810_264_617_556_807_3,
-            0.425_607_252_610_127_8,
-            0.054_515_582_819_127_03,
-            0.000_971_781_245_099_519_1,
-        ];
-
-        let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
-        for i in 0..N_POINTS {
-            assert_relative_eq!(gh.nodes[i], known_nodes[i], epsilon = 1e-12);
-            assert_relative_eq!(gh.weights[i], knownweights[i], epsilon = 1e-12);
-        }
-    }
-
-    #[test]
-    fn test_quadrature_integrates_x_squared() {
-        // The quadrature exactly integrates x² against exp(-x²)
-        // ∫ x² exp(-x²) dx = sqrt(π)/2
-        let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
-        let mut sum = 0.0;
-        for i in 0..N_POINTS {
-            sum += gh.weights[i] * gh.nodes[i] * gh.nodes[i];
-        }
-        let expected = std::f64::consts::PI.sqrt() / 2.0;
-        assert_relative_eq!(sum, expected, epsilon = 1e-10);
-    }
-
-    #[test]
-    fn test_quadrature_integrates_x_fourth() {
-        // The quadrature exactly integrates x⁴ against exp(-x²)
-        // ∫ x⁴ exp(-x²) dx = 3*sqrt(π)/4
-        let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
-        let mut sum = 0.0;
-        for i in 0..N_POINTS {
-            let x = gh.nodes[i];
-            sum += gh.weights[i] * x * x * x * x;
-        }
-        let expected = 3.0 * std::f64::consts::PI.sqrt() / 4.0;
-        assert_relative_eq!(sum, expected, epsilon = 1e-10);
-    }
-
-    #[test]
     fn test_moment_exactness_up_to_degree_13() {
         let ctx = QuadratureContext::new();
-        let gh = ctx.gauss_hermite();
+        let gh = ctx.gauss_hermite(0.0, 51);
+        assert_eq!(gh.nodes.len(), 7);
 
         for degree in 0..=13usize {
-            let approx: f64 = (0..N_POINTS)
-                .map(|i| gh.weights[i] * gh.nodes[i].powi(degree as i32))
+            let approx: f64 = (gh.weights.iter().zip(&gh.nodes))
+                .map(|(weight, node)| weight * node.powi(degree as i32))
                 .sum();
 
             let expected = if degree % 2 == 1 {
@@ -3650,7 +3077,7 @@ mod tests {
     #[test]
     fn test_probit_posterior_mean_reduces_to_map_atzero_se() {
         let eta = 1.25;
-        let p = probit_posterior_mean(eta, 0.0);
+        let p = probit_posterior_meanvariance(eta, 0.0).0;
         let map = gam_math::probability::normal_cdf(eta);
         assert_relative_eq!(p, map, epsilon = 1e-12);
     }
@@ -3659,10 +3086,10 @@ mod tests {
     fn test_probit_posterior_mean_shrinks_extremeswith_uncertainty() {
         let hi_eta = 3.0;
         let lo_eta = -3.0;
-        let p_hi_map = probit_posterior_mean(hi_eta, 0.0);
-        let p_hi_unc = probit_posterior_mean(hi_eta, 2.0);
-        let p_lo_map = probit_posterior_mean(lo_eta, 0.0);
-        let p_lo_unc = probit_posterior_mean(lo_eta, 2.0);
+        let p_hi_map = probit_posterior_meanvariance(hi_eta, 0.0).0;
+        let p_hi_unc = probit_posterior_meanvariance(hi_eta, 2.0).0;
+        let p_lo_map = probit_posterior_meanvariance(lo_eta, 0.0).0;
+        let p_lo_unc = probit_posterior_meanvariance(lo_eta, 2.0).0;
         assert!(p_hi_unc < p_hi_map);
         assert!(p_lo_unc > p_lo_map);
     }
@@ -3705,17 +3132,6 @@ mod tests {
         assert_eq!(survival_posterior_meanvariance(&ctx, mu, 0.0).1, 0.0);
         // `e^{−e^{12}}` underflows, and its exponent holds only ten digits after the point.
         assert_eq!(survival_posterior_meanvariance(&ctx, 12.0, 1e-6).1, 0.0);
-    }
-
-    #[test]
-    fn test_integrated_dispatch_uses_closed_form_probit() {
-        let ctx = QuadratureContext::new();
-        let out = integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Probit, 0.7, 1.3)
-            .expect("probit integrated inverse-link moments should evaluate");
-        assert_eq!(out.mode, IntegratedExpectationMode::ExactClosedForm);
-        let direct = probit_posterior_meanwith_deriv_exact(0.7, 1.3);
-        assert_relative_eq!(out.mean, direct.mean, epsilon = 1e-12);
-        assert_relative_eq!(out.dmean_dmu, direct.dmean_dmu, epsilon = 1e-12);
     }
 
     #[test]
@@ -3810,9 +3226,9 @@ mod tests {
         let sigma = 0.7;
         let h = 2e-4;
 
-        let out = latent_cloglog_inverse_link_jet5_controlled(&ctx, mu, sigma);
-        let plus = latent_cloglog_inverse_link_jet5_controlled(&ctx, mu + h, sigma);
-        let minus = latent_cloglog_inverse_link_jet5_controlled(&ctx, mu - h, sigma);
+        let out = latent_cloglog_jet5(&ctx, mu, sigma).expect("latent jet");
+        let plus = latent_cloglog_jet5(&ctx, mu + h, sigma).expect("latent jet");
+        let minus = latent_cloglog_jet5(&ctx, mu - h, sigma).expect("latent jet");
 
         let d4fd = (plus.d3 - minus.d3) / (2.0 * h);
         let d5fd = (plus.d4 - minus.d4) / (2.0 * h);
@@ -3827,11 +3243,11 @@ mod tests {
     fn test_logit_exact_derivative_matches_finite_difference() {
         // Value and μ-derivative (d/dμ E[sigmoid] = E[sigmoid']) of the series
         // against an independent high-resolution Simpson reference.
-        let out = logit_posterior_meanwith_deriv_exact(1.1, 0.8).expect("exact logit");
+        let out = logit_posterior_jet(1.1, 0.8).expect("exact logit");
         let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(1.1, 0.8);
         assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-11, max_relative = 1e-10);
-        assert!(out.dmean_dmu > 0.0);
-        assert_relative_eq!(out.dmean_dmu, ref_d1, epsilon = 1e-11, max_relative = 1e-10);
+        assert!(out.d1 > 0.0);
+        assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-11, max_relative = 1e-10);
     }
 
     #[test]
@@ -3847,11 +3263,11 @@ mod tests {
             (0.5, 0.24),
             (3.0, 0.15),
         ] {
-            let out = logit_posterior_meanwith_deriv_exact(mu, sigma).expect("exact logit");
+            let out = logit_posterior_jet(mu, sigma).expect("exact logit");
             let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(mu, sigma);
             assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
             assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-12, max_relative = 1e-11);
-            assert_relative_eq!(out.dmean_dmu, ref_d1, epsilon = 1e-12, max_relative = 1e-11);
+            assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-12, max_relative = 1e-11);
         }
     }
 
@@ -3863,11 +3279,11 @@ mod tests {
         for magnitude in [710.0f64, 720.0] {
             let tail = (-magnitude).exp();
             assert!(tail > 0.0);
-            let lower = logit_posterior_meanwith_deriv_exact(-magnitude, 0.0).expect("exact logit");
+            let lower = logit_posterior_jet(-magnitude, 0.0).expect("exact logit");
             assert_eq!(lower.mode, IntegratedExpectationMode::ExactClosedForm);
-            assert_eq!((lower.mean, lower.dmean_dmu), (tail, tail));
-            let upper = logit_posterior_meanwith_deriv_exact(magnitude, 0.0).expect("exact logit");
-            assert_eq!((upper.mean, upper.dmean_dmu), (1.0, tail));
+            assert_eq!((lower.mean, lower.d1), (tail, tail));
+            let upper = logit_posterior_jet(magnitude, 0.0).expect("exact logit");
+            assert_eq!((upper.mean, upper.d1), (1.0, tail));
         }
     }
 
@@ -4362,11 +3778,11 @@ mod tests {
             (0.0, 0.3),
             (0.4, 0.05),
         ] {
-            let out = logit_posterior_meanwith_deriv_exact(mu, sigma).expect("series evaluates");
+            let out = logit_posterior_jet(mu, sigma).expect("series evaluates");
             assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
             let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(mu, sigma);
             assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-12, max_relative = 1e-11);
-            assert_relative_eq!(out.dmean_dmu, ref_d1, epsilon = 1e-12, max_relative = 1e-11);
+            assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-12, max_relative = 1e-11);
         }
     }
 
@@ -4402,13 +3818,13 @@ mod tests {
         // variance is O(0.1), far from any cancellation.
         for &mu in &[-6.0, -2.5, -0.7, 0.0, 0.3, 1.9, 4.0] {
             let v = logit_posterior_variance(mu, 1.0).expect("variance evaluates");
-            let jet = logit_posterior_meanwith_deriv_exact(mu, 1.0).expect("series evaluates");
-            let identity = jet.mean * (1.0 - jet.mean) - jet.dmean_dmu;
+            let jet = logit_posterior_jet(mu, 1.0).expect("series evaluates");
+            let identity = jet.mean * (1.0 - jet.mean) - jet.d1;
             assert_relative_eq!(v, identity, epsilon = 1e-13);
         }
         // A centred quadrature E[(σ(η) − Eσ)²].
         let (mu, sigma) = (1.1, 0.8);
-        let mean = logit_posterior_meanwith_deriv_exact(mu, sigma)
+        let mean = logit_posterior_jet(mu, sigma)
             .expect("series evaluates")
             .mean;
         let [centred] = integrate_normal(mu, sigma, |eta| {
@@ -4597,10 +4013,10 @@ mod tests {
         for &(sigma, rows) in table {
             for &(mu, ref_mean, ref_slope) in rows {
                 let out =
-                    logit_posterior_meanwith_deriv_exact(mu, sigma).expect("series evaluates");
+                    logit_posterior_jet(mu, sigma).expect("series evaluates");
                 assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
                 let mean_error = ((out.mean - ref_mean) / ref_mean).abs();
-                let slope_error = ((out.dmean_dmu - ref_slope) / ref_slope).abs();
+                let slope_error = ((out.d1 - ref_slope) / ref_slope).abs();
                 worst_mean = worst_mean.max(mean_error);
                 worst_slope = worst_slope.max(slope_error);
                 assert!(
@@ -4609,7 +4025,7 @@ mod tests {
                      {mean_error:.3e}), slope {:.17e} against {ref_slope:.17e} (error \
                      {slope_error:.3e})",
                     out.mean,
-                    out.dmean_dmu
+                    out.d1
                 );
             }
         }
@@ -4758,8 +4174,8 @@ mod tests {
         let stable_z = (-eta).exp();
         let stable_dmu = stable_z / (1.0_f64 + stable_z).powi(2);
         assert!(stable_dmu > 0.0);
-        let out = logit_posterior_meanwith_deriv_exact(eta, 0.0).expect("exact branch");
-        let dmu = out.dmean_dmu;
+        let out = logit_posterior_jet(eta, 0.0).expect("exact branch");
+        let dmu = out.d1;
         assert!(
             (dmu - stable_dmu).abs() < 1e-30,
             "exact logit small-se branch should use the stable derivative z/(1+z)^2 at eta={eta}; got {} vs {}",
@@ -5988,7 +5404,8 @@ where
     for (i, row) in cov_p.iter().enumerate().take(outer) {
         outer_max_var = outer_max_var.max(row[i]);
     }
-    let n = adaptive_point_countwith_cap(outer_max_var.sqrt(), max_n);
+    let rule = ctx.gauss_hermite(outer_max_var.sqrt(), max_n);
+    let n = rule.nodes.len();
     let axis_step = 2.0 * RESOLVED_AXIS_HALFWIDTH / ((RESOLVED_AXIS_POINTS - 1) as f64);
     let axis_t: Vec<f64> = (0..RESOLVED_AXIS_POINTS)
         .map(|j| -RESOLVED_AXIS_HALFWIDTH + axis_step * (j as f64))
@@ -6083,12 +5500,7 @@ where
         }
         Ok(Some(built))
     };
-    let tables = if outer == 0 {
-        build(&[], &[])?
-    } else {
-        with_gh_nodesweights(ctx, n, |nodes, weights| build(nodes, weights))?
-    };
-    let Some(tables) = tables else {
+    let Some(tables) = build(&rule.nodes, &rule.weights)? else {
         return Ok(ResolvedAxisOutcome::TurnsOver);
     };
 
