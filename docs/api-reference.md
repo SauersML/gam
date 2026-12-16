@@ -12,7 +12,7 @@ classes (`gamfit.__all__`):
 `compare_models`, `build_info`, `competing_risks_cif`, `fit_event_history`,
 `fit_joint_event_model`, `load_joint_event_model`, `Model`,
 `MultinomialModel`, `ResponseGeometryModel`, `EventHistoryModel`,
-`JointEventModel`, `CtnStage1`, `__version__`.
+`EventHistoryPredictor`, `JointEventModel`, `CtnStage1`, `__version__`.
 
 Everything else lives in a public submodule, imported on first access
 (`gamfit.errors.GamfitError`, or `from gamfit.errors import GamfitError`):

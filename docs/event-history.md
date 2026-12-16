@@ -172,51 +172,42 @@ the population forecast begins with the stationary prior at the requested start.
 Conditioning on absence of *all* once-only diseases differs from conditioning
 only on remaining at risk for one disease. A short-window population forecast
 therefore is not a way to read that disease's marginal baseline.
-`baseline_rates` evaluates `exp(eta0)` directly.
+`baseline_rates` reads the baseline itself.
 
 Future terminal survival and mark counts integrate the killed latent process.
 Terminal counts are cumulative incidences, once-only counts are first-event
 probabilities before termination, and recurrent counts are expected numbers of
 events before termination.
 
-### Which parameters a forecast conditions on
+### What a forecast averages over
 
-`forecast`, `forecast_history`, `population_forecast`, `latent_state` and
-`predictive_pit` integrate the subject's LATENT state and evaluate the global
-parameters -- the baseline coefficients, the loadings and the atom rates -- at
-their fitted values. Each is therefore `P(. | data, theta-hat)`, and the error
-fields beside it bound that window's quadratures at `theta-hat`, not the
-distance to the posterior-predictive probability.
+A forecast is a posterior mean, `E_theta[P(. | data, theta)]`. The history sets
+the law of the subject's latent state, and the fit's Gaussian posterior sets the
+law of the coefficients: the baselines, the loadings and the atom rates. The
+probability is computed at each draw of the coefficients, with its own reference
+evolution and its own filtered history, and those probabilities are averaged.
+They are nonlinear in the coefficients, so this is not the probability at the
+fitted values or at averaged ones. The gap is largest for sparse outcomes and
+weakly identified effects.
 
-`posterior_predictive_forecast` and its siblings return
-`E_theta[P(. | data, theta)]` instead. The average is a Gauss-Hermite product
-rule over the coefficients' posterior, on the directions its covariance
-resolves; every state of the rule rebuilds its own reference evolution and
-refilters the history at its own coefficients, so no averaged baseline and no
-averaged loading covariance enters a probability. The rule's own error is the
-gap to the same average on the next Gauss-Hermite rung, returned beside every
-probability and refused above the fit's quadrature tolerance. A rule whose
-states do not fit the machine's materialisation budget is refused with its
-direction and point counts named, rather than run on a cheaper rule.
+Beside each survival and expected count stands its posterior standard deviation
+(`survival_sd`, `expected_count_sd`). It is also the unit of accuracy. The time
+mesh, the Gauss-Hermite rule and the number of draws are each refined until
+their error is within the fit's `0.05` posterior standard deviations. The draws
+are seeded, so a forecast is reproducible.
 
-The two differ because the probabilities are nonlinear in the parameters:
-averaging the parameters and then evaluating is not evaluating and then
-averaging. The gap is largest for sparse outcomes and weakly identified
-effects.
+`baseline_rates` is the posterior mean of `exp(eta0)`. `latent_state` and `pit`
+describe the training data under the fitted coefficients.
 
 ### Saving a predictor
 
-A fit's predictor saves and reloads through the shared model envelope, kind
-`event-history`. It carries the frozen schema, the fitted functions and the
-probability law, the reference law, and the coefficient posterior the average
-above integrates over -- and none of the training participants' records. Save,
-reload and forecast reproduce the in-memory forecast bit for bit on the same
-build; another kind of payload, or another version, is refused with a typed
-error and never migrated.
-
-A reloaded predictor serves `forecast_history` and `population_forecast`,
-which bring their own covariate rows. It cannot serve `forecast` by training
-subject index: that names a row of a cohort a predictor does not hold.
+`model.save(path)` writes what the model predicts with: the schema, the fitted
+functions, the reference law and the coefficients' posterior. None of the
+training participants' records are in the file.
+`gamfit.EventHistoryPredictor.load(path)` reads it back. It serves
+`forecast_history`, `population_forecast` and `baseline_rates`, bit for bit as
+the model in memory does on the same build. It cannot serve `forecast`, which
+names a training subject. Another kind of file, or another version, is refused.
 
 ## Python example
 

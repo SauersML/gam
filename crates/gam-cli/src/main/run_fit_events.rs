@@ -5,10 +5,9 @@ use crate::cli_args::FitEventsArgs;
 use crate::model_build::print_inference_summary;
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, Event, EventHistoryCohort, ForecastRequest, FutureSegment,
-    MarkKind, PopulationForecastRequest, ReferenceStrata, SubjectHistory,
-    fit_event_history_formulas, forecast, latent_state, pit_uniform_distance, population_forecast,
-    predictive_pit, resolve_mark_vocabulary,
+    CovariateCells, CovariateSegment, Event, EventHistoryCohort, EventHistoryPredictor,
+    ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest, ReferenceStrata,
+    SubjectHistory, fit_event_history_formulas, pit_uniform_distance, resolve_mark_vocabulary,
 };
 use ndarray::Array2;
 use serde_json::{Map, Value, json};
@@ -57,11 +56,17 @@ fn parse_f64(value: &str, what: &str) -> Result<f64, String> {
         .map_err(|_| format!("{what}: {value:?} is not a number"))
 }
 
+fn rows(matrix: &Array2<f64>) -> Vec<Vec<f64>> {
+    matrix.rows().into_iter().map(|r| r.to_vec()).collect()
+}
+
 fn forecast_json(f: &gam::event_history::Forecast) -> Value {
     json!({
         "horizons": f.horizons,
         "survival": f.survival,
-        "expected_counts": f.expected_counts.rows().into_iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+        "survival_sd": f.survival_sd,
+        "expected_counts": rows(&f.expected_counts),
+        "expected_count_sd": rows(&f.expected_count_sds),
     })
 }
 
@@ -259,6 +264,7 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
         reference,
     )
     .map_err(|e| e.to_string())?;
+    let predictor = EventHistoryPredictor::of(&fit, &cohort).map_err(|e| e.to_string())?;
     print_inference_summary(
         &fit.inference_notes.advisories,
         &fit.inference_notes.informational,
@@ -341,9 +347,6 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
                 .collect::<Vec<_>>()
         ),
     );
-    let rows = |matrix: &ndarray::Array2<f64>| -> Vec<Vec<f64>> {
-        matrix.rows().into_iter().map(|r| r.to_vec()).collect()
-    };
     summary.insert("covariance".to_string(), json!(rows(&fit.covariance)));
     summary.insert("eigenvalues".to_string(), json!(fit.eigenvalues.to_vec()));
     summary.insert(
@@ -355,7 +358,8 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
     if fit.rank() > 0 {
         let mut states = Vec::with_capacity(cohort.subjects.len());
         for (i, subject) in cohort.subjects.iter().enumerate() {
-            let state = latent_state(&fit, &cohort, subject, subject_stratum[i])
+            let state = predictor
+                .latent_state(cohort.covariates.view(), subject, subject_stratum[i])
                 .map_err(|e| e.to_string())?;
             states.push(json!({
                 "id": subject.id,
@@ -428,7 +432,8 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
     let mut pits = Vec::new();
     for (i, subject) in cohort.subjects.iter().enumerate() {
         pits.extend(
-            predictive_pit(&fit, &cohort, subject, subject_stratum[i])
+            predictor
+                .predictive_pit(cohort.covariates.view(), subject, subject_stratum[i])
                 .map_err(|e| e.to_string())?,
         );
     }
@@ -465,24 +470,20 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
                 .iter()
                 .map(|h| subject.exit + h)
                 .collect();
-            let f = forecast(
-                &fit,
-                &cohort,
-                &ForecastRequest {
+            let f = predictor
+                .forecast(&ForecastRequest {
                     history: subject,
+                    covariates: cohort.covariates.view(),
+                    stratum: subject_stratum[i],
                     horizons: &horizons,
                     future: &[],
-                    stratum: subject_stratum[i],
-                },
-            )
-            .map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
             // The same window from the stationary prior at the subject's
             // covariates at exit: what the model says without its history.
             let row = subject.covariate_row_at(subject.exit, false);
-            let alone = population_forecast(
-                &fit,
-                &cohort,
-                &PopulationForecastRequest {
+            let alone = predictor
+                .population_forecast(&PopulationForecastRequest {
                     start: subject.exit,
                     horizons: &horizons,
                     future: &[FutureSegment {
@@ -490,15 +491,11 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
                         covariates: cohort.covariates.row(row).to_vec(),
                     }],
                     stratum: subject_stratum[i],
-                },
-            )
-            .map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
             let mut entry = forecast_json(&f);
             entry["id"] = json!(subject.id);
-            entry["without_history"] = json!({
-                "survival": alone.survival,
-                "expected_counts": alone.expected_counts.rows().into_iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
-            });
+            entry["without_history"] = forecast_json(&alone);
             forecasts.push(entry);
         }
         summary.insert("forecasts".to_string(), Value::Array(forecasts));

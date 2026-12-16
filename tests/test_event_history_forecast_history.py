@@ -42,6 +42,24 @@ def _simulate(n: int, follow_up: float, rates: dict[str, float], seed: int):
 MARKS = {"disease": "once", "death": "terminal"}
 
 
+def test_a_reloaded_predictor_forecasts_what_its_fit_forecasts(tmp_path) -> None:
+    subjects, events, covariates = _simulate(150, 4.0, {"disease": 0.25, "death": 0.15}, seed=5)
+    model = gamfit.fit_event_history(subjects, events, covariates, "g", marks=MARKS)
+    path = tmp_path / "predictor.json"
+    model.save(path)
+    loaded = gamfit.EventHistoryPredictor.load(path)
+    assert (loaded.mark_kinds, loaded.covariate_names, loaded.rank) == (MARKS, ["g"], model.rank)
+    history = (0.0, 2.0, [(1.0, "disease")], {"g": 0.3}, [3.0, 5.0])
+    for here, there in [
+        (model.forecast_history(*history), loaded.forecast_history(*history)),
+        (model.population_forecast({"g": 0.3}, 0.0, [2.0]), loaded.population_forecast({"g": 0.3}, 0.0, [2.0])),
+    ]:
+        assert np.all(here["survival_sd"] > 0.0), "a forecast carries its posterior spread"
+        assert here.keys() == there.keys()
+        for name in here:
+            np.testing.assert_array_equal(there[name], here[name])
+
+
 def test_forecast_history_matches_the_training_subject_and_is_prefix_invariant() -> None:
     subjects, events, covariates = _simulate(250, 4.0, {"disease": 0.25, "death": 0.15}, seed=3)
     model = gamfit.fit_event_history(subjects, events, covariates, "g", marks=MARKS)

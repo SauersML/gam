@@ -21,6 +21,7 @@ import gamfit
 TOP_LEVEL = {
     "CtnStage1",
     "EventHistoryModel",
+    "EventHistoryPredictor",
     "JointEventModel",
     "Model",
     "MultinomialModel",

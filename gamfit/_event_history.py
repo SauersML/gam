@@ -4,12 +4,13 @@ effects and an evidence-selected per-subject latent state.
 The latent chain is marginalised by adaptive Gauss-Hermite filtering, and the
 fit carries a certificate that its coefficients are stationary under a
 refinement of the quadrature and of the time mesh. Forecasts are expectations
-under the filtered state, every probability the chronological integral of a
-killed process. See ``docs/event-history.md``.
+under the filtered state and the coefficients' posterior, every probability the
+chronological integral of a killed process. See ``docs/event-history.md``.
 """
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
@@ -19,6 +20,7 @@ from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
     from . import _rust
+
 
 def _positional_index(value: Any, name: str) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -78,30 +80,181 @@ def _is_categorical(values: np.ndarray) -> bool:
     return values.dtype.kind in ("O", "U", "S", "b")
 
 
-class EventHistoryModel:
-    """A fitted event-history model."""
+class EventHistoryPredictor:
+    """What a fitted event-history model predicts with: its marks and
+    covariates, its probability law and the posterior of its coefficients. It
+    holds no training subject's records, so a history brings its own.
 
-    def __init__(self, native: _rust._EventHistoryModel) -> None:
-        self._native = native
-        self._subject_index = {sid: i for i, sid in enumerate(native.subject_ids())}
+    Every forecast is a posterior mean: the probability averaged over the
+    coefficients' posterior, with its posterior standard deviation beside it.
+    """
+
+    def __init__(self, native: _rust._EventHistoryPredictor) -> None:
+        self._predictor = native
+
+    @staticmethod
+    def load(path: str | os.PathLike[str]) -> EventHistoryPredictor:
+        """Load what :meth:`save` wrote. Another kind of model, or a file of
+        another version, is refused."""
+        return EventHistoryPredictor(rust_module()._EventHistoryPredictor.load(os.fspath(path)))
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the predictor to ``path``. Reloaded, it forecasts what it
+        forecasts here. No training subject's records are in the file."""
+        self._predictor.save(os.fspath(path))
 
     @property
     def mark_names(self) -> list[str]:
-        return list(self._native.mark_names())
+        return list(self._predictor.mark_names())
 
     @property
     def mark_kinds(self) -> dict[str, str]:
         """Kind of every mark: ``recurrent``, ``once`` or ``terminal``."""
-        return dict(zip(self._native.mark_names(), self._native.mark_kinds()))
+        return dict(zip(self._predictor.mark_names(), self._predictor.mark_kinds()))
 
     @property
     def covariate_names(self) -> list[str]:
-        return list(self._native.covariate_names())
+        return list(self._predictor.covariate_names())
 
     @property
     def covariate_levels(self) -> dict[str, list[str]]:
         """Level labels of every categorical covariate (empty for continuous)."""
-        return dict(zip(self._native.covariate_names(), self._native.covariate_levels()))
+        return dict(zip(self._predictor.covariate_names(), self._predictor.covariate_levels()))
+
+    @property
+    def rank(self) -> int:
+        """Rank selected by the approximate structure search.
+        Residuals propose rates; differentiated likelihood curvature checks
+        loadings, sampled profiles propose priors, and fitted candidates
+        are compared using a Laplace criterion."""
+        return int(self._predictor.rank())
+
+    def baseline_rates(self, covariates: Mapping[str, Any] | Sequence[Any], times: Sequence[float], *, stratum: int = 0) -> np.ndarray:
+        """Each mark's baseline rate ``exp(η⁰)`` at the given times, times ×
+        marks: its posterior mean. The centring law defines what population
+        the rate averages over; a late-start population forecast is a different
+        conditional quantity."""
+        return np.asarray(self._predictor.baseline_rates(
+            self._covariate_values(covariates), [float(t) for t in times],
+            _positional_index(stratum, "stratum"),
+        ))
+
+    def population_forecast(
+        self,
+        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
+        start: float,
+        horizons: Sequence[float],
+        *,
+        stratum: int = 0,
+    ) -> dict[str, Any]:
+        """Forecast from covariate values alone. A reference-centred model
+        conditions its reference law on being alive and free of once-only
+        diagnoses at ``start``, integrating over unobserved recurrent events.
+        A prior-centred model begins with its stationary prior at ``start``.
+        ``covariates`` is one record (constant over the window) or a sequence
+        of ``(start, record)`` pairs whose first start is at or before
+        ``start``."""
+        path = self._future(covariates, float(start))
+        if not path:
+            raise ValueError("population_forecast needs covariate values")
+        out = self._predictor.population_forecast(
+            float(start), [float(h) for h in horizons], path, _positional_index(stratum, "stratum")
+        )
+        return self._forecast_dict(out)
+
+    def forecast_history(
+        self,
+        entry: float,
+        exit: float,
+        events: Sequence[tuple[float, Any]],
+        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
+        horizons: Sequence[float],
+        *,
+        cutoff: float | None = None,
+        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None = None,
+        stratum: int = 0,
+    ) -> dict[str, Any]:
+        """Forecast a history that is not a training subject's, from its own
+        records: ``entry`` and ``exit``, ``events`` as ``(time, mark)`` pairs
+        (mark names; an event at or before the entry is prior history), and
+        ``covariates`` as one record holding from the entry or ``(start,
+        record)`` pairs whose first start is at or before the entry. With
+        ``cutoff``, the history is cut to what was known then — events at or
+        before it, covariate segments begun before it, follow-up ending
+        there — so the forecast is the one that could have been made at the
+        cutoff, and records after it cannot change it; ``horizons`` and the
+        forecast window then open at the cutoff. ``future`` is the covariate
+        path over the window as in :meth:`EventHistoryModel.forecast`."""
+        event_time = [float(time) for time, _ in events]
+        event_marks = [str(mark) for _, mark in events]
+        segments = self._future(covariates, float(entry))
+        if not segments:
+            raise ValueError("forecast_history needs the history's covariate values")
+        records = [values for _, values in segments]
+        starts = [start for start, _ in segments]
+        window_start = float(exit) if cutoff is None else float(cutoff)
+        path = self._future(future, window_start)
+        out = self._predictor.forecast_history(
+            float(entry),
+            float(exit),
+            event_time,
+            event_marks,
+            starts,
+            records,
+            None if cutoff is None else float(cutoff),
+            [float(h) for h in horizons],
+            path,
+            _positional_index(stratum, "stratum"),
+        )
+        return self._forecast_dict(out)
+
+    def _covariate_values(self, covariates: Mapping[str, Any] | Sequence[Any]) -> list[Any]:
+        """One covariate record in the fitted column order; the native model codes
+        categorical labels against the fitted levels and refuses unknown ones."""
+        if isinstance(covariates, Mapping):
+            names = self.covariate_names
+            missing = [c for c in names if c not in covariates]
+            if missing:
+                raise KeyError(f"missing covariates {missing}")
+            return [covariates[c] for c in names]
+        return list(covariates)
+
+    def _future(
+        self,
+        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None,
+        start: float,
+    ) -> list[tuple[float, list[Any]]]:
+        """A covariate path over a window opening at ``start``: ``None`` (the
+        current row holds), one covariate record (constant over the window),
+        or a sequence of ``(start, record)`` pairs."""
+        if future is None:
+            return []
+        if isinstance(future, Mapping):
+            return [(float(start), self._covariate_values(future))]
+        pairs = list(future)
+        if pairs and all(isinstance(p, tuple) and len(p) == 2 for p in pairs):
+            return [(float(t), self._covariate_values(record)) for t, record in pairs]
+        return [(float(start), self._covariate_values(pairs))]
+
+    @staticmethod
+    def _forecast_dict(out: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "horizons": np.asarray(out["horizons"]),
+            "survival": np.asarray(out["survival"]),
+            "survival_sd": np.asarray(out["survival_sd"]),
+            "expected_counts": np.asarray(out["expected_counts"]),
+            "expected_count_sd": np.asarray(out["expected_count_sd"]),
+        }
+
+
+class EventHistoryModel(EventHistoryPredictor):
+    """A fitted event-history model: its predictor, what the fit found, and the
+    subjects it was fitted to."""
+
+    def __init__(self, native: _rust._EventHistoryModel) -> None:
+        super().__init__(native.predictor())
+        self._native = native
+        self._subject_index = {sid: i for i, sid in enumerate(native.subject_ids())}
 
     @property
     def subject_ids(self) -> list[str]:
@@ -120,14 +273,6 @@ class EventHistoryModel:
         With one formula per mark each note names its mark.
         """
         return [*self._native.inference_notes(), *self._native.informational_notes()]
-
-    @property
-    def rank(self) -> int:
-        """Rank selected by the approximate structure search.
-        Residuals propose rates; differentiated likelihood curvature checks
-        loadings, sampled profiles propose priors, and fitted candidates
-        are compared using a Laplace criterion."""
-        return int(self._native.rank())
 
     @property
     def reference_refinements(self) -> np.ndarray:
@@ -274,52 +419,6 @@ class EventHistoryModel:
             return self._subject_index[subject]
         return int(subject)
 
-    def baseline_rates(self, covariates: Mapping[str, Any] | Sequence[Any], times: Sequence[float], *, stratum: int = 0) -> np.ndarray:
-        """Evaluate exp(eta0) directly, returning times × marks.
-        The centring law defines the population interpretation of this surface;
-        a late-start population forecast is a different conditional quantity.
-        """
-        return np.asarray(self._native.baseline_rates(
-            self._covariate_values(covariates), [float(t) for t in times],
-            _positional_index(stratum, "stratum"),
-        ))
-
-    def _covariate_values(self, covariates: Mapping[str, Any] | Sequence[Any]) -> list[Any]:
-        """One covariate record in the fitted column order; the native model codes
-        categorical labels against the fitted levels and refuses unknown ones."""
-        if isinstance(covariates, Mapping):
-            names = self.covariate_names
-            missing = [c for c in names if c not in covariates]
-            if missing:
-                raise KeyError(f"missing covariates {missing}")
-            return [covariates[c] for c in names]
-        return list(covariates)
-
-    def _future(
-        self,
-        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None,
-        start: float,
-    ) -> list[tuple[float, list[Any]]]:
-        """A covariate path over a window opening at ``start``: ``None`` (the
-        current row holds), one covariate record (constant over the window),
-        or a sequence of ``(start, record)`` pairs."""
-        if future is None:
-            return []
-        if isinstance(future, Mapping):
-            return [(float(start), self._covariate_values(future))]
-        pairs = list(future)
-        if pairs and all(isinstance(p, tuple) and len(p) == 2 for p in pairs):
-            return [(float(t), self._covariate_values(record)) for t, record in pairs]
-        return [(float(start), self._covariate_values(pairs))]
-
-    @staticmethod
-    def _forecast_dict(out: Mapping[str, Any]) -> dict[str, Any]:
-        return {
-            "horizons": np.asarray(out["horizons"]),
-            "survival": np.asarray(out["survival"]),
-            "expected_counts": np.asarray(out["expected_counts"]),
-        }
-
     def forecast(
         self,
         subject: int | str,
@@ -337,29 +436,6 @@ class EventHistoryModel:
         exit_ = float(self._native.subject_exits()[index])
         path = self._future(future, exit_)
         out = self._native.forecast(index, [float(h) for h in horizons], path)
-        return self._forecast_dict(out)
-
-    def population_forecast(
-        self,
-        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
-        start: float,
-        horizons: Sequence[float],
-        *,
-        stratum: int = 0,
-    ) -> dict[str, Any]:
-        """Forecast from covariate values alone. A reference-centred model
-        conditions its reference law on being alive and free of once-only
-        diagnoses at ``start``, integrating over unobserved recurrent events.
-        A prior-centred model begins with its stationary prior at ``start``.
-        ``covariates`` is one record (constant over the window) or a sequence
-        of ``(start, record)`` pairs whose first start is at or before
-        ``start``."""
-        path = self._future(covariates, float(start))
-        if not path:
-            raise ValueError("population_forecast needs covariate values")
-        out = self._native.population_forecast(
-            float(start), [float(h) for h in horizons], path, _positional_index(stratum, "stratum")
-        )
         return self._forecast_dict(out)
 
     def pit(self, subject: int | str) -> dict[str, Any]:
@@ -395,53 +471,6 @@ class EventHistoryModel:
         With parameters fitted on the same data it is a summary, not a
         calibrated test."""
         return dict(self._native.pit_distance())
-
-    def forecast_history(
-        self,
-        entry: float,
-        exit: float,
-        events: Sequence[tuple[float, Any]],
-        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
-        horizons: Sequence[float],
-        *,
-        cutoff: float | None = None,
-        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None = None,
-        stratum: int = 0,
-    ) -> dict[str, Any]:
-        """Forecast a history that is not a training subject's, from its own
-        records: ``entry`` and ``exit``, ``events`` as ``(time, mark)`` pairs
-        (mark names; an event at or before the entry is prior history), and
-        ``covariates`` as one record holding from the entry or ``(start,
-        record)`` pairs whose first start is at or before the entry. With
-        ``cutoff``, the history is cut to what was known then — events at or
-        before it, covariate segments begun before it, follow-up ending
-        there — so the forecast is the one that could have been made at the
-        cutoff, and records after it cannot change it; ``horizons`` and the
-        forecast window then open at the cutoff. ``future`` is the covariate
-        path over the window as in :meth:`forecast`."""
-        event_time = [float(time) for time, _ in events]
-        event_marks = [str(mark) for _, mark in events]
-        segments = self._future(covariates, float(entry))
-        if not segments:
-            raise ValueError("forecast_history needs the history's covariate values")
-        records = [values for _, values in segments]
-        starts = [start for start, _ in segments]
-        window_start = float(exit) if cutoff is None else float(cutoff)
-        path = self._future(future, window_start)
-        out = self._native.forecast_history(
-            float(entry),
-            float(exit),
-            event_time,
-            event_marks,
-            starts,
-            records,
-            None if cutoff is None else float(cutoff),
-            [float(h) for h in horizons],
-            path,
-            _positional_index(stratum, "stratum"),
-        )
-        return self._forecast_dict(out)
-
 
 def fit_event_history(
     subjects: Any,

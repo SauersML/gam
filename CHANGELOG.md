@@ -7,6 +7,16 @@
   the interpolant from both sides between and beyond the nodes, and the filter now holds it there.
   The order ladder no longer stops at a rounding bound that this makes obsolete: it stops where the
   next order does not fit in memory, and reports the rank's growth as unresolved.
+- **Event-history forecasts are posterior means.** `forecast`, `forecast_history`,
+  `population_forecast` and `gam fit-events` returned the probability at the fitted coefficients.
+  They now average it over the coefficients' posterior and return its standard deviation too
+  (`survival_sd`, `expected_count_sd`). `baseline_rates` is the posterior mean of the rate. The
+  window's mesh, its Gauss-Hermite rule and the number of draws are refined until each error is
+  within 0.05 posterior standard deviations.
+- **A saved event-history predictor can be loaded from Python** (gam#2966):
+  `gamfit.EventHistoryPredictor.load(path)` reads what `model.save(path)` wrote. In Rust the
+  forecast functions are methods of `EventHistoryPredictor`. Files saved by earlier versions are
+  refused.
 - **An event-history rank step reads the finer order once.** Whether to add a latent factor used to
   be computed in full at two Gauss-Hermite orders, and again at every order above. It is now
   computed at the fit's order and checked against the next one at the loading where the decision

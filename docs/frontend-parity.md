@@ -36,7 +36,7 @@ APIs such as a matrix kernel.
 | Model comparison on the smoothing-corrected AIC | `compare_saved_models` | `compare MODEL... --names` | `compare_models`, `Model.evidence_ratio_vs` | Same Rust function; identical JSON |
 | Persistence | saved-model envelope | fit writes and all consumers read it | `save`, `load`, `loads`, `Model.save`, `dumps`, `model_from_dict` | One Rust wire format |
 | Multinomial fit/predict/inference | Rust multinomial request/model | selected by `--family multinomial` | `family="multinomial"`, `MultinomialModel` | Parity |
-| Event history | Rust event-history engine | `fit-events` | `fit_event_history`, `EventHistoryModel` | Parity |
+| Event history | Rust event-history engine | `fit-events` | `fit_event_history`, `EventHistoryModel`, `EventHistoryPredictor` | Parity |
 | Response geometry | Rust geometry/fitting modules | complete versioned request/artifact workflows | `fit(..., response_geometry=...)`, `ResponseGeometryModel` | Programmatic API; no duplicate CLI math |
 
 ## CLI command and flag inventory

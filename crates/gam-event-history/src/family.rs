@@ -466,12 +466,6 @@ impl EventHistoryFamily {
         &self.held_rates
     }
 
-    /// The reference population this family normalises against, when it has
-    /// one.
-    pub(crate) fn reference_population(&self) -> Option<&Arc<ReferenceTables>> {
-        self.reference.as_ref()
-    }
-
     /// The band of dimensionless rates the cohort's breakpoints resolve, `(ν_min, ν_max)`.
     pub fn rate_band(&self) -> (f64, f64) {
         self.rate_band
@@ -1513,119 +1507,7 @@ pub struct EventHistoryFit {
     pub inference_notes: FitNotes,
 }
 
-/// `log M_d(t)` for one stratum under a reference evolution, by the same
-/// linear interpolation in the log of the normaliser the fit used. Empty when
-/// there is no evolution, which is what tells the filter to centre on the
-/// stationary prior instead.
-///
-/// One rule, read by two owners: [`EventHistoryFit::risk_set_normaliser_at`]
-/// reads the fit's own snapshot, and a posterior-predictive average reads the
-/// evolution of the state it is currently at (`super::posterior`). A
-/// prediction must not be able to take one from the fit while the rest of it
-/// runs at another state's coefficients.
-pub(crate) fn risk_set_normaliser_of(
-    snapshot: Option<&RiskSetCentring>,
-    marks: usize,
-    stratum: usize,
-    t: f64,
-) -> Result<Vec<f64>, EventHistoryError> {
-    let Some(snapshot) = snapshot else {
-        if stratum != 0 {
-            return Err(EventHistoryError::InvalidInput {
-                reason: "a model without reference strata requires stratum zero".to_string(),
-            });
-        }
-        return Ok(Vec::new());
-    };
-    if stratum >= snapshot.profiles.nrows() {
-        return Err(EventHistoryError::InvalidInput {
-            reason: format!(
-                "reference stratum {stratum} is outside 0..{}",
-                snapshot.profiles.nrows()
-            ),
-        });
-    }
-    let grid = &snapshot.grid;
-    let nodes = grid.len();
-    let (lower, weight) = grid.locate(t)?;
-    let base = stratum * nodes;
-    Ok((0..marks)
-        .map(|d| {
-            let low = snapshot.log_normaliser[(base + lower) * marks + d];
-            let high = snapshot.log_normaliser[(base + lower + 1) * marks + d];
-            low + weight * (high - low)
-        })
-        .collect())
-}
-
 impl EventHistoryFit {
-    /// `log M_d(t)` for one stratum at an arbitrary time, by the same linear
-    /// interpolation in the log of the normaliser the fit used. Empty when
-    /// the baselines are centred on the stationary prior.
-    pub fn risk_set_normaliser_at(&self, stratum: usize, t: f64) -> Result<Vec<f64>, EventHistoryError> {
-        risk_set_normaliser_of(self.centring.as_ref(), self.marks(), stratum, t)
-    }
-
-    /// The fit's coefficients in the family's layout: the mark blocks in mark
-    /// order, then the latent block. This is the vector the posterior
-    /// covariance is expressed in, so it is also the centre a
-    /// posterior-predictive rule steps away from
-    /// (`super::posterior::ParameterState`).
-    pub fn fitted_coefficients(&self) -> Vec<f64> {
-        self.fit
-            .block_states
-            .iter()
-            .flat_map(|state| state.beta.iter().copied())
-            .collect()
-    }
-
-    /// Where each block starts in [`Self::fitted_coefficients`], with the
-    /// total width last.
-    pub(crate) fn coefficient_block_offsets(&self) -> Vec<usize> {
-        self.family.block_offsets()
-    }
-
-    /// Everything a prediction reads, borrowed from this fit and the cohort
-    /// whose vocabulary a served history is encoded against.
-    ///
-    /// The cohort lends its encoder — the mark vocabulary and kinds, the
-    /// covariate names and their level codes — and nothing else; no subject's
-    /// history and no training row reaches the returned view. That is what
-    /// lets the same prediction code run over an [`EventHistoryPredictor`]
-    /// loaded from a file, which has no cohort at all (gam#2966).
-    pub(crate) fn prediction_model<'a>(
-        &'a self,
-        cohort: &'a EventHistoryCohort,
-    ) -> Result<crate::predictor::PredictionModel<'a>, EventHistoryError> {
-        if cohort.mark_kinds != self.mark_kinds {
-            return Err(EventHistoryError::InvalidInput {
-                reason: "the forecast cohort's mark kinds differ from the fit's".to_string(),
-            });
-        }
-        Ok(crate::predictor::PredictionModel {
-            marks: self.marks(),
-            atoms: self.rank(),
-            time_column: self.nodes.time_column,
-            mark_names: &cohort.mark_names,
-            mark_kinds: &self.mark_kinds,
-            covariate_names: &cohort.covariate_names,
-            covariate_levels: &cohort.covariate_levels,
-            frozen_specs: &self.frozen_specs,
-            quadrature_order: self.quadrature_order,
-            mesh_refinement: self.mesh_refinement,
-            time_scale: self.time_scale,
-            gh: self.family.gauss_hermite(),
-            quadrature_tolerance: self.family.quadrature_tolerance(),
-            block_offsets: self.coefficient_block_offsets(),
-            rate_band: self.family.rate_band(),
-            held_rates: self.family.held_rates(),
-            reference: self.family.reference_population().map(|tables| &**tables),
-            fitted_coefficients: self.fitted_coefficients(),
-            fitted: crate::posterior::ParameterState::fitted(self),
-            posterior_covariance: self.fit.beta_covariance_corrected(),
-        })
-    }
-
     /// The rank of the latent covariance the fit carries: the rank the
     /// evidence supports, unless [`Self::unresolved_growth`] reports that the
     /// path stopped on a decision it could not resolve.

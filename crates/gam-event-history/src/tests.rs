@@ -4,7 +4,7 @@ use super::chain::{
 };
 use super::cohort::{
     CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, SubjectNodes,
-    design_rows, expand_nodes,
+    design_rows, expand_nodes, mesh_cells,
 };
 use super::covariance::{
     DirectionEvidence, DirectionProfile, empirical_bayes_ridge, quartic_direction_moments,
@@ -14,14 +14,11 @@ use super::family::{
     Directional, EventHistoryFamily, EventHistoryFit, EventHistorySpec,
     RankStart, fit_event_history, fit_event_history_formulas,
 };
-use super::forecast::{
-    ForecastRequest, FutureSegment, HistoryForecastRequest, PopulationForecastRequest, SpellPit,
-    forecast, forecast_history, latent_state, pit_uniform_distance, population_forecast,
-    posterior_predictive_forecast, predictive_pit, predictor_forecast_history,
-    predictor_population_forecast,
-};
+use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
+use super::posterior::PosteriorDraws;
 use super::predictor::EventHistoryPredictor;
 use super::marginal::{Evaluation, SubjectInputs, subject_marginal};
+use super::window::WindowSpec;
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
 use gam_model_api::families::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
@@ -1074,6 +1071,7 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
     assert_rank_stop_explained(&fit);
     let beta = fit.mark_coefficients(0);
     println!(
@@ -1176,12 +1174,13 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
     );
     // Forecast: probabilities and expected counts are coherent.
     let request = ForecastRequest {
+        covariates: cohort.covariates.view(),
         history: &cohort.subjects[0],
         horizons: &[6.5, 7.0, 8.0],
         future: &[],
         stratum: 0,
     };
-    let f = forecast(&fit, &cohort, &request).expect("forecast");
+    let f = predictor.forecast(&request).expect("forecast");
     assert!(
         f.survival.iter().all(|&s| (0.0..=1.0).contains(&s)),
         "survival left [0, 1]: {:?}",
@@ -1197,7 +1196,7 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
     // Predictive PIT: uniform up to sampling error on the training cohort.
     let mut spells = Vec::new();
     for subject in &cohort.subjects {
-        let pits = predictive_pit(&fit, &cohort, subject, 0).expect("pit");
+        let pits = predictor.predictive_pit(cohort.covariates.view(), subject, 0).expect("pit");
         // A recurrent mark never ends follow-up, so every subject's last
         // spell is the censored tail after its last event.
         let tail = pits.last().expect("a subject has at least its tail spell");
@@ -1543,6 +1542,7 @@ fn the_smoothed_latent_state_tracks_the_simulated_path() {
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
     assert_rank_stop_explained(&fit);
     assert!(
         fit.rank() >= 1,
@@ -1553,7 +1553,7 @@ fn the_smoothed_latent_state_tracks_the_simulated_path() {
     let (mut sum_xy, mut sum_xx, mut sum_yy, mut sum_x, mut sum_y, mut count) =
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for (subject, path) in cohort.subjects.iter().zip(paths.iter()) {
-        let state = latent_state(&fit, &cohort, subject, 0).expect("latent state");
+        let state = predictor.latent_state(cohort.covariates.view(), subject, 0).expect("latent state");
         assert_eq!(state.mean.nrows(), state.times.len());
         assert_eq!(state.covariance.len(), state.times.len());
         for (n, &t) in state.times.iter().enumerate() {
@@ -2635,6 +2635,7 @@ fn forecast_tiers_population_score_and_history_are_one_model_conditioned_on_more
     spec.gauss_hermite_order = 11;
     let started = std::time::Instant::now();
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
     assert_rank_stop_explained(&fit);
     let beta = fit.mark_coefficients(0);
     emit(&format!(
@@ -2656,16 +2657,12 @@ fn forecast_tiers_population_score_and_history_are_one_model_conditioned_on_more
             covariates: vec![score],
         }]
     };
-    let population = population_forecast(
-        &fit,
-        &cohort,
-        &PopulationForecastRequest {
+    let population = predictor.population_forecast(&PopulationForecastRequest {
             start: 6.0,
             horizons: &horizons,
             future: &at(6.0, 0.0),
             stratum: 0,
-        },
-    )
+        })
     .expect("population forecast");
     assert!(
         (population.survival[1] - 1.0).abs() < 1e-12,
@@ -2690,27 +2687,20 @@ fn forecast_tiers_population_score_and_history_are_one_model_conditioned_on_more
         .map(|&i| {
             let subject = &cohort.subjects[i];
             let score = cohort.covariates[[i, 0]];
-            let alone = population_forecast(
-                &fit,
-                &cohort,
-                &PopulationForecastRequest {
+            let alone = predictor.population_forecast(&PopulationForecastRequest {
                     start: subject.exit,
                     horizons: &horizons,
                     future: &at(subject.exit, score),
                     stratum: 0,
-                },
-            )
+                })
             .expect("score-only forecast");
-            let with_history = forecast(
-                &fit,
-                &cohort,
-                &ForecastRequest {
+            let with_history = predictor.forecast(&ForecastRequest {
+                    covariates: cohort.covariates.view(),
                     history: subject,
                     horizons: &horizons,
                     future: &[],
                     stratum: 0,
-                },
-            )
+                })
             .expect("history forecast");
             (
                 score,
@@ -2806,6 +2796,7 @@ fn terminal_forecasts_match_the_constant_hazard_solution() {
     let mut cohort = competing_risks_cohort(64);
     let spec = EventHistorySpec::new(vec![intercept_only_spec()]);
     let fit = fit_event_history(&mut cohort, &spec).expect("intercept-only fit");
+    let predictor = at_the_fit(&fit, &cohort);
     assert!(fit.rank_path.iter().all(|step| step.proposed_rate.is_finite()
         && step.proposed_rate >= 0.0));
     // The maximum-likelihood rates: events over exposure, per mark.
@@ -2841,16 +2832,13 @@ fn terminal_forecasts_match_the_constant_hazard_solution() {
         .expect("a censored subject");
     let offsets = [0.5, 1.0, 2.0, 4.0];
     let horizons: Vec<f64> = offsets.iter().map(|h| censored.exit + h).collect();
-    let f = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let f = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: censored,
             horizons: &horizons,
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast");
     for (i, &h) in offsets.iter().enumerate() {
         let survival = (-total_terminal * h).exp();
@@ -2881,24 +2869,18 @@ fn terminal_forecasts_match_the_constant_hazard_solution() {
         .iter()
         .find(|s| s.terminal_event(&cohort.mark_kinds).is_some())
         .expect("a subject with a terminal event");
-    let gone = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let gone = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: dead,
             horizons: &[dead.exit + 1.0],
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast of an absorbed subject");
     assert_eq!(gone.survival, vec![0.0]);
     assert!(gone.expected_counts.iter().all(|c| *c == 0.0));
     // The population tier at the same rates is the same solution.
-    let population = population_forecast(
-        &fit,
-        &cohort,
-        &PopulationForecastRequest {
+    let population = predictor.population_forecast(&PopulationForecastRequest {
             start: 1.0,
             horizons: &[2.0, 3.0],
             future: &[FutureSegment {
@@ -2906,8 +2888,7 @@ fn terminal_forecasts_match_the_constant_hazard_solution() {
                 covariates: vec![0.0],
             }],
             stratum: 0,
-        },
-    )
+        })
     .expect("population forecast");
     assert!((population.survival[1] - (-2.0 * total_terminal).exp()).abs() < 1e-4);
     // Rosenblatt: with constant hazards the PIT of an event at `t` after the
@@ -2918,7 +2899,7 @@ fn terminal_forecasts_match_the_constant_hazard_solution() {
         .iter()
         .max_by_key(|s| s.events.len())
         .expect("subject");
-    let pits = predictive_pit(&fit, &cohort, subject, 0).expect("pit");
+    let pits = predictor.predictive_pit(cohort.covariates.view(), subject, 0).expect("pit");
     let ended_by_event = subject.exit == subject.events.last().map_or(f64::NAN, |e| e.time);
     assert_eq!(
         pits.len(),
@@ -2967,26 +2948,31 @@ fn constant_hazard_fit() -> (EventHistoryCohort, EventHistoryFit, Vec<f64>) {
     (cohort, fit, rates)
 }
 
+/// The predictor of a fit.
+fn predictor_of(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHistoryPredictor {
+    EventHistoryPredictor::of(fit, cohort).expect("a predictor of the fit")
+}
+
+/// The predictor of a fit with a posterior that spreads nowhere: it forecasts
+/// at the fitted coefficients, where the fixtures have closed forms, and
+/// resolves them to `√ε`.
+fn at_the_fit(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHistoryPredictor {
+    let mut predictor = predictor_of(fit, cohort);
+    let width = predictor.coefficients().len();
+    predictor.draws = PosteriorDraws::of(&Array2::zeros((width, width))).expect("no directions");
+    predictor
+}
+
 /// A population forecast of the constant-hazard fixture from time zero.
-fn constant_hazard_population(
-    fit: &EventHistoryFit,
-    cohort: &EventHistoryCohort,
-    horizons: &[f64],
-) -> super::forecast::Forecast {
-    population_forecast(
-        fit,
-        cohort,
-        &PopulationForecastRequest {
+fn constant_hazard_population(predictor: &EventHistoryPredictor, horizons: &[f64]) -> super::forecast::Forecast {
+    predictor
+        .population_forecast(&PopulationForecastRequest {
             start: 0.0,
             horizons,
-            future: &[FutureSegment {
-                start: 0.0,
-                covariates: vec![0.0],
-            }],
+            future: &[FutureSegment { start: 0.0, covariates: vec![0.0] }],
             stratum: 0,
-        },
-    )
-    .expect("population forecast")
+        })
+        .expect("population forecast")
 }
 
 /// The rounding a closed-form oracle carries: `ε · |value| · depth`, with
@@ -3001,11 +2987,12 @@ fn oracle_rounding(value: f64, depth: usize) -> f64 {
 fn a_long_forecast_window_keeps_survival_and_terminal_incidence_summing_to_one() {
     install_test_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
+    let predictor = at_the_fit(&fit, &cohort);
     let total_terminal = rates[0] + rates[1];
     // The window's integrated terminal hazard is one hundred. The survival
     // is e^-100 and the terminal incidences carry the rest of the mass.
     let horizon = 100.0 / total_terminal;
-    let f = constant_hazard_population(&fit, &cohort, &[horizon]);
+    let f = constant_hazard_population(&predictor, &[horizon]);
     let decrement = -(-100.0_f64).exp_m1();
     let mass = f.survival[0] + f.expected_counts[[0, 0]] + f.expected_counts[[0, 1]];
     emit(&format!(
@@ -3051,12 +3038,13 @@ fn a_long_forecast_window_keeps_survival_and_terminal_incidence_summing_to_one()
 fn reporting_horizons_do_not_change_an_existing_forecast() {
     install_test_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
+    let predictor = at_the_fit(&fit, &cohort);
     let total_terminal = rates[0] + rates[1];
     let two = [50.0 / total_terminal, 100.0 / total_terminal];
     let dense: Vec<f64> = (1..=100).map(|k| k as f64 / total_terminal).collect();
-    let alone = constant_hazard_population(&fit, &cohort, &two[..1]);
-    let sparse = constant_hazard_population(&fit, &cohort, &two);
-    let full = constant_hazard_population(&fit, &cohort, &dense);
+    let alone = constant_hazard_population(&predictor, &two[..1]);
+    let sparse = constant_hazard_population(&predictor, &two);
+    let full = constant_hazard_population(&predictor, &dense);
     for (i, k) in [(0usize, 49usize), (1, 99)] {
         emit(&format!(
             "[2963 horizons] integrated hazard {}: survival {:e} vs {:e}; counts {:?} vs {:?}",
@@ -3098,6 +3086,7 @@ fn reporting_horizons_do_not_change_an_existing_forecast() {
 fn constant_hazard_forecasts_are_exact_at_every_horizon() {
     install_test_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
+    let predictor = at_the_fit(&fit, &cohort);
     let total_terminal = rates[0] + rates[1];
     let censored = cohort
         .subjects
@@ -3108,16 +3097,13 @@ fn constant_hazard_forecasts_are_exact_at_every_horizon() {
     // its bar: the magnitude floor a two-route comparison needs.
     let hazards = [0.5, 2.0, 10.0];
     let horizons: Vec<f64> = hazards.iter().map(|h| censored.exit + h / total_terminal).collect();
-    let f = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let f = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: censored,
             horizons: &horizons,
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast");
     for (i, &h) in horizons.iter().enumerate() {
         let hazard = total_terminal * (h - censored.exit);
@@ -3152,248 +3138,84 @@ fn constant_hazard_forecasts_are_exact_at_every_horizon() {
     }
 }
 
-/// The censored subject of the constant-hazard fixture and three horizons
-/// placed at integrated terminal hazards of one half, one and two from its
-/// exit.
-fn constant_hazard_window(
-    cohort: &EventHistoryCohort,
-    rates: &[f64],
-) -> (SubjectHistory, Vec<f64>) {
-    let total_terminal = rates[0] + rates[1];
-    let censored = cohort
-        .subjects
-        .iter()
-        .find(|s| s.terminal_event(&cohort.mark_kinds).is_none())
-        .expect("a censored subject")
-        .clone();
-    let horizons = [0.5, 1.0, 2.0]
-        .iter()
-        .map(|h| censored.exit + h / total_terminal)
-        .collect();
-    (censored, horizons)
-}
-
-/// A posterior that spreads along no direction leaves the average with one
-/// state, and that state is the fitted one, so the posterior-predictive
-/// forecast IS the conditional forecast — bit for bit, not within a bar
-/// (gam#2964).
-///
-/// This is the control the whole averaging layer rests on. Every other arm of
-/// it perturbs the coefficients, rebuilds a reference evolution and refilters
-/// a history; if that path did not reproduce the fitted state when handed the
-/// fitted coefficients, every averaged probability would be measured from a
-/// different model than the conditional one it is compared against, and no
-/// gap would reveal it.
-#[test]
-fn a_posterior_that_spreads_nowhere_averages_to_the_conditional_forecast_2964() {
-    install_test_logger();
-    let (cohort, mut fit, rates) = constant_hazard_fit();
-    let width = fit.family.total_width();
-    // A fit whose coefficients are determined: the average has nothing to
-    // integrate over and its rule is the single fitted state.
-    fit.fit.covariance_corrected = Some(Array2::<f64>::zeros((width, width)));
-    let (censored, horizons) = constant_hazard_window(&cohort, &rates);
-    let request = ForecastRequest {
-        history: &censored,
-        horizons: &horizons,
-        future: &[],
-        stratum: 0,
-    };
-    // The state rebuilt at the fitted coefficients is the fitted state.
-    let model = fit
-        .prediction_model(&cohort)
-        .expect("the fit lends a prediction model");
-    let rebuilt = super::posterior::ParameterState::at(&model, &fit.fitted_coefficients())
-        .expect("the state at the fitted coefficients");
-    let fitted = super::posterior::ParameterState::fitted(&fit);
-    assert_eq!(rebuilt.log_rates, fitted.log_rates);
-    assert_eq!(rebuilt.loadings, fitted.loadings);
-    for (d, (a, b)) in rebuilt.mark_betas.iter().zip(fitted.mark_betas.iter()).enumerate() {
-        assert_eq!(
-            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "mark {d}: the rebuilt block differs from the fitted one"
-        );
-    }
-    let conditional = forecast(&fit, &cohort, &request).expect("conditional forecast");
-    let averaged = posterior_predictive_forecast(&fit, &cohort, &request)
-        .expect("posterior-predictive forecast");
-    emit(&format!(
-        "[2964 zero] directions {} states {} / {} at orders {} / {}; unresolved posterior variance {:e}",
-        averaged.directions,
-        averaged.states,
-        averaged.check_states,
-        averaged.order,
-        averaged.check_order,
-        averaged.unresolved_posterior_variance
-    ));
-    assert_eq!(averaged.directions, 0, "a zero covariance resolves no direction");
-    assert_eq!((averaged.states, averaged.check_states), (1, 1));
-    for (i, &h) in horizons.iter().enumerate() {
-        assert_eq!(
-            averaged.survival[i].to_bits(),
-            conditional.survival[i].to_bits(),
-            "horizon {h}: averaged survival {} against conditional {}",
-            averaged.survival[i],
-            conditional.survival[i]
-        );
-        assert_eq!(
-            averaged.survival_error[i].to_bits(),
-            conditional.survival_error[i].to_bits()
-        );
-        assert_eq!(
-            averaged.survival_posterior_gap[i], 0.0,
-            "one state on both rungs leaves no gap to measure"
-        );
-        for d in 0..3 {
-            assert_eq!(
-                averaged.expected_counts[[i, d]].to_bits(),
-                conditional.expected_counts[[i, d]].to_bits(),
-                "mark {d} at horizon {h}"
-            );
-            assert_eq!(
-                averaged.expected_count_errors[[i, d]].to_bits(),
-                conditional.expected_count_errors[[i, d]].to_bits()
-            );
-            assert_eq!(averaged.expected_count_posterior_gaps[[i, d]], 0.0);
-        }
-    }
-}
-
-/// Along one posterior direction the average is a one-dimensional Gaussian
-/// integral with a closed integrand, and the layer must reproduce it
-/// (gam#2964).
+/// A forecast is the posterior mean of the final probability, not the
+/// probability at a mean coefficient (gam#2964).
 ///
 /// The fixture is rank zero and intercept-only, so the survival at one
-/// parameter state is exactly `exp(−(λ₀ + λ₁)(h − exit))` — the identity
-/// `constant_hazard_forecasts_are_exact_at_every_horizon` already pins. Give
-/// the posterior a single direction along mark zero's intercept, at the
-/// standard deviation the fit itself reports for that coefficient, and the
-/// posterior-predictive survival is
-/// `E_ξ[exp(−(e^{β̂₀+σξ} + λ₁)(h − exit))]` with `ξ` standard normal. The
-/// reference is that expectation taken independently, at Gauss-Hermite order
-/// 65, and the bar is derived: the rule's own gap the layer returns, plus the
-/// window's own error, plus the reference's own convergence, measured by
-/// halving its order.
+/// parameter state is `exp(−(λ₀ + λ₁) t)`. With independent normal posteriors
+/// of the two terminal log-rates its mean is the product of two
+/// one-dimensional Gaussian integrals, and so is its second moment. Both are
+/// taken here at Gauss-Hermite order 65. The average moves away from the
+/// survival at the fitted rates in opposite directions on the two sides of
+/// `t λ = 1`, and both sides are read.
 #[test]
-fn a_one_direction_posterior_average_matches_its_own_gaussian_integral_2964() {
+fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
     install_test_logger();
-    let (cohort, mut fit, rates) = constant_hazard_fit();
-    let width = fit.family.total_width();
-    let conditional_covariance = fit
-        .fit
-        .beta_covariance()
-        .expect("the fit publishes a conditional covariance")
-        .clone();
-    let sd = conditional_covariance[[0, 0]].sqrt();
-    assert!(
-        sd.is_finite() && sd > 0.0,
-        "mark zero's intercept has no posterior spread to average over: {sd}"
-    );
-    // One direction: mark zero's intercept, at the spread the fit reports.
+    let (cohort, fit, rates) = constant_hazard_fit();
+    let mut predictor = predictor_of(&fit, &cohort);
+    let width = predictor.coefficients().len();
+    let sds = [1.0, 0.5];
     let mut covariance = Array2::<f64>::zeros((width, width));
-    covariance[[0, 0]] = sd * sd;
-    fit.fit.covariance_corrected = Some(covariance);
-    let (censored, horizons) = constant_hazard_window(&cohort, &rates);
-    let request = ForecastRequest {
-        history: &censored,
-        horizons: &horizons,
-        future: &[],
-        stratum: 0,
-    };
-    let averaged = posterior_predictive_forecast(&fit, &cohort, &request)
-        .expect("posterior-predictive forecast");
-    assert_eq!(averaged.directions, 1, "a rank-one covariance resolves one direction");
-    assert_eq!(averaged.states, averaged.order);
-    assert_eq!(averaged.check_states, averaged.check_order);
-    let beta0 = fit.mark_coefficients(0)[0];
-    // `E_ξ[exp(−(e^{β̂₀+σξ} + λ₁)(h − exit))]` at Gauss-Hermite order `order`.
-    let reference = |order: usize, elapsed: f64| -> f64 {
+    for (d, sd) in sds.iter().enumerate() {
+        covariance[[d, d]] = sd * sd;
+    }
+    predictor.draws = PosteriorDraws::of(&covariance).expect("two directions");
+    predictor.document.posterior_covariance = covariance;
+    // A log-rate with posterior sd s has mean rate `r exp(s²/2)`.
+    let baseline = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
+    for d in 0..2 {
+        let mean = rates[d] * (0.5 * sds[d] * sds[d]).exp();
+        assert!((baseline[[0, d]] / mean - 1.0).abs() < 1e-12, "mark {d}: rate {} for {mean}", baseline[[0, d]]);
+    }
+    let total = rates[0] + rates[1];
+    let elapsed = [1.0 / total, 4.0 / total];
+    let f = constant_hazard_population(&predictor, &elapsed);
+    let survival_mean = |order: usize, t: f64| -> f64 {
         let gh = GaussHermite::new(order).expect("reference rule");
-        gh.nodes
-            .iter()
-            .zip(gh.normal_weights.iter())
-            .map(|(x, w)| {
-                let lambda0 = (beta0 + sd * std::f64::consts::SQRT_2 * x).exp();
-                w * (-(lambda0 + rates[1]) * elapsed).exp()
+        (0..2)
+            .map(|d| {
+                gh.nodes
+                    .iter()
+                    .zip(&gh.normal_weights)
+                    .map(|(x, w)| w * (-rates[d] * (sds[d] * std::f64::consts::SQRT_2 * x).exp() * t).exp())
+                    .sum::<f64>()
             })
-            .sum()
+            .product()
     };
-    for (i, &h) in horizons.iter().enumerate() {
-        let elapsed = h - censored.exit;
-        let dense = reference(65, elapsed);
-        let coarse = reference(33, elapsed);
-        let bar = averaged.survival_posterior_gap[i]
-            + averaged.survival_error[i]
-            + (dense - coarse).abs();
+    for (i, &t) in elapsed.iter().enumerate() {
+        let mean = survival_mean(65, t);
+        let sd = (survival_mean(65, 2.0 * t) - mean * mean).sqrt();
+        let unresolved = (mean - survival_mean(33, t)).abs();
+        let at_the_fitted_rates = (-total * t).exp();
+        let error = f.survival_error[i];
         emit(&format!(
-            "[2964 one] horizon {h}: averaged {:e}, reference {dense:e}, rule gap {:e}, window error {:e}, reference convergence {:e}",
-            averaged.survival[i],
-            averaged.survival_posterior_gap[i],
-            averaged.survival_error[i],
-            (dense - coarse).abs()
+            "[2964] hazard {}: survival {:.6} ± {:.6}, error {error:.2e}; exact {mean:.6} ± {sd:.6} (reference {unresolved:.1e}); at the fitted rates {at_the_fitted_rates:.6}",
+            total * t, f.survival[i], f.survival_sd[i]
         ));
-        assert!(dense > bar, "the reference survival {dense} is not above its bar {bar}");
+        // The mesh, the rule and the average are each within the tolerance.
+        assert!(error <= 3.0 * predictor.quadrature_tolerance() * f.survival_sd[i]);
+        assert!(unresolved < 0.1 * error, "the reference does not resolve the average");
+        // The draws are fixed; four standard errors is the bar of one look.
+        assert!((f.survival[i] - mean).abs() <= 4.0 * error, "survival {} for {mean} ± {error}", f.survival[i]);
+        assert!((f.survival_sd[i] / sd - 1.0).abs() < 1.0 / 3.0, "posterior sd {} for {sd}", f.survival_sd[i]);
         assert!(
-            (averaged.survival[i] - dense).abs() <= bar,
-            "horizon {h}: the averaged survival {} misses its own Gaussian integral {dense} by {:e}, past {bar:e}",
-            averaged.survival[i],
-            (averaged.survival[i] - dense).abs()
+            2.0 * (f.survival[i] - mean).abs() < (at_the_fitted_rates - mean).abs(),
+            "survival {} is as near the fitted rates' {at_the_fitted_rates} as the posterior mean {mean}",
+            f.survival[i]
         );
+        let mass = f.survival[i] + f.expected_counts[[i, 0]] + f.expected_counts[[i, 1]];
+        assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
     }
-    // Averaging the probabilities is not evaluating at the averaged
-    // parameter, and the difference has a sign this model names exactly:
-    // `d²S/dβ₀² = t λ₀ S (t λ₀ − 1)`, so the average stands above the plug-in
-    // where mark zero's integrated hazard passes one and below it where it
-    // does not. The three horizons straddle that crossing, so each arm is a
-    // control on the other: a layer that evaluated at an averaged parameter
-    // would sit on the plug-in at every horizon, and one that averaged with
-    // the wrong curvature would fail on one side.
-    let conditional = forecast(&fit, &cohort, &request).expect("conditional forecast");
-    let lambda0 = beta0.exp();
-    let (mut above, mut below) = (0, 0);
-    for (i, &h) in horizons.iter().enumerate() {
-        let elapsed = h - censored.exit;
-        let curvature = lambda0 * elapsed - 1.0;
-        let difference = averaged.survival[i] - conditional.survival[i];
-        let separation = averaged.survival_posterior_gap[i]
-            + averaged.survival_error[i]
-            + conditional.survival_error[i];
-        emit(&format!(
-            "[2964 one] horizon {h}: averaged {:e} against conditional {:e}, difference {difference:+e}, t·λ₀ − 1 = {curvature:+.4}, separation bar {separation:e}",
-            averaged.survival[i], conditional.survival[i]
-        ));
-        assert!(
-            difference.abs() > separation,
-            "horizon {h}: the average {} and the plug-in {} differ by {difference:e}, inside the {separation:e} their own errors carry; the layer is not averaging probabilities",
-            averaged.survival[i],
-            conditional.survival[i]
-        );
-        if curvature > 0.0 {
-            assert!(difference > 0.0, "horizon {h}: t·λ₀ = {} exceeds one, so the average must stand above the plug-in, and it is {difference:e} from it", lambda0 * elapsed);
-            above += 1;
-        } else {
-            assert!(difference < 0.0, "horizon {h}: t·λ₀ = {} is under one, so the average must stand below the plug-in, and it is {difference:e} from it", lambda0 * elapsed);
-            below += 1;
-        }
-    }
-    assert!(
-        above > 0 && below > 0,
-        "the fixture's horizons must straddle t·λ₀ = 1 for either arm to be a control: {above} above, {below} below"
-    );
+    assert!(survival_mean(65, elapsed[0]) < (-1.0_f64).exp() && survival_mean(65, elapsed[1]) > (-4.0_f64).exp());
 }
 
 /// A saved predictor forecasts what the fit it came from forecasts, bit for
 /// bit, out of an artifact that holds no training record (gam#2966).
 ///
-/// The identity is not a coincidence to be re-checked whenever either side
-/// moves: a fit and a predictor lend the SAME `PredictionModel`, and every
-/// prediction function reads that view alone, so there is one implementation
-/// and this test pins that there is. What it can catch is the one thing the
-/// artifact does not carry verbatim — the reference population's designs,
-/// which are rebuilt from the saved profiles, grid times and frozen
-/// specifications — and the second fixture below is centred so that rebuild
-/// is on the path.
+/// What it can catch is the one thing the artifact does not carry verbatim: the
+/// reference population's designs, which are rebuilt from the saved profiles,
+/// grid times and frozen specifications. The second fixture is centred, so that
+/// every posterior draw evolves the rebuilt population.
 #[test]
 fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
     install_test_logger();
@@ -3421,18 +3243,15 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
             events: censored.events.clone(),
             segments: vec![CovariateSegment { start: censored.entry, row: 0 }],
         };
-        let request = HistoryForecastRequest {
+        let request = ForecastRequest {
             history: &history,
             covariates: table.view(),
             horizons: &horizons,
             future: &[],
             stratum: 0,
         };
-        let in_memory = forecast_history(&fit, &cohort, &request).expect("history forecast");
-        let text = EventHistoryPredictor::of(&fit, &cohort)
-            .expect("a predictor of the fit")
-            .saved_text()
-            .expect("a saved document");
+        let predictor = predictor_of(&fit, &cohort);
+        let text = predictor.saved_text().expect("a saved document");
         emit(&format!("[2966 {label}] saved document is {} bytes", text.len()));
         // A serving artifact holds no training participant. The censored
         // subject's own identifier is the one string that would name one.
@@ -3442,31 +3261,6 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
             censored.id
         );
         let reloaded = EventHistoryPredictor::from_saved_text(&text).expect("a reloaded predictor");
-        let served = predictor_forecast_history(&reloaded, &request).expect("served forecast");
-        for (i, &h) in horizons.iter().enumerate() {
-            assert_eq!(
-                served.survival[i].to_bits(),
-                in_memory.survival[i].to_bits(),
-                "{label}, horizon {h}: served survival {} against in-memory {}",
-                served.survival[i],
-                in_memory.survival[i]
-            );
-            assert_eq!(
-                served.survival_error[i].to_bits(),
-                in_memory.survival_error[i].to_bits()
-            );
-            for d in 0..3 {
-                assert_eq!(
-                    served.expected_counts[[i, d]].to_bits(),
-                    in_memory.expected_counts[[i, d]].to_bits(),
-                    "{label}, mark {d} at horizon {h}"
-                );
-                assert_eq!(
-                    served.expected_count_errors[[i, d]].to_bits(),
-                    in_memory.expected_count_errors[[i, d]].to_bits()
-                );
-            }
-        }
         // The population tier too, which opens at the reference law rather
         // than at a history.
         let population = PopulationForecastRequest {
@@ -3475,24 +3269,27 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
             future: &[FutureSegment { start: 0.0, covariates: vec![0.0] }],
             stratum: 0,
         };
-        let here = population_forecast(&fit, &cohort, &population).expect("population forecast");
-        let there = predictor_population_forecast(&reloaded, &population).expect("served population");
-        for i in 0..horizons.len() {
-            assert_eq!(
-                there.survival[i].to_bits(),
-                here.survival[i].to_bits(),
-                "{label}, population horizon {}: served {} against in-memory {}",
-                horizons[i],
-                there.survival[i],
-                here.survival[i]
-            );
-            for d in 0..3 {
-                assert_eq!(
-                    there.expected_counts[[i, d]].to_bits(),
-                    here.expected_counts[[i, d]].to_bits()
-                );
-            }
-        }
+        let bits = |f: super::forecast::Forecast| -> Vec<u64> {
+            f.survival
+                .iter()
+                .chain(&f.survival_sd)
+                .chain(&f.survival_error)
+                .chain(&f.expected_counts)
+                .chain(&f.expected_count_sds)
+                .chain(&f.expected_count_errors)
+                .map(|value| value.to_bits())
+                .collect()
+        };
+        assert_eq!(
+            bits(reloaded.forecast(&request).expect("served forecast")),
+            bits(predictor.forecast(&request).expect("history forecast")),
+            "{label}: the served forecast differs"
+        );
+        assert_eq!(
+            bits(reloaded.population_forecast(&population).expect("served population")),
+            bits(predictor.population_forecast(&population).expect("population forecast")),
+            "{label}: the served population forecast differs"
+        );
     }
 }
 
@@ -3513,7 +3310,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
     // The envelope names the kind and the version first, so both are one
     // substring each.
     for (what, damaged) in [
-        ("another version", text.replace("\"version\":1", "\"version\":2")),
+        ("another version", text.replace("\"version\":2", "\"version\":3")),
         ("another kind", text.replace("\"kind\":\"event-history\"", "\"kind\":\"joint\"")),
     ] {
         assert_ne!(damaged, text, "the fixture must actually rewrite {what}");
@@ -3554,6 +3351,7 @@ fn forecast_probabilities_are_coherent_under_a_latent_state() {
     spec.gauss_hermite_order = 9;
     let started = std::time::Instant::now();
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
     emit(&format!(
         "[coherent] {:.1}s order={} refinement={} loadings={:?} rate={}",
         started.elapsed().as_secs_f64(),
@@ -3573,16 +3371,13 @@ fn forecast_probabilities_are_coherent_under_a_latent_state() {
             continue;
         }
         let horizons: Vec<f64> = horizons_after.iter().map(|h| subject.exit + h).collect();
-        let f = forecast(
-            &fit,
-            &cohort,
-            &ForecastRequest {
+        let f = predictor.forecast(&ForecastRequest {
+                covariates: cohort.covariates.view(),
                 history: subject,
                 horizons: &horizons,
                 future: &[],
                 stratum: 0,
-            },
-        )
+            })
         .expect("forecast");
         let had_once = subject.events.iter().any(|e| e.mark == 1);
         let mut previous_survival = 1.0;
@@ -3628,7 +3423,7 @@ fn forecast_probabilities_are_coherent_under_a_latent_state() {
     // probability to, and its own PIT is a censored draw rather than a value
     // the uniform law is asserted of.
     for subject in cohort.subjects.iter().take(12) {
-        let spells = predictive_pit(&fit, &cohort, subject, 0).expect("pit");
+        let spells = predictor.predictive_pit(cohort.covariates.view(), subject, 0).expect("pit");
         for spell in spells.iter() {
             assert!((0.0..=1.0).contains(&spell.pit));
             let sum: f64 = spell.mark_probabilities.iter().sum();
@@ -4042,9 +3837,10 @@ fn a_censored_tail_is_a_spell_and_the_distance_is_read_off_the_kaplan_meier_curv
     );
     let spec = EventHistorySpec::new(vec![intercept_only_spec()]);
     let fit = fit_event_history(&mut cohort, &spec).expect("intercept-only fit");
+    let predictor = predictor_of(&fit, &cohort);
     let mut spells: Vec<SpellPit> = Vec::new();
     for subject in &cohort.subjects {
-        let pits = predictive_pit(&fit, &cohort, subject, 0).expect("pit");
+        let pits = predictor.predictive_pit(cohort.covariates.view(), subject, 0).expect("pit");
         assert_eq!(
             pits.len(),
             1,
@@ -4142,6 +3938,7 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
     let mut cohort = competing_risks_cohort(64);
     let spec = EventHistorySpec::new(vec![intercept_only_spec()]);
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
     let kinds = cohort.mark_kinds.clone();
     let cutoff = 2.0;
     let subject = cohort
@@ -4158,31 +3955,25 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
     assert!(prefix.events.iter().all(|e| e.time <= cutoff));
     assert!(prefix.events.len() < subject.events.len());
     let horizons = [2.5, 3.0];
-    let from_prefix = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let from_prefix = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: &prefix,
             horizons: &horizons,
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast from the prefix");
     // Records appended after the cutoff change nothing about the prefix.
     let mut extended = subject.clone();
     extended.events.push(Event { time: 2.7, mark: 2 });
     extended.events.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let again = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let again = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: &extended.prefix(cutoff, &kinds).expect("prefix"),
             horizons: &horizons,
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast from the extended prefix");
     assert_eq!(from_prefix.survival, again.survival);
     assert_eq!(from_prefix.expected_counts, again.expected_counts);
@@ -4197,17 +3988,13 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
     for segment in &mut own.segments {
         segment.row = 0;
     }
-    let standalone = forecast_history(
-        &fit,
-        &cohort,
-        &HistoryForecastRequest {
+    let standalone = predictor.forecast(&ForecastRequest {
             history: &own,
             covariates: row.view(),
             horizons: &horizons,
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast_history");
     for h in 0..horizons.len() {
         assert!((standalone.survival[h] - from_prefix.survival[h]).abs() < 1e-12);
@@ -4221,17 +4008,13 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
     // A row table of the wrong width is refused.
     let wide = Array2::<f64>::zeros((1, 2));
     assert!(
-        forecast_history(
-            &fit,
-            &cohort,
-            &HistoryForecastRequest {
+        predictor.forecast(&ForecastRequest {
                 history: &own,
                 covariates: wide.view(),
                 horizons: &horizons,
                 future: &[],
                 stratum: 0,
-            },
-        )
+            })
         .is_err()
     );
     // A cutoff past the exit would fabricate exposure for someone still under
@@ -4266,16 +4049,13 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
             .expect("prefix at its own exit"),
         *dead
     );
-    let zero = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let zero = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: &whole,
             horizons: &[dead.exit + 1.0],
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast of a subject whose follow-up ended");
     assert_eq!(zero.survival, vec![0.0]);
 }
@@ -5166,15 +4946,15 @@ fn a_refinement_shift_is_the_posterior_move_with_its_rounding_band_2986() {
     );
 }
 
-/// One latent atom injected into a rank-zero fit: loadings `a_d` per mark and
-/// dimensionless rate `nu` (zero for a static factor). The rank is the number
-/// of rates, so the forecast runs the latent filter. Every parameter it reads
-/// is then known exactly, which is what lets an independent quadrature of the
-/// same model serve as its oracle.
-fn inject_one_atom(fit: &mut EventHistoryFit, loadings: [f64; 3], nu: f64) {
-    fit.loadings = Array2::from_shape_vec((3, 1), loadings.to_vec()).expect("one column of loadings");
-    fit.log_rates = vec![nu.ln()];
-    assert_eq!(fit.rank(), 1);
+/// One latent atom injected into a rank-zero predictor's fitted state: loadings
+/// `a_d` per mark and dimensionless rate `nu` (zero for a static factor). The
+/// rank is the number of rates, so the forecast runs the latent filter. Every
+/// parameter it reads is then known exactly, which is what lets an independent
+/// quadrature of the same model serve as its oracle.
+fn inject_one_atom(predictor: &mut EventHistoryPredictor, loadings: [f64; 3], nu: f64) {
+    predictor.fitted.loadings = loadings.to_vec();
+    predictor.fitted.rates = vec![nu];
+    assert_eq!(predictor.rank(), 1);
 }
 
 /// The constant-hazard fixture fitted under Gauss-Hermite order `order`. At
@@ -5459,6 +5239,12 @@ fn assert_covered(label: &str, f: &super::forecast::Forecast, i: usize, h: f64, 
     emit(&format!("[2963 {label}] h {h:.4}: forecast {forecast:?} errors {errors:?} oracle {oracle:?} oracle error {oracle_error:?}"));
     assert_the_factor_is_resolved(label, h, rates, errors, oracle, oracle_error);
     for q in 0..4 {
+        // The mesh's and the rule's gaps, each at most `√ε` of the value.
+        assert!(
+            errors[q] <= 2.0 * f64::EPSILON.sqrt() * forecast[q].abs(),
+            "{label}: quantity {q} at h {h} is returned with error {}, unresolved",
+            errors[q]
+        );
         assert!(
             (forecast[q] - oracle[q]).abs() <= errors[q] + oracle_error[q],
             "{label}: quantity {q} at h {h}: forecast {} vs oracle {}, checked error {} + oracle error {}",
@@ -5474,32 +5260,37 @@ fn assert_covered(label: &str, f: &super::forecast::Forecast, i: usize, h: f64, 
 fn a_static_factor_forecast_is_covered_by_its_reported_error() {
     install_test_logger();
     let loadings = [0.8, -0.5, 0.6];
-    let (cohort, mut fit, rates) = constant_hazard_fit();
-    inject_one_atom(&mut fit, loadings, 0.0);
+    let (cohort, fit, rates) = constant_hazard_fit();
+    let mut predictor = at_the_fit(&fit, &cohort);
+    inject_one_atom(&mut predictor, loadings, 0.0);
     let total = rates[0] + rates[1];
     let horizons = [2.0 / total, 10.0 / total];
-    let f = constant_hazard_population(&fit, &cohort, &horizons);
+    let f = constant_hazard_population(&predictor, &horizons);
     for (i, &h) in horizons.iter().enumerate() {
         let (oracle, oracle_error) = static_factor_reference(&rates, &loadings, &[], 0.0, h, 0.005);
         assert_covered("static", &f, i, h, &rates, oracle, oracle_error);
     }
 }
 
+/// Whichever Gauss-Hermite rule the fit was certified at, a window under a
+/// moving factor is refined until its reported error is `√ε` and covers it.
 #[test]
 fn a_dynamic_factor_forecast_is_covered_by_its_reported_error() {
     install_test_logger();
     let loadings = [0.8, -0.5, 0.6];
-    let (cohort, mut fit, rates) = constant_hazard_fit();
-    let total = rates[0] + rates[1];
-    let horizons = [2.0 / total, 10.0 / total];
-    // The factor decorrelates about three times over the window.
-    let kappa_per_time = 3.0 / horizons[1];
-    let nu = kappa_per_time * fit.time_scale;
-    inject_one_atom(&mut fit, loadings, nu);
-    let f = constant_hazard_population(&fit, &cohort, &horizons);
-    for (i, &h) in horizons.iter().enumerate() {
-        let (oracle, oracle_error) = spectral_reference(&rates, &loadings, kappa_per_time, h);
-        assert_covered("dynamic", &f, i, h, &rates, oracle, oracle_error);
+    for order in [9, 17] {
+        let (cohort, fit, rates) = constant_hazard_fit_at(order);
+        let mut predictor = at_the_fit(&fit, &cohort);
+        let total = rates[0] + rates[1];
+        let horizons = [2.0 / total, 10.0 / total];
+        // The factor decorrelates about three times over the window.
+        let kappa_per_time = 3.0 / horizons[1];
+        inject_one_atom(&mut predictor, loadings, kappa_per_time * fit.time_scale);
+        let f = constant_hazard_population(&predictor, &horizons);
+        for (i, &h) in horizons.iter().enumerate() {
+            let (oracle, oracle_error) = spectral_reference(&rates, &loadings, kappa_per_time, h);
+            assert_covered(&format!("dynamic from order {order}"), &f, i, h, &rates, oracle, oracle_error);
+        }
     }
 }
 
@@ -5511,8 +5302,9 @@ fn a_dynamic_factor_forecast_is_covered_by_its_reported_error() {
 fn a_history_conditioned_static_factor_forecast_is_covered_by_its_reported_error() {
     install_test_logger();
     let loadings = [0.8, -0.5, 0.6];
-    let (cohort, mut fit, rates) = constant_hazard_fit();
-    inject_one_atom(&mut fit, loadings, 0.0);
+    let (cohort, fit, rates) = constant_hazard_fit();
+    let mut predictor = at_the_fit(&fit, &cohort);
+    inject_one_atom(&mut predictor, loadings, 0.0);
     let total = rates[0] + rates[1];
     let subject = cohort
         .subjects
@@ -5522,16 +5314,13 @@ fn a_history_conditioned_static_factor_forecast_is_covered_by_its_reported_error
     let marks: Vec<usize> = subject.events.iter().map(|event| event.mark).collect();
     let offsets = [2.0 / total, 10.0 / total];
     let horizons: Vec<f64> = offsets.iter().map(|offset| subject.exit + offset).collect();
-    let f = forecast(
-        &fit,
-        &cohort,
-        &ForecastRequest {
+    let f = predictor.forecast(&ForecastRequest {
+            covariates: cohort.covariates.view(),
             history: subject,
             horizons: &horizons,
             future: &[],
             stratum: 0,
-        },
-    )
+        })
     .expect("forecast from a history");
     emit(&format!(
         "[2963 history static] subject {} follow-up {} events {marks:?}",
@@ -5543,101 +5332,6 @@ fn a_history_conditioned_static_factor_forecast_is_covered_by_its_reported_error
             static_factor_reference(&rates, &loadings, &marks, subject.exit - subject.entry, offset, 0.005);
         assert_covered("history static", &f, i, offset, &rates, oracle, oracle_error);
     }
-}
-
-/// A forecast's roundoff and latent error are its own rule's, so a finer
-/// Gauss-Hermite rule gives a forecast at least as good and says so. The same
-/// one-atom window under orders 9 and 17:
-/// - the order-17 forecast lies within the order-9 forecast's checked error
-///   of the oracle, as a forecast under the more accurate rule must (the
-///   premise the latent check rests on), above the order-9 forecast's
-///   magnitude floor; and
-/// - when `resolves`, the order-17 checked error resolves the change from
-///   order 9.
-///
-/// For a static factor the first arm is that premise as a measurement
-/// precondition: no defect-state control moves it, since the order-17 static
-/// forecast was 5.0e-10 from the oracle on the pre-fix code too (probe
-/// 1230171). It prints before it asserts. For a dynamic factor it is the arm
-/// the pre-fix code's stalled mesh fires.
-fn assert_the_finer_rule_is_within_the_coarser_ones_error(label: &str, dynamic: bool, resolves: bool) {
-    let loadings = [0.8, -0.5, 0.6];
-    let mut at_order = Vec::new();
-    for order in [9, 17] {
-        let (cohort, mut fit, rates) = constant_hazard_fit_at(order);
-        let total = rates[0] + rates[1];
-        let horizons = [2.0 / total, 10.0 / total];
-        let kappa_per_time = if dynamic { 3.0 / horizons[1] } else { 0.0 };
-        let nu = kappa_per_time * fit.time_scale;
-        inject_one_atom(&mut fit, loadings, nu);
-        let f = constant_hazard_population(&fit, &cohort, &horizons);
-        at_order.push((f, rates, horizons, kappa_per_time));
-    }
-    let (coarse, rates, horizons, kappa_per_time) = &at_order[0];
-    let fine = &at_order[1].0;
-    for (i, &h) in horizons.iter().enumerate() {
-        let (oracle, oracle_error) = if dynamic {
-            spectral_reference(rates, &loadings, *kappa_per_time, h)
-        } else {
-            static_factor_reference(rates, &loadings, &[], 0.0, h, 0.005)
-        };
-        let (v9, e9) = forecast_quantities(coarse, i);
-        let (v17, e17) = forecast_quantities(fine, i);
-        for q in 0..4 {
-            emit(&format!(
-                "[2963 orders {label}] h {h:.4} quantity {q}: G9 {:.15} checked {:.3e} |G9−oracle| {:.3e} | G17 {:.15} checked {:.3e} |G17−oracle| {:.3e} | |G9−G17| {:.3e} | oracle error {:.3e}",
-                v9[q],
-                e9[q],
-                (v9[q] - oracle[q]).abs(),
-                v17[q],
-                e17[q],
-                (v17[q] - oracle[q]).abs(),
-                (v9[q] - v17[q]).abs(),
-                oracle_error[q]
-            ));
-        }
-        assert_the_factor_is_resolved(&format!("orders {label}"), h, rates, e9, oracle, oracle_error);
-        for q in 0..4 {
-            assert!(
-                (v17[q] - oracle[q]).abs() <= e9[q] + oracle_error[q],
-                "{label}: quantity {q} at h {h}: the order-17 forecast {} is {} from the oracle {}, outside the order-9 checked error {} + oracle error {}",
-                v17[q],
-                (v17[q] - oracle[q]).abs(),
-                oracle[q],
-                e9[q],
-                oracle_error[q]
-            );
-            if resolves {
-                assert!(
-                    e17[q] < (v9[q] - v17[q]).abs(),
-                    "{label}: quantity {q} at h {h}: the order-17 checked error {} does not resolve the change {} from order 9",
-                    e17[q],
-                    (v9[q] - v17[q]).abs()
-                );
-            }
-        }
-    }
-}
-
-/// A static factor's filter interpolates nothing, so its checked error at
-/// order 17 is that rule's own and resolves the change from order 9. Probe
-/// 1230171 measured the defect this pins: the order-17 window charged every
-/// value the roundoff of order 33's interpolant, 4.1e-5 on a survival of 0.17,
-/// above the whole order-9 error (3.7e-6).
-#[test]
-fn a_finer_rule_resolves_a_static_factor_forecasts_change_from_the_coarser_one() {
-    install_test_logger();
-    assert_the_finer_rule_is_within_the_coarser_ones_error("static", false, true);
-}
-
-/// A dynamic factor's order-17 forecast stays within the order-9 checked
-/// error of the oracle. Charged order 33's roundoff floor, the order-17 window
-/// once stopped refining its mesh while time dominated, 5.1e-6 from the oracle
-/// where order 9 was 4.4e-8.
-#[test]
-fn a_finer_rule_keeps_a_dynamic_factor_forecast_within_the_coarser_ones_error() {
-    install_test_logger();
-    assert_the_finer_rule_is_within_the_coarser_ones_error("dynamic", true, false);
 }
 
 /// The constant-hazard fixture made risk-set centred by a reference snapshot
@@ -5660,22 +5354,28 @@ fn kinked_constant_hazard_fit(times: &[f64], log_normaliser: &[f64]) -> (EventHi
     (cohort, fit, rates)
 }
 
-/// Every reference-grid time strictly inside a window is one of its level-0
+/// Every reference-grid time strictly inside a window is one of its mesh's
 /// breakpoints, beside its start, its covariate changes and its last horizon.
-/// A grid time outside the window is not, and no horizon is.
+/// A grid time outside the window is not, and no other horizon is.
 #[test]
-fn every_reference_grid_time_inside_a_window_is_a_level_zero_breakpoint() {
-    let fit = kinked_constant_hazard_fit(&[0.0, 0.7, 1.9, 3.1, 6.0], &[0.0, 0.4, -0.3, 0.2, 0.0]).1;
-    let window = SubjectHistory {
-        id: "window".to_string(),
-        entry: 1.0,
-        exit: 3.5,
-        events: Vec::new(),
-        segments: vec![CovariateSegment { start: 1.0, row: 0 }, CovariateSegment { start: 2.5, row: 0 }],
+fn every_reference_grid_time_inside_a_window_is_a_breakpoint_of_its_mesh() {
+    let (cohort, fit, _) = kinked_constant_hazard_fit(&[0.0, 0.7, 1.9, 3.1, 6.0], &[0.0, 0.4, -0.3, 0.2, 0.0]);
+    let window = WindowSpec {
+        stratum: 0,
+        opening: None,
+        path: SubjectHistory {
+            id: "window".to_string(),
+            entry: 1.0,
+            exit: 3.5,
+            events: Vec::new(),
+            segments: vec![CovariateSegment { start: 1.0, row: 0 }, CovariateSegment { start: 2.5, row: 0 }],
+        },
+        table: Array2::zeros((1, cohort.covariates.ncols())),
+        horizons: &[2.2, 3.5],
+        at_risk: vec![true; 3],
     };
-    let breakpoints = super::forecast::window_breakpoints(fit.centring.as_ref(), &window);
-    emit(&format!("[2963 breakpoints] {breakpoints:?}"));
-    assert_eq!(breakpoints, vec![1.0, 1.9, 2.5, 3.1, 3.5]);
+    let cells = mesh_cells(&window.path_with_kinks(&predictor_of(&fit, &cohort)), false, 0);
+    assert_eq!(cells, vec![(1.0, 1.9), (1.9, 2.5), (2.5, 3.1), (3.1, 3.5)]);
 }
 
 /// `∫₀ʰ e^{−m(t)} dt` for `m` linear between `times` with values `values`,
@@ -5725,9 +5425,10 @@ fn a_centred_forecast_across_its_reference_grid_matches_its_closed_form() {
     let times = [0.0, 0.7, 1.9, 3.1, 6.0];
     let values = [0.0, 0.4, -0.3, 0.2, 0.0];
     let (cohort, fit, rates) = kinked_constant_hazard_fit(&times, &values);
+    let predictor = at_the_fit(&fit, &cohort);
     let total = rates[0] + rates[1];
     let horizons = [1.3, 2.6, 4.4];
-    let f = constant_hazard_population(&fit, &cohort, &horizons);
+    let f = constant_hazard_population(&predictor, &horizons);
     for (i, &h) in horizons.iter().enumerate() {
         let (exposure, exposure_mu) = kinked_exposure(&times, &values, h);
         let total_mu = total.abs();

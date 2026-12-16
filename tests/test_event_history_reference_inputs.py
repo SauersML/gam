@@ -94,10 +94,9 @@ def test_forecast_strata_are_not_truncated(frontend, stratum):
     module, _ = frontend
     native_calls = []
     native = SimpleNamespace(
-        subject_ids=lambda: [], covariate_names=lambda: ["x"],
-        covariate_levels=lambda: [[]],
+        covariate_names=lambda: ["x"], covariate_levels=lambda: [[]],
         population_forecast=lambda *args: native_calls.append(args),
     )
     with pytest.raises(ValueError):
-        module.EventHistoryModel(native).population_forecast({"x": 0.0}, 0.0, [1.0], stratum=stratum)
+        module.EventHistoryPredictor(native).population_forecast({"x": 0.0}, 0.0, [1.0], stratum=stratum)
     assert native_calls == []
