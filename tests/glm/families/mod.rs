@@ -1,6 +1,5 @@
 mod family_scalars_contract_uniform;
 mod gaussian_closed_form_reml;
-mod gaussian_fixed_dispersion_is_ignored_in_pirls_geometry_and_deviance;
 mod gaussian_sparse_xtwx_cache_correctness;
 mod gaussian_xtwx_cache_correctness;
 mod binomial_links;
@@ -9,7 +8,6 @@ mod issue_1477_tweedie_ps_basis_biased_mean;
 mod multinomial;
 mod owed_1426_determinant_pair_sign;
 mod owed_1448;
-mod owed_1463;
 mod owed_1477;
 mod estimated_dispersion;
 mod exact_gaussian_response;

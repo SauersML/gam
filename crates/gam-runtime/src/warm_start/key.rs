@@ -377,6 +377,20 @@ mod tests {
         assert_eq!(fast.finalize(), slow.finalize());
     }
 
+    /// Without the type in the frame the string and its bytes had one key.
+    #[test]
+    fn values_of_different_types_with_the_same_bytes_have_different_keys() {
+        let key = |absorb: fn(&mut Fingerprinter)| {
+            let mut fingerprinter = Fingerprinter::new();
+            absorb(&mut fingerprinter);
+            fingerprinter.finalize()
+        };
+        let bytes = key(|fp| fp.absorb_bytes(b"k", b"AB"));
+        assert_ne!(key(|fp| fp.absorb_str(b"k", "AB")), bytes);
+        let bytes = key(|fp| fp.absorb_bytes(b"k", &7_u64.to_le_bytes()));
+        assert_ne!(key(|fp| fp.absorb_u64(b"k", 7)), bytes);
+    }
+
     #[test]
     fn fingerprint_serde_roundtrips_as_hex() {
         let mut fp = Fingerprinter::new();

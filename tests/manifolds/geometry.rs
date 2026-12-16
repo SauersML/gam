@@ -132,7 +132,7 @@ fn a_step_between_subspaces_does_not_depend_on_the_frame() {
 }
 
 #[test]
-fn the_first_trial_stays_within_the_trust_radius() {
+fn a_search_starts_within_the_trust_radius_and_stays_at_a_minimum() {
     struct Bowl(Vec<Array1<f64>>);
     impl RiemannianObjective for Bowl {
         fn value_gradient(
@@ -155,6 +155,10 @@ fn the_first_trial_stays_within_the_trust_radius() {
     let steps = bowl.0.iter().map(|point| point - &start).map(|step| step.dot(&step).sqrt());
     let longest = steps.fold(0.0, f64::max);
     assert!(longest > 0.0 && longest <= 0.05 + 1e-12, "the step is {longest}");
+
+    let (search, bottom) = (RiemannianTrustRegion::default(), array![0.0, 0.0]);
+    let end = search.minimize(&EuclideanManifold::new(2), &mut bowl, bottom.view());
+    assert_eq!(end.expect("the minimum"), bottom);
 }
 
 /// The inverse of cosh near 1 lost the distance between near points (#514), and a floor under

@@ -54,7 +54,7 @@ fn saved_terms_rebuild_the_design_of_the_fit() {
         ("gaussian", "y ~ s(x, by=g, bs='matern', k=15)"),
         ("gaussian", "y ~ s(x, by=g, bs='duchon', k=15)"),
         ("gaussian", "y ~ s(x, g, bs='fs', k=6)"),
-        ("gaussian", "y ~ s(g, x, bs='sz')"),
+        ("gaussian", "y ~ sz(x, g)"),
         // The second smooth gives up the columns that the first one has.
         ("gaussian", "y ~ s(x) + s(g, x, bs='sz')"),
         ("gaussian", "y ~ s(x) + fs(x, g)"),

@@ -1,7 +1,6 @@
 mod basis_duchon_anisotropic_dominant_axis_factorization;
 mod basis_duchon_mixed_periodicity_auto_matches_manual;
 mod basis_matern_double_penalty_log_kappa_derivative_fd;
-mod basis_workspace_and_nonworkspace_match;
 mod default_bspline_resolution_grows_with_n;
 mod duchon_hilbert_scale;
 mod duchon_kernel_accuracy_bench;

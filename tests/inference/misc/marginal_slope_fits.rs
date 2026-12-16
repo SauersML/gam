@@ -4,12 +4,13 @@
 use crate::common::dataset;
 use crate::common::covariance::assert_covariance;
 use crate::common::marginal_slope::{fit, settings};
-use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::families::bms::LatentMeasureKind;
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
+use gam::transformation_normal::TransformationNormalConfig;
+use gam::{CtnStage1Recipe, FitConfig, fit_from_formula};
 use gam_math::probability::normal_cdf;
 use ndarray::Array2;
 use std::f64::consts::TAU;
@@ -189,4 +190,25 @@ fn hard_fits_have_a_covariance_2718() {
 
     let (formula, settings) = model("centers=60, length_scale=1");
     assert_covariance(&fit(&formula, &four_points(), &settings).fit);
+}
+
+/// Which rows are independent is for the user to say, so there are no folds by default.
+#[test]
+fn survival_ctn_requires_explicit_independence_groups_or_folds() {
+    let columns: [fn(f64) -> f64; 4] = [|_| 0.0, |i| i + 1.0, |i| i % 2.0, |i| i / 12.0];
+    let [entry, exit, event, score] =
+        columns.map(|column| (0..12).map(f64::from).map(column).collect::<Vec<f64>>());
+    let data = [("entry", &entry), ("exit", &exit), ("event", &event), ("score", &score)];
+    let data = dataset(&data.map(|(name, values)| (name, &values[..])));
+    let recipe = TransformationNormalConfig::default();
+    let recipe = CtnStage1Recipe::new("score", "1", recipe, None, None).expect("a first stage");
+    let settings = FitConfig {
+        ctn_stage1: Some(recipe),
+        survival_likelihood: Some("marginal-slope".to_string()),
+        slope_formula: Some("1".to_string()),
+        ..FitConfig::default()
+    };
+    let error = fit_from_formula("Surv(entry, exit, event) ~ 1", &data, &settings).err();
+    let error = error.expect("no folds").to_string();
+    assert!(error.contains("requires fold_column or group_column"), "{error}");
 }

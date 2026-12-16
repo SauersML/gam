@@ -1,11 +1,19 @@
-//! Inverse links far from zero, and their averages over a normal linear predictor.
+//! Inverse links far from zero, their averages over a normal linear predictor, and the links
+//! that have parameters.
 
 use gam::families::inverse_link::apply_inverse_link_vec;
 use gam::families::survival::lognormal_kernel::latent_cloglog_jet5;
-use gam::inference::quadrature::{QuadratureContext, integrated_inverse_link_mean_and_derivative};
+use gam::inference::quadrature::{
+    QuadratureContext, integrated_family_moments_jet, integrated_inverse_link_mean_and_derivative,
+};
+use gam::mixture_link::{
+    inverse_link_mu_d1_for_inverse_link, sas_link_state_from_raw, sas_log_delta_domain_bound,
+    state_from_beta_logisticspec, state_from_sasspec, state_fromspec,
+};
 use gam::pirls::update_glmvectors_by_family;
 use gam::types::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily, StandardLink,
+    GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent,
+    LinkFunction, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
 };
 use gam_math::special::logistic;
 use ndarray::{Array1, array};
@@ -124,5 +132,61 @@ fn averages_over_a_normal_predictor_are_those_of_the_integral() {
         let expected = averages(function, mu, sigma);
         let near = got.iter().zip(&expected).all(|(got, expected)| (got - expected).abs() < 1e-4);
         assert!(near, "{link} with mean {mu} and deviation {sigma}: {got:?}, not {expected:?}");
+    }
+}
+
+#[test]
+fn integrated_family_moments_jet_matches_lognormal_mean_for_poisson_log_link() {
+    let context = QuadratureContext::new();
+    let link = InverseLink::Standard(StandardLink::Log);
+    let family = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(ResponseFamily::Poisson, link));
+    for i in 0..32 {
+        let eta = -2.0 + 4.0 * f64::from(13 * i % 32) / 31.0;
+        let sigma = 0.01 + 1.19 * f64::from(i) / 31.0;
+        let mean = integrated_family_moments_jet(&context, &family, eta, sigma);
+        let ratio = mean.expect("averages").mean / (eta + 0.5 * sigma * sigma).exp();
+        assert!((ratio - 1.0).abs() < 2e-8, "mean {eta}, deviation {sigma}: off by {ratio}");
+    }
+}
+
+#[test]
+fn links_with_a_parameter_are_distribution_functions() {
+    let sas = sas_link_state_from_raw(0.7, 2.0).expect("a link");
+    let latent = LatentCLogLogState::new(1.0).expect("a link");
+    for link in [InverseLink::Sas(sas), InverseLink::LatentCLogLog(latent)] {
+        let mean = |eta: f64| inverse_link_mu_d1_for_inverse_link(&link, eta).expect("a mean").0;
+        let p: Vec<f64> = (-500..=500).map(|i| mean(0.08 * f64::from(i))).collect();
+        assert!(p.windows(2).all(|pair| pair[0] <= pair[1] + 1e-15), "{link:?} falls: {p:?}");
+        assert!(p.iter().all(|p| (0.0..=1.0).contains(p)), "{link:?} leaves [0, 1]: {p:?}");
+        let ends = [-1e6, 1e6].map(mean);
+        assert!(ends[0] <= 1e-12 && ends[1] >= 1.0 - 1e-12, "{link:?} ends at {ends:?}");
+    }
+}
+
+/// The last logarithm of a weight is 0. A blend of links that have no name of their own could
+/// not be saved.
+#[test]
+fn a_blend_has_weights_that_sum_to_one_and_a_named_link() {
+    let blend = |components: &[LinkComponent], logs: Array1<f64>| {
+        state_fromspec(&MixtureLinkSpec { components: components.to_vec(), initial_rho: logs })
+    };
+    let named = [LinkComponent::Probit, LinkComponent::Logit, LinkComponent::CLogLog];
+    let weights = blend(&named, array![2.0, -1.0]).expect("a blend").pi;
+    let terms = [2.0, -1.0, 0.0].map(f64::exp);
+    for (weight, term) in weights.iter().zip(terms) {
+        assert!((weight - term / terms.iter().sum::<f64>()).abs() < 1e-12, "{weights}");
+    }
+    let error = blend(&[LinkComponent::Cauchit, LinkComponent::LogLog], array![0.0]);
+    let error = error.expect_err("no named link").to_ascii_lowercase();
+    assert!(error.contains("cauchit") || error.contains("loglog"), "{error}");
+}
+
+#[test]
+fn the_exponent_of_a_link_is_bounded() {
+    let far = SasLinkSpec { initial_epsilon: 0.3, initial_log_delta: 100.0 };
+    let most = sas_log_delta_domain_bound().exp();
+    for link in [state_from_sasspec(far), state_from_beta_logisticspec(far)] {
+        let delta = link.expect("a link").delta;
+        assert!((delta - most).abs() <= 1e-12, "{delta} is not {most}");
     }
 }

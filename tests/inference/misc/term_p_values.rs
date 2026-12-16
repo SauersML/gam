@@ -9,7 +9,9 @@ use gam::data::EncodedDataset;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSmoothContrast, fit_penalized_multinomial_formula,
 };
-use gam::terms::inference::smooth_test::SmoothTestResult;
+use gam::terms::inference::smooth_test::{
+    SmoothTestInput, SmoothTestResult, SmoothTestScale, wood_smooth_test,
+};
 use gam::test_support::calibration::CalibrationRng;
 use gam::test_support::rng::Distributions;
 use gam::{
@@ -23,11 +25,12 @@ use gam_solve::estimate::{
     ParametricTest, SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
 };
 use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{Array1, Array2, Axis, array};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Beta, Distribution, Gamma, Normal, Poisson, Uniform};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 use std::f64::consts::TAU;
 
 const ALPHAS: [f64; 3] = [0.10, 0.05, 0.01];
@@ -589,4 +592,25 @@ fn skovgaard_rstar_corrected_pvalue_is_calibrated_under_the_null() {
         (result.p_value_corrected, ALPHAS.map(kept).to_vec())
     });
     assert!(largest_move > 1e-6, "the correction never moved the root");
+}
+
+#[test]
+fn smooth_test_estimated_scale_pvalue_matches_f_distribution_formula() {
+    let beta = array![0.0, 0.4, -0.3, 0.25];
+    let covariance = Array2::from_diag(&array![1.0, 0.8, 0.6, 1.2]);
+    let test = wood_smooth_test(SmoothTestInput {
+        beta: beta.view(),
+        covariance: &covariance,
+        influence_matrix: None,
+        whitening_gram: None,
+        coeff_range: 1..4,
+        edf: 3.0,
+        nullspace_dim: 0,
+        residual_df: Some(120.0),
+        scale: SmoothTestScale::Estimated,
+    })
+    .expect("a test");
+    let law = FisherSnedecor::new(test.ref_df, 120.0).expect("a law");
+    let expected = law.sf(test.statistic / test.ref_df);
+    assert!((test.p_value - expected).abs() < 1e-12, "{} is not {expected}", test.p_value);
 }

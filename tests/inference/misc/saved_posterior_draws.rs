@@ -137,3 +137,24 @@ fn a_survival_model_without_entry_times_can_be_sampled() {
     assert!((mean - fitted).abs() < 0.4 * sd, "the draws have the mean {mean}, not {fitted}");
     assert!((spread / sd - 1.0).abs() < 0.25, "the draws spread {spread}, not {sd}");
 }
+
+/// The sampler took θ = 1, where the estimate starts. For these counts that makes the draws
+/// spread 1.7 times too far (#1463).
+#[test]
+fn draws_for_counts_use_the_estimated_dispersion_1463() {
+    let mut rng = TestRng::new(1463);
+    let x: Vec<f64> = (0..400).map(|_| 2.0 * rng.unit() - 1.0).collect();
+    let mut count = |x: &f64| {
+        let rate = rng.gamma(10.0, (1.0 + 0.5 * x).exp() / 10.0);
+        rng.poisson(rate) as f64
+    };
+    let y: Vec<f64> = x.iter().map(&mut count).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let model = saved("y ~ x", &data, &config("negative-binomial"));
+    let fit = model.fit_result.as_ref().expect("a saved fit");
+    let expected = fit.beta_standard_errors().expect("standard errors");
+    let draws = draws(&model, &data, data.values.view());
+    for (sd, expected) in draws.std_axis(Axis(0), 1.0).iter().zip(&expected) {
+        assert!((sd / expected - 1.0).abs() < 0.25, "the draws spread {sd}, not {expected}");
+    }
+}

@@ -6,9 +6,13 @@ use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use faer::Side;
 use gam::faer_ndarray::FaerCholesky;
 use gam::generative::{NoiseModel, family_noise_parameter};
+use gam::pirls::{calculate_deviance_from_eta, update_glmvectors_by_family};
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
-use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam::types::{
+    GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
+    StandardLink,
+};
 use gam::{FitConfig, StandardFitResult, fit_from_formula};
 use gam_math::probability::regularized_incomplete_gamma_pair;
 use gam_math::special::{digamma, logistic, trigamma};
@@ -16,7 +20,7 @@ use gam_predict::{
     InferenceCovarianceMode, IntervalReference, PredictUncertaintyOptions,
     predict_gamwith_uncertainty,
 };
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{Array1, Array2, Axis, array};
 use statrs::function::beta::beta_reg;
 
 const POWER: f64 = 1.5;
@@ -276,6 +280,47 @@ fn a_given_theta_is_kept() {
         assert_eq!(fit.fit.likelihood_scale.negbin_theta(), Some(theta));
         assert_eq!(theta_of_family(&fit), theta);
     }
+}
+
+/// The θ of a family is where the estimate starts, not a dispersion to simulate with, and an
+/// estimate does not replace a given θ (#1463).
+#[test]
+fn a_dispersion_that_was_not_fitted_is_refused_1463() {
+    let estimated = LikelihoodScaleMetadata::EstimatedNegBinTheta { theta: 3.7 };
+    for (theta_fixed, scale, reason) in [
+        (false, LikelihoodScaleMetadata::Unspecified, "unresolved"),
+        (true, estimated, "inconsistent"),
+    ] {
+        let response = ResponseFamily::NegativeBinomial { theta: 2.5, theta_fixed };
+        let family = LikelihoodSpec::new(response, InverseLink::Standard(StandardLink::Log));
+        let error = family_noise_parameter(scale, 99.0, &family).expect_err("no dispersion");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn gaussian_fixed_dispersion_scales_working_geometry_but_not_reported_deviance() {
+    let family = GlmLikelihoodSpec {
+        spec: LikelihoodSpec::gaussian_identity(),
+        scale: LikelihoodScaleMetadata::FixedDispersion { phi: 4.0 },
+    };
+    let [y, eta, prior] = [3.0, 1.0, 2.0].map(|value| array![value]);
+    let [mut mu, mut weight, mut working] = [(); 3].map(|()| Array1::zeros(1));
+    update_glmvectors_by_family(
+        y.view(),
+        &eta,
+        &family,
+        prior.view(),
+        &mut mu,
+        &mut weight,
+        &mut working,
+    )
+    .expect("working values");
+    assert!((weight[0] - 2.0 / 4.0).abs() < 1e-12, "the weight is {weight}");
+    let link = &family.spec.link;
+    let deviance = calculate_deviance_from_eta(y.view(), &eta, &family, link, prior.view());
+    let deviance = deviance.expect("a deviance");
+    assert!((deviance - 2.0 * 4.0).abs() < 1e-12, "the deviance is {deviance}");
 }
 
 /// A wrong power makes the intervals wrong, so none is chosen without a word (#2026). A given
