@@ -18,17 +18,17 @@ from scipy.stats import binomtest
 
 
 def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
-    """Scores that got worse by more than 5 %, bars by more than a fifth of their limit.
+    """Scores and lower bars that got worse by more than 5 %, upper bars by more than a fifth of their limit.
 
     The data are drawn from fixed seeds, so the other tool's scores are the same
     in both runs and a changed log ratio is a change in gam.
     """
 
-    def numbers(one: dict[str, Any]) -> dict[tuple[str, ...], float]:
+    def numbers(one: dict[str, Any]) -> dict[tuple[str, str, str, float], float]:
         found = {}
         for case in one["cases"]:
             for r in case["records"]:
-                key = (case["case"].split("::", 1)[-1], r["metric"], r.get("tool", ""))
+                key = (case["case"].split("::", 1)[-1], r["metric"], r.get("tool", ""), 0.2 if r.get("most") else 0.05)
                 if r["kind"] == "versus":
                     found[key] = r["log_ratio"]
                 elif r["most"]:
@@ -39,7 +39,7 @@ def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
 
     now, then = numbers(run), numbers(earlier)
     changes = sorted(((now[key] - then[key], key) for key in now.keys() & then.keys()), reverse=True)
-    return [f"{case} {metric}{f' against {tool}' if tool else ''} ({change:+.2f})" for change, (case, metric, tool) in changes if change > (0.05 if tool else 0.2)]
+    return [f"{case} {metric}{f' against {tool}' if tool else ''} ({change:+.2f})" for change, (case, metric, tool, slack) in changes if change > slack]
 
 
 def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[list[str], bool]:
