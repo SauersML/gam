@@ -14,6 +14,10 @@
   as before, and the new ones have a median survival error between 0.019 and 0.024. Of the 14 still
   refused, 8 end their search at a point that is not stationary.
 
+- **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
+  the penalized negative log-likelihood, which does not compare models with different smoothing.
+  `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
