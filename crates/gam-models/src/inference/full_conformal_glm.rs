@@ -3560,7 +3560,7 @@ mod reselection_tests {
         assert_eq!(honest.reselection.as_ref().unwrap().units.len(), 2);
         let frozen = GlmFullConformalSubstrate::new(
             ConformalGlmFamily::BernoulliLogit,
-            honest.x.clone(),
+            honest.x.to_owned(),
             y.clone(),
             Array1::zeros(12),
             honest.s_lambda.clone(),
@@ -3577,7 +3577,7 @@ mod reselection_tests {
         assert!(frozen.reselection.is_none());
         let short = GlmFullConformalSubstrate::new(
             ConformalGlmFamily::BernoulliLogit,
-            honest.x.clone(),
+            honest.x.to_owned(),
             y.clone(),
             Array1::zeros(12),
             honest.s_lambda.clone(),
@@ -3594,7 +3594,7 @@ mod reselection_tests {
         // its rows honest.
         let gamma = GlmFullConformalSubstrate::new(
             ConformalGlmFamily::GammaLog,
-            honest.x.clone(),
+            honest.x.to_owned(),
             y.mapv(|v| v + 0.5),
             Array1::zeros(12),
             honest.s_lambda.clone(),
