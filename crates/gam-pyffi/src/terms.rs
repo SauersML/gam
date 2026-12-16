@@ -9,11 +9,10 @@ use gam::data::EncodedDataset;
 use gam::families::inference::coefficient_layout::coefficient_layout;
 use gam::inference::model::FittedModel;
 use gam::inference::shared_precision::{SharedPrecisionGroup, shared_precision_updates};
-use gam::inference::training_request::standard_training_request;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
