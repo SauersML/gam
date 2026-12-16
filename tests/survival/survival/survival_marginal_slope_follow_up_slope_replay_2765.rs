@@ -20,7 +20,7 @@ use gam::families::survival::replay_slope_time_margin_value_tangent_design;
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 
 /// Smaller than the recovery fixture on purpose: replay exactness is a
 /// deterministic property of a converged fit, so it needs a fit that converges,
@@ -32,16 +32,6 @@ const LOCATION_LEVEL: f64 = -1.15;
 const LOCATION_TREND: f64 = 0.95;
 const SLOPE_TIME_DEGREE: usize = 2;
 const SLOPE_TIME_K: usize = 4;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 fn planted_eta(time: f64, z: f64) -> f64 {
     let slope = SLOPE_LEVEL + SLOPE_TREND * time.ln();
@@ -82,15 +72,15 @@ fn build_dataset() -> (gam::inference::data::EncodedDataset, Vec<f64>) {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state: u64 = 0x2765_5A1E_2767_D00D_u64;
+    let mut rng = TestRng::new(0x2765_5A1E_2767_D00D_u64);
 
     let mut raw_scores: Vec<f64> = Vec::with_capacity(N);
     let mut draws: Vec<f64> = Vec::with_capacity(N);
     let mut censor: Vec<f64> = Vec::with_capacity(N);
     for _ in 0..N {
-        raw_scores.push(next_gauss(&mut state));
-        draws.push(next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6));
-        censor.push(next_unit(&mut state));
+        raw_scores.push(rng.normal());
+        draws.push(rng.unit().clamp(1e-6, 1.0 - 1e-6));
+        censor.push(rng.unit());
     }
     let mean = raw_scores.iter().sum::<f64>() / N as f64;
     let variance = raw_scores.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / N as f64;

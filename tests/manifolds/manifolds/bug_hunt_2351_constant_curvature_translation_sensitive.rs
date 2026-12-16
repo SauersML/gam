@@ -28,29 +28,19 @@ use gam::geometry::curvature_estimand::CurvatureVerdict;
 use gam::geometry::fit_response_curvature;
 use ndarray::Array2;
 
-// Deterministic RNG (splitmix64 -> unit / gaussian), no external deps.
-use gam::utils::splitmix64;
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1.0e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
+use gam::test_support::rng::TestRng;
 /// `n` unit-normalized isotropic Gaussian directions in `R^dim` — the
 /// library's own documented `constant_curvature` example ("unit-normalised
 /// activations"). Isotropic random directions carry no genuine curvature
 /// signal at all, so a sound estimator should never return a maximally
 /// confident (p -> 0) verdict of either sign for this cloud.
 fn unit_normalized_cloud(n: usize, dim: usize, seed: u64) -> Array2<f64> {
-    let mut st = seed;
+    let mut rng = TestRng::new(seed);
     let mut out = Array2::<f64>::zeros((n, dim));
     for mut row in out.rows_mut() {
         let mut norm_sq = 0.0_f64;
         for j in 0..dim {
-            let g = next_gauss(&mut st);
+            let g = rng.normal();
             row[j] = g;
             norm_sq += g * g;
         }

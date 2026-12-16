@@ -16,6 +16,7 @@
 //! slope to `beta = 0`.
 
 use gam::data::EncodedDataset;
+use gam::test_support::rng::TestRng;
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
 use std::io::Write;
 
@@ -24,24 +25,6 @@ const INTERCEPT: f64 = 1.0;
 const NOISE_SD: f64 = 0.5;
 /// Least-squares slope of the noise, in units of its standard error.
 const NOISE_SLOPE_IN_SE: f64 = 0.5;
-
-/// Deterministic standard-normal draws (splitmix64 + Box-Muller).
-fn standard_normals(count: usize, mut state: u64) -> Vec<f64> {
-    let mut next_uniform = || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    };
-    (0..count)
-        .map(|_| {
-            let (u1, u2) = (next_uniform(), next_uniform());
-            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-        })
-        .collect()
-}
 
 /// `x` on an even grid over `[-1, 1]` and `y = INTERCEPT + e`, where `e` is
 /// Gaussian noise whose component along centred `x` is replaced so that its
@@ -53,10 +36,8 @@ fn fixture() -> (Vec<f64>, Vec<f64>) {
     let x_mean = x.iter().sum::<f64>() / N as f64;
     let xc: Vec<f64> = x.iter().map(|&xi| xi - x_mean).collect();
     let sxx: f64 = xc.iter().map(|v| v * v).sum();
-    let mut e: Vec<f64> = standard_normals(N, 0x5EED_2026)
-        .into_iter()
-        .map(|z| NOISE_SD * z)
-        .collect();
+    let mut rng = TestRng::new(0x5EED_2026);
+    let mut e: Vec<f64> = (0..N).map(|_| NOISE_SD * rng.normal()).collect();
     let e_mean = e.iter().sum::<f64>() / N as f64;
     e.iter_mut().for_each(|v| *v -= e_mean);
     let slope = xc.iter().zip(&e).map(|(a, b)| a * b).sum::<f64>() / sxx;

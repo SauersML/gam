@@ -27,19 +27,7 @@ use std::time::Instant;
 const N: usize = 2_500;
 const CENTERS: usize = 12;
 
-use gam::utils::splitmix64;
-
-fn next_unit(state: &mut u64) -> f64 {
-    // 53-bit mantissa uniform in [0, 1).
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    // Box–Muller; clamp the radial draw away from 0 for log stability.
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
+use gam::test_support::rng::TestRng;
 
 /// Build a synthetic right-censored survival dataset with two spatial
 /// coordinates (PC1, PC2), a standardized latent score `z`, and an event
@@ -51,16 +39,16 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
 
-    let mut state: u64 = 0x5CA1_AB1E_1040_C0DE_u64;
+    let mut rng = TestRng::new(0x5CA1_AB1E_1040_C0DE_u64);
 
     let mut z_raw: Vec<f64> = Vec::with_capacity(N);
     let mut scratch: Vec<[f64; 3]> = Vec::with_capacity(N); // [pc1, pc2, u_event]
 
     for _ in 0..N {
-        let pc1 = next_gauss(&mut state) * 0.5;
-        let pc2 = next_gauss(&mut state) * 0.5;
-        let z = next_gauss(&mut state);
-        let u_event = next_unit(&mut state).max(1e-9);
+        let pc1 = rng.normal() * 0.5;
+        let pc2 = rng.normal() * 0.5;
+        let z = rng.normal();
+        let u_event = rng.unit().max(1e-9);
         z_raw.push(z);
         scratch.push([pc1, pc2, u_event]);
     }
@@ -81,7 +69,7 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         let rate = lin.exp().max(1e-6);
         let t_event = -u_event.ln() / rate;
         // Independent uniform censoring time → ~60% event rate.
-        let t_cens = 1.5 * next_unit(&mut state);
+        let t_cens = 1.5 * rng.unit();
         let (time, event) = if t_event <= t_cens {
             (t_event, 1u8)
         } else {

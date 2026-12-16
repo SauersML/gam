@@ -47,28 +47,15 @@ fn init() {
     init_parallelism();
 }
 
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 
 #[inline]
-fn next_unit(state: &mut u64) -> f64 {
-    let bits = splitmix64(state) >> 11;
-    (bits as f64) * (1.0_f64 / ((1u64 << 53) as f64))
-}
-
 #[inline]
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    let r = (-2.0 * u1.ln()).sqrt();
-    let theta = std::f64::consts::TAU * u2;
-    r * theta.cos()
-}
-
 /// Standard Weibull(shape) variate: `(-ln U)^(1/shape)`. Matches numpy's
 /// `Generator.weibull(a)`, which is what the Python fixture draws.
 #[inline]
-fn next_weibull(state: &mut u64, shape: f64) -> f64 {
-    let u = next_unit(state).max(f64::MIN_POSITIVE);
+fn next_weibull(rng: &mut TestRng, shape: f64) -> f64 {
+    let u = rng.unit().max(f64::MIN_POSITIVE);
     (-u.ln()).powf(1.0 / shape)
 }
 
@@ -87,16 +74,16 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         "age".to_string(),
     ];
 
-    let mut state = 0x2627_C0FFEE_u64;
+    let mut rng = TestRng::new(0x2627_C0FFEE_u64);
     let mut bmi = Vec::with_capacity(N);
     let mut hba1c = Vec::with_capacity(N);
     let mut age = Vec::with_capacity(N);
     let mut entry = Vec::with_capacity(N);
     for _ in 0..N {
-        bmi.push(27.0 + 4.5 * next_gauss(&mut state));
-        hba1c.push(5.8 + 0.7 * next_gauss(&mut state));
-        age.push(next_gauss(&mut state));
-        entry.push(40.0 + 25.0 * next_unit(&mut state));
+        bmi.push(27.0 + 4.5 * rng.normal());
+        hba1c.push(5.8 + 0.7 * rng.normal());
+        age.push(rng.normal());
+        entry.push(40.0 + 25.0 * rng.unit());
     }
 
     let standardize = |v: &[f64]| -> Vec<f64> {
@@ -112,8 +99,8 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
     let mut rows: Vec<StringRecord> = Vec::with_capacity(N);
     for i in 0..N {
         let log_scale = 18.0_f64.ln() - 0.18 * bmi_z[i] - 0.22 * hba1c_z[i] - 0.10 * age[i];
-        let event_gap = log_scale.exp() * next_weibull(&mut state, SHAPE);
-        let censor_gap = 6.0 + 26.0 * next_unit(&mut state);
+        let event_gap = log_scale.exp() * next_weibull(&mut rng, SHAPE);
+        let censor_gap = 6.0 + 26.0 * rng.unit();
         let observed = event_gap.min(censor_gap);
         let event = if event_gap <= censor_gap { "1" } else { "0" };
         rows.push(StringRecord::from(vec![

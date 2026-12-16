@@ -40,18 +40,7 @@ fn n_obs() -> usize {
     600
 }
 
-// --- deterministic RNG (splitmix64 → unit / gaussian), no external deps ------
-
-use gam::utils::splitmix64;
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1.0e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
+use gam::test_support::rng::TestRng;
 /// Build a `TermCollectionSpec` for a `curv(...)` formula (FarthestPoint
 /// centers, auto length scale, κ seeded at 0 so the optimizer has to move it).
 ///
@@ -100,20 +89,20 @@ fn dataset_on_m_kappa(
     noise_sd: f64,
     seed: u64,
 ) -> (Array2<f64>, Array1<f64>) {
-    let mut st = seed;
+    let mut rng = TestRng::new(seed);
     let mut feats = Array2::<f64>::zeros((n, 2));
     let mut noise = Array1::<f64>::zeros(n);
     for i in 0..n {
         let (x1, x2) = loop {
-            let a = 2.0 * next_unit(&mut st) - 1.0;
-            let b = 2.0 * next_unit(&mut st) - 1.0;
+            let a = 2.0 * rng.unit() - 1.0;
+            let b = 2.0 * rng.unit() - 1.0;
             if a * a + b * b <= 1.0 {
                 break (a * radius, b * radius);
             }
         };
         feats[(i, 0)] = x1;
         feats[(i, 1)] = x2;
-        noise[i] = next_gauss(&mut st);
+        noise[i] = rng.normal();
     }
     let mut y = Array1::<f64>::zeros(n);
     if kappa_star != 0.0 {

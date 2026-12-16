@@ -50,32 +50,7 @@ use gam::{FitConfig, encode_recordswith_inferred_schema};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 — no Python, no external RNG crate.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    /// Uniform on (-2, 2), matching the issue repro's `rng.uniform(-2, 2, n)`.
-    fn unif_pm2(&mut self) -> f64 {
-        -2.0 + 4.0 * self.unit()
-    }
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit().max(1.0e-12), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+use gam::test_support::rng::TestRng;
 
 /// Additive truth from the issue: `sin(1.5 x1) + 0.25 x4²`. `x2`, `x3` carry no
 /// signal; they are ~0.985 collinear with `x1`.
@@ -91,15 +66,15 @@ type RowPoint = (f64, f64, f64, f64, f64);
 /// Generate the issue's design: `x1, x4 ~ U(-2,2)`; `x2 = ρ x1 + sqrt(1-ρ²) U`,
 /// likewise `x3`. Returns `(EncodedDataset, per-row (x1, x2, x3, x4, truth))`.
 fn gen_data(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let comp = (1.0 - RHO * RHO).sqrt();
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     let mut pts = Vec::with_capacity(n);
     for _ in 0..n {
-        let x1 = rng.unif_pm2();
-        let x2 = RHO * x1 + comp * rng.unif_pm2();
-        let x3 = RHO * x1 + comp * rng.unif_pm2();
-        let x4 = rng.unif_pm2();
+        let x1 = 4.0 * rng.unit() - 2.0;
+        let x2 = RHO * x1 + comp * (4.0 * rng.unit() - 2.0);
+        let x3 = RHO * x1 + comp * (4.0 * rng.unit() - 2.0);
+        let x4 = 4.0 * rng.unit() - 2.0;
         let t = truth(x1, x4);
         let y = t + 0.3 * rng.normal();
         rows.push(StringRecord::from(vec![
@@ -206,14 +181,14 @@ fn near_collinear_is_basis_richness_not_collinearity() {
 /// Same truth as `gen_data` but `x2`, `x3` are independent `U(-2,2)` — no
 /// collinearity. Used as the discriminating control.
 fn gen_indep(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     let mut pts = Vec::with_capacity(n);
     for _ in 0..n {
-        let x1 = rng.unif_pm2();
-        let x2 = rng.unif_pm2();
-        let x3 = rng.unif_pm2();
-        let x4 = rng.unif_pm2();
+        let x1 = 4.0 * rng.unit() - 2.0;
+        let x2 = 4.0 * rng.unit() - 2.0;
+        let x3 = 4.0 * rng.unit() - 2.0;
+        let x4 = 4.0 * rng.unit() - 2.0;
         let t = truth(x1, x4);
         let y = t + 0.3 * rng.normal();
         rows.push(StringRecord::from(vec![

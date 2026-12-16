@@ -51,36 +51,22 @@ fn init() {
 
 // ── Inline RNG (splitmix64 + Box-Muller, no external state) ───────────────
 
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 
 #[inline]
-fn next_unit(state: &mut u64) -> f64 {
-    let bits = splitmix64(state) >> 11;
-    (bits as f64) * (1.0_f64 / ((1u64 << 53) as f64))
-}
-
 #[inline]
-fn next_gauss(state: &mut u64) -> f64 {
-    // Box-Muller with safe lower bound on u1.
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    let r = (-2.0 * u1.ln()).sqrt();
-    let theta = std::f64::consts::TAU * u2;
-    r * theta.cos()
-}
-
-fn next_gamma_alpha_ge_one(state: &mut u64, alpha: f64, scale: f64) -> f64 {
+fn next_gamma_alpha_ge_one(rng: &mut TestRng, alpha: f64, scale: f64) -> f64 {
     assert!(alpha >= 1.0);
     let d = alpha - 1.0 / 3.0;
     let c = (1.0 / (9.0 * d)).sqrt();
     loop {
-        let x = next_gauss(state);
+        let x = rng.normal();
         let v = 1.0 + c * x;
         if v <= 0.0 {
             continue;
         }
         let v3 = v * v * v;
-        let u = next_unit(state);
+        let u = rng.unit();
         if u < 1.0 - 0.0331 * x.powi(4) || u.ln() < 0.5 * x * x + d * (1.0 - v3 + v3.ln()) {
             return scale * d * v3;
         }
@@ -113,7 +99,7 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         headers.push(format!("PC{}", i + 1));
     }
 
-    let mut state = 0xA0B10B_u64;
+    let mut rng = TestRng::new(0xA0B10B_u64);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(N);
 
     let mut pc1 = Vec::with_capacity(N);
@@ -126,28 +112,28 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
 
     for _ in 0..N {
         pc1.push(clip(
-            0.024_352_2 + 0.042 * next_gauss(&mut state),
+            0.024_352_2 + 0.042 * rng.normal(),
             -0.339_466,
             0.118_391,
         ));
         pc2.push(clip(
-            0.080_796_3 + 0.030 * next_gauss(&mut state),
+            0.080_796_3 + 0.030 * rng.normal(),
             -0.186_896,
             0.144_561,
         ));
         pc3.push(clip(
-            -0.008_917_45 + 0.036 * next_gauss(&mut state),
+            -0.008_917_45 + 0.036 * rng.normal(),
             -0.313_383,
             0.056_200_3,
         ));
-        sex.push(if next_unit(&mut state) < 0.391_184 {
+        sex.push(if rng.unit() < 0.391_184 {
             1.0_f64
         } else {
             0.0_f64
         });
-        prs_z.push(next_gauss(&mut state));
-        let entry = clip(45.082_7 + 18.0 * next_gauss(&mut state), 1.546_89, 121.963);
-        let followup = next_gamma_alpha_ge_one(&mut state, 1.7, 4.4) + 0.05;
+        prs_z.push(rng.normal());
+        let entry = clip(45.082_7 + 18.0 * rng.normal(), 1.546_89, 121.963);
+        let followup = next_gamma_alpha_ge_one(&mut rng, 1.7, 4.4) + 0.05;
         entry_age.push(entry);
         exit_age.push((entry + followup).min(122.47).max(entry + 1.0e-3));
     }
@@ -174,7 +160,7 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         event_score.push(
             0.34 * prs_z[i] + 0.15 * sex[i] + 2.4 * (pc1[i] - pc1_mean) - 1.6 * (pc2[i] - pc2_mean)
                 + 1.9 * (pc3[i] - pc3_mean)
-                + next_gauss(&mut state),
+                + rng.normal(),
         );
     }
     let mut sorted_score = event_score.clone();

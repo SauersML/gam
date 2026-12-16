@@ -48,7 +48,7 @@
 //! size; the survival family's own wiring is gated at its seams.
 
 use csv::StringRecord;
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
@@ -61,16 +61,6 @@ const TRUE_SLOPE: f64 = 0.6;
 /// True marginal-index coefficients.
 const TRUE_BETA_X: f64 = 0.5;
 const TRUE_INTERCEPT: f64 = -0.2;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 pub(crate) fn standardized(mut v: Vec<f64>) -> Vec<f64> {
     let n = v.len() as f64;
@@ -94,9 +84,9 @@ fn build_fixture() -> Fixture {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state: u64 = 0x2768_BEEF_5EED_0001;
-    let x = standardized((0..N).map(|_| next_gauss(&mut state)).collect());
-    let zeta = standardized((0..N).map(|_| next_gauss(&mut state)).collect());
+    let mut rng = TestRng::new(0x2768_BEEF_5EED_0001);
+    let x = standardized((0..N).map(|_| rng.normal()).collect());
+    let zeta = standardized((0..N).map(|_| rng.normal()).collect());
     let residual_sd = (1.0 - M_SHIFT * M_SHIFT).sqrt();
     let c_true = (1.0 + TRUE_SLOPE * TRUE_SLOPE).sqrt();
 
@@ -106,7 +96,7 @@ fn build_fixture() -> Fixture {
         let z = M_SHIFT * x[row] + residual_sd * zeta[row];
         let q = TRUE_INTERCEPT + TRUE_BETA_X * x[row];
         let eta = q * c_true + TRUE_SLOPE * zeta[row];
-        let y = u8::from(next_unit(&mut state) < gam::probability::normal_cdf(eta));
+        let y = u8::from(rng.unit() < gam::probability::normal_cdf(eta));
         positives += usize::from(y == 1);
         rows.push(StringRecord::from(vec![
             y.to_string(),

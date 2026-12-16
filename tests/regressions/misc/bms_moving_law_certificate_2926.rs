@@ -26,21 +26,11 @@
 use super::bms_estimated_latent_law_2926::increasing_root;
 use csv::StringRecord;
 use gam::families::bms::{LatentLawConsumed, LatentMeasureKind, MovingLawArm, MovingLawCertificate};
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_math::probability::normal_cdf;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// The slope of the planted model on the raw score.
 const DRIVE: f64 = 0.8;
@@ -72,12 +62,12 @@ fn fixture(
     law: impl Fn(&[f64]) -> Components,
     index: impl Fn(&[f64]) -> f64,
 ) -> gam::inference::data::EncodedDataset {
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
-        let x: Vec<f64> = (0..covariates).map(|_| next_gauss(&mut state)).collect();
+        let x: Vec<f64> = (0..covariates).map(|_| rng.normal()).collect();
         let components = law(&x);
-        let pick = next_unit(&mut state);
+        let pick = rng.unit();
         let mut cumulative = 0.0;
         let &(_, mean, sd) = components
             .iter()
@@ -86,9 +76,9 @@ fn fixture(
                 pick < cumulative
             })
             .unwrap_or_else(|| components.last().expect("a component"));
-        let z = mean + sd * next_gauss(&mut state);
+        let z = mean + sd * rng.normal();
         let eta = anchor(&components, index(&x)) + DRIVE * z;
-        let y = u8::from(next_unit(&mut state) < normal_cdf(eta));
+        let y = u8::from(rng.unit() < normal_cdf(eta));
         let mut record = vec![y.to_string(), z.to_string()];
         record.extend(x.iter().map(|v| v.to_string()));
         rows.push(StringRecord::from(record));

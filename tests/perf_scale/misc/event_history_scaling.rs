@@ -16,38 +16,24 @@ use gam::event_history::{
     CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory,
     fit_event_history_formulas,
 };
+use gam::test_support::rng::TestRng;
 use ndarray::Array2;
 use std::time::Instant;
-
-/// A deterministic uniform stream, so the fixture is the same at every commit
-/// this is compared across.
-struct Stream(u64);
-
-impl Stream {
-    fn next(&mut self) -> f64 {
-        // SplitMix64, taken to the unit interval.
-        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
 
 /// A cohort of `subjects` people followed for `follow_up`, each at risk for
 /// `marks` first-occurrence marks with a shared covariate.
 fn cohort(subjects: usize, marks: usize, follow_up: f64, seed: u64) -> EventHistoryCohort {
-    let mut stream = Stream(seed);
+    let mut rng = TestRng::new(seed);
     let mut covariates = Array2::<f64>::zeros((subjects, 1));
     let mut histories = Vec::with_capacity(subjects);
     for s in 0..subjects {
-        let x = 2.0 * stream.next() - 1.0;
+        let x = 2.0 * rng.unit() - 1.0;
         covariates[[s, 0]] = x;
         let mut events: Vec<Event> = Vec::new();
         for d in 0..marks {
             // One rate per mark, spread so the marks are not copies.
             let rate = (0.12 + 0.03 * (d % 5) as f64) * (1.0 + 0.4 * x);
-            let time = -stream.next().max(1e-12).ln() / rate.max(1e-6);
+            let time = -rng.unit().ln() / rate.max(1e-6);
             if time < follow_up {
                 events.push(Event { time, mark: d });
             }

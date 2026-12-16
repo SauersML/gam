@@ -53,21 +53,10 @@ const CENTERS: usize = 10;
 
 // ── PRNG ──────────────────────────────────────────────────────────────────────
 
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 
 #[inline]
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 * (1.0_f64 / (1u64 << 53) as f64)
-}
-
 #[inline]
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    let r = (-2.0 * u1.ln()).sqrt();
-    r * (std::f64::consts::TAU * u2).cos()
-}
-
 // ── synthetic dataset ─────────────────────────────────────────────────────────
 
 /// Build a survival dataset that mirrors the large-scale shape:
@@ -100,7 +89,7 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
     // under `cargo build` and now fails the `literal out of range for u64`
     // lint under `-D warnings`; pin a deterministic 16-hex-digit value that
     // preserves the high-entropy character of the original.
-    let mut state: u64 = 0xC1A5_51F1_EDB1_0BA1_u64;
+    let mut rng = TestRng::new(0xC1A5_51F1_EDB1_0BA1_u64);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(N);
 
     // Accumulate PRS values to standardize them post-hoc.
@@ -108,17 +97,17 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
     let mut scratch: Vec<[f64; 6]> = Vec::with_capacity(N); // [pc1,pc2,pc3,sex,entry,followup]
 
     for _ in 0..N {
-        let pc1 = next_gauss(&mut state) * 0.5;
-        let pc2 = next_gauss(&mut state) * 0.5;
-        let pc3 = next_gauss(&mut state) * 0.5;
-        let prs = next_gauss(&mut state); // raw, not yet standardized
-        let sex: f64 = if next_unit(&mut state) < 0.5 {
+        let pc1 = rng.normal() * 0.5;
+        let pc2 = rng.normal() * 0.5;
+        let pc3 = rng.normal() * 0.5;
+        let prs = rng.normal(); // raw, not yet standardized
+        let sex: f64 = if rng.unit() < 0.5 {
             1.0
         } else {
             0.0
         };
-        let entry = 40.0 + 5.0 * next_unit(&mut state);
-        let followup = 0.5 + 8.0 * next_unit(&mut state);
+        let entry = 40.0 + 5.0 * rng.unit();
+        let followup = 0.5 + 8.0 * rng.unit();
         prs_raw.push(prs);
         scratch.push([pc1, pc2, pc3, sex, entry, followup]);
     }
@@ -134,7 +123,7 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         let z = prs_z[i];
         let logit = 0.3 * z + 0.4 * pc1 - 0.3 * pc2 + 0.2 * pc3 + 0.15 * sex;
         // Logistic noise to produce binary event.
-        let noise = next_gauss(&mut state) * 0.5;
+        let noise = rng.normal() * 0.5;
         let event: u8 = if logit + noise > 0.0 { 1 } else { 0 };
         let exit = entry + followup;
         rows.push(StringRecord::from(vec![

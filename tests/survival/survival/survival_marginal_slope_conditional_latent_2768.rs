@@ -62,7 +62,7 @@ use csv::StringRecord;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use ndarray::Array1;
 
 const N: usize = 3_000;
@@ -75,16 +75,6 @@ const TRUE_BETA_X: f64 = 0.5;
 /// True marginal-index intercept and `log t` coefficient.
 const TRUE_INTERCEPT: f64 = -1.0;
 const TRUE_LOG_TIME: f64 = 0.8;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// `Φ⁻¹` by bisection on the shared `normal_cdf`. Deterministic, and accurate
 /// well past what the fixture needs; the fit is what is under test, not the
@@ -115,19 +105,19 @@ fn build_fixture() -> Fixture {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state: u64 = 0x2768_5EED_C0FF_EE01;
+    let mut rng = TestRng::new(0x2768_5EED_C0FF_EE01);
     let c_true = (1.0 + TRUE_SLOPE * TRUE_SLOPE).sqrt();
     let residual_sd = (1.0 - M_SHIFT * M_SHIFT).sqrt();
 
     let mut rows: Vec<StringRecord> = Vec::with_capacity(N);
     let mut x_values = Array1::<f64>::zeros(N);
     for row in 0..N {
-        let x = next_gauss(&mut state);
-        let zeta = next_gauss(&mut state);
+        let x = rng.normal();
+        let zeta = rng.normal();
         let z = M_SHIFT * x + residual_sd * zeta;
         // Invert `Φ(η) = u` for the event time: the model is a probit
         // transformation model, `Φ⁻¹(F(t | x, ζ)) = q(t, x)·c + b·ζ`.
-        let eta_target = standard_normal_quantile(next_unit(&mut state));
+        let eta_target = standard_normal_quantile(rng.unit());
         let log_t = ((eta_target - TRUE_SLOPE * zeta) / c_true
             - TRUE_INTERCEPT
             - TRUE_BETA_X * x)
@@ -135,7 +125,7 @@ fn build_fixture() -> Fixture {
         let event_time = log_t.exp();
         // Independent administrative-style censoring, spread so no single exit
         // time carries a large tie mass.
-        let censor_time = 1.5 + 3.0 * next_unit(&mut state);
+        let censor_time = 1.5 + 3.0 * rng.unit();
         let (time, event) = if event_time <= censor_time {
             (event_time, 1u8)
         } else {

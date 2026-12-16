@@ -23,21 +23,11 @@ use gam::estimate::CovarianceDeclined;
 use gam::families::bms::{
     ClosedFormAnchorResidual, LatentLawConsumed, MovingLawArm, MovingLawCertificate,
 };
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_math::probability::normal_cdf;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// The residual block's planted coefficients; `r` is independent of `z` and `x`.
 const BETA: [f64; 2] = [0.3, -0.2];
@@ -69,16 +59,16 @@ fn fixture(
     index: impl Fn(&[f64]) -> f64,
     drive: f64,
 ) -> gam::inference::data::EncodedDataset {
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let spread = (1.0 + drive * drive * sd * sd + BETA[0] * BETA[0] + BETA[1] * BETA[1]).sqrt();
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
-        let x: Vec<f64> = (0..covariates).map(|_| next_gauss(&mut state)).collect();
+        let x: Vec<f64> = (0..covariates).map(|_| rng.normal()).collect();
         let centre = mean(&x);
-        let z = centre + sd * next_gauss(&mut state);
-        let r = [next_gauss(&mut state), next_gauss(&mut state)];
+        let z = centre + sd * rng.normal();
+        let r = [rng.normal(), rng.normal()];
         let eta = spread * index(&x) + drive * (z - centre) + BETA[0] * r[0] + BETA[1] * r[1];
-        let y = u8::from(next_unit(&mut state) < normal_cdf(eta));
+        let y = u8::from(rng.unit() < normal_cdf(eta));
         let mut record = vec![y.to_string(), z.to_string()];
         record.extend(x.iter().map(|v| v.to_string()));
         record.extend(r.iter().map(|v| v.to_string()));

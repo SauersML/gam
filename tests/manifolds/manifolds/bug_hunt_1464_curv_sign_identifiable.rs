@@ -25,17 +25,7 @@ use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 use csv::StringRecord;
 
-// --- deterministic RNG (splitmix64 → unit / gaussian), no external deps -------
-use gam::utils::splitmix64;
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1.0e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
+use gam::test_support::rng::TestRng;
 /// The one formula the plant and the fit share, so the planted span is the
 /// span the fit estimates.
 const FIT_FORMULA: &str = "y ~ curv(x1, x2, centers=10)";
@@ -60,12 +50,12 @@ fn curved_dataset(kappa_star: f64, seed: u64) -> gam::data::EncodedDataset {
     let noise = 0.02_f64;
     let n = 600usize;
     let headers = vec!["y".to_string(), "x1".to_string(), "x2".to_string()];
-    let mut st = seed;
+    let mut rng = TestRng::new(seed);
     let mut points = Array2::<f64>::zeros((n, 2));
     let mut filled = 0usize;
     while filled < n {
-        let a = 2.0 * next_unit(&mut st) - 1.0;
-        let b = 2.0 * next_unit(&mut st) - 1.0;
+        let a = 2.0 * rng.unit() - 1.0;
+        let b = 2.0 * rng.unit() - 1.0;
         if a * a + b * b > 1.0 {
             continue;
         }
@@ -119,7 +109,7 @@ fn curved_dataset(kappa_star: f64, seed: u64) -> gam::data::EncodedDataset {
         "the planted κ⋆ = {kappa_star} signal collapsed to a constant"
     );
     for i in 0..n {
-        y[i] = (y[i] - mean) / sd + noise * next_gauss(&mut st);
+        y[i] = (y[i] - mean) / sd + noise * rng.normal();
     }
     encode(&y)
 }

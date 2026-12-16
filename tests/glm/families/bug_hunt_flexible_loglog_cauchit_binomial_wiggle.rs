@@ -26,27 +26,15 @@
 use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
-
-// deterministic splitmix64
-struct Rng(u64);
-impl Rng {
-    fn u(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-}
+use gam::test_support::rng::TestRng;
 
 fn binomial_data(n: usize, seed: u64) -> gam::data::EncodedDataset {
-    let mut r = Rng(seed);
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
-        let x = -2.0 + 4.0 * r.u();
+        let x = -2.0 + 4.0 * rng.unit();
         let p = 1.0 / (1.0 + (-(0.8 * x)).exp());
-        let y = if r.u() < p { 1.0 } else { 0.0 };
+        let y = if rng.unit() < p { 1.0 } else { 0.0 };
         rows.push(StringRecord::from(vec![y.to_string(), x.to_string()]));
     }
     encode_recordswith_inferred_schema(["y", "x"].iter().map(|s| s.to_string()).collect(), rows)

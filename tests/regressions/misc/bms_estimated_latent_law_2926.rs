@@ -35,21 +35,11 @@
 use super::bms_conditional_latent_estimand_2768::standardized;
 use csv::StringRecord;
 use gam::solver::fit_orchestration::DeclaredLatentLaw;
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_math::probability::normal_cdf;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// Root of a strictly increasing function by bisection on `[-40, 40]`.
 pub(crate) fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
@@ -177,9 +167,9 @@ impl Mixture {
         }
     }
 
-    fn draw(&self, state: &mut u64) -> f64 {
-        let component = usize::from(next_unit(state) >= self.weights[0]);
-        self.means[component] + self.sd * next_gauss(state)
+    fn draw(&self, rng: &mut TestRng) -> f64 {
+        let component = usize::from(rng.unit() >= self.weights[0]);
+        self.means[component] + self.sd * rng.normal()
     }
 
     /// `E[Φ(α + b·z)]` under this law, in closed form.
@@ -236,14 +226,14 @@ const SKEW_BETA_X: f64 = 0.5;
 
 fn skewed_fixture() -> (gam::inference::data::EncodedDataset, Vec<f64>) {
     let law = Mixture::skewed();
-    let mut state: u64 = 0x2926_5EED_0000_0001;
-    let x = standardized((0..SKEW_N).map(|_| next_gauss(&mut state)).collect());
+    let mut rng = TestRng::new(0x2926_5EED_0000_0001);
+    let x = standardized((0..SKEW_N).map(|_| rng.normal()).collect());
     let mut rows = Vec::with_capacity(SKEW_N);
     for &xi in &x {
-        let z = law.draw(&mut state);
+        let z = law.draw(&mut rng);
         let q = SKEW_INTERCEPT + SKEW_BETA_X * xi;
         let eta = law.anchor(q, SKEW_SLOPE) + SKEW_SLOPE * z;
-        let y = u8::from(next_unit(&mut state) < normal_cdf(eta));
+        let y = u8::from(rng.unit() < normal_cdf(eta));
         rows.push(StringRecord::from(vec![
             y.to_string(),
             z.to_string(),
@@ -451,14 +441,14 @@ fn declared_gauss_hermite_law_agrees_with_the_closed_form_on_a_gaussian_score_29
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
-    let mut state: u64 = 0x2926_5EED_0000_0002;
-    let x = standardized((0..GAUSS_N).map(|_| next_gauss(&mut state)).collect());
-    let z = standardized((0..GAUSS_N).map(|_| next_gauss(&mut state)).collect());
+    let mut rng = TestRng::new(0x2926_5EED_0000_0002);
+    let x = standardized((0..GAUSS_N).map(|_| rng.normal()).collect());
+    let z = standardized((0..GAUSS_N).map(|_| rng.normal()).collect());
     let mut rows = Vec::with_capacity(GAUSS_N);
     let c = (1.0 + GAUSS_SLOPE * GAUSS_SLOPE).sqrt();
     for i in 0..GAUSS_N {
         let q = -0.4 + 0.6 * x[i];
-        let y = u8::from(next_unit(&mut state) < normal_cdf(q * c + GAUSS_SLOPE * z[i]));
+        let y = u8::from(rng.unit() < normal_cdf(q * c + GAUSS_SLOPE * z[i]));
         rows.push(StringRecord::from(vec![
             y.to_string(),
             z[i].to_string(),
@@ -593,8 +583,8 @@ fn just_inside_fixture(
     f64,
 ) {
     const FAR_WEIGHT: f64 = 0.15;
-    let mut state: u64 = 0x2926_5EED_0000_0003;
-    let x = standardized((0..SKEW_N).map(|_| next_gauss(&mut state)).collect());
+    let mut rng = TestRng::new(0x2926_5EED_0000_0003);
+    let x = standardized((0..SKEW_N).map(|_| rng.normal()).collect());
     // The mixture's skewness `p(1−p)(1−2p)θ³ / (1 + p(1−p)θ²)^{3/2}` increases in θ on
     // [0, 3], so bisection places it at the target.
     let population_skew = |theta: f64| {
@@ -618,7 +608,7 @@ fn just_inside_fixture(
     let mut probabilities: Vec<f64> =
         (0..SKEW_N).map(|k| (k as f64 + 0.5) / SKEW_N as f64).collect();
     for k in (1..SKEW_N).rev() {
-        let j = (splitmix64(&mut state) % (k as u64 + 1)) as usize;
+        let j = (rng.next_u64() % (k as u64 + 1)) as usize;
         probabilities.swap(k, j);
     }
     let raw_z: Vec<f64> = probabilities
@@ -651,7 +641,7 @@ fn just_inside_fixture(
         let z = (raw_z[i] - mean) / sd;
         let q = SKEW_INTERCEPT + SKEW_BETA_X * xi;
         let eta = law.anchor(q, slope) + slope * z;
-        let y = u8::from(next_unit(&mut state) < normal_cdf(eta));
+        let y = u8::from(rng.unit() < normal_cdf(eta));
         rows.push(StringRecord::from(vec![
             y.to_string(),
             z.to_string(),

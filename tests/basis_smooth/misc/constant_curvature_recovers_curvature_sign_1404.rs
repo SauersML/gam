@@ -25,24 +25,15 @@ use gam::terms::basis::{
 use gam::types::LikelihoodSpec;
 use ndarray::{Array1, Array2};
 
-use gam::utils::splitmix64;
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1.0e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
+use gam::test_support::rng::TestRng;
 /// Reproducible data on a disk of radius 0.45.
 fn disk_points(n: usize, seed: u64) -> Array2<f64> {
-    let mut st = seed;
+    let mut rng = TestRng::new(seed);
     let mut pts = Array2::<f64>::zeros((n, 2));
     let mut filled = 0usize;
     while filled < n {
-        let a = 2.0 * next_unit(&mut st) - 1.0;
-        let b = 2.0 * next_unit(&mut st) - 1.0;
+        let a = 2.0 * rng.unit() - 1.0;
+        let b = 2.0 * rng.unit() - 1.0;
         if a * a + b * b > 1.0 {
             continue;
         }
@@ -110,9 +101,9 @@ fn curved_response(
         sd > 0.0,
         "the planted κ⋆ = {kappa_true} signal collapsed to a constant"
     );
-    let mut st = seed ^ 0xD1B5_4A32;
+    let mut rng = TestRng::new(seed ^ 0xD1B5_4A32);
     for i in 0..n {
-        y[i] = (y[i] - mean) / sd + 0.02 * next_gauss(&mut st);
+        y[i] = (y[i] - mean) / sd + 0.02 * rng.normal();
     }
     y
 }

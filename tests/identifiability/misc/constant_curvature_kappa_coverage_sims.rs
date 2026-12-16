@@ -32,23 +32,12 @@ use gam::terms::term_builder::build_termspec;
 use gam::types::LikelihoodSpec;
 use ndarray::{Array1, Array2};
 
-// --- deterministic RNG (splitmix64 → unit / gaussian), no external deps ------
-
 /// The one formula the generator and the fit must share: the plant is built
 /// from THIS spec's realized centers and length scale, so a change here that did
 /// not reach the generator would silently re-misspecify the fixture.
 const FORMULA: &str = "y ~ curv(x1, x2, centers=6)";
 
-use gam::utils::splitmix64;
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1.0e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
+use gam::test_support::rng::TestRng;
 /// Build a `TermCollectionSpec` for a `curv(...)` formula. Mirrors the e2e
 /// inference test's builder: a 3-column `[y, x1, x2]` continuous schema so the
 /// `curv(x1, x2)` term resolves and is not rejected as a constant-column smooth.
@@ -145,7 +134,7 @@ fn dataset_on_m_kappa(
     range_multiplier: f64,
     seed: u64,
 ) -> (Array2<f64>, Array1<f64>) {
-    let mut st = seed;
+    let mut rng = TestRng::new(seed);
     let mut feats = Array2::<f64>::zeros((n, 2));
     let mut noise = Array1::<f64>::zeros(n);
     // Draw the row's chart point and its noise draw together, in that order, so
@@ -156,15 +145,15 @@ fn dataset_on_m_kappa(
     // silently moved would make every before/after on this thread unreadable.
     for i in 0..n {
         let (x1, x2) = loop {
-            let a = 2.0 * next_unit(&mut st) - 1.0;
-            let b = 2.0 * next_unit(&mut st) - 1.0;
+            let a = 2.0 * rng.unit() - 1.0;
+            let b = 2.0 * rng.unit() - 1.0;
             if a * a + b * b <= 1.0 {
                 break (a * radius, b * radius);
             }
         };
         feats[(i, 0)] = x1;
         feats[(i, 1)] = x2;
-        noise[i] = next_gauss(&mut st);
+        noise[i] = rng.normal();
     }
     let mut y = Array1::<f64>::zeros(n);
     // A member of the κ⋆ span at the replicate's own range, built from the SAME

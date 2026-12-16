@@ -42,51 +42,23 @@
 use crate::common::config;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
+use gam::test_support::rng::TestRng;
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
 use ndarray::Array2;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Deterministic SplitMix64 → U(0,1).
-fn splitmix_stream(seed: u64) -> impl FnMut() -> f64 {
-    let mut state: u64 = seed;
-    move || -> f64 {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
-/// Poisson(lambda) via Knuth's product-of-uniforms method, drawing uniforms from
-/// the supplied stream. Deterministic given a deterministic stream.
-fn poisson_knuth(lambda: f64, next_unit: &mut impl FnMut() -> f64) -> f64 {
-    let l = (-lambda).exp();
-    let mut k = 0.0_f64;
-    let mut p = 1.0_f64;
-    loop {
-        k += 1.0;
-        p *= next_unit().max(1e-300);
-        if p <= l {
-            break;
-        }
-    }
-    k - 1.0
-}
-
 /// The issue's DGP: n=200, x=linspace(0,1), y ~ Poisson(exp(-1 + 2x)), seed 0.
 fn make_low_count_poisson_data() -> (Vec<f64>, Vec<f64>) {
     let n = 200usize;
-    let mut next_unit = splitmix_stream(0);
+    let mut rng = TestRng::new(0);
     let mut x = vec![0.0f64; n];
     let mut y = vec![0.0f64; n];
     for i in 0..n {
         let xi = i as f64 / (n as f64 - 1.0);
         let lambda = (-1.0 + 2.0 * xi).exp();
         x[i] = xi;
-        y[i] = poisson_knuth(lambda, &mut next_unit);
+        y[i] = rng.poisson(lambda) as f64;
     }
     (x, y)
 }
@@ -100,14 +72,14 @@ fn make_low_count_poisson_data() -> (Vec<f64>, Vec<f64>) {
 /// zeros drive the ill-conditioning.
 fn make_binding_hump_poisson_data() -> (Vec<f64>, Vec<f64>) {
     let n = 120usize;
-    let mut next_unit = splitmix_stream(0);
+    let mut rng = TestRng::new(0);
     let mut x = vec![0.0f64; n];
     let mut y = vec![0.0f64; n];
     for i in 0..n {
         let xi = i as f64 / (n as f64 - 1.0);
         let lambda = (-3.0 + 3.0 * (std::f64::consts::PI * xi).sin()).exp();
         x[i] = xi;
-        y[i] = poisson_knuth(lambda, &mut next_unit);
+        y[i] = rng.poisson(lambda) as f64;
     }
     (x, y)
 }
@@ -229,7 +201,6 @@ fn poisson_low_count_monotone_increasing_fits_and_is_feasible_1786() {
         y.len()
     );
 
-
     // Contract: the well-posed constrained fit succeeds and is non-decreasing.
     assert_fits_monotone(fit_formula(
         "y ~ s(x, shape=monotone_increasing)",
@@ -255,7 +226,6 @@ fn poisson_binding_hump_monotone_increasing_fits_and_is_feasible_1786() {
         "expected a low-count binding regime with many zeros; got {zeros} zeros of {}",
         y.len()
     );
-
 
     assert_fits_monotone(fit_formula(
         "y ~ s(x, k=15, shape=monotone_increasing)",

@@ -25,27 +25,8 @@
 //!   certificates.
 
 use super::residual_cascade_auto_route_quality::truth;
+use gam::test_support::rng::TestRng;
 use gam::solver::residual_cascade::{ResidualCascadeDesign, ResidualCascadeError, ResidualCascadeFit, ResidualCascadeState, fit_residual_cascade};
-
-/// SplitMix64 — deterministic test stream, no external RNG dependency.
-struct Rng(u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        gam_linalg::utils::splitmix64(&mut self.0)
-    }
-
-    fn uniform(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn normal(&mut self) -> f64 {
-        // Box-Muller; uniform() is in [0,1) so shift away from 0.
-        let u1 = (self.uniform() + f64::EPSILON).min(1.0 - f64::EPSILON);
-        let u2 = self.uniform();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-    }
-}
 
 /// Dense lower-Cholesky of a row-major `p×p` SPD matrix; returns
 /// `(L, log det)`. Independent of the library's kernels on purpose.
@@ -93,14 +74,14 @@ fn dense_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
 
 /// Scattered d-D sample on the unit cube with mildly heterogeneous weights.
 fn sample(dim: usize, n: usize, noise: f64, seed: u64) -> (Vec<Vec<f64>>, Vec<f64>, Vec<f64>) {
-    let mut rng = Rng(seed);
+    let mut rng = TestRng::new(seed);
     let mut axes = vec![Vec::with_capacity(n); dim];
     let mut y = Vec::with_capacity(n);
     let mut w = Vec::with_capacity(n);
     let mut p = vec![0.0_f64; dim];
     for i in 0..n {
         for (a, axis) in axes.iter_mut().enumerate() {
-            p[a] = rng.uniform();
+            p[a] = rng.unit();
             axis.push(p[a]);
         }
         y.push(truth(&p) + noise * rng.normal());
@@ -301,7 +282,7 @@ fn cascade_matches_dense_wendland_kernel_solve() {
 fn gap_bridges_without_sagging_and_variance_grows() {
     let n = 3000;
     let noise = 0.05;
-    let mut rng = Rng(0x1032_000A);
+    let mut rng = TestRng::new(0x1032_000A);
     let mut x1 = Vec::with_capacity(n);
     let mut x2 = Vec::with_capacity(n);
     let mut y = Vec::with_capacity(n);
@@ -310,11 +291,11 @@ fn gap_bridges_without_sagging_and_variance_grows() {
     // global trend is visibly wrong at the gap center.
     let f = |a: f64, b: f64| (std::f64::consts::PI * a).sin() * (0.6 + 0.4 * b);
     while x1.len() < n {
-        let a = rng.uniform();
+        let a = rng.unit();
         if a > 0.35 && a < 0.65 {
             continue;
         }
-        let b = rng.uniform();
+        let b = rng.unit();
         x1.push(a);
         x2.push(b);
         y.push(f(a, b) + noise * rng.normal());
@@ -429,7 +410,7 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     // until finer levels are appended.
     let n = 6000;
     let noise = 0.02;
-    let mut rng = Rng(0x1032_000C);
+    let mut rng = TestRng::new(0x1032_000C);
     let mut x1 = Vec::with_capacity(n);
     let mut x2 = Vec::with_capacity(n);
     let mut y = Vec::with_capacity(n);
@@ -437,8 +418,8 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     let k = 4.0 * std::f64::consts::PI;
     let f = |a: f64, b: f64| (k * a).sin() * (k * b).cos();
     for _ in 0..n {
-        let a = rng.uniform();
-        let b = rng.uniform();
+        let a = rng.unit();
+        let b = rng.unit();
         x1.push(a);
         x2.push(b);
         y.push(f(a, b) + noise * rng.normal());
