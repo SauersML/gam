@@ -1,0 +1,132 @@
+// Child module of `rho_optimizer::flat_tail` (see the `#[path]` declaration there).
+#![cfg(test)]
+
+use crate::estimate::EstimationError;
+use crate::rho_optimizer::{
+    CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval,
+    OuterProblem,
+};
+use ndarray::{Array1, array};
+
+/// The REML criterion of one penalized contrast `θ` with estimate `θ̂` and sampling variance
+/// `s²`, under the penalty `λθ²`: `½[θ̂²/(s² + 1/λ) + ln(s² + 1/λ)]`. It levels off as
+/// `λ → ∞`, where the penalty holds `θ` at zero, and has its minimum at
+/// `1/λ = θ̂² − s²` when `θ̂² > s²`, at `λ = ∞` otherwise.
+fn contrast(rho: f64, estimate_sq: f64, variance: f64) -> (f64, f64, f64) {
+    let prior = (-rho).exp();
+    let total = variance + prior;
+    let value = 0.5 * (estimate_sq / total + total.ln());
+    let slope = 0.5 * (1.0 / total - estimate_sq / (total * total));
+    let bend = 0.5 * (2.0 * estimate_sq / total.powi(3) - 1.0 / (total * total));
+    (value, -prior * slope, prior * slope + prior * prior * bend)
+}
+
+/// Search the sum of `contrasts` (`θ̂²` and `s²` of each) on `rows` observations from
+/// `start`, and return the outcome with the number of derivative evaluations.
+fn search(
+    contrasts: Vec<(f64, f64)>,
+    rows: usize,
+    start: Array1<f64>,
+) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
+    let dim = contrasts.len();
+    let problem = OuterProblem::new(dim)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_problem_size(rows, dim)
+        .with_initial_rho(start)
+        .with_bounds(Array1::from_elem(dim, -30.0), Array1::from_elem(dim, 30.0));
+    let terms = move |rho: &Array1<f64>| -> Vec<(f64, f64, f64)> {
+        rho.iter()
+            .zip(&contrasts)
+            .map(|(&rho, &(estimate_sq, variance))| contrast(rho, estimate_sq, variance))
+            .collect()
+    };
+    let value_terms = terms.clone();
+    let mut obj = problem.build_objective(
+        0usize,
+        move |_: &mut usize, rho: &Array1<f64>| {
+            Ok(value_terms(rho).iter().map(|term| term.0).sum::<f64>())
+        },
+        move |evaluations: &mut usize, rho: &Array1<f64>| {
+            *evaluations += 1;
+            let terms = terms(rho);
+            Ok(OuterEval {
+                cost: terms.iter().map(|term| term.0).sum::<f64>(),
+                gradient: terms.iter().map(|term| term.1).collect(),
+                hessian: HessianValue::Dense(ndarray::Array2::from_diag(
+                    &terms.iter().map(|term| term.2).collect::<Array1<f64>>(),
+                )),
+                inner_beta_hint: None,
+            })
+        },
+        None::<fn(&mut usize)>,
+        None::<fn(&mut usize, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    let outcome = problem.run_certified(&mut obj, "penalized contrast");
+    (outcome, obj.state)
+}
+
+/// The data contradict the penalty (`θ̂²/s² = 4000`), and the search starts where the penalty
+/// is a constraint: slope and curvature are about `10⁻⁶`, so the start passed both tests and
+/// was published, with a criterion 2000 above its minimum.
+#[test]
+fn a_level_tail_the_criterion_falls_from_is_not_an_optimum() {
+    let (value, slope, bend) = contrast(28.0, 4.0, 1.0e-3);
+    assert!(
+        slope > 0.0 && slope < 1.0e-5 && bend.abs() < 1.0e-5,
+        "fixture precondition: the start looks level, slope {slope:e} curvature {bend:e}"
+    );
+    let (outcome, _) = search(vec![(4.0, 1.0e-3)], 100_000, array![28.0]);
+    let found = outcome.expect("the search certifies the minimum");
+    let minimum = -(4.0_f64 - 1.0e-3).ln();
+    assert!(
+        (found.rho()[0] - minimum).abs() < 1.0e-2 && found.final_value() < value - 1000.0,
+        "found rho={} value={}, minimum at {minimum}",
+        found.rho()[0],
+        found.final_value(),
+    );
+}
+
+/// The start lies on the tail, in the lower half of the interval, and the way down leads to
+/// the nearer end. `duchon(x, k = 30)` on 300 rows starts its trend penalty like this:
+/// slope 2.4·10⁻³ against a curvature of the same size below zero, and the criterion 37
+/// above its minimum. One e-fold gains less than the criterion resolves (`1/(2n)`), so the
+/// start was certified.
+#[test]
+fn a_shelf_next_to_the_nearer_end_is_not_an_optimum() {
+    let (estimate_sq, variance) = (80.0 * 8.0_f64.exp(), 8.0_f64.exp());
+    let (value, slope, bend) = contrast(1.7, estimate_sq, variance);
+    assert!(
+        slope > 2.0e-3 && slope < 3.0e-3 && bend < 0.0 && slope + 0.5 * bend < 1.0 / 600.0,
+        "fixture precondition: slope {slope:e} curvature {bend:e}"
+    );
+    let (outcome, _) = search(vec![(estimate_sq, variance)], 300, array![1.7]);
+    let found = outcome.expect("the search certifies the minimum");
+    let lowest = contrast(-(estimate_sq - variance).ln(), estimate_sq, variance).0;
+    assert!(
+        value - lowest > 35.0 && found.final_value() - lowest < 1.0 / 600.0,
+        "found rho={} value={}, start {value}, minimum {lowest}",
+        found.rho()[0],
+        found.final_value(),
+    );
+}
+
+/// The contrast is within its noise (`θ̂² = s²/2`), so the infinite penalty is the optimum
+/// and stays published; beside it, a contradicted one still comes in. A level coordinate
+/// that is right costs a few evaluations, not a walk across the box.
+#[test]
+fn a_level_tail_the_criterion_rises_from_stays_an_optimum() {
+    let (outcome, evaluations) = search(vec![(5.0e-4, 1.0e-3)], 100_000, array![28.0]);
+    let kept = outcome.expect("the infinite penalty certifies");
+    assert!(kept.rho()[0] >= 28.0 - 1.0e-9, "kept at rho={}", kept.rho()[0]);
+    assert!(evaluations <= 16, "{evaluations} evaluations");
+
+    let (outcome, _) = search(vec![(5.0e-4, 1.0e-3), (4.0, 1.0e-3)], 100_000, array![28.0, 28.0]);
+    let found = outcome.expect("the search certifies");
+    let minimum = -(4.0_f64 - 1.0e-3).ln();
+    assert!(
+        found.rho()[0] > 15.0 && (found.rho()[1] - minimum).abs() < 1.0e-2,
+        "found rho={:?}, the second minimum at {minimum}",
+        found.rho()
+    );
+}
