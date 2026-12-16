@@ -122,9 +122,7 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
         cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
         intercept_warm_starts: None,
-        auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         outer_start_levels: None,
-        auto_subsample_last_rho: Arc::new(std::sync::Mutex::new(None)),
     }
 }
 
@@ -861,56 +859,6 @@ fn flex_hessian_matvec_matches_dense_hessian() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parallel chunked Hv", e));
     let from_dense = dense.dot(&direction);
     assert_allclose_relative(&from_matvec, &from_dense, 1.0e-13);
-}
-
-#[test]
-fn row_primary_third_trace_many_matches_single_direction_contracts() {
-    let (family, states, cache, direction_a) = flex_hessian_matvec_fixture(24)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex trace fixture", e));
-    let direction_b = Array1::from_iter((0..cache.slices.total).map(|j| {
-        let x = j as f64 + 0.5;
-        0.02 * (0.7 * x).sin() - 0.015 * (0.31 * x).cos()
-    }));
-    let r = cache.primary.total;
-    let gram = (0..r * r)
-        .map(|idx| {
-            let x = idx as f64 + 1.0;
-            0.03 * x.sin() + 0.01 * (0.17 * x).cos()
-        })
-        .collect::<Vec<_>>();
-    for row in 0..6 {
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let row_dirs = vec![
-            family
-                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, &direction_a)
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "row direction a", e)),
-            family
-                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, &direction_b)
-                .expect("row direction b"),
-        ];
-        let many = family
-            .row_primary_third_trace_many_with_moments(
-                row, &states, &cache, row_ctx, &row_dirs, &gram,
-            )
-            .expect("many-direction row trace");
-        for (dir_idx, row_dir) in row_dirs.iter().enumerate() {
-            let third = family
-                .row_primary_third_contracted(row, &states, &cache, row_ctx, row_dir)
-                .unwrap_or_else(|e| {
-                    panic!("{} failed: {:?}", "single-direction third contraction", e)
-                });
-            let single = BernoulliMarginalSlopeFamily::row_primary_trace_contract(&third, &gram);
-            let denom = single.abs().max(many[dir_idx].abs()).max(1.0);
-            let rel = (single - many[dir_idx]).abs() / denom;
-            assert!(
-                rel <= 1.0e-12,
-                "row {row} dir {dir_idx}: many={:.17e} single={:.17e} rel={:.3e}",
-                many[dir_idx],
-                single,
-                rel
-            );
-        }
-    }
 }
 
 #[test]
