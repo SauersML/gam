@@ -282,7 +282,7 @@ impl CalibrationRng {
 // registry rows and the exhaustive payload field-walk live in the calibration
 // test suite (`tests/quality/calibration/`), which is the only layer that can
 // name the upper-crate payload structs (`PredictUncertaintyResult`, the ALO /
-// conformal / model-comparison / ρ-posterior results).
+// conformal / model-comparison results).
 // ---------------------------------------------------------------------------
 
 /// The statistical kind of an uncertainty surface. Selects the audit mode and
@@ -305,7 +305,7 @@ pub enum SurfaceKind {
     /// Frequentist test p-value; audited as a type-I size curve under a
     /// simulated null (#1872 post-selection LR, #1873 Bartlett/Lawley).
     TestPValue,
-    /// Posterior-sample surface, audited through the band derived from it.
+    /// Posterior draws, audited by the rank of the true value among them.
     PosteriorSample,
 }
 
@@ -318,6 +318,9 @@ pub enum AuditMode {
     /// Type-I size curve at `α ∈ {0.01, 0.05, 0.10}` under a simulated null; an
     /// empirical size away from `α` beyond MC error (either side) gates.
     TestSizeCurve,
+    /// The true value's rank among its posterior draws, uniform when parameters come from
+    /// the prior and responses from the model.
+    RankUniformity,
 }
 
 /// One registered uncertainty surface: a row of the #1891 completeness contract.
@@ -572,11 +575,11 @@ mod tests {
                 audited_by: "sbc_gaussian_smooth_band_coverage",
             },
             CalibrationTarget {
-                name: "rho_posterior_adequacy",
+                name: "posterior_draws",
                 kind: SurfaceKind::PosteriorSample,
                 mode: AuditMode::CoverageSweep,
                 guards: &[1810],
-                audited_by: "rho_posterior_band_coverage",
+                audited_by: "posterior_draws_band_coverage",
             },
         ]
     }

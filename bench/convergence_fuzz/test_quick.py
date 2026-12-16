@@ -142,7 +142,7 @@ def test_log_link_posterior_mean_overflow_is_exact() -> None:
     assert _overflows_exactly(model, probe, pred)
     ok = {k: v[~bad] for k, v in probe.items()}
     design = model.design_matrix(ok)
-    eta = design.offset + design.matrix @ design.coefficients
+    eta = design.offset + design.matrix @ design.posterior_center
     var = np.einsum(
         "ij,jk,ik->i",
         design.eta_gradient,

@@ -1337,7 +1337,7 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
 
     let err = err.to_string();
     assert!(
-        err.contains("NUTS n_samples"),
+        err.contains("n_samples must be"),
         "bounded sample dispatch should reach sampler validation, got {err}"
     );
     assert!(
@@ -7403,22 +7403,20 @@ fn structural_survival_fit_is_time_unit_invariant() {
         let eta_offset_entry = Array1::zeros(age_entry.len());
         let eta_offset_exit = Array1::zeros(age_entry.len());
         let derivative_offset_exit = Array1::zeros(age_entry.len());
-        let tb_entry_d = time_build.x_entry_time.to_dense();
-        let tb_exit_d = time_build.x_exit_time.to_dense();
-        let tb_deriv_d = time_build.x_derivative_time.to_dense();
-        let mut model = gam::families::survival::royston_parmar::working_model_from_flattened(
+        let mut model = gam::families::survival::royston_parmar::working_model_from_time_covariateshared(
             penalties,
             gam::families::survival::SurvivalMonotonicityPenalty { tolerance: 0.0 },
             gam::families::survival::SurvivalSpec::Net,
-            gam::families::survival::royston_parmar::RoystonParmarInputs {
+            gam::families::survival::royston_parmar::RoystonParmarSharedTimeCovariateInputs {
                 age_entry: age_entry.view(),
                 age_exit: age_exit.view(),
                 event_target: event_target.view(),
                 event_competing: event_competing.view(),
                 weights: weights.view(),
-                x_entry: tb_entry_d.view(),
-                x_exit: tb_exit_d.view(),
-                x_derivative: tb_deriv_d.view(),
+                time_entry: time_build.x_entry_time.to_dense(),
+                time_exit: time_build.x_exit_time.to_dense(),
+                time_derivative: time_build.x_derivative_time.to_dense(),
+                covariates: Arc::new(Array2::zeros((age_entry.len(), 0))),
                 monotonicity_constraint_rows: None,
                 monotonicity_constraint_offsets: None,
                 eta_offset_entry: Some(eta_offset_entry.view()),

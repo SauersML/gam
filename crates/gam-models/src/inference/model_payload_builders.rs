@@ -2405,7 +2405,7 @@ fn payload_for_survival_transformation(
     let cause_count = rp_result.fit.blocks.len().max(1);
     let is_joint_cause_specific = cause_count > 1;
 
-    let payload = assemble_survival_transformation_payload(
+    let mut payload = assemble_survival_transformation_payload(
         SurvivalTransformationInputs {
             formula,
             data_schema: dataset.schema.clone(),
@@ -2431,6 +2431,7 @@ fn payload_for_survival_transformation(
             noise_offset_column: None,
         },
     )?;
+    payload.weight_column = fit_config.weight_column.clone();
     Ok(payload)
 }
 
