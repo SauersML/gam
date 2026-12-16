@@ -2497,8 +2497,13 @@ pub(crate) fn adjudicate_negative_curvature(
         objective_resolution,
         largest_step: NEGATIVE_CURVATURE_LADDER_LARGEST_STEP,
     };
-    let verdict = opt::adjudicate_negative_curvature(&query, |trial| obj.eval_cost(trial));
-    if let Err(err) = obj.eval_cost(rho) {
+    let mut moved = false;
+    let verdict = opt::adjudicate_negative_curvature(&query, |trial| {
+        moved = true;
+        obj.eval_cost(trial)
+    });
+    // A verdict reached without a trial left the objective where it was (#3036).
+    if moved && let Err(err) = obj.eval_cost(rho) {
         log::debug!(
             "[CERTIFICATE] {context}: failed to restore the objective to the checkpoint after \
              adjudicating its negative curvature: {err}"
@@ -4578,7 +4583,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         && let Some(hessian) = result.final_hessian.clone()
         && let Some(gradient) = result.final_gradient().cloned()
     {
-        probes_ran = true;
         let saddle_rho = result.rho.clone();
         let baseline_cost = result.final_value;
         // `curvature_not_refused()` is `false` exactly when the REDUCED
@@ -4588,7 +4592,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // fixed on the SAME face the reduction was taken on — the certificate's
         // λ-block report would leave a railed ψ free to be stepped out of its
         // box.
-        match adjudicate_negative_curvature(
+        let adjudication = adjudicate_negative_curvature(
             obj,
             &saddle_rho,
             &gradient,
@@ -4599,7 +4603,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             asymptote_objective_tol,
             &bounds,
             context,
-        ) {
+        );
+        // An unresolvable claim is decided without a trial (#3036).
+        probes_ran |= !matches!(adjudication, SaddleAdjudication::Unresolvable { .. });
+        match adjudication {
             SaddleAdjudication::Descended(point) => {
                 // A descent the criterion resolves falsifies the floor's premise
                 // that this direction is indistinguishable from zero, so the
