@@ -259,7 +259,7 @@ pub struct MeasureJetBasisSpec {
     pub order_s: f64,
     /// Density-normalization exponent α (outer weight `q^{1−2α}`).
     pub alpha: f64,
-    /// Number of scale nodes; `0` sentinel = auto dyadic band.
+    /// Number of scale nodes; `0` sentinel = auto dyadic band, `1` = the widest scale alone.
     pub num_scales: usize,
     /// Representer (Gaussian RBF) range ℓ; `0.0` sentinel = auto
     /// (median nearest-center spacing × `MEASURE_JET_AUTO_LENGTH_SCALE_FACTOR`).
@@ -931,7 +931,8 @@ pub(crate) fn bounding_box_diagonal(points: ArrayView2<'_, f64>) -> f64 {
 /// screen stop tighter than the model becomes the model's wall.
 #[derive(Clone, Debug)]
 pub struct MeasureJetRangeBracket {
-    /// The realized scale band, ascending: where the screen's searches start.
+    /// The automatic scale band of the centers, ascending: where the screen's searches
+    /// start, however many scales the penalty has. The first is the median spacing.
     pub nodes: Vec<f64>,
 }
 
@@ -979,7 +980,7 @@ pub fn measure_jet_range_bracket(
         });
     }
     let (nodes, _masses) = occupied_quadrature_nodes(data, seed_centers.view())?;
-    let band = measure_jet_band(nodes.view(), spec.num_scales)?;
+    let band = measure_jet_band(nodes.view(), 0)?;
     Ok(MeasureJetRangeBracket {
         nodes: band.eps,
     })
@@ -1034,8 +1035,8 @@ pub fn measure_jet_ln_range_window(
     spec: &MeasureJetBasisSpec,
 ) -> Result<(f64, f64), BasisError> {
     let spacing = match (&spec.center_strategy, &spec.frozen_quadrature) {
-        (CenterStrategy::UserProvided(_), Some(frozen)) if !frozen.eps_band.is_empty() => {
-            frozen.eps_band[0]
+        (CenterStrategy::UserProvided(nodes), Some(_)) => {
+            median_nearest_center_spacing(&pairwise_sq_dists(nodes.view(), nodes.view()))?
         }
         _ => measure_jet_range_bracket(data, spec)?.nodes[0],
     };
@@ -1126,8 +1127,10 @@ pub(crate) fn measure_jet_alpha_window(
 /// ceiling at half the bounding-box diagonal (a deterministic diameter-scale
 /// cap; local fits remain center-weighted and distinct there).
 /// `num_scales == 0` requests the auto count `clamp(⌈log2(ε_max/ε_min)⌉ + 1,
-/// 3, 8)`; a degenerate band (ceiling ≤ floor) collapses to the single floor
-/// scale with `log_step = ln 2`.
+/// 3, 8)`. The widest scale is always there: groups of centers further apart than
+/// the other scales reach are tied to each other by nothing else, and a straight
+/// line on each of them would cost nothing. So a single scale is the widest one, with
+/// `log_step = ln 2`, and so is the only scale of a degenerate band (ceiling ≤ floor).
 pub fn measure_jet_band(
     centers: ArrayView2<'_, f64>,
     num_scales: usize,
@@ -1137,21 +1140,15 @@ pub fn measure_jet_band(
     let eps_min = median_nearest_center_spacing(&dist2)?;
     // Half the bounding-box diagonal: a cheap, deterministic diameter proxy.
     let eps_max = 0.5 * bounding_box_diagonal(centers);
-    if !(eps_max.is_finite() && eps_max > eps_min) {
+    if num_scales == 1 || !(eps_max.is_finite() && eps_max > eps_min) {
         return Ok(MeasureJetBand {
-            eps: vec![eps_min],
+            eps: vec![eps_min.max(eps_max)],
             log_step: std::f64::consts::LN_2,
         });
     }
     let auto = ((eps_max / eps_min).log2().ceil() as usize + 1)
         .clamp(MEASURE_JET_MIN_AUTO_SCALES, MEASURE_JET_MAX_AUTO_SCALES);
     let count = if num_scales == 0 { auto } else { num_scales };
-    if count == 1 {
-        return Ok(MeasureJetBand {
-            eps: vec![eps_min],
-            log_step: std::f64::consts::LN_2,
-        });
-    }
     let ratio = (eps_max / eps_min).powf(1.0 / (count as f64 - 1.0));
     let mut eps = Vec::with_capacity(count);
     let mut e = eps_min;
@@ -3166,6 +3163,45 @@ mod tests {
             .fold(Array2::<f64>::zeros(ridge.matrix.dim()), |sum, penalty| sum + &penalty.matrix);
         let (values, _) = together.eigh(Side::Lower).expect("symmetric penalty");
         assert!(values.iter().all(|value| *value > 1e-10), "{values:?}");
+    }
+
+    /// One scale alone has to tie the groups as well, and the search window of the range does
+    /// not depend on how many scales there are, neither before nor after the smooth is frozen.
+    #[test]
+    fn a_single_scale_ties_two_groups_of_centers() {
+        let data = Array2::<f64>::from_shape_fn((120, 1), |(i, _)| {
+            (i % 60) as f64 / 59.0 + if i < 60 { 0.0 } else { 9.0 }
+        });
+        let windows = [0, 1].map(|num_scales| {
+            let mut spec = MeasureJetBasisSpec {
+                center_strategy: CenterStrategy::FarthestPoint { num_centers: 20 },
+                num_scales,
+                ..MeasureJetBasisSpec::default()
+            };
+            let built = build_measure_jet_basis(data.view(), &spec).expect("two groups");
+            let energy = &built.active_penalties[0];
+            assert_eq!(energy.nullity, 2, "{num_scales} scales: one line over both groups");
+            let (values, _) = energy.matrix.eigh(Side::Lower).expect("symmetric penalty");
+            assert!(values[2] > 1e-9 * values[values.len() - 1], "{num_scales}: {values:?}");
+            let fresh = measure_jet_ln_range_window(data.view(), &spec).expect("window");
+            let BasisMetadata::MeasureJet { centers, masses, eps_band, .. } = built.metadata else {
+                panic!("a measure-jet smooth");
+            };
+            spec.center_strategy = CenterStrategy::UserProvided(centers);
+            spec.frozen_quadrature = Some(MeasureJetFrozenQuadrature {
+                masses,
+                eps_band,
+                support_means: Vec::new(),
+                penalty_normalization_scales: Vec::new(),
+                raw_penalty_normalization_scales: Vec::new(),
+                fused_penalty_normalization_scale: None,
+                sigma_coord: None,
+            });
+            let frozen = measure_jet_ln_range_window(data.view(), &spec).expect("window");
+            assert_eq!(fresh, frozen);
+            fresh
+        });
+        assert_eq!(windows[0], windows[1]);
     }
 
     /// #2902: the α window is measured off the node cloud. It is centred on the
