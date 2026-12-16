@@ -66,7 +66,6 @@ warnings = "deny"
 # The exact `=` pin keeps the family in step: a `gam` release only builds against
 # the crates it was compiled with, whose interfaces to each other are unstable.
 gam-data = { path = "crates/gam-data", version = "=0.3.157" }
-gam-math = { path = "crates/gam-math", version = "=0.3.157" }
 gam-problem = { path = "crates/gam-problem", version = "=0.3.157" }
 gam-runtime = { path = "crates/gam-runtime", version = "=0.3.157" }
 gam-linalg = { path = "crates/gam-linalg", version = "=0.3.157" }
@@ -105,8 +104,6 @@ statrs = "0.19.0"
 libm = "0.2.16"
 general-mcmc.workspace = true
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-cudarc.workspace = true
 
 [[bench]]
 name = "closed_form_criterion"
