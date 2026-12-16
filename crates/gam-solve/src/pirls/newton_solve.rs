@@ -249,42 +249,6 @@ pub(super) fn solve_newton_direction_dense(
     Ok(())
 }
 
-/// The reduced data rows `[R | R⁻ᵀb]` of a Newton system from their normal equations: `RᵀR` is
-/// `gram = XᵀWX` and `b = XᵀW(η − z)` is the data half of the score. These `p` rows stand in the
-/// augmented root for all `n` of `W^{1/2}[X | η − z]`.
-///
-/// A Cholesky factor is as exact relative to `XᵀWX` as a QR of the rows. What has to stay out of
-/// the Gram is the stiff penalty, whose rounding would bury the data's curvature. The last column
-/// divides the rounding of `b` by the smallest singular value of `R`, so there is no such root
-/// where the condition of `XᵀWX`, scaled to unit diagonal, may exceed `1/√ε`.
-pub(super) fn data_root_from_normal_equations(
-    gram: &Array2<f64>,
-    score: &Array1<f64>,
-) -> Option<Array2<f64>> {
-    let p = score.len();
-    let scale = gram.diag().mapv(f64::sqrt);
-    if !scale.iter().all(|value| value.is_normal()) {
-        return None;
-    }
-    let correlation =
-        Array2::from_shape_fn((p, p), |(i, j)| gram[[i, j]] / scale[i] / scale[j]);
-    let lower = correlation.cholesky(Side::Lower).ok()?.lower_triangular();
-    let inverse = gam_linalg::triangular::forward_substitution_lower_matrix(
-        &lower,
-        &Array2::<f64>::eye(p),
-    );
-    // `‖C‖₂ ≤ ‖C‖_F` and `‖C⁻¹‖₂ ≤ ‖L⁻¹‖_F²`.
-    let square_sum = |matrix: &Array2<f64>| matrix.iter().map(|value| value * value).sum::<f64>();
-    let condition = square_sum(&correlation).sqrt() * square_sum(&inverse);
-    if !(condition <= f64::EPSILON.sqrt().recip()) {
-        return None;
-    }
-    let mut root = Array2::<f64>::zeros((p, p + 1));
-    root.slice_mut(ndarray::s![.., ..p]).assign(&(&lower.t() * &scale));
-    root.column_mut(p).assign(&inverse.dot(&(score / &scale)));
-    Some(root)
-}
-
 /// The augmented least-squares root `[A | q]` of a Newton system
 /// `min_d ‖A d + q‖`, reduced by Householder QR to the triangle `[R | Qᵀq]`.
 ///
@@ -295,6 +259,7 @@ pub(super) fn data_root_from_normal_equations(
 /// again. Every step is orthogonal, so any tree over the blocks solves the
 /// problem of one QR of the whole root, and the live storage is a block per
 /// worker instead of the root.
+#[derive(Clone)]
 pub(super) struct ReducedRoot {
     /// `min(rows, p) × (p + 1)`; the last column is `Qᵀq`.
     triangle: Array2<f64>,
@@ -318,8 +283,64 @@ impl ReducedRoot {
             .max(2 * p)
     }
 
+    /// The undamped root of a Newton system whose data are known by their normal equations,
+    /// `gram = XᵀWX` and `score = XᵀW(η − z)`, and whose penalty by its rows `[E | Eβ]`.
+    ///
+    /// The eigenvectors of the Gram, scaled to unit diagonal, give at most `p` rows that stand in
+    /// for all `n` of `W^{1/2}[X | η − z]`. They are as exact as the rounding of `XᵀWX` itself.
+    /// What has to stay out of the Gram is a stiff penalty, whose rounding would bury the data's
+    /// curvature. The error of the step is that rounding times the condition of the penalized
+    /// system on the data's scale, so there is no such root where this may exceed `1/√ε`.
+    pub(super) fn from_normal_equations(
+        gram: &Array2<f64>,
+        score: &Array1<f64>,
+        penalty_root: &Array2<f64>,
+        penalty_residual: &Array1<f64>,
+    ) -> Option<Self> {
+        let p = score.len();
+        // A coefficient without data has a zero row in the Gram, whatever its scale.
+        let scale = gram.diag().mapv(|energy| if energy > 0.0 { energy.sqrt() } else { 1.0 });
+        let correlation =
+            Array2::from_shape_fn((p, p), |(i, j)| gram[[i, j]] / scale[i] / scale[j]);
+        let (energies, directions) = correlation.eigh(Side::Lower).ok()?;
+        let largest = energies.iter().copied().fold(0.0, f64::max);
+        let band = f64::EPSILON * p as f64 * largest;
+        let resolved: Vec<usize> = (0..p).filter(|&k| energies[k] > band).collect();
+        let data_rows = resolved.len();
+
+        let mut rows = Array2::<f64>::zeros((data_rows + penalty_root.nrows(), p + 1).f());
+        let scaled_score = score / &scale;
+        for (row, &k) in resolved.iter().enumerate() {
+            let (root_energy, direction) = (energies[k].sqrt(), directions.column(k));
+            for j in 0..p {
+                rows[[row, j]] = root_energy * direction[j] * scale[j];
+            }
+            rows[[row, p]] = direction.dot(&scaled_score) / root_energy;
+        }
+        rows.slice_mut(ndarray::s![data_rows.., ..p]).assign(penalty_root);
+        rows.slice_mut(ndarray::s![data_rows.., p]).assign(penalty_residual);
+        let root = Self::from_block(rows).ok()?;
+        if root.triangle.nrows() < p {
+            return None;
+        }
+        // `‖(D⁻¹HD⁻¹)⁻¹‖₂ ≤ ‖R⁻ᵀD‖_F²` for `H = RᵀR` and the data's scale `D`.
+        let inverse = gam_linalg::triangular::forward_substitution_lower_matrix(
+            root.triangle.slice(ndarray::s![.., ..p]).t(),
+            &Array2::from_diag(&scale),
+        );
+        let condition = largest * inverse.iter().map(|value| value * value).sum::<f64>();
+        (condition <= f64::EPSILON.sqrt().recip()).then_some(root)
+    }
+
     /// Reduce one block of rows `[A | q]`.
     pub(super) fn from_block(block: Array2<f64>) -> Result<Self, EstimationError> {
+        let mut root = Self::from_rows(block)?;
+        root.triangle = Self::reduce(root.triangle);
+        Ok(root)
+    }
+
+    /// Rows `[A | q]` to stack below a reduced root.
+    pub(super) fn from_rows(block: Array2<f64>) -> Result<Self, EstimationError> {
         let rows = block.nrows();
         let (root, residual) = block.view().split_at(ndarray::Axis(1), block.ncols() - 1);
         let mut row_sums = Array1::<f64>::zeros(rows);
@@ -336,7 +357,7 @@ impl ReducedRoot {
         let row_sum_max = inf_norm(row_sums.iter().copied());
         let residual_inf = inf_norm(residual.iter().copied());
         Ok(Self {
-            triangle: Self::reduce(block),
+            triangle: block,
             rows,
             row_sum_max,
             column_sums,
@@ -626,45 +647,66 @@ mod square_root_solve_tests {
         assert!(stationary_decrement <= 1.0e-28);
     }
 
-    /// The data's normal equations give the step and the decrement of its rows beside a stiff
-    /// penalty, to the rounding of a QR whose heaviest rows are a million times its lightest.
-    /// Nearly collinear columns have no such root.
+    /// The normal equations of the data give the step and the decrement of its rows, beside a
+    /// stiff penalty and with an intercept that repeats the sum of the group columns, to the
+    /// rounding of a QR whose heaviest rows are a million times its lightest. Where no penalty
+    /// tells intercept and groups apart, they have no such root.
     #[test]
-    fn the_data_root_of_the_normal_equations_solves_the_system_of_the_rows() {
-        let (n, p) = (300, 5);
-        let mut data = Array2::from_shape_fn((n, p), |(i, j)| {
-            (0.37 * (i * (j + 1)) as f64 + j as f64).sin() + if j == 0 { 1.0 } else { 0.0 }
+    fn the_normal_equations_of_the_data_solve_the_system_of_its_rows() {
+        let (n, p) = (300, 8);
+        let data = Array2::from_shape_fn((n, p), |(i, j)| match j {
+            0 => 1.0,
+            1..=3 => (0.37 * (i * j) as f64 + j as f64).sin(),
+            _ => f64::from(u8::from(i % 4 == j - 4)),
         });
         let data_residual = Array1::from_shape_fn(n, |i| (0.91 * i as f64).cos());
-        let penalty = array![
-            [1.0e6, 1.0e6, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0e6, -2.0e6, 1.0e6]
-        ];
-        let penalty_residual = array![3.0, -5.0];
-        let solve = |rows: &Array2<f64>, residual: &Array1<f64>| {
-            let root = ndarray::concatenate![ndarray::Axis(0), *rows, penalty];
-            let residual = ndarray::concatenate![ndarray::Axis(0), *residual, penalty_residual];
+        let penalty = Array2::from_shape_fn((5, p), |(i, j)| match (i, j) {
+            (0, 1 | 3) => 1.0e6,
+            (0, 2) => -2.0e6,
+            (1.., 4..) if i + 3 == j => 0.3,
+            _ => 0.0,
+        });
+        let penalty_residual = array![3.0, 0.2, -0.1, 0.4, 0.0];
+        let gram = data.t().dot(&data);
+        let score = data.t().dot(&data_residual);
+        let reduced =
+            ReducedRoot::from_normal_equations(&gram, &score, &penalty, &penalty_residual)
+                .expect("the ridge tells intercept and groups apart");
+
+        for damping in [0.0, 0.5] {
+            let damping_rows = Array2::<f64>::eye(p) * damping;
+            let root = ndarray::concatenate![ndarray::Axis(0), data, penalty, damping_rows];
+            let residual = ndarray::concatenate![
+                ndarray::Axis(0),
+                data_residual,
+                penalty_residual,
+                Array1::<f64>::zeros(p)
+            ];
+            let mut expected = Array1::<f64>::zeros(p);
+            let expected_decrement =
+                solve_newton_direction_from_root(&root, &residual, &mut expected)
+                    .expect("square-root solve");
+
+            let mut below = Array2::<f64>::zeros((p, p + 1));
+            below.slice_mut(ndarray::s![.., ..p]).assign(&damping_rows);
+            let below = ReducedRoot::from_rows(below).expect("finite damping");
             let mut direction = Array1::<f64>::zeros(p);
-            let decrement = solve_newton_direction_from_root(&root, &residual, &mut direction)
-                .expect("square-root solve");
-            (direction, decrement)
-        };
-        let (expected, expected_decrement) = solve(&data, &data_residual);
-
-        let reduced = data_root_from_normal_equations(&data.t().dot(&data), &data.t().dot(&data_residual))
-            .expect("a well-conditioned design has a data root");
-        let (direction, decrement) =
-            solve(&reduced.slice(ndarray::s![.., ..p]).to_owned(), &reduced.column(p).to_owned());
-        let largest = inf_norm(expected.iter().copied());
-        for (&actual, &target) in direction.iter().zip(expected.iter()) {
-            assert!((actual - target).abs() < 1.0e-8 * largest, "{actual} against {target}");
+            let decrement = reduced
+                .clone()
+                .stack(below)
+                .solve(None, &mut direction)
+                .expect("solve from the normal equations");
+            let largest = inf_norm(expected.iter().copied());
+            for (&actual, &target) in direction.iter().zip(expected.iter()) {
+                assert!((actual - target).abs() < 1.0e-8 * largest, "{actual} against {target}");
+            }
+            assert!((decrement - expected_decrement).abs() < 1.0e-8 * expected_decrement);
         }
-        assert!((decrement - expected_decrement).abs() < 1.0e-8 * expected_decrement);
 
-        let near_copy = data.column(1).mapv(|value| value * (1.0 + 1.0e-9)) + &(&data.column(2) * 1.0e-6);
-        data.column_mut(3).assign(&near_copy);
+        let stiff = penalty.slice(ndarray::s![..1, ..]).to_owned();
+        let stiff_residual = penalty_residual.slice(ndarray::s![..1]).to_owned();
         assert!(
-            data_root_from_normal_equations(&data.t().dot(&data), &data.t().dot(&data_residual)).is_none()
+            ReducedRoot::from_normal_equations(&gram, &score, &stiff, &stiff_residual).is_none()
         );
     }
 

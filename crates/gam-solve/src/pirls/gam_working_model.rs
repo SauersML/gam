@@ -11,7 +11,7 @@ use super::*;
 use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
-use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
+use gam_linalg::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
 use rayon::iter::IntoParallelIterator;
 
 /// Rows of an elementwise product that one task takes. A core multiplies this
@@ -136,10 +136,10 @@ pub(crate) struct GamWorkingModel<'a> {
     /// Whether the penalty has to stay in root form in a solve
     /// ([`PirlsPenalty::requires_root_solve`]).
     stiff_penalty: bool,
-    /// The reduced data rows of the last assembled state and the bits of its coefficients, where a
-    /// stiff penalty makes the solve need them ([`data_root_from_normal_equations`]). A trial step
-    /// that is rejected leaves them in place, unlike the row arrays.
-    data_root: Option<(Vec<u64>, Array2<f64>)>,
+    /// The undamped root of the last assembled state and the bits of its coefficients, where a
+    /// stiff penalty makes the solve need it ([`ReducedRoot::from_normal_equations`]). A trial step
+    /// that is rejected leaves it in place, unlike the row arrays.
+    state_root: Option<(Vec<u64>, ReducedRoot)>,
     /// Exact coefficient bits for the state represented by the mutable working
     /// arrays (`lastz`, `lasthessian_weights`, and their derivative siblings).
     ///
@@ -171,16 +171,16 @@ pub(crate) struct GamModelFinalState {
 }
 
 impl<'a> GamWorkingModel<'a> {
-    /// The reduced data rows of `state`, which was assembled at `beta`.
-    fn data_root_at(&self, beta: &Coefficients, state: &WorkingState) -> Option<&Array2<f64>> {
-        let (bits, root) = self.data_root.as_ref()?;
+    /// The undamped root of `state`, which was assembled at `beta`.
+    fn state_root_at(&self, beta: &Coefficients, state: &WorkingState) -> Option<&ReducedRoot> {
+        let (bits, root) = self.state_root.as_ref()?;
         (state.hessian_curvature == HessianCurvatureKind::Fisher
             && bits.iter().copied().eq(beta.as_ref().iter().map(|value| value.to_bits())))
         .then_some(root)
     }
 
     /// Whether the Newton system of `state` is solved from its square root, with the operands of
-    /// that solve in place: the state's reduced data rows, or else the row arrays, which a rejected
+    /// that solve in place: the state's own root, or else the row arrays, which a rejected
     /// trial step leaves at its own point.
     fn prepare_root_solve(
         &mut self,
@@ -188,7 +188,7 @@ impl<'a> GamWorkingModel<'a> {
         state: &WorkingState,
         operation: &'static str,
     ) -> Result<bool, EstimationError> {
-        if self.data_root_at(beta, state).is_some() {
+        if self.state_root_at(beta, state).is_some() {
             return Ok(true);
         }
         if !(self.firth_bias_reduction || self.stiff_penalty) {
@@ -325,7 +325,7 @@ impl<'a> GamWorkingModel<'a> {
             firth_design_factor: None,
             last_firth_hessian: None,
             stiff_penalty,
-            data_root: None,
+            state_root: None,
             working_array_beta_bits: Vec::new(),
         }
     }
@@ -405,8 +405,8 @@ impl<'a> GamWorkingModel<'a> {
     }
 
     /// Solve the damped Fisher/penalty Newton system through its augmented square
-    /// root `[W^{1/2} X; E; sqrt(λ D²)]`, one [`ReducedRoot`] block at a time, with
-    /// the reduced data rows of the state in place of `W^{1/2} X` where it has them.
+    /// root `[W^{1/2} X; E; sqrt(λ D²)]`: the root the state carries, or one
+    /// [`ReducedRoot`] block of rows at a time.
     /// Every coordinate design takes the same route, so the live storage follows
     /// the block height and `p`, never `n`.
     fn solve_fisher_direction_from_root(
@@ -418,20 +418,7 @@ impl<'a> GamWorkingModel<'a> {
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        let data_root = self.data_root_at(beta, state);
-        let n = data_root.map_or(self.lasthessian_weights.len(), Array2::nrows);
         let p = state.gradient.len();
-        if data_root.is_none()
-            && let Some(i) = self
-                .lasthessian_weights
-                .iter()
-                .position(|weight| !(weight.is_finite() && *weight >= 0.0))
-        {
-            crate::bail_invalid_estim!(
-                "Fisher square-root solve requires finite nonnegative weight, got {} at row {i}",
-                self.lasthessian_weights[i]
-            );
-        }
         // Without damping the diagonal rows are zero and contribute nothing.
         let damping = lm_d2.mapv(|scale| loop_lambda * scale);
         if let Some(j) = damping
@@ -441,6 +428,30 @@ impl<'a> GamWorkingModel<'a> {
             crate::bail_invalid_estim!(
                 "PIRLS square-root LM diagonal must be finite and nonnegative, got {} at coefficient {j}",
                 damping[j]
+            );
+        }
+        if let Some(root) = self.state_root_at(beta, state) {
+            let root = root.clone();
+            if damping.iter().all(|&energy| energy == 0.0) {
+                return root.solve(firth_hessian, direction_out);
+            }
+            let mut below = Array2::<f64>::zeros((p, p + 1).f());
+            for (j, energy) in damping.iter().enumerate() {
+                below[[j, j]] = energy.sqrt();
+            }
+            return root
+                .stack(ReducedRoot::from_rows(below)?)
+                .solve(firth_hessian, direction_out);
+        }
+        let n = self.lasthessian_weights.len();
+        if let Some(i) = self
+            .lasthessian_weights
+            .iter()
+            .position(|weight| !(weight.is_finite() && *weight >= 0.0))
+        {
+            crate::bail_invalid_estim!(
+                "Fisher square-root solve requires finite nonnegative weight, got {} at row {i}",
+                self.lasthessian_weights[i]
             );
         }
         let penalty_residual = self.penalty.root_residual(beta.as_ref());
@@ -467,11 +478,7 @@ impl<'a> GamWorkingModel<'a> {
             let end = (range.end * block_rows).min(total_rows);
             let mut block = Array2::<f64>::zeros((end - start, p + 1).f());
             let data = start.min(n)..end.min(n);
-            if let Some(root) = data_root {
-                block
-                    .slice_mut(ndarray::s![..data.len(), ..])
-                    .assign(&root.slice(ndarray::s![data, ..]));
-            } else if !data.is_empty() {
+            if !data.is_empty() {
                 let mut rows = block.slice_mut(ndarray::s![..data.len(), ..]);
                 self.write_working_design_rows(
                     data.clone(),
@@ -685,8 +692,41 @@ impl<'a> GamWorkingModel<'a> {
         }
     }
 
-    /// `XᵀWX + S_λ` in the working coordinates, and `XᵀWX` by itself where the solve may
-    /// need it apart from a stiff penalty.
+    /// Whether the state being assembled gets its own root. An eigendecomposition costs about
+    /// `9p³` against the `2np²` of reducing the rows, so it takes a few rows per coefficient. The
+    /// Firth score is left to the rows: it cancels the data's.
+    fn keeps_state_root(&self) -> bool {
+        self.stiff_penalty
+            && !self.firth_bias_reduction
+            && self.lasthessian_curvature == HessianCurvatureKind::Fisher
+            && self.offset.len() > 5 * self.penalty.dim()
+    }
+
+    /// The undamped root of the state at `beta` from its data Gram and data score, if they carry
+    /// enough digits and there is memory for it.
+    fn state_root(
+        &self,
+        beta: &Coefficients,
+        gram: &Array2<f64>,
+        score: &Array1<f64>,
+    ) -> Option<ReducedRoot> {
+        let p = self.penalty.dim();
+        let reserved = gam_runtime::resource::MemoryGovernor::global()
+            .try_reserve_dense_f64_copies(2 * p, p + 1, 3, "PIRLS square root of a state")
+            .ok()?;
+        let penalty_residual = self.penalty.root_residual(beta.as_ref());
+        let root = ReducedRoot::from_normal_equations(
+            gram,
+            score,
+            self.penalty.root(),
+            &penalty_residual,
+        );
+        drop(reserved);
+        root
+    }
+
+    /// `XᵀWX + S_λ` in the working coordinates, and `XᵀWX` by itself for a state that
+    /// gets its own root.
     fn penalized_hessian(
         &mut self,
         weights: &Array1<f64>,
@@ -714,10 +754,7 @@ impl<'a> GamWorkingModel<'a> {
             }
             WorkingCoordinateDesign::OriginalSparseNative => xtwx,
         };
-        let data_gram = (self.stiff_penalty
-            && !self.firth_bias_reduction
-            && self.lasthessian_curvature == HessianCurvatureKind::Fisher)
-            .then(|| h.clone());
+        let data_gram = self.keeps_state_root().then(|| h.clone());
         self.penalty.add_to_hessian(&mut h);
         Ok((h, data_gram))
     }
@@ -1098,12 +1135,12 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             .for_each(|(wr, &eta, &zi, &wi)| {
                 *wr = (eta - zi) * wi;
             });
-        let mut gradient = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
+        let gradient = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
         let xt_w_z = &xt_w_eta - &gradient;
         let s_beta = self.penalty.apply(beta.as_ref());
         let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
-        let data_score = self.stiff_penalty.then(|| gradient.clone());
-        gradient += &s_beta;
+        let data_score = gradient;
+        let gradient = &data_score + &s_beta;
         let hessian_curvature = self.update_hessian_curvature_arrays(requested_curvature)?;
         self.lasthessian_curvature = hessian_curvature;
 
@@ -1123,13 +1160,20 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // dense `p²`, and Firth has already paid it — its design factor is a
         // dense `n×p` and its Hessian a dense `p×p`, rebuilt every iteration —
         // so this costs nothing sparsity was still buying.
-        let mut data_root = None;
+        let mut state_root = None;
         let (penalized_hessian, sparsehessian) = if let (Some(s_lambda), Some(x), false) = (
             &self.sparse_penalty,
             self.x_original.as_sparse(),
             self.firth_bias_reduction,
         ) {
-            let h_sparse = sparse_penalized_hessian(x, &solver_weights, s_lambda, None)?;
+            let xtwx = x
+                .xt_diag_x_upper(&solver_weights)
+                .map_err(EstimationError::InvalidInput)?;
+            let h_sparse = add_symmetric_upper(&xtwx, s_lambda);
+            if self.keeps_state_root() {
+                let gram = gam_linalg::matrix::SymmetricMatrix::Sparse(xtwx).to_dense();
+                state_root = self.state_root(beta, &gram, &data_score);
+            }
             let h_sparse = match hessian_curvature {
                 // `XᵀWX + S_λ` with `W ≥ 0` is SPD by construction, so a
                 // failed factorization is a defect of the assembly and is
@@ -1156,9 +1200,9 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             (Array2::zeros((0, 0)), Some(h_sparse))
         } else {
             let (penalized_hessian, data_gram) = self.penalized_hessian(&solver_weights)?;
-            data_root = data_gram
-                .zip(data_score)
-                .and_then(|(gram, score)| data_root_from_normal_equations(&gram, &score));
+            if let Some(gram) = data_gram {
+                state_root = self.state_root(beta, &gram, &data_score);
+            }
             // Asymmetry within the assembly's rounding is arithmetic: `n` row
             // products and `p²` penalty and conjugation products at the matrix's
             // own scale, the objective band's accounting. An absolute `1e-8`
@@ -1204,7 +1248,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
 
         self.working_array_beta_bits
             .extend(beta.as_ref().iter().map(|value| value.to_bits()));
-        self.data_root = data_root.map(|root| (self.working_array_beta_bits.clone(), root));
+        self.state_root = state_root.map(|root| (self.working_array_beta_bits.clone(), root));
 
         Ok(WorkingState {
             eta: LinearPredictor::new(std::mem::replace(
