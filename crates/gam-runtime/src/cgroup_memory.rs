@@ -68,11 +68,10 @@ fn memory_of(membership: &str, mounts: &str) -> Option<CgroupMemory> {
     // Inside a container the mount can show only the tree below the container's own group, and
     // the path can lie outside it.
     let (below, mount) = places
-        .map(|(root, mount)| (path.strip_prefix(root.trim_end_matches('/')), mount))
+        .map(|(root, mount)| (Path::new(path).strip_prefix(root).ok(), mount))
         .reduce(|first, next| if first.0.is_some() || next.0.is_none() { first } else { next })?;
-    let below = below.unwrap_or("");
     mount
-        .join(below.trim_start_matches('/'))
+        .join(below.unwrap_or(Path::new("")))
         .ancestors()
         .take_while(|group| group.starts_with(mount))
         .filter_map(|group| limit_of(group, &files))
@@ -167,8 +166,11 @@ mod tests {
         assert_eq!(memory_of("5:memory:/docker/ab\n", &mounts), limits(4096, 4096));
         let foreign = temp.path().join("foreign");
         write_group(&foreign, &V1, "10", 0, 0);
-        let both = format!("7 8 0:30 /other {} rw - cgroup cgroup rw,memory\n{mounts}", foreign.display());
-        assert_eq!(memory_of("5:memory:/docker/ab\n", &both), limits(4096, 4096));
+        // The name of group `/docker/a` begins the name of `/docker/ab` without holding it.
+        for root in ["/other", "/docker/a"] {
+            let both = format!("7 8 0:30 {root} {} rw - cgroup cgroup rw,memory\n{mounts}", foreign.display());
+            assert_eq!(memory_of("5:memory:/docker/ab\n", &both), limits(4096, 4096), "{root}");
+        }
         // No memory controller in sight: the host's memory is the only bound.
         assert_eq!(memory_of("8:pids:/docker/ab\n0::/docker/ab\n", &mounts), None);
     }
