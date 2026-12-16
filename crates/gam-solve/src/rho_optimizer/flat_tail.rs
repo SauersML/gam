@@ -14,6 +14,8 @@
 //! coordinate that shows no minimum, all together, until each shows its slope. A refused
 //! point is asked the same question about its railed coordinates (#2392).
 
+use super::bridges::evaluate_with_certificate_evidence;
+use super::decrement_bands::outer_value_band;
 use super::run::{
     OuterConfig, outer_dominance_band, outer_model_domain_bounds_template,
     outer_value_agreement_bound,
@@ -29,7 +31,7 @@ pub(super) enum FlatTail {
     /// The criterion does not fall along the coordinates that walked.
     Minimum,
     /// The lowest state on either way; its value is lower than the point's own by more than
-    /// the dominance band.
+    /// the dominance band and the errors both values were computed with.
     Falls { rho: Array1<f64>, value: f64 },
 }
 
@@ -55,6 +57,10 @@ pub(super) enum FlatTail {
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
 /// moved, each then walks alone, so one that leads to a refusal does not hide the others;
 /// a coordinate refused alone ends that way.
+///
+/// Towards either end the penalized Hessian can lose its condition, and the criterion is then
+/// computed with an error far above the band `b`. A trial is lower only by what exceeds `b`
+/// and the evaluation errors of both values ([`outer_value_band`]).
 pub(super) fn walk_tails(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -70,7 +76,9 @@ pub(super) fn walk_tails(
     let level = outer_dominance_band(config, value, value);
     let rounding = outer_value_agreement_bound(value, value);
     let mut walked = false;
-    let mut lowest: Option<(Array1<f64>, f64)> = None;
+    let own_error = result.criterion_certificate.as_ref().and_then(|own| own.value_band);
+    let own_error = own_error.unwrap_or_else(|| outer_value_band(config, value, None));
+    let mut lowest: Option<(Array1<f64>, f64, f64)> = None;
     for downhill in [-1.0, 1.0] {
         let walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
             .filter(|k| among.is_none_or(|among| among.contains(k)))
@@ -95,7 +103,10 @@ pub(super) fn walk_tails(
                 for &(k, way) in &walking {
                     trial[k] = (rho[k] + way * reach).clamp(lower[k], upper[k]);
                 }
-                let eval = match obj.eval_with_order(&trial, OuterEvalOrder::ValueAndGradient) {
+                let (eval, evidence) = evaluate_with_certificate_evidence(true, || {
+                    obj.eval_with_order(&trial, OuterEvalOrder::ValueAndGradient)
+                });
+                let eval = match eval {
                     Ok(eval) if eval.cost.is_finite() => eval,
                     Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
                     _ => {
@@ -119,15 +130,18 @@ pub(super) fn walk_tails(
                 walking.retain(|&(k, way)| {
                     trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
                 });
-                let floor = lowest.as_ref().map_or(value, |(_, lowest)| *lowest);
-                if floor - eval.cost > outer_dominance_band(config, floor, eval.cost) {
-                    lowest = Some((trial, eval.cost));
+                let error = outer_value_band(config, eval.cost, Some(&evidence));
+                let (floor, floor_error) =
+                    lowest.as_ref().map_or((value, own_error), |&(_, value, error)| (value, error));
+                let band = outer_dominance_band(config, floor, eval.cost) + floor_error + error;
+                if floor - eval.cost > band {
+                    lowest = Some((trial, eval.cost, error));
                 }
             }
         }
     }
     Ok(match lowest {
-        Some((rho, value)) => FlatTail::Falls { rho, value },
+        Some((rho, value, _)) => FlatTail::Falls { rho, value },
         None if walked => FlatTail::Minimum,
         None => FlatTail::Settled,
     })

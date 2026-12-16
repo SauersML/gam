@@ -3,6 +3,9 @@
 
 use super::{FlatTail, walk_tails};
 use crate::estimate::EstimationError;
+use crate::estimate::outer_eval_capture::{
+    InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
+};
 use crate::rho_optimizer::{
     CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval,
     OuterEvalOrder, OuterObjective, OuterProblem, OuterResult, plan,
@@ -85,12 +88,12 @@ fn search(
 }
 
 /// One look at the tails of `start`, on 100,000 rows: the lowest state of the walk and how far
-/// it lies below `start`.
+/// it lies below `start`, or `None` where the walk finds no lower one.
 fn one_look(
     contrasts: Vec<(f64, f64)>,
     start: Array1<f64>,
     refuses: fn(&Array1<f64>) -> bool,
-) -> (Array1<f64>, f64) {
+) -> Option<(Array1<f64>, f64)> {
     on_contrasts(contrasts, 100_000, start.clone(), refuses, |problem, obj| {
         let at_start = obj
             .eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
@@ -100,8 +103,8 @@ fn one_look(
         point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
         point.record_measurement_at_rho(at_start.cost, at_start.gradient);
         match walk_tails(obj, &problem.config(), "tails", &point, None) {
-            Ok(FlatTail::Falls { rho, value }) => (rho, at_start.cost - value),
-            Ok(_) => panic!("the criterion falls from this point"),
+            Ok(FlatTail::Falls { rho, value }) => Some((rho, at_start.cost - value)),
+            Ok(_) => None,
             Err(error) => panic!("no evaluation fails: {error}"),
         }
     })
@@ -180,7 +183,7 @@ fn a_level_tail_the_criterion_rises_from_stays_an_optimum() {
 #[test]
 fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
     let contrasts = vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)];
-    let (rho, fall) = one_look(contrasts, array![15.3, 28.0], |_| false);
+    let (rho, fall) = one_look(contrasts, array![15.3, 28.0], |_| false).expect("a fall");
     let minimum = -(4.0e5_f64 - 100.0).ln();
     assert!(
         fall > 1900.0 && (rho[1] - minimum).abs() < 6.0,
@@ -193,6 +196,28 @@ fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
 #[test]
 fn a_refused_trial_does_not_hide_the_fall_along_another_coordinate() {
     let contrasts = vec![(5.0e-4, 1.0e-3), (4.0, 1.0e-3)];
-    let (rho, fall) = one_look(contrasts, array![28.0, 28.0], |rho| rho[0] != 28.0);
+    let look = one_look(contrasts, array![28.0, 28.0], |rho| rho[0] != 28.0);
+    let (rho, fall) = look.expect("a fall");
     assert!(fall > 1900.0 && rho[0] == 28.0, "lowest state rho={rho:?}, {fall} below the start");
+}
+
+/// Every value on the way states an error. The criterion falls by 2000: a fall when the values
+/// are known to 10 each, and nothing the walk may act on when they are known to 5000.
+#[test]
+fn a_fall_within_the_error_of_its_values_is_not_a_fall() {
+    fn known_to(energy: f64) {
+        let source = InnerResidualSource::InnerGradient;
+        record_certificate_inner_residual(InnerResidualCharge { energy, source });
+    }
+    let look = |errs| one_look(vec![(4.0, 1.0e-3)], array![28.0], errs);
+    let sharp = look(|_| {
+        known_to(10.0);
+        false
+    });
+    let blurred = look(|_| {
+        known_to(5.0e3);
+        false
+    });
+    assert!(sharp.is_some_and(|(_, fall)| fall > 1900.0), "a fall of 2000 was lost");
+    assert!(blurred.is_none(), "followed a fall inside the error: {blurred:?}");
 }
