@@ -477,6 +477,8 @@
   below the first one. They now sit at quantiles. On 20 samples of 256 rows each, the summed squared
   error of the fitted scores fell from 86.6 to 62.2 for a lognormal response and from 98.7 to 67.6
   for a heavy-tailed one. For normal, uniform and two-peaked responses it changed by less than 2 %.
+  Predictions tabulate the transformation in even steps between these knots, no longer over the whole
+  range.
 - **A transformation-normal fit no longer depends on the unit of the response.** The slope of the
   transformation had a floor of 1e-8 per unit of the response, the knots reached at least 1e-3 units
   past the data, and a response with a span below 1e-8 got knots on [-3, 3]. All three are now

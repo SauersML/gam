@@ -22,7 +22,7 @@ use super::{
     ISplineBoundary, ispline_modelling_interval,
     ispline_value_and_first_derivative, standard_normal_quantile,
 };
-use gam_terms::basis::{auto_knot_vector_1d_quantile, quantile_knot_support};
+use gam_terms::basis::{quantile_knot_support, quantile_knots};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
 
@@ -30,14 +30,19 @@ use serde::{Deserialize, Serialize};
 /// field rather than a monotone shape coordinate.
 pub const CTN_LOCATION_COLUMNS: usize = 1;
 
-/// Fraction of the response span by which the knots extend past the observed
-/// extremes, so that every training response is inside the spline and not on the
+/// Fraction of its end interval by which the knots extend past an observed
+/// extreme, so that every training response is inside the spline and not on the
 /// boundary its affine tails start from.
 const CTN_RESPONSE_SUPPORT_GUARD_FRACTION: f64 = 1.0e-3;
 
 /// How far the monotonicity floor rises over the width of the knots. It keeps a
 /// transformation increasing where its shape coordinates are zero up to rounding.
 const CTN_MONOTONICITY_FLOOR_RISE: f64 = 1.0e-8;
+
+/// Steps between neighbouring knots at which a transformation is tabulated. At the
+/// default degree it is a quartic there, and the cubic Hermite interpolant of this
+/// many steps stays within 7e-6 of the quartic's rise over the interval.
+const CELLS_PER_KNOT_INTERVAL: usize = 28;
 
 /// The transformation and its response derivative at one row.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,6 +156,25 @@ impl CtnResponseChart {
         [slope * (y - self.median), slope]
     }
 
+    /// The increasing responses a transformation is tabulated at, from one end of
+    /// the support to the other, in even steps between neighbouring knots. It is one
+    /// polynomial there, so the steps resolve a narrow interval as well as a wide one.
+    pub fn grid(&self) -> Result<Array1<f64>, String> {
+        let (left, right) = self.support()?;
+        let mut grid = vec![left];
+        for pair in self.knots.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            if left <= from && from < to && to <= right {
+                let step = |k: usize| from + (to - from) * (k as f64 / CELLS_PER_KNOT_INTERVAL as f64);
+                grid.extend((1..CELLS_PER_KNOT_INTERVAL).map(step));
+                grid.push(to);
+            }
+        }
+        // An interval of a few roundings has fewer numbers in it than steps.
+        grid.dedup();
+        Ok(Array1::from_vec(grid))
+    }
+
     /// The value basis `[1, I_k(y)]` and slope basis `[0, M_k(y)]` at arbitrary
     /// responses.
     ///
@@ -235,9 +259,9 @@ pub fn ctn_scores(h: &Array1<f64>) -> Result<Array1<f64>, String> {
 
 /// The clamped knot vector for a response column. The interior knots sit at
 /// quantiles of the distinct responses, so a skewed or heavy-tailed response
-/// has its knots where its rows are; the boundary knots sit at
-/// `[min − guard, max + guard]`. A response with fewer distinct values than
-/// requested knots gets one knot per value.
+/// has its knots where its rows are. The boundary knots lie a little outside
+/// the extremes. There are never more interior knots than distinct responses
+/// between the extremes.
 pub(crate) fn ctn_response_knots(
     response: ArrayView1<'_, f64>,
     response_degree: usize,
@@ -248,31 +272,28 @@ pub(crate) fn ctn_response_knots(
     })?;
     let mut sorted = response.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let (response_min, response_max) = match sorted[..] {
+    let (min, max) = match sorted[..] {
         [min, .., max] if max > min && (max - min).is_finite() => (min, max),
         _ => return Err("the response needs two distinct finite values".to_string()),
     };
-    let interior = interior.min(quantile_knot_support(&sorted).len());
-    // The value basis has degree `response_degree + 1`.
-    let degree = response_degree + 1;
-    let placed = auto_knot_vector_1d_quantile(response, interior, degree).map_err(|e| e.to_string())?;
-    if placed.degree != degree {
-        return Err(format!(
-            "a transformation of degree {degree} needs at least {} rows, got {}",
-            degree + 1,
-            response.len()
-        ));
+    let support = quantile_knot_support(&sorted);
+    // `0.3` and `0.1 + 0.2` are distinct, but an interval between them would be one
+    // rounding wide.
+    let rounding = (max - min) * f64::EPSILON.sqrt();
+    let mut placed: Vec<f64> = Vec::with_capacity(interior);
+    for knot in quantile_knots(&support, interior.min(support.len())) {
+        if knot - placed.last().unwrap_or(&min) > rounding && max - knot > rounding {
+            placed.push(knot);
+        }
     }
-    let mut knots = placed.knots;
-    let guard = (response_max - response_min) * CTN_RESPONSE_SUPPORT_GUARD_FRACTION;
-    let upper = knots.len() - (degree + 1);
-    knots
-        .slice_mut(ndarray::s![..=degree])
-        .fill(response_min - guard);
-    knots
-        .slice_mut(ndarray::s![upper..])
-        .fill(response_max + guard);
-    Ok(knots)
+    let first = placed.first().unwrap_or(&max) - min;
+    let last = max - placed.last().unwrap_or(&min);
+    // The value basis has degree `response_degree + 1`.
+    let repeats = response_degree + 2;
+    let mut knots = vec![min - first * CTN_RESPONSE_SUPPORT_GUARD_FRACTION; repeats];
+    knots.extend(placed);
+    knots.resize(knots.len() + repeats, max + last * CTN_RESPONSE_SUPPORT_GUARD_FRACTION);
+    Ok(Array1::from_vec(knots))
 }
 
 /// The Laplace-order posterior-mean correction to one CTN quantile.
@@ -365,10 +386,11 @@ mod tests {
             let knots = ctn_response_knots(response.view(), 3, 5).expect("response knots");
             let chart = CtnResponseChart::new(knots, 3, 0.0).expect("response chart");
             let (lo, hi) = chart.support().map(|(lo, hi)| (lo / unit, hi / unit)).expect("support");
-            // Every training response is strictly inside the support.
-            assert!((-4.0 - lo - 9.0e-3).abs() < 1e-12 && (hi - 5.0 - 9.0e-3).abs() < 1e-12);
-            let [value, slope] = chart.floor(9.018 * unit);
-            assert!((value - 1.0e-8).abs() < 1e-20 && (slope * unit * 9.018 - 1.0e-8).abs() < 1e-20);
+            // Knots at -0.1, 0 and 0.15: the end intervals are 3.9 and 4.85 wide.
+            assert!((-4.0 - lo - 3.9e-3).abs() < 1e-12 && (hi - 5.0 - 4.85e-3).abs() < 1e-12);
+            let width = 9.0 + 8.75e-3;
+            let [value, slope] = chart.floor(width * unit);
+            assert!((value - 1.0e-8).abs() < 1e-20 && (slope * unit * width - 1.0e-8).abs() < 1e-20);
         }
         assert!(ctn_response_knots(aview1(&[2.0; 5]), 3, 5).is_err());
     }
@@ -390,7 +412,32 @@ mod tests {
         let count = |y: &[f64]| ctn_response_knots(aview1(y), 3, 10).expect("knots").len() - 2 * 5;
         assert_eq!(count(&[0.0, 1.0, 1.0, 1.0, 0.0, 2.0]), 1);
         assert_eq!(count(&[0.0, 1.0, 1.0, 1.0, 0.0]), 0);
-        assert!(ctn_response_knots(aview1(&[0.0, 1.0, 2.0]), 3, 10).is_err());
+        // No interval of one rounding.
+        assert_eq!(count(&[0.0, 0.3, 0.1 + 0.2, 1.0]), 1);
+    }
+
+    #[test]
+    fn the_table_follows_the_transformation_where_the_rows_are() {
+        // Student's t with 2 degrees of freedom. Half the rows lie within 2 % of the range.
+        let rows = 4000;
+        let response = Array1::from_shape_fn(rows, |i| {
+            let p = (i as f64 + 0.5) / rows as f64;
+            (2.0 * p - 1.0) / (2.0 * p * (1.0 - p)).sqrt()
+        });
+        let knots = ctn_response_knots(response.view(), 3, 10).expect("response knots");
+        let chart = CtnResponseChart::new(knots, 3, 0.0).expect("response chart");
+        // From -3 to 3 over the support, by the same rise in every shape function.
+        let mut alpha = Array1::from_elem(chart.p_resp(), 6.0 / (chart.p_resp() - 1) as f64);
+        alpha[0] = -3.0;
+        let grid = chart.grid().expect("grid");
+        let row = |basis: Array2<f64>| basis.dot(&alpha).insert_axis(ndarray::Axis(0));
+        let (value, slope) = chart.bases_at(grid.view()).expect("bases");
+        let table = super::super::CtnTransformTable::new(grid, row(value), row(slope)).expect("table");
+        let exact = chart.bases_at(response.view()).expect("bases").0.dot(&alpha);
+        for (&y, &h) in response.iter().zip(&exact) {
+            let gap = (table.evaluate(0, y) - h).abs();
+            assert!(gap < 1e-5, "{gap:e} at {y}");
+        }
     }
 
     #[test]
@@ -568,7 +615,7 @@ mod tests {
     #[test]
     fn response_bases_inside_the_knots_are_untouched_by_the_continuation_2600() {
         // The fit only ever evaluates strictly inside the certified support
-        // (`ctn_response_knots` guards it by 0.1 % of the response span), so the
+        // (`ctn_response_knots` guards it by 0.1 % of each end interval), so the
         // continuation must be bit-identical there or it would silently move
         // every fitted model.
         let chart = tail_chart();

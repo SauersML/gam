@@ -20,9 +20,6 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterato
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// Nodes of the response grid a transformation is tabulated on.
-const GRID: usize = 257;
-
 /// Number of latent-z nodes on which the CTM predict input tabulates the
 /// response-scale predictive quantile ladder `h⁻¹(z_j | x_i)`. Each ladder row
 /// holds the node values and then their exact latent slopes, `2·m = 66`
@@ -69,6 +66,13 @@ fn mismatch(reason: impl std::fmt::Display) -> PredictInputError {
     }
 }
 
+fn response_chart(model: &FittedModel) -> Result<&CtnResponseChart, PredictInputError> {
+    model
+        .transformation_chart
+        .as_ref()
+        .ok_or_else(|| missing("response chart"))
+}
+
 /// The response bases at a set of responses.
 struct ResponseRows {
     y: Array1<f64>,
@@ -93,10 +97,7 @@ impl<'a> CtnRows<'a> {
         offset: &'a Array1<f64>,
         rows: Range<usize>,
     ) -> Result<Self, PredictInputError> {
-        let chart = model
-            .transformation_chart
-            .as_ref()
-            .ok_or_else(|| missing("response chart"))?;
+        let chart = response_chart(model)?;
         let fit = model.unified().ok_or_else(|| missing("fit"))?;
         fit.require_posterior_mean("transformation-normal prediction")
             .map_err(invalid)?;
@@ -145,22 +146,15 @@ impl<'a> CtnRows<'a> {
     /// nodes are the support's own ends, where the affine tails start. The table
     /// holds `h`, not the clipped score: a clipped curve has no inverse.
     fn transform_table(&self) -> Result<CtnTransformTable, PredictInputError> {
-        let (y_lo, y_hi) = self.chart.support().map_err(invalid)?;
-        let grid = self.bases_at(Array1::from_shape_fn(GRID, |k| {
-            if k == GRID - 1 {
-                y_hi
-            } else {
-                y_lo + (y_hi - y_lo) * (k as f64) / ((GRID - 1) as f64)
-            }
-        }))?;
-        let mut h = Array2::<f64>::zeros((self.n(), GRID));
-        let mut h_prime = Array2::<f64>::zeros((self.n(), GRID));
+        let grid = self.bases_at(self.chart.grid().map_err(invalid)?)?;
+        let mut h = Array2::<f64>::zeros((self.n(), grid.y.len()));
+        let mut h_prime = Array2::<f64>::zeros(h.dim());
         h.axis_iter_mut(Axis(0))
             .into_par_iter()
             .zip(h_prime.axis_iter_mut(Axis(0)))
             .enumerate()
             .for_each(|(i, (mut h_row, mut slope_row))| {
-                for k in 0..GRID {
+                for k in 0..grid.y.len() {
                     let row = self.geometry(i, &grid, k);
                     h_row[k] = row.h;
                     slope_row[k] = row.h_prime;
@@ -435,7 +429,8 @@ pub(super) fn predict_input(
     let mut mean = Array1::<f64>::zeros(n);
     let mut correction = Array1::<f64>::zeros(n);
     let mut ladder = Array2::<f64>::zeros((n, 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES));
-    let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, 2 * GRID);
+    let grid = response_chart(model)?.grid().map_err(invalid)?;
+    let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, 2 * grid.len());
     for start in (0..n).step_by(chunk) {
         let range = start..(start + chunk).min(n);
         let rows = CtnRows::new(model, design, &offset, range.clone())?;
