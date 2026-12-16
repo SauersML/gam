@@ -12,7 +12,7 @@
 //! discriminates. A seed-invariance assertion on a unimodal problem would pass
 //! no matter what the code did.
 use super::*;
-use crate::fit::{
+use crate::anchored_continuation::{
     AnchoredContinuationRefusal, ContinuationRefinement, anchored_continuation_seed,
     coefficient_objective_homotopy_seed, continuation_refinement_decision,
 };
@@ -257,14 +257,14 @@ impl ScriptedContinuationPath {
     }
 }
 
-impl crate::fit::RefinedContinuationPath for ScriptedContinuationPath {
+impl crate::anchored_continuation::RefinedContinuationPath for ScriptedContinuationPath {
     fn sweep(
         &self,
         steps: usize,
-    ) -> Result<crate::fit::SweptEndpoint, AnchoredContinuationRefusal> {
+    ) -> Result<crate::anchored_continuation::SweptEndpoint, AnchoredContinuationRefusal> {
         self.sweeps.borrow_mut().push(steps);
         let criterion = self.criterion_for(steps);
-        Ok(crate::fit::SweptEndpoint {
+        Ok(crate::anchored_continuation::SweptEndpoint {
             warm_start: crate::assembly::ConstrainedWarmStart {
                 rho: array![0.0],
                 // The endpoint's state stands in for the mode; it tracks the
@@ -308,7 +308,7 @@ impl crate::fit::RefinedContinuationPath for ScriptedContinuationPath {
 
     fn refinement_budget(&self) -> usize {
         self.refinement_budget
-            .unwrap_or_else(crate::fit::continuation_refinement_budget)
+            .unwrap_or_else(crate::anchored_continuation::continuation_refinement_budget)
     }
 
     fn observation_count(&self) -> usize {
@@ -338,8 +338,8 @@ fn arbitrarily_slow_progress_still_terminates_in_bounded_work_2661() {
     let script: Vec<f64> = (0..40).map(|k| 1.0 + 0.999_f64.powi(k)).collect();
     let path = ScriptedContinuationPath::new(script);
     let options = double_well_options();
-    let budget = crate::fit::continuation_refinement_budget();
-    let refusal = match crate::fit::certify_refined_continuation(&path, &options, false) {
+    let budget = crate::anchored_continuation::continuation_refinement_budget();
+    let refusal = match crate::anchored_continuation::certify_refined_continuation(&path, &options, false) {
         Ok(certified) => panic!(
             "a creeping criterion must terminate with a typed refusal, not a certificate at \
              {} steps",
@@ -371,21 +371,21 @@ fn arbitrarily_slow_progress_still_terminates_in_bounded_work_2661() {
 /// search's stop cannot move it (#4566).
 #[test]
 fn the_refinement_budget_is_the_seed_ladders_corrector_budget_2661() {
-    let budget = crate::fit::continuation_refinement_budget();
+    let budget = crate::anchored_continuation::continuation_refinement_budget();
     let correctors = (1usize << (budget + 1)) - 1;
     assert!(
-        correctors <= crate::fit::CONTINUATION_SEED_CORRECTOR_BUDGET,
+        correctors <= crate::anchored_continuation::CONTINUATION_SEED_CORRECTOR_BUDGET,
         "a ladder through D={budget} refinements runs {correctors} correctors, which must fit \
          in the declared seed budget {}",
-        crate::fit::CONTINUATION_SEED_CORRECTOR_BUDGET
+        crate::anchored_continuation::CONTINUATION_SEED_CORRECTOR_BUDGET
     );
     assert!(
-        ((1usize << (budget + 2)) - 1) > crate::fit::CONTINUATION_SEED_CORRECTOR_BUDGET,
+        ((1usize << (budget + 2)) - 1) > crate::anchored_continuation::CONTINUATION_SEED_CORRECTOR_BUDGET,
         "D={budget} must be the LARGEST depth the declared seed budget affords, otherwise the \
          ladder is refusing paths the budget can pay for"
     );
     assert!(
-        budget >= crate::fit::REQUIRED_CONSECUTIVE_AGREEMENTS + 1,
+        budget >= crate::anchored_continuation::REQUIRED_CONSECUTIVE_AGREEMENTS + 1,
         "a budget below the fewest refinements that can produce a verdict is a disablement, \
          not a budget: D={budget}"
     );
@@ -415,7 +415,7 @@ fn a_plateau_a_later_refinement_leaves_is_neither_certified_nor_refused_2612() {
     let script = vec![10.607, 11.387, 11.387, 10.594, 10.594, 10.594];
     let path = ScriptedContinuationPath::walking_its_whole_script(script);
     let options = double_well_options();
-    let certified = crate::fit::certify_refined_continuation(&path, &options, false).expect(
+    let certified = crate::anchored_continuation::certify_refined_continuation(&path, &options, false).expect(
         "a ladder that changes branch and then settles must certify, not refuse: the coarse \
          pair's agreement was never a discretization error, so it cannot be a contraction \
          baseline",
@@ -455,7 +455,7 @@ fn a_single_agreement_does_not_certify_2612() {
         10.607, 11.387, 11.387, 10.594, 10.594, 10.594,
     ]);
     let options = double_well_options();
-    let certified = crate::fit::certify_refined_continuation(&path, &options, false)
+    let certified = crate::anchored_continuation::certify_refined_continuation(&path, &options, false)
         .expect("this script settles");
     assert!(
         certified.certificate.steps > 4,
@@ -469,7 +469,7 @@ fn a_single_agreement_does_not_certify_2612() {
 #[test]
 fn the_decision_certifies_only_on_enough_consecutive_agreements_2612() {
     let refine = continuation_refinement_decision(
-        crate::fit::ContinuationRefinementReading {
+        crate::anchored_continuation::ContinuationRefinementReading {
             steps: 4,
             discrepancy: 1e-9,
             previous_discrepancy: Some(1.0),
@@ -486,7 +486,7 @@ fn the_decision_certifies_only_on_enough_consecutive_agreements_2612() {
         "one agreement, however tight, is not a limit"
     );
     let certified = continuation_refinement_decision(
-        crate::fit::ContinuationRefinementReading {
+        crate::anchored_continuation::ContinuationRefinementReading {
             steps: 8,
             discrepancy: 1e-9,
             previous_discrepancy: Some(1e-9),
@@ -928,7 +928,7 @@ fn anchored_continuation_selects_the_anchor_branch_2366() {
 #[test]
 fn the_kept_anchor_mode_answers_only_its_own_anchor_2928() {
     let anchor = array![8.0, 3.5];
-    let kept = crate::fit::AnchorWaypointMode::new(
+    let kept = crate::anchored_continuation::AnchorWaypointMode::new(
         &anchor,
         crate::assembly::ConstrainedWarmStart {
             rho: anchor.clone(),
@@ -951,7 +951,7 @@ fn the_kept_anchor_mode_answers_only_its_own_anchor_2928() {
         );
     }
     assert!(
-        crate::fit::AnchorWaypointMode::new(&array![0.0], kept.at(&anchor).expect("kept").clone())
+        crate::anchored_continuation::AnchorWaypointMode::new(&array![0.0], kept.at(&anchor).expect("kept").clone())
             .at(&array![-0.0])
             .is_none(),
         "a zero of the other sign is a different anchor"
@@ -1062,7 +1062,7 @@ fn the_fit_records_which_rule_selected_its_mode_2661() {
     );
 
     let refusal = AnchoredContinuationRefusal::EmptySweep { steps: 1 };
-    let declined = crate::fit::declined_continuation_selection(&refusal);
+    let declined = crate::anchored_continuation::declined_continuation_selection(&refusal);
     assert_eq!(
         declined,
         CoefficientModeSelection::SeedSelected {
@@ -2000,7 +2000,7 @@ fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
         CustomOuterState::new(None).with_fixed_starts(vec![Some(deep_well_seed_3173())]);
     let theta = array![0.5];
     assert_eq!(state.mode_starts_for(&theta).fixed.len(), 1);
-    let seed = crate::warm_start::SeedIdentity::of(state.seed_for(&theta));
+    let seed = crate::outer_search::SeedIdentity::of(state.seed_for(&theta));
     let published = crate::assembly::ConstrainedWarmStart {
         rho: theta.clone(),
         ..deep_well_seed_3173()

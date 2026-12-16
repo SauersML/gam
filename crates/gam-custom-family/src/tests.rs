@@ -4362,7 +4362,7 @@ fn a_later_refusal_or_reset_keeps_the_search_inner_refusal_2943() {
     // gam#2943: `last_error` is the last evaluation's refusal, which a finite trial
     // clears and any later refusal replaces. The search's most recent uncertified
     // inner solve is kept apart, so the fit boundary can still name it.
-    let mut outer = crate::warm_start::CustomOuterState::new_with_cold_signal(
+    let mut outer = CustomOuterState::new_with_cold_signal(
         None,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(AtomicUsize::new(0)),

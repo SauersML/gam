@@ -268,7 +268,7 @@ fn a_value_probe_hands_its_mode_to_the_gradient_at_the_same_theta_979() {
     // A trial θ, priced first by the line search's value probe.
     let trial_theta = array![1.5];
     state.adopt_accepted_steps();
-    let seed_identity = crate::warm_start::SeedIdentity::of(state.seed_for(&trial_theta));
+    let seed_identity = crate::outer_search::SeedIdentity::of(state.seed_for(&trial_theta));
     let probe = evaluate(state.warm_start_for(&trial_theta), &trial_theta, EvalMode::ValueOnly).0;
     state.record_value_probe(&trial_theta, seed_identity, probe.warm_start.clone());
 

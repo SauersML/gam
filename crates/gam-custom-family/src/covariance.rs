@@ -3211,7 +3211,7 @@ mod constrained_smoothing_mixture_3229_tests {
                 rho_dimension: 1,
             },
         );
-        let (correction, method, published) = crate::warm_start::corrected_covariance(
+        let (correction, method, published) = corrected_covariance(
             Some(&first_order),
             Some(&array![[0.25]]),
             attached.covariance().cloned(),

@@ -450,7 +450,7 @@ At the top edge, τγ_max = √ε. The naive g_ρ noise there is about ε κ₀ 
   Keep `penalty_range_gammas_from_gram` (37) and `penalty_range_gammas_with_shared_nullspace` (47): they become the u-chart γ. Keep `unpenalized_fit_is_identified` (171): it decides the Theorem 3 case at u = 1.
 - Per-family box builders, each to be replaced by the chart constructor:
   - `crates/gam-solve/src/gaussian_reml.rs:3752` `resolvability_rho_domain`;
-  - `crates/gam-custom-family/src/fit.rs:692` `resolvability_rho_domain`, `:718` `resolvability_rho_domain_and_limit_faces` and `:883` `per_block_resolvability_rho_domain`;
+  - `crates/gam-custom-family/src/rho_domain.rs` `resolvability_rho_domain`, `resolvability_rho_domain_and_limit_faces` and `per_block_resolvability_rho_domain`;
   - `crates/gam-models/src/survival/base.rs:2318` `resolvability_rho_domain`;
   - `crates/gam-models/src/fit_orchestration/drivers/spatial_optimization.rs:40` `joint_rho_resolvability_domain`, `:84` `realized_blocks_rho_domain` and `:109` `penalized_block_rho_domain`.
 - `spatial_optimization.rs:6`, `SPATIAL_PSI_BFGS_STEP_CAP` = LN_2 (used at 1872 and 5871). This is a step cap, which the SPEC forbids. The trust-region radius replaces it.

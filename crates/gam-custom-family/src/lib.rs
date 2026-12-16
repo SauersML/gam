@@ -141,6 +141,7 @@ mod custom_family_persistent_warm_start;
 // block specs (gam#3002).
 pub use crate::custom_family_persistent_warm_start::hash_cf_design_matrix;
 
+mod anchored_continuation;
 mod assembly;
 mod block_spec;
 mod blockwise_solve;
@@ -148,6 +149,7 @@ mod branch_continuation;
 mod covariance;
 mod face_model;
 mod fit;
+mod fit_result;
 mod inner_blockwise_fit;
 mod jeffreys;
 mod jeffreys_arming;
@@ -155,15 +157,18 @@ mod joint_derivatives;
 mod joint_newton;
 mod mode_selection;
 mod outer_objective;
+mod outer_search;
 mod penalty_labels;
 mod psi_design;
 mod psi_hyper;
+mod rho_domain;
 mod warm_start;
 
 // `pub use ...::*` preserves each item's own visibility (pub stays pub,
 // pub(crate) stays pub(crate)) so the prior flat-namespace API is unchanged.
 pub(crate) use self::block_spec::custom_family_block_role;
 pub use self::block_spec::validate_blockspecs;
+pub(crate) use anchored_continuation::*;
 pub use assembly::*;
 pub(crate) use blockwise_solve::*;
 pub(crate) use branch_continuation::*;
@@ -178,6 +183,7 @@ pub use covariance::{
     projected_linear_constraint_stationarity_vector,
 };
 pub use fit::*;
+pub use fit_result::*;
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{
     JeffreysArming, arm_on_evidence, fit_custom_family_arming_on_evidence,
@@ -188,6 +194,7 @@ pub(crate) use joint_derivatives::*;
 pub use joint_newton::*;
 pub(crate) use mode_selection::*;
 pub(crate) use outer_objective::*;
+pub(crate) use outer_search::*;
 pub(crate) use penalty_labels::*;
 // ψ design-derivative operators / actions / joint-ψ operator / resolvers
 // (relocated from the pre-carve monolith, #1521). `pub use ...::*` preserves
@@ -196,6 +203,7 @@ pub(crate) use penalty_labels::*;
 // gam-models via the facade glob).
 pub use self::psi_design::*;
 pub use psi_hyper::*;
+pub use rho_domain::*;
 pub use warm_start::*;
 
 #[cfg(test)]
