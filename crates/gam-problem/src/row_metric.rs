@@ -39,12 +39,9 @@
 //!
 //! # Validation
 //!
-//! Every metric block is constructed **through**
-//! [`crate::normalize_fisher_rao_blocks`], which
-//! broadcasts and eigenvalue-validates PSD-ness. `RowMetric` does not
-//! reimplement that validation; it materializes `W_n = U_n U_nᵀ` (which is PSD
-//! by construction) and runs it through the shared normalizer as the
-//! single point of truth for "is this a valid precision metric".
+//! `W_n = U_n U_nᵀ` is positive semidefinite for every real `U_n`, so a factored
+//! metric is valid exactly when its factors and its row traces are finite. That is
+//! what the constructors check; no `p × p` block is formed.
 //!
 //! Any rank floor used to make a block invertible for an internal solve is
 //! **solver-only** (#747): it never enters
@@ -93,10 +90,8 @@
 //! compute — zero train-time model cost, `O(p·s)` per row. See
 //! [`RowMetric::behavioral_fisher`].
 
-use ndarray::{Array2, Array3, ArrayView1};
+use ndarray::{Array2, ArrayView1};
 use std::sync::Arc;
-
-use crate::normalize_fisher_rao_blocks;
 
 /// Per-observation behavioral-metric field `W_n ∈ ℝ^{p × p}`, stored in
 /// **low-rank factored form** `W_n = U_n U_n^T` with `U_n ∈ ℝ^{p × r_n}`.
@@ -299,12 +294,8 @@ pub struct RowMetric {
     factors: Option<Arc<Array2<f64>>>,
     /// Per-row traces `tr(M_n)` of the criterion-facing (un-floored) metric.
     ///
-    /// This is the only dense-block reduction any consumer reads (the #980
-    /// Fisher-mass row measure); the `(n_rows, p, p)` block stack itself is
-    /// validated **streamingly** at construction through
-    /// [`normalize_fisher_rao_blocks`] one row at a time and then dropped.
-    /// Retaining it was `n·p²·8` bytes — 13 GiB at `(n=2000, p=896)` and an
-    /// OOM at LLM-scale `p` — for a record nothing ever re-read.
+    /// The Fisher-mass row measure (#980) reads these; the `(n_rows, p, p)` block
+    /// stack is never formed (13 GiB at `n = 2000, p = 896`).
     traces: ndarray::Array1<f64>,
     /// Explicit output-Fisher factor status. `None` for Euclidean and structured
     /// residual metrics, which do not claim to approximate an output Fisher.
@@ -319,11 +310,6 @@ pub struct RowMetric {
 impl RowMetric {
     /// Euclidean metric: `W_n = I_p` for all `n`. Whitening is the identity, so
     /// the likelihood residual path is bit-for-bit the prior isotropic `φ̂`.
-    ///
-    /// Constructed directly: the identity stack is PSD axiomatically, so
-    /// routing it through the dense normalizer would materialize and
-    /// spectrum-check `n` identity blocks (`n·p²` memory, `n·p³` flops) to
-    /// validate a tautology. `tr(I_p) = p` per row.
     pub fn euclidean(n_rows: usize, p: usize) -> Result<Self, String> {
         Ok(Self {
             provenance: MetricProvenance::Euclidean,
@@ -340,8 +326,7 @@ impl RowMetric {
     /// Output-Fisher metric: per-row low-rank factors `U_n ∈ ℝ^{p × rank}`
     /// supplied as a `(n_rows, p * rank)` row-major matrix (`U_n[i, k] =
     /// u[n, i * rank + k]`). The induced `M_n = U_n U_nᵀ` is PSD by
-    /// construction; it is validated through [`normalize_fisher_rao_blocks`] so
-    /// the validation path is shared.
+    /// construction.
     pub fn output_fisher(u: Arc<Array2<f64>>, p: usize, rank: usize) -> Result<Self, String> {
         Self::from_factors(MetricProvenance::OutputFisher { rank }, u, p, rank)
     }
@@ -374,8 +359,7 @@ impl RowMetric {
     /// vector `v_k = J_nᵀ F_n^{1/2} u_k` and `M_n = U_n U_nᵀ ≈ G_n`. Unlike
     /// [`Self::output_fisher`], the resulting metric returns
     /// `whitens_likelihood() == true`: the data-fit prices reconstruction error
-    /// as `½ eᵀ G_n e`. Validated through [`normalize_fisher_rao_blocks`] like
-    /// every factored metric.
+    /// as `½ eᵀ G_n e`.
     ///
     /// A natural `(n, p, s)` probe stack emitted at harvest time packs into this
     /// layout as `u[n, i * probes + k] = probes[n, i, k]`.
@@ -421,30 +405,16 @@ impl RowMetric {
         if !u.iter().all(|v| v.is_finite()) {
             return Err("RowMetric::from_factors: factors must be finite".to_string());
         }
-        // Materialize W_n = U_n U_nᵀ one row at a time (PSD by construction),
-        // validate each through the single shared normalizer rather than
-        // reimplementing the PSD check, record its trace, and drop the block.
-        // Streaming keeps construction O(p²) memory; the former whole-stack
-        // materialization retained `n·p²` doubles nothing ever re-read.
-        let mut traces = ndarray::Array1::<f64>::zeros(n_rows);
-        let mut full = Array3::<f64>::zeros((1, p, p));
-        for row in 0..n_rows {
-            for i in 0..p {
-                for j in 0..p {
-                    let mut acc = 0.0;
-                    for k in 0..rank {
-                        acc += u[[row, i * rank + k]] * u[[row, j * rank + k]];
-                    }
-                    full[[0, i, j]] = acc;
-                }
-            }
-            normalize_fisher_rao_blocks(full.view().into_dyn(), 1, p)
-                .map_err(|e| format!("RowMetric::from_factors: row {row}: {e}"))?;
-            let mut tr = 0.0_f64;
-            for i in 0..p {
-                tr += full[[0, i, i]];
-            }
-            traces[row] = tr;
+        // tr(U_n U_nᵀ), the diagonal entries summed in output order.
+        let traces = ndarray::Array1::from_shape_fn(n_rows, |row| {
+            (0..p)
+                .map(|i| (0..rank).map(|k| u[[row, i * rank + k]] * u[[row, i * rank + k]]).sum::<f64>())
+                .sum::<f64>()
+        });
+        if let Some(row) = traces.iter().position(|trace| !trace.is_finite()) {
+            return Err(format!(
+                "RowMetric::from_factors: row {row}: tr(U Uᵀ) overflows"
+            ));
         }
         Ok(Self {
             provenance,
@@ -647,10 +617,7 @@ impl RowMetric {
     }
 
     /// Per-row traces `tr(M_n)` of the criterion-facing (un-floored) metric —
-    /// the Fisher-mass reduction the #980 row measure consumes. The dense
-    /// `(n_rows, p, p)` stack is validated streamingly at construction and
-    /// never retained; consumers wanting an explicit `W_n` rebuild it from
-    /// [`Self::metric_rank`]-sized factors.
+    /// the Fisher-mass reduction the #980 row measure consumes.
     pub fn row_traces(&self) -> ndarray::ArrayView1<'_, f64> {
         self.traces.view()
     }
