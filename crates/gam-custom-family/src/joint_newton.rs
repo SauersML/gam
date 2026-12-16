@@ -589,6 +589,14 @@ pub(crate) fn joint_objective_evaluation_band(
 /// shrinks the region (gam#2637, gam#2977, gam#3240). The region grows only after
 /// a very successful step that reached its boundary.
 ///
+/// What the step missed says how far. The error of a quadratic model is cubic in the
+/// step, and the decrease along a step that the radius cuts is linear, so their ratio
+/// grows with the square of the length. The region grows until that ratio would reach
+/// the largest a very successful step may have, and at least twofold. Growing twofold
+/// only, a radius that one bad step had cut from `3e5` to `0.3` held the next twenty
+/// steps, and the solve was refused as stalled (gam#4592). Two refused steps undo the
+/// largest growth, so one accidental agreement costs no more than that.
+///
 /// `step_norm` and `radius` must be in the same norm. A per-block norm of a
 /// jointly scaled step reads `1/√K` of the boundary, and the region could then
 /// only ever shrink (gam#2612).
@@ -599,12 +607,17 @@ pub(crate) fn update_joint_trust_region_radius(
     predicted_reduction: f64,
     objective_band: f64,
 ) -> opt::TrustRegionStep {
-    opt::TrustRegionPolicy::noise_tolerant(
+    let mut policy = opt::TrustRegionPolicy::noise_tolerant(
         JOINT_TRUST_RADIUS_FLOOR,
         JOINT_TRUST_RADIUS_CEILING,
         objective_band,
-    )
-    .update(
+    );
+    let missed = (actual_reduction - predicted_reduction).abs() + 2.0 * objective_band;
+    let proven = ((1.0 - policy.eta_expand) * predicted_reduction / missed).sqrt();
+    policy.expand_factor = proven
+        .max(policy.expand_factor)
+        .min(policy.shrink_factor.powi(-2));
+    policy.update(
         radius,
         step_norm,
         step_norm >= 0.99 * radius,

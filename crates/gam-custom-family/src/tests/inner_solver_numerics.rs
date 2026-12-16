@@ -2624,7 +2624,10 @@ pub(crate) fn the_trust_radius_follows_the_noise_tolerant_ratio() {
     let small_band = 1.322231e-11;
     let small = 4.64e-10;
     for (name, [radius, norm, actual, predicted, band], decision, next) in [
-        ("boundary", [1.0, 1.0, 2.0, 2.0, 0.0], GrowAtBoundary, 2.0),
+        ("exact at the boundary", [1.0, 1.0, 2.0, 2.0, 0.0], GrowAtBoundary, 16.0),
+        ("off by 1/36", [1.0, 1.0, 35.0, 36.0, 0.0], GrowAtBoundary, 3.0),
+        ("off by 1/36, half of it rounding", [1.0, 1.0, 35.5, 36.0, 0.25], GrowAtBoundary, 3.0),
+        ("off by 1/5", [1.0, 1.0, 4.0, 5.0, 0.0], GrowAtBoundary, 2.0),
         ("interior", [1.0, 0.5, 2.0, 2.0, 0.0], HoldInside, 1.0),
         ("one block of two on the boundary", [1.0, 0.7071, 1.0, 1.0, 0.0], HoldInside, 1.0),
         ("increase", [1.0, 0.5, -0.1, 2.0, 0.0], ShrinkOnRejection, 0.25),
