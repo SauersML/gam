@@ -8338,9 +8338,11 @@ pub(crate) fn build_factor_smooth(
 
 /// Midpoint `c` of a factor smooth's frozen marginal domain `[a, b]`, the
 /// centering point of the `re` and level-slope columns `x − c`.
-fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
+pub fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
     match metadata {
-        BasisMetadata::BSpline1D { knots, .. } if !knots.is_empty() => {
+        BasisMetadata::BSpline1D { knots, .. } | BasisMetadata::FactorSmooth { knots, .. }
+            if !knots.is_empty() =>
+        {
             0.5 * (knots[0] + knots[knots.len() - 1])
         }
         _ => 0.0,

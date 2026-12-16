@@ -126,6 +126,16 @@
   came from a closed form that has none past a limit where the slope of the transformation is
   uncertain. They now use the expansion the posterior mean uses, which agrees with it to the order
   of the Laplace approximation.
+
+- **A group that training never saw is predicted with the variance between groups.** `group(g)`
+  and `s(x, g, bs="re")` gave a new level the effect 0 and counted that as certain. Its interval
+  held only the error of the population part, so more groups made it narrower and worse, and under
+  a curved link the prediction was the value of an average group instead of the average over
+  groups. The effect is now `N(0, σ_b²)` with the fitted variance between groups, the law
+  `extend_with_group` gives a level that is added by hand. Standard models only; docs/formulas.md
+  names the cases that still leave the variance out. The variance that measure-jet terms add away from their data now reaches the
+  mean under a curved link too, not only the interval. A fit with such a term and a shape
+  constraint refused every interval; it now gives one without that variance.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
