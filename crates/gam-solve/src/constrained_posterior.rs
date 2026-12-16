@@ -168,6 +168,7 @@ use projected_face::{HeldRows, ProjectedFace};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod cone_laplace;
+mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
     ConeRowMotion,
