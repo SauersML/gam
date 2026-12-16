@@ -1,5 +1,3 @@
-use super::inner_strategy::GeometryBackendKind;
-use super::penalty_logdet::PenaltyPseudologdet;
 use super::*;
 use crate::model_types::SmoothingCorrectionMethod;
 use std::sync::atomic::Ordering;
@@ -72,64 +70,6 @@ fn declared_no_outer_hessian() -> EstimationError {
 pub(crate) static SMOOTHING_CORRECTION_NUMERICAL_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 impl<'a> RemlState<'a> {
-    /// Compute the pseudo-logdet `log|Σ λ_k S_k|₊`, its rank, and its first and
-    /// second derivatives with respect to ρ — all from one eigendecomposition.
-    ///
-    /// On the positive eigenspace of `Σ λ_k S_k`:
-    ///
-    ///   ∂_k L = tr(S⁺ Aₖ)
-    ///   ∂²_kl L = δ_{kl} ∂_k L − λₖ λₗ tr(S⁺ Sₖ S⁺ Sₗ)
-    ///
-    /// where Aₖ = λₖ Sₖ and S⁺ is the pseudoinverse on that eigenspace.
-    ///
-    /// The value `log|Σ λ_k S_k|₊` and its ρ-derivatives must range over the
-    /// SAME positive eigenspace, or the analytic gradient differentiates a
-    /// different function than the cost reports (the objective↔gradient desync
-    /// class). Sourcing both from one [`PenaltyPseudologdet`] is the structural
-    /// cure — the rank convention (eigenvalue-threshold over `Σ λ_k S_k`) is
-    /// identical on both sides by construction (#901: a separate
-    /// structural-rank value path desynced the GLM ρ-gradient against FD).
-    pub(super) fn structural_penalty_logdet_value_and_derivatives(
-        &self,
-        rs_transformed: &[Array2<f64>],
-        lambdas: &Array1<f64>,
-    ) -> Result<(f64, usize, Array1<f64>, Array2<f64>), EstimationError> {
-        let k_count = lambdas.len();
-        if rs_transformed.len() != k_count {
-            return Err(EstimationError::LayoutError(format!(
-                "Penalty root/lambda count mismatch in structural logdet derivatives: roots={}, lambdas={}",
-                rs_transformed.len(),
-                k_count
-            )));
-        }
-        if k_count == 0 {
-            return Ok((
-                0.0,
-                0,
-                Array1::zeros(k_count),
-                Array2::zeros((k_count, k_count)),
-            ));
-        }
-
-        // Build S_k = R_k^T R_k for each penalty component.
-        let s_k_matrices: Vec<Array2<f64>> = rs_transformed
-            .iter()
-            .map(|r_k| gam_linalg::faer_ndarray::fast_atb(r_k, r_k))
-            .collect();
-
-        let lambdas_slice = lambdas
-            .as_slice()
-            .expect("owned Array1 is contiguous, so as_slice always succeeds");
-
-        let pld = PenaltyPseudologdet::from_components(&s_k_matrices, lambdas_slice, 0.0)
-            .map_err(EstimationError::LayoutError)?;
-
-        let value = pld.value();
-        let rank = pld.rank();
-        let (det1, det2) = pld.rho_derivatives(&s_k_matrices, lambdas_slice);
-        Ok((value, rank, det1, det2))
-    }
-
     /// Block-local penalty logdet derivatives using `CanonicalPenalty`.
     ///
     /// When all penalties are block-disjoint, the eigendecomposition factorizes
@@ -147,9 +87,8 @@ impl<'a> RemlState<'a> {
 
     /// Same as [`structural_penalty_logdet_derivatives_block_local`] but also
     /// returns the pseudo-logdet VALUE and rank from the SAME object the
-    /// derivatives are taken on — see
-    /// [`structural_penalty_logdet_value_and_derivatives`] for why value and
-    /// derivative must share one positive eigenspace (#901).
+    /// derivatives are taken on: value and derivative must share one positive
+    /// eigenspace, or the gradient differentiates another function (#901).
     pub(super) fn structural_penalty_logdet_value_and_derivatives_block_local(
         &self,
         lambdas: &Array1<f64>,
@@ -211,11 +150,7 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
         let mode = super::reml_outer_engine::EvalMode::ValueGradientHessian;
-        let result = if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
-            self.evaluate_unified_sparse(rho, bundle, mode)?
-        } else {
-            self.evaluate_unified(rho, bundle, mode)?
-        };
+        let result = self.evaluate_unified(rho, bundle, mode)?;
         if result
             .hessian_absence
             .is_some_and(super::reml_outer_engine::OuterHessianAbsence::is_declared_by_criterion)

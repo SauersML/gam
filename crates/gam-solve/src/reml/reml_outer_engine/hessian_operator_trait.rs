@@ -45,8 +45,8 @@ impl BlockRootDrift<'_> {
 /// Implementors:
 /// - `DenseSpectralOperator`: eigendecomposition of dense H
 /// - `DenseCholeskyOperator`: exact LLT of dense positive-definite H
-/// - Sparse Cholesky operators (external implementations)
-/// - `BlockCoupledOperator`: one LLT or spectral factorization of joint H
+/// - `SparseCholeskyOperator`: sparse LLT of positive-definite H
+/// - `FaceModeResponse`: the mode response on an active constraint face
 pub trait HessianFactorization: Send + Sync {
     /// log|H|₊ — pseudo-logdet using only active eigenvalues/pivots.
     fn logdet(&self) -> f64;
@@ -72,6 +72,11 @@ pub trait HessianFactorization: Send + Sync {
     fn inverted_span(&self) -> Option<InvertedSpan> {
         self.as_exact_dense_spectral()
             .and_then(InvertedSpan::from_dense_spectral)
+    }
+
+    /// The directions this backend's `solve` leaves out because it cannot resolve their curvature.
+    fn unresolved_tangent(&self) -> Option<&UnresolvedTangent> {
+        None
     }
 
     /// Assemble the raw dense Hessian represented by this backend for
@@ -224,28 +229,6 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_gradient(&op.to_dense())
     }
 
-    /// Efficient computation of tr(G_ε(H) Hₖ) for the logdet gradient.
-    ///
-    /// Default implementation: forms the correction and calls `trace_logdet_gradient`.
-    fn trace_logdet_h_k(
-        &self,
-        a_k: &Array2<f64>,
-        third_deriv_correction: Option<&Array2<f64>>,
-    ) -> f64 {
-        let base = self.trace_logdet_gradient(a_k);
-        match third_deriv_correction {
-            Some(c) => base + self.trace_logdet_gradient(c),
-            None => base,
-        }
-    }
-
-    /// tr(G_ε(H) · A_block) where A_block is a p_block × p_block matrix
-    /// embedded at rows/columns [start..end].
-    ///
-    /// This avoids materializing the full p×p matrix for block-structured
-    /// penalties. The default implementation builds the full matrix and
-    /// delegates to `trace_logdet_gradient`; spectral backends override
-    /// this with O(p_block × active_rank) work.
     /// `tr(G_ε(H) · A_block)` for a PSD `A_block = rootᵀroot` given by its
     /// ROOT rather than by the squared block.
     ///
@@ -273,6 +256,13 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_block_local(&block, 1.0, start, end)
     }
 
+    /// tr(G_ε(H) · A_block) where A_block is a p_block × p_block matrix
+    /// embedded at rows/columns [start..end].
+    ///
+    /// This avoids materializing the full p×p matrix for block-structured
+    /// penalties. The default implementation builds the full matrix and
+    /// delegates to `trace_logdet_gradient`; spectral backends override
+    /// this with O(p_block × active_rank) work.
     fn trace_logdet_block_local(
         &self,
         block: &Array2<f64>,
@@ -332,31 +322,6 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_hessian_cross(&dense_a, &b.to_dense(self.dim()))
     }
 
-    /// Operator-backed mixed form of `trace_logdet_hessian_cross`.
-    ///
-    /// The default materializes the operator; spectral and sparse backends
-    /// override this to keep the exact analytic cross trace matrix-free.
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.trace_logdet_hessian_cross(h_i, &h_j.to_dense())
-    }
-
-    /// Operator-backed form of `trace_logdet_hessian_cross`.
-    ///
-    /// The default materializes both operators; exact backends override this
-    /// when they can contract the logdet-Hessian kernel against operator
-    /// projections directly.
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.trace_logdet_hessian_cross(&h_i.to_dense(), &h_j.to_dense())
-    }
-
     /// Number of active dimensions (rank of pseudo-inverse).
     fn active_rank(&self) -> usize;
 
@@ -370,14 +335,6 @@ pub trait HessianFactorization: Send + Sync {
         None
     }
 
-    /// Whether this operator is backed by a dense factorization.
-    ///
-    /// Dense operators (eigendecomposition) have O(p²) trace cost per matrix;
-    /// sparse operators (Cholesky) have O(nnz) solve cost.
-    fn is_dense(&self) -> bool {
-        false
-    }
-
     /// Whether stochastic Hutchinson estimates based on `H⁻¹` are valid for
     /// logdet-gradient / logdet-Hessian trace terms on this backend.
     ///
@@ -389,12 +346,6 @@ pub trait HessianFactorization: Send + Sync {
     /// dense spectral backends must override this to `false`.
     fn logdet_traces_match_hinv_kernel(&self) -> bool {
         true
-    }
-
-    /// Access the dense spectral backend when this operator is powered by a
-    /// single eigendecomposition.
-    fn as_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        None
     }
 }
 

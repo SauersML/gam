@@ -1408,10 +1408,9 @@ def run_cmd_stream(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, s
 # Three families the previous version of this block parsed are NOT here,
 # because the engine no longer emits them:
 #   * `[OUTER guard] convergence-guard re-eval` — no emission site.
-#   * `[OUTER hessian-route] reason=subspace_forced_dense` — the routing
-#     reason set is now dense_workspace_fits / dense_memory_budget /
-#     kernel_absent / subspace_projected_operator / family_op, with no
-#     forced-dense label.
+#   * `[OUTER hessian-route] reason=...` — the engine assembles one dense
+#     outer Hessian unless the family supplies its own operator, so the
+#     choice is the whole route.
 #   * the biobank-family `declining analytic outer Hessian` tags — the
 #     engine no longer declines the analytic outer Hessian by row count.
 # Two `[IFT-QUALITY]` fields the previous version aggregated
@@ -1481,19 +1480,14 @@ _PIRLS_SOLVE_END_PATTERN = re.compile(
     r"convergence_rate=([\deE.+\-nNaA]+)\s+status=(\w+)"
 )
 
-# Outer-Hessian routing decision and the wall-clock of the path it
-# chose. The route line always carries the crossover inputs; the
-# `family_op` early return reports `scale_prefers_operator=irrelevant`
-# because that branch never consults the (n,p,k) crossover.
+# Start of an outer-Hessian evaluation (`dense` assembly or the family's
+# own `operator`) and its wall-clock.
 _OUTER_HESSIAN_ROUTE_PATTERN = re.compile(
-    r"\[OUTER hessian-route\]\s+choice=(\w+)\s+reason=(\w+)\s+"
-    r"n=(\d+)\s+p=(\d+)\s+k=(\d+)\s+"
-    r"callback_kernel=(true|false)\s+subspace_trace=(true|false)\s+"
-    r"scale_prefers_operator=(true|false|irrelevant)"
+    r"\[OUTER hessian-route\]\s+choice=(\w+)\s+n=\d+\s+p=\d+\s+k=\d+"
 )
 _OUTER_HESSIAN_ELAPSED_PATTERN = re.compile(
-    r"\[OUTER hessian-elapsed\]\s+choice=(\w+)\s+reason=(\w+)\s+"
-    r"n=(\d+)\s+p=(\d+)\s+k=(\d+)\s+elapsed=([\d.]+)s"
+    r"\[OUTER hessian-elapsed\]\s+choice=(\w+)\s+"
+    r"n=\d+\s+p=\d+\s+k=\d+\s+elapsed=([\d.]+)s"
 )
 
 # Outer-eval wall-clock per evaluation order. The gap between the outer
@@ -1836,11 +1830,8 @@ def _emit_phase_summary(
     outer_h_elapsed = _OUTER_HESSIAN_ELAPSED_PATTERN.findall(captured_stderr)
     if outer_h_elapsed:
         choice_counts: dict[str, int] = {}
-        reason_secs: dict[str, float] = {}
-        for choice, reason, _n, _p, _k, secs in outer_h_elapsed:
+        for choice, _secs in outer_h_elapsed:
             choice_counts[choice] = choice_counts.get(choice, 0) + 1
-            reason_secs[reason] = reason_secs.get(reason, 0.0) + float(secs)
-        dominant = max(reason_secs, key=lambda key: reason_secs[key])
         choice_pieces = " ".join(
             f"outer_h_{choice}={count}" for choice, count in sorted(choice_counts.items())
         )
@@ -1849,20 +1840,12 @@ def _emit_phase_summary(
         # noise, so it gets its own field instead of being smoothed over.
         parts.append(
             f"outer_h_calls={len(outer_h_elapsed)} "
-            f"outer_h_total={sum(reason_secs.values()):.1f}s "
+            f"outer_h_total={sum(float(secs) for _choice, secs in outer_h_elapsed):.1f}s "
             f"{choice_pieces} "
-            f"outer_h_dom_reason={dominant}@{reason_secs[dominant]:.1f}s "
             f"outer_h_route_no_elapsed={max(0, len(outer_h_route) - len(outer_h_elapsed))}"
         )
     elif outer_h_route:
-        reason_counts: dict[str, int] = {}
-        for _choice, reason, *_rest in outer_h_route:
-            reason_counts[reason] = reason_counts.get(reason, 0) + 1
-        dominant = max(reason_counts, key=lambda key: reason_counts[key])
-        parts.append(
-            f"outer_h_INCOMPLETE outer_h_routes={len(outer_h_route)} "
-            f"outer_h_dom_reason={dominant}"
-        )
+        parts.append(f"outer_h_INCOMPLETE outer_h_routes={len(outer_h_route)}")
 
     outer_eval_ends = _OUTER_EVAL_END_PATTERN.findall(captured_stderr)
     if outer_eval_ends:

@@ -1062,8 +1062,9 @@ fn run_exact_joint_spatial_optimization(
         },
         // Penalty-like rho plus spatial psi keeps EFS/HybridEFS eligible: the
         // Wood-Fasiolo PSD structure holds for single-block families with a
-        // β-independent joint H_L.
-        false,
+        // β-independent joint H_L. A criterion without a ψ-Hessian keeps the
+        // gradient search it would run with one.
+        !analytic_outer_hessian_available,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // Calibrate the outer to the n-scaled profiled REML/LAML objective for
@@ -1350,17 +1351,6 @@ fn prepare_exact_joint_spatial_route<'d>(
     // Directional-coordinate dimension: psi-per-axis (anisotropic) or
     // kappa-per-term (isotropic). The numerics below are identical either way.
     let coord_dim = theta_dim - rho_dim;
-    // Capability records the exact Hessian even though #2359 reserves it for
-    // the terminal certificate. Search uses the analytic gradient and therefore
-    // stops at the third-order family channel; minting alone consumes the
-    // fourth-order spatial contractions.
-    let analytic_outer_hessian_available =
-        exact_joint_spatial_outer_hessian_available(&family, baseline_design);
-    if !analytic_outer_hessian_available {
-        log::debug!(
-            "[{label}] analytic outer Hessian unavailable for family/design; routing without second-order geometry (coord_dim={coord_dim})"
-        );
-    }
     log::trace!(
         "[{}] starting analytic optimization: rho_dim={}, coord_dim={}, dims_per_term={:?}",
         label,
@@ -1395,6 +1385,18 @@ fn prepare_exact_joint_spatial_route<'d>(
             label,
         )?,
     };
+    // Capability records the exact Hessian even though #2359 reserves it for
+    // the terminal certificate. Search uses the analytic gradient and therefore
+    // stops at the third-order family channel; minting alone consumes the
+    // fourth-order spatial contractions.
+    let analytic_outer_hessian_available =
+        exact_joint_spatial_outer_hessian_available(&family, baseline_design);
+    if !analytic_outer_hessian_available {
+        log::debug!(
+            "[{label}] no analytic outer Hessian, so the terminal certificate reports its \
+             curvature as unavailable (coord_dim={coord_dim}): the design has no columns"
+        );
+    }
 
     Ok(PreparedExactJointSpatialRoute {
         ctx,

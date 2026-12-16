@@ -8,7 +8,7 @@
 //! [`InnerAssembly::evaluate`] or [`InnerAssembly::build`].
 
 use super::reml_outer_engine::{
-    BarrierConfig, ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator,
+    ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator,
     DispersionHandling, EvalMode, FixedDriftDerivFn, HessianDerivativeProvider,
     HessianFactorization, HyperCoord, HyperCoordPairResult, InnerSolution, InnerSolutionBuilder,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
@@ -194,14 +194,11 @@ pub struct InnerAssembly<'dp> {
 
     // === Optional decorations (sensible defaults when None/zero) ===
     pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
-    /// Jeffreys/Firth scalar contribution to the LAML cost. Tier-A GLM callers
-    /// construct it from the dense operator (`ExactJeffreysTerm::new`); the
-    /// Tier-B coupled joint path installs the value-only carrier
-    /// (`ExactJeffreysTerm::value_only`) so the cost subtracts the same gated
-    /// `Φ(β̂)` its inner Newton optimized (gam#979).
+    /// What a Jeffreys-penalized fit adds to the criterion. The coupled joint
+    /// path installs `ExactJeffreysTerm::value_only`, so the cost subtracts the
+    /// same gated `Φ(β̂)` its inner Newton optimized (gam#979).
     pub firth: Option<crate::estimate::reml::reml_outer_engine::ExactJeffreysTerm>,
     pub nullspace_dim: Option<f64>,
-    pub barrier_config: Option<BarrierConfig>,
     pub kkt_residual: Option<ProjectedKktResidual>,
     /// Active linear-inequality constraint rows at the converged inner
     /// iterate. When `Some`, the unified evaluator builds the
@@ -218,9 +215,8 @@ pub struct InnerAssembly<'dp> {
     pub ext_coord_pair_fn: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>,
     pub rho_ext_pair_fn: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>,
     pub fixed_drift_deriv: Option<FixedDriftDerivFn>,
-    /// Direction-contracted ψψ second-order hook (#740). When set, the
-    /// outer-Hessian operator builder skips the `K²` per-pair ψψ assembly and
-    /// applies this once per matvec.
+    /// Direction-contracted ψψ second-order hook (#740). When set, the outer Hessian reads its ψψ
+    /// block from one call per ψ coordinate instead of the `K²` pairs.
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
 }
 
@@ -378,7 +374,6 @@ impl<'dp> InnerAssembly<'dp> {
         if let Some(nd) = self.nullspace_dim {
             builder = builder.nullspace_dim_override(nd);
         }
-        builder = builder.barrier_config(self.barrier_config);
         builder = builder.kkt_residual(self.kkt_residual);
         builder = builder.active_constraints(self.active_constraints);
         builder = builder.cone_normalizer(cone_term);

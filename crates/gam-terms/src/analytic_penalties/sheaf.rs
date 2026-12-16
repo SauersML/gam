@@ -212,6 +212,14 @@ impl SheafConsistencyPenalty {
         self.edges.len()
     }
 
+    /// Each edge's tail and head vertex with its restriction maps.
+    pub fn edges(&self) -> impl Iterator<Item = (usize, usize, &EdgeRestriction)> {
+        self.edges
+            .iter()
+            .zip(&self.restrictions)
+            .map(|(&(u, v), restriction)| (u, v, restriction))
+    }
+
     /// Number of vertices `K`.
     pub fn num_vertices(&self) -> usize {
         self.stalk_dims.len()

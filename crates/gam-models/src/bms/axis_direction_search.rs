@@ -1840,7 +1840,7 @@ impl BernoulliMarginalSlopeFamily {
     /// This is the single-pass generalization of
     /// [`Self::exact_newton_joint_psisecond_order_terms_from_cache_with_options`]:
     /// instead of `K²` per-pair calls (each tracing a distinct
-    /// `D²_β H_L[ψ_i, ψ_j]` operator at O(n·r), see `compute_base_h2_traces`),
+    /// `D²_β H_L[ψ_i, ψ_j]` operator at O(n·r)),
     /// it streams the data rows ONCE and, per row, contracts the j-leg quantities
     /// (`dir_j`, `psi_local_j`, `third_j`, the same-block cross design term
     /// `dir_ij`, and the `f_pipi`/`f_pi` projections onto the j-leg) into their

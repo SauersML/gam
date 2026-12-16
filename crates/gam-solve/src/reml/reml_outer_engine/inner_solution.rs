@@ -290,6 +290,9 @@ pub struct InnerSolution<'dp> {
     /// because `v_k` enters the gradient through the drift trace
     /// `½ tr(M_DD⁻¹ D_β M_DD[v_k])`.
     ///
+    /// A Firth fit of one linear predictor is another: its remainder completes
+    /// `½log|H|` on `XᵀWX + S_λ`, while the inner mode solves `XᵀWX + S_λ − H_φ`.
+    ///
     /// Set this ONLY to a genuinely different operator; leaving it `None` keeps
     /// every existing lane byte-identical.
     pub mode_response_op: Option<Arc<dyn HessianFactorization>>,
@@ -408,19 +411,8 @@ pub struct InnerSolution<'dp> {
     /// affected.
     pub gaussian_weight_log_sum_half: f64,
 
-    /// Deviance scale `D₀` used as the *relative* reference for the smooth
-    /// penalized-deviance floor (see `crate::estimate::smooth_floor_dp`).
-    ///
-    /// Set to the weighted null deviance of the Gaussian response,
-    /// `D₀ = Σ wᵢ(yᵢ − ȳ_w)²`, which is the natural upper reference for
-    /// `D_p` and — crucially — transforms as `D₀ → a²·D₀` under a response
-    /// rescale `y → a·y`, exactly as `D_p` does. Flooring `D_p` at a fixed
-    /// fraction of `D₀` therefore keeps the profiled Gaussian REML criterion
-    /// exactly scale-equivariant (issue #1127); an absolute floor does not.
-    ///
-    /// Only consumed by the `ProfiledGaussian` arm. Defaults to `1.0`, which
-    /// reproduces the historical absolute floor byte-for-byte for every caller
-    /// that does not supply a response scale.
+    /// The magnitude the profiled deviance is accumulated from, whose unit roundoff floors it
+    /// ([`crate::estimate::smooth_floor_dp`]). Only the `ProfiledGaussian` arm reads it.
     pub dp_floor_scale: f64,
 
     /// How the dispersion parameter is handled.
@@ -453,18 +445,11 @@ pub struct InnerSolution<'dp> {
     /// wrapper projects via `ZᵀMZ` in `trace_logdet_*`.
     pub fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
 
-    /// Direction-contracted second-order ψ hook for the profiled θ-HVP (#740).
-    /// When present, the outer-Hessian operator builder skips the `K²` per-pair
-    /// `base_h2` ψψ assembly and instead applies this once per matvec to obtain
-    /// every output row's `tr(K · D²_ψ H_L[ψ_i, ψ(α)])` in a single family row
-    /// pass. `None` keeps the exact per-pair assembly. See
+    /// Direction-contracted second-order ψ hook (#740). The outer Hessian applies
+    /// it once per ψ axis, which answers a column of ψψ pairs in one family row
+    /// pass, in place of `ext_coord_pair_fn`'s pass per pair. See
     /// [`ContractedPsiSecondOrderFn`].
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
-
-    /// Optional log-barrier configuration for monotonicity-constrained coefficients.
-    /// When present, the barrier cost and Hessian corrections are added to the
-    /// outer REML/LAML objective.
-    pub barrier_config: Option<BarrierConfig>,
 
     /// Optional inner KKT residual `r = ∇_β L_pen(β̂)` at the converged β̂,
     /// already projected onto the free subspace (see [`ProjectedKktResidual`]
@@ -477,16 +462,9 @@ pub struct InnerSolution<'dp> {
     pub kkt_residual: Option<ProjectedKktResidual>,
 
     /// Optional active linear-inequality constraints at the converged inner
-    /// iterate. `Some(rows)` means the joint constraint matrix's row indices
-    /// in `rows.active_indices` are pinned (treated as equality constraints
-    /// at the cert point). The unified evaluator combines this with the
-    /// `penalty_subspace_trace` to form the **constraint-aware** kernel
-    /// `K_T = K_S − K_S Aᵀ (A K_S Aᵀ)⁻¹ A K_S` for per-coordinate IFT mode
-    /// responses `v_k = ∂β/∂ρ_k`. See [`ConstrainedSubspaceKernel`] for
-    /// the full derivation and consistency with `log|U_Tᵀ H U_T|`.
-    ///
-    /// `None` is the legacy/unconstrained path (no active inequality
-    /// constraints to project against).
+    /// iterate. The evaluator restricts every mode response `v_k = ∂β/∂ρ_k` to
+    /// their tangent ([`FaceModeResponse`]); the value and trace geometry is
+    /// the solution's own. `None` prices an unconstrained mode.
     pub active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
 
     /// The constrained Laplace term `L = ½ln|M| + C` priced at this mode (gam#2765). `Some`
@@ -523,7 +501,6 @@ pub struct InnerSolutionBuilder<'dp> {
     pub(crate) rho_ext_pair_fn: Option<HyperCoordPairFn>,
     pub(crate) fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
     pub(crate) contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
-    pub(crate) barrier_config: Option<BarrierConfig>,
     pub(crate) kkt_residual: Option<ProjectedKktResidual>,
     pub(crate) active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
     pub(crate) cone_normalizer: Option<Arc<ConeNormalizerTerm>>,
@@ -579,7 +556,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
             rho_ext_pair_fn: None,
             fixed_drift_deriv: None,
             contracted_psi_second_order: None,
-            barrier_config: None,
             kkt_residual: None,
             active_constraints: None,
             cone_normalizer: None,
@@ -601,9 +577,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
         self
     }
 
-    /// Install a pre-built Jeffreys/Firth term (Tier-A operator-backed via
-    /// `ExactJeffreysTerm::new`, or the Tier-B value-only carrier via
-    /// `ExactJeffreysTerm::value_only`).
     pub(crate) fn firth_term(mut self, term: Option<ExactJeffreysTerm>) -> Self {
         self.firth = term;
         self
@@ -674,16 +647,8 @@ impl<'dp> InnerSolutionBuilder<'dp> {
         self
     }
 
-    /// Install the direction-contracted second-order ψ hook (#740). When set,
-    /// the outer-Hessian operator builder uses it instead of the `K²` per-pair
-    /// `base_h2` ψψ assembly. See [`ContractedPsiSecondOrderFn`].
     pub fn contracted_psi_second_order(mut self, f: Option<ContractedPsiSecondOrderFn>) -> Self {
         self.contracted_psi_second_order = f;
-        self
-    }
-
-    pub fn barrier_config(mut self, config: Option<BarrierConfig>) -> Self {
-        self.barrier_config = config;
         self
     }
 
@@ -743,46 +708,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
                 penalty_dim
             );
         }
-        if let Some(barrier_config) = self.barrier_config.as_ref() {
-            assert_eq!(
-                barrier_config.constrained_indices.len(),
-                barrier_config.lower_bounds.len(),
-                "InnerSolutionBuilder: barrier constrained index count {} does not match lower-bound count {}",
-                barrier_config.constrained_indices.len(),
-                barrier_config.lower_bounds.len()
-            );
-            assert_eq!(
-                barrier_config.constrained_indices.len(),
-                barrier_config.bound_signs.len(),
-                "InnerSolutionBuilder: barrier constrained index count {} does not match bound-direction count {}",
-                barrier_config.constrained_indices.len(),
-                barrier_config.bound_signs.len()
-            );
-            assert!(
-                barrier_config.tau.is_finite() && barrier_config.tau >= 0.0,
-                "InnerSolutionBuilder: barrier tau must be finite and non-negative, got {}",
-                barrier_config.tau
-            );
-            for ((&idx, &lower_bound), &sign) in barrier_config
-                .constrained_indices
-                .iter()
-                .zip(barrier_config.lower_bounds.iter())
-                .zip(barrier_config.bound_signs.iter())
-            {
-                assert!(
-                    idx < beta_dim,
-                    "InnerSolutionBuilder: barrier constrained index {idx} out of bounds for beta length {beta_dim}"
-                );
-                assert!(
-                    lower_bound.is_finite(),
-                    "InnerSolutionBuilder: barrier lower bound for beta[{idx}] must be finite, got {lower_bound}"
-                );
-                assert!(
-                    sign == 1.0 || sign == -1.0,
-                    "InnerSolutionBuilder: barrier bound direction for beta[{idx}] must be ±1, got {sign}"
-                );
-            }
-        }
         if let Some(active_constraints) = self.active_constraints.as_ref() {
             assert_eq!(
                 active_constraints.a.ncols(),
@@ -835,7 +760,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
             rho_ext_pair_fn,
             fixed_drift_deriv: self.fixed_drift_deriv,
             contracted_psi_second_order: self.contracted_psi_second_order,
-            barrier_config: self.barrier_config,
             kkt_residual: self.kkt_residual,
             active_constraints: self.active_constraints,
             cone_normalizer: self.cone_normalizer,

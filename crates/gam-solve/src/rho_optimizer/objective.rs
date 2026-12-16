@@ -1665,13 +1665,7 @@ pub(crate) fn validate_second_order_seed_hessian(
     // or an operator `operator_hessian_densifies` admits. An operator that would pay
     // Hessian-vector products per column stays matrix-free (#2469).
     let admitted = match &eval.hessian {
-        HessianValue::Dense(_) => {
-            crate::estimate::reml::reml_outer_engine::saturating_f64_matrix_bytes(
-                layout.n_params,
-                layout.n_params,
-            ) <= gam_runtime::resource::ResourcePolicy::default_library()
-                .max_single_materialization_bytes
-        }
+        HessianValue::Dense(_) => dense_hessian_fits(layout.n_params),
         HessianValue::Operator(op) => operator_hessian_densifies(op.as_ref()),
         HessianValue::Unavailable => false,
     };

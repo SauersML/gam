@@ -1,6 +1,5 @@
 mod aniso_integration;
 mod aniso_population_calibration;
-mod barrier_term_diverges_at_constraint_boundary;
 mod bc_alias_equivalence;
 mod bc_anchored_hermite_stability;
 mod bc_anchored_large_k_robust;
