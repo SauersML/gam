@@ -3197,7 +3197,7 @@ fn fit_cause_specific_hazards(
         &spec.penalty_block_gamma_priors,
     )
     // The Gamma precision hyperpriors are the caller's configuration.
-    .map_err(FitFailure::input)?;
+    .map_err(|error| FitFailure::input(error.to_string()))?;
     let mut fit = crate::custom_family::fit_custom_family_arming_on_evidence_with_rho_prior(
         &family,
         &block_specs,
@@ -3244,74 +3244,25 @@ fn cause_specific_survival_rho_prior(
     cause_count: usize,
     penalty_count: usize,
     penalty_block_gamma_priors: &[(String, f64, f64)],
-) -> Result<gam_problem::RhoPrior, String> {
+) -> Result<gam_problem::RhoPrior, gam_problem::BasisError> {
+    use gam_problem::RhoPrior;
     if penalty_block_gamma_priors.is_empty() {
-        return Ok(gam_problem::RhoPrior::Flat);
+        return Ok(RhoPrior::Flat);
     }
-    let mut keyed = BTreeMap::<String, (f64, f64)>::new();
-    for (label, shape, rate) in penalty_block_gamma_priors {
-        if keyed.insert(label.clone(), (*shape, *rate)).is_some() {
-            return Err(WorkflowError::InvalidConfig {
-                reason: format!(
-                    "duplicate Gamma precision hyperprior for penalty block label '{label}'"
-                ),
-            }
-            .into());
-        }
-        if !shape.is_finite() || *shape <= 0.0 {
-            return Err(WorkflowError::InvalidConfig {
-                reason: format!(
-                    "Gamma precision hyperprior for penalty block '{label}' requires shape > 0, got {shape}"
-                ),
-            }
-            .into());
-        }
-        if !rate.is_finite() || *rate < 0.0 {
-            return Err(WorkflowError::InvalidConfig {
-                reason: format!(
-                    "Gamma precision hyperprior for penalty block '{label}' requires rate >= 0, got {rate}"
-                ),
-            }
-            .into());
-        }
-    }
-    let mut consumed = Vec::<String>::new();
-    let mut priors = Vec::<gam_problem::RhoPrior>::with_capacity(cause_count * penalty_count);
-    for cause in 0..cause_count {
-        for penalty_idx in 0..penalty_count {
-            let label = cause_specific_penalty_label(cause, penalty_idx);
-            if let Some((shape, rate)) = keyed.get(&label) {
-                consumed.push(label);
-                priors.push(gam_problem::RhoPrior::GammaPrecision {
-                    shape: *shape,
-                    rate: *rate,
-                });
-            } else {
-                priors.push(gam_problem::RhoPrior::Flat);
-            }
-        }
-    }
-    let unknown = keyed
-        .keys()
-        .filter(|label| !consumed.iter().any(|known| known == *label))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unknown.is_empty() {
-        let available = (0..cause_count)
-            .flat_map(|cause| {
-                (0..penalty_count).map(move |idx| cause_specific_penalty_label(cause, idx))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "unknown Gamma precision hyperprior penalty block label(s): {}; available labels: {available}",
-                unknown.join(", ")
-            ),
-        }
-        .into());
-    }
-    Ok(gam_problem::RhoPrior::Independent(priors))
+    let labels: Vec<String> = (0..cause_count)
+        .flat_map(|cause| {
+            (0..penalty_count).map(move |idx| cause_specific_penalty_label(cause, idx))
+        })
+        .collect();
+    let keyed = gam_terms::smooth::penalty_priors::keyed_gamma_precision_priors(
+        penalty_block_gamma_priors,
+        &labels.iter().cloned().collect(),
+    )?;
+    let prior = |label: &String| match keyed.get(label) {
+        Some(&(shape, rate)) => RhoPrior::GammaPrecision { shape, rate },
+        None => RhoPrior::Flat,
+    };
+    Ok(RhoPrior::Independent(labels.iter().map(prior).collect()))
 }
 
 fn hash_workflow_array_view(

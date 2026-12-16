@@ -167,10 +167,12 @@ where
     Ok(gam_problem::RhoPrior::Independent(priors))
 }
 
-pub fn realize_keyed_penalty_block_gamma_priors(
-    design: &TermCollectionDesign,
+/// The priors by the label they name. Each must be valid, be named once and name one of
+/// the `available` penalty blocks.
+pub fn keyed_gamma_precision_priors(
     priors: &[(String, f64, f64)],
-) -> Result<gam_problem::RhoPrior, BasisError> {
+    available: &BTreeSet<String>,
+) -> Result<BTreeMap<String, (f64, f64)>, BasisError> {
     let mut keyed = BTreeMap::<String, (f64, f64)>::new();
     for (label, shape, rate) in priors {
         validate_gamma_precision_prior(label, *shape, *rate)?;
@@ -180,25 +182,33 @@ pub fn realize_keyed_penalty_block_gamma_priors(
             );
         }
     }
-    let available = design
-        .penaltyinfo
-        .iter()
-        .flat_map(penalty_block_label_candidates)
-        .collect::<BTreeSet<_>>();
-    // A key is unknown only when no block answers to it. A key every one of
-    // whose blocks is overridden by a more specific key is known and shadowed.
-    let unknown: Vec<String> = keyed
+    let unknown: Vec<&str> = keyed
         .keys()
         .filter(|label| !available.contains(*label))
-        .cloned()
+        .map(String::as_str)
         .collect();
     if !unknown.is_empty() {
         crate::bail_invalid_basis!(
             "unknown Gamma precision hyperprior penalty block label(s): {}; available labels: {}",
             unknown.join(", "),
-            available.into_iter().collect::<Vec<_>>().join(", ")
+            available.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
         );
     }
+    Ok(keyed)
+}
+
+pub fn realize_keyed_penalty_block_gamma_priors(
+    design: &TermCollectionDesign,
+    priors: &[(String, f64, f64)],
+) -> Result<gam_problem::RhoPrior, BasisError> {
+    // A key is unknown only when no block answers to it. A key every one of
+    // whose blocks is overridden by a more specific key is known and shadowed.
+    let available = design
+        .penaltyinfo
+        .iter()
+        .flat_map(penalty_block_label_candidates)
+        .collect::<BTreeSet<_>>();
+    let keyed = keyed_gamma_precision_priors(priors, &available)?;
     // Each block takes its prior from the most specific tier that has a key.
     // Two keys in that tier name the block equally specifically, so there is
     // no principled winner between them.
