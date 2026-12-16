@@ -112,7 +112,6 @@ gam-inference = { path = "crates/gam-inference", version = "=0.3.157" }
 gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
 gam-report = { path = "crates/gam-report", version = "=0.3.157" }
 gam-config = { path = "crates/gam-config", version = "=0.3.157" }
-gam-sae = { path = "crates/gam-sae", version = "=0.3.157" }
 # Shared test-support helpers (FD harness, fixtures, reference-tool + CLI
 # harnesses) carved into their own crate under #1521 so the workspace's other
 # crates can reach them cross-crate from their `#[cfg(test)]` modules. The root
@@ -138,11 +137,6 @@ tempfile = "3.27.0"
 approx = "0.5.1"
 libc = "0.2"
 opt.workspace = true
-
-[[bench]]
-name = "sparse_dict_router_topk"
-path = "bench/cargo_benches/sparse_dict_router_topk.rs"
-harness = false
 
 [[bench]]
 name = "closed_form_criterion"
@@ -197,16 +191,6 @@ harness = false
 [[bench]]
 name = "bms_hv_row_skip"
 path = "bench/cargo_benches/bms_hv_row_skip.rs"
-harness = false
-
-[[bench]]
-name = "sae_arrow_schur_bench"
-path = "bench/cargo_benches/sae_arrow_schur_bench.rs"
-harness = false
-
-[[bench]]
-name = "sae_decoder_refresh_scaling"
-path = "bench/cargo_benches/sae_decoder_refresh_scaling.rs"
 harness = false
 
 [[bench]]

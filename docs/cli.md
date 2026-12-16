@@ -21,7 +21,6 @@ gam --help
 | `gam summary MODEL` | Print the model's text summary (the same text as `print(model.summary())`). |
 | `gam compare MODEL... [--names NAME...]` | Rank saved models on the smoothing-corrected AIC and print the comparison as JSON (the document `gamfit.compare_models` returns). |
 | `gam report MODEL [DATA] [OUT]` | Write a self-contained HTML report. |
-| `gam crosscoder --anchor L=F --block L=F --atoms N --harmonics N --out REPORT.json` | Fit a row-aligned manifold crosscoder across activation matrices and write a GAM-SAE report. |
 | `gam transformation-score MODEL DATA [--out scores.csv]` | Evaluate a fitted conditional transformation model at observed responses. |
 
 Every subcommand also accepts `-v/--verbose`: `-v` shows the solver's
@@ -138,28 +137,6 @@ gam transformation-score model.gam labelled.csv --out scores.csv
 ```
 
 `--offset-column` and `--id-column` behave as in `predict`.
-
-## Crosscoder
-
-Fit a row-aligned manifold crosscoder across two or more activation
-matrices (e.g. matched-row hidden states from different model layers)
-and write a GAM-SAE report:
-
-```bash
-gam crosscoder \
-  --anchor base=layer0.npy \
-  --block  tuned=layer1.npy \
-  --atoms 8 --harmonics 4 \
-  --out crosscoder_report.json
-```
-
-| Option | Meaning |
-| --- | --- |
-| `--anchor LABEL=FILE` | Named anchor activation matrix (2-D `.npy`, floating point). |
-| `--block LABEL=FILE` | Named non-anchor activation matrix, row-aligned with the anchor. Repeat once per additional layer. |
-| `--atoms N` | Number of shared manifold atoms. |
-| `--harmonics N` | Harmonic order of each periodic manifold atom. |
-| `--random-state N` | Seed for the library's deterministic initialization. Every other fit control belongs to the library. |
 
 ## Formula Notes
 

@@ -48,7 +48,7 @@ pub(crate) fn solve_on_device(
         model.y,
         model.priorweights,
         model.offset.view(),
-        qs.map(Array2::view),
+        qs.map(|qs| qs.view()),
         &rows,
         start.view(),
         s_transformed.view(),
