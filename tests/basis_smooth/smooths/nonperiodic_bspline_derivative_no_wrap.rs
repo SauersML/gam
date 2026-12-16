@@ -6,8 +6,7 @@ use ndarray::Array1;
 /// everywhere, including the two boundary spans. The bug ran the eval point
 /// through a geometric periodic wrap that fired for any uniform open knot
 /// vector, moving a boundary-span point forward by one period onto unrelated
-/// interior columns (max|d1 - fd| ~ 1.7). This is the Rust-side mirror of the
-/// public `gamfit.basis.bspline_basis_derivative(..., periodic=False)` repro.
+/// interior columns (max|d1 - fd| ~ 1.7).
 #[test]
 fn nonperiodic_bspline_first_derivative_matches_central_difference() {
     let degree = 3usize;
