@@ -30,7 +30,7 @@ pub(crate) use crate::active_set;
 pub(crate) use gam_problem::{Coefficients, LinearPredictor, StandardLink};
 
 pub(crate) use gam_problem::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily,
+    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily,
     is_valid_tweedie_power,
 };
 
@@ -39,11 +39,6 @@ pub(crate) use faer::sparse::SparseColMat;
 pub(crate) use faer::Side;
 
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, ShapeBuilder};
-
-pub(crate) use rayon::iter::{
-    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
-    ParallelIterator,
-};
 
 pub(crate) use gam_math::special::digamma;
 pub(crate) use statrs::function::gamma::ln_gamma;

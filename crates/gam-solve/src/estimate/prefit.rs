@@ -92,6 +92,14 @@ fn canonical_unpenalized_column_mask<'a>(
     unpenalized
 }
 
+/// The columns that no penalty touches.
+pub(crate) fn unpenalized_columns<'a>(
+    penalties: impl IntoIterator<Item = &'a CanonicalPenalty>,
+    p: usize,
+) -> Vec<usize> {
+    unpenalized_column_indices(&canonical_unpenalized_column_mask(penalties, p))
+}
+
 fn unpenalized_column_indices(unpenalized_columns: &[bool]) -> Vec<usize> {
     unpenalized_columns
         .iter()

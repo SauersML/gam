@@ -4,10 +4,12 @@ use super::gram::certify_signed_weights;
 use super::operator::{
     DenseDesignOperator, LinearOperator, add_penalty, certified_quadratic_form_diag,
 };
+use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayViewMut2};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Implicit design operator for random-intercept effects.
 ///
@@ -183,6 +185,10 @@ impl LinearOperator for RandomEffectOperator {
 }
 
 impl DenseDesignOperator for RandomEffectOperator {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(SparseFactor::levels(Arc::new(self.clone())))
+    }
+
     fn row_chunk_into(
         &self,
         rows: Range<usize>,

@@ -7,6 +7,7 @@ use super::materialize::{
     CHUNKED_DENSE_MATERIALIZATION_BYTES, dense_operator_to_dense_by_chunks,
     governed_dense_operator_to_dense_by_chunks, merge_operator_materialization_policies,
 };
+use super::sparse_factor::SparseFactor;
 use super::symmetric::SymmetricMatrix;
 use super::weights::{FiniteSignedWeightsView, PsdWeightsView};
 use faer::Accum;
@@ -266,6 +267,21 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         let mut chunk = Array2::<f64>::zeros((rows.end - rows.start, self.ncols()));
         self.row_chunk_into(rows, chunk.view_mut())?;
         sequential_matmul_into(chunk.view(), rhs, out)
+    }
+
+    /// This operator as `S·T`: the storage at its leaves, and one small
+    /// coefficient transform for everything composed on top of it. `None` when
+    /// some leaf computes its rows instead of storing them.
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        None
+    }
+
+    /// `‖(X·F)_i‖²` for every row, where the operator has a cheaper route to it
+    /// than streaming its dense rows through `F`; `None` sends the caller to
+    /// that stream.
+    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+        assert_eq!(factor.nrows(), self.ncols());
+        None
     }
 
     /// Extract a dense row chunk without materializing the full matrix.

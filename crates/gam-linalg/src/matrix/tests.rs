@@ -508,6 +508,16 @@ fn streamed_sparse_gram_matches_dense_signed_weights() {
     );
 }
 
+#[test]
+fn clones_of_a_sparse_design_share_its_entries() {
+    let entries = [Triplet::new(0, 0, 1.0), Triplet::new(2, 1, -3.0)];
+    let design = SparseDesignMatrix::new(
+        SparseColMat::try_new_from_triplets(3, 2, &entries).expect("sparse matrix"),
+    );
+    let copy = design.clone();
+    assert!(std::ptr::eq(design.parts().1, copy.parts().1));
+}
+
 struct ColumnReadOperator {
     values: Array2<f64>,
     apply_calls: AtomicUsize,

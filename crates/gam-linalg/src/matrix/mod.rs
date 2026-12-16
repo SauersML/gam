@@ -19,6 +19,7 @@ mod operator;
 mod random_effect;
 mod reparam;
 mod sparse_design;
+mod sparse_factor;
 mod sparse_hessian;
 mod symmetric;
 mod weights;
@@ -42,6 +43,7 @@ pub use operator::{DenseDesignOperator, FactorizedSystem, LinearOperator};
 pub use random_effect::RandomEffectOperator;
 pub use reparam::ReparamOperator;
 pub use sparse_design::SparseDesignMatrix;
+pub use sparse_factor::{SparseFactor, SparseFactorDesign};
 pub use symmetric::{
     SymmetricMatrix, symmetrization_defect_2norm, symmetrize, symmetrize_in_place, xt_diag_x_signed,
 };

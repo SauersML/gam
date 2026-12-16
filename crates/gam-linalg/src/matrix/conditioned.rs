@@ -4,8 +4,9 @@ use crate::faer_ndarray::{fast_atv, fast_xt_diag_x, fast_xt_diag_y};
 use super::design::DesignMatrix;
 use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::operator::{DenseDesignOperator, LinearOperator};
+use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
-use ndarray::{Array1, Array2, ArrayViewMut2, Zip};
+use ndarray::{Array1, Array2, ArrayViewMut2, Axis, Zip};
 use std::ops::Range;
 
 /// A design matrix wrapper that lazily applies per-column centering and scaling
@@ -162,6 +163,11 @@ impl LinearOperator for ConditionedDesign {
 }
 
 impl DenseDesignOperator for ConditionedDesign {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        let raw = |j| self.inner.extract_columns(&[j]).index_axis_move(Axis(1), 0);
+        Some(self.inner.sparse_factor()?.conditioned(&self.columns, raw))
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.inner.materialization_policy()
     }

@@ -10,6 +10,7 @@ use super::operator::{
 };
 use super::random_effect::RandomEffectOperator;
 use super::sparse_design::SparseDesignMatrix;
+use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayViewMut2, Axis, s};
 use std::ops::Range;
@@ -588,6 +589,16 @@ impl LinearOperator for BlockDesignOperator {
 }
 
 impl DenseDesignOperator for BlockDesignOperator {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        let parts = self.blocks.iter().map(|block| match block {
+            DesignBlock::Dense(design) => design.sparse_factor(),
+            DesignBlock::Sparse(design) => SparseFactor::sparse(design),
+            DesignBlock::RandomEffect(levels) => Some(SparseFactor::levels(Arc::clone(levels))),
+            DesignBlock::Intercept(n) => Some(SparseFactor::ones(*n)),
+        });
+        Some(SparseFactor::beside(parts.collect::<Option<Vec<_>>>()?))
+    }
+
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.blocks.iter().fold(None, |policy, block| {
             merge_operator_materialization_policies(policy, block.materialization_policy())

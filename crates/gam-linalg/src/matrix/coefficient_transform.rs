@@ -8,6 +8,7 @@ use super::gram::certify_signed_weights;
 use super::operator::{
     DenseDesignOperator, LinearOperator, compensated_matmul_into, sequential_matmul_into,
 };
+use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use std::ops::Range;
@@ -129,6 +130,10 @@ impl LinearOperator for CoefficientTransformOperator {
 }
 
 impl DenseDesignOperator for CoefficientTransformOperator {
+    fn sparse_factor(&self) -> Option<SparseFactor> {
+        Some(self.inner.sparse_factor()?.then(&self.transform))
+    }
+
     /// Expose the cached X·T materialization when populated. This is what lets
     /// `BlockDesignOperator::cross_block` recognize a Dense × Dense pair and
     /// route to `weighted_crossprod_dense` (BLAS-3 GEMM) instead of the

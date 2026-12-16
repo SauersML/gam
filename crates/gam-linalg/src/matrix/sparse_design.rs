@@ -13,7 +13,9 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub struct SparseDesignMatrix {
-    pub(super) matrix: SparseColMat<usize, f64>,
+    /// Shared by every clone, like the caches below: a fit keeps its design in
+    /// each inner solution it remembers.
+    matrix: Arc<SparseColMat<usize, f64>>,
     /// Memoized dense copy plus the process-wide ledger reservation that keeps
     /// its bytes accounted for as long as the cache entry is alive.
     dense_cache: Arc<OnceLock<(Arc<Array2<f64>>, MemoryReservation)>>,
@@ -26,7 +28,7 @@ pub struct SparseDesignMatrix {
 impl SparseDesignMatrix {
     pub fn new(matrix: SparseColMat<usize, f64>) -> Self {
         Self {
-            matrix,
+            matrix: Arc::new(matrix),
             dense_cache: Arc::new(OnceLock::new()),
             csr_cache: Arc::new(OnceLock::new()),
             gram_pattern: Arc::new(OnceLock::new()),
@@ -208,7 +210,8 @@ impl SparseDesignMatrix {
         if let Some(cached) = self.csr_cache.get() {
             return Some(cached.clone());
         }
-        let csr = self.matrix.as_ref().to_row_major().ok()?;
+        let columns: &SparseColMat<usize, f64> = &self.matrix;
+        let csr = columns.as_ref().to_row_major().ok()?;
         let arc = Arc::new(csr);
         if self.csr_cache.set(arc.clone()).is_err() {
             // Another thread installed its CSR first. The cache is write-once, so
