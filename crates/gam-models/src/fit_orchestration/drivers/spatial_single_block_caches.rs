@@ -45,26 +45,14 @@ macro_rules! impl_exact_joint_theta_memo {
 struct SingleBlockExactJointDesignCache<'d> {
     realizer: FrozenTermCollectionIncrementalRealizer<'d>,
     current_theta: Option<Array1<f64>>,
-    // Memo key for `last_cost`/`last_eval`. Distinct from `current_theta` (which
-    // tracks the θ the n×k design is REALIZED at): on the #1033 certified
-    // Gaussian path `eval_full` evaluates a trial ψ WITHOUT re-realizing the
-    // design (the tensor serves value+gradient n-free), so the eval θ and the
-    // realized-design θ diverge. Keying the memo on a dedicated field keeps a
-    // ψ-skip from ever mis-associating one ψ's cost/eval with another ψ's key.
+    // Memo key for `last_cost`/`last_eval`: the θ they were evaluated at, which
+    // trails `current_theta` between a realization and its evaluation.
     last_eval_theta: Option<Array1<f64>>,
     last_cost: Option<f64>,
     last_eval: Option<(f64, Array1<f64>, gam_problem::HessianValue)>,
-    // #1033: ψ-invariant hyper-direction slab cache. The κ hyper_dirs (the n×k
-    // ∂X/∂ψ design-derivative slabs + their k×k penalty derivatives) are a pure
-    // function of (data, frozen spec, REALIZED column layout) — they do NOT
-    // depend on the trial ψ once the design is fixed. On the certified Gaussian
-    // n-free path `eval_full` evaluates trial ψ WITHOUT re-realizing the design,
-    // so the realized layout (and hence the hyper_dirs) is identical across an
-    // entire run of skip-path trials. Rebuilding them each trial re-runs the
-    // basis ψ-derivative over all n rows + an O(n·k²) `fast_ab` rotation — the
-    // last per-trial O(n) pass in the κ loop. Cache them keyed by the realizer
-    // `design_revision`: a skip-path trial (revision unchanged) reuses the
-    // build; a slow-path trial (revision advanced) rebuilds and re-keys.
+    // The κ hyper-directions (the n×k ∂X/∂ψ slabs and their penalty derivatives)
+    // of the realized design, keyed by the realizer's `design_revision`: a second
+    // request at one θ reuses the O(n·k²) build.
     cached_hyper_dirs: Option<(u64, Vec<DirectionalHyperParam>)>,
     spatial_terms: Vec<usize>,
     rho_dim: usize,
@@ -100,15 +88,9 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         self.realizer.design_revision()
     }
 
-    /// Build the κ hyper-directions for the CURRENT realized design, reusing the
+    /// Build the κ hyper-directions for the current realized design, reusing the
     /// `cached_hyper_dirs` slab when the realizer revision has not advanced since
-    /// the last build (#1033). The slab is ψ-invariant at a fixed realized
-    /// layout, so a skip-path trial (which does not re-realize the design) gets a
-    /// bit-identical clone instead of re-running the per-row basis ψ-derivative +
-    /// O(n·k²) rotation. A revision change (slow-path re-realization) rebuilds and
-    /// re-keys. The clone is an O(n·k) memcpy — far cheaper than the O(n·k²)
-    /// rebuild, and the conditioning pass it feeds is itself skipped on the
-    /// certified path (see `prepare_eval_state`'s fast path).
+    /// the last build: at one θ a value, a gradient and a Hessian request share it.
     fn hyper_dirs_for_current_design(
         &mut self,
         data: ArrayView2<'_, f64>,
@@ -145,41 +127,6 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         );
         self.cached_hyper_dirs = Some((revision, dirs.clone()));
         Ok(dirs)
-    }
-
-    fn nfree_tensor_gradient_hyper_dirs(
-        &mut self,
-        theta: &Array1<f64>,
-    ) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
-        let psi = &theta.as_slice().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "nfree_tensor_gradient_hyper_dirs: theta is not contiguous".to_string(),
-            )
-        })?[self.rho_dim..];
-        let (global_range, p_total, s_psi_components) = self
-            .realizer
-            .canonical_penalty_derivatives_at_psi(&self.spatial_terms, psi)
-            .map_err(EstimationError::InvalidInput)?;
-        let zero_x = gam_solve::estimate::reml::HyperDesignDerivative::zero(
-            self.realizer.design().design.nrows(),
-            p_total,
-        );
-        let components = s_psi_components
-            .into_iter()
-            .enumerate()
-            .map(|(penalty_index, local)| {
-                (
-                    penalty_index,
-                    gam_solve::estimate::reml::HyperPenaltyDerivative::from_embedded(
-                        local,
-                        global_range.clone(),
-                        p_total,
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(DirectionalHyperParam::new_compact(zero_x, components, None, None)?.not_penalty_like())
-            .map(|dir| vec![dir])
     }
 
     /// Realize `theta`'s ψ tail on the cached design.
@@ -226,12 +173,8 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         Ok(())
     }
 
-    // Memo methods keyed on `last_eval_theta` (NOT `current_theta`): the #1033
-    // certified Gaussian path evaluates a trial ψ without re-realizing the
-    // design, so the eval θ and the realized-design θ can differ. Keying the
-    // memo on the eval θ keeps a ψ-skip from mis-associating one ψ's result
-    // with another ψ's key. The other exact-joint caches still use the shared
-    // `impl_exact_joint_theta_memo!` macro (they always realize before eval).
+    // Keyed on `last_eval_theta`, not `current_theta`: a design realized at a new
+    // θ must not answer with the previous θ's value.
     fn memoized_cost(&self, theta: &Array1<f64>) -> Option<f64> {
         if self
             .last_eval_theta
@@ -262,22 +205,7 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         }
     }
 
-    /// Drop every memoized criterion value, keeping the realized design.
-    ///
-    /// The memo is keyed on θ alone, so it cannot tell two evaluations of two
-    /// different MEASURES at the same θ apart. `begin_exact_polish` changes the
-    /// measure — it retires the #1033b n-free surrogate — so the surrogate's
-    /// value at the search checkpoint must not be served to the exact lane that
-    /// follows (gam#2760).
-    fn forget_eval_memo(&mut self) {
-        self.last_eval_theta = None;
-        self.last_cost = None;
-        self.last_eval = None;
-    }
-
-    /// Record an eval result keyed to the θ it was computed at. Used in place of
-    /// the macro's `store_eval` so the memo key reflects the EVAL θ even when the
-    /// design was not re-realized at that θ (#1033 certified skip).
+    /// Record an eval result keyed to the θ it was computed at.
     fn store_eval_at(
         &mut self,
         theta: &Array1<f64>,
@@ -307,42 +235,6 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         self.realizer.design()
     }
 
-    /// True when the single spatial term's frozen geometry admits an EXACT,
-    /// n-free penalty re-key at a new length-scale (#1033). The κ-loop fast path
-    /// gates its design-realization skip on this (replacing the old certified
-    /// `psi_penalty_tensor_covers` gate): the skip leaves `reset_surface`
-    /// un-run, so it is sound only when `S(ψ_new)` can be rebuilt n-free.
-    fn supports_nfree_penalty_rekey(&self) -> bool {
-        self.realizer
-            .supports_nfree_penalty_rekey(&self.spatial_terms)
-    }
-
-    fn supports_nfree_gradient_only_routing(&self) -> bool {
-        self.realizer
-            .supports_nfree_gradient_only_routing(&self.spatial_terms)
-    }
-
-    /// Build the EXACT canonical penalty surface `S(ψ)` at the length-scale
-    /// implied by `theta`'s ψ tail, entirely n-free (#1033). Maps ψ→length-scale
-    /// with the IDENTICAL `spatial_term_psi_to_length_scale_and_aniso` the slow
-    /// path uses, reuses the frozen basis geometry, and runs the SAME
-    /// `canonicalize_penalty_specs` pipeline `reset_surface` runs — so the
-    /// returned canonical list is the one the kept reference surface must be
-    /// re-keyed with on the design-revision fast path. The caller (which holds
-    /// `cache`) computes this and hands the owned result to the evaluator via
-    /// `stage_fast_path_penalty`, avoiding a `&mut cache` borrow alias.
-    fn canonical_penalties_at(
-        &mut self,
-        theta: &Array1<f64>,
-        frozen_penalty_ranks: &[usize],
-    ) -> Result<(Vec<gam_terms::construction::CanonicalPenalty>, Vec<usize>), String> {
-        let psi = &theta
-            .as_slice()
-            .ok_or_else(|| "canonical_penalties_at: theta is not contiguous".to_string())?
-            [self.rho_dim..];
-        self.realizer
-            .canonical_penalties_at_psi(&self.spatial_terms, psi, frozen_penalty_ranks)
-    }
 }
 
 struct SingleBlockLatentCoordDesignCache {
