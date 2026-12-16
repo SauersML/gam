@@ -191,6 +191,19 @@
   `theta` is the LAML estimate, which charges for the degrees of freedom the mean uses, as
   mgcv's `nb()` does under REML. The likelihood-ratio test of a smooth scores the model without
   it at the same `theta`. The error `NegativeBinomialAlternationDidNotConverge` is gone.
+- **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
+  model whose first basis was already large enough used to be fitted up to four more times, each time
+  with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
+  the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
+  residuals follow the columns this would add. Whether a larger basis is kept is decided by the
+  refit's criterion, as before.
+
+- **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
+  They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
+  test. Where the curvature at the fit does not allow a test, the row says so and has no p-value: 17
+  of 80 simulated fits without an effect.
+- **A survival location-scale fit can search the length scale of a spatial term** (gam#3201). Its
+  criterion now has the exact derivatives of the designs that move with the length scale.
 - **Models with several predictors are checked for redundant columns once, by one rule.** A fit
   ran up to four checks, each with its own idea of rank, and one of them refused models whose
   columns were only correlated. Now the rows and the penalties decide together. A column that

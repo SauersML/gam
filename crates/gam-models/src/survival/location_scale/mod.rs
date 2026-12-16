@@ -30,11 +30,10 @@
 //! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
-use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, CustomFamilyHyperLayout, CustomFamilyPsiDesignAction, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, shared_dense_arc};
+use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
 
 use gam_problem::{
-    DenseMatrixHyperOperator, ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms,
-    ExactNewtonJointPsiWorkspace, HyperOperator,
+    DenseMatrixHyperOperator, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, HyperOperator,
 };
 
 use gam_linalg::faer_ndarray::{
@@ -109,6 +108,7 @@ pub(in crate::survival::location_scale) use numeric_guards::{
 };
 
 mod baseline_theta;
+mod channel_rows;
 mod constants;
 mod covariate_blocks;
 mod dense_linalg;

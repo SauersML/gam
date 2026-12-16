@@ -44,10 +44,7 @@ pub(crate) fn build_survival_location_scale_time_wiggle_basis_stack(
             "survival location-scale {label} time-wiggle knots must be non-empty and finite"
         ));
     }
-    let value = monotone_wiggle_basis_with_derivative_order(h_base, knots, degree, 0)?;
-    let d1 = monotone_wiggle_basis_with_derivative_order(h_base, knots, degree, 1)?;
-    let d2 = monotone_wiggle_basis_with_derivative_order(h_base, knots, degree, 2)?;
-    let d3 = monotone_wiggle_basis_with_derivative_order(h_base, knots, degree, 3)?;
+    let [value, d1, d2, d3] = survival_wiggle_derivatives(h_base, knots, degree)?;
     for (channel, matrix) in [("B", &value), ("B'", &d1), ("B''", &d2), ("B'''", &d3)] {
         if matrix.ncols() != coefficient_width {
             return Err(format!(
@@ -443,6 +440,22 @@ impl SurvivalDynamicGeometry {
         }
         Ok(())
     }
+}
+
+/// The composed warp basis and its derivatives in order, from the value on. Each
+/// is evaluated: a derivative above the degree is exactly zero, and
+/// [`crate::wiggle::composed_warp_minimum_degree`] bounds the degree only from
+/// below, so no order the row program reads may be taken for zero (gam#2695).
+pub(crate) fn survival_wiggle_derivatives<const ORDERS: usize>(
+    q0: ndarray::ArrayView1<'_, f64>,
+    knots: &Array1<f64>,
+    degree: usize,
+) -> Result<[Array2<f64>; ORDERS], String> {
+    let mut derivatives = [const { None::<Array2<f64>> }; ORDERS];
+    for (order, derivative) in derivatives.iter_mut().enumerate() {
+        *derivative = Some(monotone_wiggle_basis_with_derivative_order(q0, knots, degree, order)?);
+    }
+    Ok(derivatives.map(|derivative| derivative.expect("every order was evaluated")))
 }
 
 pub(crate) fn survival_base_q_scalars(eta_t: f64, eta_ls: f64) -> SurvivalBaseQScalars {

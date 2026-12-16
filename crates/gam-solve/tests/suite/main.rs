@@ -3,8 +3,6 @@
 //! its dependency tree. One binary, same tests, same names.
 
 // `#[cfg(test)]` tells clippy that helpers in these modules are test code.
-// `#[cfg(test)]` tells clippy that helpers in these modules are test code.
-// `#[cfg(test)]` tells clippy that helpers in these modules are test code.
 #[cfg(test)]
 mod constrained_terminal_decrement_2668;
 #[cfg(test)]

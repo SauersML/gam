@@ -42,9 +42,10 @@ print(report.metrics)                   # mae, rmse, bias, r_squared
 model.plot(data, kind="observed_vs_predicted")
 ```
 
-`diagnose` compares predictions with any labelled table, so pass held-out rows to
-measure how well the model predicts. `model.residuals(data)` returns residuals
-alone.
+`diagnose` compares predictions with any table that has the response, so pass
+held-out rows to measure how well the model predicts. `model.residuals(data)`
+returns residuals alone. For a survival model use the
+[concordance](survival.md#survival-models) instead.
 
 | You see | Try |
 | --- | --- |
