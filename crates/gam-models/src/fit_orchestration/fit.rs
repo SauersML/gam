@@ -2870,153 +2870,69 @@ fn survival_unified_fit_result(
     // compute. The sibling conditional covariance right above was persisted for
     // the same reason under #2373; this is the other half of that fix.
     //
-    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the first-order
-    // rho-uncertainty correction `C = A·V_ρ·Aᵀ`, `A = Vb·U`, from the analytic
-    // LAML rho-Hessian the certificate judged (#2912). Column k of `U` is
-    // `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's range, in the identity-gauge
-    // coordinates `Vb` lives in, and railed coordinates carry no finite
-    // rho-variance (#2337 Thm 2.3); the custom-family mint goes through the same
-    // helper, which drops directions under the certificate's gradient floor. A
-    // refused interior keeps the typed absence: handing back `Vb` under a
-    // corrected request would silently under-report every interval.
+    // A fit whose lambda WAS selected publishes the covariance averaged over the
+    // uncertainty of rho, from the analytic LAML rho-Hessian the certificate judged
+    // (#2912), through the function the custom-family routes publish theirs with. The
+    // ambient law is corrected and then truncated to the cone, node by node (gam#3229).
+    // A refused interior keeps the typed absence: handing back `Vb` under a corrected
+    // request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (smoothing_corrected, smoothing_correction_absence) = if lambda_is_fixed {
-        (None, None)
-    } else {
-        // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
-        // correction is built from the ambient `Vb`, and the corrected law is
-        // truncated afterwards at its own `Vp`.
-        match (
-            ambient_conditional.as_ref(),
-            outer_hessian.as_ref(),
-            criterion_certificate.as_ref(),
-        ) {
-            (Some(v_cond), Some(outer_hessian), Some(certificate)) => {
-                let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                for rail in certificate.stationarity.rails() {
-                    if !excluded.contains(&rail.index) {
-                        excluded.push(rail.index);
-                    }
-                }
-                let mut u_mat = Array2::<f64>::zeros((beta.len(), lambdas.len()));
-                for (coordinate, block) in penalty_blocks.iter().enumerate() {
-                    let s_beta = block.matrix.dot(&beta.slice(s![block.range.clone()]));
-                    u_mat
-                        .slice_mut(s![block.range.clone(), coordinate])
-                        .scaled_add(lambdas[coordinate], &s_beta);
-                }
-                let no_gradient = Array1::<f64>::zeros(0);
-                match gam_custom_family::first_order_smoothing_correction(
-                    v_cond,
-                    &u_mat,
-                    outer_hessian,
-                    outer_gradient.as_ref().unwrap_or(&no_gradient),
-                    &excluded,
+    let mut smoothing_correction_absence = None;
+    let mut smoothing_corrected = None;
+    if let (false, Some(v_cond)) = (lambda_is_fixed, ambient_conditional.as_ref()) {
+        match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
+            (Some(outer_hessian), Some(certificate)) => {
+                let mut excluded = certificate.lambdas_railed.clone();
+                excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
+                let drifts: Vec<Array2<f64>> = penalty_blocks
+                    .iter()
+                    .zip(&lambdas)
+                    .map(|(block, &lambda)| {
+                        let mut drift = Array2::<f64>::zeros((beta.len(), beta.len()));
+                        drift
+                            .slice_mut(s![block.range.clone(), block.range.clone()])
+                            .scaled_add(lambda, &block.matrix);
+                        drift
+                    })
+                    .collect();
+                match gam_custom_family::smoothing_correction(
+                    gam_custom_family::CertifiedPosterior {
+                        v_cond,
+                        precision: penalized_hessian.as_array(),
+                        mode: &beta,
+                        constrained: constrained_posterior.as_mut(),
+                        drifts: &drifts,
+                        psi_scores: None,
+                        outer_hessian,
+                        outer_gradient: outer_gradient.as_ref().unwrap_or(&Array1::zeros(0)),
+                        excluded_outer: &excluded,
+                    },
                 )
-                .map_err(|reason| {
-                    format!("survival transformation smoothing correction: {reason}")
-                })? {
-                    Ok((correction, active_rank)) => (
-                        Some((
-                            correction,
-                            gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                active_rank,
-                                rho_dimension: lambdas.len(),
-                            },
-                        )),
-                        None,
-                    ),
-                    Err(absence) => (None, Some(absence)),
+                .map_err(|reason| format!("survival transformation: {reason}"))?
+                {
+                    Ok(correction) => smoothing_corrected = Some(correction),
+                    Err(absence) => smoothing_correction_absence = Some(absence),
                 }
             }
-            (Some(_), None, _) => {
+            (None, _) => {
                 log::debug!(
                     "[smoothing-correction] branch=unavailable reason=outer-hessian-not-published \
                      rho_dimension={}",
                     lambdas.len(),
                 );
-                (
-                    None,
-                    Some(gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
+                smoothing_correction_absence = Some(
+                    gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
                         reason: gam_solve::model_types::OuterHessianAbsence::NotPublished,
-                    }),
-                )
+                    },
+                );
             }
-            _ => (None, None),
-        }
-    };
-    // A constrained posterior's smoothing-corrected law is the θ-mixture of its
-    // node truncations (gam#3229), the object the custom-family routes publish
-    // through `attach_smoothing_mixture`: its covariance is the corrected
-    // covariance and a predictor reads its law, so the interval and the standard
-    // error describe one posterior. The drift of `H` along `ρ_k` is `λ_k S_k`
-    // over block k's range, in the identity gauge `H` lives in. A mixture the
-    // nodes cannot form leaves the first-order truncation below in place.
-    let mut mixture_covariance = None;
-    if let (false, Some(geometry), Some(_), Some(outer_hessian), Some(certificate)) = (
-        lambda_is_fixed,
-        constrained_posterior.as_mut(),
-        smoothing_corrected.as_ref(),
-        outer_hessian.as_ref(),
-        criterion_certificate.as_ref(),
-    ) && outer_hessian.nrows() == penalty_blocks.len()
-    {
-        let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-        for rail in certificate.stationarity.rails() {
-            if !excluded.contains(&rail.index) {
-                excluded.push(rail.index);
-            }
-        }
-        let p = beta.len();
-        let drifts: Vec<Array2<f64>> = penalty_blocks
-            .iter()
-            .enumerate()
-            .map(|(coordinate, block)| {
-                let mut drift = Array2::<f64>::zeros((p, p));
-                drift
-                    .slice_mut(s![block.range.clone(), block.range.clone()])
-                    .scaled_add(lambdas[coordinate], &block.matrix);
-                drift
-            })
-            .collect();
-        let no_gradient = Array1::<f64>::zeros(0);
-        match gam_custom_family::attach_smoothing_mixture(
-            geometry,
-            penalized_hessian.as_array(),
-            &drifts,
-            outer_hessian,
-            outer_gradient.as_ref().unwrap_or(&no_gradient),
-            &excluded,
-            0,
-        )
-        .map_err(|reason| format!("survival transformation smoothing mixture: {reason}"))?
-        {
-            None => {
-                mixture_covariance = geometry
-                    .smoothing_mixture()
-                    .and_then(|mixture| mixture.covariance().cloned());
-            }
-            Some(absence) => log::debug!(
-                "[smoothing-correction] survival transformation publishes the first-order \
-                 truncation: {absence}"
-            ),
+            (Some(_), None) => {}
         }
     }
     let covariance_corrected = if lambda_is_fixed {
         covariance_conditional.clone()
-    } else if mixture_covariance.is_some() {
-        mixture_covariance
     } else {
-        let ambient_corrected = smoothing_corrected
-            .as_ref()
-            .zip(ambient_conditional.as_ref())
-            .map(|((correction, _), v_cond)| v_cond + correction);
-        match (ambient_corrected, constrained_posterior.as_ref()) {
-            (Some(ambient), Some(geometry)) => {
-                Some(survival_truncated_covariance(geometry, &ambient)?)
-            }
-            (ambient, _) => ambient,
-        }
+        smoothing_corrected.as_ref().map(|correction| correction.covariance.clone())
     };
     covariance_corrected
         .as_ref()
@@ -3031,18 +2947,12 @@ fn survival_unified_fit_result(
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        // This lane computes only the first-order correction, so its retained
-        // first-order pair is its primary pair, as on the custom-family lane.
-        smoothing_correction: smoothing_corrected
-            .as_ref()
-            .map(|(correction, _)| correction.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|(_, method)| *method),
-        smoothing_correction_first_order: smoothing_corrected
-            .as_ref()
-            .map(|(correction, _)| correction.clone()),
+        smoothing_correction_method: smoothing_corrected.as_ref().map(|value| value.method),
         smoothing_correction_method_first_order: smoothing_corrected
             .as_ref()
-            .map(|(_, method)| *method),
+            .map(|value| value.method),
+        smoothing_correction: smoothing_corrected.as_ref().map(|value| value.first_order.clone()),
+        smoothing_correction_first_order: smoothing_corrected.map(|value| value.first_order),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,

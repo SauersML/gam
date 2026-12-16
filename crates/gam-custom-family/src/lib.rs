@@ -171,14 +171,9 @@ pub(crate) use anchored_continuation::*;
 pub use assembly::*;
 pub(crate) use blockwise_solve::*;
 pub(crate) use covariance::*;
-// Covariance helpers that are part of the public flat-namespace API: one consumed
-// by the relocated families (`crate::projected_linear_constraint_stationarity_vector`),
-// the first-order smoothing correction the single-cause survival fit mints
-// through (#2912), and the constrained smoothing mixture it attaches (#3229). Surface them publicly (the `pub(crate) use covariance::*` glob
-// above keeps them crate-internal).
 pub use covariance::{
-    attach_smoothing_mixture, first_order_smoothing_correction,
-    projected_linear_constraint_stationarity_vector,
+    CertifiedPosterior, SmoothingCorrection, projected_linear_constraint_stationarity_vector,
+    smoothing_correction,
 };
 pub use fit::*;
 pub use fit_result::*;
