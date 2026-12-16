@@ -45,6 +45,8 @@ pub(crate) use std::sync::Arc;
 mod block_correction_hessian;
 #[path = "block_quadrature_correction.rs"]
 mod block_quadrature_correction;
+#[path = "canonical_rows.rs"]
+mod canonical_rows;
 #[path = "gradient_hessian.rs"]
 mod gradient_hessian;
 #[path = "objective.rs"]

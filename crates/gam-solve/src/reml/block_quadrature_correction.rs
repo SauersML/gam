@@ -13,6 +13,7 @@
 //! so every call site is untouched.
 
 use super::*;
+use ndarray::ShapeBuilder;
 
 impl<'a> RemlState<'a> {
     /// Adaptive, block-local Laplace-to-sampling fallback for the inner
@@ -707,6 +708,14 @@ impl<'a> RemlState<'a> {
             }
         });
 
+        let canonical_rows = super::canonical_rows::CanonicalRows::new(
+            likelihood,
+            &inverse_link,
+            eta_hat.view(),
+            self.weights.view(),
+            phi,
+        )
+        .map(Arc::new);
         let target = Gam784BlockTarget {
             x_transformed: x_dense.as_ref(),
             block_design: Gam784BlockDesign::new(x_dense.as_ref(), &block_vecs),
@@ -718,6 +727,7 @@ impl<'a> RemlState<'a> {
             y: self.y.to_owned(),
             prior_weights: self.weights.to_owned(),
             row_measures: crate::pirls::DevianceRowMeasure::rows(self.weights.view(), -phi.ln()),
+            canonical_rows,
             likelihood: likelihood.clone(),
             inverse_link,
             phi,
@@ -833,16 +843,7 @@ impl<'a> RemlState<'a> {
             && (matches!(
                 pirls_result.exported_laplace_curvature,
                 crate::pirls::ExportedLaplaceCurvature::ObservedExact
-            ) || matches!(
-                (&reml_spec(likelihood).response, &target.inverse_link),
-                (
-                    ResponseFamily::Poisson,
-                    InverseLink::Standard(StandardLink::Log)
-                ) | (
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::Logit)
-                )
-            ));
+            ) || target.canonical_rows.is_some());
         let axis_split = match &latched_quadrature {
             Some(latch) => latch.axis_split,
             None => m >= 2 && exact_curvature,
@@ -854,13 +855,12 @@ impl<'a> RemlState<'a> {
                 },
             });
         }
-        // Whether `Δ_b` has a closed-form ρ-Hessian on this fit, and how its row
-        // curvature is read off the mode. It reads only the family, the link,
-        // the inner solve's curvature contract and the latched block shape, so
-        // it is one answer for the whole fit.
-        let hessian_support = super::block_correction_hessian::block_correction_row_curvature(
+        // Whether `Δ_b` has a closed-form ρ-Hessian on this fit. It reads only
+        // the family, the link, the inner solve's curvature contract and the
+        // latched block shape, so it is one answer for the whole fit.
+        let hessian_support = super::block_correction_hessian::block_correction_hessian_support(
             pirls_result,
-            &target.inverse_link,
+            &target,
             axis_split,
             m,
         );
@@ -1281,7 +1281,7 @@ impl<'a> RemlState<'a> {
         // smoothing-corrected covariance refuses with that reason. An
         // evaluation that does not ask for the Hessian does not pay for it.
         let cost_hessian = match &hessian_support {
-            Ok(curvature) if want_hessian => {
+            Ok(()) if want_hessian => {
                 let piece_rules: Vec<super::block_correction_hessian::PieceRule<'_>> = pieces
                     .iter()
                     .map(|piece| match &piece.composite_nodes {
@@ -1296,7 +1296,6 @@ impl<'a> RemlState<'a> {
                 let second_order = super::block_correction_hessian::block_correction_cost_hessian(
                     &target,
                     &super::block_correction_hessian::BlockCorrectionHessianInputs {
-                        curvature: *curvature,
                         axis_split,
                         piece_rules: &piece_rules,
                         evals: &evals,
@@ -1608,6 +1607,7 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
         weights_obs_log_abs: target.weights_obs_log_abs.clone(),
         y: target.y.clone(),
         row_measures: target.row_measures.clone(),
+        canonical_rows: target.canonical_rows.clone(),
         prior_weights: target.prior_weights.clone(),
         likelihood: target.likelihood.clone(),
         inverse_link: target.inverse_link.clone(),
@@ -1999,7 +1999,7 @@ fn mixed_axis_term(
     let mut e_t = Array1::<f64>::zeros(m);
     let mut e_tt = Array2::<f64>::zeros((m, m));
     let mut e_neg_score = Array1::<f64>::zeros(n);
-    let mut e_t_neg_score = Array2::<f64>::zeros((n, m));
+    let mut e_t_neg_score = Array2::<f64>::zeros((n, m).f());
     let fixed_bytes = n
         .saturating_mul(m + 1)
         .saturating_mul(std::mem::size_of::<f64>());
@@ -2023,10 +2023,10 @@ fn mixed_axis_term(
                 }
             }
             e_neg_score.scaled_add(weight, &score);
-            for r in 0..m {
-                e_t_neg_score
-                    .column_mut(r)
-                    .scaled_add(weight * t[r], &score);
+            for (mut column, &t_r) in e_t_neg_score.columns_mut().into_iter().zip(&t) {
+                if t_r != 0.0 {
+                    column.scaled_add(weight * t_r, &score);
+                }
             }
         }
         Ok(())
