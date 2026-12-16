@@ -175,7 +175,6 @@ impl AffineFaceReml {
             parts,
             self.tangent.ywy[0],
             cache.penalty_eigenvalues.len() + 1,
-            spectrum_perturbation(cache, rho),
             self.residual_df(),
         );
         value += self.tangent.observation_measure;

@@ -4140,18 +4140,11 @@ impl FittedModel {
                         .sum();
                     let g0 = smooth_start + offset_in_smooth;
                     let beta_term = fit.beta.slice(ndarray::s![g0..g0 + term_cols]).to_owned();
-                    let weights = gam_terms::basis::measure_jet_function_weights(
-                        centers.view(),
-                        frozen.masses.view(),
-                        mj.length_scale,
-                        transform.dot(&beta_term).view().insert_axis(ndarray::Axis(1)),
-                    )
-                    .map_err(|error| FittedModelError::PayloadCorrupt {
-                        reason: format!("measure-jet term '{}': {error}", term.name),
-                    })?;
+                    // Lift to raw representer+head coefficients z_full = Z·β̂_term.
+                    let z_full = transform.dot(&beta_term);
                     let head_width = m_aug - m;
-                    let (representers, head_coeffs) =
-                        weights.column(0).split_at(ndarray::Axis(0), m);
+                    let rep = z_full.slice(ndarray::s![..m]).to_owned();
+                    let head_coeffs = z_full.slice(ndarray::s![m..]).to_owned();
                     // The AFFINE head lift (#2751): the head block spans the
                     // energy's whole null space, constant included, so the
                     // reconstruction has to rebuild the same object the design
@@ -4183,10 +4176,10 @@ impl FittedModel {
                         match gam_terms::basis::measure_jet_ambient_gradient(
                             queries.row(i),
                             centers.view(),
-                            representers,
+                            rep.view(),
                             mj.length_scale,
                             head_t.as_ref().map(|t| t.view()),
-                            head_coeffs,
+                            head_coeffs.view(),
                         ) {
                             Ok(grad) => {
                                 let norm_sq: f64 = grad.iter().map(|g| g * g).sum();
