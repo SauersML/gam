@@ -38,12 +38,13 @@ fn the_error_of_the_default_smooth_falls_with_the_number_of_rows() {
 
 /// One sample can keep a little curvature and even earn a larger basis, so this looks at the
 /// medians of five. The basis keeps its first size: two functions of the null space and the
-/// cube root of n more, less one for the intercept (#3331). For noise the degrees of freedom
-/// are mostly 0, with a spread below 1.
+/// cube root of n more, less one for the intercept (#3331). On noise each of the two penalties
+/// leaves nothing in about two samples of three, so both do in fewer than half of them. The rest
+/// keep the line or a bend, which is one or two degrees of freedom.
 #[test]
 fn the_default_smooth_of_a_line_or_of_noise_stays_small() {
     let truths: [(f64, f64, fn(f64) -> f64); 2] =
-        [(0.0, 1.0, |_| 0.0), (1.0, 0.5, |x| 2.0 * x - 1.0)];
+        [(0.0, 2.0, |_| 0.0), (1.0, 0.5, |x| 2.0 * x - 1.0)];
     for (expected, limit, truth) in truths {
         let fits = [1, 2, 3, 4, 5].map(|seed| fit(4_000, seed, truth));
         let (mut columns, mut edf) = (fits.map(|fit| fit.1), fits.map(|fit| fit.2));

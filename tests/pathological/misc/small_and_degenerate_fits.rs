@@ -153,7 +153,8 @@ fn a_basis_larger_than_the_data_recovers_the_truth() {
 }
 
 /// A cubic regression spline has one function per value, and was refused if it was asked for
-/// more functions than there are values (#1541, #1542). The default basis was once larger.
+/// more functions than there are values (#1541, #1542). The default basis was once larger. Two
+/// values are too few for it, and the B-splines in its place keep the size that was asked for.
 #[test]
 fn smooths_over_few_values_recover_the_mean_at_each() {
     let mut rng = TestRng::new(1541);
@@ -191,7 +192,7 @@ fn smooths_over_few_values_recover_the_mean_at_each() {
         let miss = (0..900).fold(0.0, |worst: f64, i| worst.max((fitted[i] - truth(i)).abs()));
         eprintln!("{formula}: {miss:.3}");
         let columns = fit.design.design.ncols();
-        assert!(formula.contains('g') || columns <= 3, "{formula} has {columns} columns");
+        assert!(!formula.starts_with("y ~") || columns <= 3, "{formula} has {columns} columns");
         assert!(miss < 0.12, "{formula} misses a mean by {miss}");
     }
 }

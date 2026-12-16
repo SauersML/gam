@@ -163,7 +163,9 @@ fn assert_same_table(what: &str, fits: [&StandardFitResult; 2], tolerance: f64) 
     assert_eq!([one.len(), other.len()], [2; 2], "{what}");
     for (one, other) in one.iter().zip(&other) {
         let [a, b] = [one, other].map(|row| {
-            let (statistic, p) = (row.chi_sq.expect("a statistic"), row.pvalue.expect("a p"));
+            let (Some(statistic), Some(p)) = (row.chi_sq, row.pvalue) else {
+                panic!("{what}, {}: no test, {:?}", row.name, row.pvalue_unavailable);
+            };
             [row.edf, row.ref_df, statistic, p]
         });
         for (a, b) in a.into_iter().zip(b) {
