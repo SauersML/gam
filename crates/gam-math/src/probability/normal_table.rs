@@ -529,7 +529,8 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::double_double::{BoundedDoubleDouble, DoubleDouble};
+    use crate::double_double::DoubleDouble;
+    use crate::double_double::test_support::BoundedDoubleDouble;
     use crate::probability::{normal_left_tail_ratios, normal_pdf, normal_pdf_bounded};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};
 
