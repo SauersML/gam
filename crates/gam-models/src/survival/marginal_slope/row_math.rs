@@ -174,7 +174,7 @@ pub(crate) fn survival_pilot_irls_row_metric_at_eta(
 /// is intentionally β-independent so the resulting W metric depends only on
 /// data + spec offsets and the cross-block orthogonalisation remains a one-
 /// shot construction-time step. Used to weight the W-metric inner product
-/// in `install_compiled_flex_block_into_runtime` (both flex paths).
+/// of the flex blocks' identifiability install.
 pub(crate) fn survival_rigid_pilot_eta(
     n: usize,
     z_primary: &Array1<f64>,

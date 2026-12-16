@@ -1054,30 +1054,20 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
     } else {
         None
     };
-    // `location_anchor_design` was built above (alongside the non-rigid
-    // pilot η) and is reused here for the cross-block residualisation
-    // calls. Keeping the construction at one site means the
-    // predict-time `anchor_correction_matrix` width contract — survival
-    // prediction routes through `BernoulliMarginalSlopePredictor`
-    // (`survival_predict.rs:2458`) which passes
-    // `[time_block.design_exit | timewiggle_exit | cov_design]` and
-    // `predict.rs:1158` treats AS-IS as the parametric anchor — is
-    // satisfied by a single source of truth.
-    // Score-warp: build the scalar base DeviationPrepared, apply cross-
-    // block identifiability reparameterisation against the parametric
-    // anchor union (marginal + slope) on the underlying runtime, then
-    // re-stripe across z coordinates. Reparameterising on the scalar base
-    // BEFORE the direct-sum striping is the principled order: the per-z
-    // stripes share a single runtime, so installing the W-metric residual
-    // (`anchor_residual` + cached `anchor_rows_at_training`) once means
-    // every stripe inherits the same orthogonal-complement basis when
-    // `design_at_training_with_residual` is called. Without this, the
-    // score-warp block carries its own constant / low-order η-polynomial
-    // direction on every z stripe, producing the alias pencil
-    //   score_warp_dev[k] ≡ marginal_surface[m] ≡ slope_surface[ℓ]
-    // and (against the already-reparameterised link-dev) the
-    //   score_warp_dev[k] ≡ link_dev[k]
-    // overlap chain documented by the identifiability audit.
+    // Each flexible block keeps the directions the location and slope designs leave
+    // free at the training rows. The selection is a change of basis with nothing to
+    // subtract per row, so the likelihood, the calibration nodes and prediction all
+    // read the same function. The score warp is reduced before it is striped across
+    // the scores, since the stripes share one runtime.
+    let mut flex_anchors = Vec::new();
+    if spec.score_warp.is_some() || spec.link_dev.is_some() {
+        for design in [&location_anchor_design, &slope_design.design] {
+            let dense = design
+                .try_to_dense_arc("survival marginal-slope flex anchor")
+                .map_err(FitFailure::input)?;
+            flex_anchors.push(dense.as_ref().clone());
+        }
+    }
     let score_warp_prepared = if let Some(cfg) = spec.score_warp.as_ref() {
         let score_dim = spec.z.ncols();
         if score_dim == 0 {
@@ -1088,17 +1078,17 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         }
         let mut base = build_score_warp_deviation_block_from_seed(&z_primary, cfg)
             .map_err(crate::gamlss::wiggle_basis_failure)?;
-        let parametric_anchors: [(&DesignMatrix, ParametricAnchorBlock); 2] = [
-            (&location_anchor_design, ParametricAnchorBlock::Marginal),
-            (&slope_design.design, ParametricAnchorBlock::Slope),
-        ];
-        let outcome = install_compiled_flex_block_into_runtime(
+        let basis = base
+            .runtime
+            .design(&z_primary)
+            .map_err(FitFailure::unclassified)?;
+        let outcome = install_bms_flex_block_on_total_jacobian(
             &mut base,
-            &z_primary,
             cfg,
-            &parametric_anchors,
-            &[],
+            &basis,
+            &flex_anchors,
             &cross_block_pilot_w,
+            &z_primary,
         )
         .map_err(FitFailure::unclassified)?;
         match outcome {
@@ -1143,56 +1133,26 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             cfg,
         )
         .map_err(crate::gamlss::wiggle_basis_failure)?;
-        // Cross-block identifiability: residualise the link-deviation
-        // basis against the parametric anchor union (marginal + slope
-        // designs) at training rows so its column span is orthogonal
-        // to span(X_marginal, X_slope). Without this, the link-dev
-        // basis's constant / low-order η-polynomial directions are
-        // exactly the constant columns carried by marginal_surface and
-        // slope_surface, producing the alias pencil
-        //   link_dev[k] ≡ marginal_surface[m] ≡ slope_surface[ℓ]
-        // documented by the identifiability audit (joint rank collapse
-        // from 51 → 38 on the large-scale binary-outcome fit). After
-        // the W-metric eigendecomposition installs `T_lw` on the
-        // DeviationRuntime, the joint design has full numerical column
-        // rank with respect to (marginal, slope) and the joint
-        // penalised Hessian satisfies `σ_min(joint H + S) ≥ λ_min(S) > 0`
-        // for every β. This mirrors the BMS construction site at
-        // bernoulli_marginal_slope.rs:18236, transplanted here because
-        // SMGS had no cross-block reparam call. The W metric routed in
-        // here is the survival row neg-log Hessian diagonal wrt η₁ at the
-        // rigid pooled-probit pilot η (see `cross_block_pilot_w` above —
-        // matches `u2_eta1` in `row_primary_closed_form`); this is the
-        // inner product the joint penalised Hessian sees during PIRLS, so
-        // `Aᵀ W C̃ = 0` after the reparam survives into PIRLS rather than
-        // holding only under uniform `spec.weights`.
-        // Thread the now-reparameterised score-warp basis at training rows
-        // as a flex-evaluation anchor so the link-deviation basis is jointly
-        // orthogonal to span(marginal, slope, score_warp). Mirrors BMS at
-        // bernoulli_marginal_slope.rs:18291-18307. For the per-z striped
-        // score-warp, only the primary-coordinate basis is needed as a flex
-        // anchor (score-warp's per-z stripes share a single underlying
-        // basis, all in the same orthogonal complement of the parametric
-        // anchors after the score-warp reparam above), so we evaluate the
-        // reparameterised runtime at z_primary.
-        let score_warp_anchor_design = score_warp_prepared
-            .as_ref()
-            .map(|sw| sw.runtime.design_at_training_with_residual(&z_primary))
-            .transpose()
-            .map_err(FitFailure::invariant)?;
-        let parametric_anchors: [(&DesignMatrix, ParametricAnchorBlock); 2] = [
-            (&location_anchor_design, ParametricAnchorBlock::Marginal),
-            (&slope_design.design, ParametricAnchorBlock::Slope),
-        ];
-        let flex_anchor_slot: Option<&Array2<f64>> = score_warp_anchor_design.as_ref();
-        let flex_anchors: Vec<&Array2<f64>> = flex_anchor_slot.into_iter().collect();
-        let outcome = install_compiled_flex_block_into_runtime(
+        // The link deviation is also kept free of the score warp. The warp's stripes
+        // share one basis, so the primary score's stands for all of them.
+        if let Some(warp) = score_warp_prepared.as_ref() {
+            flex_anchors.push(
+                warp.runtime
+                    .design(&z_primary)
+                    .map_err(FitFailure::invariant)?,
+            );
+        }
+        let basis = prepared
+            .runtime
+            .design(&q0_seed)
+            .map_err(FitFailure::unclassified)?;
+        let outcome = install_bms_flex_block_on_total_jacobian(
             &mut prepared,
-            &q0_seed,
             cfg,
-            &parametric_anchors,
+            &basis,
             &flex_anchors,
             &cross_block_pilot_w,
+            &q0_seed,
         )
         .map_err(FitFailure::unclassified)?;
         match outcome {

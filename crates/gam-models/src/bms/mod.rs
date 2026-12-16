@@ -4663,6 +4663,5 @@ pub(crate) use gradient_paths::{
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
 pub(crate) use install_flex::{
-    install_bms_flex_block_on_total_jacobian, install_compiled_flex_block_into_runtime,
-    project_monotone_feasible_beta,
+    install_bms_flex_block_on_total_jacobian, project_monotone_feasible_beta,
 };

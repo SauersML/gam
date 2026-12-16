@@ -23,7 +23,7 @@
 //
 // # BMS flex-block path
 //
-// `crate::families::bms::install_compiled_flex_block_into_runtime`
+// `crate::families::bms::install_bms_flex_block_on_total_jacobian`
 // is now a thin spec-builder → audit → compile → install wrapper:
 //
 //   1. `build_bms_flex_block_context` densifies anchors, stacks N_train, and
@@ -35,7 +35,7 @@
 //   3. `crate::families::compiler::compile` does the W-metric
 //      Gram + eigendecomp to produce the V selector and anchor-correction M.
 //   4. The compiled V/M are installed into the `DeviationRuntime`
-//      (`install_compiled_flex_block`), and the block design + penalties are
+//      (`DeviationRuntime::select_directions`), and the block design + penalties are
 //      rebuilt in the new basis.
 //
 // `FlexEvaluation` anchors (an earlier flex block's training-row evaluation)

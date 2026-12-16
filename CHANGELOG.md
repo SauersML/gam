@@ -11,6 +11,10 @@
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
   Saved multinomial models have to be fitted again.
 
+- **A survival marginal-slope model with a score warp or a link deviation predicts the function it
+  was fitted with.** Prediction subtracted a projection of the flexible block onto the other blocks
+  that the likelihood never used. Such models have to be fitted again.
+
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
   searched gradient-only and reached the terminal certificate with no curvature to price the
