@@ -3593,7 +3593,6 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         resolvedspec,
         best,
         spatial_terms,
-        ..
     } = spatial_kappa_incumbent(
         data.view(),
         y.view(),

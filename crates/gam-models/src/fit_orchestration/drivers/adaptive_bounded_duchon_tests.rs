@@ -679,6 +679,94 @@ mod adaptive_bounded_duchon_tests {
         );
     }
 
+    /// The slope is 2 and its bound is 1, so the same model without the bound has another
+    /// criterion altogether. The fit has to report the criterion of the model it ships: the one
+    /// the shipped spec gives when it is fitted again at the length scale that was found.
+    #[test]
+    fn a_bounded_fit_with_a_searched_length_scale_ships_its_own_criterion() {
+        let n = 120usize;
+        let step = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let data = Array2::from_shape_fn((n, 2), |(i, j)| {
+            let along = (i as f64 + 0.5) / n as f64;
+            -1.0 + 2.0 * if j == 0 { (i as f64 * step).fract() } else { along }
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            let noise = 0.2 * (37.0 * i as f64).sin();
+            2.0 * data[[i, 0]] + (4.0 * data[[i, 1]]).sin() + noise
+        });
+        let model = |coefficient_geometry: LinearCoefficientGeometry| TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x".to_string(),
+                feature_col: 0,
+                feature_cols: vec![0],
+                categorical_levels: vec![],
+                double_penalty: false,
+                coefficient_geometry,
+                coefficient_min: None,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "z".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![1],
+                    spec: gam_terms::basis::MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
+                        length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                        nu: gam_terms::basis::MaternNu::FiveHalves,
+                        include_intercept: false,
+                        double_penalty: false,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+                joint_null_rotation: None,
+            }],
+            level: Default::default(),
+        };
+        let (weights, offset) = (Array1::ones(n), Array1::zeros(n));
+        let options = FitOptions { compute_inference: false, ..FitOptions::default() };
+        let search = |geometry: LinearCoefficientGeometry| {
+            fit_term_collectionwith_spatial_length_scale_optimization(
+                data.view(),
+                y.clone(),
+                weights.clone(),
+                offset.clone(),
+                &model(geometry),
+                LikelihoodSpec::gaussian_identity(),
+                &options,
+                &SpatialLengthScaleOptimizationOptions::default(),
+            )
+            .expect("fit with a searched length scale")
+        };
+        let prior = BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 };
+        let shipped = search(LinearCoefficientGeometry::Bounded { min: 0.0, max: 1.0, prior });
+        assert!(shipped.kappa_timing.is_some(), "the length scale was not searched");
+        let again = fit_term_collection_forspec(
+            data.view(),
+            y.view(),
+            weights.view(),
+            offset.view(),
+            &shipped.resolvedspec,
+            LikelihoodSpec::gaussian_identity(),
+            &options,
+        )
+        .expect("the shipped spec fitted again");
+        let unbounded = search(LinearCoefficientGeometry::Unconstrained);
+        let (shipped, again) = (fit_score(&shipped.fit), fit_score(&again.fit));
+        let bound_costs = again - fit_score(&unbounded.fit);
+        assert!(bound_costs > 1.0, "the bound does not bind: it costs {bound_costs:e}");
+        assert!(
+            (shipped - again).abs() < 1e-3 * bound_costs,
+            "the fit reports {shipped}, its own model gives {again}; the bound costs {bound_costs}"
+        );
+    }
+
     #[test]
     fn bounded_fit_geometry_precision_is_on_user_scale() {
         use gam_linalg::faer_ndarray::FaerCholesky;
