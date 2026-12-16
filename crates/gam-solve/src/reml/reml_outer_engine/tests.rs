@@ -828,10 +828,11 @@ fn assert_weighted_fused_kernel_gate(
     // Production naive: full block trace, then subtract the fractional det1.
     let naive = op.trace_logdet_block_local(&s_k_full[target], lambdas[target], 0, p) - det1_k;
     // Production weighted fused.
+    let root = psd_root(&s_k_full[target]);
     let (fused, weight_sum) = op.fused_logdet_gradient_weighted_block(
         0,
         &s_k_full[target],
-        &psd_root(&s_k_full[target]),
+        &root,
         0,
         p,
         lambdas[target],
@@ -849,9 +850,8 @@ fn assert_weighted_fused_kernel_gate(
     // fused method sums naively — ground truth for the gradient value.
     let g_block = op.g_factor.slice(ndarray::s![0..p, ..]);
     let sg = s_k_full[target].dot(&g_block);
-    let s_k_u = s_k_full[target].dot(&op.eigenvectors);
-    let wt_u = gam_linalg::faer_ndarray::fast_atb(ws, &op.eigenvectors);
-    let wt_sku = gam_linalg::faer_ndarray::fast_atb(ws, &s_k_u);
+    let through = root.dot(ws).dot(&ws.t().dot(&op.eigenvectors));
+    let direct = root.dot(&op.eigenvectors);
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     for j in 0..op.n_dim {
@@ -861,13 +861,7 @@ fn assert_weighted_fused_kernel_gate(
                 .zip(g_block.column(j).iter())
                 .map(|(&a, &b)| a * b)
                 .sum::<f64>();
-        let w_j = lambdas[target]
-            * wt_u
-                .column(j)
-                .iter()
-                .zip(wt_sku.column(j).iter())
-                .map(|(&a, &b)| a * b)
-                .sum::<f64>();
+        let w_j = lambdas[target] * through.column(j).dot(&direct.column(j));
         let d = trace_j - w_j;
         let t = sum + d;
         if sum.abs() >= d.abs() {
