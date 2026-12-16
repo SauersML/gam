@@ -247,12 +247,10 @@ jobs:
         # produced the orphans in the first place, and the guard now requires a
         # step that covers the directory.
         #
-        # `bench` is a namespace package (no __init__.py) imported as
-        # `bench.pygam_compare`, so the repo root must be importable —
-        # but putting the repo root itself on sys.path would shadow the
-        # installed wheel with the source `./gamfit`, which has no compiled
-        # `_rust`. A directory holding only
-        # a symlink to `bench/` gives the package without the shadow.
+        # `bench` is a namespace package (no __init__.py), so its parent must be
+        # importable. The repo root itself would shadow the installed wheel with
+        # the source `./gamfit`, which has no compiled `_rust`; a directory holding
+        # only a symlink to `bench/` does not.
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
