@@ -9,9 +9,7 @@ use crate::quadrature::{
 };
 use crate::survival::lognormal_kernel::latent_cloglog_inverse_link_jet;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::mixture_link::{
-    InverseLinkJet, inverse_link_jet_for_family_public, mixture_inverse_link_jet,
-};
+use gam_solve::mixture_link::{InverseLinkJet, inverse_link_jet_for_family_public};
 use ndarray::{Array1, ArrayView1};
 
 /// The response scale of a fitted likelihood: its inverse link, and the
@@ -60,26 +58,6 @@ pub fn strategy_from_fit(
         family.clone()
     };
     Ok(strategy_for_spec(&spec))
-}
-
-/// Compute `(mean, variance)` of a Bernoulli probability `p(η)` integrated
-/// against `η ~ N(eta, se_eta²)` via the joint `(p, p²)` adaptive Gauss-Hermite
-/// rule.
-#[inline]
-fn posterior_mv_from_prob_kernel<F>(
-    quadctx: &QuadratureContext,
-    eta: f64,
-    se_eta: f64,
-    prob: F,
-) -> (f64, f64)
-where
-    F: Fn(f64) -> f64,
-{
-    let (m1, m2) = normal_expectation_1d_adaptive_pair(quadctx, eta, se_eta, |x| {
-        let p = prob(x);
-        (p, p * p)
-    });
-    (m1, (m2 - m1 * m1).max(0.0))
 }
 
 impl ResolvedFamilyStrategy {
@@ -188,29 +166,34 @@ impl ResolvedFamilyStrategy {
             (
                 _,
                 InverseLink::Standard(_) | InverseLink::Sas(_) | InverseLink::BetaLogistic(_),
-            ) => {
-                Ok(posterior_mv_from_prob_kernel(quadctx, eta, se_eta, |x| {
-                    self.inverse_link(x).unwrap_or(f64::NAN)
-                }))
-            }
-            (_, InverseLink::LatentCLogLog(state)) => {
-                let m1 = self.posterior_mean(quadctx, eta, se_eta)?;
-                let m2 = normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
-                    latent_cloglog_inverse_link_jet(quadctx, x, state.latent_sd)
-                        .map(|jet| jet.mean * jet.mean)
-                        .unwrap_or(f64::NAN)
-                });
-                Ok((m1, (m2 - m1 * m1).max(0.0)))
-            }
-            (_, InverseLink::Mixture(state)) => {
-                let m1 = self.posterior_mean(quadctx, eta, se_eta)?;
-                let m2 = normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
-                    let p = mixture_inverse_link_jet(state, x).mu;
-                    p * p
-                });
-                Ok((m1, (m2 - m1 * m1).max(0.0)))
+            ) => self.quadrature_meanvariance(quadctx, eta, se_eta),
+            (_, InverseLink::LatentCLogLog(_) | InverseLink::Mixture(_)) => {
+                let mean = self.posterior_mean(quadctx, eta, se_eta)?;
+                let (_, variance) = self.quadrature_meanvariance(quadctx, eta, se_eta)?;
+                Ok((mean, variance))
             }
         }
+    }
+
+    /// Mean and variance of `p(η) = g⁻¹(η)` under `η ~ N(eta, se_eta²)`, for a link
+    /// with no closed second moment.
+    ///
+    /// Both are moments of the departure `p(η) − p(eta)`. `E[p²] − E[p]²` is smaller
+    /// than its terms by about `(p′·se_eta/p)²`, so at a small `se_eta` no digit of
+    /// it is left. A node the link refuses makes the variance NaN, not zero.
+    fn quadrature_meanvariance(
+        &self,
+        quadctx: &QuadratureContext,
+        eta: f64,
+        se_eta: f64,
+    ) -> Result<(f64, f64), EstimationError> {
+        let centre = self.inverse_link(eta)?;
+        let (shift, square) = normal_expectation_1d_adaptive_pair(quadctx, eta, se_eta, |x| {
+            let departure = self.inverse_link(x).unwrap_or(f64::NAN) - centre;
+            (departure, departure * departure)
+        });
+        let variance = square - shift * shift;
+        Ok((centre + shift, if variance < 0.0 { 0.0 } else { variance }))
     }
 
     /// `E[1 − g⁻¹(η)]` under `η ~ N(eta, se_eta²)` for a response whose mean is a
@@ -475,6 +458,43 @@ mod log_link_public_jet_tests {
                 log.posterior_meanvariance(&quadctx, eta, se).unwrap(),
                 lognormal_meanvariance(eta, se)
             );
+        }
+    }
+
+    /// At `se = 1e-7` the variance is the delta method's `(p′·se)²`; `E[p²] − E[p]²`
+    /// has no digit of it. At a wide `se` the two agree.
+    #[test]
+    fn quadrature_variances_survive_a_small_standard_error() {
+        use gam_problem::{LatentCLogLogState, LinkComponent, MixtureLinkState, SasLinkState};
+        let shape = SasLinkState { epsilon: 0.2, log_delta: -0.1, delta: (-0.1_f64).exp() };
+        let links = [
+            InverseLink::Standard(StandardLink::LogLog),
+            InverseLink::Standard(StandardLink::Cauchit),
+            InverseLink::Sas(shape),
+            InverseLink::BetaLogistic(shape),
+            InverseLink::LatentCLogLog(LatentCLogLogState::new(0.4).unwrap()),
+            InverseLink::Mixture(MixtureLinkState {
+                components: vec![LinkComponent::Probit, LinkComponent::CLogLog],
+                rho: ndarray::array![0.0],
+                pi: ndarray::array![0.5, 0.5],
+            }),
+        ];
+        let quadctx = QuadratureContext::new();
+        let eta = 0.4;
+        for link in links {
+            let strategy = strategy_for_spec(&LikelihoodSpec::new(ResponseFamily::Binomial, link));
+            let name = strategy.spec.pretty_name();
+            let se = 1.0e-7;
+            let (_, variance) = strategy.posterior_meanvariance(&quadctx, eta, se).unwrap();
+            let delta = (strategy.inverse_link_jet(eta).unwrap().d1 * se).powi(2);
+            assert!((variance / delta - 1.0).abs() < 1.0e-5, "{name}: {variance:e} vs {delta:e}");
+
+            let (mean, variance) = strategy.posterior_meanvariance(&quadctx, eta, 0.3).unwrap();
+            let second = normal_expectation_1d_adaptive(&quadctx, eta, 0.3, |x| {
+                strategy.inverse_link(x).unwrap().powi(2)
+            });
+            let direct = second - mean * mean;
+            assert!((variance / direct - 1.0).abs() < 1.0e-6, "{name}: {variance:e} vs {direct:e}");
         }
     }
 
