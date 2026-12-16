@@ -203,15 +203,23 @@ impl<L: RowLikelihood<K>, const K: usize> CustomFamily for RowFamily<L, K> {
     }
 }
 
-/// The fitted coefficients of each block.
-fn fit<L: RowLikelihood<K> + 'static, const K: usize>(
-    likelihood: L,
-    designs: [Array2<f64>; K],
+/// The least a user can write: `evaluate`, and the default for everything else.
+#[derive(Clone)]
+struct EvaluateOnly<F>(F);
+
+impl<F: CustomFamily> CustomFamily for EvaluateOnly<F> {
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        self.0.evaluate(states)
+    }
+}
+
+/// One block of coefficients per predictor.
+fn blocks<const K: usize>(
+    designs: &[Array2<f64>; K],
     penalties: &[(PenaltyMatrix, usize)],
     start: Option<[Array1<f64>; K]>,
-) -> [Array1<f64>; K] {
-    gam::init_parallelism();
-    let specs: Vec<ParameterBlockSpec> = designs
+) -> Vec<ParameterBlockSpec> {
+    designs
         .iter()
         .enumerate()
         .map(|(a, design)| ParameterBlockSpec {
@@ -224,7 +232,18 @@ fn fit<L: RowLikelihood<K> + 'static, const K: usize>(
             initial_beta: start.as_ref().map(|start| start[a].clone()),
             ..ParameterBlockSpec::defaults()
         })
-        .collect();
+        .collect()
+}
+
+/// The fitted coefficients of each block.
+fn fit<L: RowLikelihood<K> + 'static, const K: usize>(
+    likelihood: L,
+    designs: [Array2<f64>; K],
+    penalties: &[(PenaltyMatrix, usize)],
+    start: Option<[Array1<f64>; K]>,
+) -> [Array1<f64>; K] {
+    gam::init_parallelism();
+    let specs = blocks(&designs, penalties, start);
     let options = BlockwiseFitOptions {
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
@@ -487,8 +506,9 @@ impl RowLikelihood<1> for IdentityPoisson {
     }
 }
 
-/// Without a penalty the fit solves the likelihood equations, and it lies within
-/// the 99.9% region of the truth.
+/// Without a penalty the fit solves the likelihood equations, with and without a
+/// joint Hessian from the family. It lies within the 99.9% region of the truth, and
+/// the covariance of the bare family is the inverse of the information.
 #[test]
 fn identity_poisson_solves_its_likelihood_equations() {
     const N: usize = 500;
@@ -503,15 +523,34 @@ fn identity_poisson_solves_its_likelihood_equations() {
         .map(|&mean| Poisson::new(mean).expect("a mean").sample(&mut rng))
         .collect();
     let level = array![y.iter().sum::<f64>() / N as f64, 0.0, 0.0, 0.0];
-    let [beta] = fit(IdentityPoisson(y.clone()), [design.clone()], &[], Some([level]));
+    let start = Some([level]);
+    let [beta] = fit(IdentityPoisson(y.clone()), [design.clone()], &[], start.clone());
+    let bare = EvaluateOnly(RowFamily {
+        likelihood: IdentityPoisson(y.clone()),
+        designs: [design.clone()],
+    });
+    let options = BlockwiseFitOptions {
+        compute_covariance: true,
+        ..BlockwiseFitOptions::default()
+    };
+    let bare = fit_custom_family(&bare, &blocks(&[design.clone()], &[], start), &options)
+        .expect("a family with nothing but evaluate fits");
 
+    for (family, beta) in [("full", &beta), ("bare", &bare.blocks[0].beta)] {
+        let mean = design.dot(beta);
+        let residual = Array1::from_iter(y.iter().zip(&mean).map(|(y, mean)| y / mean - 1.0));
+        let score = design.t().dot(&residual);
+        assert!(score.iter().all(|s| s.abs() < 1e-4), "{family} family: score {score}");
+    }
     let mean = design.dot(&beta);
-    let residual = Array1::from_iter(y.iter().zip(&mean).map(|(y, mean)| y / mean - 1.0));
-    let score = design.t().dot(&residual);
+    let information = design.t().dot(&(&design / &mean.view().insert_axis(Axis(1))));
+    let covariance = bare.covariance_conditional.as_ref().expect("the covariance asked for");
+    // The trace of their product: one for each of the four coefficients.
+    let ratio = (covariance * &information).sum() / 4.0;
+    assert!((ratio - 1.0).abs() < 0.1, "variances {ratio:.3} times the inverse information");
     let distance: f64 = std::iter::zip(design.dot(&(&beta - &truth)), &mean)
         .map(|(error, mean)| error * error / mean)
         .sum();
-    println!("poisson: score {score:.2e}, squared distance {distance:.2} on 4 coefficients");
-    assert!(score.iter().all(|s| s.abs() < 1e-4), "score {score}");
+    println!("poisson: squared distance {distance:.2} on 4 coefficients, variances {ratio:.3}");
     assert!(distance < 18.5, "squared distance {distance:.2}");
 }

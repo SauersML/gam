@@ -37,6 +37,7 @@ fn periodic_basis_repeats_and_sums_to_one() {
             };
             let x = Array1::from_iter((0..60).map(|i| i as f64 / 60.0 * period));
             let basis = periodic(&x, degree, k, (0.0, period)).expect("the basis builds");
+            assert_eq!(basis.ncols(), k, "{what}");
             let (ones, zeros) = (Array2::ones((60, 1)), Array2::zeros((60, 1)));
             let total = |rows: &Array2<f64>| rows.sum_axis(Axis(1)).insert_axis(Axis(1));
             assert_close(&total(&basis), &ones, 1e-10, &what);

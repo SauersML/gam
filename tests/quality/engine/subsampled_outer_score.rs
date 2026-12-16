@@ -72,5 +72,6 @@ fn half_of_the_rows_select_nearly_the_same_fit() {
     }
     let norm = |v: &Array1<f64>| v.dot(v).sqrt();
     let change = norm(&(&beta - &half_beta)) / (1.0 + norm(&beta));
+    assert!(change > 0.0, "the subsample had no effect");
     assert!(change < 0.05, "the coefficients change by {change:.3}");
 }
