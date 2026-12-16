@@ -54,7 +54,8 @@ fn next_gauss(state: &mut u64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-/// The `repro979_survival_margslope` generating process, bit for bit.
+/// The gam#979 repro's generating process, bit for bit (the `stall` shape of the
+/// `survival_marginal_slope_speed` example).
 fn build_dataset() -> gam_data::EncodedDataset {
     let mut headers = vec![
         "entry_age".to_string(),
