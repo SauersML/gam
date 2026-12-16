@@ -42,6 +42,8 @@
   (`periods`, `origins`, `cyclic`, `boundary`, `start_bc`, `nullspace_order`, `p`, `l`, ...) are
   refused with the name to use. `period_start=a, period_end=b` is now `period=b-a, origin=a`; `side=`
   is `bc_left=` or `bc_right=`; `units=radians` is `radians=true`; `k_x=5, k_z=8` is `k=[5, 8]`.
+  The values of `identifiability=` and `knot_placement=` have one name each too, and an error for
+  an unknown value lists the valid ones.
   `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing.
 
 - **A three-way interaction no longer depends on the names of the factor levels.** In

@@ -1346,91 +1346,26 @@ fn reject_pinned_length_scale_with_scale_dims(
     Ok(())
 }
 
-/// Parse the `identifiability=` option for tensor-product smooths. Mirrors the
-/// vocabulary of the Matern/Duchon parsers so the formula DSL is consistent.
-///
-/// `kind` selects the default identifiability when no explicit
-/// `identifiability=` option is supplied: `te(...)` ([`SmoothKind::Te`]) keeps
-/// the full-tensor sum-to-zero default, while `ti(...)` ([`SmoothKind::Ti`])
-/// defaults to per-margin sum-to-zero so the marginal main effects are excluded
-/// (the mgcv tensor-interaction semantics). An explicit option always wins.
-fn parse_tensor_identifiability(
+/// The value named by `key=`, one of the `choices` this smooth has for it.
+fn parse_choice<T: Clone>(
     options: &BTreeMap<String, String>,
-    kind: SmoothKind,
-) -> Result<TensorBSplineIdentifiability, String> {
-    let Some(raw) = options.get("identifiability").map(String::as_str) else {
-        return Ok(match kind {
-            SmoothKind::Ti => TensorBSplineIdentifiability::MarginalSumToZero,
-            _ => TensorBSplineIdentifiability::default(),
-        });
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Ok(TensorBSplineIdentifiability::None),
-        "sum_tozero" | "sum-to-zero" | "center_sum_tozero" | "center-sum-to-zero" | "centered"
-        | "sumtozero" => Ok(TensorBSplineIdentifiability::SumToZero),
-        "marginal_sum_tozero" | "marginal-sum-to-zero" | "marginal_sumtozero"
-        | "marginalsumtozero" | "interaction" => {
-            Ok(TensorBSplineIdentifiability::MarginalSumToZero)
-        }
-        other => Err(TermBuilderError::unsupported_feature(format!(
-            "invalid tensor identifiability '{other}'; expected one of: none, sum_tozero, marginal_sum_tozero"
-        ))
-        .to_string()),
-    }
-}
-
-/// Parse the `identifiability=` option for every 1-D B-spline family arm —
-/// `s()` / `bs='ps'|'bspline'|'cr'` and the `cyclic` selector.
-///
-/// Returns `Ok(None)` when the option is absent so each arm can keep applying
-/// its own *structural* default: an anchored endpoint is already the model's
-/// level gauge and therefore defaults to [`BSplineIdentifiability::None`],
-/// while every other 1-D smooth defaults to sum-to-zero centering. An explicit
-/// token always wins over the default, and an unrecognised one is refused
-/// rather than silently discarded (#2783).
-///
-/// The vocabulary deliberately mirrors [`parse_tensor_identifiability`],
-/// [`parse_matern_identifiability`] and [`parse_spatial_identifiability`] so a
-/// token means the same thing on every smooth kind: `none` keeps the
-/// unconstrained basis columns, the `sum_tozero` family centers, and `linear`
-/// removes the constant *and* linear directions (the 1-D Greville-geometry
-/// analogue of the Matérn `CenterLinearOrthogonal` policy).
-///
-/// [`BSplineIdentifiability::OrthogonalToDesignColumns`] and
-/// [`BSplineIdentifiability::FrozenTransform`] are engine-internal: the first
-/// needs a design-column block no formula can name, the second is minted by
-/// design freezing at fit time. Both are refused with a message that says so,
-/// exactly as `parse_spatial_identifiability` refuses `frozen`.
-fn parse_bspline_identifiability(
-    options: &BTreeMap<String, String>,
-) -> Result<Option<BSplineIdentifiability>, String> {
-    let Some(raw) = options.get("identifiability").map(String::as_str) else {
+    key: &str,
+    choices: &[(&str, T)],
+) -> Result<Option<T>, String> {
+    let Some(raw) = options.get(key) else {
         return Ok(None);
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Ok(Some(BSplineIdentifiability::None)),
-        "sum_tozero" | "sum-to-zero" | "center_sum_tozero" | "center-sum-to-zero" | "centered"
-        | "sumtozero" => Ok(Some(BSplineIdentifiability::WeightedSumToZero {
-            weights: None,
-        })),
-        "linear"
-        | "remove_linear_trend"
-        | "remove-linear-trend"
-        | "removelineartrend"
-        | "center_linear_orthogonal"
-        | "center-linear-orthogonal" => Ok(Some(BSplineIdentifiability::RemoveLinearTrend)),
-        "frozen" | "frozen_transform" | "orthogonal" | "orthogonal_to_design_columns" => {
-            Err(TermBuilderError::unsupported_feature(format!(
-                "B-spline identifiability '{}' is internal-only (it is minted by design freezing \
-                 or needs an explicit design-column block); use one of: none, sum_tozero, linear",
-                raw.trim()
+    let name = strip_quotes(raw.trim()).trim().to_ascii_lowercase();
+    match choices.iter().find(|(choice, _)| *choice == name) {
+        Some((_, value)) => Ok(Some(value.clone())),
+        None => {
+            let names: Vec<&str> = choices.iter().map(|(choice, _)| *choice).collect();
+            Err(TermBuilderError::invalid_option(format!(
+                "option `{key}={raw}` must be one of: {}",
+                names.join(", ")
             ))
             .to_string())
         }
-        other => Err(TermBuilderError::unsupported_feature(format!(
-            "invalid B-spline identifiability '{other}'; expected one of: none, sum_tozero, linear"
-        ))
-        .to_string()),
     }
 }
 
@@ -1483,7 +1418,12 @@ fn resolve_bspline_identifiability(
     structural_default: BSplineIdentifiability,
     context: BSplineIdentifiabilityContext,
 ) -> Result<BSplineIdentifiability, String> {
-    let Some(explicit) = parse_bspline_identifiability(options)? else {
+    let choices = [
+        ("none", BSplineIdentifiability::None),
+        ("sum_tozero", BSplineIdentifiability::WeightedSumToZero { weights: None }),
+        ("linear", BSplineIdentifiability::RemoveLinearTrend),
+    ];
+    let Some(explicit) = parse_choice(options, "identifiability", &choices)? else {
         return Ok(structural_default);
     };
     if context.has_anchor && !matches!(explicit, BSplineIdentifiability::None) {
@@ -2587,8 +2527,18 @@ pub(crate) fn build_smooth_basis(
                     length_scale: explicit_positive_length_scale(options, "thinplate")?
                         .unwrap_or(0.0),
                     double_penalty: smooth_double_penalty,
-                    identifiability: parse_spatial_identifiability(options)
-                        .map_err(|e| e.to_string())?,
+                    identifiability: parse_choice(
+                        options,
+                        "identifiability",
+                        &[
+                            ("none", SpatialIdentifiability::None),
+                            (
+                                "orthogonal_to_parametric",
+                                SpatialIdentifiability::OrthogonalToParametric,
+                            ),
+                        ],
+                    )?
+                    .unwrap_or_default(),
                     radial_reparam: None,
                 },
                 input_scale: None,
@@ -2605,34 +2555,16 @@ pub(crate) fn build_smooth_basis(
             let radians = option_bool(options, "radians")?.unwrap_or(false);
             // `max_degree=` is the truncation of the spherical harmonics, so it
             // selects them unless `method=` says otherwise.
-            let degree_requested = options.contains_key("max_degree");
-            let kernel = options
-                .get("method")
-                .map(|raw| strip_quotes(raw).trim().to_ascii_lowercase())
-                .unwrap_or_else(|| {
-                    if degree_requested {
-                        "harmonic".to_string()
-                    } else {
-                        "sobolev".to_string()
-                    }
-                });
-            let (method, wahba_kernel) = match kernel.as_str() {
-                "sobolev" => (SphereMethod::Wahba, SphereWahbaKernel::Sobolev),
-                "harmonic" => (SphereMethod::Harmonic, SphereWahbaKernel::Sobolev),
-                removed @ ("pseudo" | "mgcv" | "sos" | "wahba_pseudo" | "wahba-pseudo") => {
-                    return Err(format!(
-                        "sphere method '{removed}' has been removed: the Wahba 1981 pseudo-spline \
-                         kernel it named is not provided; use method=sobolev (the H^m(S^2) \
-                         reproducing kernel, the default) or method=harmonic (spherical \
-                         harmonics with the same Laplace-Beltrami penalty)"
-                    ));
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported sphere method '{other}'; expected sobolev or harmonic"
-                    ));
-                }
-            };
+            let method = parse_choice(
+                options,
+                "method",
+                &[("sobolev", SphereMethod::Wahba), ("harmonic", SphereMethod::Harmonic)],
+            )?
+            .unwrap_or(if options.contains_key("max_degree") {
+                SphereMethod::Harmonic
+            } else {
+                SphereMethod::Wahba
+            });
             // `lmax=` states a finite spectral resolution for a Wahba kernel,
             // selecting the truncated variant `Σ_{ℓ=1..lmax} c_ℓ P_ℓ(cos γ)`
             // instead of the closed form. This is the only route from the
@@ -2642,7 +2574,7 @@ pub(crate) fn build_smooth_basis(
             // diagonal and the basis builder refuses it (#2475). Before this
             // option the refusal named a remedy no formula could reach.
             let wahba_kernel = match option_usize(options, "lmax")? {
-                None => wahba_kernel,
+                None => SphereWahbaKernel::Sobolev,
                 Some(_) if matches!(method, SphereMethod::Harmonic) => {
                     return Err(
                         "sphere smooth: lmax= states the truncation of a Wahba reproducing kernel \
@@ -2976,8 +2908,16 @@ pub(crate) fn build_smooth_basis(
                     nu,
                     include_intercept: option_bool(options, "include_intercept")?.unwrap_or(false),
                     double_penalty: smooth_double_penalty,
-                    identifiability: parse_matern_identifiability(options)
-                        .map_err(|e| e.to_string())?,
+                    identifiability: parse_choice(
+                        options,
+                        "identifiability",
+                        &[
+                            ("none", MaternIdentifiability::None),
+                            ("sum_tozero", MaternIdentifiability::CenterSumToZero),
+                            ("linear", MaternIdentifiability::CenterLinearOrthogonal),
+                        ],
+                    )?
+                    .unwrap_or_default(),
                     aniso_log_scales,
                     // Cold build: let the bootstrap-κ spectral test decide whether
                     // the double-penalty nullspace shrinkage survives; the freeze
@@ -3205,8 +3145,18 @@ pub(crate) fn build_smooth_basis(
                     length_scale,
                     power,
                     nullspace_order,
-                    identifiability: parse_spatial_identifiability(options)
-                        .map_err(|e| e.to_string())?,
+                    identifiability: parse_choice(
+                        options,
+                        "identifiability",
+                        &[
+                            ("none", SpatialIdentifiability::None),
+                            (
+                                "orthogonal_to_parametric",
+                                SpatialIdentifiability::OrthogonalToParametric,
+                            ),
+                        ],
+                    )?
+                    .unwrap_or_default(),
                     aniso_log_scales,
                     operator_penalties,
                     boundary: OneDimensionalBoundary::Open,
@@ -3435,7 +3385,21 @@ pub(crate) fn build_smooth_basis(
                     marginalspecs: margins,
                     periods: periods_vec,
                     double_penalty: tensor_double_penalty,
-                    identifiability: parse_tensor_identifiability(options, kind)?,
+                    // `ti()` centers each margin, which leaves the main effects out;
+                    // the others center the whole surface.
+                    identifiability: parse_choice(
+                        options,
+                        "identifiability",
+                        &[
+                            ("none", TensorBSplineIdentifiability::None),
+                            ("sum_tozero", TensorBSplineIdentifiability::SumToZero),
+                            ("marginal_sum_tozero", TensorBSplineIdentifiability::MarginalSumToZero),
+                        ],
+                    )?
+                    .unwrap_or_else(|| match kind {
+                        SmoothKind::Ti => TensorBSplineIdentifiability::MarginalSumToZero,
+                        _ => TensorBSplineIdentifiability::default(),
+                    }),
                     penalty_decomposition: if matches!(kind, SmoothKind::T2) {
                         TensorBSplinePenaltyDecomposition::Separable
                     } else {
@@ -4211,28 +4175,8 @@ pub(crate) const CR_MARGIN_PENALTY_ORDER: usize = 2;
 fn explicit_knot_placement(
     options: &BTreeMap<String, String>,
 ) -> Result<Option<crate::basis::BSplineKnotPlacement>, String> {
-    use crate::basis::BSplineKnotPlacement;
-    match options
-        .get("knot_placement")
-    {
-        None => Ok(None),
-        Some(raw) => match raw
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "uniform" | "even" | "equal" => Ok(Some(BSplineKnotPlacement::Uniform)),
-            "quantile" | "quantiles" | "data" | "empirical" => {
-                Ok(Some(BSplineKnotPlacement::Quantile))
-            }
-            other => Err(TermBuilderError::invalid_option(format!(
-                "knot_placement={other} is not recognised; expected \"uniform\" or \"quantile\""
-            ))
-            .to_string()),
-        },
-    }
+    use crate::basis::BSplineKnotPlacement::{Quantile, Uniform};
+    parse_choice(options, "knot_placement", &[("uniform", Uniform), ("quantile", Quantile)])
 }
 
 /// Build the non-periodic 1D B-spline knot spec for the `ps`/`bspline` and
@@ -4977,65 +4921,33 @@ fn quantile_bspline_knotspec(
         .map_err(|e| e.to_string())
 }
 
+/// The smoothness of a Matern kernel, as a fraction or a decimal: one of the
+/// half-integers with a closed-form kernel, all of which `f64` represents exactly.
 fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
-    let trimmed = raw.trim();
-    let lowered = trimmed.to_ascii_lowercase();
-    // Exact spellings of the half-integer smoothnesses that have closed-form
-    // kernels; anything else falls through to the numeric parse below.
-    let named = match lowered.as_str() {
-        "1/2" | "0.5" | "half" => Some(MaternNu::Half),
-        "3/2" | "1.5" => Some(MaternNu::ThreeHalves),
-        "5/2" | "2.5" => Some(MaternNu::FiveHalves),
-        "7/2" | "3.5" => Some(MaternNu::SevenHalves),
-        "9/2" | "4.5" => Some(MaternNu::NineHalves),
-        _ => None,
-    };
-    if let Some(nu) = named {
-        return Ok(nu);
-    }
-
-    let value = if let Some((num, den)) = trimmed.split_once('/') {
-        let num = num
-            .trim()
-            .parse::<f64>()
-            .map_err(|err| format!("{}: {err}", unsupported_matern_nu_message(raw)))?;
-        let den = den
-            .trim()
-            .parse::<f64>()
-            .map_err(|err| format!("{}: {err}", unsupported_matern_nu_message(raw)))?;
-        if den == 0.0 || !num.is_finite() || !den.is_finite() {
-            return Err(unsupported_matern_nu_message(raw));
+    let number = |text: &str| text.trim().parse::<f64>().ok();
+    let value = match raw.split_once('/') {
+        Some((numerator, denominator)) => {
+            number(numerator).zip(number(denominator)).map(|(n, d)| n / d)
         }
-        num / den
-    } else {
-        trimmed
-            .parse::<f64>()
-            .map_err(|err| format!("{}: {err}", unsupported_matern_nu_message(raw)))?
+        None => number(raw),
     };
-
-    // Every supported smoothness is a half-integer that f64 represents exactly,
-    // and every decimal or rational spelling of one parses to it exactly, so a
-    // value is supported only when it equals one of them.
-    if value == 0.5 {
-        Ok(MaternNu::Half)
-    } else if value == 1.5 {
-        Ok(MaternNu::ThreeHalves)
-    } else if value == 2.5 {
-        Ok(MaternNu::FiveHalves)
-    } else if value == 3.5 {
-        Ok(MaternNu::SevenHalves)
-    } else if value == 4.5 {
-        Ok(MaternNu::NineHalves)
-    } else {
-        Err(unsupported_matern_nu_message(raw))
-    }
-}
-
-fn unsupported_matern_nu_message(raw: &str) -> String {
-    TermBuilderError::unsupported_feature(format!(
-        "unsupported Matern nu '{raw}'; supported half-integer values are 1/2, 3/2, 5/2, 7/2, and 9/2"
-    ))
-    .to_string()
+    [
+        (0.5, MaternNu::Half),
+        (1.5, MaternNu::ThreeHalves),
+        (2.5, MaternNu::FiveHalves),
+        (3.5, MaternNu::SevenHalves),
+        (4.5, MaternNu::NineHalves),
+    ]
+    .into_iter()
+    .find(|(nu, _)| Some(*nu) == value)
+    .map(|(_, nu)| nu)
+    .ok_or_else(|| {
+        TermBuilderError::unsupported_feature(format!(
+            "unsupported Matern nu '{raw}'; supported half-integer values are 1/2, 3/2, 5/2, 7/2, \
+             and 9/2"
+        ))
+        .to_string()
+    })
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -5119,47 +5031,6 @@ pub(crate) fn parse_duchon_order(
             ))
             .to_string()),
         },
-    }
-}
-
-fn parse_matern_identifiability(
-    options: &BTreeMap<String, String>,
-) -> Result<MaternIdentifiability, TermBuilderError> {
-    let Some(raw) = options.get("identifiability").map(String::as_str) else {
-        return Ok(MaternIdentifiability::default());
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Ok(MaternIdentifiability::None),
-        "sum_tozero" | "sum-to-zero" | "center_sum_tozero" | "center-sum-to-zero" | "centered" => {
-            Ok(MaternIdentifiability::CenterSumToZero)
-        }
-        "linear" | "center_linear_orthogonal" | "center-linear-orthogonal" => {
-            Ok(MaternIdentifiability::CenterLinearOrthogonal)
-        }
-        other => Err(TermBuilderError::unsupported_feature(format!(
-            "invalid Matérn identifiability '{other}'; expected one of: none, sum_tozero, linear"
-        ))),
-    }
-}
-
-fn parse_spatial_identifiability(
-    options: &BTreeMap<String, String>,
-) -> Result<SpatialIdentifiability, TermBuilderError> {
-    let Some(raw) = options.get("identifiability").map(String::as_str) else {
-        return Ok(SpatialIdentifiability::default());
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Ok(SpatialIdentifiability::None),
-        "orthogonal"
-        | "orthogonal_to_parametric"
-        | "orthogonal-to-parametric"
-        | "parametric_orthogonal" => Ok(SpatialIdentifiability::OrthogonalToParametric),
-        "frozen" => Err(TermBuilderError::unsupported_feature(
-            "spatial identifiability 'frozen' is internal-only; use none or orthogonal_to_parametric",
-        )),
-        other => Err(TermBuilderError::unsupported_feature(format!(
-            "invalid spatial identifiability '{other}'; expected one of: none, orthogonal_to_parametric"
-        ))),
     }
 }
 

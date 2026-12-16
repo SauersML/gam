@@ -163,7 +163,7 @@ fn sphere_harmonic_kernel_fits_smooth_truth_for_all_m() {
 
 /// `method=` accepts exactly one spelling per construction. The pseudo-spline
 /// values (`pseudo`, `mgcv`, `sos`, `wahba_pseudo`, `wahba-pseudo`) are
-/// refused with a removal error: they once parsed and then silently fit the
+/// refused with the valid values: they once parsed and then silently fit the
 /// harmonic basis instead of the kernel they named. The other removed
 /// spellings of a surviving construction, and the removed `kernel=` key, are
 /// refused with an error naming the canonical spelling.
@@ -188,7 +188,7 @@ fn sphere_methods_parse_and_removed_method_spellings_name_the_canonical_one() {
         let formula = format!("y ~ sphere(lat, lon, k=10, penalty_order=2, method='{removed}')");
         let err = refusal(formula.as_str());
         assert!(
-            err.contains("has been removed") && err.contains("method=sobolev"),
+            err.contains("must be one of: sobolev, harmonic"),
             "{formula}: {err}"
         );
     }

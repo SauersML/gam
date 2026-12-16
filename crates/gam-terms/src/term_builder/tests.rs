@@ -427,12 +427,8 @@ fn build_sphere_over_lat_lon(ds: &Dataset) -> Result<SmoothBasisSpec, String> {
     )
 }
 
-/// The sphere `method=` values `pseudo`, `mgcv`, `sos`, `wahba_pseudo` and
-/// `wahba-pseudo` once parsed to a pseudo-spline kernel
-/// that the design builder silently rerouted to the spherical-harmonic basis,
-/// so the fit never used the kernel the formula named. That kernel is gone;
-/// each removed spelling must be refused at term construction with an error
-/// naming the replacement, and the two surviving spellings must build.
+/// The sphere `method=` values that once named a pseudo-spline kernel, and were
+/// fitted with the spherical harmonics instead, are refused.
 #[test]
 fn sphere_removed_pseudo_kernel_spellings_are_refused() {
     let ds = continuous_dataset(
@@ -458,7 +454,7 @@ fn sphere_removed_pseudo_kernel_spellings_are_refused() {
             .expect_err("a removed sphere kernel spelling must be refused")
             .to_string();
         assert!(
-            err.contains("has been removed") && err.contains("method=sobolev"),
+            err.contains("must be one of: sobolev, harmonic"),
             "{formula}: {err}"
         );
     }
@@ -1851,7 +1847,6 @@ fn parse_matern_nu_accepts_equivalent_half_integer_forms() {
         (" 1 / 2 ", MaternNu::Half),
         (".5", MaternNu::Half),
         ("0.50", MaternNu::Half),
-        ("half", MaternNu::Half),
         ("3 / 2", MaternNu::ThreeHalves),
         ("1.50", MaternNu::ThreeHalves),
         ("5 / 2", MaternNu::FiveHalves),
@@ -2149,106 +2144,35 @@ fn univariate_cr_smooth_binary_covariate_degrades_to_bspline() {
 fn one_dimensional_identifiability_option_is_parsed_and_validated() {
     let mut options = BTreeMap::new();
 
-    // Absent: the caller's structural default is returned untouched.
-    assert!(matches!(
-        parse_bspline_identifiability(&options).expect("absent option parses"),
-        None
-    ));
-    assert!(matches!(
+    let resolve = |token: Option<&str>, structural_default| {
+        let options = token
+            .map(|token| ("identifiability".to_string(), token.to_string()))
+            .into_iter()
+            .collect();
         resolve_bspline_identifiability(
             &options,
-            BSplineIdentifiability::None,
+            structural_default,
             BSplineIdentifiabilityContext::default(),
         )
-        .expect("absent option keeps the structural default"),
-        BSplineIdentifiability::None
-    ));
-
-    for token in ["none", "None", " NONE "] {
-        options.insert("identifiability".to_string(), token.to_string());
-        assert!(
-            matches!(
-                parse_bspline_identifiability(&options).expect("none parses"),
-                Some(BSplineIdentifiability::None)
-            ),
-            "token {token:?} should select the unconstrained policy"
-        );
+    };
+    let centered = BSplineIdentifiability::default;
+    // Absent: the structural default stands. A token wins over it, either way.
+    assert!(matches!(resolve(None, BSplineIdentifiability::None), Ok(BSplineIdentifiability::None)));
+    for token in ["none", "None", "'none'", " NONE "] {
+        assert!(matches!(resolve(Some(token), centered()), Ok(BSplineIdentifiability::None)), "{token}");
     }
-    for token in [
-        "sum_tozero",
-        "sum-to-zero",
-        "sumtozero",
-        "centered",
-        "center_sum_tozero",
-        "center-sum-to-zero",
-    ] {
-        options.insert("identifiability".to_string(), token.to_string());
-        assert!(
-            matches!(
-                parse_bspline_identifiability(&options).expect("sum-to-zero parses"),
-                Some(BSplineIdentifiability::WeightedSumToZero { weights: None })
-            ),
-            "token {token:?} should select sum-to-zero centering"
-        );
-    }
-    for token in [
-        "linear",
-        "remove_linear_trend",
-        "remove-linear-trend",
-        "center_linear_orthogonal",
-    ] {
-        options.insert("identifiability".to_string(), token.to_string());
-        assert!(
-            matches!(
-                parse_bspline_identifiability(&options).expect("linear parses"),
-                Some(BSplineIdentifiability::RemoveLinearTrend)
-            ),
-            "token {token:?} should select the constant+linear removal"
-        );
-    }
-
-    // An explicit token overrides the structural default in both directions.
-    options.insert("identifiability".to_string(), "none".to_string());
     assert!(matches!(
-        resolve_bspline_identifiability(
-            &options,
-            BSplineIdentifiability::default(),
-            BSplineIdentifiabilityContext::default(),
-        )
-        .expect("explicit none overrides the centering default"),
-        BSplineIdentifiability::None
+        resolve(Some("sum_tozero"), BSplineIdentifiability::None),
+        Ok(BSplineIdentifiability::WeightedSumToZero { weights: None })
     ));
-    options.insert("identifiability".to_string(), "sum_tozero".to_string());
     assert!(matches!(
-        resolve_bspline_identifiability(
-            &options,
-            BSplineIdentifiability::None,
-            BSplineIdentifiabilityContext::default(),
-        )
-        .expect("explicit sum_tozero overrides an unconstrained default"),
-        BSplineIdentifiability::WeightedSumToZero { weights: None }
+        resolve(Some("linear"), centered()),
+        Ok(BSplineIdentifiability::RemoveLinearTrend)
     ));
-
-    // Internal-only variants say so rather than pretending to be unknown.
-    for token in ["frozen", "orthogonal"] {
-        options.insert("identifiability".to_string(), token.to_string());
-        let err = parse_bspline_identifiability(&options)
-            .expect_err("internal-only policy must be refused");
-        assert!(
-            err.contains("internal-only"),
-            "token {token:?} should be refused as internal-only, got: {err}"
-        );
+    for token in ["totally_bogus", "frozen", "centered"] {
+        let err = resolve(Some(token), centered()).expect_err("not one of the choices");
+        assert!(err.contains(token) && err.contains("none, sum_tozero, linear"), "{err}");
     }
-
-    // An unknown token is refused, naming the option and the alternatives —
-    // the behaviour every sibling smooth kind already had.
-    options.insert("identifiability".to_string(), "totally_bogus".to_string());
-    let err = parse_bspline_identifiability(&options)
-        .expect_err("an unknown identifiability token must be refused");
-    assert!(
-        err.contains("totally_bogus") && err.contains("none, sum_tozero, linear"),
-        "unknown-token error should name the token and the vocabulary, got: {err}"
-    );
 
     // Refusal 1: an anchored endpoint already fixes the level.
     options.insert("identifiability".to_string(), "sum_tozero".to_string());

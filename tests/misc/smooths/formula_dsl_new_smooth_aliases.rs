@@ -92,7 +92,7 @@ fn an_option_keeps_its_list_value() {
 
 #[test]
 fn matern_nu_decimal_and_fraction_both_parse() {
-    for nu in ["1/2", "0.5", "3/2", "1.5", "5/2", "2.5", "half"] {
+    for nu in ["1/2", "0.5", "3/2", "1.5", "5/2", "2.5"] {
         let f = format!("y ~ matern(x, nu={nu})");
         parse_formula(&f).unwrap_or_else(|e| panic!("`{f}` parse failed: {e}"));
     }

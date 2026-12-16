@@ -359,9 +359,9 @@ and `origin=`, and combining the two is an error.
 
 | Value | Meaning |
 | --- | --- |
-| `sum_tozero` (aliases `centered`, `sum-to-zero`) | Default. Center the smooth so it cannot compete with the global intercept. Not applied to a smooth with a continuous `by=` variable: `s(x, by=z)` is the varying coefficient `f(x)·z`, whose constant direction is `z` itself, so `f` keeps its constant and the double penalty's null-space ridge decides whether it exists. Do not add a separate `z` main effect alongside it. |
+| `sum_tozero` | Default. Center the smooth so it cannot compete with the global intercept. Not applied to a smooth with a continuous `by=` variable: `s(x, by=z)` is the varying coefficient `f(x)·z`, whose constant direction is `z` itself, so `f` keeps its constant and the double penalty's null-space ridge decides whether it exists. Do not add a separate `z` main effect alongside it. |
 | `none` | Keep the unconstrained basis columns. The smooth then spans the constant, which is aliased with the intercept; the double penalty's null-function ridge is what keeps the fit identified, so `double_penalty` must stay on. |
-| `linear` (alias `remove_linear_trend`) | Remove the constant *and* linear directions, so the smooth carries only curvature and a separate parametric `x` term is free to take the slope. |
+| `linear` | Remove the constant *and* linear directions, so the smooth carries only curvature and a separate parametric `x` term is free to take the slope. |
 
 Three combinations are refused rather than silently resolved: an anchored
 endpoint already fixes the smooth's level, so it cannot also be centered
