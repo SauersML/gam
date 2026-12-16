@@ -148,16 +148,17 @@ impl std::fmt::Display for MemoryAvailability {
 /// doing (SPEC-20: a fit object must only ever come from a converged
 /// optimization, and reproducibly so).
 pub fn resample_memory_availability() -> MemoryAvailability {
+    let (available, total) = host_memory_now();
+    MemoryAvailability::from_observation(available, total, detect_cgroup_memory())
+}
+
+/// The host's available and total bytes, read now.
+pub(crate) fn host_memory_now() -> (u64, u64) {
     static SYSTEM: OnceLock<Mutex<sysinfo::System>> = OnceLock::new();
     let system = SYSTEM.get_or_init(|| Mutex::new(sysinfo::System::new()));
     let mut system = system.lock().expect("sysinfo system mutex poisoned");
     system.refresh_memory();
-    let cgroup = detect_cgroup_memory();
-    MemoryAvailability::from_observation(
-        system.available_memory(),
-        system.total_memory(),
-        cgroup,
-    )
+    (system.available_memory(), system.total_memory())
 }
 
 /// The process's memory availability: **one** observation, taken once, shared
