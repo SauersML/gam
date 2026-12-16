@@ -126,7 +126,6 @@ __all__ = [
     "check_payload_from_model",
     "classification_metrics",
     "coefficient_state_json",
-    "column_stack_f64",
     "compare_models",
     "competing_risks_cif",
     "competing_risks_cif_from_predictions",
@@ -234,7 +233,6 @@ __all__ = [
     "manifold_exp_map_vjp",
     "manifold_log_map",
     "manifold_metric_tensor",
-    "marginal_slope_clip_probabilities",
     "matern_basis",
     "matern_input_location_first_jet",
     "matern_input_location_hessian",
@@ -1581,8 +1579,6 @@ def classification_metrics(observed: Sequence[float], predicted_mean: Sequence[f
 
 def coefficient_state_json(model: _FittedModel) -> str: ...
 
-def column_stack_f64(columns: Sequence[Sequence[float]]) -> NDArray[np.float64]: ...
-
 def compare_models(fits: Sequence[object], names: Sequence[str] | None = ...) -> Any: ...
 
 def competing_risks_cif(times: NDArray[np.float64], cumulative_hazards: Sequence[NDArray[np.float64]]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
@@ -1796,8 +1792,6 @@ def manifold_exp_map_vjp(manifold_json: str, points: NDArray[np.float64], vecs: 
 def manifold_log_map(manifold_json: str, p_from: NDArray[np.float64], p_to: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
 def manifold_metric_tensor(manifold_json: str, point: NDArray[np.float64]) -> NDArray[np.float64]: ...
-
-def marginal_slope_clip_probabilities(values: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
 def matern_basis(points: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float = ..., nu: str = ..., aniso_log_scales: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
 

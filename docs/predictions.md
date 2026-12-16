@@ -55,7 +55,7 @@ For model-based intervals, a dict-shaped result also carries the scalar
 | Gaussian, binomial, Poisson, negative-binomial, Gamma, Beta, Tweedie | 1-D `numpy.ndarray` | Response-scale posterior means. Table form has `linear_predictor_plugin`, `mean_plugin`, and `posterior_mean`; adds `linear_predictor_standard_error`, `posterior_mean_standard_error`, `posterior_mean_lower`, and `posterior_mean_upper` when `interval` is set. |
 | Gaussian / binomial / dispersion location-scale | 1-D `numpy.ndarray` | Response-scale posterior means, on the same estimand-explicit schema as a standard fit: table form has `linear_predictor_plugin`, `mean_plugin`, `posterior_mean`, and `noise_scale` (the fitted scale channel); adds `linear_predictor_standard_error`, `posterior_mean_standard_error`, `posterior_mean_lower`, `posterior_mean_upper` when `interval` is set. |
 | Transformation-normal | 1-D `numpy.ndarray` | Per-row response-scale conditional mean `E[Y|x]` (issue #1612). |
-| Bernoulli marginal-slope | 1-D `numpy.ndarray` | Per-row probabilities clipped to `[0, 1]`. Table form has `mean`; with `interval=` it also includes `linear_predictor`, `std_error`, `mean_lower`, and `mean_upper`. |
+| Bernoulli marginal-slope | 1-D `numpy.ndarray` | Per-row probabilities. Table form has `linear_predictor` and `mean`; with `interval=` it also includes `std_error`, `mean_lower`, and `mean_upper`. |
 | Survival (any likelihood mode) | `SurvivalPrediction` | Per-row hazard / survival evaluators. |
 | Competing-risks survival | `CompetingRisksPrediction` | Endpoint-stacked hazard, survival, CIF, and overall survival arrays. |
 

@@ -4404,8 +4404,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(numeric_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
-    module.add_function(wrap_pyfunction!(marginal_slope_clip_probabilities, module)?)?;
-    module.add_function(wrap_pyfunction!(column_stack_f64, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     module.add_function(wrap_pyfunction!(torch_from_fitted, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
@@ -6683,7 +6681,6 @@ fn predict_dataset_with_options_impl(
         columns,
         model_class: prediction_model_class_label(model),
         point_column: model_class.point_column(),
-        point_shape: model.prediction_point_shape(),
         point_columns: model.expectile_curve_columns(),
         family: family_link_kind(&model_likelihood_spec(model)).to_string(),
         // The plain dataset predict path returns the model-based credible /
@@ -6974,10 +6971,13 @@ fn predict_columns(
     } else {
         // Specialised predictors retain their class-specific external schema;
         // only the shared Rust contract changed so they can consume it.
-        columns.insert(
-            "linear_predictor".to_string(),
-            resolved.linear_predictor_plugin.to_vec(),
-        );
+        // A transformation-normal model has no linear predictor of its mean.
+        if model.predict_model_class() != PredictModelClass::TransformationNormal {
+            columns.insert(
+                "linear_predictor".to_string(),
+                resolved.linear_predictor_plugin.to_vec(),
+            );
+        }
         columns.insert("mean".to_string(), posterior_mean.to_vec());
         if let Some(standard_error) = resolved.posterior_mean_standard_error {
             columns.insert("std_error".to_string(), standard_error.to_vec());
@@ -7090,7 +7090,6 @@ fn predict_encoded_table_conformal_impl(
         columns,
         model_class: prediction_model_class_label(&model),
         point_column: model.predict_model_class().point_column(),
-        point_shape: model.predict_model_class().point_shape(),
         point_columns: None,
         family: family_link_kind(&model_likelihood_spec(&model)).to_string(),
         interval_method: Some(
@@ -7180,7 +7179,6 @@ fn predict_encoded_table_full_conformal_impl(
         columns,
         model_class: prediction_model_class_label(&model),
         point_column: model.predict_model_class().point_column(),
-        point_shape: model.predict_model_class().point_shape(),
         point_columns: None,
         family: family_link_kind(&likelihood).to_string(),
         interval_method: Some(interval_method),
@@ -7429,7 +7427,6 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
         columns,
         model_class,
         point_column,
-        point_shape,
         point_columns,
         family,
         interval_method,
@@ -7440,7 +7437,6 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     let out = PyDict::new(py);
     out.set_item("model_class", model_class)?;
     out.set_item("point_column", point_column)?;
-    out.set_item("point_shape", point_shape)?;
     if let Some(point_columns) = point_columns {
         out.set_item("point_columns", point_columns)?;
     }

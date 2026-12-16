@@ -8,6 +8,7 @@ arguments through the FFI, hands payloads off to ``_survival`` /
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence, cast, overload
@@ -22,14 +23,15 @@ from ._partial_effect import PartialEffect
 from ._sampling import PosteriorSamples
 from ._schema import SchemaCheck
 from ._summary import Summary
-from ._predict_shape import shape_predict_response
 from ._survival import (
     CompetingRisksCIF,
     CompetingRisksPrediction,
     SurvivalPrediction,
     TermBlock,
     competing_risks_cif,
+    competing_risks_prediction_from_ffi_payload,
     extract_row_ids,
+    survival_prediction_from_ffi_payload,
     term_blocks_for_model,
 )
 from ._tables import (
@@ -40,6 +42,13 @@ from ._tables import (
     table_columns,
 )
 
+# What a prediction says about its own uncertainty; it travels beside the columns.
+_PREDICTION_NOTES = (
+    "interval_method",
+    "covariance_source",
+    "point_covariance_source",
+    "point_covariance_note",
+)
 
 AffineCoefficientFrame = Literal["full", "link_wiggle_joint"]
 
@@ -329,8 +338,8 @@ class Model:
               (``pred.posterior_mean``, ``pred.posterior_mean_standard_error``,
               ``pred.posterior_mean_lower``, ``pred.posterior_mean_upper``).
             * Bernoulli marginal-slope: a 1-D ``ndarray`` of probabilities. Its
-              table form carries ``mean`` and, for a fit with no score warp,
-              link deviation or residual repair block, the analytic
+              table form carries ``linear_predictor``, ``mean`` and, for a fit
+              with no score warp, link deviation or residual repair block, the analytic
               derivative of that posterior-mean probability in the score
               column as supplied: ``mean_score_derivative``
               (``d mean / dz``) and ``probit_score_derivative``
@@ -374,8 +383,7 @@ class Model:
         # interval='conformal' runs the gam_predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
         # without a calibration fold, the split-conformal band with one. The
-        # returned payload has the model-based predict column schema, so
-        # shape_predict_response is unchanged.
+        # returned payload has the model-based predict column schema.
         if interval == "conformal":
             if (training_data is None) == (calibration is None):
                 raise ValueError(
@@ -407,16 +415,7 @@ class Model:
                     )
             except Exception as exc:
                 raise map_exception(exc) from exc
-            return shape_predict_response(
-                payload,
-                table_kind=table_kind,
-                training_table_kind=self._training_table_kind,
-                interval=conformal_level,
-                return_type=return_type,
-                id_column=id_column,
-                row_ids=row_ids,
-                restore=restore_output_table,
-            )
+            return self._predicted(payload, table_kind, return_type, id_column, row_ids, True)
         if calibration is not None:
             raise ValueError('calibration= applies only to interval="conformal"')
         if training_data is not None:
@@ -433,15 +432,58 @@ class Model:
             )
         except Exception as exc:
             raise map_exception(exc) from exc
-        return shape_predict_response(
-            payload,
-            table_kind=table_kind,
-            training_table_kind=self._training_table_kind,
-            interval=interval,
-            return_type=return_type,
-            id_column=id_column,
-            row_ids=row_ids,
-            restore=restore_output_table,
+        return self._predicted(
+            payload, table_kind, return_type, id_column, row_ids, interval is not None
+        )
+
+    def _predicted(
+        self,
+        payload: dict[str, Any],
+        table_kind: str,
+        return_type: str | None,
+        id_column: str | None,
+        row_ids: list[str] | None,
+        interval: bool,
+    ) -> Any:
+        """What :meth:`predict` returns for one engine payload.
+
+        The caller's request alone decides between the bare point and a table.
+        """
+        kind = payload.get("class")
+        if kind == "survival_prediction":
+            return survival_prediction_from_ffi_payload(
+                payload, id_column=id_column, row_ids=row_ids
+            )
+        if kind == "competing_risks_prediction":
+            return competing_risks_prediction_from_ffi_payload(payload)
+        columns = payload["columns"]
+        if not interval and return_type is None and id_column is None:
+            curves = payload.get("point_columns")
+            if curves is None:
+                return columns[payload["point_column"]]
+            return np.column_stack([columns[name] for name in curves])
+        table = self._output_table(columns, table_kind, return_type, id_column, row_ids)
+        notes = {name: payload[name] for name in _PREDICTION_NOTES if name in payload}
+        if isinstance(table, dict):
+            table.update(notes)
+        elif isinstance(getattr(table, "attrs", None), dict):
+            table.attrs.update(notes)
+        return table
+
+    def _output_table(
+        self,
+        columns: Mapping[str, Any],
+        table_kind: str,
+        return_type: str | None,
+        id_column: str | None,
+        row_ids: list[str] | None,
+    ) -> Any:
+        """``columns`` as a table of the requested kind, led by the row identifiers."""
+        return restore_output_table(
+            {**({} if id_column is None else {id_column: row_ids}), **columns},
+            requested=return_type,
+            input_kind=table_kind,
+            training_kind=self._training_table_kind,
         )
 
     def transformation_score(
@@ -475,15 +517,7 @@ class Model:
             raise map_exception(exc) from exc
         if return_type is None and id_column is None:
             return scores
-        columns: dict[str, list[Any]] = {"score": scores.tolist()}
-        if id_column is not None:
-            columns = {id_column: list(row_ids or []), **columns}
-        return restore_output_table(
-            columns,
-            requested=return_type,
-            input_kind=table_kind,
-            training_kind=self._training_table_kind,
-        )
+        return self._output_table({"score": scores}, table_kind, return_type, id_column, row_ids)
 
     def latent_conditional_residual(
         self,
@@ -517,15 +551,7 @@ class Model:
             raise map_exception(exc) from exc
         if residual is None or (return_type is None and id_column is None):
             return residual
-        columns: dict[str, list[Any]] = {"residual": residual.tolist()}
-        if id_column is not None:
-            columns = {id_column: list(row_ids or []), **columns}
-        return restore_output_table(
-            columns,
-            requested=return_type,
-            input_kind=table_kind,
-            training_kind=self._training_table_kind,
-        )
+        return self._output_table({"residual": residual}, table_kind, return_type, id_column, row_ids)
 
     def predict_array(
         self,
