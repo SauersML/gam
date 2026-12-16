@@ -2895,11 +2895,7 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
 
     // 7) Apply the Frobenius normalization chain rule. The build path divides
     //    by c(ψ)=||S_raw(ψ)||_F before applying the identifiability transform.
-    //    Therefore:
-    //      S_norm'  = S_raw'/c - c' S_raw/c²
-    //      S_norm'' = S_raw''/c - 2c' S_raw'/c²
-    //                  + (2(c')²/c³ - c''/c²) S_raw,
-    //    exactly as implemented by `normalize_penaltywith_psi_derivatives`.
+    //    The rule is `normalize_penaltywith_psi_derivatives`'s.
     let (_, s_norm_psi, s_norm_pp, _c) =
         normalize_penaltywith_psi_derivatives(&s_raw, &s_raw_psi, &s_raw_pp);
 

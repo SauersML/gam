@@ -1466,111 +1466,45 @@ pub(crate) fn gram_cross_psi_derivative_from_operator(
     symmetrize(&(d_ab.t().dot(d) + d.t().dot(d_ab) + d_a.t().dot(d_b) + d_b.t().dot(d_a)))
 }
 
-/// Normalize a cross second derivative ∂²S~_m/∂ψ_a∂ψ_b using the Frobenius norm chain rule.
+/// `∂²(S/‖S‖_F)/∂ψ_a∂ψ_b` from the raw penalty `S` and its raw derivatives.
 ///
-/// Given:
-///   S     = the raw Gram penalty (axis-independent)
-///   S_a   = ∂S/∂ψ_a (first derivative, axis a)
-///   S_b   = ∂S/∂ψ_b (first derivative, axis b)
-///   S_ab  = ∂²S/∂ψ_a∂ψ_b (cross second derivative, raw)
-///   c     = ||S||_F (Frobenius norm)
+/// With `c = ‖S‖_F`, `u = S/c`, `u_a = S_a/c`, `u_b = S_b/c` and `u_ab = S_ab/c`:
 ///
-/// The normalized cross second derivative is:
-///   S~_{ab} = S_{ab}/c - (c_a/c²)·S_b - (c_b/c²)·S_a + (2·c_a·c_b/c³ - c_{ab}/c²)·S
+///   u_ab − ⟨u,u_a⟩·u_b − ⟨u,u_b⟩·u_a + (3⟨u,u_a⟩⟨u,u_b⟩ − ⟨u_a,u_b⟩ − ⟨u,u_ab⟩)·u.
 ///
-/// where c_a = tr(S'·S_a)/c, c_b = tr(S'·S_b)/c, and
-///   c_{ab} = [tr(S_a'·S_b) + tr(S'·S_{ab})]/c - c_a·c_b/c.
+/// Only ratios to `c` enter. The Gram of a derivative operator decays like
+/// `exp(−2κr)`, and the powers of `c` in the expanded quotient rule leave the range of
+/// `f64` long before `S` does. An exactly zero penalty has no direction to follow.
 pub(crate) fn normalize_penalty_cross_psi_derivative(
     s: &Array2<f64>,
     s_a: &Array2<f64>,
     s_b: &Array2<f64>,
     s_ab: &Array2<f64>,
-    c: f64,
 ) -> Array2<f64> {
-    if !(c.is_finite() && c > 0.0) {
+    let c = stable_euclidean_norm(s.iter().copied());
+    if c == 0.0 {
         return Array2::<f64>::zeros(s.raw_dim());
     }
-
-    let c2 = c * c;
-    let c3 = c2 * c;
-
-    // c_a = tr(S^T S_a) / c
-    let a_val = trace_of_product(s, s_a);
-    let c_a = a_val / c;
-
-    // c_b = tr(S^T S_b) / c
-    let b_val = trace_of_product(s, s_b);
-    let c_b = b_val / c;
-
-    // c_{ab} = [tr(S_a^T S_b) + tr(S^T S_{ab})] / c - c_a * c_b / c
-    let cross_val = trace_of_product(s_a, s_b) + trace_of_product(s, s_ab);
-    let c_ab = cross_val / c - c_a * c_b / c;
-
-    // S~_{ab} = S_{ab}/c - (c_a/c²)·S_b - (c_b/c²)·S_a + (2·c_a·c_b/c³ - c_{ab}/c²)·S
-    let coeff_s = 2.0 * c_a * c_b / c3 - c_ab / c2;
-    s_ab.mapv(|v| v / c) - s_b.mapv(|v| c_a / c2 * v) - s_a.mapv(|v| c_b / c2 * v)
-        + s.mapv(|v| coeff_s * v)
+    let [u, u_a, u_b, u_ab] = [s, s_a, s_b, s_ab].map(|m| m.mapv(|v| v / c));
+    let (along_a, along_b) = ((&u * &u_a).sum(), (&u * &u_b).sum());
+    let along = 3.0 * along_a * along_b - (&u_a * &u_b).sum() - (&u * &u_ab).sum();
+    u_ab - u_b * along_a - u_a * along_b + u * along
 }
 
-#[inline(always)]
-pub(crate) fn trace_of_product(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-    a.t().dot(b).diag().sum()
-}
-
+/// The Frobenius-normalized penalty `S/c`, its first and second ψ-derivative, and `c`.
+///
+/// The value follows [`normalize_penalty`], so an exactly zero penalty keeps scale 1.
 pub(crate) fn normalize_penaltywith_psi_derivatives(
     s: &Array2<f64>,
     s_psi: &Array2<f64>,
     s_psi_psi: &Array2<f64>,
 ) -> (Array2<f64>, Array2<f64>, Array2<f64>, f64) {
-    // Exact constrained-space Frobenius normalization derivatives:
-    //
-    // Let S = S_con(psi), c = ||S||_F = sqrt(tr(S^T S)).
-    // Define:
-    //   a = tr(S^T S'),
-    //   b = tr((S')^T S') + tr(S^T S'').
-    //
-    // Then:
-    //   c'  = a/c,
-    //   c'' = b/c - a^2/c^3.
-    //
-    // For normalized S~ = S/c:
-    //   S~'  = S'/c - (c'/c^2) S
-    //   S~'' = S''/c - 2(c'/c^2)S' + (2(c')^2/c^3 - c''/c^2)S.
-    //
-    // This keeps hyper-derivative scaling coherent with the constrained REML
-    // objective and matches the user-provided trace-only derivation.
-    let fro2 = trace_of_product(s, s);
-    let c = fro2.sqrt();
-    // The rule is the term-collection chokepoint's
-    // (`normalize_penalty_in_constrained_space`): normalize whenever the norm
-    // is a finite positive number, and leave a genuinely zero penalty alone.
-    // This used to carry an ABSOLUTE floor (`c <= 1e-12`) that returned the
-    // un-normalized value with ZERO jets. The forward penalty passes through
-    // the floorless chokepoint and comes out unit-norm whatever its raw scale,
-    // so below the floor the value and its derivative disagreed by the whole
-    // derivative — which is exactly where the un-amplified operator Grams of a
-    // 16-D hybrid kernel sat (gam#979). A floor on a scale-carrying quantity
-    // cannot be a correctness gate; the scale is the amplitude's job.
-    if !(c.is_finite() && c > 0.0) {
-        return (
-            s.clone(),
-            Array2::<f64>::zeros(s.raw_dim()),
-            Array2::<f64>::zeros(s.raw_dim()),
-            1.0,
-        );
-    }
-
-    let a = trace_of_product(s, s_psi);
-    let b = trace_of_product(s_psi, s_psi) + trace_of_product(s, s_psi_psi);
-    let c_psi = a / c;
-    let c_psi_psi = b / c - (a * a) / (c * c * c);
-
-    let s_tilde = s.mapv(|v| v / c);
-    let s_tilde_psi = s_psi.mapv(|v| v / c) - s.mapv(|v| (c_psi / (c * c)) * v);
-    let s_tilde_psi_psi = s_psi_psi.mapv(|v| v / c) - s_psi.mapv(|v| 2.0 * c_psi / (c * c) * v)
-        + s.mapv(|v| ((2.0 * c_psi * c_psi) / (c * c * c) - c_psi_psi / (c * c)) * v);
-
-    (s_tilde, s_tilde_psi, s_tilde_psi_psi, c)
+    let (u, c) = normalize_penalty(s);
+    let u_psi = s_psi.mapv(|v| v / c);
+    let along = (&u * &u_psi).sum();
+    let first = u_psi - &u * along;
+    let second = normalize_penalty_cross_psi_derivative(s, s_psi, s_psi, s_psi_psi);
+    (u, first, second, c)
 }
 
 pub fn build_matern_operator_penalty_psi_derivatives(
@@ -3026,43 +2960,18 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
         let middle = structural_frame.t().dot(x).dot(&structural_frame);
         symmetrize(&structural_frame.dot(&middle).dot(&structural_frame.t()))
     };
-    let mut trend_value = structural_sandwich(&project_penalty_matrix(
+    let trend_value = structural_sandwich(&project_penalty_matrix(
         &trend_jet.value,
         identifiability_transform,
     ));
-    let mut trend_first = structural_sandwich(&project_penalty_matrix(
+    let trend_first = structural_sandwich(&project_penalty_matrix(
         &trend_jet.first_a,
         identifiability_transform,
     ));
-    let mut trend_second = structural_sandwich(&project_penalty_matrix(
+    let trend_second = structural_sandwich(&project_penalty_matrix(
         &trend_jet.mixed,
         identifiability_transform,
     ));
-    // Put the jet on a unit working scale before normalizing it.
-    //
-    // The value path decides "is there a penalty here?" from the block's RANK
-    // (`filter_penalty_candidates`), which is scale-free, and then normalizes
-    // to unit Frobenius norm. `normalize_penaltywith_psi_derivatives` used to
-    // treat an ABSOLUTE norm below 1e-12 as "no penalty" and return ZERO
-    // derivatives. A trend ridge whose physical magnitude is small — the center
-    // function metric restricted to the trend frame carries no normalization of
-    // its own — therefore shipped a full-rank normalized block with an
-    // identically zero analytic ψ-derivative, i.e. an objective the outer REML
-    // gradient does not see moving.
-    //
-    // That was latent while the constrained chart dropped the block outright;
-    // it became reachable as soon as the block survived (#2433). Rescaling is
-    // exact rather than a tolerance nudge: the normalization is homogeneous of
-    // degree zero in a common factor — `S/c` and `S'/c − (c'/c²)S` are both
-    // invariant under `S ↦ αS` — so the returned normalized jet is unchanged
-    // wherever the guard was not going to fire.
-    let trend_scale = trend_value.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if trend_scale.is_finite() && trend_scale > 0.0 {
-        let inverse = 1.0 / trend_scale;
-        trend_value.mapv_inplace(|value| value * inverse);
-        trend_first.mapv_inplace(|value| value * inverse);
-        trend_second.mapv_inplace(|value| value * inverse);
-    }
     let (_, trend_psi_norm, trend_psi_psi_norm, _) =
         normalize_penaltywith_psi_derivatives(&trend_value, &trend_first, &trend_second);
         let mut sources = Vec::new();
@@ -3856,7 +3765,6 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
                     &primary_first_raw_owned[a],
                     &primary_first_raw_owned[b],
                     &padded,
-                    trace_of_product(&a_raw_owned, &a_raw_owned).sqrt(),
                 );
                 // Exact mixed derivative of the function-metric ridge. The
                 // structural intercept frame is fixed; only the compact center
@@ -3877,7 +3785,6 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
                         &jet.first_a,
                         &jet.first_b,
                         &jet.mixed,
-                        trace_of_product(&jet.value, &jet.value).sqrt(),
                     )
                 } else {
                     Array2::<f64>::zeros((total_cols, total_cols))
@@ -4563,5 +4470,74 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
                 .expect("1-D ν = 1/2 collision is defined");
         assert_eq!((ratio, ratio_psi, ratio_psi_psi), (0.0, 0.0, 0.0));
         assert!(matern_operator_psi_triplet(0.0, 0.7, MaternNu::Half, 2).is_err());
+    }
+}
+
+#[cfg(test)]
+mod penalty_normalization_tests {
+    use super::*;
+    use ndarray::array;
+
+    /// The normalized penalty does not depend on the scale of the raw one, so neither do
+    /// its derivatives, down to scales whose square and cube are not representable.
+    #[test]
+    fn normalized_penalty_derivatives_do_not_depend_on_the_raw_scale() {
+        let s = array![[2.0, 0.3, 0.1], [0.3, 1.5, -0.4], [0.1, -0.4, 0.7]];
+        let s_a = array![[-1.0, 0.2, 0.5], [0.2, 0.9, 0.3], [0.5, 0.3, -0.6]];
+        let s_b = array![[0.4, -0.7, 0.2], [-0.7, 0.1, 0.8], [0.2, 0.8, 1.3]];
+        let s_ab = array![[0.6, 0.1, -0.9], [0.1, -1.1, 0.2], [-0.9, 0.2, 0.5]];
+        let jets = |scale: f64| {
+            let [s, s_a, s_b, s_ab] = [&s, &s_a, &s_b, &s_ab].map(|m| m * scale);
+            let (value, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_a, &s_ab);
+            let cross = normalize_penalty_cross_psi_derivative(&s, &s_a, &s_b, &s_ab);
+            [value, first, second, cross]
+        };
+        let unit = jets(1.0);
+        for scale in [1e-90, 1e-110, 1e-150, 1e-160, 1e-200, 1e150] {
+            for (order, (scaled, unit)) in jets(scale).iter().zip(&unit).enumerate() {
+                for (got, want) in scaled.iter().zip(unit) {
+                    assert!(
+                        (got - want).abs() <= 1e-12,
+                        "scale {scale:e}, jet {order}: {got:e} against {want:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// At a kernel range far below the centre spacing the tension Gram is tiny, and its
+    /// normalized form still moves with the range.
+    #[test]
+    fn short_range_matern_penalty_derivatives_match_central_differences() {
+        let centers = array![[0.0], [0.15], [0.4], [0.5505], [0.8], [1.0]];
+        let blocks = |psi: f64| {
+            build_matern_operator_penalty_psi_derivatives(
+                centers.view(),
+                (-psi).exp(),
+                MaternNu::FiveHalves,
+                false,
+                None,
+                None,
+            )
+            .expect("Matérn operator penalty derivatives")
+        };
+        let h = 1e-5;
+        for scaled_spacing in [20.0, 120.0, 180.0, 300.0] {
+            let psi = (scaled_spacing / (5.0_f64.sqrt() * 0.15)).ln();
+            let (_, second) = blocks(psi);
+            let (plus, _) = blocks(psi + h);
+            let (minus, _) = blocks(psi - h);
+            assert!(second.len() >= 3, "mass, tension and stiffness are active");
+            for (block, second) in second.iter().enumerate() {
+                let difference = (&plus[block] - &minus[block]) / (2.0 * h);
+                let scale = difference.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                for (got, want) in second.iter().zip(&difference) {
+                    assert!(
+                        (got - want).abs() <= 1e-4 * scale,
+                        "κr = {scaled_spacing}, block {block}: {got:e} against {want:e}"
+                    );
+                }
+            }
+        }
     }
 }
