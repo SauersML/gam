@@ -449,12 +449,10 @@ impl<'a> GamWorkingModel<'a> {
         Ok(())
     }
 
-    /// Solve the damped Fisher/penalty Newton system through its augmented
-    /// square root `[W^{1/2} X; E; sqrt(λ D²)]`, streamed row-block by
-    /// row-block through [`TallSkinnyQrLeastSquares`]. Every coordinate design
-    /// takes the same route, so the live storage is set by the block height
-    /// and `p`, never by `n`: a stiff penalty or Firth reduction no longer turns
-    /// a large-`n` fit into an `(n + rank(E) + p) × p` dense allocation.
+    /// Solve the damped Fisher/penalty Newton system through its augmented square
+    /// root `[W^{1/2} X; E; sqrt(λ D²)]`, one [`ReducedRoot`] block at a time.
+    /// Every coordinate design takes the same route, so the live storage follows
+    /// the block height and `p`, never `n`.
     fn solve_fisher_direction_from_root(
         &self,
         beta: &Coefficients,
@@ -466,88 +464,83 @@ impl<'a> GamWorkingModel<'a> {
     ) -> Result<f64, EstimationError> {
         let n = self.lasthessian_weights.len();
         let p = state.gradient.len();
-        let penalty_rows = self.penalty.rank();
-        let total_rows = n
-            .checked_add(penalty_rows)
-            .and_then(|value| value.checked_add(p))
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "PIRLS square-root row count overflowed usize".to_string(),
-                )
-            })?;
-        // Block height: the shared row-chunk byte budget used by every other
-        // streamed design pass, raised to `p` because a Householder block
-        // reduction needs at least as many rows as columns.
-        let block_rows = gam_linalg::utils::row_chunk_for_byte_budget(total_rows, p).max(p);
-        let block_storage_rows = block_rows.checked_add(p).ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "PIRLS tall-skinny QR block row count overflowed usize".to_string(),
-            )
-        })?;
-        // Peak live storage, all at most `(block_rows + p) × p`: the design
-        // chunk, the pending QR block, and during a block reduction the stacked
-        // `[R; block]`, faer's working factor, its reflector basis and the thin
-        // Q. (Filling an implicit `X·Qs` chunk transiently needs two further
-        // chunk-sized buffers, fewer than a reduction.) Charge six atomically.
-        let qr_reservation = gam_runtime::resource::MemoryGovernor::global()
+        if let Some(i) = self
+            .lasthessian_weights
+            .iter()
+            .position(|weight| !(weight.is_finite() && *weight >= 0.0))
+        {
+            crate::bail_invalid_estim!(
+                "Fisher square-root solve requires finite nonnegative weight, got {} at row {i}",
+                self.lasthessian_weights[i]
+            );
+        }
+        // Without damping the diagonal rows are zero and contribute nothing.
+        let damping = lm_d2.mapv(|scale| loop_lambda * scale);
+        if let Some(j) = damping
+            .iter()
+            .position(|energy| !(energy.is_finite() && *energy >= 0.0))
+        {
+            crate::bail_invalid_estim!(
+                "PIRLS square-root LM diagonal must be finite and nonnegative, got {} at coefficient {j}",
+                damping[j]
+            );
+        }
+        let penalty_residual = self.penalty.root_residual(beta.as_ref());
+        let penalty_end = n + self.penalty.rank();
+        let total_rows = penalty_end + p;
+        let block_rows = ReducedRoot::block_rows(total_rows, p);
+        let blocks = total_rows.div_ceil(block_rows);
+        // A block and the design rows it is filled from, for every worker.
+        let reservation = gam_runtime::resource::MemoryGovernor::global()
             .try_reserve_dense_f64_copies(
-                block_storage_rows,
-                p,
-                6,
-                "PIRLS tall-skinny QR square-root solve",
+                block_rows,
+                p + 1,
+                2 * blocks.min(rayon::current_num_threads()),
+                "PIRLS square-root solve",
             )
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        let mut qr = TallSkinnyQrLeastSquares::new(p, block_rows)?;
-
-        let chunk_rows = block_rows.min(n);
-        let mut design_chunk = Array2::<f64>::zeros((chunk_rows, p));
-        let mut start = 0;
-        while start < n {
-            let end = (start + chunk_rows).min(n);
-            let mut chunk = design_chunk.slice_mut(ndarray::s![..end - start, ..]);
-            self.write_working_design_rows(start..end, chunk.view_mut())?;
-            for i in start..end {
-                let weight = self.lasthessian_weights[i];
-                if !(weight.is_finite() && weight >= 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Fisher square-root solve requires finite nonnegative weight, got {weight} at row {i}"
-                    );
+        let reduce_block = |range: std::ops::Range<usize>| -> Result<ReducedRoot, EstimationError> {
+            let start = range.start * block_rows;
+            let end = (range.end * block_rows).min(total_rows);
+            let mut block = Array2::<f64>::zeros((end - start, p + 1).f());
+            let data = start.min(n)..end.min(n);
+            if !data.is_empty() {
+                let mut rows = block.slice_mut(ndarray::s![..data.len(), ..]);
+                self.write_working_design_rows(
+                    data.clone(),
+                    rows.slice_mut(ndarray::s![.., ..p]),
+                )?;
+                let eta = state.eta.slice(ndarray::s![data.clone()]);
+                rows.column_mut(p)
+                    .assign(&(&eta - &self.lastz.slice(ndarray::s![data.clone()])));
+                let scale = self.lasthessian_weights.slice(ndarray::s![data]).mapv(f64::sqrt);
+                for mut column in rows.columns_mut() {
+                    column *= &scale;
                 }
-                let scale = weight.sqrt();
-                let mut row = chunk.row_mut(i - start);
-                row.mapv_inplace(|value| scale * value);
-                qr.push_row(row.view(), (state.eta[i] - self.lastz[i]) * scale)?;
             }
-            start = end;
-        }
-
-        let mut penalty_root = Array2::<f64>::zeros((penalty_rows, p).f());
-        let mut penalty_residual = Array1::<f64>::zeros(penalty_rows);
-        self.penalty.write_root_rows(&mut penalty_root, 0);
-        self.penalty
-            .write_root_residual(beta.as_ref(), &mut penalty_residual, 0);
-        for i in 0..penalty_rows {
-            qr.push_row(penalty_root.row(i), penalty_residual[i])?;
-        }
-        let mut diagonal_row = Array1::<f64>::zeros(p);
-        for j in 0..p {
-            let energy = loop_lambda * lm_d2[j];
-            if !(energy.is_finite() && energy >= 0.0) {
-                crate::bail_invalid_estim!(
-                    "PIRLS square-root LM diagonal must be finite and nonnegative, got {energy} at coefficient {j}"
-                );
+            for i in start.max(n)..end.min(penalty_end) {
+                let mut row = block.row_mut(i - start);
+                row.slice_mut(ndarray::s![..p])
+                    .assign(&self.penalty.root().row(i - n));
+                row[p] = penalty_residual[i - n];
             }
-            // The exact bare-Hessian stationarity certificate calls this path
-            // with transient LM damping equal to zero. Its augmented diagonal
-            // row is then mathematically absent and contributes a zero row,
-            // rather than a manufactured ridge.
-            diagonal_row[j] = energy.sqrt();
-            qr.push_row(diagonal_row.view(), 0.0)?;
-            diagonal_row[j] = 0.0;
-        }
-        let result = qr.solve(firth_hessian, direction_out);
-        drop(qr_reservation);
-        result
+            for i in start.max(penalty_end)..end {
+                let j = i - penalty_end;
+                block[[i - start, j]] = damping[j].sqrt();
+            }
+            ReducedRoot::from_block(block)
+        };
+        let root = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            blocks,
+            block_rows,
+            reduce_block,
+            |above, below| Ok(above.stack(below)),
+        )?;
+        drop(reservation);
+        root.ok_or_else(|| {
+            EstimationError::InvalidInput("PIRLS square-root solve has no rows".to_string())
+        })?
+        .solve(firth_hessian, direction_out)
     }
 
     /// Convert the working model into its final state for outer REML consumption.

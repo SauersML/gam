@@ -942,17 +942,15 @@ fn scale_for_householder(target: MatMut<'_, f64>) -> i32 {
     exponent
 }
 
-/// Householder QR `A = Q R` at [`decomposition_parallelism`]: the unit lower
-/// trapezoidal reflector basis (`m × min(m, n)`), its block coefficients, and the
-/// upper trapezoidal `R` (`min(m, n) × n`).
-fn householder_qr(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Mat<f64>) {
+/// Householder QR `A = Q R` in place at [`decomposition_parallelism`]: `A`
+/// becomes the reflectors below its diagonal and `2^exponent · R` on and above
+/// it. Returns the block coefficients and the exponent.
+fn factor_householder(mut a: MatMut<'_, f64>) -> (Mat<f64>, i32) {
     let (m, n) = a.shape();
-    let size = m.min(n);
     let par = decomposition_parallelism();
-    let mut qr = a.to_owned();
-    let exponent = scale_for_householder(qr.as_mut());
+    let exponent = scale_for_householder(a.rb_mut());
     let block_size = faer::linalg::qr::no_pivoting::factor::recommended_block_size::<f64>(m, n);
-    let mut coeff = Mat::<f64>::zeros(block_size, size);
+    let mut coeff = Mat::<f64>::zeros(block_size, m.min(n));
     let mut mem = MemBuffer::new(faer::linalg::qr::no_pivoting::factor::qr_in_place_scratch::<f64>(
         m,
         n,
@@ -961,36 +959,58 @@ fn householder_qr(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Mat<f64>) {
         Default::default(),
     ));
     faer::linalg::qr::no_pivoting::factor::qr_in_place(
-        qr.as_mut(),
+        a,
         coeff.as_mut(),
         par,
         MemStack::new(&mut mem),
         Default::default(),
     );
-    let (basis, mut r) = split_householder(qr.as_ref());
-    scale_by_power_of_two(r.as_mut(), -exponent);
+    (coeff, exponent)
+}
+
+/// Householder QR `A = Q R`: the unit lower trapezoidal reflector basis
+/// (`m × min(m, n)`), its block coefficients, and `R`.
+fn householder_qr(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Mat<f64>) {
+    let mut qr = a.to_owned();
+    let (coeff, exponent) = factor_householder(qr.as_mut());
+    let basis = reflector_basis(qr.as_ref());
+    let r = upper_trapezoid(qr.as_ref(), exponent);
     (basis, coeff, r)
 }
 
-/// Split a factored `QR` buffer into the unit lower trapezoidal reflector basis
-/// and the upper trapezoidal `R`.
-fn split_householder(qr: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>) {
+/// The upper trapezoidal `R` (`min(m, n) × n`) of `A = Q R`, for callers that
+/// need no `Q`. The factorization overwrites `a`; column-major storage is the
+/// fast one.
+pub fn householder_r(mut a: Array2<f64>) -> Array2<f64> {
+    let mut qr = array2_to_matmut(&mut a);
+    let (_, exponent) = factor_householder(qr.rb_mut());
+    mat_to_array(upper_trapezoid(qr.as_ref(), exponent).as_ref())
+}
+
+/// The unit lower trapezoidal reflector basis of a factored `QR` buffer.
+fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
     let (m, n) = qr.shape();
-    let size = m.min(n);
-    let mut r = Mat::<f64>::zeros(size, n);
-    for j in 0..n {
-        for i in 0..size.min(j + 1) {
-            r[(i, j)] = qr[(i, j)];
-        }
-    }
-    let mut basis = Mat::<f64>::zeros(m, size);
-    for j in 0..size {
+    let mut basis = Mat::<f64>::zeros(m, m.min(n));
+    for j in 0..basis.ncols() {
         basis[(j, j)] = 1.0;
         for i in j + 1..m {
             basis[(i, j)] = qr[(i, j)];
         }
     }
-    (basis, r)
+    basis
+}
+
+/// `R` of a factored `QR` buffer that holds it scaled by `2^exponent`.
+fn upper_trapezoid(qr: MatRef<'_, f64>, exponent: i32) -> Mat<f64> {
+    let (m, n) = qr.shape();
+    let mut r = Mat::<f64>::zeros(m.min(n), n);
+    for j in 0..n {
+        for i in 0..r.nrows().min(j + 1) {
+            r[(i, j)] = qr[(i, j)];
+        }
+    }
+    scale_by_power_of_two(r.as_mut(), -exponent);
+    r
 }
 
 /// Apply the reflector sequence `Q` of a Householder factorization to `target`
@@ -1105,12 +1125,10 @@ impl ColumnPivotedQr {
             MemStack::new(&mut mem),
             Default::default(),
         );
-        let (basis, mut r) = split_householder(qr.as_ref());
-        scale_by_power_of_two(r.as_mut(), -exponent);
         Self {
-            basis,
+            basis: reflector_basis(qr.as_ref()),
             coeff,
-            r,
+            r: upper_trapezoid(qr.as_ref(), exponent),
             forward,
             inverse,
         }
@@ -1279,23 +1297,17 @@ pub fn factorize_symmetricwith_fallback(
 }
 
 #[inline]
-pub fn array2_to_matmut(array: &mut Array2<f64>) -> MatMut<'_, f64> {
+pub fn array2_to_matmut<S: DataMut<Elem = f64>>(
+    array: &mut ArrayBase<S, Ix2>,
+) -> MatMut<'_, f64> {
     let (rows, cols) = array.dim();
-    let strides = array.strides();
-
-    // Check if we can get a pointer.
-    // If the array is contiguous (either C or F order), or simply sliced with strides,
-    // faer can handle it as long as we pass the pointer and strides.
-    // However, as_mut_ptr() requires a mutable reference.
-    // ndarray's as_ptr/as_mut_ptr works for both layouts.
-
-    let s0 = strides[0];
-    let s1 = strides[1];
-
+    let (row_stride, col_stride) = (array.strides()[0], array.strides()[1]);
     // SAFETY: array.as_mut_ptr() is ndarray's logical (0, 0) pointer, and
     // ndarray's dimensions plus signed element strides describe every initialized
-    // element of this uniquely borrowed Array2 for the returned MatMut lifetime.
-    unsafe { MatMut::from_raw_parts_mut(array.as_mut_ptr(), rows, cols, s0, s1) }
+    // element of this uniquely borrowed matrix for the returned MatMut lifetime.
+    unsafe {
+        MatMut::from_raw_parts_mut(array.as_mut_ptr(), rows, cols, row_stride, col_stride)
+    }
 }
 
 #[inline]

@@ -104,36 +104,16 @@ impl PirlsPenalty {
         min_positive.is_finite() && max_energy / min_positive > f64::EPSILON.sqrt().recip()
     }
 
-    pub(super) fn write_root_rows(&self, out: &mut Array2<f64>, first_row: usize) {
-        match self {
-            Self::Dense { e_transformed, .. } => {
-                let end = first_row + e_transformed.nrows();
-                out.slice_mut(ndarray::s![first_row..end, ..])
-                    .assign(e_transformed);
-            }
-        }
+    pub(super) fn root(&self) -> &Array2<f64> {
+        let Self::Dense { e_transformed, .. } = self;
+        e_transformed
     }
 
-    /// Write the penalty residual `q = E beta` whose normal-equation image is
-    /// the exact penalty gradient: `E' q = S beta`.
-    ///
-    /// Keeping this residual in root space lets the stiff-penalty PIRLS path
-    /// solve the augmented least-squares problem directly. Forming `S beta` in
-    /// coefficient space first would lose precisely the stationarity digits
-    /// that the root solve is meant to preserve.
-    pub(super) fn write_root_residual(
-        &self,
-        beta: &Array1<f64>,
-        out: &mut Array1<f64>,
-        first_row: usize,
-    ) {
-        match self {
-            Self::Dense { e_transformed, .. } => {
-                let e_beta = fast_av(e_transformed, beta);
-                out.slice_mut(ndarray::s![first_row..first_row + e_beta.len()])
-                    .assign(&e_beta);
-            }
-        }
+    /// The penalty residual `q = E beta`, whose normal-equation image is the exact
+    /// penalty gradient: `E' q = S beta`. Forming `S beta` first would lose the
+    /// stationarity digits that the root solve preserves.
+    pub(super) fn root_residual(&self, beta: &Array1<f64>) -> Array1<f64> {
+        fast_av(self.root(), beta)
     }
 
     pub(super) fn add_to_hessian(&self, hessian: &mut Array2<f64>) {
@@ -231,10 +211,7 @@ mod tests {
             e_transformed: root.clone(),
         };
         let beta = array![0.25, -0.75];
-        let mut residual = Array1::<f64>::zeros(4);
-
-        penalty.write_root_residual(&beta, &mut residual, 2);
-        let mapped = root.t().dot(&residual.slice(ndarray::s![2..]).to_owned());
+        let mapped = root.t().dot(&penalty.root_residual(&beta));
 
         assert_eq!(mapped, penalty.apply(&beta));
     }

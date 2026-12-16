@@ -666,166 +666,116 @@ pub(super) fn solve_newton_direction_dense(
     Ok(())
 }
 
-/// Solve `min_direction ||A direction + residual||` for an augmented
-/// least-squares root `A` streamed one row at a time, without assembling
-/// either `A' A` or the cancellation-prone normal-equation right-hand side
-/// `A' residual`. Householder QR sees condition `kappa(A)`, whereas forming the
-/// normal equations squares it and can erase stationarity digits when large
-/// score and penalty components cancel.
+/// The augmented least-squares root `[A | q]` of a Newton system
+/// `min_d ‖A d + q‖`, reduced by Householder QR to the triangle `[R | Qᵀq]`.
 ///
-/// Rows are buffered into blocks of `block_rows ≥ p`. Once a block fills, it
-/// is reduced together with the preceding `p × p` triangular factor:
+/// QR sees condition `κ(A)`. The normal equations square it, and their right-hand
+/// side `Aᵀq` loses the digits that large score and penalty components cancel.
 ///
-/// ```text
-/// [R_previous] = Q [R_next]
-/// [A_block   ]     [   0  ]
-/// ```
-///
-/// The block reductions are orthogonal, so the final `R` and projected
-/// residual are those of a single Householder QR of the whole root, while the
-/// live storage is `O((block_rows + p) × p)` rather than `O(rows × p)`. No
-/// PIRLS design, dense or sparse, becomes an `n × p` root allocation merely
-/// because a stiff penalty or Firth requires the square-root solve. When
-/// supplied, `firth_hessian` converts the Fisher direction to the exact
-/// objective direction through the same triangular factor.
-pub(super) struct TallSkinnyQrLeastSquares {
-    p: usize,
-    block_rows: usize,
-    pending_root: Array2<f64>,
-    pending_residual: Array1<f64>,
-    pending_rows: usize,
-    triangular_root: Option<Array2<f64>>,
-    projected_residual: Array1<f64>,
-    total_rows: usize,
-    root_row_sum_max: f64,
-    root_column_sums: Array1<f64>,
+/// Blocks of rows reduce independently and their triangles stack and reduce
+/// again. Every step is orthogonal, so any tree over the blocks solves the
+/// problem of one QR of the whole root, and the live storage is a block per
+/// worker instead of the root.
+pub(super) struct ReducedRoot {
+    /// `min(rows, p) × (p + 1)`; the last column is `Qᵀq`.
+    triangle: Array2<f64>,
+    rows: usize,
+    /// Norms of the original rows, the scale of the backward error.
+    row_sum_max: f64,
+    column_sums: Array1<f64>,
     residual_inf: f64,
 }
 
-impl TallSkinnyQrLeastSquares {
-    /// `block_rows` is the number of original rows reduced per Householder
-    /// block. It must be at least `p` so every block reduction has a full
-    /// column rank opportunity and the carried factor is square.
-    pub(super) fn new(p: usize, block_rows: usize) -> Result<Self, EstimationError> {
-        if p == 0 {
-            crate::bail_invalid_estim!("tall-skinny QR requires at least one coefficient");
+impl ReducedRoot {
+    /// Rows per block for `total_rows` rows and `p` coefficients. Stacking two
+    /// triangles costs about as much as `2p` rows, so a block of `16p` rows
+    /// spends a tenth of its work on it; narrow roots take more rows, to be
+    /// worth a task. Wide blocks are held to the shared chunk budget.
+    pub(super) fn block_rows(total_rows: usize, p: usize) -> usize {
+        const MIN_BLOCK_FLOPS: usize = 500_000;
+        (16 * p)
+            .max(MIN_BLOCK_FLOPS / (2 * p * p).max(1))
+            .min(gam_linalg::utils::row_chunk_for_byte_budget(total_rows, p))
+            .max(2 * p)
+    }
+
+    /// Reduce one block of rows `[A | q]`.
+    pub(super) fn from_block(block: Array2<f64>) -> Result<Self, EstimationError> {
+        let rows = block.nrows();
+        let (root, residual) = block.view().split_at(ndarray::Axis(1), block.ncols() - 1);
+        let mut row_sums = Array1::<f64>::zeros(rows);
+        let mut column_sums = Array1::<f64>::zeros(root.ncols());
+        for (column, column_sum) in root.columns().into_iter().zip(column_sums.iter_mut()) {
+            for (value, row_sum) in column.iter().zip(row_sums.iter_mut()) {
+                *column_sum += value.abs();
+                *row_sum += value.abs();
+            }
         }
-        if block_rows < p {
-            crate::bail_invalid_estim!(
-                "tall-skinny QR block of {block_rows} rows is shorter than p={p}"
-            );
+        if !array_is_finite(&column_sums) || residual.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_estim!("PIRLS square-root solve received a non-finite augmented row");
         }
+        let row_sum_max = inf_norm(row_sums.iter().copied());
+        let residual_inf = inf_norm(residual.iter().copied());
         Ok(Self {
-            p,
-            block_rows,
-            pending_root: Array2::zeros((block_rows, p).f()),
-            pending_residual: Array1::zeros(block_rows),
-            pending_rows: 0,
-            triangular_root: None,
-            projected_residual: Array1::zeros(p),
-            total_rows: 0,
-            root_row_sum_max: 0.0,
-            root_column_sums: Array1::zeros(p),
-            residual_inf: 0.0,
+            triangle: Self::reduce(block),
+            rows,
+            row_sum_max,
+            column_sums,
+            residual_inf,
         })
     }
 
-    pub(super) fn push_row(
-        &mut self,
-        root_row: ndarray::ArrayView1<'_, f64>,
-        root_residual: f64,
-    ) -> Result<(), EstimationError> {
-        if root_row.len() != self.p {
-            crate::bail_invalid_estim!(
-                "tall-skinny QR row width {} does not match p={}",
-                root_row.len(),
-                self.p
-            );
+    /// The reduced root of this one's rows followed by those of `below`.
+    pub(super) fn stack(self, below: Self) -> Self {
+        let (top, width) = self.triangle.dim();
+        let mut stacked = Array2::<f64>::zeros((top + below.triangle.nrows(), width).f());
+        stacked
+            .slice_mut(ndarray::s![..top, ..])
+            .assign(&self.triangle);
+        stacked
+            .slice_mut(ndarray::s![top.., ..])
+            .assign(&below.triangle);
+        Self {
+            triangle: Self::reduce(stacked),
+            rows: self.rows + below.rows,
+            row_sum_max: self.row_sum_max.max(below.row_sum_max),
+            column_sums: self.column_sums + &below.column_sums,
+            residual_inf: self.residual_inf.max(below.residual_inf),
         }
-        if !root_residual.is_finite() || root_row.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!("tall-skinny QR received a non-finite augmented row");
-        }
-        let row_sum = root_row.iter().map(|value| value.abs()).sum::<f64>();
-        self.root_row_sum_max = self.root_row_sum_max.max(row_sum);
-        for (sum, value) in self.root_column_sums.iter_mut().zip(root_row.iter()) {
-            *sum += value.abs();
-        }
-        self.residual_inf = self.residual_inf.max(root_residual.abs());
-        self.pending_root
-            .row_mut(self.pending_rows)
-            .assign(&root_row);
-        self.pending_residual[self.pending_rows] = root_residual;
-        self.pending_rows += 1;
-        self.total_rows += 1;
-        if self.pending_rows == self.block_rows {
-            self.flush()?;
-        }
-        Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), EstimationError> {
-        if self.pending_rows == 0 {
-            return Ok(());
-        }
-        let carried_rows = usize::from(self.triangular_root.is_some()) * self.p;
-        let rows = carried_rows + self.pending_rows;
-        if rows < self.p {
-            return Ok(());
-        }
-        let mut root = Array2::<f64>::zeros((rows, self.p).f());
-        let mut residual = Array1::<f64>::zeros(rows);
-        if let Some(previous) = self.triangular_root.as_ref() {
-            root.slice_mut(ndarray::s![..self.p, ..]).assign(previous);
-            residual
-                .slice_mut(ndarray::s![..self.p])
-                .assign(&self.projected_residual);
-        }
-        let start = carried_rows;
-        let end = start + self.pending_rows;
-        root.slice_mut(ndarray::s![start..end, ..])
-            .assign(&self.pending_root.slice(ndarray::s![..self.pending_rows, ..]));
-        residual
-            .slice_mut(ndarray::s![start..end])
-            .assign(&self.pending_residual.slice(ndarray::s![..self.pending_rows]));
-
-        let (q, r) = root
-            .qr()
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
-        if r.dim() != (self.p, self.p) {
-            crate::bail_invalid_estim!(
-                "tall-skinny QR produced R={}x{} for p={}",
-                r.nrows(),
-                r.ncols(),
-                self.p
-            );
-        }
-        self.projected_residual = q.t().dot(&residual);
-        self.triangular_root = Some(r);
-        self.pending_root.fill(0.0);
-        self.pending_residual.fill(0.0);
-        self.pending_rows = 0;
-        Ok(())
+    /// `[R | Qᵀq]` of rows `[A | q]`. A further row of the triangle would hold the
+    /// part of `q` orthogonal to `A`, which no solution depends on.
+    fn reduce(rows: Array2<f64>) -> Array2<f64> {
+        let p = rows.ncols() - 1;
+        let triangle = householder_r(rows);
+        let kept = triangle.nrows().min(p);
+        triangle.slice_move(ndarray::s![..kept, ..])
     }
 
+    /// Write the minimiser `d` into `direction_out` and return `‖Qᵀq‖²`, the
+    /// damped Newton decrement. `firth_hessian` converts the Fisher direction to
+    /// the exact objective direction through the same triangle.
     pub(super) fn solve(
-        mut self,
+        self,
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        self.flush()?;
-        let r = self.triangular_root.ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "tall-skinny QR has only {} rows for p={}",
-                self.total_rows, self.p
-            ))
-        })?;
-        if direction_out.len() != self.p {
-            *direction_out = Array1::zeros(self.p);
+        let p = self.column_sums.len();
+        if self.triangle.nrows() < p {
+            crate::bail_invalid_estim!(
+                "PIRLS square-root solve has only {} rows for p={p}",
+                self.rows
+            );
         }
-        for reverse in 0..self.p {
-            let i = self.p - 1 - reverse;
-            let mut value = -self.projected_residual[i];
-            for k in (i + 1)..self.p {
+        let r = self.triangle.slice(ndarray::s![.., ..p]);
+        let projected_residual = self.triangle.column(p);
+        if direction_out.len() != p {
+            *direction_out = Array1::zeros(p);
+        }
+        for i in (0..p).rev() {
+            let mut value = -projected_residual[i];
+            for k in (i + 1)..p {
                 value -= r[[i, k]] * direction_out[k];
             }
             let diagonal = r[[i, i]];
@@ -837,34 +787,32 @@ impl TallSkinnyQrLeastSquares {
             direction_out[i] = value / diagonal;
         }
 
-        // The block reductions are orthogonal transformations, so the compact
-        // R system has exactly the same least-squares stationarity equation as
-        // the original augmented root. Certify the triangular solve against
-        // norms accumulated from the original rows, not the reduced blocks.
+        // The reductions are orthogonal, so the triangle has the stationarity
+        // equation of the original root. Certify the solve against the norms of
+        // the original rows.
         let mut compact_residual = r.dot(direction_out);
-        compact_residual += &self.projected_residual;
+        compact_residual += &projected_residual;
         let normal_residual = r.t().dot(&compact_residual);
         let residual_inf = inf_norm(normal_residual.iter().copied());
-        let root_transpose_inf = inf_norm(self.root_column_sums.iter().copied());
+        let root_transpose_inf = inf_norm(self.column_sums.iter().copied());
         let direction_inf = inf_norm(direction_out.iter().copied());
-        let scale =
-            root_transpose_inf * (self.root_row_sum_max * direction_inf + self.residual_inf);
+        let scale = root_transpose_inf * (self.row_sum_max * direction_inf + self.residual_inf);
         let backward_error = if scale > 0.0 {
             residual_inf / scale
         } else {
             residual_inf
         };
-        let tolerance = 256.0 * f64::EPSILON * self.total_rows.max(self.p) as f64;
+        let tolerance = 256.0 * f64::EPSILON * self.rows.max(p) as f64;
         if !backward_error.is_finite() || backward_error > tolerance {
             crate::bail_invalid_estim!(
-                "PIRLS tall-skinny square-root direction failed its backward-error certificate: \
+                "PIRLS square-root direction failed its backward-error certificate: \
                  error {backward_error:.3e} exceeds {tolerance:.3e}"
             );
         }
         if !array_is_finite(direction_out) {
-            crate::bail_invalid_estim!("PIRLS tall-skinny square-root direction is non-finite");
+            crate::bail_invalid_estim!("PIRLS square-root direction is non-finite");
         }
-        let decrement = self.projected_residual.dot(&self.projected_residual);
+        let decrement = projected_residual.dot(&projected_residual);
         if let Some(hphi) = firth_hessian {
             let fisher_direction = direction_out.clone();
             let lower = r.t().to_owned();
@@ -876,9 +824,9 @@ impl TallSkinnyQrLeastSquares {
             )?;
         }
         log::debug!(
-            "[STAGE] PIRLS tall-skinny newton solve backend=CPU p={} rows={} route=\"blocked Householder QR of PSD root\" backward_error={:.3e} damped_decrement_sq={:.3e}",
-            self.p,
-            self.total_rows,
+            "[STAGE] PIRLS square-root newton solve p={} rows={} backward_error={:.3e} damped_decrement_sq={:.3e}",
+            p,
+            self.rows,
             backward_error,
             decrement,
         );
@@ -980,8 +928,7 @@ mod square_root_solve_tests {
     use super::*;
     use ndarray::array;
 
-    /// Stream every row of `root` through the blocked QR with the given block
-    /// height, exactly as the PIRLS square-root solve does.
+    /// Solve `root` reduced in blocks of `block_rows` rows.
     fn solve_root_rows(
         root: &Array2<f64>,
         root_residual: &Array1<f64>,
@@ -989,11 +936,18 @@ mod square_root_solve_tests {
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        let mut qr = TallSkinnyQrLeastSquares::new(root.ncols(), block_rows)?;
-        for (row, &residual) in root.rows().into_iter().zip(root_residual.iter()) {
-            qr.push_row(row, residual)?;
-        }
-        qr.solve(firth_hessian, direction_out)
+        let rows = ndarray::concatenate![
+            ndarray::Axis(1),
+            *root,
+            root_residual.view().insert_axis(ndarray::Axis(1))
+        ];
+        let mut blocks = rows
+            .axis_chunks_iter(ndarray::Axis(0), block_rows)
+            .map(|block| ReducedRoot::from_block(block.to_owned()));
+        let first = blocks.next().expect("a root has rows")?;
+        blocks
+            .try_fold(first, |above, below| below.map(|below| above.stack(below)))?
+            .solve(firth_hessian, direction_out)
     }
 
     fn solve_newton_direction_from_root(
@@ -1054,11 +1008,7 @@ mod square_root_solve_tests {
     }
 
     #[test]
-    fn tall_skinny_qr_is_invariant_to_its_block_height() {
-        // Orthogonal block reductions leave the least-squares problem unchanged,
-        // so the minimal block (`p` rows, one carried factor per row pair) and
-        // a single block holding every row must both recover the exact
-        // minimiser of this stiff root.
+    fn root_solve_does_not_depend_on_the_blocks() {
         let root = array![
             [1.0e8, 1.0e8],
             [1.0, -1.0],
@@ -1068,25 +1018,40 @@ mod square_root_solve_tests {
         ];
         let expected = array![0.25, -0.25];
         let residual = -root.dot(&expected);
-        let mut minimal_block = Array1::<f64>::zeros(2);
-        let minimal_decrement = solve_root_rows(&root, &residual, 2, None, &mut minimal_block)
-            .expect("minimal-block square-root solve");
-        let mut single_block = Array1::<f64>::zeros(2);
-        let single_decrement =
-            solve_root_rows(&root, &residual, root.nrows(), None, &mut single_block)
-                .expect("single-block square-root solve");
-
-        for direction in [&minimal_block, &single_block] {
+        let mut decrements = Vec::new();
+        for block_rows in 1..=root.nrows() {
+            let mut direction = Array1::<f64>::zeros(2);
+            decrements.push(
+                solve_root_rows(&root, &residual, block_rows, None, &mut direction)
+                    .expect("square-root solve"),
+            );
             for (&actual, &target) in direction.iter().zip(expected.iter()) {
                 assert!((actual - target).abs() < 1.0e-10);
             }
         }
-        assert!((minimal_decrement - single_decrement).abs() < 1.0e-8);
+        for decrement in &decrements {
+            assert!((decrement - decrements[0]).abs() < 1.0e-8);
+        }
     }
 
     #[test]
-    fn tall_skinny_qr_rejects_a_block_shorter_than_p() {
-        assert!(TallSkinnyQrLeastSquares::new(3, 2).is_err());
+    fn root_solve_crosses_blocks_that_miss_a_coefficient() {
+        // Sorted factor levels and zero weights leave whole columns, and whole
+        // blocks, at zero.
+        let root = Array2::from_shape_fn((24, 3), |(i, j)| match i / 6 {
+            level if level < 3 && (j == level || j == 0) => 1.0 + ((i * 7 + j) % 5) as f64,
+            _ => 0.0,
+        });
+        let expected = array![0.5, -2.0, 1.25];
+        let residual = -root.dot(&expected);
+        for block_rows in [6, 12, 24] {
+            let mut direction = Array1::<f64>::zeros(3);
+            solve_root_rows(&root, &residual, block_rows, None, &mut direction)
+                .expect("square-root solve");
+            for (&actual, &target) in direction.iter().zip(expected.iter()) {
+                assert!((actual - target).abs() < 1.0e-12);
+            }
+        }
     }
 
     #[test]

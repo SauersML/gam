@@ -1,6 +1,6 @@
 //! The traits a design implements, and the penalized normal-equation solve.
 
-use crate::faer_ndarray::{FaerArrayView, fast_ab, fast_av};
+use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab, fast_av};
 use crate::utils::PcgSolveInfo;
 use super::gram::certify_signed_weights;
 use super::materialize::{
@@ -101,19 +101,15 @@ pub(super) fn sequential_matmul_into(
         out.fill(0.0);
         return Ok(());
     }
-    let mut product = faer::Mat::<f64>::zeros(lhs.nrows(), rhs.ncols());
     let (left, right) = (FaerArrayView::new(&lhs), FaerArrayView::new(&rhs));
     matmul(
-        product.as_mut(),
+        array2_to_matmut(&mut out),
         Accum::Replace,
         left.as_ref(),
         right.as_ref(),
         1.0,
         faer::Par::Seq,
     );
-    for ((i, j), value) in out.indexed_iter_mut() {
-        *value = product[(i, j)];
-    }
     Ok(())
 }
 
