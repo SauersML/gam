@@ -2,7 +2,7 @@
 //! forecast through the one Rust model path the CLI also calls. This layer only
 //! moves arrays into the model's tables; every record is checked in Rust.
 
-use crate::ffi::ffi_errors::{detach_py_result, py_value_error, saved_document_error_to_pyerr};
+use crate::errors::{detach_py_result, py_value_error, saved_document_error_to_pyerr};
 use gam::event_history::MarkKind;
 use gam::event_history::joint::{self, EventTable, JointEventModel, JointTables, SubjectTable};
 use numpy::PyArray2;

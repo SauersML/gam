@@ -90,9 +90,7 @@ def cross_fit_shared_precision_groups(
             for group in groups
         ],
     }
-    updates: dict[str, dict[str, Any]] = json.loads(
-        rust_module().cross_fit_shared_precision_groups_json(
-            [model._prediction_model for model in fits.values()], json.dumps(request)
-        )
+    updates: dict[str, dict[str, Any]] = rust_module().cross_fit_shared_precision_groups(
+        [model._prediction_model for model in fits.values()], json.dumps(request)
     )
     return updates

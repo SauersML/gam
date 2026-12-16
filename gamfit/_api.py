@@ -528,5 +528,5 @@ def validate_formula(
     """
     payload = fit_request(options, caller="validate_formula")
     rows, _ = fit_table(data, formula, payload)
-    raw = rust_module().validate_formula(rows, formula, json.dumps(payload))
-    return FormulaValidation(**json.loads(raw))
+    found = rust_module().validate_formula(rows, formula, json.dumps(payload))
+    return FormulaValidation(**found)

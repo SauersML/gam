@@ -1,30 +1,43 @@
-//! Fitted GAMs as Python holds them, and what makes one: a fit, a saved document, new groups.
+//! Fitted GAMs as Python holds them, and saved models of every kind.
 
+use crate::convert::{detach_to_py, json_to_py};
+use crate::errors::{
+    DataError, category_error, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
+    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, saved_model_error_to_pyerr,
+};
 use crate::joint_event_ffi::PyJointEventModel;
 use crate::multinomial::PyMultinomialModel;
+use crate::PyObject;
 use crate::response_geometry::PyResponseGeometryModel;
-use crate::*;
+use crate::table::PyEncodedTable;
 use gam::event_history::joint::JOINT_EVENT_MODEL_KIND;
-use gam::families::fit_orchestration::{FitFailure, resolve_warm_start};
 use gam::families::inference::saved_summary::{
-    SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_summary,
+    SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
+    saved_model_summary,
 };
 use gam::families::inference::summary_text::render_summary_text;
 use gam::families::multinomial::SAVED_MULTINOMIAL_KIND;
-use gam::inference::model::SAVED_MODEL_KIND;
+use gam::inference::model::{FittedFamily, FittedModel, SAVED_MODEL_KIND};
 use gam::inference::model_extension::ExtendGroupRequest;
-use gam::inference::model_payload_builders::fit_formula_to_payload;
+use gam::report::render_html;
+use gam::types::ResponseFamily;
 use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 use gam_problem::saved_model::{saved_model_header, write_saved_model};
+use ndarray::Array2;
+use numpy::PyArray2;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyType};
+use serde::Serialize;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyFittedModel>()?;
-    module.add_function(wrap_pyfunction!(fit_table, module)?)?;
     module.add_function(wrap_pyfunction!(open_saved_model, module)?)?;
     module.add_function(wrap_pyfunction!(write_saved_model_file, module)?)?;
-    module.add_function(wrap_pyfunction!(compare_models, module)?)
+    module.add_function(wrap_pyfunction!(compare_models, module)?)?;
+    module.add_function(wrap_pyfunction!(report_html, module)?)?;
+    Ok(())
 }
 
 /// A fitted GAM beside the saved document it was opened from.
@@ -123,7 +136,7 @@ impl PyFittedModel {
     /// The fields of `gamfit.Summary`.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (fields, covariance) = self.summary_fields()?;
-        let summary = json_value_to_py(py, fields)?.into_bound(py);
+        let summary = json_to_py(py, fields)?.into_bound(py);
         let covariance = covariance.as_ref().map(|matrix| PyArray2::from_array(py, matrix));
         summary.set_item("covariance", covariance)?;
         Ok(summary)
@@ -258,72 +271,10 @@ impl PyFittedModel {
     }
 }
 
-/// Fits a table. The multinomial family has a vector response, and with it a driver and a kind
-/// of model of its own.
-#[pyfunction(signature = (rows, formula, config_json, warm_start = None))]
-fn fit_table<'py>(
-    py: Python<'py>,
-    rows: PyRef<'py, PyEncodedTable>,
-    formula: String,
-    config_json: &str,
-    warm_start: Option<PyRef<'py, PyFittedModel>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let config = parse_fit_config(Some(config_json))
-        .map_err(|reason| workflow_error_to_pyerr(reason.into()))?;
-    let has_classes = config
-        .family
-        .as_deref()
-        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name);
-    if has_classes && warm_start.is_some() {
-        return Err(py_value_error(
-            "warm_start_from is not supported for multinomial fits".to_string(),
-        ));
-    }
-    let warm_start = warm_start.map(|model| Arc::clone(&model.model));
-    let dataset = &rows.dataset;
-    let saved = detach_typed_py_result(
-        py,
-        "fit",
-        move || {
-            if has_classes {
-                multinomial::fit(dataset, &formula, &config)
-            } else {
-                fit_gam(dataset, formula, config, warm_start.as_deref())
-            }
-        },
-        workflow_error_to_pyerr,
-    )?;
-    open_saved_model(PyBytes::new(py, &saved))
-}
-
-fn fit_gam(
-    dataset: &EncodedDataset,
-    formula: String,
-    mut config: FitConfig,
-    warm_start: Option<&FittedModel>,
-) -> Result<Vec<u8>, WorkflowError> {
-    if let Some(model) = warm_start {
-        let start = resolve_warm_start(model.payload(), &formula, dataset, &config)?;
-        config.warm_start = Some(start);
-    }
-    let payload = fit_formula_to_payload(formula, dataset, &config)?;
-    FittedModel::from_payload(payload).to_saved_bytes().map_err(unsaved)
-}
-
-/// The error of a fit that ended with a model the engine cannot save: a fault of the engine, not
-/// of the fit.
-pub(crate) fn unsaved(error: impl std::fmt::Display) -> WorkflowError {
-    FitFailure::raised(
-        gam::FailureCategory::Invariant,
-        format!("failed to serialize model: {error}"),
-    )
-    .into()
-}
-
 /// Opens a saved model of any kind that `gamfit.load` returns, by the kind in its header. The
 /// GAM reader takes what has no readable header, and says what is wrong with it.
 #[pyfunction]
-fn open_saved_model<'py>(saved: Bound<'py, PyBytes>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn open_saved_model<'py>(saved: Bound<'py, PyBytes>) -> PyResult<Bound<'py, PyAny>> {
     let py = saved.py();
     let kind = saved_model_header(saved.as_bytes()).ok().and_then(|header| header.kind);
     match kind.as_deref() {
@@ -376,5 +327,18 @@ fn compare_models(
     detach_to_py(py, "compare_models", move || {
         let named: Vec<_> = names.into_iter().zip(models.iter().map(|model| &**model)).collect();
         compare_saved_models(&named)
+    })
+}
+
+#[pyfunction]
+fn report_html(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
+    let model = Arc::clone(&model.model);
+    detach_py_result(py, "report_html", move || {
+        let mut report = saved_model_report_input(&model, "<in-memory>".to_string())?;
+        report.notes.push(
+            "Python report currently omits data-dependent diagnostics and smooth plots."
+                .to_string(),
+        );
+        render_html(&report)
     })
 }

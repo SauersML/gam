@@ -1,10 +1,20 @@
 //! Models of a response on a manifold, and the transforms of `gamfit.response_geometry`.
 
-use crate::*;
+use crate::convert::{Numbers, json_to_py};
+use crate::errors::{
+    DataError, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
+    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, workflow_error_to_pyerr,
+};
+use crate::PyObject;
+use crate::table::PyEncodedTable;
 use gam::geometry::{response_curvature, simplex, sphere};
 use gam_predict::response_geometry::{
     ResponseGeometryError, ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
+use ndarray::{Array1, ArrayView1, ArrayView2};
+use numpy::{IntoPyArray, PyArray1, PyArray2};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyType};
 use std::sync::Arc;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -64,7 +74,7 @@ impl PyResponseGeometryModel {
     }
 
     fn summary(&self, py: Python<'_>) -> PyResult<PyObject> {
-        json_value_to_py(py, &self.model.summary())
+        json_to_py(py, &self.model.summary())
     }
 
     /// The response at the rows of a table.

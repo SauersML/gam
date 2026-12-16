@@ -6,7 +6,7 @@ use gam::terms::inference::formula_dsl::{
 };
 use pyo3::prelude::*;
 
-use crate::{data_error_to_pyerr, py_value_error};
+use crate::errors::{data_error_to_pyerr, py_value_error};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sklearn_fit_metadata, module)?)

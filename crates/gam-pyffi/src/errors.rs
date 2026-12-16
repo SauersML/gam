@@ -24,16 +24,34 @@
 //! it was is the `variant` attribute, the name of the engine's enum variant, so a new
 //! variant needs a category in its own crate and nothing here.
 
-use crate::ffi_prelude::*;
-
 use gam::ErrorCategory;
-use gam::families::fit_orchestration::FitFailure;
+use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::inference::model::FittedModelError;
+use gam::solver::estimate::EstimationError;
+use gam_predict::model_frame::ModelFrameError;
 use gam_problem::saved_model::SavedModelError;
 use pyo3::exceptions::{
     PyAttributeError, PyBaseException, PyException, PyRuntimeError, PyValueError,
 };
-use pyo3::types::PyTuple;
+use pyo3::prelude::*;
+use pyo3::types::{PyTuple, PyType};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// Adds the classes. An error without an engine variant still answers `error.variant`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    module.add("GamfitError", py.get_type::<GamfitError>())?;
+    module.add("FormulaError", py.get_type::<FormulaError>())?;
+    module.add("DataError", py.get_type::<DataError>())?;
+    module.add("ConvergenceError", py.get_type::<ConvergenceError>())?;
+    module.add("NotFittedError", py.get_type::<NotFittedError>())?;
+    module.add("InternalError", py.get_type::<InternalError>())?;
+    module.add("ColumnNotFoundError", py.get_type::<ColumnNotFoundError>())?;
+    module.add("SchemaMismatchError", py.get_type::<SchemaMismatchError>())?;
+    let base = py.get_type::<GamfitError>();
+    base.setattr("variant", py.None())?;
+    base.setattr("category", py.None())
+}
 
 /// Create an exception type with several bases.
 fn new_exception_type(

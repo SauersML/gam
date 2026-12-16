@@ -1,20 +1,30 @@
-//! Survival and competing-risks predictions as the dicts `gamfit` builds its
-//! result objects from.
+//! Survival and competing-risks predictions as the dicts that `gamfit` builds its results from,
+//! and their curves at any time.
 //!
-//! The engine's arrays move into numpy as they are, so a saturated tail
-//! (cumulative hazard `+∞`, survival `0`) reaches Python unchanged.
+//! The engine's arrays move into numpy as they are, so a saturated tail (cumulative hazard `+∞`,
+//! survival `0`) reaches Python unchanged.
 
-use std::collections::BTreeMap;
-
+use crate::errors::{
+    DataError, DetachOnPool, category_error, detach_typed_py_result, py_value_error,
+};
+use crate::PyObject;
 use gam::families::survival::construction::{SurvivalLikelihoodMode, survival_likelihood_modename};
 use gam::families::survival::predict::{CompetingRisksPredictResult, SurvivalPredictResult};
+use gam::families::survival::{
+    SurvivalSurface, SurvivalSurfaceKind, assemble_competing_risks_cif_from_endpoints,
+};
 use gam::inference::probability::standard_normal_quantile;
-use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate};
-use numpy::IntoPyArray;
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
+use std::collections::BTreeMap;
 
-use crate::{PyObject, py_value_error};
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(survival_curve_at, module)?)?;
+    module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
+    Ok(())
+}
 
 /// The published name of a single-cause survival model. `saved_class` names the
 /// likelihood modes that have no name of their own.
@@ -300,4 +310,69 @@ fn rows_by_cause(causes: &[Array2<f64>]) -> PyResult<Array2<f64>> {
     let views: Vec<ArrayView2<'_, f64>> = causes.iter().map(|surface| surface.view()).collect();
     concatenate(Axis(0), &views)
         .map_err(|error| py_value_error(format!("competing-risks surfaces differ in shape: {error}")))
+}
+
+/// Every real time has a survival value, `t < 0` and `t = +inf` included; NaN has none.
+fn require_query_times(times: ArrayView1<'_, f64>) -> PyResult<()> {
+    if times.is_empty() {
+        return Err(py_value_error(
+            "survival prediction requires at least one time".to_string(),
+        ));
+    }
+    match times.iter().position(|time| time.is_nan()) {
+        Some(index) => Err(py_value_error(format!(
+            "survival prediction times must not be NaN (index {index})"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The `kind` curve of every row at `times`.
+#[pyfunction]
+fn survival_curve_at<'py>(
+    py: Python<'py>,
+    kind: &str,
+    grid: PyReadonlyArray1<'py, f64>,
+    curve: PyReadonlyArray2<'py, f64>,
+    times: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let kind = SurvivalSurfaceKind::parse(kind).map_err(py_value_error)?;
+    let (grid, curve, times) = (grid.as_array(), curve.as_array(), times.as_array());
+    require_query_times(times)?;
+    let out = py
+        .detach_on_pool(move || SurvivalSurface::new(kind, grid, curve)?.interpolate(times))
+        .map_err(py_value_error)?;
+    Ok(out.into_pyarray(py))
+}
+
+/// Aalen-Johansen cumulative incidence, `(endpoint, row, time)`, and overall survival.
+#[pyfunction]
+fn competing_risks_cif<'py>(
+    py: Python<'py>,
+    times: PyReadonlyArray1<'py, f64>,
+    cumulative_hazards: Vec<PyReadonlyArray2<'py, f64>>,
+) -> PyResult<(Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
+    let times = times.as_array().to_owned();
+    let cumulative_hazards = cumulative_hazards
+        .iter()
+        .map(|hazard| hazard.as_array().to_owned())
+        .collect::<Vec<_>>();
+    let result = detach_typed_py_result(
+        py,
+        "competing_risks_cif",
+        move || {
+            assemble_competing_risks_cif_from_endpoints(
+                times.view(),
+                &cumulative_hazards,
+            )
+        },
+        |error| category_error(error.failure_category().error_category(), error.to_string()),
+    )?;
+    let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
+    let cif = ndarray::stack(Axis(0), &endpoints)
+        .map_err(|error| DataError::new_err(error.to_string()))?;
+    Ok((
+        cif.into_pyarray(py).unbind(),
+        result.overall_survival.into_pyarray(py).unbind(),
+    ))
 }

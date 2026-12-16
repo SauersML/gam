@@ -4,15 +4,18 @@
 //! return, under `"state"`, an object that keeps the inputs and the accepted
 //! fit; its `backward` maps gradients of the outputs to gradients of the inputs.
 
-use crate::*;
+use crate::convert::Numbers;
+use crate::errors::{detach_estimation_result, estimation_error_to_pyerr, py_value_error};
 use gam::linalg::utils::{
-    gaussian_weighted_ridge as weighted_ridge, gaussian_weighted_ridge_batch as weighted_ridge_batch,
+    gaussian_weighted_ridge as weighted_ridge,
+    gaussian_weighted_ridge_batch as weighted_ridge_batch,
 };
 use gam::solver::constrained_gaussian_reml::{
     ConstrainedGaussianRemlBackwardProblem, ConstrainedGaussianRemlForwardProblem,
     ConstrainedGaussianRemlForwardResult, constrained_gaussian_reml_backward,
     constrained_gaussian_reml_forward,
 };
+use gam::solver::estimate::EstimationError;
 use gam::solver::gaussian_reml::{
     GaussianRemlBackwardResult, GaussianRemlMultiResult,
     gaussian_reml_blocks_orthogonal_shared_scale, gaussian_reml_fit_blocks_backward_analytic,
@@ -20,7 +23,25 @@ use gam::solver::gaussian_reml::{
 };
 use gam::solver::pirls::LinearInequalityConstraints;
 use gam::solver::segmented_gaussian_reml::{Gate, SegmentCotangents, SegmentedGaussianReml};
-use numpy::ToPyArray;
+use ndarray::{Array1, Array2, Array3, ArrayView2, Axis, s};
+use numpy::{IntoPyArray, PyArray2, PyArray3, ToPyArray};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(gaussian_weighted_ridge, module)?)?;
+    module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(gaussian_reml_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(gaussian_reml_fit_batched, module)?)?;
+    module.add_function(wrap_pyfunction!(gaussian_reml_fit_constrained, module)?)?;
+    module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks, module)?)?;
+    module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks_orthogonal, module)?)?;
+    module.add_class::<GaussianRemlState>()?;
+    module.add_class::<BatchedGaussianRemlState>()?;
+    module.add_class::<ConstrainedGaussianRemlState>()?;
+    module.add_class::<BlockGaussianRemlState>()?;
+    Ok(())
+}
 
 fn optional_vector(values: Option<Numbers>, name: &str) -> PyResult<Option<Array1<f64>>> {
     values.map(|values| values.vector(name)).transpose()
@@ -51,7 +72,7 @@ fn one_column(y: Numbers) -> PyResult<Array2<f64>> {
 
 /// See `gamfit.reml.gaussian_weighted_ridge`.
 #[pyfunction]
-pub(crate) fn gaussian_weighted_ridge<'py>(
+fn gaussian_weighted_ridge<'py>(
     py: Python<'py>,
     x: Numbers,
     y: Numbers,
@@ -72,7 +93,7 @@ pub(crate) fn gaussian_weighted_ridge<'py>(
 
 /// See `gamfit.reml.gaussian_weighted_ridge_batch`.
 #[pyfunction(signature = (x, y, penalty, weights, ridge_lambda, row_counts = None))]
-pub(crate) fn gaussian_weighted_ridge_batch<'py>(
+fn gaussian_weighted_ridge_batch<'py>(
     py: Python<'py>,
     x: Numbers,
     y: Numbers,
@@ -133,7 +154,7 @@ fn segmented(
 
 /// See `gamfit.reml.gaussian_reml_fit`.
 #[pyfunction(signature = (x, y, penalty, weights = None, by = None, by_start_col = 0))]
-pub(crate) fn gaussian_reml_fit<'py>(
+fn gaussian_reml_fit<'py>(
     py: Python<'py>,
     x: Numbers,
     y: Numbers,
@@ -163,7 +184,7 @@ pub(crate) fn gaussian_reml_fit<'py>(
 
 /// See `gamfit.reml.gaussian_reml_fit_batched`.
 #[pyfunction(signature = (x, y, row_offsets, penalty, weights = None, by = None, by_start_col = 0))]
-pub(crate) fn gaussian_reml_fit_batched<'py>(
+fn gaussian_reml_fit_batched<'py>(
     py: Python<'py>,
     x: Numbers,
     y: Numbers,
@@ -329,7 +350,7 @@ impl BatchedGaussianRemlState {
 
 /// See `gamfit.reml.gaussian_reml_fit_constrained`.
 #[pyfunction(signature = (x, y, penalty, a_inequality, b_inequality, weights = None))]
-pub(crate) fn gaussian_reml_fit_constrained<'py>(
+fn gaussian_reml_fit_constrained<'py>(
     py: Python<'py>,
     x: Numbers,
     y: Numbers,
@@ -486,7 +507,7 @@ fn log_strengths(lambdas: Option<Numbers>, name: &str) -> PyResult<Option<Vec<f6
 
 /// See `gamfit.reml.gaussian_reml_fit_blocks`.
 #[pyfunction(signature = (designs, penalties, y, weights = None, init_lambdas = None))]
-pub(crate) fn gaussian_reml_fit_blocks<'py>(
+fn gaussian_reml_fit_blocks<'py>(
     py: Python<'py>,
     designs: Vec<Numbers>,
     penalties: Vec<Numbers>,
@@ -591,7 +612,7 @@ fn arrays(py: Python<'_>, blocks: Vec<Array2<f64>>) -> Vec<Bound<'_, PyArray2<f6
 
 /// See `gamfit.reml.gaussian_reml_fit_blocks_orthogonal`.
 #[pyfunction(signature = (designs, penalties, y, weights = None, init_lambdas = None))]
-pub(crate) fn gaussian_reml_fit_blocks_orthogonal<'py>(
+fn gaussian_reml_fit_blocks_orthogonal<'py>(
     py: Python<'py>,
     designs: Vec<Numbers>,
     penalties: Vec<Numbers>,
