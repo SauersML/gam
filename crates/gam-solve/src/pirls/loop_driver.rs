@@ -57,7 +57,7 @@ use crate::active_set;
 use crate::estimate::EstimationError;
 use crate::gpu::pirls_host_dispatch::{try_gaussian_pls_gpu, try_pirls_loop_gpu};
 use faer::sparse::{SparseColMat, Triplet};
-use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator, SymmetricMatrix};
+use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
 use gam_math::probability::standard_normal_quantile;
 use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
@@ -788,82 +788,6 @@ pub(super) fn solve_intercept_for_prevalence(
     Some(0.5 * (lo + hi))
 }
 
-pub(super) fn assemble_pirls_result(
-    working_summary: &WorkingModelPirlsResult,
-    likelihood: GlmLikelihoodSpec,
-    offset: ArrayView1<'_, f64>,
-    penalized_hessian_transformed: SymmetricMatrix,
-    stabilizedhessian_transformed: SymmetricMatrix,
-    edf: f64,
-    penalty_term: f64,
-    finalmu: &Array1<f64>,
-    finalweights: &Array1<f64>,
-    scoreweights: &Array1<f64>,
-    finalz: &Array1<f64>,
-    final_c: &Array1<f64>,
-    final_d: &Array1<f64>,
-    final_dmu_deta: &Array1<f64>,
-    final_d2mu_deta2: &Array1<f64>,
-    final_d3mu_deta3: &Array1<f64>,
-    status: PirlsStatus,
-    reparam_result: ReparamResult,
-    x_transformed: DesignMatrix,
-    coordinate_frame: PirlsCoordinateFrame,
-    linear_constraints_transformed: Option<LinearInequalityConstraints>,
-) -> Result<PirlsResult, EstimationError> {
-    // #1868: the full-assembly path is legitimately O(n) (this is the one-off
-    // final fit, not a per-callback n-free skip); wrap its freshly-realised row
-    // arrays in the shared `ArcArray1` representation (`.into_shared()` moves the
-    // owned buffer into an `Arc`, O(1)). `finalmu`/`solvemu` share one handle.
-    let final_eta_arr = working_summary.state.eta.as_ref().clone();
-    let finalmu_shared = finalmu.clone().into_shared();
-    Ok(PirlsResult {
-        likelihood,
-        beta_transformed: working_summary.beta.clone(),
-        penalized_hessian_transformed,
-        stabilizedhessian_transformed,
-        deviance: working_summary.state.deviance,
-        edf,
-        stable_penalty_term: penalty_term,
-        firth: working_summary.state.firth.clone(),
-        finalweights: finalweights.clone().into_shared(),
-        final_offset: offset.to_owned().into_shared(),
-        final_eta: final_eta_arr.into_shared(),
-        finalmu: finalmu_shared.clone(),
-        solveweights: scoreweights.clone().into_shared(),
-        solveworking_response: finalz.clone().into_shared(),
-        solvemu: finalmu_shared,
-        solve_dmu_deta: final_dmu_deta.clone().into_shared(),
-        solve_d2mu_deta2: final_d2mu_deta2.clone().into_shared(),
-        solve_d3mu_deta3: final_d3mu_deta3.clone().into_shared(),
-        solve_c_array: final_c.clone().into_shared(),
-        solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
-        solve_d_array: final_d.clone().into_shared(),
-        derivatives_unsupported: false,
-        status,
-        iteration: working_summary.iterations,
-        max_abs_eta: working_summary.max_abs_eta,
-        lastgradient_norm: working_summary.lastgradient_norm,
-        gradient_natural_scale: working_summary.state.gradient_natural_scale,
-        penalized_gradient_transformed: working_summary.state.gradient.clone(),
-        last_deviance_change: working_summary.last_deviance_change,
-        last_step_halving: working_summary.last_step_halving,
-        hessian_curvature: working_summary.state.hessian_curvature,
-        exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-        final_lm_lambda: working_summary.final_lm_lambda,
-        final_accept_rho: working_summary.final_accept_rho,
-        constraint_kkt: working_summary.constraint_kkt.clone(),
-        final_kkt_tolerance: working_summary.final_kkt_tolerance,
-        linear_constraints_transformed,
-        reparam_result,
-        x_transformed,
-        coordinate_frame,
-        used_device: false,
-        cache_compacted: false,
-        min_penalized_deviance: working_summary.min_penalized_deviance,
-    })
-}
-
 pub struct PirlsProblem<'a, X> {
     pub x: X,
     pub offset: ArrayView1<'a, f64>,
@@ -1390,7 +1314,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 let n_rows = offset.len();
                 record_nfree_skip_row_touches(11 * n_rows);
                 let final_eta = offset.to_owned();
-                let finalmu = final_eta.clone();
                 let priorweights_owned = priorweights.to_owned();
                 let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
                     computeworkingweight_derivatives_from_eta(
@@ -1408,11 +1331,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     priorweights,
                     deviance,
                 )?;
-                let max_abs_eta = inf_norm(finalmu.iter().copied());
+                let max_abs_eta = inf_norm(final_eta.iter().copied());
+                let final_eta = final_eta.into_shared();
                 ZeroIterRows {
-                    final_offset: offset.to_owned().into_shared(),
-                    final_eta: final_eta.into_shared(),
-                    finalmu: finalmu.into_shared(),
+                    final_offset: final_eta.clone(),
+                    finalmu: final_eta.clone(),
+                    final_eta,
                     finalz: y.to_owned().into_shared(),
                     finalweights: priorweights_owned.into_shared(),
                     solve_dmu_deta: dmu_deta.into_shared(),
@@ -1433,19 +1357,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // Legitimately O(n) — this is the one-off final assembly / a
             // non-tensor trial, not a per-callback n-free skip.
             let priorweights_owned = priorweights.to_owned();
-            let mut eta = offset.to_owned();
-            eta += &x_original.apply(&qbeta);
-            let final_eta = eta.clone();
-            let finalmu = eta;
+            let mut final_eta = x_original.apply(&qbeta);
+            final_eta += &offset;
 
-            let mut weighted_residual = finalmu.clone();
-            weighted_residual -= &y;
+            let mut weighted_residual = &final_eta - &y;
             weighted_residual *= &priorweights_owned;
             // gradient = Qs^T X^T (w * residual) (composed)
             let xt_wr = x_original.apply_transpose(&weighted_residual);
             let gradient_data = to_active_basis(xt_wr);
             let xt_w_eta =
-                to_active_basis(x_original.apply_transpose(&(&finalmu * &priorweights_owned)));
+                to_active_basis(x_original.apply_transpose(&(&final_eta * &priorweights_owned)));
             let xt_w_y = &xt_w_eta - &gradient_data;
             let score_operands = [xt_w_eta, xt_w_y];
             let deviance = calculate_deviance_from_eta(
@@ -1463,7 +1384,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 priorweights,
                 deviance,
             )?;
-            let max_abs_eta = inf_norm(finalmu.iter().copied());
+            let max_abs_eta = inf_norm(final_eta.iter().copied());
             let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
                 computeworkingweight_derivatives_from_eta(
                     &config.likelihood,
@@ -1472,11 +1393,13 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     &final_eta,
                     priorweights_owned.view(),
                 )?;
+            let working_eta = LinearPredictor::new(final_eta.clone());
+            let final_eta = final_eta.into_shared();
             ZeroIterRows {
                 final_offset: offset.to_owned().into_shared(),
-                working_eta: LinearPredictor::new(finalmu.clone()),
-                final_eta: final_eta.into_shared(),
-                finalmu: finalmu.into_shared(),
+                working_eta,
+                finalmu: final_eta.clone(),
+                final_eta,
                 finalz: y.to_owned().into_shared(),
                 finalweights: priorweights_owned.into_shared(),
                 solve_dmu_deta: dmu_deta.into_shared(),
@@ -2482,13 +2405,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         calculate_edf_with_penalty(&penalized_hessian_transformed, &penalty_active)?
     };
 
-    // An exhausted iteration budget stays an exhausted budget. The loop's own
-    // post-loop soft acceptance (`pirls_soft_acceptance`) has already decided
-    // whether this state is a near-stationary plateau. There is no second rescue
-    // here that relabels a max-iteration stop as `StalledAtValidMinimum` because
-    // the step collapsed to a floor, which certifies nothing about stationarity
+    // An exhausted iteration budget stays an exhausted budget: the loop's own
+    // soft acceptance (`pirls_soft_acceptance`) has already decided whether this
+    // state is a near-stationary plateau, and nothing here relabels its status
     // (SPEC rule 21, #2902).
-    let status = working_summary.status;
 
     // Store a lazy ReparamOperator instead of materializing X·Qs.
     // Consumers that truly need dense access can call .to_dense() on demand.
@@ -2497,29 +2417,52 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let x_transformed_final =
         make_reparam_operator(&x_original_for_result, &qs_arc_final, use_sparse_native);
 
-    let pirls_result = assemble_pirls_result(
-        &working_summary,
-        final_likelihood,
-        offset,
+    let finalmu = finalmu.into_shared();
+    let pirls_result = PirlsResult {
+        likelihood: final_likelihood,
+        beta_transformed: working_summary.beta.clone(),
         penalized_hessian_transformed,
         stabilizedhessian_transformed,
+        deviance: working_summary.state.deviance,
         edf,
-        penalty_term,
-        &finalmu,
-        &finalweights,
-        &scoreweights,
-        &finalz,
-        &final_c,
-        &final_d,
-        &final_dmu_deta,
-        &final_d2mu_deta2,
-        &final_d3mu_deta3,
-        status,
-        reparam_result_final,
-        x_transformed_final,
+        stable_penalty_term: penalty_term,
+        firth: working_summary.state.firth.clone(),
+        finalweights: finalweights.into_shared(),
+        final_offset: offset.to_owned().into_shared(),
+        final_eta: working_summary.state.eta.as_ref().clone().into_shared(),
+        finalmu: finalmu.clone(),
+        solveweights: scoreweights.into_shared(),
+        solveworking_response: finalz.into_shared(),
+        solvemu: finalmu,
+        solve_dmu_deta: final_dmu_deta.into_shared(),
+        solve_d2mu_deta2: final_d2mu_deta2.into_shared(),
+        solve_d3mu_deta3: final_d3mu_deta3.into_shared(),
+        solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
+        solve_c_array: final_c.into_shared(),
+        solve_d_array: final_d.into_shared(),
+        derivatives_unsupported: false,
+        status: working_summary.status,
+        iteration: working_summary.iterations,
+        max_abs_eta: working_summary.max_abs_eta,
+        lastgradient_norm: working_summary.lastgradient_norm,
+        gradient_natural_scale: working_summary.state.gradient_natural_scale,
+        penalized_gradient_transformed: working_summary.state.gradient.clone(),
+        last_deviance_change: working_summary.last_deviance_change,
+        last_step_halving: working_summary.last_step_halving,
+        hessian_curvature: working_summary.state.hessian_curvature,
+        exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
+        final_lm_lambda: working_summary.final_lm_lambda,
+        final_accept_rho: working_summary.final_accept_rho,
+        constraint_kkt: working_summary.constraint_kkt.clone(),
+        final_kkt_tolerance: working_summary.final_kkt_tolerance,
+        linear_constraints_transformed: linear_constraints,
+        reparam_result: reparam_result_final,
+        x_transformed: x_transformed_final,
         coordinate_frame,
-        linear_constraints,
-    )?;
+        used_device: false,
+        cache_compacted: false,
+        min_penalized_deviance: working_summary.min_penalized_deviance,
+    };
 
     Ok((pirls_result, working_summary))
 }
