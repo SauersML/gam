@@ -84,15 +84,12 @@ pub use workspace::*;
 
 // ── Pre-existing real-submodule re-exports (visibility preserved) ─────────────
 
-use damping::{
-    add_scaled_diagonal_to_upper_sparse, compute_lm_d2, update_scaled_diagonal_in_place,
-};
+use damping::{add_scaled_diagonal, compute_lm_d2};
 
 pub(crate) use edf::StablePLSResult;
 
 use edf::{
-    calculate_edf_from_sparse_factor, calculate_edf_with_penalty,
-    calculate_edfwithworkspace_from_factor, calculate_edfwithworkspace_with_penalty,
+    calculate_edf, calculate_edf_from_factor, calculate_edf_from_sparse_factor,
 };
 
 pub(crate) use penalty::PirlsPenalty;
@@ -100,7 +97,7 @@ use penalty::{WorkingCoordinateDesign, WorkingReparamTransform};
 
 use pls_solver::solve_penalized_least_squares_implicit;
 
-pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows, SparseXtwxPrecomputed};
+pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows};
 pub use sparse_system::{SparsePenalizedSystem, assemble_and_factor_sparse_penalized_system};
 
 pub use reweight::{
@@ -120,11 +117,6 @@ pub use state::{
     WorkingModelIterationInfo, WorkingModelPirlsResult, WorkingState,
 };
 
-// loop_driver owns: assemble_pirls_result,
-// PirlsProblem, PenaltyConfig, fit_model_for_fixed_rho,
-// fit_model_for_fixed_rho_configured, PirlsConfig, make_reparam_operator,
-// build_transformed_lower_bound_constraints*, build_transformed_linear_constraints*,
-// merge_linear_constraints, sparse_from_denseview.
 use loop_driver::assert_symmetric_tol;
 
 pub(crate) use loop_driver::fit_model_for_fixed_rho_configured;
