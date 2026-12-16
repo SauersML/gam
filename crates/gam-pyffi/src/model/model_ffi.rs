@@ -1262,6 +1262,8 @@ fn affine_design_table(
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
     out.set_item("coefficient_start", affine.coefficient_range.start)?;
     out.set_item("coefficient_stop", affine.coefficient_range.end)?;
+    let center = affine.covariances.center.map(|center| center.into_pyarray(py));
+    out.set_item("posterior_center", center)?;
     for (name, covariance) in [
         ("covariance_conditional", affine.covariances.conditional),
         ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),

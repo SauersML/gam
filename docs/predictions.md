@@ -65,9 +65,11 @@ For model-based intervals, a dict-shaped result also carries the scalar
 `design_matrix(data) @ summary().coefficients` exactly).
 `mean_plugin = g⁻¹(linear_predictor_plugin)` is its coherent response-scale
 pair. `posterior_mean = E[g⁻¹(η) | data]` is the distinct, SPEC-mandated
-default point prediction. For a curved inverse link, Jensen's inequality means
-`posterior_mean` generally differs from `mean_plugin` by an
-`O(Var(η̂)) = O(1/n)` term; for the identity link all three columns coincide.
+default point prediction. For a curved inverse link `posterior_mean` differs
+from `mean_plugin` by an `O(Var(η̂)) = O(1/n)` term. The average is taken around
+the centre of the posterior, which lies beside its mode `β̂`, so under a canonical
+link the averages of the training rows add up to their responses, as the plug-in
+values do. For the identity link all three columns coincide.
 The names expose that distinction directly rather than placing two estimands
 under a generic `linear_predictor` / `mean` pair (#2785).
 
@@ -513,7 +515,7 @@ affine = model.design_matrix(test_df)
 fitted_eta = affine.offset + affine.matrix @ affine.coefficients
 ```
 
-The object has ten explicit fields:
+The object has eleven explicit fields:
 
 - `offset`: one value per row;
 - `matrix`: the materialised design in the named coefficient frame. It is also
@@ -523,6 +525,9 @@ The object has ten explicit fields:
 - `coefficient_frame`: `"full"` or `"link_wiggle_joint"`;
 - `coefficient_start` / `coefficient_stop`: the represented half-open slice in
   that frame (`coefficient_slice` exposes the corresponding Python `slice`).
+- `posterior_center`: the centre of the coefficients' posterior, around which
+  `predict` averages. `coefficients` are the posterior's mode, and under a curved
+  link the two differ. `None` when the data say too little for one;
 - `covariance_conditional`: conditional Bayesian coefficient covariance `Vb`,
   or `None` when the fit did not produce it;
 - `covariance_smoothing_corrected`: smoothing-parameter-corrected Bayesian

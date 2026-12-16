@@ -108,7 +108,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
 // under one of those readings and no mixture, so it is a different wire shape at the same
 // field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
+// v42 records where the posterior of a curved-link fit is centred
+// (`FitArtifacts::posterior_center`), which a posterior-mean prediction averages around. A v41
+// document does not say, and its fitted coefficients are not that centre.
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///
@@ -6503,30 +6506,7 @@ mod tests {
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
             constraint_kkt: None,
-            artifacts: FitArtifacts {
-                pirls: None,
-                null_space_logdet: None,
-                null_space_dim: None,
-                survival_link_wiggle_knots: None,
-                survival_link_wiggle_degree: None,
-                criterion_certificate: None,
-                lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
-                rho_covariance: None,
-                joint_log_lambdas: None,
-                firth_bias_reduction: false,
-                covariance_declined: None,
-                jeffreys_arming_evidence: None,
-                improper_penalty_null_posterior: None,
-                outer_warm_start: None,
-                null_deviance: None,
-                binomial_trial_counts: false,
-                coefficient_mode_selection:
-                    gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                random_effect_tests: Vec::new(),
-                linear_term_tests: Vec::new(),
-            },
+            artifacts: FitArtifacts::default(),
             inner_cycles: 0,
         })
         .expect("test fixture fit must assemble")

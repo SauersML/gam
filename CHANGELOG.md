@@ -156,6 +156,23 @@
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
   Saved multinomial models have to be fitted again.
 
+- **Predictions of rare events add up.** A posterior-mean prediction averaged over a normal centred on
+  the fitted coefficients. Those are the mode of the posterior, and with few events its mean lies
+  elsewhere. In simulated binomial fits with five expected events the predictions added up to 1.57
+  times the true number of events; they now add up to 1.02 times. The average, its band and the draws
+  of `Model.sample` that come from a normal stand on the centre of the posterior, where the gradient
+  of its logarithm has mean zero. `Model.design_matrix` returns it as `posterior_center`. The
+  coefficients, `linear_predictor_plugin` and `mean_plugin` do not change.
+  - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
+    90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
+  - With one or two events the data may say too little for a mean: a linear predictor with a posterior
+    standard deviation above 8 would be known to no better than a factor of 3000 either way. The
+    prediction then refuses and names the events, as in "no posterior mean can be computed from 1
+    event in 50 rows". One such model had predicted 7e37 events. The fit itself and its summary are
+    still available.
+  - Fits under a link whose domain ends at zero, with inequality constraints or with the Firth penalty
+    still average around the fitted coefficients. Saved models have to be fitted again.
+
 - **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
   terminal's preview read a smooth's columns from the start of the design instead of from the start
   of its smooth block. The curve therefore held the intercept and missed the last basis functions.
