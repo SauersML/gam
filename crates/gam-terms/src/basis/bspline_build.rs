@@ -670,16 +670,16 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    // `apply_sum_to_zero_constraint_sparse` now returns a dense
-                    // constrained basis `B_c = B Z` with orthonormal `Z`. The
-                    // densification is the honest cost of using an orthonormal
-                    // null-space basis (so that `ZZᵀ` is a true projector); the
-                    // post-constraint matrix has `k-1` columns, which is the
-                    // smooth's typical working dimension, so this stays small.
+                    // `B Z` is dense because `Z` is orthonormal, so that `ZZᵀ` is a
+                    // true projector. The design keeps `B` and `Z` beside it: a
+                    // solver that can work through them never pays for the fill.
+                    let design = gam_linalg::matrix::DenseDesignMatrix::from_sparse_product(
+                        constrained_basis,
+                        &gam_linalg::matrix::SparseDesignMatrix::new(sparse_basis),
+                        &z,
+                    );
                     (
-                        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
-                            constrained_basis,
-                        ))),
+                        DesignMatrix::Dense(design),
                         transformed_candidates,
                         Some(z),
                     )
