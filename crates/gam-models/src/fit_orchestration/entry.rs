@@ -5,6 +5,7 @@ use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_solve::model_types::NEGLIGIBLE_MOVE;
+use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
 use gam_terms::smooth::AdaptiveResolution;
 
 /// Request-specific inputs to the canonical standard-fit `FitOptions`.
@@ -2287,13 +2288,9 @@ pub(crate) fn fit_materialized_standard_with_notes(
 ///   not on the request), so the evidence difference is a Bayes factor between
 ///   two smoothing priors on nested spaces rather than a difference of two
 ///   unrelated improper-prior normalizers;
-/// * the candidate's ceiling, its returned value plus that value's band,
-///   lies below the floor the incumbent's Newton decrement certifies for its
-///   minimum ([`certified_evidence_gain`]); a difference inside those errors is
-///   not evidence and the smaller basis stands. The candidate needs no
-///   decrement verdict of its own to win (its unfinished decrease only helps
-///   it), but it needs one to be compared against in turn, so growth stops at
-///   an accepted candidate that has none;
+/// * the candidate's ceiling lies below the incumbent's floor
+///   ([`CriterionBounds`]); a difference inside their errors is not evidence
+///   and the smaller basis stands;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
@@ -2335,9 +2332,10 @@ fn finish_adaptive_spatial_fit(
         if refinements.is_empty() {
             return Ok(with_declined_refinements(current, &mut declined));
         }
-        // Without a certified error bar on the current criterion there is no
-        // honest comparison to make, so the basis stays where it is.
-        let Some(current_evidence) = certified_evidence(current_standard)? else {
+        // Without a floor under the current criterion there is no honest
+        // comparison to make, so the basis stays where it is.
+        let current_bounds = fit_criterion_bounds(current_standard)?;
+        let Some(current_bounds) = current_bounds.filter(|bounds| bounds.floor.is_finite()) else {
             return Ok(with_declined_refinements(current, &mut declined));
         };
         let term_count = current_standard.adaptive_bases.len();
@@ -2402,10 +2400,8 @@ fn finish_adaptive_spatial_fit(
                 }
                 continue;
             }
-            let improves = match criterion_ceiling(candidate_standard)? {
-                Some(ceiling) => certified_evidence_gain(current_evidence, ceiling),
-                None => false,
-            };
+            let improves = fit_criterion_bounds(candidate_standard)?
+                .is_some_and(|candidate| candidate.ceiling < current_bounds.floor);
             log_refinements(&attempt, if improves { "certified better" } else { "not better" });
             if improves {
                 accepted = Some((candidate_config, candidate));
@@ -2477,88 +2473,63 @@ fn needed_resolution(
         .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
 }
 
-/// A fit's comparable REML/LAML criterion (lower is better) together with the
-/// error its own outer certificate bounds it by.
+/// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
+/// better). A larger basis whose ceiling is below this basis' floor is better.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CertifiedEvidence {
-    score: f64,
-    error: gam_solve::rho_optimizer::CriterionErrorBound,
+struct CriterionBounds {
+    floor: f64,
+    /// Holds wherever the search stopped.
+    ceiling: f64,
 }
 
-/// The certified evidence of a converged standard fit, or `None` when the fit
-/// has no finite criterion or its outer certificate did not certify a
-/// decrement bound (#3331). The Tierney-Kadane null-space normalizer added by
-/// [`standard_fit_comparable_reml_score`] is a closed-form determinant of the
+/// The bounds of a fit with `strengths` smoothing parameters that returned the
+/// criterion `value`, or `None` where the rounding of that value is unknown.
+///
+/// The Newton decrement bounds how far the minimum lies below the value. A
+/// smoothing parameter that ends at an edge of its range gets none, and an edge
+/// is where a basis too small for the signal sends it (#3993). The criterion
+/// settles exponentially there, so its slope is the distance left.
+fn criterion_bounds(
+    value: f64,
+    certificate: &OuterCriterionCertificate,
+    strengths: usize,
+) -> Option<CriterionBounds> {
+    let error = certificate.criterion_error;
+    let band = error.map(|error| error.value_band).or(certificate.value_band)?;
+    let slopes = |norm: &f64| (strengths as f64).sqrt() * norm;
+    let decrease_left = match (error, &certificate.stationarity) {
+        (Some(error), _) => error.decrease_left,
+        (None, OuterStationarityCertificate::AnalyticGradient { grad_norm, .. }) => {
+            slopes(grad_norm)
+        }
+        (
+            None,
+            OuterStationarityCertificate::AsymptoteRail {
+                interior_projected_grad_norm, rails, ..
+            },
+        ) => {
+            slopes(interior_projected_grad_norm)
+                + rails.iter().map(|rail| rail.value_gap).sum::<f64>()
+        }
+        (None, OuterStationarityCertificate::FixedPoint { .. }) => f64::INFINITY,
+    };
+    let bounds = CriterionBounds { floor: value - band - decrease_left, ceiling: value + band };
+    bounds.ceiling.is_finite().then_some(bounds)
+}
+
+/// [`criterion_bounds`] of a converged standard fit. The null-space normalizer
+/// in [`standard_fit_comparable_reml_score`] is a closed-form determinant of the
 /// realized penalties and carries no optimization error of its own.
-fn certified_evidence(
+fn fit_criterion_bounds(
     result: &StandardFitResult,
-) -> Result<Option<CertifiedEvidence>, WorkflowError> {
-    let Some(error) = result
-        .fit
-        .artifacts
-        .criterion_certificate
-        .as_ref()
-        .and_then(|certificate| certificate.criterion_error)
-    else {
+) -> Result<Option<CriterionBounds>, WorkflowError> {
+    let Some(certificate) = result.fit.artifacts.criterion_certificate.as_ref() else {
         return Ok(None);
     };
-    let score = standard_fit_comparable_reml_score(result)
+    let value = standard_fit_comparable_reml_score(result)
         .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
-    Ok(score
-        .filter(|score| score.is_finite())
-        .filter(|_| error.decrease_left.is_finite() && error.value_band.is_finite())
-        .map(|score| CertifiedEvidence { score, error }))
-}
-
-/// An upper bound on a converged fit's criterion minimum: the comparable
-/// criterion value `S` it returned plus the rounding band of that value.
-///
-/// The true minimum `M` lies at or below the true value at the returned `ρ̂`,
-/// which lies within the band of `S`, so `M ≤ S + value_band` wherever the
-/// outer search stopped. Unlike [`certified_evidence`] this needs no decrement
-/// verdict: how much decrease is left only lowers `M` further. The band is the
-/// decrement-certified one when the certificate has it, otherwise the band the
-/// certificate measured at the point. `None` when the fit reports neither.
-fn criterion_ceiling(result: &StandardFitResult) -> Result<Option<f64>, WorkflowError> {
-    let Some(band) = result
-        .fit
-        .artifacts
-        .criterion_certificate
-        .as_ref()
-        .and_then(|certificate| {
-            certificate
-                .criterion_error
-                .map(|error| error.value_band)
-                .or(certificate.value_band)
-        })
-        .filter(|band| band.is_finite())
-    else {
-        return Ok(None);
-    };
-    let score = standard_fit_comparable_reml_score(result)
-        .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
-    Ok(score
-        .filter(|score| score.is_finite())
-        .map(|score| score + band))
-}
-
-/// Whether a candidate whose criterion minimum is at most `candidate_ceiling`
-/// ([`criterion_ceiling`]) is certified better than `current`.
-///
-/// The current fit returned the criterion value `S` at its converged `ρ̂`,
-/// evaluated to within `value_band`, and certifies by its Newton decrement that
-/// its true minimum `M` lies at most `decrease_left` below it:
-/// `M ≥ S − value_band − decrease_left`. The candidate is better only when its
-/// ceiling lies below that floor, so a difference inside the certified
-/// evaluation error is never read as evidence. The candidate's unfinished
-/// decrease only lowers its minimum, so it is not charged against the gain.
-///
-/// The comparison is meaningful only between nested bases with the same null
-/// space and penalty order; callers establish that with
-/// [`non_nested_refinements`] before asking.
-fn certified_evidence_gain(current: CertifiedEvidence, candidate_ceiling: f64) -> bool {
-    let current_lower = current.score - current.error.above_minimum();
-    candidate_ceiling < current_lower
+    let strengths = result.fit.lambdas.len();
+    Ok(value.and_then(|value| criterion_bounds(value, certificate, strengths)))
 }
 
 /// The terms of `attempt` whose realized refinement in `candidate` does not
@@ -2881,12 +2852,12 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, CertifiedEvidence, FitConfig, adaptive_refinements,
-        certified_evidence_gain, chain_proposal, fit_from_formula_once_with_notes,
-        joint_refinement_prefix, standard_result,
+        AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
+        OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
+        fit_from_formula_once_with_notes, joint_refinement_prefix, standard_result,
     };
     use csv::StringRecord;
-    use gam_solve::rho_optimizer::CriterionErrorBound;
+    use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
 
     fn width(resolution: &AdaptiveResolution) -> usize {
         match resolution {
@@ -3034,30 +3005,48 @@ mod adaptive_spatial_resolution_tests {
         assert!(joint_refinement_prefix(&refinements, 8).is_empty());
     }
 
-    fn evidence(score: f64, decrease_left: f64, value_band: f64) -> CertifiedEvidence {
-        CertifiedEvidence {
-            score,
-            error: CriterionErrorBound {
-                decrease_left,
-                value_band,
+    fn certificate(slope: f64, value_band: f64) -> OuterCriterionCertificate {
+        OuterCriterionCertificate {
+            stationarity: OuterStationarityCertificate::AnalyticGradient {
+                grad_norm: slope,
+                projected_grad_norm: 0.0,
+                bound: 0.0,
+                rung: gam_problem::StationarityRung::EMPTY_ESTIMAND.into(),
             },
+            curvature: CurvatureEvidence::NotAvailable,
+            lambdas_railed: Vec::new(),
+            railed_facts: Vec::new(),
+            newton_polish: None,
+            curvature_floor: None,
+            criterion_error: None,
+            value_band: Some(value_band),
         }
     }
 
     #[test]
-    fn growth_requires_a_gain_beyond_both_certified_errors() {
-        let current = evidence(1000.0, 1.0e-6, 1.0e-8);
-        // A clear gain is accepted.
-        assert!(certified_evidence_gain(current, 999.0 + 1.0e-8));
-        // A gain smaller than what the current fit may still decrease is not.
-        assert!(!certified_evidence_gain(current, 1000.0 - 5.0e-7));
-        // A gain smaller than the candidate's own evaluation band is not.
-        assert!(!certified_evidence_gain(current, 1000.0 - 1.0e-5 + 2.0e-5));
-        // The candidate's ceiling needs no decrement verdict: its unfinished
-        // decrease only lowers its minimum.
-        assert!(certified_evidence_gain(current, 1000.0 - 1.0e-5 + 1.0e-8));
-        // A loss is never a gain.
-        assert!(!certified_evidence_gain(current, 1000.5));
+    fn growth_requires_a_gain_beyond_both_fits_errors() {
+        // One fit has a decrement, the other ends at an edge with a slope.
+        let mut decided = certificate(0.0, 1.0e-8);
+        decided.criterion_error =
+            Some(CriterionErrorBound { decrease_left: 1.0e-6, value_band: 1.0e-8 });
+        for current in [decided, certificate(1.0e-6, 1.0e-8)] {
+            let current = criterion_bounds(1000.0, &current, 1).expect("bounds");
+            let gains = |value: f64, band: f64| {
+                let candidate = criterion_bounds(value, &certificate(1.0, band), 1);
+                candidate.expect("bounds").ceiling < current.floor
+            };
+            assert!(gains(999.0, 1.0e-8));
+            // The candidate's own slope only lowers its minimum.
+            assert!(gains(1000.0 - 1.0e-5, 1.0e-8));
+            // Less than the current fit may still decrease.
+            assert!(!gains(1000.0 - 5.0e-7, 1.0e-8));
+            // Less than the candidate's rounding.
+            assert!(!gains(1000.0 - 1.0e-5, 2.0e-5));
+            assert!(!gains(1000.5, 1.0e-8));
+        }
+        let mut unknown = certificate(0.0, 0.0);
+        unknown.value_band = None;
+        assert_eq!(criterion_bounds(1000.0, &unknown, 1), None);
     }
 }
 
