@@ -1475,12 +1475,6 @@ impl SmoothThresholdPenalty {
         ))
     }
 
-    /// Whether the thresholds are outer coordinates. Structurally `false`.
-    #[must_use]
-    pub fn learns_thresholds(&self) -> bool {
-        self.learnable_thresholds
-    }
-
     fn threshold(&self, axis: usize, rho: ArrayView1<'_, f64>) -> f64 {
         // Resolve the exact multiplicative threshold after the owning seam has
         // validated its effective log-strength domain.

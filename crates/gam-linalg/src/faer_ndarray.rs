@@ -1462,12 +1462,6 @@ pub fn array2_to_matmut(array: &mut Array2<f64>) -> MatMut<'_, f64> {
     unsafe { MatMut::from_raw_parts_mut(array.as_mut_ptr(), rows, cols, s0, s1) }
 }
 
-/// Convert an ndarray matrix into row-major nested vectors for serialized
-/// payloads without exposing storage-layout assumptions to callers.
-pub fn array2_to_nested_vec(array: &Array2<f64>) -> Vec<Vec<f64>> {
-    array.rows().into_iter().map(|row| row.to_vec()).collect()
-}
-
 #[inline]
 pub fn array1_to_col_matmut(array: &mut Array1<f64>) -> MatMut<'_, f64> {
     let len = array.len();
@@ -3426,38 +3420,6 @@ pub trait FaerEigh {
 /// bit for bit as before.
 pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
     at_normal_scale(a, |matrix| self_adjoint_evd_as_given(matrix, side))
-}
-
-/// The eigenvalues of [`self_adjoint_evd`] without its eigenvectors, at
-/// [`evd_parallelism`] and under the same power-of-two rescaling. The
-/// tridiagonal reduction is partitioned at the same fixed degree, so the values
-/// are identical at every pool width.
-pub fn self_adjoint_eigenvalues(a: MatRef<'_, f64>, side: Side) -> Result<Diag<f64>, solvers::EvdError> {
-    at_normal_scale(a, |matrix| {
-        let n = matrix.nrows();
-        let par = evd_parallelism();
-        let lower = match side {
-            Side::Lower => matrix,
-            Side::Upper => matrix.transpose(),
-        };
-        let mut s = Diag::<f64>::zeros(n);
-        let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
-            n,
-            faer::linalg::evd::ComputeEigenvectors::No,
-            par,
-            Default::default(),
-        ));
-        faer::linalg::evd::self_adjoint_evd(
-            lower,
-            s.as_mut(),
-            None,
-            par,
-            MemStack::new(&mut mem),
-            Default::default(),
-        )?;
-        Ok((s, ()))
-    })
-    .map(|(s, ())| s)
 }
 
 /// Runs a self-adjoint `decompose` on `a`, or on `2^k·a` when `a`'s squares
