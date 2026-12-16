@@ -3184,10 +3184,12 @@ impl WorkingModelSurvival {
     /// its criterion is the Laplace log-normalizer of the cone's integral,
     /// `L = ½ln|M| + C` (#2765), as on the standard and custom-family routes. A
     /// time coefficient on its bound with a multiplier `μ` contributes the
-    /// integral of `exp(−μt − σt²/2)` over `t ≥ 0`, which exists at any sign of the
-    /// curvature `σ`. The full-space `½ln|M|` prices a Gaussian over both sides of
-    /// the bound instead, jumps when a bound starts to bind, and does not exist at
-    /// `σ ≤ 0`, where delayed entry can put the lowest mode of the fit (#4589).
+    /// integral of `exp(−μt − σt²/2)` over `t ≥ 0`, which continues smoothly to a
+    /// curvature `σ ≤ 0` that is small against `μ²`. The full-space `½ln|M|`
+    /// prices a Gaussian over both sides of the bound instead, jumps when a bound
+    /// starts to bind, and does not exist at `σ ≤ 0`. A mode whose multiplier is
+    /// too small to hold a negative curvature has no Laplace value in either form
+    /// and is refused.
     pub(crate) fn unified_lamlobjective_and_rhogradient(
         &self,
         beta: &Array1<f64>,
@@ -5429,17 +5431,19 @@ mod tests {
         }
     }
 
-    /// Three delayed-entry events whose lowest mode at `ρ = 0` has its first time
-    /// coefficient on its bound and an indefinite Hessian: the mode is a strict
-    /// minimum on the cone and a saddle off it. The criterion has a value there, and
+    /// Three delayed-entry events with a mode at `ρ = 0` that has its second time
+    /// coefficient on its bound and an indefinite Hessian. The mode is a strict
+    /// minimum on the cone and a saddle off it. Its multiplier is `μ = 0.81` and
+    /// the curvature along the bound's normal is `σ = −0.13`, so `μ²` is five times
+    /// `|σ|` and the boundary term is defined. The criterion has a value there, and
     /// its analytic ρ-gradient and ρ-Hessian are the derivatives of that value and of
     /// that gradient (#4589, #2765).
     #[test]
     fn survival_laml_differentiates_at_a_bound_with_an_indefinite_hessian_4589() {
         use gam_linalg::faer_ndarray::FaerCholesky;
-        let age_entry = array![3.9_f64, 0.4, 1.4];
-        let age_exit = array![4.4_f64, 1.2, 2.1];
-        let covariate = array![-0.5_f64, 0.3, -0.2];
+        let age_entry = array![2.8_f64, 3.2, 1.3];
+        let age_exit = array![3.2_f64, 5.4, 1.5];
+        let covariate = array![-1.4_f64, -0.4, -0.1];
         let row = |t: f64, x: f64| array![(t / (1.0 + t)).ln(), t.ln_1p(), 1.0, x];
         let mut x_entry = Array2::<f64>::zeros((3, 4));
         let mut x_exit = Array2::<f64>::zeros((3, 4));
@@ -5499,7 +5503,7 @@ mod tests {
                 .expect("penalty lambdas");
             let summary = gam_solve::pirls::runworking_model_pirls(
                 &mut candidate,
-                gam_problem::Coefficients::new(array![0.01, 0.76, 0.65, -0.19]),
+                gam_problem::Coefficients::new(array![0.16, 0.01, 3.1, -0.24]),
                 &options,
                 None,
             )
@@ -5507,8 +5511,8 @@ mod tests {
             assert!(summary.status.is_converged(), "inner solve at rho={rho:?}");
             let beta = summary.beta.as_ref().to_owned();
             let state = candidate.update_state(&beta).expect("state");
-            assert_eq!(beta[0], 0.0, "the first time coefficient is on its bound");
-            assert!(state.gradient[0] > 0.1, "and the bound carries a multiplier");
+            assert_eq!(beta[1], 0.0, "the second time coefficient is on its bound");
+            assert!(state.gradient[1] > 0.5, "and the bound carries a multiplier");
             assert!(
                 state.hessian.to_dense().cholesky(faer::Side::Lower).is_err(),
                 "the fixture must have an indefinite Hessian at its mode"
