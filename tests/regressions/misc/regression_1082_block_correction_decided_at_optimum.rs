@@ -10,8 +10,8 @@
 //! block was integrated at every later inner solution, about 142 s each on the
 //! isotropic Smolyak route (job 1246493).
 //!
-//! Two small Poisson fits, each from starts `ρ = −6` and `ρ = 3`, measured
-//! before the repair (job 1250999) and after it (job 1251000):
+//! Three small fits, each from starts `ρ = −6` and `ρ = 3`, the two Poisson ones
+//! measured before the repair (job 1250999) and after it (job 1251000):
 //!
 //! - `y ~ s(x, k=8) + s(z, k=8)` on seed 7: the verdict engages at the start
 //!   `−6` and declines at the optimum (`max|γ| = 0.083` against `τ = 0.173`).
@@ -22,8 +22,12 @@
 //!   (`max|γ| = 0.286` against `τ = 0.200`). Before, both starts latched, but at
 //!   different points of their paths (`−6` itself, and a mid-path point), so the
 //!   latched rules and the published optima differed (`ρ₁` `4.803257` against
-//!   `4.804257`). After, both admit at the Laplace optimum and latch the same
-//!   rule and block.
+//!   `4.804257`). After, both decide at the Laplace optimum. There the correction
+//!   moves the curve by a negligible part of its posterior variance, so neither
+//!   search follows it, and both publish it once.
+//! - `y ~ x + group(g)`, binomial, four groups of five rows: the correction moves
+//!   the optimum by 2.6 in `ρ` and the curve by 0.4 of its posterior variance.
+//!   Both starts admit it and latch the same rule and block.
 //!
 //! What the two starts share, and what they do not (#3280). The admission, the
 //! latched rule and the latched block are properties of the model, so they are
@@ -53,7 +57,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, Poisson, Uniform};
 use std::f64::consts::PI;
 
-struct PoissonFixture {
+struct Fixture {
     y: Array1<f64>,
     weights: Array1<f64>,
     offset: Array1<f64>,
@@ -64,7 +68,7 @@ struct PoissonFixture {
 
 /// `n` rows, `log μ = log(base_mean) + amp·sin(2πx) + (amp/2)·cos(πz)`, Poisson
 /// counts, drawn from `StdRng::seed_from_u64(seed)`.
-fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str) -> PoissonFixture {
+fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str) -> Fixture {
     let mut rng = StdRng::seed_from_u64(seed);
     let unit = Uniform::new(0.0_f64, 1.0).expect("uniform [0,1]");
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
@@ -81,29 +85,52 @@ fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str)
             count.to_string(),
         ]));
     }
-    let headers = ["x", "z", "y"].into_iter().map(String::from).collect();
+    let link = InverseLink::Standard(StandardLink::Log);
+    let likelihood = LikelihoodSpec::new(ResponseFamily::Poisson, link);
+    fixture("poisson", likelihood, &["x", "z", "y"], rows, formula)
+}
+
+/// Four groups of five yes/no rows, two of them all yes: the likelihood of the
+/// group variance is far from the Laplace approximation's.
+fn grouped_binomial_fixture() -> Fixture {
+    let groups = [
+        ("g1", [(0.451, 1), (0.072, 1), (0.882, 1), (0.978, 1), (0.040, 1)]),
+        ("g2", [(0.633, 1), (0.375, 1), (0.810, 1), (0.005, 1), (0.974, 1)]),
+        ("g3", [(0.188, 0), (0.662, 0), (0.934, 0), (0.349, 0), (0.476, 1)]),
+        ("g4", [(0.954, 0), (0.406, 1), (0.666, 1), (0.365, 1), (0.413, 1)]),
+    ];
+    let rows = groups.iter().flat_map(|(group, rows)| {
+        rows.iter().map(|(x, y)| StringRecord::from(vec![x.to_string(), group.to_string(), y.to_string()]))
+    });
+    let link = InverseLink::Standard(StandardLink::Logit);
+    let likelihood = LikelihoodSpec::new(ResponseFamily::Binomial, link);
+    fixture("binomial", likelihood, &["x", "g", "y"], rows.collect(), "y ~ x + group(g)")
+}
+
+fn fixture(
+    family: &str,
+    likelihood: LikelihoodSpec,
+    headers: &[&str],
+    rows: Vec<StringRecord>,
+    formula: &str,
+) -> Fixture {
+    let headers = headers.iter().map(|name| name.to_string()).collect();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode the fixture");
-    let config = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
+    let config = FitConfig { family: Some(family.to_string()), ..FitConfig::default() };
     let model = gam::materialize(formula, &data, &config).expect("materialize the fixture");
     let FitRequest::Standard(request) = model.request else {
-        panic!("a Poisson smooth is a standard request");
+        panic!("the fixture is a standard request");
     };
     let design = build_term_collection_design(request.data.view(), &request.spec)
         .expect("build the fixture design");
-    PoissonFixture {
+    Fixture {
         y: (*request.y).clone(),
         weights: (*request.weights).clone(),
         offset: &*request.offset + &design.affine_offset,
         x: design.design.clone(),
         penalties: design.penalties.clone(),
         opts: ExternalOptimOptions {
-            family: LikelihoodSpec::new(
-                ResponseFamily::Poisson,
-                InverseLink::Standard(StandardLink::Log),
-            ),
+            family: likelihood,
             latent_cloglog: None,
             mixture_link: None,
             optimize_mixture: false,
@@ -133,7 +160,7 @@ struct Published {
     block_cols: Vec<usize>,
 }
 
-fn fit_from(fixture: &PoissonFixture, start: f64) -> Published {
+fn fit_from(fixture: &Fixture, start: f64) -> Published {
     let start = vec![start; fixture.penalties.len()];
     enable_rho_outer_audit();
     let fit = optimize_external_designwith_heuristic_log_lambdas(
@@ -157,7 +184,7 @@ fn fit_from(fixture: &PoissonFixture, start: f64) -> Published {
         log_lambdas: fit.log_lambdas.to_vec(),
         criterion: fit
             .reml_score
-            .expect("a certified Poisson fit publishes its criterion value"),
+            .expect("a certified fit publishes its criterion value"),
         engaged: audit.quadrature_marginal_engaged,
         axis_orders,
         block_cols,
@@ -177,11 +204,12 @@ fn block_correction_admission_does_not_depend_on_the_start_1082() {
     // Registers the Laplace marginal corrector; without it the correction
     // declines before the diagnostic and both branches below are vacuous.
     init_parallelism();
-    for (seed, n, base_mean, amp, formula, admitted) in [
-        (7_u64, 160_usize, 0.7, 1.0, "y ~ s(x, k=8) + s(z, k=8)", false),
-        (1, 120, 0.6, 1.2, "y ~ s(x, k=10)", true),
+    let (two_smooths, one_smooth) = ("y ~ s(x, k=8) + s(z, k=8)", "y ~ s(x, k=10)");
+    for (case, fixture, admitted) in [
+        ("Poisson seed 7", poisson_fixture(7, 160, 0.7, 1.0, two_smooths), false),
+        ("Poisson seed 1", poisson_fixture(1, 120, 0.6, 1.2, one_smooth), false),
+        ("binomial groups", grouped_binomial_fixture(), true),
     ] {
-        let fixture = poisson_fixture(seed, n, base_mean, amp, formula);
         let low = fit_from(&fixture, -6.0);
         let high = fit_from(&fixture, 3.0);
         // The criterion's statistical resolution over the `n` rows the route
@@ -189,7 +217,7 @@ fn block_correction_admission_does_not_depend_on_the_start_1082() {
         let tau_stat = 0.5 / fixture.y.len() as f64;
         let criterion_gap = (low.criterion - high.criterion).abs();
         eprintln!(
-            "[#1082 pin] seed={seed} `{formula}`: start -6 engaged={} criterion={:.15e} \
+            "[#1082 pin] {case}: start -6 engaged={} criterion={:.15e} \
              log_lambdas=[{}]; start 3 engaged={} criterion={:.15e} log_lambdas=[{}]; \
              criterion gap {criterion_gap:.3e} against tau_stat {tau_stat:.3e}",
             low.engaged,
@@ -204,19 +232,19 @@ fn block_correction_admission_does_not_depend_on_the_start_1082() {
         // equally wrong fits.
         assert_eq!(
             high.engaged, admitted,
-            "#1082: seed {seed} `{formula}` from start 3 must be {} at its Laplace optimum",
+            "#1082: {case} from start 3 must be {} at its Laplace optimum",
             if admitted { "admitted" } else { "declined" }
         );
         assert_eq!(
             low.engaged, high.engaged,
-            "#1082: seed {seed} `{formula}`: the start -6, where the skewness verdict engages, \
+            "#1082: {case}: the start -6, where the skewness verdict engages, \
              decided the correction's admission differently from the start 3. The admission is \
              a property of the model, decided at its Laplace optimum, not of the search's path."
         );
         assert_eq!(
             (&low.axis_orders, &low.block_cols),
             (&high.axis_orders, &high.block_cols),
-            "#1082: seed {seed} `{formula}`: the two starts latched different rules or blocks"
+            "#1082: {case}: the two starts latched different rules or blocks"
         );
         // The two fits certify optima of one criterion, so they must publish
         // the same model to the resolution their certificates decide at. A
@@ -235,7 +263,7 @@ fn block_correction_admission_does_not_depend_on_the_start_1082() {
         // local optima, whose values differ by more than that fail it.
         assert!(
             criterion_gap <= 3.0 * tau_stat,
-            "#1082: seed {seed} `{formula}`: the two starts published fits whose criterion \
+            "#1082: {case}: the two starts published fits whose criterion \
              values differ by {criterion_gap:.6e} ({:.15e} against {:.15e}), beyond \
              3·tau_stat = {:.6e}, the most two certified optima of one criterion can differ \
              by (log_lambdas [{}] against [{}])",
@@ -260,7 +288,7 @@ fn block_correction_admission_does_not_depend_on_the_start_1082() {
         .expect("the criterion evaluates at the published optimum");
         assert!(
             (at_optimum - high.criterion).abs() <= tau_stat,
-            "seed {seed} `{formula}`: the fit published {:.15e}, and the criterion at its \
+            "{case}: the fit published {:.15e}, and the criterion at its \
              log_lambdas is {at_optimum:.15e}",
             high.criterion
         );
