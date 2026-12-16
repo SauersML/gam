@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
@@ -35,12 +36,8 @@ __all__ = ["GAMClassifier", "GAMRegressor"]
 
 _BaseT = TypeVar("_BaseT", bound="_BaseGAMEstimator")
 
-# No GAMSurvival wrapper: survival responses (e.g. Surv(time, event)) are a
-# two-column construct that does not fit scikit-learn's (X, y) contract, and
-# survival prediction is a per-time-grid hazard surface rather than a single
-# response vector. Users who want a scikit-style API for survival should call
-# gamfit.fit(...) directly with family="cox" (or equivalent) and operate on
-# the SurvivalPrediction object returned by Model.predict.
+# There is no estimator for survival: a response `Surv(time, event)` has two columns, which does
+# not fit scikit-learn's `(X, y)`, and a prediction is a curve per row instead of one number.
 
 
 def _positional_columns(X: Any, min_samples: int = 1) -> dict[str, Any]:
@@ -99,12 +96,12 @@ class _BaseGAMEstimator(BaseEstimator):
         formula: str | None = None,
         family: str = "auto",
         offset: str | None = None,
-        config: dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> None:
         self.formula = formula
         self.family = family
         self.offset = offset
-        self.config = config
+        self.options = options
 
     def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         """Validate the target and return it with the family to fit it under."""
@@ -156,7 +153,7 @@ class _BaseGAMEstimator(BaseEstimator):
             family=family,
             offset=self.offset,
             weights=None if weights is None else weight_column,
-            config=self.config,
+            **(self.options or {}),
         )
         # The fitted formula, with an automatic `.` expanded by the engine.
         self.formula_ = getattr(self.model_, "formula", fit_formula)
@@ -261,13 +258,10 @@ def _feature_name_mismatch(names: list[str], expected: list[str]) -> str:
 class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
     """scikit-learn-compatible regressor wrapping :func:`gamfit.fit`.
 
-    Construct with an optional formula string and pipeline kwargs such as
-    ``family``, ``offset``, or a free-form ``config`` dict, then call
-    :meth:`fit` with either a fully-formed table (``X``) or a feature table
-    plus a target column / vector (``y``). After fitting, the estimator
-    exposes the standard ``predict`` / ``score`` interface plus pass-through
-    helpers :meth:`summary`, :meth:`report`, and :meth:`check` from the
-    underlying :class:`Model`.
+    :meth:`fit` takes either a table ``X`` that holds the response or a table
+    of features plus a target ``y``. After fitting, the estimator has the
+    standard ``predict`` / ``score`` interface and the :meth:`summary`,
+    :meth:`report` and :meth:`check` of the underlying :class:`Model`.
 
     Parameters
     ----------
@@ -287,8 +281,10 @@ class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
         Likelihood family forwarded to :func:`gamfit.fit`.
     offset : str or None, optional
         Offset column name, forwarded to :func:`gamfit.fit`.
-    config : dict or None, optional
-        Escape-hatch dict of extra pipeline keys.
+    options : dict or None, optional
+        The other arguments of :func:`gamfit.fit` by name, such as
+        ``{"link": "cloglog"}`` or ``{"noise_formula": "s(x1)"}``. The row
+        weights are the ``sample_weight`` of :meth:`fit`.
 
     Examples
     --------

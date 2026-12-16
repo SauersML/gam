@@ -318,6 +318,18 @@ def test_complex_input_is_a_value_error():
         GAMRegressor(formula=CONTRACT_FORMULA).fit(X + 1j, y)
 
 
+def test_options_reach_the_fit():
+    X, y = _classification_data()
+    clf = GAMClassifier(formula=CONTRACT_FORMULA, options={"link": "cloglog"}).fit(X, y)
+    table = {"x0": X[:, 0], "x1": X[:, 1]}
+    direct = gamfit.fit({**table, "y": y}, "y ~ x0 + x1", family="binomial", link="cloglog")
+    np.testing.assert_allclose(clf.predict_proba(X)[:, 1], direct.predict(table), rtol=1e-12)
+    logit = GAMClassifier(formula=CONTRACT_FORMULA).fit(X, y)
+    assert np.abs(clf.predict_proba(X) - logit.predict_proba(X)).max() > 1e-3
+    with pytest.raises(TypeError, match="unexpected keyword argument 'lnk'"):
+        clone(clf).set_params(options={"lnk": "probit"}).fit(X, y)
+
+
 # F18: plain BaseEstimator semantics.
 
 

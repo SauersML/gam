@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
+  `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
+  in `gamfit.fit`, and the estimators had no such keyword. Write `options={"link": "probit"}`.
+
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
   file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
