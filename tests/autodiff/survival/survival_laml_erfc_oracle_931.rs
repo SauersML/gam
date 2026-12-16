@@ -169,6 +169,7 @@ impl ProbitOracle {
 }
 
 fn production_probit_gradient_at_rho_six(oracle: &ProbitOracle) -> f64 {
+    gam::init_parallelism();
     let mut s = Array2::<f64>::zeros((2, 2));
     s[[1, 1]] = 1.0;
     let penalties = vec![BlockwisePenalty::new(0..2, s)];

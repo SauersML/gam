@@ -38,11 +38,7 @@ fn dataset(csv_text: &str) -> EncodedDataset {
 
 #[test]
 fn student_t_tensor_smooth_certifies_through_anderson_rejections() {
-    drop(
-        gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-            gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-        )),
-    );
+    gam_inference::register_fit_hooks();
     let data = dataset(TE_N100_SEED2);
     let config = FitConfig {
         family: Some("student-t".to_string()),

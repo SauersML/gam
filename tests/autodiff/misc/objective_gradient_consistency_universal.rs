@@ -185,6 +185,7 @@ fn standard_spec(family: ResponseFamily, link: StandardLink) -> LikelihoodSpec {
 }
 
 fn glm_cost(fix: &GlmFixture, opts: &ExternalOptimOptions, rho: &Array1<f64>) -> f64 {
+    gam::init_parallelism();
     evaluate_externalcost(
         fix.y.view(),
         fix.w.view(),
@@ -198,6 +199,7 @@ fn glm_cost(fix: &GlmFixture, opts: &ExternalOptimOptions, rho: &Array1<f64>) ->
 }
 
 fn glm_grad(fix: &GlmFixture, opts: &ExternalOptimOptions, rho: &Array1<f64>) -> Array1<f64> {
+    gam::init_parallelism();
     evaluate_externalgradient(
         fix.y.view(),
         fix.w.view(),

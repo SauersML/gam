@@ -192,6 +192,7 @@ fn simulate_duchon_aniso_2d(
 /// contains the correct aniso_log_scales dimension with sum-to-zero constraint.
 #[test]
 fn duchon_2d_aniso_binomial_fits_successfully() {
+    gam::init_parallelism();
     let n = 48usize;
     let d = 2usize;
     let (x, y, ..) = simulate_duchon_aniso_2d(n, 20260315, true);
