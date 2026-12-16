@@ -50,7 +50,7 @@ on:
         default: ""
         required: false
       profile:
-        description: "Cargo profile. `dev` is the default test profile. `release` is the ONLY lane in which a wall-clock ratio gate measures anything: those assertions compare a compiled lowering against a hand path, and `[profile.test.package.gam-models]` sets codegen-units = 16, which blocks the cross-CGU inlining the compiled side's whole advantage depends on. Every such gate in this repo is written `assert!(cfg!(debug_assertions) || ratio < 1.0, ...)`, so in any dev lane it is a no-op (#932)."
+        description: "Cargo profile. `dev` is the default test profile. `release` is the ONLY lane in which a wall-clock ratio gate measures anything: those assertions compare a compiled lowering against a hand path, and `[profile.test]` sets codegen-units = 16, which blocks the cross-CGU inlining the compiled side's whole advantage depends on. Every such gate in this repo is written `assert!(cfg!(debug_assertions) || ratio < 1.0, ...)`, so in any dev lane it is a no-op (#932)."
         type: choice
         options:
           - dev
