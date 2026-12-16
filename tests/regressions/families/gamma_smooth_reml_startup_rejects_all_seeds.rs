@@ -119,7 +119,7 @@ fn gamma_log_link_smooth_lowdispersion_fits_with_finite_coefficients() {
     let count_refusal = fit_family("negative-binomial", &data)
         .expect_err("negative binomial must refuse a non-integer (continuous Gamma) response");
     assert!(
-        count_refusal.contains(gam_spec::COUNT_RESPONSE_SUPPORT_REQUIREMENT),
+        count_refusal.contains(gam_problem::COUNT_RESPONSE_SUPPORT_REQUIREMENT),
         "the negative-binomial control must fail on the COUNT-INTEGRALITY contract (proving \
          the smooth basis and penalty were built and reached the family), got: {count_refusal}"
     );

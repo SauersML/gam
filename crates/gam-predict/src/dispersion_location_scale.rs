@@ -487,7 +487,7 @@ impl PerRowDispersionChannel for DispersionLocationScalePredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_spec::StandardLink;
+    use gam_problem::StandardLink;
     use ndarray::array;
 
     /// Build a predictor for the given family with unit (intercept-only) design.

@@ -53,7 +53,7 @@ use super::*;
 use gam_problem::{
     InverseLink, LikelihoodSpec, LogSmoothingParamsView, ResponseFamily, StandardLink,
 };
-use gam_spec::GlmLikelihoodSpec;
+use gam_problem::GlmLikelihoodSpec;
 use ndarray::{Array1, Array2};
 
 /// #2273's exact-separation fixture at its smallest reported size: three rows of

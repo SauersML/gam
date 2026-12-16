@@ -410,7 +410,7 @@ impl BlockEffectiveJacobian for BoundedEffectiveJacobian {
 
 #[derive(Clone)]
 struct BoundedLinearFamily {
-    likelihood: gam_spec::GlmLikelihoodSpec,
+    likelihood: gam_problem::GlmLikelihoodSpec,
     latent_cloglog_state: Option<LatentCLogLogState>,
     mixture_link_state: Option<MixtureLinkState>,
     sas_link_state: Option<SasLinkState>,
@@ -1027,11 +1027,11 @@ fn eta_exprel(rate: f64, eta: f64) -> f64 {
 }
 
 fn validate_bounded_observation_inputs(
-    likelihood: &gam_spec::GlmLikelihoodSpec,
+    likelihood: &gam_problem::GlmLikelihoodSpec,
     y: &Array1<f64>,
     weights: &Array1<f64>,
     eta: &Array1<f64>,
-) -> Result<gam_spec::ResolvedLikelihoodScale, EstimationError> {
+) -> Result<gam_problem::ResolvedLikelihoodScale, EstimationError> {
     let family = &likelihood.spec;
     if weights.len() != y.len() || eta.len() != y.len() {
         crate::bail_invalid_estim!(
@@ -1133,9 +1133,9 @@ fn validate_bounded_observation_inputs(
 /// variance power.
 fn power_variance_dispersion(
     response: &ResponseFamily,
-    resolved_scale: gam_spec::ResolvedLikelihoodScale,
+    resolved_scale: gam_problem::ResolvedLikelihoodScale,
 ) -> Result<(f64, f64), EstimationError> {
-    let to_estimation = |error: gam_spec::InvalidLikelihoodScale| {
+    let to_estimation = |error: gam_problem::InvalidLikelihoodScale| {
         EstimationError::InvalidInput(error.reason().to_string())
     };
     let (power, phi) = match response {
@@ -1177,7 +1177,7 @@ fn power_variance_dispersion(
 /// feasibility exactly as the unconstrained PIRLS does.
 fn exact_reciprocal_power_observation_row(
     response: &ResponseFamily,
-    resolved_scale: gam_spec::ResolvedLikelihoodScale,
+    resolved_scale: gam_problem::ResolvedLikelihoodScale,
     (reciprocal, a): (StandardLink, f64),
     row: usize,
     y: f64,
@@ -1236,7 +1236,7 @@ fn exact_reciprocal_power_observation_row(
 /// H^(n) = (w/φ)((−1)^n 2^(n+1) y e^(−2η) − (−1)^n e^(−η)),   W = (w/φ) e^(−η).
 /// ```
 fn exact_inverse_gaussian_log_observation_row(
-    resolved_scale: gam_spec::ResolvedLikelihoodScale,
+    resolved_scale: gam_problem::ResolvedLikelihoodScale,
     row: usize,
     y: f64,
     weight: f64,
@@ -1276,8 +1276,8 @@ fn exact_inverse_gaussian_log_observation_row(
 }
 
 fn exact_standard_observation_row(
-    likelihood: &gam_spec::GlmLikelihoodSpec,
-    resolved_scale: gam_spec::ResolvedLikelihoodScale,
+    likelihood: &gam_problem::GlmLikelihoodSpec,
+    resolved_scale: gam_problem::ResolvedLikelihoodScale,
     binomial_link: &InverseLink,
     row: usize,
     y: f64,
@@ -1318,8 +1318,8 @@ fn exact_standard_observation_row(
         }
         ResponseFamily::Gaussian => {
             let scaled_weight = match resolved_scale {
-                gam_spec::ResolvedLikelihoodScale::ProfiledGaussian => weight,
-                gam_spec::ResolvedLikelihoodScale::FixedGaussian { phi } => {
+                gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => weight,
+                gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi } => {
                     gam_math::special::scaled_positive_product_quotient(
                         weight,
                         1.0,
@@ -1625,7 +1625,7 @@ fn exact_standard_observation_row(
 }
 
 fn evaluate_resolved_standard_family_observations(
-    likelihood: &gam_spec::GlmLikelihoodSpec,
+    likelihood: &gam_problem::GlmLikelihoodSpec,
     latent_cloglog_state: Option<&LatentCLogLogState>,
     mixture_link_state: Option<&MixtureLinkState>,
     sas_link_state: Option<&SasLinkState>,
@@ -1707,7 +1707,7 @@ fn evaluate_standard_familyobservations(
     weights: &Array1<f64>,
     eta: &Array1<f64>,
 ) -> Result<StandardFamilyObservationState, EstimationError> {
-    let likelihood = gam_spec::GlmLikelihoodSpec::canonical(family);
+    let likelihood = gam_problem::GlmLikelihoodSpec::canonical(family);
     evaluate_resolved_standard_family_observations(
         &likelihood,
         latent_cloglog_state,
@@ -3088,7 +3088,7 @@ fn fit_bounded_term_collection_with_design(
         );
     }
 
-    let glm_likelihood = gam_spec::GlmLikelihoodSpec::canonical(family);
+    let glm_likelihood = gam_problem::GlmLikelihoodSpec::canonical(family);
     let resolved_likelihood_scale = glm_likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
@@ -3203,7 +3203,7 @@ fn fit_bounded_term_collection_with_design(
     let p_fit = fit_design.ncols();
     let profiles_gaussian_scale = matches!(
         resolved_likelihood_scale,
-        gam_spec::ResolvedLikelihoodScale::ProfiledGaussian
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
     ) && (!fit_penalties.is_empty()
         || bounded_terms
             .iter()
@@ -3232,7 +3232,7 @@ fn fit_bounded_term_collection_with_design(
         // whose smoothing parameter is resolved only to the outer tolerance, so
         // near a flat criterion `h` carries refit noise far above any fixed-point
         // tolerance and the iteration never settles (gam#3450). The root is
-        // instead bracketed by forward steps that at least double, then
+        // instead bracketed by forward steps that double, then
         // narrowed by Illinois regula falsi until the bracket, which contains a
         // sign change of `h`, is no wider than the tolerance on `ln phi`.
         struct ScaleProbe {
@@ -3264,11 +3264,30 @@ fn fit_bounded_term_collection_with_design(
             let (_, _, edf) = exact_bounded_edf(&fit_penalties, &lambdas_unit, &cov)?;
             let rss = -2.0 * unit_state.log_likelihood;
             let sigma = certified_profiled_gaussian_scale(rss, n_obs - edf, "bounded Gaussian")?;
+            // A residual no larger than the rounding of `y - offset - X beta` is
+            // not resolved from zero: the fit is exact.
+            let (beta, _) = family_adapter
+                .user_beta_and_jacobian(latent)
+                .map_err(EstimationError::InvalidInput)?;
+            let terms = fit_design.mapv(f64::abs).dot(&beta.mapv(f64::abs));
+            let rounding_rss: f64 = (0..y.len())
+                .map(|i| {
+                    let band = gam_linalg::roundoff::accumulation_band(
+                        p_fit + 2,
+                        y[i].abs() + offset[i].abs() + terms[i],
+                    );
+                    weights[i] * band * band
+                })
+                .sum();
             let u = phi.ln();
             Ok(ScaleProbe {
                 phi,
                 u,
-                h: (sigma * sigma).ln() - u,
+                h: if rss <= rounding_rss {
+                    f64::NEG_INFINITY
+                } else {
+                    (sigma * sigma).ln() - u
+                },
                 fit,
                 adapter,
             })
@@ -3283,9 +3302,9 @@ fn fit_bounded_term_collection_with_design(
         let probe_at = |u: f64, warm: &ScaleProbe| -> Result<ScaleProbe, EstimationError> {
             let phi = u.exp();
             let mut adapter = family_adapter.clone();
-            adapter.likelihood = gam_spec::GlmLikelihoodSpec::try_new(
+            adapter.likelihood = gam_problem::GlmLikelihoodSpec::try_new(
                 glm_likelihood.spec.clone(),
-                gam_spec::LikelihoodScaleMetadata::FixedDispersion { phi },
+                gam_problem::LikelihoodScaleMetadata::FixedDispersion { phi },
             )
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
             let warm_log_lambdas = warm.fit.log_lambdas.mapv(|rho| rho + warm.u - u);
@@ -3300,22 +3319,14 @@ fn fit_bounded_term_collection_with_design(
         let solved = if settled(&near) {
             near
         } else {
-            // Bracket. The first step is the substitution `u <- ln g`; each later
-            // one follows the secant through the last two probes when it points
-            // forward and reaches farther, and is otherwise the last step
-            // doubled, so the probes reach the sign change `h` must make.
+            // Bracket. The first step is the substitution `u <- ln g`, and each
+            // later one doubles it. A secant step would be unbounded: `h` turns
+            // where rounding sets the residual, and two probes either side of the
+            // turn can agree in `h`.
             let mut step = near.h;
             let mut far = probe_at(near.u + step, &near)?;
             while !settled(&far) && far.h.signum() == near.h.signum() {
-                let secant = -far.h * (far.u - near.u) / (far.h - near.h);
-                step = if secant.is_finite()
-                    && secant.signum() == step.signum()
-                    && secant.abs() > 2.0 * step.abs()
-                {
-                    secant
-                } else {
-                    2.0 * step
-                };
+                step *= 2.0;
                 let next = probe_at(far.u + step, &far)?;
                 near = std::mem::replace(&mut far, next);
             }
@@ -3472,7 +3483,7 @@ fn fit_bounded_term_collection_with_design(
     // never drift from the standard contract (gam#1514).
     let profiled_gaussian_standard_deviation = if matches!(
         resolved_likelihood_scale,
-        gam_spec::ResolvedLikelihoodScale::ProfiledGaussian
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
     ) {
         let residual_dof = if options.compute_inference {
             y.len() as f64 - edf_total
@@ -3631,7 +3642,7 @@ fn fit_bounded_term_collection_with_design(
                 lambdas,
                 likelihood_scale: glm_likelihood.scale,
                 likelihood_family: Some(glm_likelihood.spec),
-                log_likelihood_normalization: gam_spec::LogLikelihoodNormalization::UserProvided,
+                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::UserProvided,
                 log_likelihood: eta_state.log_likelihood,
                 deviance,
                 reml_score: fit_objective,
@@ -4709,7 +4720,7 @@ mod glm_eta_observation_fd_tests {
 
     #[test]
     fn bounded_zero_rows_are_dormant_and_weight_preflight_is_atomic() {
-        let likelihood = gam_spec::GlmLikelihoodSpec::canonical(LikelihoodSpec::poisson_log());
+        let likelihood = gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::poisson_log());
         let dormant = evaluate_resolved_standard_family_observations(
             &likelihood,
             None,
@@ -4880,7 +4891,7 @@ mod glm_eta_observation_fd_tests {
     }
 
     fn resolved_row(
-        likelihood: &gam_spec::GlmLikelihoodSpec,
+        likelihood: &gam_problem::GlmLikelihoodSpec,
         y: f64,
         eta: f64,
     ) -> Result<StandardFamilyObservationState, EstimationError> {
@@ -4952,11 +4963,11 @@ mod glm_eta_observation_fd_tests {
             let label = format!("{} / {}", response.name(), link.name());
             let scale = match response {
                 ResponseFamily::Gamma => {
-                    gam_spec::LikelihoodScaleMetadata::EstimatedGammaShape { shape: 1.0 / phi }
+                    gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape: 1.0 / phi }
                 }
-                _ => gam_spec::LikelihoodScaleMetadata::EstimatedDispersion { phi },
+                _ => gam_problem::LikelihoodScaleMetadata::EstimatedDispersion { phi },
             };
-            let likelihood = gam_spec::GlmLikelihoodSpec {
+            let likelihood = gam_problem::GlmLikelihoodSpec {
                 spec: LikelihoodSpec::try_new(response.clone(), InverseLink::Standard(link))
                     .expect("legal cell"),
                 scale,

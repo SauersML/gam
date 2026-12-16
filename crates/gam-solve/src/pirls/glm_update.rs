@@ -178,8 +178,8 @@ impl<'a> WorkingRowRule<'a> {
             Self::LogLink(LogLinkRule::Poisson) => certify_responses(
                 &y,
                 &priorweights,
-                &format!("Poisson response requires {}", gam_spec::POISSON_RESPONSE_SUPPORT_REQUIREMENT),
-                gam_spec::is_poisson_response,
+                &format!("Poisson response requires {}", gam_problem::POISSON_RESPONSE_SUPPORT_REQUIREMENT),
+                gam_problem::is_poisson_response,
             ),
             Self::LogLink(LogLinkRule::Tweedie { .. }) => certify_responses(
                 &y,
