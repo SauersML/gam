@@ -6,8 +6,7 @@
 //! gam#2600 removed the endpoint renormalizer, so the fitted CTN density is the
 //! most-likely-transformation density `φ(h)·h'` and the model's CDF is
 //! `F(y|x) = Φ(h(y|x))` on the whole real line. Nothing gave `h` anything to be
-//! out there. `ctn_response_bases_at` built the response basis from the shared
-//! I-spline evaluator, which SATURATES outside its knots (`I_k` constant, and
+//! out there. The response basis came from the shared I-spline evaluator, which SATURATES outside its knots (`I_k` constant, and
 //! gam#2695 zeroed `M_k` to match), so the entire exterior of the fitted
 //! transformation was
 //!

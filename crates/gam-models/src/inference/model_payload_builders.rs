@@ -1214,8 +1214,6 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     payload.resolved_termspec = Some(inputs.resolved_marginalspec);
     payload.resolved_slopespecs = vec![inputs.resolved_slopespec];
@@ -1357,7 +1355,6 @@ pub fn assemble_survival_transformation_payload(
         payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
         apply_timewiggle_beta(&mut payload, timewiggle.beta);
     }
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     Ok(payload)
@@ -1431,14 +1428,12 @@ pub fn assemble_survival_location_scale_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
         time_parameterization: inputs.time_parameterization,
         threshold_time_basis: inputs.threshold_time_basis,
         log_sigma_time_basis: inputs.log_sigma_time_basis,
     });
     payload.formula_noise = inputs.formula_noise;
-    payload.survival_distribution = survival_distribution;
     payload.resolved_termspec = Some(inputs.resolved_thresholdspec);
     payload.resolved_termspec_noise = Some(inputs.resolved_log_sigmaspec);
     source.apply_to(&mut payload);
@@ -1447,14 +1442,13 @@ pub fn assemble_survival_location_scale_payload(
 
 /// Source-agnostic semantic content of a latent survival / latent binary saved
 /// model. The caller resolves the family (splicing the learned latent SD into
-/// the persisted frailty for survival) and the model-class / likelihood labels.
+/// the persisted frailty for survival) and the model-class label.
 pub struct LatentWindowInputs {
     pub formula: String,
     pub data_schema: DataSchema,
     pub fit_result: UnifiedFitResult,
     pub family: FittedFamily,
     pub model_class_label: String,
-    pub likelihood_label: String,
     pub survival_entry: Option<String>,
     pub survival_exit: String,
     pub survival_event: String,
@@ -1486,7 +1480,6 @@ pub fn assemble_latent_window_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     payload
@@ -2914,11 +2907,6 @@ fn payload_for_latent_window(
     } else {
         "latent-binary".to_string()
     };
-    let likelihood_label = if is_survival {
-        "latent".to_string()
-    } else {
-        "latent-binary".to_string()
-    };
 
     let resolved_termspec = freeze_term_collection_from_design(&resolvedspec, &cov_design)
         .map_err(|err| err.to_string())?;
@@ -2930,7 +2918,6 @@ fn payload_for_latent_window(
             fit_result: fit,
             family: saved_family,
             model_class_label,
-            likelihood_label,
             survival_entry: entryname,
             survival_exit: exitname,
             survival_event: eventname,

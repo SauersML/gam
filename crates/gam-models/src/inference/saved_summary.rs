@@ -31,13 +31,7 @@ use serde::Serialize;
 pub fn prediction_model_class_label(model: &FittedModel) -> String {
     let payload = model.payload();
     match &payload.family_state {
-        FittedFamily::Survival {
-            survival_likelihood,
-            ..
-        } => match survival_likelihood
-            .as_deref()
-            .or(payload.survival_likelihood.as_deref())
-        {
+        FittedFamily::Survival { .. } => match payload.survival_likelihood() {
             _ if payload
                 .survival_cause_count
                 .is_some_and(|cause_count| cause_count > 1) =>

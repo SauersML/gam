@@ -309,7 +309,6 @@ pub struct FittedModelPayload {
     /// training rows; this field is what `summary()` can report with no data at
     /// all, which is the difference between a user seeing the warning and not.
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
-    pub used_device: bool,
     pub fit_result: Option<UnifiedFitResult>,
     /// Exact O(n) spline-scan fit representation (#1030/#1034): the
     /// state-space smoothing-spline posterior of a single 1-D Gaussian
@@ -436,10 +435,8 @@ pub struct FittedModelPayload {
     pub survival_time_knots: Option<Vec<f64>>,
     pub survival_time_keep_cols: Option<Vec<usize>>,
     pub survival_time_anchor: Option<f64>,
-    pub survival_likelihood: Option<String>,
     /// Exact location-scale topology; `None` for every other family.
     pub survival_location_scale_structure: Option<SavedSurvivalLocationScaleStructure>,
-    pub survival_distribution: Option<ResidualDistribution>,
     pub training_headers: Option<Vec<String>>,
     /// Container type of the table the model was fitted on, as detected by the
     /// active frontend (`"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`, or
@@ -625,7 +622,6 @@ impl FittedModelPayload {
             informational_notes: Vec::new(),
             unidentified_scalar_terms: Vec::new(),
             basis_adequacy: Vec::new(),
-            used_device: false,
             fit_result: None,
             spline_scan: None,
             residual_cascade: None,
@@ -681,9 +677,7 @@ impl FittedModelPayload {
             survival_time_knots: None,
             survival_time_keep_cols: None,
             survival_time_anchor: None,
-            survival_likelihood: None,
             survival_location_scale_structure: None,
-            survival_distribution: None,
             training_headers: None,
             training_table_kind: "unknown".to_string(),
             training_feature_ranges: None,
@@ -697,6 +691,24 @@ impl FittedModelPayload {
             resolved_slopespecs: Vec::new(),
             full_conformal: None,
         }
+    }
+
+    /// Which survival likelihood was fitted; `None` for every other family.
+    pub fn survival_likelihood(&self) -> Option<&str> {
+        match &self.family_state {
+            FittedFamily::Survival {
+                survival_likelihood,
+                ..
+            } => survival_likelihood.as_deref(),
+            FittedFamily::LatentSurvival { .. } => Some("latent"),
+            FittedFamily::LatentBinary { .. } => Some("latent-binary"),
+            _ => None,
+        }
+    }
+
+    /// Whether the fit ran on a GPU.
+    pub fn used_device(&self) -> bool {
+        self.fit_result.as_ref().is_some_and(|fit| fit.used_device)
     }
 
     /// The score a single-score marginal-slope model reads.
@@ -3122,10 +3134,6 @@ impl FittedModel {
 
     fn synchronize_stateful_link_metadata(&mut self) {
         let payload = &mut self.0;
-        payload.used_device = payload
-            .fit_result
-            .as_ref()
-            .is_some_and(|fit| fit.used_device);
         payload.synchronize_empty_feature_contract();
         payload.synchronize_role_column_kinds();
         let Some(fit) = payload.fit_result.as_ref() else {
@@ -3829,8 +3837,7 @@ impl FittedModel {
         } else if matches!(runtime.model_class, PredictModelClass::Survival)
             && self
                 .payload()
-                .survival_likelihood
-                .as_deref()
+                .survival_likelihood()
                 .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"))
         {
             validate_survival_location_scale_saved_fit(
@@ -3859,8 +3866,7 @@ impl FittedModel {
         } else if matches!(runtime.model_class, PredictModelClass::Survival)
             && self
                 .payload()
-                .survival_likelihood
-                .as_deref()
+                .survival_likelihood()
                 .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
         {
             let fit = self.payload().fit_result.as_ref().ok_or_else(|| {
@@ -5046,12 +5052,6 @@ impl FittedModel {
                     });
                 }
             }
-            if self.survival_likelihood.as_deref() != Some("latent") {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "latent survival model must persist survival_likelihood=latent"
-                        .to_string(),
-                });
-            }
         }
         if let FittedFamily::LatentBinary { frailty } = &self.family_state {
             match frailty {
@@ -5074,12 +5074,6 @@ impl FittedModel {
                             .to_string(),
                     });
                 }
-            }
-            if self.survival_likelihood.as_deref() != Some("latent-binary") {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "latent binary model must persist survival_likelihood=latent-binary"
-                        .to_string(),
-                });
             }
         }
 
@@ -5124,7 +5118,7 @@ impl FittedModel {
             });
         }
         if matches!(self.family_state, FittedFamily::Survival { .. })
-            && self.survival_likelihood.is_none()
+            && self.survival_likelihood().is_none()
         {
             return Err(FittedModelError::MissingField {
                 reason: "saved survival model is missing survival_likelihood metadata; refit"
@@ -5133,8 +5127,7 @@ impl FittedModel {
         }
         let is_survival_location_scale = matches!(self.family_state, FittedFamily::Survival { .. })
             && self
-                .survival_likelihood
-                .as_deref()
+                .survival_likelihood()
                 .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"));
         if !is_survival_location_scale && self.survival_location_scale_structure.is_some() {
             return Err(FittedModelError::SchemaMismatch {
@@ -5233,8 +5226,7 @@ impl FittedModel {
             )?;
         }
         if self
-            .survival_likelihood
-            .as_deref()
+            .survival_likelihood()
             .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
         {
             validate_survival_marginal_slope_saved_fit(
@@ -6197,31 +6189,6 @@ mod tests {
         payload
     }
 
-    #[test]
-    fn from_payload_synchronizes_used_device_from_saved_fit() {
-        let mut fit = saved_fit(vec![
-            FittedBlock {
-                beta: Array1::from_vec(vec![0.25]),
-                role: BlockRole::Mean,
-                edf: 1.0,
-                lambdas: Array1::zeros(0),
-            },
-            FittedBlock {
-                beta: Array1::from_vec(vec![0.5]),
-                role: BlockRole::Scale,
-                edf: 1.0,
-                lambdas: Array1::zeros(0),
-            },
-        ]);
-        fit.used_device = true;
-        let mut payload = marginal_slope_payload(fit);
-        payload.used_device = false;
-
-        let model = FittedModel::from_payload(payload);
-
-        assert!(model.payload().used_device);
-    }
-
     fn survival_marginal_slope_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "Surv(entry, exit, event) ~ 1".to_string(),
@@ -6234,8 +6201,6 @@ mod tests {
             "survival".to_string(),
         );
         payload.fit_result = Some(fit);
-        payload.survival_likelihood = Some("marginal-slope".to_string());
-        payload.survival_distribution = Some(ResidualDistribution::Gaussian);
         payload.latent_measure = Some(LatentMeasureKind::StandardNormal);
         payload.data_schema = Some(DataSchema {
             columns: vec![SchemaColumn {

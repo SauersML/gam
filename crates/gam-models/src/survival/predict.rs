@@ -13,7 +13,7 @@ use ndarray::{Array1, Array2, ArrayView2, s};
 
 use crate::fit_orchestration::prepare_survival_time_stack;
 use crate::inference::model::{
-    FittedFamily, FittedModel as SavedModel, FittedModelPayload,
+    FittedModel as SavedModel, FittedModelPayload,
     SavedBaselineTimeWiggleRuntime, load_survival_time_basis_config_from_model,
     survival_baseline_config_from_model,
 };
@@ -6289,37 +6289,11 @@ fn location_scale_hazard_component(
 // Shared library helpers (used by the CLI wrapper too).
 // ---------------------------------------------------------------------------
 
-/// Extract the saved survival likelihood mode from the model payload.
+/// The survival likelihood a saved model was fitted with.
 pub fn require_saved_survival_likelihood_mode(
     model: &SavedModel,
 ) -> Result<SurvivalLikelihoodMode, SurvivalPredictError> {
-    if matches!(&model.family_state, FittedFamily::LatentSurvival { .. }) {
-        return match model.survival_likelihood.as_deref() {
-            Some("latent") => Ok(SurvivalLikelihoodMode::Latent),
-            Some(other) => Err(SurvivalPredictError::MissingFitMetadata { reason: format!(
-                "saved latent survival model has contradictory survival_likelihood metadata: expected 'latent', got '{other}'"
-            ) }),
-            None => Err(SurvivalPredictError::MissingFitMetadata {
-                reason:
-                    "saved latent survival model is missing survival_likelihood=latent metadata; refit"
-                        .to_string(),
-            }),
-        };
-    }
-    if matches!(&model.family_state, FittedFamily::LatentBinary { .. }) {
-        return match model.survival_likelihood.as_deref() {
-            Some("latent-binary") => Ok(SurvivalLikelihoodMode::LatentBinary),
-            Some(other) => Err(SurvivalPredictError::MissingFitMetadata { reason: format!(
-                "saved latent binary model has contradictory survival_likelihood metadata: expected 'latent-binary', got '{other}'"
-            ) }),
-            None => Err(SurvivalPredictError::MissingFitMetadata {
-                reason:
-                    "saved latent binary model is missing survival_likelihood=latent-binary metadata; refit"
-                        .to_string(),
-            }),
-        };
-    }
-    let raw = model.survival_likelihood.as_deref().ok_or_else(|| {
+    let raw = model.survival_likelihood().ok_or_else(|| {
         "saved survival model is missing survival_likelihood metadata; refit".to_string()
     })?;
     parse_survival_likelihood_mode(raw).map_err(SurvivalPredictError::from)
