@@ -18,7 +18,12 @@ per failure, most fundamental first):
     posterior mean ``exp(eta + Var(eta)/2)`` whose exact value is past
     ``DBL_MAX`` (the worker checks it from the fit's own affine design and
     conditional covariance, ``pred_nonfinite_exact``) is ``+inf`` correctly
-    rounded, not a failure;
+    rounded, not a failure. Neither is an upper limit of ``+inf`` for an inverse
+    link where the interval of ``eta`` reaches 0;
+``mean_outside_interval``
+    with an inverse link the posterior mean lies outside its own interval;
+``outside_unit:<phase>``
+    a predicted binomial or beta mean, or a limit of its interval, is below 0 or above 1;
 ``scale_off_truth``
     a ``families`` fit reports a dispersion more than ``families.SCALE_Z_MAX`` standard
     errors from the generating one, or a non-finite or non-positive one. A typed refusal
@@ -128,8 +133,7 @@ def failure_causes(rec: dict[str, Any]) -> list[str]:
     causes += _fit_causes(kind, "refit", refit_info)
     if rec.get("pred_finite") is False and rec.get("pred_nonfinite_exact") is not True:
         causes.append("nonfinite:predict")
-    if rec.get("interval_finite") is False:
-        causes.append("nonfinite:interval")
+    causes += rec.get("faults", [])
     if kind == "families" and rec.get("scale") is not None:
         scale = _num(rec["scale"])
         if scale is None or not (math.isfinite(scale) and scale > 0):

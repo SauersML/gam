@@ -45,6 +45,9 @@ INTERVAL_LEVEL = 0.95
 # Interval finiteness is checked on this many held-out rows.
 INTERVAL_ROWS = 500
 REFIT_SEED_OFFSET = 7_919
+# How many standard errors below eta its interval can reach: more than the normal
+# quantile, because few rows are priced with a Student quantile.
+INTERVAL_REACH = 5.0
 # Families whose default prediction, the posterior mean E[exp(eta) | data],
 # can exceed the float64 range with every input finite.
 LOG_LINK_FAMILIES = ("poisson",)
@@ -101,6 +104,39 @@ def _overflows_exactly(
     return bool(np.all(eta + 0.5 * var > LOG_DBL_MAX))
 
 
+def _interval_faults(iv: dict[str, Any], link: str, unit: bool) -> list[str]:
+    """What is wrong with the rows of a response interval (``unit``: a mean in [0, 1]).
+
+    The mean of an ``inverse`` or ``inverse_squared`` link has no upper bound where the
+    interval of ``eta`` reaches 0, so there, and only there, an upper limit of ``+inf`` is
+    right. For these links the mean must also lie in its own interval.
+    """
+    lo, hi, mean, eta, se = (
+        np.asarray(iv[name], dtype=float)
+        for name in (
+            "posterior_mean_lower",
+            "posterior_mean_upper",
+            "posterior_mean",
+            "linear_predictor_plugin",
+            "linear_predictor_standard_error",
+        )
+    )
+    inverse = link in ("inverse", "inverse_squared")
+    unbounded = inverse & np.isposinf(hi) & (eta - INTERVAL_REACH * se <= 0)
+    faults = []
+    if not np.all(np.isfinite(lo) & (np.isfinite(hi) | unbounded)):
+        faults.append("nonfinite:interval")
+    if inverse and not np.all((lo <= mean) & (mean <= hi)):
+        faults.append("mean_outside_interval")
+    if unit and _outside_unit(lo, mean, hi):
+        faults.append("outside_unit:interval")
+    return faults
+
+
+def _outside_unit(*means: np.ndarray) -> bool:
+    return any(bool(np.any((m < 0) | (m > 1))) for m in means)
+
+
 def _refit_table(
     train: dict[str, np.ndarray], names: list[str], seed: tuple[int, ...]
 ) -> dict[str, np.ndarray]:
@@ -147,6 +183,9 @@ def run(kind: str, case: str, family: str, n: int, seed: int) -> dict[str, Any]:
     else:
         raise ValueError(f"unknown kind {kind!r}")
     out["formula"] = formula
+    # Every binomial and beta mean is a proportion.
+    unit = family.startswith(("binomial", "beta"))
+    out["faults"] = []
     errors: dict[str, str] = {}
     error_types: dict[str, str] = {}
 
@@ -178,6 +217,8 @@ def run(kind: str, case: str, family: str, n: int, seed: int) -> dict[str, Any]:
             )
             if pred is not None:
                 out["pred_finite"] = bool(np.all(np.isfinite(pred)))
+                if unit and _outside_unit(pred):
+                    out["faults"].append("outside_unit:predict")
                 if out["pred_finite"]:
                     out["rmse_mu"] = float(np.sqrt(np.mean((pred - data.mu_test) ** 2)))
                 elif kind == "additive" and family in LOG_LINK_FAMILIES:
@@ -197,9 +238,9 @@ def run(kind: str, case: str, family: str, n: int, seed: int) -> dict[str, Any]:
             if iv is not None:
                 lo = np.asarray(iv["posterior_mean_lower"], dtype=float)
                 hi = np.asarray(iv["posterior_mean_upper"], dtype=float)
-                ok = np.isfinite(lo) & np.isfinite(hi)
-                out["interval_finite"] = bool(np.all(ok))
-                if out["interval_finite"]:
+                link = families.CASE_BY_LABEL[family].link if kind == "families" else ""
+                out["faults"] += _interval_faults(iv, link, unit)
+                if "nonfinite:interval" not in out["faults"]:
                     mu = data.mu_test[: lo.size]
                     out["coverage"] = float(np.mean((mu >= lo) & (mu <= hi)))
         if kind == "additive":

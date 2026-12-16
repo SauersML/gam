@@ -31,7 +31,8 @@ the reports of the full plans and gets its fixture (`run.FIXTURES`) in the chang
 ## What counts as a failure
 
 `triage.py` names the first of: `hang`, `memcap` or `crash` (the harness's safety net, never a
-solver budget), `raise:<phase>:<message>`, `uncertified`, `nonfinite`, `scale_off_truth`
+solver budget), `raise:<phase>:<message>`, `uncertified`, `nonfinite`, `mean_outside_interval`
+(inverse links only), `outside_unit` (a proportion below 0 or above 1), `scale_off_truth`
 (families only) and `reml_mismatch` (additive only).
 
 An additive rep fits its model a second time, on permuted rows with every covariate under a

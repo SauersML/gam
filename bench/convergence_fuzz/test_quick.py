@@ -141,6 +141,38 @@ def test_triage_labels() -> None:
     assert failure_causes(unresolved) == ["nonfinite:predict"]
     overflow = {**nonfinite, "pred_nonfinite_exact": True}
     assert failure_causes(overflow) == []
+    band = {**ok, "faults": ["nonfinite:interval"]}
+    assert failure_causes(band) == ["nonfinite:interval"]
+
+
+def test_an_upper_limit_is_infinite_only_where_eta_reaches_zero() -> None:
+    from .worker import _interval_faults
+
+    def faults(link: str, unit: bool = False, **change: float) -> list[str]:
+        # eta = 1 +- 0.2, its interval far from 0
+        row = {
+            "posterior_mean_lower": 0.7,
+            "posterior_mean_upper": 1.6,
+            "posterior_mean": 1.04,
+            "linear_predictor_plugin": 1.0,
+            "linear_predictor_standard_error": 0.2,
+        } | change
+        return _interval_faults({k: np.array([v]) for k, v in row.items()}, link, unit)
+
+    inf, nan = float("inf"), float("nan")
+    near = {"posterior_mean_upper": inf, "linear_predictor_standard_error": 0.6}
+    for link in ("inverse", "inverse_squared"):
+        assert faults(link) == []
+        assert faults(link, **near) == []
+        assert faults(link, posterior_mean_upper=inf, linear_predictor_standard_error=0.1) == ["nonfinite:interval"]
+        assert faults(link, **near | {"posterior_mean_lower": -inf}) == ["nonfinite:interval"]
+        assert "nonfinite:interval" in faults(link, **near | {"posterior_mean_upper": nan})
+        assert faults(link, posterior_mean=1.7) == ["mean_outside_interval"]
+    assert faults("log", **near) == ["nonfinite:interval"]
+    proportion = {"posterior_mean_lower": 0.7, "posterior_mean": 0.9, "posterior_mean_upper": 1.0}
+    assert faults("log", unit=True, **proportion) == []
+    assert faults("log", unit=True, **proportion | {"posterior_mean": 1.49}) == ["outside_unit:interval"]
+    assert faults("log", unit=True, **proportion | {"posterior_mean_lower": -0.1}) == ["outside_unit:interval"]
 
 
 def test_log_link_posterior_mean_overflow_is_exact() -> None:
