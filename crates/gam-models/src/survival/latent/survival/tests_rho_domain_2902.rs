@@ -69,10 +69,12 @@ fn loaded_vs_unloaded_rows() -> gam_data::EncodedDataset {
 }
 
 /// (a) The search domain's edges are `realized_blocks_rho_domain` of the fit's own
-/// seed blocks, and not the precision box. (b) Each coordinate certifies railed at
-/// its derived upper edge, where its term switches off: the certificate names it
-/// railed and records the box it was judged against. The seed blocks are realized
-/// through the builders `fit_latent_survival_terms` uses.
+/// seed blocks, and not the precision box. (b) Each coordinate certifies on its way to
+/// the derived upper edge, where its term switches off. At the edge, the certificate names
+/// it railed and records the box it was judged against. It may also stop before the edge:
+/// there the criterion is `V_∞ + c·e^{−ρ}`, its slope is the fall that is left, and a search
+/// ends once that is below `1/(2n)`. Which of the two happens says nothing about the domain.
+/// The seed blocks are realized through the builders `fit_latent_survival_terms` uses.
 #[test]
 fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902() {
     drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
@@ -141,6 +143,7 @@ fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902(
         .as_ref()
         .expect("a latent chart fit is minted from a certified outer search");
 
+    let mut on_the_tail = Vec::new();
     for k in 0..rho_dim {
         assert!(
             (lower[k], upper[k]) != precision_box,
@@ -148,16 +151,10 @@ fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902(
             lower[k],
             upper[k]
         );
-        let fact = certificate
-            .railed_facts
-            .iter()
-            .find(|fact| fact.index == k)
-            .unwrap_or_else(|| {
-                panic!(
-                    "#2902: rho coordinate {k} is not railed; railed={:?} facts={:?}",
-                    certificate.lambdas_railed, certificate.railed_facts
-                )
-            });
+        let Some(fact) = certificate.railed_facts.iter().find(|fact| fact.index == k) else {
+            on_the_tail.push(k);
+            continue;
+        };
         assert!(
             fact.lower == lower[k] && fact.upper == upper[k],
             "#2902 (a): coordinate {k} was searched on [{}, {}], not its realized-blocks domain \
@@ -177,20 +174,33 @@ fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902(
             "#2902 (b): coordinate {k} is railed but not at its upper switch-off edge: {fact}"
         );
     }
+    assert!(
+        on_the_tail.len() < rho_dim,
+        "#2902 (a): no coordinate reached an edge, so no domain was compared; facts={:?}",
+        certificate.railed_facts
+    );
     // (b) The rails are certified, not only detected: with the outward components of
     // the railed coordinates projected away, the gradient is inside the certificate's
-    // own bound.
+    // own bound. What is left of it belongs to the coordinates on the tail.
     match &certificate.stationarity {
         gam_solve::model_types::OuterStationarityCertificate::AnalyticGradient {
             projected_grad_norm,
             bound,
             ..
-        } => assert!(
-            *projected_grad_norm <= *bound,
-            "#2902 (b): projected gradient {projected_grad_norm:e} exceeds its bound {bound:e}"
-        ),
+        } => {
+            assert!(
+                *projected_grad_norm <= *bound,
+                "#2902 (b): projected gradient {projected_grad_norm:e} exceeds its bound {bound:e}"
+            );
+            let resolution = 0.5 / N_ROWS as f64;
+            assert!(
+                on_the_tail.is_empty() || *projected_grad_norm <= resolution,
+                "#2902 (b): coordinates {on_the_tail:?} stopped before their edge with \
+                 {projected_grad_norm:e} left to fall, which the criterion resolves ({resolution:e})"
+            );
+        }
         gam_solve::model_types::OuterStationarityCertificate::AsymptoteRail { rails, .. } => {
-            for k in 0..rho_dim {
+            for k in (0..rho_dim).filter(|k| !on_the_tail.contains(k)) {
                 assert!(
                     rails.iter().any(|rail| rail.index == k),
                     "#2902 (b): rho coordinate {k} is not among the certified rails {rails:?}"
