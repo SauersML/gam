@@ -1204,10 +1204,8 @@ pub struct PredictionRequest {
     /// `Var(y_i) = σ̂²/w_i` (#2077). `None` is the unweighted case and keeps the
     /// band byte-identical to a pooled scalar `σ̂²`.
     pub observation_prior_weights: Option<Array1<f64>>,
-    /// Per-row η-scale variance the band adds to `Var(η)` (V∞ §5): the priced
-    /// off-support ignorance of the model's measure-jet terms,
-    /// `FittedModel::measure_jet_extrapolation_variance` over the RAW query rows.
-    /// `None` when the model prices none or no interval is requested.
+    /// What each row adds to `Var(η)`, `FittedModel::extrapolation_variance` over the RAW query
+    /// rows. The band and the mean of a curved link read it.
     pub extrapolation_variance: Option<Array1<f64>>,
 }
 
@@ -1291,31 +1289,40 @@ pub fn resolve_prediction_request(
                 observation_prior_weights: request.observation_prior_weights.clone(),
             };
             let prediction = predictor.predict_posterior_mean(input, fit, &options)?;
-            let mean_standard_error = prediction.mean_standard_error.ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "posterior-mean prediction returned no response-scale standard error, so \
-                     this model cannot report response-scale SE columns; the link-scale SE is \
-                     a different quantity and is not substituted for it"
-                        .to_string(),
-                )
-            })?;
-            let (mean_lower, mean_upper) = prediction
-                .mean_lower
-                .zip(prediction.mean_upper)
-                .ok_or_else(|| {
-                    EstimationError::InvalidInput(
+            let has_mean_band = match (
+                &prediction.mean_standard_error,
+                &prediction.mean_lower,
+                &prediction.mean_upper,
+            ) {
+                (Some(_), Some(_), Some(_)) => true,
+                // A transformation-normal model knows the quantiles of a fresh response, but not
+                // the spread of its mean.
+                (None, None, None) if prediction.observation_lower.is_some() => false,
+                (None, ..) => {
+                    return Err(EstimationError::InvalidInput(
+                        "posterior-mean prediction returned no response-scale standard error, so \
+                         this model cannot report response-scale SE columns; the link-scale SE is \
+                         a different quantity and is not substituted for it. Where the model has \
+                         an observation interval, ask for that one"
+                            .to_string(),
+                    ));
+                }
+                (Some(_), ..) => {
+                    return Err(EstimationError::InvalidInput(
                         "posterior-mean prediction did not return confidence bounds".to_string(),
-                    )
-                })?;
+                    ));
+                }
+            };
             Ok(PredictionColumns {
                 score_derivative: prediction.score_derivative,
                 linear_predictor_plugin: plugin.eta,
                 mean_plugin: plugin.mean,
                 posterior_mean: Some(prediction.mean),
-                linear_predictor_standard_error: Some(prediction.eta_standard_error),
-                posterior_mean_standard_error: Some(mean_standard_error),
-                posterior_mean_lower: Some(mean_lower),
-                posterior_mean_upper: Some(mean_upper),
+                linear_predictor_standard_error: has_mean_band
+                    .then_some(prediction.eta_standard_error),
+                posterior_mean_standard_error: prediction.mean_standard_error,
+                posterior_mean_lower: prediction.mean_lower,
+                posterior_mean_upper: prediction.mean_upper,
                 observation_lower: prediction.observation_lower,
                 observation_upper: prediction.observation_upper,
                 point_covariance_source: Some(prediction.point_covariance_source),
@@ -1367,7 +1374,10 @@ pub fn resolve_prediction_request(
             let prediction = predictor.predict_posterior_mean(
                 input,
                 fit,
-                &PosteriorMeanOptions::point_only(),
+                &PosteriorMeanOptions {
+                    extrapolation_variance: request.extrapolation_variance.clone(),
+                    ..PosteriorMeanOptions::point_only()
+                },
             )?;
             Ok(PredictionColumns {
                 score_derivative: prediction.score_derivative,

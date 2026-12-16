@@ -56,18 +56,6 @@ pub fn build_duchon_operator_penalty_matrices(
     })
 }
 
-pub fn build_thin_plate_penalty_matrix(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-) -> Result<ThinPlatePenaltyMatrix, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    let kernel_transform = thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
-    let (penalty, _) =
-        build_thin_plate_penalty_matrices(centers, length_scale, &kernel_transform, false)?;
-    let (penalty, _) = normalize_penalty(&penalty);
-    Ok(ThinPlatePenaltyMatrix { penalty })
-}
-
 pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     centers: ArrayView2<'_, f64>,
     collocation_points: ArrayView2<'_, f64>,

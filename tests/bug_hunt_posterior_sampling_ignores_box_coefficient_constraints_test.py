@@ -51,10 +51,7 @@ import gamfit
 
 def _slope_draws(model: Any, frame: pd.DataFrame) -> np.ndarray:
     samples = model.sample(frame, samples=2000, seed=1)
-    names = list(samples.coefficient_names)
-    # The single non-intercept coefficient is the constrained slope.
-    slope_idx = names.index("beta_1") if "beta_1" in names else len(names) - 1
-    return np.asarray(samples.to_numpy())[:, slope_idx]
+    return np.asarray(samples.to_numpy())[:, 1]
 
 
 def _assert_reported_slope_is_the_active_bound_posterior_mean(

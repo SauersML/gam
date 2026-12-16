@@ -75,7 +75,6 @@ fn options() -> ExternalOptimOptions {
             InverseLink::Standard(StandardLink::Logit),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1.0e-12,
         nullspace_dims: vec![0],

@@ -10,7 +10,7 @@ mean--wiggle cross-covariance to remain available to external contrasts.
 
 The fit holds the index of ``B`` fixed, so ``eta`` is linear in ``beta`` in both
 frames and ``matrix`` is also ``d eta / d beta``, the operator that pairs with
-the shipped covariances (``eta_gradient`` is the same array).
+the shipped covariances.
 
 The DESIGN-MATRIX CONTRACT (frame name, offset/matrix/coefficient shapes, the
 ``offset + matrix @ coefficients == linear_predictor`` identity, the frozen
@@ -43,7 +43,7 @@ unweakened contract:
     a smooth-of-x model offset (gaussian), a REML-with-offset smoothing-boundary
     geometry.
   * ``test_link_wiggle_affine_design_flex_link_joint_newton_blowup`` -- the
-    ``s(x)`` + ``flexible_link=True`` binomial geometry that once blew up the
+    ``s(x)`` + ``flexible(probit)`` binomial geometry that once blew up the
     joint Newton solve (#979 / #1596).
 
 None of them is expected to be red: a failure in any of them is a defect.
@@ -64,9 +64,6 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
     affine = model.design_matrix(data)
     assert isinstance(affine, gamfit.results.AffineDesign)
     assert affine.coefficient_frame == expected_frame
-    assert affine.coefficient_start == 0
-    assert affine.coefficient_stop == affine.coefficients.shape[0]
-    assert affine.coefficient_slice == slice(0, affine.coefficients.shape[0])
     assert affine.offset.ndim == 1
     assert affine.matrix.ndim == 2
     assert affine.coefficients.ndim == 1
@@ -89,13 +86,7 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
         )
         assert np.all(np.isfinite(covariance))
 
-    assert affine.eta_gradient is affine.matrix
-    eta_variance = np.einsum(
-        "ij,jk,ik->i",
-        affine.eta_gradient,
-        conditional,
-        affine.eta_gradient,
-    )
+    eta_variance = np.einsum("ij,jk,ik->i", affine.matrix, conditional, affine.matrix)
     assert np.all(np.isfinite(eta_variance))
     assert float(np.min(eta_variance)) >= -1e-12
 
@@ -284,7 +275,7 @@ def test_link_wiggle_affine_design_flex_link_joint_newton_blowup() -> None:
     """#979 / #1596 flexible-link joint-Newton geometry.
 
     Deterministic flexible-link repro inherited from #2141: a smooth mean
-    ``s(x)`` aliased against a ``flexible_link=True`` warp once collapsed the
+    ``s(x)`` aliased against a ``flexible(probit)`` warp once collapsed the
     joint Newton solve (min-eig ~ -1e200, degenerate fit, no conditional
     covariance), so the affine design could not be built. That convergence lane
     is ORTHOGONAL to the #2299 contract, which is exercised on an identifiable
@@ -308,7 +299,7 @@ def test_link_wiggle_affine_design_flex_link_joint_newton_blowup() -> None:
         "y ~ s(x)",
         family="binomial",
         offset="offset",
-        flexible_link=True,
+        link="flexible(probit)",
     )
     affine = _assert_affine_identity(model, data, "link_wiggle_joint")
     np.testing.assert_allclose(affine.offset, offset, rtol=0.0, atol=0.0)

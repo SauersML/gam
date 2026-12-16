@@ -4,7 +4,7 @@
 //!
 //! - `constants`        — module-level numeric tuning constants and guard policy.
 //! - `error`            — the [`SurvivalLocationScaleError`] type and conversions.
-//! - `residual_dist`    — residual distribution, its derivative ops, link mapping,
+//! - `residual_dist`    — residual distribution, link mapping,
 //!                          and the probit / q0 scalar numeric primitives.
 //! - `spec`             — public input / spec / result / predict-IO types, the
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
@@ -29,11 +29,10 @@
 //! - `predict`          — the predict entry points and prediction helpers.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
-use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, CustomFamilyHyperLayout, CustomFamilyPsiDesignAction, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, shared_dense_arc};
+use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
 
 use gam_problem::{
-    DenseMatrixHyperOperator, ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms,
-    ExactNewtonJointPsiWorkspace, HyperOperator,
+    DenseMatrixHyperOperator, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, HyperOperator,
 };
 
 use gam_linalg::faer_ndarray::{
@@ -68,8 +67,7 @@ use gam_linalg::matrix::{
 };
 
 use gam_solve::mixture_link::{
-    component_inverse_link_jet, inverse_link_jet_for_inverse_link,
-    inverse_link_pdffourth_derivative_for_inverse_link,
+    inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
     inverse_link_pdfthird_derivative_for_inverse_link,
 };
 
@@ -113,6 +111,7 @@ pub(in crate::survival::location_scale) use numeric_guards::{
 };
 
 mod baseline_theta;
+mod channel_rows;
 mod constants;
 mod covariate_blocks;
 mod dense_linalg;

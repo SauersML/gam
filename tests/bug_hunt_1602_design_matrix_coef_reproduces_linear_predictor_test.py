@@ -98,7 +98,6 @@ def test_design_matrix_coef_reproduces_linear_predictor_all_links() -> None:
 
         assert isinstance(affine, gamfit.results.AffineDesign)
         assert affine.coefficient_frame == "full"
-        assert affine.coefficient_slice == slice(0, coef.shape[0])
         assert x_design.shape[1] == coef.shape[0], (
             f"{family}/{link}: design has {x_design.shape[1]} cols but "
             f"{coef.shape[0]} coefficients"

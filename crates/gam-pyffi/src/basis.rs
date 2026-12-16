@@ -1,8 +1,10 @@
 //! The basis of a smooth outside a fit.
 
-use crate::*;
+use crate::errors::{DetachOnPool, estimation_error_to_pyerr, py_value_error};
 use gam::terms::basis::FixedBasis;
 use gam::terms::smooth_descriptor::SmoothDescriptor;
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray2};
+use pyo3::prelude::*;
 
 /// See `gamfit.smooth.Smooth`.
 #[pyclass(module = "gamfit._rust", name = "_FixedBasis", frozen)]

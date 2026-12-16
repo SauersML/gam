@@ -16,7 +16,9 @@
 
 use super::*;
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{
+    InverseLink, LikelihoodSpec, LinearInequalityConstraints, ResponseFamily, StandardLink,
+};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
@@ -69,15 +71,26 @@ fn inverse_form(a: &Array2<f64>, v: &Array1<f64>) -> f64 {
         .sum()
 }
 
-#[test]
-fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
-    let (x, y, weights, offset) = fixture();
-    let fit = fit_gamwith_heuristic_log_lambdas(
-        x.clone(),
+/// The fixture's penalized Gaussian fit, under `constraints` when given.
+fn fit_fixture(constraints: Option<LinearInequalityConstraints>) -> UnifiedFitResult {
+    let (x, _, _, offset) = fixture();
+    fit_design(x, offset, constraints)
+}
+
+/// The fixture's responses and weights fitted on another design and offset.
+fn fit_design(
+    x: Array2<f64>,
+    offset: Array1<f64>,
+    constraints: Option<LinearInequalityConstraints>,
+) -> UnifiedFitResult {
+    let (_, y, weights, _) = fixture();
+    let penalized = x.ncols() - 1;
+    fit_gamwith_heuristic_log_lambdas(
+        x,
         y.view(),
         weights.view(),
         offset.view(),
-        &[BlockwisePenalty::new(1..P, Array2::eye(P - 1))],
+        &[BlockwisePenalty::new(1..penalized + 1, Array2::eye(penalized))],
         None,
         LikelihoodSpec::new(
             ResponseFamily::Gaussian,
@@ -88,10 +101,17 @@ fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
             max_iter: 200,
             tol: 1e-11,
             nullspace_dims: vec![0],
+            linear_constraints: constraints,
             ..FitOptions::default()
         },
     )
-    .expect("penalized Gaussian fit");
+    .expect("penalized Gaussian fit")
+}
+
+#[test]
+fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
+    let (x, y, weights, offset) = fixture();
+    let fit = fit_fixture(None);
     let residual = fit
         .inference
         .as_ref()
@@ -188,4 +208,45 @@ fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
         decoded.inference.as_ref().and_then(|inference| inference.working_residual),
         Some(residual)
     );
+}
+
+/// gam#3568: a coefficient that a constraint holds at its bound is a known part of the
+/// predictor, so the score test of another term is the one of the model that has the
+/// column in its offset. The reported coefficients are a posterior mean inside the bound;
+/// read from there, the full model's unpenalized residual came out negative.
+#[test]
+fn a_coefficient_at_its_bound_is_an_offset_to_the_score_test_3568() {
+    use crate::estimate::smooth_term_summary::ScoreTestFit;
+    let (x, _, _, offset) = fixture();
+    // The first harmonic's coefficient is near one.
+    let mut row = Array2::<f64>::zeros((1, P));
+    row[[0, 1]] = 1.0;
+    let held = fit_fixture(Some(LinearInequalityConstraints { a: row, b: Array1::from_elem(1, 2.0) }));
+    assert!(held.beta[1] > 2.0 + 1e-3, "the reported mean lies inside: {}", held.beta[1]);
+    let others: Vec<usize> = (0..P).filter(|&j| j != 1).collect();
+    let moved = fit_design(
+        x.select(ndarray::Axis(1), &others),
+        &offset + &(&x.column(1) * 2.0),
+        None,
+    );
+    let test = |fit: &UnifiedFitResult, range: std::ops::Range<usize>| {
+        let penalty = Array2::eye(range.len());
+        ScoreTestFit::of(fit)
+            .expect("the fit carries its curvatures")
+            .test_coefficients(range, &[penalty], &[])
+            .expect("the term is testable")
+    };
+    for first in [2, 5, 7] {
+        let (got, want) = (test(&held, first..first + 3), test(&moved, first - 1..first + 2));
+        assert!(want.p_value > 0.0 && want.p_value < 1.0);
+        assert!(
+            (got.statistic - want.statistic).abs() <= 1e-7 * want.statistic
+                && (got.p_value - want.p_value).abs() <= 1e-7,
+            "columns from {first} on: statistic {} vs {}, p {} vs {}",
+            got.statistic,
+            want.statistic,
+            got.p_value,
+            want.p_value
+        );
+    }
 }

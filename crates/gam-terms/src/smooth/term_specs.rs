@@ -2800,14 +2800,6 @@ impl TermCollectionDesign {
 // drivers to `gam-models` (`crate::fit_orchestration::drivers`) — they hold a
 // `gam_solve::UnifiedFitResult` and are consumed only by those drivers (#1521).
 
-#[derive(Clone)]
-pub struct StandardLatentCoordConfig {
-    pub values: std::sync::Arc<crate::latent::LatentCoordValues>,
-    pub term_index: gam_problem::types::SmoothTermIdx,
-    pub feature_cols: Vec<usize>,
-    pub analytic_penalties: Option<std::sync::Arc<crate::AnalyticPenaltyRegistry>>,
-}
-
 #[derive(Debug, Clone)]
 pub struct LinearColumnConditioning {
     col_idx: usize,
@@ -8206,9 +8198,11 @@ pub(crate) fn build_factor_smooth(
 
 /// Midpoint `c` of a factor smooth's frozen marginal domain `[a, b]`, the
 /// centering point of the `re` and level-slope columns `x − c`.
-fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
+pub fn factor_smooth_marginal_center(metadata: &BasisMetadata) -> f64 {
     match metadata {
-        BasisMetadata::BSpline1D { knots, .. } if !knots.is_empty() => {
+        BasisMetadata::BSpline1D { knots, .. } | BasisMetadata::FactorSmooth { knots, .. }
+            if !knots.is_empty() =>
+        {
             0.5 * (knots[0] + knots[knots.len() - 1])
         }
         _ => 0.0,
