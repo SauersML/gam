@@ -1,52 +1,32 @@
-//! Single-source flex survival row NLL over a runtime-`K` jet algebra (#932,
-//! doc §C/§D/Unifying).
+//! The flex survival row NLL over a jet algebra with a runtime primary count (gam#932).
 //!
-//! The flex marginal-slope row negative log-likelihood is
 //! ```text
 //! ℓ = w·[ logΦ(−η₀) − (1−d)·logΦ(−η₁)
 //!         + d·½η₁² − d·logχ₁ + d·½q₁² + d·logD₁ − d·logqd₁ + d·ln2π ]
 //! ```
-//! (`flex_sensitivity.rs:105`). [`flex_row_nll`] writes this **once** over a
-//! generic [`FlexJet`] scalar; instantiating it at [`Jet2`] yields value /
-//! gradient / Hessian, at [`Jet3`] yields the contracted third `D_dir H[u,v]`,
-//! and at [`Jet4`] the contracted fourth. The directional / bidirectional
-//! contraction "directions" fall out of the nilpotent ε / δ seeds of the timepoint
-//! jets, exactly as the packed `Order2`/`OneSeed`/`TwoSeed` scalars do for
-//! location-scale — but here over a **runtime** primary count `p` (the flex
-//! primary count `4 + |h| + |w| + 1` is large and variable, so a `Vec`-backed
-//! jet avoids the const-generic monomorphization blow-up the packed scalars would
-//! incur).
 //!
-//! The timepoint quantities `η₀, η₁, χ₁, D₁` are produced **by the jet path
-//! itself** in production: [`flex_timepoint_inputs_generic`] builds them from the
-//! per-cell coefficient θ-jets and the moving-edge / moment recurrence, seeded at
-//! `Jet2` (value/grad/Hess), `Jet3` (+directional) or `Jet4` (+bidirectional).
-//! `q₁`/`qd₁` are seeded as plain primaries. The single-source probit derivative
-//! stack `surv_stack` and the `ln` stack carry the only special functions (humans
-//! own primitive stability, the algebra owns combinatorics).
+//! [`flex_row_nll`] writes this once over a generic [`FlexJet`]: [`Jet2`] gives value,
+//! gradient and Hessian, [`Jet3`] the contracted third derivative and [`Jet4`] the
+//! contracted fourth, with the directions in the nilpotent seeds. The flex primary count
+//! `4 + |h| + |w| + 1` varies, so the jets are sized at run time.
 //!
-//! Verification is deliberately independent of the production composition:
+//! [`flex_timepoint_inputs_generic`] builds the timepoint quantities `η₀, η₁, χ₁, D₁` over
+//! the same algebra, from the cell coefficient jets, the moving edges and the moment
+//! recurrence. The Euler projector in [`MomentTerm::moment_term`] supplies the
+//! distinguished-derivative weight `j/(j+m)`, and [`lift_intercept_flex`] iterates once per
+//! represented jet order.
 //!
-//! - scalar finite differences re-solve the real moving-boundary intercept;
-//! - `Dual22` checks fourth order through a distinct 2+2 nesting;
-//! - the compiled order-two lowering is pinned to the generic plan;
-//! - rigid zero-deviation rows are pinned to the independent `Tower4` program.
-//!
-//! The Euler projector in [`MomentTerm::moment_term`] supplies the universal
-//! `j/(j+m)` distinguished-derivative weight, and [`lift_intercept_flex`] runs
-//! enough frozen-inverse iterations for the represented jet order. Those two
-//! rules are shared by every timepoint channel.
-//!
+//! The tests do not use the production composition: scalar finite differences re-solve the
+//! moving-boundary intercept, `Dual22` nests differently for the fourth order, the compiled
+//! order-two lowering is compared with the generic plan, and rigid rows with `Tower4`.
 
 use super::*;
-use crate::survival::marginal_slope::timewiggle_geometry::{
-    TimewiggleBasisDerivativeRows, TimewiggleQBaseValues, timewiggle_q_from_basis_derivative_rows,
-};
 use gam_math::jet_scalar::{
     DynamicJetArena, DynamicOneSeed, DynamicOrder2, DynamicOrder2Accumulator, DynamicOrder2Term,
     OneSeed, Order2, RuntimeJetScalar,
 };
 use gam_math::jet_tower::Tower2;
+use gam_math::nested_dual::JetField;
 
 /// Canonical value/gradient/Hessian timepoint channels consumed by the
 /// contracted row expression.
@@ -90,42 +70,6 @@ pub(crate) struct FlexTimepointTridirectionalPack {
     pub(crate) eta_uvw: Vec<f64>,
     pub(crate) chi_uvw: Vec<f64>,
     pub(crate) d_uvw: Vec<f64>,
-}
-
-/// Motion of every family-owned scalar entering one FLEX row along one outer
-/// direction.
-///
-/// The offset entries are deliberately not derivatives of the final
-/// `(q0, q1, qd1)` coordinates: when time wiggle is active, the generic q-map
-/// owns that nonlinear composition. `probit_scale` is motion of the physical
-/// multiplicative probit scale (not log-sigma); a baseline direction sets it to
-/// zero, while a learned-scale direction supplies the exact analytic scale
-/// derivative stack. This carrier therefore serves baseline, scale, and their
-/// combined/polarized directions without another row formula.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct FlexFamilyRowDirection {
-    pub(crate) entry: f64,
-    pub(crate) exit: f64,
-    pub(crate) derivative_exit: f64,
-    pub(crate) probit_scale: f64,
-}
-
-/// One family derivative channel of a complete FLEX row in flattened
-/// coefficient coordinates.
-#[derive(Clone, Debug)]
-pub(crate) struct FlexFamilyCoefficientTerms {
-    pub(crate) objective: f64,
-    pub(crate) gradient: Array1<f64>,
-    pub(crate) hessian: Array2<f64>,
-}
-
-/// Exact first and same-direction second family derivatives of a complete FLEX
-/// row, plus an optional coefficient-map drift of the first channel.
-#[derive(Clone, Debug)]
-pub(crate) struct FlexFamilyDirectionRowTerms {
-    pub(crate) first: FlexFamilyCoefficientTerms,
-    pub(crate) second: FlexFamilyCoefficientTerms,
-    pub(crate) directional: Option<FlexFamilyCoefficientTerms>,
 }
 
 pub(crate) fn pack_flex_timepoint_base(base: &SurvivalFlexTimepointExact) -> FlexTimepointBasePack {
@@ -230,6 +174,23 @@ trait FlexJet: JetField + Clone {
     fn compose_unary_order5(&self, d: [f64; 6]) -> Self {
         self.compose_unary([d[0], d[1], d[2], d[3], d[4]])
     }
+
+    /// `Σ_i w_i·x_i` over the pairs `(w_i, x_i)`, zero in `self`'s shape where there are none.
+    fn combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self
+    where
+        Self: 'a,
+    {
+        terms.fold(const_jet_like(self, 0.0), |sum, (weight, x)| sum.add(&x.scale(weight)))
+    }
+
+    /// [`Self::combination`] of jets that are affine in the primaries: every one of their
+    /// Hessian channels is zero, and so is the sum's, which a carrier need not add up.
+    fn affine_combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self
+    where
+        Self: 'a,
+    {
+        self.combination(terms)
+    }
 }
 
 impl FlexJet for f64 {
@@ -238,35 +199,6 @@ impl FlexJet for f64 {
     #[inline]
     fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
         factors[0] * self
-    }
-}
-
-/// Lift any flex scalar through one independent second-order family direction.
-///
-/// A channel in `v`, `g`, or `h` carries respectively zero, one, or two outer
-/// derivatives in addition to its inner homogeneous order. Shifting the Euler
-/// factors by that outer order is essential: applying the unshifted factors to
-/// all three fields would silently mis-scale calibration's distinguished
-/// family derivative. Channels above the row program's certified total order
-/// four are truncated explicitly.
-impl<J: FlexJet> FlexJet for Dual2<J> {
-    const ORDER: usize = if J::ORDER >= 2 { 4 } else { J::ORDER + 2 };
-
-    #[inline]
-    fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
-        let shifted = |outer_order: usize| {
-            std::array::from_fn(|inner_order| {
-                factors
-                    .get(inner_order + outer_order)
-                    .copied()
-                    .unwrap_or(0.0)
-            })
-        };
-        Self {
-            v: self.v.scale_homogeneous_orders(shifted(0)),
-            g: self.g.scale_homogeneous_orders(shifted(1)),
-            h: self.h.scale_homogeneous_orders(shifted(2)),
-        }
     }
 }
 
@@ -368,10 +300,8 @@ impl<'a, J> FlexJetSources<'a, J> {
     }
 }
 
-/// The single flex row-NLL source, excluding the additive `w·d·ln2π`
-/// constant. The ordered seven-term plan preserves the generic evaluator's
-/// historical arithmetic while exposing the same source/transform metadata to
-/// the order-two compiler.
+/// The flex row NLL as an ordered seven-term plan, without the additive
+/// `w·d·ln2π`; the generic evaluator and the order-two compiler both read it.
 struct FlexOuterPlan {
     terms: [FlexOuterTerm; FLEX_OUTER_TERM_COUNT],
 }
@@ -812,6 +742,23 @@ impl FlexJet for Jet2 {
     fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
         self.scale_homogeneous_from(0, factors)
     }
+
+    fn combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self {
+        let mut sum = self.affine_combination(terms.clone());
+        for (weight, x) in terms {
+            sum.h.iter_mut().zip(&x.h).for_each(|(h, xh)| *h += weight * xh);
+        }
+        sum
+    }
+
+    fn affine_combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self {
+        let mut sum = self.constant_like(0.0);
+        for (weight, x) in terms {
+            sum.v += weight * x.v;
+            sum.g.iter_mut().zip(&x.g).for_each(|(g, xg)| *g += weight * xg);
+        }
+        sum
+    }
 }
 
 // ── Jet1: value + gradient only (grad-only path, no discarded Hessian) ──────
@@ -1046,6 +993,31 @@ impl FlexJet for ArenaJet2<'_> {
             |k| factors[2] * self.h[k],
         )
     }
+
+    fn combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self
+    where
+        Self: 'a,
+    {
+        let h = self.arena.alloc_slice_fill_with(self.h.len(), |_| 0.0);
+        for (weight, x) in terms.clone() {
+            h.iter_mut().zip(x.h).for_each(|(h, xh)| *h += weight * xh);
+        }
+        Self { h, ..self.affine_combination(terms) }
+    }
+
+    fn affine_combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self
+    where
+        Self: 'a,
+    {
+        let mut v = 0.0;
+        let g = self.arena.alloc_slice_fill_with(self.p(), |_| 0.0);
+        for (weight, x) in terms {
+            v += weight * x.v;
+            g.iter_mut().zip(x.g).for_each(|(g, xg)| *g += weight * xg);
+        }
+        let h = self.arena.alloc_slice_fill_with(self.h.len(), |_| 0.0);
+        Self { arena: self.arena, v, g, h }
+    }
 }
 
 /// [`Jet1`] with its gradient in a row arena (gam#2971), `to_bits`-identical
@@ -1205,83 +1177,12 @@ impl FlexJet for Jet3 {
             eps: self.eps.scale_homogeneous_from(1, factors),
         }
     }
-}
 
-/// Inner coefficient algebra used by the baseline-family row evaluator.
-///
-/// `Jet2` owns the coefficient value/score/Hessian channels. `Jet3` adds one
-/// nilpotent coefficient direction whose epsilon part is the exact directional
-/// drift of those same channels. The outer family coordinate is supplied by
-/// `Dual2<J>` and is intentionally absent from this constructor.
-trait FlexCoefficientJet: FlexJet {
-    fn affine(
-        value: f64,
-        gradient: Vec<f64>,
-        directional_value: f64,
-        directional_gradient: Vec<f64>,
-    ) -> Self;
-
-    fn constant(value: f64, dimension: usize) -> Self {
-        Self::affine(value, vec![0.0; dimension], 0.0, vec![0.0; dimension])
-    }
-
-    fn owned_base_terms(&self) -> FlexFamilyCoefficientTerms;
-
-    fn owned_directional_terms(&self) -> Option<FlexFamilyCoefficientTerms>;
-}
-
-fn owned_jet2_terms(jet: &Jet2) -> FlexFamilyCoefficientTerms {
-    let dimension = jet.g.len();
-    FlexFamilyCoefficientTerms {
-        objective: jet.v,
-        gradient: Array1::from_vec(jet.g.clone()),
-        hessian: Array2::from_shape_vec((dimension, dimension), jet.h.clone())
-            .expect("Jet2 coefficient Hessian shape invariant"),
-    }
-}
-
-impl FlexCoefficientJet for Jet2 {
-    fn affine(
-        value: f64,
-        gradient: Vec<f64>,
-        directional_value: f64,
-        directional_gradient: Vec<f64>,
-    ) -> Self {
-        assert!(
-            directional_value == 0.0 && directional_gradient.iter().all(|value| *value == 0.0),
-            "Jet2 cannot erase a coefficient-direction seed; use Jet3"
-        );
-        Self::from_parts(value, &gradient, &[])
-    }
-
-    fn owned_base_terms(&self) -> FlexFamilyCoefficientTerms {
-        owned_jet2_terms(self)
-    }
-
-    fn owned_directional_terms(&self) -> Option<FlexFamilyCoefficientTerms> {
-        None
-    }
-}
-
-impl FlexCoefficientJet for Jet3 {
-    fn affine(
-        value: f64,
-        gradient: Vec<f64>,
-        directional_value: f64,
-        directional_gradient: Vec<f64>,
-    ) -> Self {
-        Self {
-            base: Jet2::from_parts(value, &gradient, &[]),
-            eps: Jet2::from_parts(directional_value, &directional_gradient, &[]),
+    fn affine_combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self {
+        Jet3 {
+            base: self.base.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.base))),
+            eps: self.eps.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps))),
         }
-    }
-
-    fn owned_base_terms(&self) -> FlexFamilyCoefficientTerms {
-        owned_jet2_terms(&self.base)
-    }
-
-    fn owned_directional_terms(&self) -> Option<FlexFamilyCoefficientTerms> {
-        Some(owned_jet2_terms(&self.eps))
     }
 }
 
@@ -1371,7 +1272,7 @@ impl JetField for ArenaJet3<'_> {
     }
 }
 
-impl FlexJet for ArenaJet3<'_> {
+impl<'arena> FlexJet for ArenaJet3<'arena> {
     const ORDER: usize = 3;
 
     #[inline]
@@ -1391,6 +1292,30 @@ impl FlexJet for ArenaJet3<'_> {
             inner: DynamicOneSeed {
                 base: scale_order2(&self.inner.base, 0),
                 eps: scale_order2(&self.inner.eps, 1),
+            },
+        }
+    }
+
+    fn combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self
+    where
+        Self: 'a,
+    {
+        // The carrier knows which of its jets are affine, so this serves both combinations.
+        let (weights, jets): (Vec<f64>, Vec<DynamicOneSeed<'arena>>) =
+            terms.map(|(weight, x)| (weight, x.inner)).unzip();
+        let sum = |parts: Vec<DynamicOrder2<'arena>>| {
+            DynamicOrder2::linear_combination(
+                &parts,
+                &weights,
+                self.inner.base.g.len(),
+                self.arena,
+            )
+        };
+        Self {
+            arena: self.arena,
+            inner: DynamicOneSeed {
+                base: sum(jets.iter().map(|x| x.base).collect()),
+                eps: sum(jets.iter().map(|x| x.eps).collect()),
             },
         }
     }
@@ -1676,6 +1601,17 @@ impl FlexJet for Jet4 {
             eps_del: self.eps_del.scale_homogeneous_from(2, factors),
         }
     }
+
+    fn affine_combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self {
+        Jet4 {
+            base: self.base.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.base))),
+            eps: self.eps.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps))),
+            del: self.del.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.del))),
+            eps_del: self
+                .eps_del
+                .affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps_del))),
+        }
+    }
 }
 
 /// Numeric cell-moment degree an order-four timepoint jet reads: the base moments
@@ -1692,8 +1628,6 @@ const _: () = {
     assert!(4 + 6 * <FixedJet3<8> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
     assert!(4 + 6 * <ArenaJet3<'static> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
     assert!(4 + 6 * <Jet4 as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
-    assert!(4 + 6 * <Dual2<Jet2> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
-    assert!(4 + 6 * <Dual2<Jet3> as FlexJet>::ORDER <= FLEX_ORDER_FOUR_MOMENT_DEGREE);
 };
 
 // ── Jet5: three-seed, contracted fifth (gam#2893) ───────────────────────────
@@ -1914,6 +1848,27 @@ impl FlexJet for Jet5 {
             eps_gam,
             del_gam,
             eps_del_gam,
+        }
+    }
+
+    fn affine_combination<'a>(&self, terms: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self {
+        Jet5 {
+            base: self.base.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.base))),
+            eps: self.eps.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps))),
+            del: self.del.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.del))),
+            gam: self.gam.affine_combination(terms.clone().map(|(weight, x)| (weight, &x.gam))),
+            eps_del: self
+                .eps_del
+                .affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps_del))),
+            eps_gam: self
+                .eps_gam
+                .affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps_gam))),
+            del_gam: self
+                .del_gam
+                .affine_combination(terms.clone().map(|(weight, x)| (weight, &x.del_gam))),
+            eps_del_gam: self
+                .eps_del_gam
+                .affine_combination(terms.clone().map(|(weight, x)| (weight, &x.eps_del_gam))),
         }
     }
 }
@@ -2422,10 +2377,6 @@ impl SurvivalMarginalSlopeFamily {
 // the `compute_survival_timepoint_exact_jet` Jet2 wrapper below. Independent
 // scalar-FD and nested-dual gates live in `moment_engine_tests`.
 
-// #932: the `recip`/`exp`/`add_const` jet helpers (formerly `FlexJet` default
-// methods) live here as free generic fns — only the relocated moment-engine /
-// Phase-C builders below consume them, so keeping them inside the test module
-// avoids the orphaned-`dead_code` gate while preserving the exact derivations.
 fn recip<J: FlexJet>(x: &J) -> J {
     let v = x.value();
     let inv = 1.0 / v;
@@ -2447,51 +2398,21 @@ fn add_const<J: FlexJet>(x: &J, c: f64) -> J {
     x.compose_unary_order5([x.value() + c, 1.0, 0.0, 0.0, 0.0, 0.0])
 }
 
-/// The calibration residual term `C·M` as a **distinguished-derivative
-/// projector**, NOT an ordinary product. (`C = self` the coefficient jet,
-/// `M = m` the moment jet.)
+/// The calibration residual term `C·M` as a distinguished-derivative projector (gam#932):
+/// `C = self` is the coefficient jet and `M = m` the moment jet.
 ///
-/// ## Why a projector and not `mul`
-///
-/// The calibration residual is `R = ∫ η e^{−q} dz = Σ_k C_k M_k`, and its
-/// derivatives must equal the calibration constraint tensors `∂_θ R = ∫ η_θ
-/// e^{−q}` whose FIRST (lead) index is forced onto the coefficient η. The
-/// moment carries the `e^{−q}` motion (`M_a = −∫ z^k η η_a e^{−q}`), so when
-/// both `C` and `M` move with the same θ, an ordinary jet product
-/// `tangent(C)·M` double-counts the shared η-motion: at order n it gives
-/// every `(j,m)` split the binomial weight, which is too large by `(j+m)/j`.
-///
-/// ## The exact law (distinguished-derivative averaging)
-///
-/// Average over which of the `r = |I|` derivative slots is the distinguished
-/// (lead) one; a term `C_A M_B` (A on the coefficient, B on the moment)
-/// survives iff the lead slot lies in A, which happens with probability
-/// `|A|/|I|`:
+/// It is not the ordinary product. The residual is `R = ∫ η e^{−q} dz = Σ_k C_k M_k`, and the
+/// calibration tensors `∂_θ R = ∫ η_θ e^{−q}` force the first index onto the coefficient.
+/// `M` carries the motion of `e^{−q}`, so where `C` and `M` move with the same θ a product
+/// counts the shared motion of `η` twice. A term `C_A M_B` survives only where the
+/// distinguished slot lies in `A`:
 ///
 /// ```text
-///   P_I(C,M) = Σ_{A⊔B=I, A≠∅}  (|A| / |I|)  C_A M_B ,   weight j/(j+m), j=|A|.
+///   P_I(C,M) = Σ_{A⊔B=I, A≠∅}  (|A| / |I|)  C_A M_B .
 /// ```
 ///
-/// Orders 1–4 (the `Jet2`/`Jet3`/`Jet4` impls below realise exactly these):
-///
-/// ```text
-///   P_i    = C_i M
-///   P_ij   = C_ij M + ½(C_i M_j + C_j M_i)
-///   P_ijk  = C_ijk M + ⅔ Σ C_ij M_k + ⅓ Σ C_i M_jk
-///   P_ijkl = C_ijkl M + ¾ Σ C_ijk M_l + ½ Σ C_ij M_kl + ¼ Σ C_i M_jkl
-/// ```
-///
-/// Along a scalar path the law collapses to the closed form
-/// `P_n = Σ_j C(n,j)·(j/n)·C^(j)M^(n−j) = Σ_j C(n−1,j−1) C^(j)M^(n−j)
-///      = d^(n−1)/dt^(n−1) (C′M)` — i.e. `½/⅔,⅓/¾,½,¼` are not empirical
-/// fudge factors but `binom(n−1,j−1)/binom(n,j)`. The implementation below
-/// generates them for every channel as `E⁻¹((E C)M)`; no order-specific table
-/// remains. It is verified channel-for-channel against the true `R_ij…`
-/// integrals (gam#932).
-///
-/// `moment_term` was formerly a `FlexJet` trait method, but the production
-/// single-source NLL assembles its residual directly. The private extension
-/// trait expresses the projector once for every production and oracle algebra.
+/// Along a scalar path this is `d^(n−1)/dt^(n−1) (C′M)`. The implementation generates it for
+/// every channel as `E⁻¹((E C)M)` with the Euler operator `E`.
 trait MomentTerm: FlexJet {
     fn moment_term(&self, moment: &Self) -> Self {
         // Let E be the Euler operator that multiplies every homogeneous
@@ -2514,43 +2435,19 @@ trait MomentTerm: FlexJet {
 
 impl<J: FlexJet> MomentTerm for J {}
 
-/// #932 item-2 Phase B-base: the normalization base moments `M_0..M_4` as jets,
-/// carrying their exact θ-derivatives (incl. the moving-edge flux), built from
-/// the cell's already-computed NUMERIC moment vector (`numeric_moments`) plus the
-/// cell-coefficient jets `c` and the moving edge jets `(z_left, z_right)`.
+/// The normalization base moments `M_n = ∫_{z_L(θ)}^{z_R(θ)} zⁿ e^{−½(z² + η²)} dz`, `n = 0..4`,
+/// `η = c0 + c1z + c2z² + c3z³`, as jets with all of `(c, z_L, z_R)` moving. The value channel
+/// is `numeric_moments[n]` itself; an edge that is infinite or does not move is `None`.
 ///
-/// `M_n = ∫_{z_L(θ)}^{z_R(θ)} zⁿ e^{−q(z,θ)} dz`, `q = ½(z² + η(z)²)`, `η = c0+c1z
-/// +c2z²+c3z³` with `(c, z_L, z_R)` all θ-dependent.
-///
-/// This single-sources the hand `survival_flex_base_d_u`/`_d_uv`/`f_au`/`f_aa`
-/// base normalization derivatives over a generic `FlexJet` order — exact to ALL
-/// jet orders (Jet2/Jet3/Jet4), not just first. The value channel is
-/// bit-identical to `numeric_moments[n]`; the derivative channels of orders one
-/// through five are pinned against an independent exact θ-Taylor quadrature of
-/// the moving-limit integral
-/// (`base_moment_jets_match_exact_theta_derivatives_through_order_five_932`).
-///
-/// EXACTNESS to all orders (the self-consistent closure): write
-/// `M_n(θ) = ∫ zⁿ e^{−q(z,θ)} dz = ∫ zⁿ e^{−q(z,θ₀)}·e^{−Δq(z)} dz`,
-/// `Δq(z) = q(z,θ) − q(z,θ₀) = ½(η(z,θ)² − η(z,θ₀)²)` (the `z²` term cancels).
-/// The factor `e^{−Δq}` has VALUE channel 1 (Δq=0 at θ₀) and its derivative
-/// channels carry the full `(−∂q)` / `(−∂²q + (∂q)²)` / … expansion. Expanding
-/// `e^{−Δq}` as a jet-coefficient polynomial in `z` (`S(z)=Σ_m S_m zᵐ`, `S_m`
-/// jets) and dotting against the NUMERIC moments gives the interior
-/// `Σ_m S_m·M_{n+m}^{numeric}` — exact to every order because the `e^{−Δq}`
-/// expansion already contains the `(∂q)²` cross-term and higher. The truncation
-/// `e^{−Δq} ≈ Σ_{k≤J::ORDER} (−Δq)^k/k!` is exact in each instantiated
-/// nilpotent algebra (`Δq` has value 0, so the next power only feeds derivative
-/// orders that `J` does not represent). The boundary is the Leibniz flux
-/// `+ f(z_R)·z_R' − f(z_L)·z_L'`,
-/// integrand VALUE at the moving endpoint times the edge θ-velocity jet (exact to
-/// all orders via the edge-jet algebra).
+/// With `t(z)` the motion of `η`, `e^{−½(η₀+t)²} = e^{−½η₀²} Σ_m (−1)^m He_m(η₀) t^m/m!`. The motion
+/// has value zero, so the series is exact once it reaches the order the jet carries. The Hermite
+/// factors are plain numbers and go into the numeric moments, so the only jet products are those
+/// that form the coefficients of `t(z)^m`. Order `p` reads the numeric moments through
+/// `M_{n+6p}`. The moving edges add [`edge_sliver_jets`].
 fn base_moment_jets<J: FlexJet>(
     c: &[J; 4],
-    z_left: &J,
-    left_finite: bool,
-    z_right: &J,
-    right_finite: bool,
+    z_left: Option<&J>,
+    z_right: Option<&J>,
     numeric_moments: &[f64],
 ) -> [J; 5] {
     assert!(
@@ -2566,246 +2463,120 @@ fn base_moment_jets<J: FlexJet>(
         numeric_moments.len()
     );
 
-    // η₀ = value-only coefficient jets; jet-polynomial convolution helper.
-    let c0_const: [J; 4] = std::array::from_fn(|k| const_jet_like(&c[k], c[k].value()));
-    let conv = |lhs: &[J], rhs: &[J]| -> Vec<J> {
-        let mut out: Vec<J> = (0..lhs.len() + rhs.len() - 1)
-            .map(|_| const_jet_like(&c[0], 0.0))
+    // powers[m−1][j] is the coefficient of z^j in t(z)^m.
+    let motion: [J; 4] = std::array::from_fn(|k| tangent_jet(&c[k]));
+    let mut powers = vec![motion.to_vec()];
+    for m in 1..J::ORDER {
+        let last = &powers[m - 1];
+        let next = (0..last.len() + 3)
+            .map(|j| {
+                let zero = const_jet_like(&c[0], 0.0);
+                (j.saturating_sub(last.len() - 1)..=j.min(3))
+                    .fold(zero, |sum, k| sum.add(&last[j - k].mul(&motion[k])))
+            })
             .collect();
-        for (i, li) in lhs.iter().enumerate() {
-            for (j, rj) in rhs.iter().enumerate() {
-                out[i + j] = out[i + j].add(&li.mul(rj));
+        powers.push(next);
+    }
+
+    // hermite[m] holds the coefficients in z of (−1)^m He_m(η₀(z))/m!, from
+    // He_m = η₀·He_{m−1} − (m−1)·He_{m−2}.
+    let mut hermite = vec![vec![1.0]];
+    for m in 1..=J::ORDER {
+        let mut next = vec![0.0; 3 * m + 1];
+        for (i, value) in hermite[m - 1].iter().enumerate() {
+            for (k, coefficient) in c.iter().enumerate() {
+                next[i + k] -= coefficient.value() * value / m as f64;
             }
         }
-        out
-    };
-    // −Δq(z) = −½(η² − η₀²), a jet-coefficient polynomial in z (value channel 0).
-    let eta_sq = conv(c, c);
-    let eta0_sq = conv(&c0_const, &c0_const);
-    let neg_dq: Vec<J> = eta_sq
-        .iter()
-        .zip(eta0_sq.iter())
-        .map(|(a, b)| a.sub(b).scale(-0.5))
-        .collect();
-    // S(z) = e^{−Δq} = Σ_{k=0}^{J::ORDER} (−Δq)^k / k!
-    // (jet-coefficient polynomial),
-    // splitting e^{−q(θ)} = e^{−q0}·e^{−Δq}, Δq = q(θ)−q0. Truncating at
-    // p=J::ORDER is EXACT: value(−Δq)=0 ⇒ −Δq ∈ m (nilpotent) ⇒
-    // (−Δq)^{p+1} = 0. Using the instantiated order is not an approximation:
-    // evaluating the order-four polynomial in Jet1/2/3 previously spent most
-    // of its time constructing channels that are identically zero.
-    //
-    // MOMENT-DEGREE BUDGET. η is cubic ⇒ deg_z(Δq) ≤ 6, so deg_z(S) ≤ 6p, and
-    // the interior dot `Σ_m S_m·M_{n+m}` below reaches `M_{n+6p}`. An order-`p`
-    // jet for `M_n` therefore needs numeric base moments through `n + 6p`: for
-    // p=4 that is `n+24` (n≤4 base moments → M_28; n≤3 calibration → M_27). The
-    // cached partition builds to 32 (margin), which is why 27/32 are not magic.
-    // An order-five jet reaches `M_{n+30}` (M_34 for the base moments); the
-    // `required_moments` guard above refuses any partition built short of that.
-    let mut s_poly: Vec<J> = vec![const_jet_like(&c[0], 1.0)];
-    let mut power: Vec<J> = s_poly.clone();
-    let factorials = [1.0_f64, 1.0, 2.0, 6.0, 24.0, 120.0];
-    for fact in factorials.iter().take(J::ORDER + 1).skip(1) {
-        power = conv(&power, &neg_dq);
-        for (m, coeff) in power.iter().enumerate() {
-            let term = coeff.scale(1.0 / fact);
-            if m < s_poly.len() {
-                s_poly[m] = s_poly[m].add(&term);
-            } else {
-                s_poly.push(term);
+        if m >= 2 {
+            for (i, value) in hermite[m - 2].iter().enumerate() {
+                next[i] -= value / m as f64;
+            }
+        }
+        hermite.push(next);
+    }
+
+    let mut moments: [J; 5] = std::array::from_fn(|n| {
+        let interior = powers.iter().zip(&hermite[1..]).flat_map(|(power, hermite)| {
+            power.iter().enumerate().map(move |(j, coefficient)| {
+                let shifted = hermite.iter().zip(&numeric_moments[n + j..]);
+                (shifted.map(|(h, moment)| h * moment).sum::<f64>(), coefficient)
+            })
+        });
+        c[0].combination(interior).with_value(numeric_moments[n])
+    });
+    for (edge, sign) in [(z_right, 1.0), (z_left, -1.0)] {
+        if let Some(edge) = edge {
+            for (moment, sliver) in moments.iter_mut().zip(edge_sliver_jets(c, edge)) {
+                *moment = moment.add(&sliver.scale(sign));
             }
         }
     }
-    // The interior `Σ_m S_m·M_{n+m}^{numeric}` integrates `g(z,θ)=zⁿe^{−q(z,θ)}`
-    // over the FIXED value-channel limits `[z_L0, z_R0]` (the numeric moments are
-    // those fixed-limit integrals). The MOVING-limit correction is the thin
-    // sliver `∫_{z_R0}^{z_R(θ)} g dz − ∫_{z_L0}^{z_L(θ)} g dz` (`edge_sliver_jet`),
-    // exact to all jet orders.
-    //
-    // SHARED-EDGE JUMP COLLAPSE: when the caller sums these per-cell moments over
-    // a partition, an INTERIOR edge shared by cells `i`,`i+1` enters as `+sliver`
-    // (cell i's right) and `−sliver` (cell i+1's left) at the SAME moving `z` with
-    // the SAME `g` — so the two flux contributions telescope to zero automatically.
-    // Only GENUINE boundaries (the timepoint Crossing edge with no cancel partner,
-    // §D) survive. No hand jump/flux formula is needed; the cancellation is exact
-    // in the jet algebra because both slivers are the identical jet with opposite
-    // sign.
+    moments
+}
+
+/// The moving-edge slivers `∫_{z_E0}^{z_E(θ)} zⁿ e^{−q(z,θ)} dz`, `n = 0..4`, `q = ½(z² + η²)`, as
+/// jets with value zero.
+///
+/// With `z = z_E0 + s` the density is a power series in `s`, `e^{−q} = Σ_j w_j s^j`, and
+/// `(z_E0 + s)ⁿ` a polynomial, so each sliver is a numeric combination of the products
+/// `w_j·δ^k`, `k > j`, of the edge's motion `δ = z_E − z_E0`. They end at the order the jet
+/// carries, because the next power of `δ` vanishes, and all five slivers share them. `w_j` reads
+/// the moving coefficients, so the products hold every coefficient-by-edge cross term, and
+/// nothing divides by the edge, so the slivers are regular at `z_E0 = 0`.
+fn edge_sliver_jets<J: FlexJet>(c: &[J; 4], z_e: &J) -> [J; 5] {
+    const BINOMIAL: [[f64; 5]; 5] = [
+        [1.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 2.0, 1.0, 0.0, 0.0],
+        [1.0, 3.0, 3.0, 1.0, 0.0],
+        [1.0, 4.0, 6.0, 4.0, 1.0],
+    ];
+    let z0 = z_e.value();
+    // C(n,i)·z_E0^{n−i}, the coefficient of s^i in (z_E0 + s)ⁿ.
+    let shift = |n: usize, i: usize| BINOMIAL[n][i] * z0.powi((n - i) as i32);
+    let eta: [J; 4] =
+        std::array::from_fn(|i| z_e.combination((i..4).map(|k| (shift(k, i), &c[k]))));
+    // The coefficients of −q in s.
+    let square = [z0 * z0, 2.0 * z0, 1.0, 0.0, 0.0];
+    let exponent: Vec<J> = (0..J::ORDER)
+        .map(|j| {
+            (j.saturating_sub(3)..=j / 2).fold(const_jet_like(z_e, -0.5 * square[j]), |sum, i| {
+                let share = if 2 * i == j { -0.5 } else { -1.0 };
+                sum.add(&eta[i].mul(&eta[j - i]).scale(share))
+            })
+        })
+        .collect();
+    // j·w_j = Σ_{i=1..j} i·exponent_i·w_{j−i}, the series of w' = −q'·w.
+    let mut density = vec![exp_jet(&exponent[0])];
+    for j in 1..J::ORDER {
+        let next = (1..=j).fold(const_jet_like(z_e, 0.0), |sum, i| {
+            sum.add(&exponent[i].mul(&density[j - i]).scale(i as f64 / j as f64))
+        });
+        density.push(next);
+    }
+    let mut delta = vec![tangent_jet(z_e)];
+    for k in 1..J::ORDER {
+        delta.push(delta[k - 1].mul(&delta[0]));
+    }
+    let products: Vec<(usize, usize, J)> = (0..J::ORDER)
+        .flat_map(|j| (j + 1..=J::ORDER).map(move |k| (j, k)))
+        .map(|(j, k)| (k - j - 1, k, density[j].mul(&delta[k - 1])))
+        .collect();
     std::array::from_fn(|n| {
-        let mut acc = const_jet_like(&c[0], 0.0);
-        for (m, s_m) in s_poly.iter().enumerate() {
-            let m_npm = numeric_moments[n + m];
-            if m_npm != 0.0 {
-                acc = acc.add(&s_m.scale(m_npm));
-            }
-        }
-        if let Some(sr) = edge_sliver_jet(n, c, z_right, right_finite) {
-            acc = acc.add(&sr);
-        }
-        if let Some(sl) = edge_sliver_jet(n, c, z_left, left_finite) {
-            acc = acc.sub(&sl);
-        }
-        acc
+        z_e.combination(
+            products
+                .iter()
+                .filter(|(i, _, _)| *i <= n)
+                .map(|(i, k, product)| (shift(n, *i) / *k as f64, product)),
+        )
     })
 }
 
-/// The moving-edge sliver `∫_{z_E0}^{z_E(θ)} zⁿ e^{−q(z,θ)} dz` as a jet (value
-/// 0, derivative channels = the §D moving-boundary flux to all orders). With
-/// `δ = z_E − z_E0` (jet, value 0) and `g(z) = zⁿ e^{−q}`,
-/// `∫_{z_E0}^{z_E} g dz = g·δ + ½ g_z δ² + ⅙ g_zz δ³ + (1/24) g_zzz δ⁴ + (1/120) g_zzzz δ⁵` (Taylor
-/// in δ; the instantiated [`FlexJet::ORDER`] selects the exact prefix because
-/// the next δ power vanishes in that nilpotent quotient). `g`, `g_z`, … are
-/// evaluated at the FIXED edge `z_E0` but with the θ-dependent coefficient jets
-/// `c`, so the sliver carries the full coefficient × edge cross-motion.
-/// `q = ½(z² + η²)`,
-/// `q_z = z + η η_z`, `η_z = c1 + 2c2 z + 3c3 z²`; the `g`-stack follows from
-/// `g_z = (n/z − q_z) g` by the product/chain rule.
+/// The timepoint quantities `(eta, chi, d)` over any [`FlexJet`] order.
 ///
-/// The four `gδ`/`½g_z δ²`/`⅙g_zz δ³`/`(1/24)g_zzz δ⁴` terms are JET products, so
-/// the θ-jet of the sliver automatically contains every coefficient×edge cross
-/// channel of the full Faà di Bruno expansion. Concretely, writing `d_k = δ^(k)`
-/// and `G_r^[s] = ∂_t^s ∂_z^r g`, the 4th θ-derivative is
-/// `S'''' = G_0 d_4 + 4G_0^[1] d_3 + 6G_0^[2] d_2 + 4G_0^[3] d_1 + 4G_1 d_1 d_3
-///        + 3G_1 d_2² + 12G_1^[1] d_1 d_2 + 6G_1^[2] d_1² + 6G_2 d_1² d_2
-///        + 4G_2^[1] d_1³ + G_3 d_1⁴`. So a 4th-ORDER-only crossing-edge mismatch
-/// is NOT uniquely the `g_zzz δ⁴` term — it can equally be a wrong `z_4` (edge
-/// 4th deriv) or a coefficient-edge CROSS channel (`G_1^[2] d_1²`, `G_2^[1] d_1³`,
-/// `G_1 d_2²`). Differentiate the polynomial without dividing by the edge:
-/// `g_z = e^{−q}(n z^{n−1} − q_z z^n)`, `g_zz = e^{−q}(n(n−1)z^{n−2} − 2n q_z z^{n−1}
-/// + (q_z²−q_zz)z^n)`, … remain regular at and near `z_E0=0`.
-fn edge_sliver_jet<J: FlexJet>(n: usize, c: &[J; 4], z_e: &J, finite: bool) -> Option<J> {
-    if !finite {
-        return None;
-    }
-    let z0 = z_e.value();
-    let zc = const_jet_like(z_e, z0); // fixed edge, value-only
-    // η at the fixed edge as a jet in c. Higher z-derivatives are constructed
-    // lazily below only when the instantiated nilpotent order can consume them.
-    let eta = c[3]
-        .mul(&zc)
-        .add(&c[2])
-        .mul(&zc)
-        .add(&c[1])
-        .mul(&zc)
-        .add(&c[0]);
-    // g = zⁿ e^{−q}.
-    // Differentiate the polynomial itself. Dividing by z and then multiplying
-    // by z^n loses the nonzero derivatives at z=0 and overflows near zero.
-    let polynomial_derivative = |order: usize| -> f64 {
-        if n < order {
-            0.0
-        } else {
-            let falling = (0..order).fold(1.0, |product, k| product * (n - k) as f64);
-            falling * z0.powi((n - order) as i32)
-        }
-    };
-    let p0 = polynomial_derivative(0);
-    let q = zc.mul(&zc).add(&eta.mul(&eta)).scale(0.5);
-    let w = exp_jet(&q.scale(-1.0));
-    let g = w.scale(p0);
-    let delta = tangent_jet(z_e);
-    let mut sliver = g.mul(&delta);
-    if J::ORDER == 1 {
-        return Some(sliver);
-    }
-
-    // η_z and q_z are needed starting at the δ² term.
-    let eta_z = c[2]
-        .scale(2.0)
-        .add(&c[3].scale(3.0).mul(&zc))
-        .mul(&zc)
-        .add(&c[1]); // c1 + 2c2 z + 3c3 z²
-    let q_z = zc.add(&eta.mul(&eta_z));
-    let p1 = polynomial_derivative(1);
-    let g_z = add_const(&q_z.scale(-p0), p1).mul(&w);
-    let d2 = delta.mul(&delta);
-    sliver = sliver.add(&g_z.mul(&d2).scale(0.5));
-    if J::ORDER == 2 {
-        return Some(sliver);
-    }
-
-    // η_zz and q_zz first contribute through the δ³ term.
-    let eta_zz = c[2].scale(2.0).add(&c[3].scale(6.0).mul(&zc)); // 2c2 + 6c3 z
-    let q_zz = add_const(&eta_z.mul(&eta_z).add(&eta.mul(&eta_zz)), 1.0);
-    let p2 = polynomial_derivative(2);
-    let weight_second = q_z.mul(&q_z).sub(&q_zz);
-    let g_zz = add_const(&weight_second.scale(p0).sub(&q_z.scale(2.0 * p1)), p2).mul(&w);
-    let d3 = d2.mul(&delta);
-    sliver = sliver.add(&g_zz.mul(&d3).scale(1.0 / 6.0));
-    if J::ORDER == 3 {
-        return Some(sliver);
-    }
-
-    // g_zzz·δ⁴ first contributes at the fourth order.
-    assert!(
-        J::ORDER <= 5,
-        "edge sliver supports derivative orders 1 through 5"
-    );
-    let eta_zzz = c[3].scale(6.0); // 6c3
-    let q_zzz = eta_z.scale(3.0).mul(&eta_zz).add(&eta.mul(&eta_zzz));
-    let p3 = polynomial_derivative(3);
-    let weight_third = q_z.mul(&q_zz.scale(3.0).sub(&q_z.mul(&q_z))).sub(&q_zzz);
-    let g_zzz = add_const(
-        &weight_third
-            .scale(p0)
-            .add(&weight_second.scale(3.0 * p1))
-            .sub(&q_z.scale(3.0 * p2)),
-        p3,
-    )
-    .mul(&w);
-    let d4 = d3.mul(&delta);
-    sliver = sliver.add(&g_zzz.mul(&d4).scale(1.0 / 24.0));
-    if J::ORDER == 4 {
-        return Some(sliver);
-    }
-
-    // The fifth-order quotient observes g_zzzz·δ⁵. η is cubic in z, so η_zzzz = 0 and
-    // q_zzzz = 3η_zz² + 4η_z·η_zzz; the weight is the fourth Bell polynomial of −q,
-    // q_z⁴ − 6q_z²q_zz + 3q_zz² + 4q_z·q_zzz − q_zzzz (gam#2893).
-    let q_zzzz = eta_zz
-        .mul(&eta_zz)
-        .scale(3.0)
-        .add(&eta_z.mul(&eta_zzz).scale(4.0));
-    let p4 = polynomial_derivative(4);
-    let q_z_sq = q_z.mul(&q_z);
-    let weight_fourth = q_z_sq
-        .mul(&q_z_sq)
-        .sub(&q_z_sq.mul(&q_zz).scale(6.0))
-        .add(&q_zz.mul(&q_zz).scale(3.0))
-        .add(&q_z.mul(&q_zzz).scale(4.0))
-        .sub(&q_zzzz);
-    let g_zzzz = add_const(
-        &weight_fourth
-            .scale(p0)
-            .add(&weight_third.scale(4.0 * p1))
-            .add(&weight_second.scale(6.0 * p2))
-            .sub(&q_z.scale(4.0 * p3)),
-        p4,
-    )
-    .mul(&w);
-    let d5 = d4.mul(&delta);
-    Some(sliver.add(&g_zzzz.mul(&d5).scale(1.0 / 120.0)))
-}
-
-/// #932 item-2 STEP 3c: the GENERIC-order timepoint `(eta, chi, d)` builder over
-/// ANY `FlexJet` order (`Jet2`/`Jet3`/`Jet4`). It consumes only jet algebra, so
-/// instantiating it at `Jet3` (one directional seed) yields the directional
-/// extension `D_dir(eta,chi,d)` in the `eps` channel, and at `Jet4` (two seeds)
-/// the mixed second-directional `D_d1 D_d2` in the `eps_del` channel.
-///
-/// The caller pre-seeds `b_jet` (the slope `g` primary), `du[u]` (the unit
-/// per-primary jets), `template` (a zero jet shaped at the right order/`p`), and
-/// `q_jet` (the complete time-quantile jet, including both coefficient and
-/// family-owned directions), plus `scale_ratio_jet` (the current probit scale
-/// divided by the f64 scale already baked into the cached coefficient packs),
-/// and
-/// supplies the OBSERVED-channel jets `rho_jet`/`tau_jet` (the `h`/`w`/`infl`
-/// linear channels added to `eta`/`chi`; pass zero jets for a pure `g` model,
-/// where the full `(a,b)` observed-coeff pack already carries every `g` order).
-/// The full `(a,b)` Taylor runs against the REAL `b_jet` here (no `db=0`), so the
-/// `g`-axis is single-sourced through the pack at every order.
-///
-/// Returns the three output jets `(eta, chi, d)`; the caller extracts the value /
-/// gradient / Hessian / directional channels it needs.
+/// The caller seeds `b_jet` (the slope primary), `du[u]` (the per-primary jets), `template` (a
+/// zero jet of the right shape) and `q_jet` (the time-quantile jet).
 fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     template: &J,
     b_jet: &J,
@@ -2815,7 +2586,6 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     primary_g: usize,
     infl: Option<usize>,
     q_jet: &J,
-    scale_ratio_jet: &J,
     z_obs: f64,
     o_infl: f64,
     obs_coeff: [f64; 4],
@@ -2838,7 +2608,7 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     // hardcoded 2 left the Jet3/Jet4 mixed intercept derivatives one iteration
     // short — `eta_uv` converged but `eta_uv_dir` did not; gam#932.)
     let residual = |a: &J| {
-        calibration_residual_jet(a, b_jet, primary_g, du, q_jet, scale_ratio_jet, calibration)
+        calibration_residual_jet(a, b_jet, primary_g, du, q_jet, calibration)
     };
     let a_jet = lift_intercept_flex(template, a0, 1.0 / d_check, J::ORDER, residual);
 
@@ -2851,13 +2621,9 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     // carries the h/w cross-derivatives to ALL orders automatically — replacing
     // the (a,b)-only `observed_coeff_component_jet` + frozen-scalar channels.
     // `eta = Σ_k c_k·z_obs^k + o_infl (+ the infl primary's unit partial)`.
-    let da = tangent_jet(&a_jet);
-    let eta_coeff_base = cell_coeff_jets(&a_jet, obs_coeff, obs_fixed, primary_g, &da, du);
-    let chi_coeff_base = cell_chi_poly_jets(&a_jet, obs_fixed, primary_g, &da, du);
-    let eta_coeff =
-        std::array::from_fn(|coefficient| eta_coeff_base[coefficient].mul(scale_ratio_jet));
-    let chi_coeff =
-        std::array::from_fn(|coefficient| chi_coeff_base[coefficient].mul(scale_ratio_jet));
+    let ab = ab_monomials(&tangent_jet(&a_jet), &du[primary_g]);
+    let eta_coeff = cell_coeff_jets(obs_coeff, obs_fixed, primary_g, &ab, du);
+    let chi_coeff = cell_chi_poly_jets(obs_fixed, primary_g, &ab, du);
     let mut eta = add_const(&eval_coeff_jet_at(&eta_coeff, z_obs), o_infl);
     if let Some(infl_axis) = infl {
         // ∂η₁/∂o_infl = 1: the absorbed-influence offset shifts η₁ additively
@@ -2875,25 +2641,16 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     match calibration {
         CalibrationJetInputs::Cells(cells) => {
             for cell in cells {
-                let c_pos_base =
-                    cell_coeff_jets(&a_jet, cell.base_pos_coeffs, cell.fixed, primary_g, &da, du);
-                let chi_jets_base = cell_chi_poly_jets(&a_jet, cell.fixed, primary_g, &da, du);
-                let c_pos = std::array::from_fn(|coefficient| {
-                    c_pos_base[coefficient].mul(scale_ratio_jet)
-                });
-                let chi_jets = std::array::from_fn(|coefficient| {
-                    chi_jets_base[coefficient].mul(scale_ratio_jet)
-                });
+                let c_pos = cell_coeff_jets(cell.base_pos_coeffs, cell.fixed, primary_g, &ab, du);
+                let chi_jets = cell_chi_poly_jets(cell.fixed, primary_g, &ab, du);
                 let edge_l = cell_edge_jet(&a_jet, b_jet, cell.left_edge, cell.cell_left);
                 let edge_r = cell_edge_jet(&a_jet, b_jet, cell.right_edge, cell.cell_right);
                 d = d.add(&flex_timepoint_d_cell(
                     template,
                     &c_pos,
                     &chi_jets,
-                    &edge_l,
-                    cell.cell_left.is_finite(),
-                    &edge_r,
-                    cell.cell_right.is_finite(),
+                    edge_l.as_ref(),
+                    edge_r.as_ref(),
                     cell.numeric_moments,
                 ));
             }
@@ -2902,8 +2659,8 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
             for node in nodes.iter() {
                 let argument = law_node_argument_jet(&a_jet, b_jet, node);
                 let eta_node =
-                    law_node_eta_jet(&argument, b_jet, du, node, *scale, scale_ratio_jet);
-                let chi_node = law_node_chi_jet(&argument, du, node, *scale, scale_ratio_jet);
+                    law_node_eta_jet(&argument, b_jet, du, node, *scale);
+                let chi_node = law_node_chi_jet(&argument, du, node, *scale);
                 let density = eta_node.compose_unary_order5(normal_pdf_stack(eta_node.value()));
                 d = d.add(&chi_node.mul(&density).scale(node.weight));
             }
@@ -2917,77 +2674,28 @@ fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
 /// preserved. Used as the perturbation argument of the bivariate Taylor below.
 #[inline]
 fn tangent_jet<J: FlexJet>(x: &J) -> J {
-    add_const(x, -x.value())
+    x.with_value(0.0)
 }
 
 /// A constant jet (value `v`, all derivative channels zero), shaped like
 /// `template` (so it carries the right runtime primary count).
 #[inline]
 fn const_jet_like<J: FlexJet>(template: &J, v: f64) -> J {
-    add_const(&template.scale(0.0), v)
+    template.constant_like(v)
 }
 
-/// #932 item-2 Phase C STEP 2: the generic-order intercept Newton lift over a
-/// runtime `FlexJet` — the linchpin that produces the 3rd/4th intercept
-/// θ-derivatives the base Hessian lacks. Mirrors `lift_intercept_order2` /
-/// `filtered_implicit_solve_scalar` but over a runtime `Jet2`/`Jet3`/`Jet4`.
+/// The intercept `a(θ)` of the calibration constraint `F(a(θ), θ) = 0` as a jet, by the chord
+/// iteration `A ← A − R(A)·inv_fa` with the scalar inverse `inv_fa = 1/F_a(a0)`.
 ///
-/// The calibration constraint `F(a(θ), θ) = 0` is solved by the filtered Newton
-/// step `A ← A − R(A)·inv_fa` (`inv_fa = 1/D`, `D = |F_a|`), iterated `iters`
-/// times (the jet nilpotency order). `R(A)` is the calibration RESIDUAL JET built
-/// by the caller-supplied `residual` closure from the per-cell coefficient jets
-/// and moment jets:
+/// `residual` returns the calibration residual as a jet, `Σ_cells (1/2π)·Σ_k C_k(A)·M_k(A)` plus
+/// the marginal term, exact in every channel. `a0` is the scalar solve's root.
 ///
-///   R(A) = Σ_cells INV_TWO_PI · Σ_k tangent(c_posₖ(A)) · Mₖ(A)   (+ q self-term)
+/// An order-`p` jet needs exactly `p` iterations. Let `m` be the nilpotent ideal, `m^{p+1} = 0`,
+/// and `e_r` the error after `r` steps. Then `e_{r+1} = (1 − inv_fa·F_a)·e_r + O(e_r²)` with
+/// `1 − inv_fa·F_a ∈ m`, so `e_r ∈ m^{r+1}`: each step recovers one more Taylor degree, and
+/// further steps change nothing (gam#932).
 ///
-/// where `c_posₖ(A)` are the POSITIVE cell coefficients as jets in `A` (and the
-/// primaries) and `Mₖ(A)` the cell's normalization moment jets. This is the EXACT
-/// calibration θ-jet to all orders: `∂_θ R = INV_TWO_PI ∫ η_θ e^{−q} = −f_u`,
-/// `∂²_θ R = INV_TWO_PI ∫ (η_θθ − η η_θ²) e^{−q}` (the `−η η_θ²` falling out of
-/// `Mₖ`'s own `e^{−Δq}` motion `M_θ = −∫ η η_θ e^{−q}`), reproducing the hand
-/// `f_u`/`f_uv`/`f_aa` moment dots and their 3rd/4th extensions automatically. The
-/// value channel is the scalar calibration `f` (driven to ~0 by seeding
-/// `A.value = a0` from the scalar solve), so only the derivative channels solve.
-///
-/// ## What the iteration converges to: the implicit-function tower
-///
-/// The fixed point is the exact `a(θ)` of `F(a(θ),θ) = 0`. Differentiating
-/// `F` repeatedly (with `F_{pq} = ∂^{p+q}F/∂a^p∂t^q` along a path, `A=a_1`,
-/// `B=a_2`, `C=a_3`, `D=a_4`) gives the standard IFT recursion the jet recovers
-/// channel-for-channel — only `F_a·a_n` carries `a_n` linearly, all else is the
-/// already-known lower orders:
-/// ```text
-///   a_i   = −F_i / F_a
-///   a_ij  = −(F_ij + F_ai a_j + F_aj a_i + F_aa a_i a_j) / F_a
-///   A = −F_01/F_10;  B = −(F_02 + 2F_11 A + F_20 A²)/F_10
-///   C = −(F_03 + 3F_12 A + 3F_21 A² + F_30 A³ + 3(F_11+F_20 A)B)/F_10
-///   D = −(F_04 + 4F_13 A + 6F_22 A² + 4F_31 A³ + F_40 A⁴
-///         + 6F_12 B + 12F_21 A B + 6F_30 A² B + 3F_20 B²
-///         + 4(F_11+F_20 A)C) / F_10
-/// ```
-///
-/// ## Why an order-`p` jet needs exactly `p` iterations (NOT quadratic Newton)
-///
-/// `inv_fa` is the FROZEN scalar inverse `1/F_a(a0,0)` — its derivative
-/// channels are dropped — so this is a chord/modified-Newton step, not true
-/// Newton. Let `m` be the nilpotent ideal of the order-`p` jet algebra
-/// (`m^{p+1} = 0`), and `e_r = A_r − a*` the jet error against the exact root.
-/// Taylor-expanding `F(a*+e_r) = F_a·e_r + O(e_r²)`,
-///
-/// ```text
-///   e_{r+1} = (1 − inv_fa·F_a(a*,θ))·e_r + O(e_r²).
-/// ```
-///
-/// The constant part of `1 − inv_fa·F_a` vanishes (`inv_fa·F_a(a0,0) = 1`), so
-/// `1 − inv_fa·F_a ∈ m`; and `e_r² ∈ m^{2k} ⊆ m^{k+1}`. Hence
-/// `e_r ∈ m^k ⟹ e_{r+1} ∈ m^{k+1}`. The seed `A_0 = const(a0)` has no nilpotent
-/// channels (`e_0 ∈ m`), so by induction `e_r ∈ m^{r+1}` and `e_p = 0`:
-/// **each iteration recovers exactly one additional homogeneous Taylor degree.**
-/// So `Jet2 → 2`, `Jet3 → 3`, `Jet4 → 4` (and any extra passes are exact no-ops,
-/// since `R(a*) = 0` once converged). A hardcoded `2` left the Jet3/Jet4 mixed
-/// intercept derivatives one+ iterations short (gam#932). Callers pass `iters = 4`.
-///
-/// `template` carries the runtime primary count; `a0` the solved intercept value.
+/// `template` carries the runtime primary count.
 fn lift_intercept_flex<J: FlexJet>(
     template: &J,
     a0: f64,
@@ -3003,14 +2711,9 @@ fn lift_intercept_flex<J: FlexJet>(
     a
 }
 
-/// The per-row calibration residual jet `R(A)` for [`lift_intercept_flex`],
-/// summed over a timepoint's cells: `Σ_cells INV_TWO_PI·Σ_k tangent(c_posₖ(A))·
-/// Mₖ(A)` plus the q-marginal self-term carried by the complete generic `q_jet`
-/// and the complete generic probit `scale_ratio_jet` (the
-/// historical `f_u[q] += φ(q)` boundary term of the calibration). The cells are
-/// supplied as `(base_pos_coeffs, fixed, edges, finiteness, numeric_moments)` so
-/// the coefficient jets and moment jets are rebuilt at the current iterate `A`.
-/// On a declared finite law the cell integral is the node sum
+/// The calibration residual jet `R(A)` of one timepoint for [`lift_intercept_flex`]:
+/// `Σ_cells (1/2π)·Σ_k C_k(A)·M_k(A)` plus the marginal term of `q_jet`. Each cell is `(base_pos_coeffs, fixed, edges, finiteness,
+/// numeric_moments)`. On a declared finite law the integral is the node sum
 /// `Σ_k w_k tangent(Φ(η_k(A)))` (gam#2948).
 fn calibration_residual_jet<J: FlexJet + MomentTerm>(
     a_jet: &J,
@@ -3018,30 +2721,23 @@ fn calibration_residual_jet<J: FlexJet + MomentTerm>(
     g_axis: usize,
     du: &[J],
     q_jet: &J,
-    scale_ratio_jet: &J,
     calibration: &CalibrationJetInputs<'_>,
 ) -> J {
     let mut r = const_jet_like(a_jet, 0.0);
     match calibration {
         CalibrationJetInputs::Cells(cells) => {
-            let da = tangent_jet(a_jet);
+            let ab = ab_monomials(&tangent_jet(a_jet), &du[g_axis]);
             let inv_two_pi = std::f64::consts::TAU.recip();
             for cell in cells {
                 // Positive cell coefficients as jets in (A, primaries).
-                let c_pos_base =
-                    cell_coeff_jets(a_jet, cell.base_pos_coeffs, cell.fixed, g_axis, &da, du);
-                let c_pos = std::array::from_fn(|coefficient| {
-                    c_pos_base[coefficient].mul(scale_ratio_jet)
-                });
+                let c_pos = cell_coeff_jets(cell.base_pos_coeffs, cell.fixed, g_axis, &ab, du);
                 // Moving edge jets: Crossing edges move with A/b, Fixed edges are static.
                 let edge_l = cell_edge_jet(a_jet, b_jet, cell.left_edge, cell.cell_left);
                 let edge_r = cell_edge_jet(a_jet, b_jet, cell.right_edge, cell.cell_right);
                 let m = base_moment_jets(
                     &c_pos,
-                    &edge_l,
-                    cell.cell_left.is_finite(),
-                    &edge_r,
-                    cell.cell_right.is_finite(),
+                    edge_l.as_ref(),
+                    edge_r.as_ref(),
                     cell.numeric_moments,
                 );
                 // Σ_k moment_term(c_posₖ, Mₖ): the EXACT de-nested calibration residual
@@ -3065,7 +2761,7 @@ fn calibration_residual_jet<J: FlexJet + MomentTerm>(
             for node in nodes.iter() {
                 let argument = law_node_argument_jet(a_jet, b_jet, node);
                 let eta_node =
-                    law_node_eta_jet(&argument, b_jet, du, node, *scale, scale_ratio_jet);
+                    law_node_eta_jet(&argument, b_jet, du, node, *scale);
                 r = r.add(
                     &eta_node
                         .compose_unary_order5(normal_cdf_tangent_stack(eta_node.value()))
@@ -3140,7 +2836,6 @@ fn law_node_eta_jet<J: FlexJet>(
     du: &[J],
     node: &CachedLawNode,
     scale: f64,
-    scale_ratio_jet: &J,
 ) -> J {
     let mut eta = argument.clone();
     if node.score_value != 0.0 || !node.score_basis.is_empty() {
@@ -3157,7 +2852,7 @@ fn law_node_eta_jet<J: FlexJet>(
     for &(axis, [c0, c1, c2, c3]) in &node.link_basis {
         eta = eta.add(&du[axis].mul(&argument.compose_unary_order5([c0, c1, c2, c3, 0.0, 0.0])));
     }
-    eta.scale(scale).mul(scale_ratio_jet)
+    eta.scale(scale)
 }
 
 /// `χ_k = ∂η_k/∂a = s·(1 + w′(U))` at one node of a declared finite law, as a jet.
@@ -3166,7 +2861,6 @@ fn law_node_chi_jet<J: FlexJet>(
     du: &[J],
     node: &CachedLawNode,
     scale: f64,
-    scale_ratio_jet: &J,
 ) -> J {
     let [_, w1, w2, w3] = node.link_stack;
     let mut chi = add_const(
@@ -3176,7 +2870,7 @@ fn law_node_chi_jet<J: FlexJet>(
     for &(axis, [_, c1, c2, c3]) in &node.link_basis {
         chi = chi.add(&du[axis].mul(&argument.compose_unary_order5([c1, c2, c3, 0.0, 0.0, 0.0])));
     }
-    chi.scale(scale).mul(scale_ratio_jet)
+    chi.scale(scale)
 }
 
 /// `φ`'s derivative stack at `x`: `φ⁽ⁿ⁾(x) = (−1)ⁿ Heₙ(x) φ(x)` through `n = 5`.
@@ -3199,218 +2893,160 @@ fn normal_cdf_tangent_stack(x: f64) -> [f64; 6] {
     [0.0, d1, d2, d3, d4, d5]
 }
 
-/// The moving cell-edge `z` as a jet: a `Crossing { tau }` edge sits at
-/// `z = (τ − a)/b` and moves with the intercept jet `a_jet` and slope jet
-/// `b_jet`; a `Fixed(z)` edge is static (a constant jet, no θ-motion).
-///
-/// Evaluating `(τ−a)·(1/b)` in the jet algebra reproduces the entire §C
-/// crossing-edge velocity recursion for free — no hand flux formula. From the
-/// defining identity `b·z = τ − a`, differentiating `n` times along a path
-/// gives `Σ_{k=0}^n binom(n,k) b^(k) z^(n−k) = τ^(n) − a^(n)`, i.e.
-/// `z^(n) = (τ^(n) − a^(n) − Σ_{k=1}^n binom(n,k) b^(k) z^(n−k)) / b`
-/// (`z_1 = (τ_1−a_1−b_1 z)/b`, …, `z_4 = (τ_4−a_4−4b_1 z_3−6b_2 z_2−4b_3 z_1−b_4 z)/b`).
-/// That is exactly what `sub` + `mul(&recip(b))` compute channel-for-channel,
-/// so the moving-boundary edge velocities the hand `directional`/`bidirectional`
-/// assemble by explicit flux drop out of the seed.
+/// A cell edge that moves with the intercept and the slope, `z = (τ − a)/b`, as a jet; `None` for
+/// an infinite edge and for one that is fixed.
 fn cell_edge_jet<J: FlexJet>(
     a_jet: &J,
     b_jet: &J,
     edge: crate::cubic_cell_kernel::PartitionEdge,
     z_value: f64,
-) -> J {
+) -> Option<J> {
     match edge {
-        crate::cubic_cell_kernel::PartitionEdge::Crossing { tau } => {
-            // z = (τ − a)·(1/b).
-            const_jet_like(a_jet, tau).sub(a_jet).mul(&recip(b_jet))
+        crate::cubic_cell_kernel::PartitionEdge::Crossing { tau } if z_value.is_finite() => {
+            Some(const_jet_like(a_jet, tau).sub(a_jet).mul(&recip(b_jet)))
         }
-        crate::cubic_cell_kernel::PartitionEdge::Fixed(_) => const_jet_like(a_jet, z_value),
+        crate::cubic_cell_kernel::PartitionEdge::Crossing { .. }
+        | crate::cubic_cell_kernel::PartitionEdge::Fixed(_) => None,
     }
 }
 
-/// The per-cell de-nested coefficient `c_k` (k = 0..4) as a jet, built from the
-/// cell's `DenestedCellPrimaryFixedPartials` pack composed with the intercept
-/// perturbation `da = tangent(a_jet)` and the per-primary perturbations
-/// `du[u] = tangent(primary_u)`. This is the cell analogue of
-/// `observed_coeff_component_jet`, carrying ALL primaries (not just a,b): it is
-/// the multivariate Taylor of `c_k(a, {θ_u})` whose cross-partials are the pack
-/// fields. Matches the hand `eta_u_poly`/`eta_uv_poly`/`chi_*` assembly in
-/// `first_full`/`directional`/`bidirectional` term for term — the FlexJet algebra
-/// raises it to the contracted third/fourth automatically.
+/// The monomials `da, db, da², da·db, db², da³, da²·db, da·db², db³` of the intercept and slope
+/// motions, through the order the jet carries. Their total degrees are [`AB_DEGREES`].
+fn ab_monomials<J: FlexJet>(da: &J, db: &J) -> Vec<J> {
+    let mut all = vec![da.clone(), db.clone()];
+    if J::ORDER >= 2 {
+        let [aa, ab, bb] = [da.mul(da), da.mul(db), db.mul(db)];
+        if J::ORDER >= 3 {
+            let cubes = [aa.mul(da), aa.mul(db), bb.mul(da), bb.mul(db)];
+            all.extend([aa, ab, bb].into_iter().chain(cubes));
+        } else {
+            all.extend([aa, ab, bb]);
+        }
+    }
+    all
+}
+
+const AB_DEGREES: [usize; 9] = [1, 1, 2, 2, 2, 3, 3, 3, 3];
+
+/// One monomial's factor `constant + weight·Σ_{u≠g} linear[u][k]·du[u]` in [`ab_series`].
+type AbTerm<'a> = (f64, f64, &'a Vec<[f64; 4]>);
+
+/// The Taylor series of a cell coefficient in the intercept, the slope and the other primaries:
+/// `Σ_m ab_m·(constant_m + weight_m·Σ_{u≠g} linear_m[u][k]·du[u])`, `terms[0]` with `ab_0 = 1` and
+/// the others with [`ab_monomials`] in order.
 ///
-/// Taylor structure (per k, `g_axis` = the slope `b` primary):
-///   c = c0
-///     + dc_da·da + ½dc_daa·da² + ⅙dc_daaa·da³                       (pure a)
-///     + Σ_u coeff_u[u]·du                                           (pure u, lin)
-///     + Σ_u coeff_au[u]·da·du + ½Σ_u coeff_aau[u]·da²·du            (a×u)
-///     + Σ_u coeff_bu[u]·db·du + Σ_u coeff_abu[u]·da·db·du           (b×u)
-///       + ½Σ_u coeff_bbu[u]·db²·du
-///     + ⅙Σ_u coeff_aaau[u]·da³·du + ½Σ_u coeff_aabu[u]·da²·db·du    (3rd in a/b ×u)
-///       + ½Σ_u coeff_abbu[u]·da·db²·du + ⅙Σ_u coeff_bbbu[u]·db³·du
-/// where `db = du[g_axis]` (the slope perturbation). The `coeff_u`-family terms
-/// are LINEAR in `du` (each cell coefficient is at most linear in any single
-/// non-a/non-b primary), so no `du²` term is needed beyond the b-channel ones.
+/// A cell coefficient is linear in every primary other than the slope. So the primaries enter
+/// through one affine form per monomial, and the number of jet products does not grow with the
+/// number of primaries. The forms have value zero; at the monomials of the highest degree the
+/// jet carries, only the constant is left.
+fn ab_series<J: FlexJet>(
+    ab: &[J],
+    du: &[J],
+    g_axis: usize,
+    k: usize,
+    terms: &[AbTerm<'_>],
+) -> J {
+    let moves = |linear: &[[f64; 4]]| {
+        linear.iter().enumerate().any(|(u, coefficient)| u != g_axis && coefficient[k] != 0.0)
+    };
+    let factor = |&(constant, weight, linear): &AbTerm<'_>| {
+        ab[0]
+            .affine_combination(
+                linear
+                    .iter()
+                    .zip(du)
+                    .enumerate()
+                    .filter(|(u, (coefficient, _))| *u != g_axis && coefficient[k] != 0.0)
+                    .map(|(_, (coefficient, primary))| (weight * coefficient[k], primary)),
+            )
+            .with_value(constant)
+    };
+    let mut sum = factor(&terms[0]);
+    let mut constants = Vec::with_capacity(ab.len());
+    for ((monomial, degree), term) in ab.iter().zip(AB_DEGREES).zip(&terms[1..]) {
+        if degree < J::ORDER && moves(term.2) {
+            sum = sum.add(&monomial.mul(&factor(term)));
+        } else {
+            constants.push((term.0, monomial));
+        }
+    }
+    sum.add(&ab[0].combination(constants.into_iter()))
+}
+
+/// The de-nested cell coefficients `c_k(a, θ)`, `k = 0..4`, as jets, from the partials in
+/// `DenestedCellPrimaryFixedPartials`: `coeff_u[u]` is `∂c/∂u` and `coeff_au`, `coeff_bbu` and so
+/// on its derivatives in the intercept `a` and the slope `b`. At the slope's own axis those
+/// fields hold `∂c/∂b`, `∂²c/∂a∂b`, `∂³c/∂b³`, so they go into the constants, each with the
+/// factorials of its own powers.
 fn cell_coeff_jets<J: FlexJet>(
-    template: &J,
     base_c: [f64; 4],
     fixed: &DenestedCellPrimaryFixedPartials,
     g_axis: usize,
-    da: &J,
+    ab: &[J],
     du: &[J],
 ) -> [J; 4] {
-    let p = du.len();
-    let dada = da.mul(da);
-    let dadada = dada.mul(da);
-    let db = &du[g_axis];
-    let dadb = da.mul(db);
-    let dbdb = db.mul(db);
+    let (f, g) = (fixed, g_axis);
     std::array::from_fn(|k| {
-        let mut c = const_jet_like(template, base_c[k]);
-        // Pure-a chain.
-        c = c
-            .add(&da.scale(fixed.dc_da[k]))
-            .add(&dada.scale(0.5 * fixed.dc_daa[k]))
-            .add(&dadada.scale(fixed.dc_daaa[k] / 6.0));
-        // Per-primary chains for the LINEAR axes (u != g): each cell coefficient
-        // is at most linear in any single non-a/non-b primary, so every
-        // `coeff_*u[u]·…·du[u]` term is genuinely BILINEAR in `du[u]` (factor 1,
-        // off-diagonal — no Taylor factorial on `du[u]`). The slope axis `g`
-        // (= `b`) is handled separately below because there `du[g] == db` appears
-        // as a REPEATED factor: `coeff_bu[g]·db·du[g] = dc_dbb·db²` would
-        // DOUBLE-count the pure-`b²` Taylor term (Jet2::mul gives `db·db` a
-        // Hessian of 2 — gam#932 g-diagonal fix), and likewise `coeff_abu[g]`
-        // (`a·b²`, needs ½) and `coeff_bbu[g]` (`b³`, needs ⅙ not ½).
-        for u in 0..p {
-            if u == g_axis {
-                continue;
-            }
-            let duu = &du[u];
-            let mut chain = duu.scale(fixed.coeff_u[u][k]);
-            chain = chain
-                .add(&da.mul(duu).scale(fixed.coeff_au[u][k]))
-                .add(&dada.mul(duu).scale(0.5 * fixed.coeff_aau[u][k]));
-            chain = chain
-                .add(&db.mul(duu).scale(fixed.coeff_bu[u][k]))
-                .add(&dadb.mul(duu).scale(fixed.coeff_abu[u][k]))
-                .add(&dbdb.mul(duu).scale(0.5 * fixed.coeff_bbu[u][k]));
-            chain = chain
-                .add(&dadada.mul(duu).scale(fixed.coeff_aaau[u][k] / 6.0))
-                .add(&dada.mul(db).mul(duu).scale(0.5 * fixed.coeff_aabu[u][k]))
-                .add(&dadb.mul(db).mul(duu).scale(0.5 * fixed.coeff_abbu[u][k]))
-                .add(&dbdb.mul(db).mul(duu).scale(fixed.coeff_bbbu[u][k] / 6.0));
-            c = c.add(&chain);
-        }
-        // Slope-axis (`b`) chain with the correct Taylor factorials (the
-        // `coeff_*u[g]` pack values are `dc_db`/`dc_dab`/`dc_dbb`/`dc_daab`/
-        // `dc_dabb`/`dc_dbbb`; the third-order `aaau/aabu/abbu/bbbu[g]` are 0):
-        //   dc_db·db + dc_dab·(da·db) + ½dc_daab·(da²·db)
-        //            + ½dc_dbb·db² + ½dc_dabb·(da·db²) + ⅙dc_dbbb·db³.
-        // This matches `observed_coeff_component_jet`'s b-terms exactly.
-        c = c
-            .add(&db.scale(fixed.coeff_u[g_axis][k]))
-            .add(&dadb.scale(fixed.coeff_au[g_axis][k]))
-            .add(&dada.mul(db).scale(0.5 * fixed.coeff_aau[g_axis][k]))
-            .add(&dbdb.scale(0.5 * fixed.coeff_bu[g_axis][k]))
-            .add(&dadb.mul(db).scale(0.5 * fixed.coeff_abu[g_axis][k]))
-            .add(&dbdb.mul(db).scale(fixed.coeff_bbu[g_axis][k] / 6.0));
-        c
+        ab_series(
+            ab,
+            du,
+            g,
+            k,
+            &[
+                (base_c[k], 1.0, &f.coeff_u),
+                (f.dc_da[k], 1.0, &f.coeff_au),
+                (f.coeff_u[g][k], 1.0, &f.coeff_bu),
+                (0.5 * f.dc_daa[k], 0.5, &f.coeff_aau),
+                (f.coeff_au[g][k], 1.0, &f.coeff_abu),
+                (0.5 * f.coeff_bu[g][k], 0.5, &f.coeff_bbu),
+                (f.dc_daaa[k] / 6.0, 1.0 / 6.0, &f.coeff_aaau),
+                (0.5 * f.coeff_aau[g][k], 0.5, &f.coeff_aabu),
+                (0.5 * f.coeff_abu[g][k], 0.5, &f.coeff_abbu),
+                (f.coeff_bbu[g][k] / 6.0, 1.0 / 6.0, &f.coeff_bbbu),
+            ],
+        )
     })
 }
 
-/// The per-cell `χ = ∂η/∂a` polynomial coefficients `dc_da[k]` (k = 0..4) as
-/// jets, the `∂_a`-shifted analogue of [`cell_coeff_jets`]: the cell coefficient
-/// family whose base is `dc_da`, whose `a`-derivatives are `dc_daa`/`dc_daaa`,
-/// whose per-primary derivatives are `coeff_au`/`coeff_aau` (= `∂(dc_da)/∂u` and
-/// `∂²(dc_da)/∂a∂u`), and whose `b`-cross is `coeff_abu` (= `∂²(dc_da)/∂b∂u`).
-/// These are the `χ_u`/`χ_uv` chains the hand `first_full` assembles by hand
-/// (`chi_u_poly = dc_daa·a_u + coeff_au`); the FlexJet algebra raises them.
+/// The coefficients of `χ = ∂η/∂a` as jets: the derivative in `a` of [`cell_coeff_jets`]' series.
 fn cell_chi_poly_jets<J: FlexJet>(
-    template: &J,
     fixed: &DenestedCellPrimaryFixedPartials,
     g_axis: usize,
-    da: &J,
+    ab: &[J],
     du: &[J],
 ) -> [J; 4] {
-    let p = du.len();
-    let dada = da.mul(da);
-    let db = &du[g_axis];
+    let (f, g) = (fixed, g_axis);
     std::array::from_fn(|k| {
-        // Base = dc_da; a-chain = dc_daa·da + ½dc_daaa·da².
-        let mut c = const_jet_like(template, fixed.dc_da[k]);
-        c = c
-            .add(&da.scale(fixed.dc_daa[k]))
-            .add(&dada.scale(0.5 * fixed.dc_daaa[k]));
-        // Linear axes (u != g): χ per-primary is bilinear in du[u] (factor 1).
-        // The slope axis g (= b) is handled separately: there `coeff_abu[g]·db·
-        // du[g] = dc_dabb·db²` repeats the b factor and would DOUBLE-count χ's
-        // pure-`b²` Taylor term (gam#932 g-diagonal fix, mirroring cell_coeff_jets).
-        let dbdb = db.mul(db);
-        let dadb = da.mul(db);
-        for u in 0..p {
-            if u == g_axis {
-                continue;
-            }
-            let duu = &du[u];
-            // χ = ∂_a η, so χ's per-primary chain is ∂_a of η's per-primary chain
-            // (`cell_coeff_jets`), dropping one a-order:
-            //   coeff_au·du + coeff_aau·da·du + coeff_abu·db·du
-            //   + ½coeff_aaau·da²·du + coeff_aabu·(da·db)·du + ½coeff_abbu·db²·du.
-            // The three second-order terms are zero for a g-only family but
-            // NON-zero on h/w channels, where χ_uv's directional (Jet3) / mixed
-            // (Jet4) channel needs them — without them χ_uv_dir under-counts
-            // (gam#932 ghw gate).
-            let chain = duu
-                .scale(fixed.coeff_au[u][k])
-                .add(&da.mul(duu).scale(fixed.coeff_aau[u][k]))
-                .add(&db.mul(duu).scale(fixed.coeff_abu[u][k]))
-                .add(&dada.mul(duu).scale(0.5 * fixed.coeff_aaau[u][k]))
-                .add(&dadb.mul(duu).scale(fixed.coeff_aabu[u][k]))
-                .add(&dbdb.mul(duu).scale(0.5 * fixed.coeff_abbu[u][k]));
-            c = c.add(&chain);
-        }
-        // Slope-axis (b) χ-chain with correct factorials: coeff_au[g]·db +
-        // coeff_aau[g]·(da·db) + ½coeff_abu[g]·db²  (= dc_dab·db + dc_daab·da·db
-        // + ½dc_dabb·db²); the higher χ b-terms (coeff for b³/a²b on g) are 0.
-        c = c
-            .add(&db.scale(fixed.coeff_au[g_axis][k]))
-            .add(&da.mul(db).scale(fixed.coeff_aau[g_axis][k]))
-            .add(&dbdb.scale(0.5 * fixed.coeff_abu[g_axis][k]));
-        c
+        ab_series(
+            ab,
+            du,
+            g,
+            k,
+            &[
+                (f.dc_da[k], 1.0, &f.coeff_au),
+                (f.dc_daa[k], 1.0, &f.coeff_aau),
+                (f.coeff_au[g][k], 1.0, &f.coeff_abu),
+                (0.5 * f.dc_daaa[k], 0.5, &f.coeff_aaau),
+                (f.coeff_aau[g][k], 1.0, &f.coeff_aabu),
+                (0.5 * f.coeff_abu[g][k], 0.5, &f.coeff_abbu),
+            ],
+        )
     })
 }
 
-/// #932 item-2 Phase C: the per-row density normalization `D = Σ_cells ∫ G0 dz`
-/// (`G0 = χ·w`, `w = e^{−q}/2π`) as a jet at any `FlexJet` order, carrying its
-/// exact θ-derivatives (the hand D-path `d_u`/`d_uv` are this jet's grad/Hess).
-///
-/// Per cell `D_cell = INV_TWO_PI · Σ_k χ_k · M_k`, where `χ_k` are the cell's
-/// `dc_da` polynomial coefficients as jets ([`cell_chi_poly_jets`]) and `M_k` are
-/// the cell's normalization moments as jets ([`base_moment_jets`], carrying both
-/// the coefficient motion and the moving-edge sliver). The single-source magic:
-/// the hand path forms `d_u` by EXPLICITLY assembling `χ_u − χ·η·η_u` + boundary
-/// flux; the jet product `χ_k·M_k` reproduces all three terms automatically —
-/// `χ_u` from `χ_k`'s motion, `−χ·η·η_u` from `M_k`'s interior `e^{−Δq}` factor
-/// (`∂M_k = −Σ_m(η∂η)_m M_{k+m}`), and the boundary flux from `M_k`'s edge
-/// sliver. `c_jets` are the cell's `c0..c3` jets ([`cell_coeff_jets`]) feeding the
-/// moment exponent; `edge_l`/`edge_r` the moving edge jets; `moments` the cell's
-/// NUMERIC moment vector (≥ `4 + 6` entries for the `e^{−Δq}` expansion).
+/// The density normalization of one cell, `D_cell = (1/2π)·Σ_k χ_k·M_k`, as a jet: `χ_k` are
+/// the cell's `dc_da` coefficients ([`cell_chi_poly_jets`]) and `M_k` its base moments
+/// ([`base_moment_jets`]), whose motion holds both the exponent's and the moving edges'.
+/// `moments` needs at least `4 + 6` entries.
 fn flex_timepoint_d_cell<J: FlexJet>(
     template: &J,
     c_jets: &[J; 4],
     chi_jets: &[J; 4],
-    edge_l: &J,
-    left_finite: bool,
-    edge_r: &J,
-    right_finite: bool,
+    edge_l: Option<&J>,
+    edge_r: Option<&J>,
     numeric_moments: &[f64],
 ) -> J {
-    let m = base_moment_jets(
-        c_jets,
-        edge_l,
-        left_finite,
-        edge_r,
-        right_finite,
-        numeric_moments,
-    );
+    let m = base_moment_jets(c_jets, edge_l, edge_r, numeric_moments);
     let mut acc = const_jet_like(template, 0.0);
     for (k, chi_k) in chi_jets.iter().enumerate() {
         acc = acc.add(&chi_k.mul(&m[k]));
@@ -3568,10 +3204,8 @@ fn observed_fixed_for(
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// #932-2 PRODUCTION cutover: the exact timepoint `(eta, chi, d)` value /
-    /// gradient / Hessian via the single-source `flex_timepoint_inputs_generic`
-    /// jet builder at [`Jet2`]. Independent finite differences pin its value,
-    /// gradient, and Hessian channels in `moment_engine_tests`.
+    /// The timepoint `(eta, chi, d)` with gradient and Hessian: the generic
+    /// builder at [`Jet2`].
     pub(crate) fn compute_survival_timepoint_exact_jet(
         &self,
         row: usize,
@@ -3674,7 +3308,6 @@ impl SurvivalMarginalSlopeFamily {
             primary.g,
             primary.infl,
             &q_jet,
-            &const_jet_like(&template, 1.0),
             z_obs,
             o_infl,
             obs_coeff,
@@ -3683,18 +3316,9 @@ impl SurvivalMarginalSlopeFamily {
         )
     }
 
-    /// #932 grad-only single-source: the exact timepoint `(eta, chi, d)` VALUE +
-    /// GRADIENT via the SAME single-source `flex_timepoint_inputs_generic` jet
-    /// builder as [`Self::compute_survival_timepoint_exact_jet`], instantiated at
-    /// [`Jet1`] (no second-order channel). This replaces the hand first-order
-    /// cell-moment / IFT `a_u` / moving-flux `d_u` / `ρ`-`τ` `eta_u`/`chi_u`
-    /// assembly that used to live in `first_full`: there is now ONE definition of
-    /// the flex timepoint geometry, and the grad-only path is its order-≤1
-    /// truncation. Because `Jet1` shares `add`/`sub`/`mul`/`scale`/`compose_unary`
-    /// and the `moment_term` gradient line with `Jet2` op-for-op, the returned
-    /// value/gradient are bit-identical to the [`Jet2`] path's base + gradient
-    /// channels; the identity is pinned by
-    /// `flex_timepoint_first_order_matches_jet2_and_fd_932`.
+    /// The timepoint `(eta, chi, d)` with gradient only: the generic builder at
+    /// [`Jet1`], bit-identical to the [`Jet2`] channels of
+    /// [`Self::compute_survival_timepoint_exact_jet`].
     pub(crate) fn compute_survival_timepoint_first_order_exact(
         &self,
         row: usize,
@@ -3742,13 +3366,8 @@ impl SurvivalMarginalSlopeFamily {
 // order-one/two and nested-dual algebras.
 
 impl SurvivalMarginalSlopeFamily {
-    /// #932-2 PRODUCTION cutover (increment 2): the directional timepoint
-    /// extension `D_dir(eta_u/eta_uv/chi_u/chi_uv/d_u/d_uv)` via the single-source
-    /// `flex_timepoint_inputs_generic` jet builder at [`Jet3`] (one nilpotent ε
-    /// seed = the contraction direction). Returns the directional pack
-    /// directly (the ε channel `.eps.g`/`.eps.h` of the `(eta, chi, d)` jets).
-    /// The row-level contracted tensor is pinned by independent rigid-tower and
-    /// finite-difference witnesses.
+    /// The timepoint's derivative along one direction: the generic builder at
+    /// [`Jet3`], read from its `eps` channel.
     pub(crate) fn compute_survival_timepoint_directional_jet_from_cached(
         &self,
         row: usize,
@@ -3785,7 +3404,6 @@ impl SurvivalMarginalSlopeFamily {
                     primary.g,
                     primary.infl,
                     &q_jet,
-                    &const_jet_like(&template, 1.0),
                     z_obs,
                     o_infl,
                     obs_coeff,
@@ -3814,12 +3432,8 @@ impl SurvivalMarginalSlopeFamily {
         }
     }
 
-    /// #932-2 PRODUCTION cutover (increment 2): the mixed second-directional
-    /// timepoint extension `D_{d1} D_{d2}(eta_uv/chi_uv/d_uv)` via the single-source
-    /// builder at [`Jet4`] (two nilpotent seeds ε = `dir1`, δ = `dir2`). Returns the
-    /// bidirectional pack directly (the εδ-Hessian channel `.eps_del.h`).
-    /// Nested-dual and scalar finite-difference gates independently pin this
-    /// fourth-order channel.
+    /// The timepoint's mixed second derivative along two directions: the
+    /// generic builder at [`Jet4`], read from its `eps_del` channel.
     pub(crate) fn compute_survival_timepoint_bidirectional_jet_from_cached(
         &self,
         row: usize,
@@ -3855,7 +3469,6 @@ impl SurvivalMarginalSlopeFamily {
             primary.g,
             primary.infl,
             &q_jet,
-            &const_jet_like(&template, 1.0),
             z_obs,
             0.0,
             obs_coeff,
@@ -3917,7 +3530,6 @@ impl SurvivalMarginalSlopeFamily {
             primary.g,
             primary.infl,
             &q_jet,
-            &const_jet_like(&template, 1.0),
             z_obs,
             0.0,
             obs_coeff,
@@ -3933,820 +3545,41 @@ impl SurvivalMarginalSlopeFamily {
     }
 }
 
-struct FlexFamilyCoefficientJets<J: FlexCoefficientJet> {
-    template: Dual2<J>,
-    q0: Dual2<J>,
-    q1: Dual2<J>,
-    qd1: Dual2<J>,
-    g: Dual2<J>,
-    scale_ratio: Dual2<J>,
-    du: Vec<Dual2<J>>,
-    o_infl: f64,
-}
-
-enum FlexCoefficientRowDirection<'a> {
-    /// Move the canonical flattened coefficient vector while holding every
-    /// coefficient-to-row map fixed.
-    Beta(&'a Array1<f64>),
-    /// Move one coefficient-to-row design map.  The epsilon seed owns both
-    /// `X_psi beta` and `X_psi`, so the resulting Jet3 channel includes the
-    /// derivative of the score/Hessian pullback, not only row-value motion.
-    Design {
-        block: usize,
-        derivative_row: &'a Array1<f64>,
-        beta: &'a Array1<f64>,
-        coefficient_range: std::ops::Range<usize>,
-    },
-}
-
-fn add_coefficient_row(
-    gradient: &mut [f64],
-    range: &std::ops::Range<usize>,
-    row: ndarray::ArrayView1<'_, f64>,
-    channel: &str,
-) -> Result<(), String> {
-    if range.len() != row.len() {
-        return Err(format!(
-            "survival marginal-slope FLEX family {channel} coefficient row width {} != flattened range width {}",
-            row.len(),
-            range.len(),
-        ));
-    }
-    for (axis, value) in range.clone().zip(row.iter().copied()) {
-        gradient[axis] += value;
-    }
-    Ok(())
-}
-
-fn coefficient_affine<J: FlexCoefficientJet>(
-    value: f64,
-    gradient: Vec<f64>,
-    coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    design_affected: bool,
-) -> J {
-    let dimension = gradient.len();
-    let mut directional_gradient = vec![0.0; dimension];
-    let directional_value = match coefficient_direction {
-        None => 0.0,
-        Some(FlexCoefficientRowDirection::Beta(direction)) => gradient
-            .iter()
-            .zip(direction.iter())
-            .map(|(&coefficient, &step)| coefficient * step)
-            .sum(),
-        Some(FlexCoefficientRowDirection::Design {
-            derivative_row,
-            beta,
-            coefficient_range,
-            ..
-        }) if design_affected => {
-            for (axis, value) in coefficient_range
-                .clone()
-                .zip(derivative_row.iter().copied())
-            {
-                directional_gradient[axis] = value;
-            }
-            derivative_row.dot(*beta)
-        }
-        Some(FlexCoefficientRowDirection::Design { .. }) => 0.0,
-    };
-    J::affine(value, gradient, directional_value, directional_gradient)
-}
-
-fn lifted_coefficient_affine<J: FlexCoefficientJet>(
-    value: f64,
-    gradient: Vec<f64>,
-    coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    design_affected: bool,
-    family_first: f64,
-    family_second: f64,
-) -> Dual2<J> {
-    let dimension = gradient.len();
-    Dual2 {
-        v: coefficient_affine(value, gradient, coefficient_direction, design_affected),
-        g: J::constant(family_first, dimension),
-        h: J::constant(family_second, dimension),
-    }
-}
-
-fn one_hot_coefficient_gradient(dimension: usize, axis: usize) -> Vec<f64> {
-    let mut gradient = vec![0.0; dimension];
-    gradient[axis] = 1.0;
-    gradient
-}
-
-impl SurvivalMarginalSlopeFamily {
-    fn validate_flex_family_coefficient_state(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        slices: &BlockSlices,
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    ) -> Result<(), String> {
-        if row >= self.n {
-            return Err(format!(
-                "survival marginal-slope FLEX family row {row} is out of range for n={}",
-                self.n
-            ));
-        }
-        let directions = [
-            first.entry,
-            first.exit,
-            first.derivative_exit,
-            first.probit_scale,
-            second.entry,
-            second.exit,
-            second.derivative_exit,
-            second.probit_scale,
-        ];
-        if directions.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "survival marginal-slope FLEX family row directions must be finite".to_string(),
-            );
-        }
-        match coefficient_direction {
-            Some(FlexCoefficientRowDirection::Beta(direction)) => {
-                if direction.len() != slices.total {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family beta direction length {} != flattened coefficient width {}",
-                        direction.len(),
-                        slices.total,
-                    ));
-                }
-                if direction.iter().any(|value| !value.is_finite()) {
-                    return Err(
-                        "survival marginal-slope FLEX family beta direction must be finite"
-                            .to_string(),
-                    );
-                }
-            }
-            Some(FlexCoefficientRowDirection::Design {
-                block,
-                derivative_row,
-                beta,
-                coefficient_range,
-            }) => {
-                if !matches!(*block, 1 | 2) {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction supports marginal/slope blocks 1 or 2, got block {block}"
-                    ));
-                }
-                let expected_range = if *block == 1 {
-                    &slices.marginal
-                } else {
-                    &slices.slope
-                };
-                if coefficient_range != expected_range {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction block {block} range {:?} != canonical {:?}",
-                        coefficient_range, expected_range,
-                    ));
-                }
-                if derivative_row.len() != coefficient_range.len()
-                    || beta.len() != coefficient_range.len()
-                {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction block {block} widths disagree: derivative={}, beta={}, range={}",
-                        derivative_row.len(),
-                        beta.len(),
-                        coefficient_range.len(),
-                    ));
-                }
-                if coefficient_range.end > slices.total {
-                    return Err(format!(
-                        "survival marginal-slope FLEX family design direction range {:?} exceeds flattened width {}",
-                        coefficient_range, slices.total,
-                    ));
-                }
-                if derivative_row.iter().any(|value| !value.is_finite()) {
-                    return Err(
-                        "survival marginal-slope FLEX family design derivative row must be finite"
-                            .to_string(),
-                    );
-                }
-            }
-            None => {}
-        }
-
-        let mut expected = vec![
-            ("time", slices.time.clone()),
-            ("marginal", slices.marginal.clone()),
-            ("slope", slices.slope.clone()),
-        ];
-        if let Some(range) = slices.score_warp.as_ref() {
-            expected.push(("score warp", range.clone()));
-        }
-        if let Some(range) = slices.link_dev.as_ref() {
-            expected.push(("link deviation", range.clone()));
-        }
-        if let Some(range) = slices.influence.as_ref() {
-            expected.push(("influence", range.clone()));
-        }
-        if block_states.len() != expected.len() {
-            return Err(format!(
-                "survival marginal-slope FLEX family coefficient map expects {} block states, got {}",
-                expected.len(),
-                block_states.len(),
-            ));
-        }
-        for (block_index, (block_state, (name, range))) in
-            block_states.iter().zip(expected.iter()).enumerate()
-        {
-            if block_state.beta.len() != range.len() {
-                return Err(format!(
-                    "survival marginal-slope FLEX family {name} block {block_index} beta width {} != layout width {}",
-                    block_state.beta.len(),
-                    range.len(),
-                ));
-            }
-        }
-        for (block, name) in [(0usize, "time"), (1, "marginal"), (2, "slope")] {
-            if block_states[block].eta.len() <= row {
-                return Err(format!(
-                    "survival marginal-slope FLEX family {name} block eta length {} does not contain row {row}",
-                    block_states[block].eta.len(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn build_flex_family_coefficient_jets<J: FlexCoefficientJet>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        primary: &FlexPrimarySlices,
-        slices: &BlockSlices,
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    ) -> Result<FlexFamilyCoefficientJets<J>, String> {
-        let dimension = slices.total;
-        let design_targets_marginal = matches!(
-            coefficient_direction,
-            Some(FlexCoefficientRowDirection::Design { block: 1, .. })
-        );
-        let design_targets_slope = matches!(
-            coefficient_direction,
-            Some(FlexCoefficientRowDirection::Design { block: 2, .. })
-        );
-        let q_values = self.row_dynamic_q_values(row, block_states)?;
-        let time_entry_chunk = self
-            .design_entry
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family design_entry row: {error}"))?;
-        let time_exit_chunk = self
-            .design_exit
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family design_exit row: {error}"))?;
-        let time_derivative_chunk = self
-            .design_derivative_exit
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family design_derivative_exit row: {error}"))?;
-        let marginal_chunk = self
-            .marginal_design
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family marginal_design row: {error}"))?;
-        let slope_chunk = self
-            .slope_layout
-            .coefficient_design()
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| format!("FLEX family slope design row: {error}"))?;
-        let entry_row = time_entry_chunk.row(0);
-        let exit_row = time_exit_chunk.row(0);
-        let derivative_row = time_derivative_chunk.row(0);
-        let marginal_row = marginal_chunk.row(0);
-        let slope_row = slope_chunk.row(0);
-
-        let mut q0_gradient = vec![0.0; dimension];
-        let mut q1_gradient = vec![0.0; dimension];
-        let mut qd1_gradient = vec![0.0; dimension];
-        let (q0, q1, qd1) = if self.flex_timewiggle_active() {
-            let time_tail = self.time_wiggle_range();
-            let base_width = time_tail.start;
-            let base_range = slices.time.start..slices.time.start + base_width;
-            add_coefficient_row(
-                &mut q0_gradient,
-                &base_range,
-                entry_row.slice(s![..base_width]),
-                "timewiggle entry base",
-            )?;
-            add_coefficient_row(
-                &mut q1_gradient,
-                &base_range,
-                exit_row.slice(s![..base_width]),
-                "timewiggle exit base",
-            )?;
-            add_coefficient_row(
-                &mut qd1_gradient,
-                &base_range,
-                derivative_row.slice(s![..base_width]),
-                "timewiggle derivative base",
-            )?;
-            add_coefficient_row(
-                &mut q0_gradient,
-                &slices.marginal,
-                marginal_row,
-                "timewiggle entry marginal",
-            )?;
-            add_coefficient_row(
-                &mut q1_gradient,
-                &slices.marginal,
-                marginal_chunk.row(0),
-                "timewiggle exit marginal",
-            )?;
-
-            let beta_time = &block_states[0].beta;
-            let beta_time_base = beta_time.slice(s![..base_width]);
-            let beta_time_wiggle = beta_time.slice(s![time_tail.clone()]);
-            let h0 = entry_row.slice(s![..base_width]).dot(&beta_time_base)
-                + self.offset_entry[row]
-                + block_states[1].eta[row];
-            let h1 = exit_row.slice(s![..base_width]).dot(&beta_time_base)
-                + self.offset_exit[row]
-                + block_states[1].eta[row];
-            let d_raw = derivative_row.slice(s![..base_width]).dot(&beta_time_base)
-                + self.derivative_offset_exit[row];
-            let h0_jet = lifted_coefficient_affine::<J>(
-                h0,
-                q0_gradient,
-                coefficient_direction,
-                design_targets_marginal,
-                first.entry,
-                second.entry,
-            );
-            let h1_jet = lifted_coefficient_affine::<J>(
-                h1,
-                q1_gradient,
-                coefficient_direction,
-                design_targets_marginal,
-                first.exit,
-                second.exit,
-            );
-            let d_raw_jet = lifted_coefficient_affine::<J>(
-                d_raw,
-                qd1_gradient,
-                coefficient_direction,
-                false,
-                first.derivative_exit,
-                second.derivative_exit,
-            );
-            let beta_wiggle_jets: Vec<J> = time_tail
-                .clone()
-                .map(|local_axis| {
-                    coefficient_affine::<J>(
-                        beta_time[local_axis],
-                        one_hot_coefficient_gradient(dimension, slices.time.start + local_axis),
-                        coefficient_direction,
-                        false,
-                    )
-                })
-                .collect();
-            let (entry_geometry, entry_basis_d5) = self
-                .time_wiggle_geometry_with_basis_d5(
-                    Array1::from_vec(vec![h0]).view(),
-                    beta_time_wiggle,
-                )?
-                .ok_or_else(|| {
-                    "FLEX family timewiggle entry geometry is unavailable".to_string()
-                })?;
-            let (exit_geometry, exit_basis_d5) = self
-                .time_wiggle_geometry_with_basis_d5(
-                    Array1::from_vec(vec![h1]).view(),
-                    beta_time.slice(s![time_tail]),
-                )?
-                .ok_or_else(|| "FLEX family timewiggle exit geometry is unavailable".to_string())?;
-            let entry_basis =
-                TimewiggleBasisDerivativeRows::from_geometry(&entry_geometry, &entry_basis_d5, 0);
-            let exit_basis =
-                TimewiggleBasisDerivativeRows::from_geometry(&exit_geometry, &exit_basis_d5, 0);
-            let q = timewiggle_q_from_basis_derivative_rows(
-                &h0_jet,
-                &h1_jet,
-                &d_raw_jet,
-                &beta_wiggle_jets,
-                &entry_basis,
-                &exit_basis,
-                TimewiggleQBaseValues {
-                    q0: q_values.q0,
-                    q1: q_values.q1,
-                    dq1_dh1: exit_geometry.dq_dq0[0],
-                },
-            )?;
-            if q.q0.value().to_bits() != q_values.q0.to_bits()
-                || q.q1.value().to_bits() != q_values.q1.to_bits()
-                || q.qd1.value().to_bits() != q_values.qd1.to_bits()
-            {
-                return Err(
-                    "FLEX family generic timewiggle q values drifted from the current f64 row"
-                        .to_string(),
-                );
-            }
-            (q.q0, q.q1, q.qd1)
-        } else {
-            add_coefficient_row(&mut q0_gradient, &slices.time, entry_row, "entry time")?;
-            add_coefficient_row(&mut q1_gradient, &slices.time, exit_row, "exit time")?;
-            add_coefficient_row(
-                &mut qd1_gradient,
-                &slices.time,
-                derivative_row,
-                "derivative time",
-            )?;
-            add_coefficient_row(
-                &mut q0_gradient,
-                &slices.marginal,
-                marginal_row,
-                "entry marginal",
-            )?;
-            add_coefficient_row(
-                &mut q1_gradient,
-                &slices.marginal,
-                marginal_chunk.row(0),
-                "exit marginal",
-            )?;
-            (
-                lifted_coefficient_affine::<J>(
-                    q_values.q0,
-                    q0_gradient,
-                    coefficient_direction,
-                    design_targets_marginal,
-                    first.entry,
-                    second.entry,
-                ),
-                lifted_coefficient_affine::<J>(
-                    q_values.q1,
-                    q1_gradient,
-                    coefficient_direction,
-                    design_targets_marginal,
-                    first.exit,
-                    second.exit,
-                ),
-                lifted_coefficient_affine::<J>(
-                    q_values.qd1,
-                    qd1_gradient,
-                    coefficient_direction,
-                    false,
-                    first.derivative_exit,
-                    second.derivative_exit,
-                ),
-            )
-        };
-
-        let mut g_gradient = vec![0.0; dimension];
-        add_coefficient_row(&mut g_gradient, &slices.slope, slope_row, "slope")?;
-        let g = lifted_coefficient_affine::<J>(
-            block_states[2].eta[row],
-            g_gradient,
-            coefficient_direction,
-            design_targets_slope,
-            0.0,
-            0.0,
-        );
-        let zero =
-            || lifted_coefficient_affine::<J>(0.0, vec![0.0; dimension], None, false, 0.0, 0.0);
-        let template = zero();
-        let mut du = vec![template.clone(); primary.total];
-        du[primary.q0] = tangent_jet(&q0);
-        du[primary.q1] = tangent_jet(&q1);
-        du[primary.qd1] = tangent_jet(&qd1);
-        du[primary.g] = tangent_jet(&g);
-
-        if let (Some(primary_range), Some(coefficient_range), Some(beta_h)) = (
-            primary.h.as_ref(),
-            slices.score_warp.as_ref(),
-            self.flex_score_beta(block_states)?,
-        ) {
-            if primary_range.len() != coefficient_range.len() {
-                return Err("FLEX family score-warp primary/coefficient widths differ".to_string());
-            }
-            for local_axis in 0..primary_range.len() {
-                let coefficient_axis = coefficient_range.start + local_axis;
-                let coefficient = lifted_coefficient_affine::<J>(
-                    beta_h[local_axis],
-                    one_hot_coefficient_gradient(dimension, coefficient_axis),
-                    coefficient_direction,
-                    false,
-                    0.0,
-                    0.0,
-                );
-                du[primary_range.start + local_axis] = tangent_jet(&coefficient);
-            }
-        }
-        if let (Some(primary_range), Some(coefficient_range), Some(beta_w)) = (
-            primary.w.as_ref(),
-            slices.link_dev.as_ref(),
-            self.flex_link_beta(block_states)?,
-        ) {
-            if primary_range.len() != coefficient_range.len() {
-                return Err(
-                    "FLEX family link-deviation primary/coefficient widths differ".to_string(),
-                );
-            }
-            for local_axis in 0..primary_range.len() {
-                let coefficient_axis = coefficient_range.start + local_axis;
-                let coefficient = lifted_coefficient_affine::<J>(
-                    beta_w[local_axis],
-                    one_hot_coefficient_gradient(dimension, coefficient_axis),
-                    coefficient_direction,
-                    false,
-                    0.0,
-                    0.0,
-                );
-                du[primary_range.start + local_axis] = tangent_jet(&coefficient);
-            }
-        }
-
-        let o_infl = self.influence_index_offset(row, block_states)?;
-        if let (Some(primary_axis), Some(coefficient_range), Some(influence)) = (
-            primary.infl,
-            slices.influence.as_ref(),
-            self.influence_absorber.as_ref(),
-        ) {
-            let mut influence_gradient = vec![0.0; dimension];
-            add_coefficient_row(
-                &mut influence_gradient,
-                coefficient_range,
-                influence.row(row),
-                "influence",
-            )?;
-            let influence_jet = lifted_coefficient_affine::<J>(
-                o_infl,
-                influence_gradient,
-                coefficient_direction,
-                false,
-                0.0,
-                0.0,
-            );
-            du[primary_axis] = tangent_jet(&influence_jet);
-        }
-
-        let probit_scale = self.probit_frailty_scale();
-        if !probit_scale.is_finite() || probit_scale <= 0.0 {
-            return Err(format!(
-                "survival marginal-slope FLEX family probit scale must be finite and positive, got {probit_scale}"
-            ));
-        }
-        let scale_ratio = Dual2 {
-            v: J::constant(1.0, dimension),
-            g: J::constant(first.probit_scale / probit_scale, dimension),
-            h: J::constant(second.probit_scale / probit_scale, dimension),
-        };
-        Ok(FlexFamilyCoefficientJets {
-            template,
-            q0,
-            q1,
-            qd1,
-            g,
-            scale_ratio,
-            du,
-            o_infl,
-        })
-    }
-
-    fn flex_family_direction_row_terms_generic<J: FlexCoefficientJet>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        coefficient_direction: Option<&FlexCoefficientRowDirection<'_>>,
-    ) -> Result<FlexFamilyDirectionRowTerms, String> {
-        self.ensure_scalar_flex_exact_score_geometry("FLEX family-direction row program")?;
-        // This program carries the single time-constant slope primary `g`. A
-        // time-wiggle baseline routes its baseline-chart calculus here, so on a
-        // follow-up-varying slope running it would differentiate a different
-        // model (gam#2767).
-        if self.slope_is_follow_up_varying() {
-            return Err(
-                "survival marginal-slope FLEX family-direction row program evaluates the \
-                 time-constant slope frame; a follow-up-varying slope has no baseline-chart \
-                 calculus here"
-                    .to_string(),
-            );
-        }
-        let expected_blocks = 3
-            + usize::from(self.score_warp.is_some())
-            + usize::from(self.link_dev.is_some())
-            + usize::from(self.influence_absorber.is_some());
-        if block_states.len() != expected_blocks {
-            return Err(format!(
-                "survival marginal-slope FLEX family coefficient map expects {expected_blocks} block states, got {}",
-                block_states.len(),
-            ));
-        }
-        let primary = flex_primary_slices(self);
-        let slices = block_slices(self, block_states);
-        self.validate_flex_family_coefficient_state(
-            row,
-            block_states,
-            &slices,
-            first,
-            second,
-            coefficient_direction,
-        )?;
-        let jets = self.build_flex_family_coefficient_jets::<J>(
-            row,
-            block_states,
-            &primary,
-            &slices,
-            first,
-            second,
-            coefficient_direction,
-        )?;
-        if survival_derivative_guard_violated(jets.qd1.value(), self.derivative_guard) {
-            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
-                reason: format!(
-                    "survival marginal-slope monotonicity violated at row {row}: qd1={:.3e} < guard={:.3e}",
-                    jets.qd1.value(),
-                    self.derivative_guard,
-                ),
-            }
-            .into());
-        }
-
-        let g_value = jets.g.value();
-        let beta_h = self.flex_score_beta(block_states)?;
-        let beta_w = self.flex_link_beta(block_states)?;
-        let (a0, _) = self.solve_row_survival_intercept_with_slot(
-            jets.q0.value(),
-            g_value,
-            beta_h,
-            beta_w,
-            Some((row, SurvivalInterceptSlotKind::Entry)),
-        )?;
-        let (a1, _) = self.solve_row_survival_intercept_with_slot(
-            jets.q1.value(),
-            g_value,
-            beta_h,
-            beta_w,
-            Some((row, SurvivalInterceptSlotKind::Exit)),
-        )?;
-        let entry_cached =
-            self.build_cached_partition(row, &primary, a0, g_value, beta_h, beta_w)?;
-        let exit_cached = self.build_cached_partition(row, &primary, a1, g_value, beta_h, beta_w)?;
-        let evaluate_timepoint =
-            |q: &Dual2<J>, a: f64, cached: &CachedPartitionCells| -> Result<_, String> {
-                let d_check = self.evaluate_survival_denom_d(row, a, g_value, beta_h, beta_w)?;
-                let (obs_coeff, obs_fixed) =
-                    observed_fixed_for(self, &primary, row, a, g_value, beta_h, beta_w)?;
-                let calibration = calibration_from_cached(cached);
-                flex_timepoint_inputs_generic(
-                    &jets.template,
-                    &jets.g,
-                    &jets.du,
-                    a,
-                    d_check,
-                    primary.g,
-                    primary.infl,
-                    q,
-                    &jets.scale_ratio,
-                    self.observed_score_projection(row),
-                    jets.o_infl,
-                    obs_coeff,
-                    &obs_fixed,
-                    &calibration,
-                )
-            };
-        let (eta0, _, _) = evaluate_timepoint(&jets.q0, a0, &entry_cached)?;
-        let (eta1, chi1, d1) = evaluate_timepoint(&jets.q1, a1, &exit_cached)?;
-        if !chi1.value().is_finite() || chi1.value() <= 0.0 {
-            return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                reason: format!(
-                    "survival marginal-slope row {row} produced non-positive observed chi1={:.3e}",
-                    chi1.value(),
-                ),
-            }
-            .into());
-        }
-        let output = flex_row_nll(
-            &eta0,
-            &eta1,
-            &chi1,
-            &d1,
-            &jets.q1,
-            &jets.qd1,
-            surv_stack(eta0.value())?,
-            surv_stack(eta1.value())?,
-            self.weights[row],
-            self.entry_weight(row),
-            self.event[row],
-        );
-        Ok(FlexFamilyDirectionRowTerms {
-            first: output.g.owned_base_terms(),
-            second: output.h.owned_base_terms(),
-            directional: output.g.owned_directional_terms(),
-        })
-    }
-
-    /// Evaluate one complete FLEX row under one arbitrary family direction.
-    ///
-    /// The inner width is the canonical flattened coefficient layout
-    /// `time | marginal | slope | score-warp? | link-dev? | influence?`.
-    /// Consequently `first.gradient` is the complete family-by-coefficient
-    /// mixed-partial row in one evaluation.  This is distinct from a
-    /// family-by-design-hyper partial: the latter must use
-    /// [`Self::flex_family_design_direction_row_terms`] so `X_psi beta` and
-    /// the `X_psi` pullback drift are both represented.
-    /// The outer [`Dual2`] owns the supplied family first/second motion. With no
-    /// beta direction the row runs as `Dual2<Jet2>`; with one it runs as
-    /// `Dual2<Jet3>` and returns the exact directional drift of the first family
-    /// value/score/Hessian channel. Baseline offsets, nonlinear time wiggle,
-    /// learned probit scale, calibration, moving moments, and the row likelihood
-    /// are all evaluated by this one program.
-    pub(crate) fn flex_family_direction_row_terms(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        beta_direction: Option<&Array1<f64>>,
-    ) -> Result<FlexFamilyDirectionRowTerms, String> {
-        if let Some(beta_direction) = beta_direction {
-            let coefficient_direction = FlexCoefficientRowDirection::Beta(beta_direction);
-            self.flex_family_direction_row_terms_generic::<Jet3>(
-                row,
-                block_states,
-                first,
-                second,
-                Some(&coefficient_direction),
-            )
-        } else {
-            self.flex_family_direction_row_terms_generic::<Jet2>(
-                row,
-                block_states,
-                first,
-                second,
-                None,
-            )
-        }
-    }
-
-    /// Evaluate the derivative of the complete family row channel with respect
-    /// to one marginal/slope design coordinate at fixed coefficients.
-    ///
-    /// `derivative_row` is one row of `X_psi`.  Its Jet3 epsilon part is seeded
-    /// with both `X_psi beta` and the coefficient gradient `X_psi`; therefore
-    /// `directional` includes `X_psi^T score` and both Hessian pullback-map
-    /// drift terms automatically, including their nonlinear time-wiggle
-    /// composition.
-    pub(crate) fn flex_family_design_direction_row_terms(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        first: FlexFamilyRowDirection,
-        second: FlexFamilyRowDirection,
-        block: usize,
-        derivative_row: &Array1<f64>,
-    ) -> Result<FlexFamilyDirectionRowTerms, String> {
-        let slices = block_slices(self, block_states);
-        let (beta, coefficient_range) = match block {
-            1 => (&block_states[1].beta, slices.marginal),
-            2 => (&block_states[2].beta, slices.slope),
-            _ => {
-                return Err(format!(
-                    "survival marginal-slope FLEX family design direction supports marginal/slope blocks 1 or 2, got block {block}"
-                ));
-            }
-        };
-        let coefficient_direction = FlexCoefficientRowDirection::Design {
-            block,
-            derivative_row,
-            beta,
-            coefficient_range,
-        };
-        self.flex_family_direction_row_terms_generic::<Jet3>(
-            row,
-            block_states,
-            first,
-            second,
-            Some(&coefficient_direction),
-        )
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// #932 nested-dual ORACLE instantiation of the single-source flex geometry.
-//
-// `gam_math::nested_dual::Dual22 = Dual2<Dual2<f64>>` carries a truncation-FREE
-// forward-over-forward derivative in TWO independent scalar directions `(s, t)`,
-// each to 2nd order (2 + 2 = 4th-order bidirectional). Instantiating the SAME
-// `flex_timepoint_inputs_generic` geometry over it — with every primary seeded
-// as `base_i + s·d1_i + t·d2_i` — makes the `∂²_s ∂²_t` channel (`channels()[8]`)
-// equal to the full arbitrary-weight bidirectional contraction
-//   Σ_abcd ℓ_abcd · d1_a d1_b d2_c d2_d
-// via a DIFFERENT composition ordering than the production p-primary `Jet4`.
-// This is the truncation-free replacement for the flex jet4 bidirectional's
-// scalar-FD sanity gate (the last FD-limited seam in the #932 tower). It is an
-// ORACLE only — never used on the production sweep — so it lives beside, not
-// inside, the p-primary jet types.
-use gam_math::nested_dual::{Dual2, JetField};
-
 #[cfg(test)]
 mod moment_engine_tests {
     use super::*;
     use crate::cubic_cell_kernel::DenestedCubicCell;
     use crate::marginal_slope_shared::eval_coeff4_at;
+    use gam_math::nested_dual::Dual2;
+
+    /// Lift any flex scalar through one independent second-order family direction.
+    ///
+    /// A channel in `v`, `g`, or `h` carries respectively zero, one, or two outer
+    /// derivatives in addition to its inner homogeneous order. Shifting the Euler
+    /// factors by that outer order is essential: applying the unshifted factors to
+    /// all three fields would silently mis-scale calibration's distinguished
+    /// family derivative. Channels above the row program's certified total order
+    /// four are truncated explicitly.
+    impl<J: FlexJet> FlexJet for Dual2<J> {
+        const ORDER: usize = if J::ORDER >= 2 { 4 } else { J::ORDER + 2 };
+
+        #[inline]
+        fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
+            let shifted = |outer_order: usize| {
+                std::array::from_fn(|inner_order| {
+                    factors
+                        .get(inner_order + outer_order)
+                        .copied()
+                        .unwrap_or(0.0)
+                })
+            };
+            Self {
+                v: self.v.scale_homogeneous_orders(shifted(0)),
+                g: self.g.scale_homogeneous_orders(shifted(1)),
+                h: self.h.scale_homogeneous_orders(shifted(2)),
+            }
+        }
+    }
 
     #[test]
     fn moving_edge_monomial_flux_is_regular_at_zero_all_orders_932() {
@@ -4762,9 +3595,7 @@ mod moment_engine_tests {
                 h: zero,
             };
             let coefficients = std::array::from_fn(|_| const_jet_like(&edge, 0.0));
-            for n in 0..=4_i32 {
-                let flux = edge_sliver_jet(n as usize, &coefficients, &edge, true)
-                    .expect("finite moving boundary");
+            for (n, flux) in (0_i32..).zip(edge_sliver_jets(&coefficients, &edge)) {
                 let weight = (-0.5 * z * z).exp();
                 let leading = |order: i32| {
                     if n < order {
@@ -4842,15 +3673,13 @@ mod moment_engine_tests {
             g: Jet2::from_parts(1.0, &[0.0], &[]),
             h: zero,
         };
-        let scale_ratio = const_jet_like(&template, 1.0);
         let residual =
             calibration_residual_jet(
                 &template,
                 &template,
                 0,
-                &[],
+                std::slice::from_ref(&template),
                 &q_jet,
-                &scale_ratio,
                 &CalibrationJetInputs::Cells(Vec::new()),
             );
         let phi = crate::probability::normal_pdf(q);
@@ -4876,58 +3705,6 @@ mod moment_engine_tests {
         check(residual.h.v, expected[1], "family second");
         check(residual.h.g[0], expected[2], "family-family-beta");
         check(residual.h.h[0], expected[3], "family-family-beta-beta");
-    }
-
-    /// Test-only execution policy that runs the historical order-four moment
-    /// construction over a lower-order algebra. The wrapped arithmetic is
-    /// unchanged, so this is an exact pre-optimization timing baseline rather
-    /// than a separately re-derived moment formula.
-    #[derive(Clone)]
-    struct ForcedOrder4<J>(J);
-
-    impl<J: FlexJet> JetField for ForcedOrder4<J> {
-        #[inline(always)]
-        fn value(&self) -> f64 {
-            self.0.value()
-        }
-
-        #[inline(always)]
-        fn add(&self, other: &Self) -> Self {
-            Self(self.0.add(&other.0))
-        }
-
-        #[inline(always)]
-        fn sub(&self, other: &Self) -> Self {
-            Self(self.0.sub(&other.0))
-        }
-
-        #[inline(always)]
-        fn mul(&self, other: &Self) -> Self {
-            Self(self.0.mul(&other.0))
-        }
-
-        #[inline(always)]
-        fn neg(&self) -> Self {
-            Self(self.0.neg())
-        }
-
-        #[inline(always)]
-        fn scale(&self, scale: f64) -> Self {
-            Self(self.0.scale(scale))
-        }
-
-        #[inline(always)]
-        fn compose_unary(&self, derivatives: [f64; 5]) -> Self {
-            Self(self.0.compose_unary(derivatives))
-        }
-    }
-
-    impl<J: FlexJet> FlexJet for ForcedOrder4<J> {
-        const ORDER: usize = 4;
-
-        fn scale_homogeneous_orders(&self, factors: [f64; 6]) -> Self {
-            Self(self.0.scale_homogeneous_orders(factors))
-        }
     }
 
     // ── §B moment engine: the de-nested cell moments over a FlexJet ─────────────
@@ -5090,199 +3867,6 @@ mod moment_engine_tests {
         (eta, chi)
     }
 
-    /// The order-aware nilpotent schedule must preserve every represented
-    /// channel while eliminating the historical order-four work from Jet1/2.
-    /// `ForcedOrder4` delegates to the identical underlying arithmetic and only
-    /// overrides the execution order, making it an exact pre-change baseline.
-    #[test]
-    fn measure_base_moment_instantiated_order_vs_forced_four_932() {
-        use crate::cubic_cell_kernel::evaluate_cell_moments;
-        use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-
-        let cell = DenestedCubicCell {
-            left: -1.2,
-            right: 1.7,
-            c0: 0.25,
-            c1: -0.35,
-            c2: 0.4,
-            c3: 0.15,
-        };
-        let numeric = evaluate_cell_moments(cell, 28)
-            .expect("numeric cell moments")
-            .moments
-            .into_vec();
-        let p = 6usize;
-        let gradient = |scale: f64| -> Vec<f64> {
-            (0..p)
-                .map(|axis| scale * (axis as f64 + 1.0) / p as f64)
-                .collect()
-        };
-        let hessian = |scale: f64| -> Vec<f64> {
-            let mut out = vec![0.0; p * p];
-            for i in 0..p {
-                for j in 0..p {
-                    out[i * p + j] = scale * (i + j + 1) as f64 / (p * p) as f64;
-                }
-            }
-            out
-        };
-
-        let c1: [Jet1; 4] = [
-            Jet1 {
-                v: cell.c0,
-                g: gradient(0.13),
-            },
-            Jet1 {
-                v: cell.c1,
-                g: gradient(-0.21),
-            },
-            Jet1 {
-                v: cell.c2,
-                g: gradient(0.17),
-            },
-            Jet1 {
-                v: cell.c3,
-                g: gradient(0.09),
-            },
-        ];
-        let left1 = Jet1 {
-            v: cell.left,
-            g: gradient(-0.23),
-        };
-        let right1 = Jet1 {
-            v: cell.right,
-            g: gradient(0.31),
-        };
-        let forced_c1 = c1.clone().map(ForcedOrder4);
-        let forced_left1 = ForcedOrder4(left1.clone());
-        let forced_right1 = ForcedOrder4(right1.clone());
-
-        let c2: [Jet2; 4] = [
-            Jet2::from_parts(cell.c0, &gradient(0.13), &hessian(0.017)),
-            Jet2::from_parts(cell.c1, &gradient(-0.21), &hessian(-0.011)),
-            Jet2::from_parts(cell.c2, &gradient(0.17), &hessian(0.019)),
-            Jet2::from_parts(cell.c3, &gradient(0.09), &hessian(-0.007)),
-        ];
-        let left2 = Jet2::from_parts(cell.left, &gradient(-0.23), &hessian(0.013));
-        let right2 = Jet2::from_parts(cell.right, &gradient(0.31), &hessian(-0.015));
-        let forced_c2 = c2.clone().map(ForcedOrder4);
-        let forced_left2 = ForcedOrder4(left2.clone());
-        let forced_right2 = ForcedOrder4(right2.clone());
-
-        let native1 = base_moment_jets(&c1, &left1, true, &right1, true, &numeric);
-        let historical1 = base_moment_jets(
-            &forced_c1,
-            &forced_left1,
-            true,
-            &forced_right1,
-            true,
-            &numeric,
-        );
-        let native2 = base_moment_jets(&c2, &left2, true, &right2, true, &numeric);
-        let historical2 = base_moment_jets(
-            &forced_c2,
-            &forced_left2,
-            true,
-            &forced_right2,
-            true,
-            &numeric,
-        );
-        let close = |got: f64, want: f64, label: &str| {
-            let tolerance = 1e-12 * got.abs().max(want.abs()).max(1.0);
-            assert!((got - want).abs() <= tolerance, "{label}: {got} != {want}");
-        };
-        for n in 0..5 {
-            close(
-                native1[n].v,
-                historical1[n].0.v,
-                &format!("Jet1 M{n} value"),
-            );
-            for i in 0..p {
-                close(
-                    native1[n].g[i],
-                    historical1[n].0.g[i],
-                    &format!("Jet1 M{n} gradient[{i}]"),
-                );
-            }
-            close(
-                native2[n].v,
-                historical2[n].0.v,
-                &format!("Jet2 M{n} value"),
-            );
-            for i in 0..p {
-                close(
-                    native2[n].g[i],
-                    historical2[n].0.g[i],
-                    &format!("Jet2 M{n} gradient[{i}]"),
-                );
-                for j in 0..p {
-                    close(
-                        native2[n].h[i * p + j],
-                        historical2[n].0.h[i * p + j],
-                        &format!("Jet2 M{n} Hessian[{i},{j}]"),
-                    );
-                }
-            }
-        }
-
-        // Speed contract, release profile only (`SpeedGate::open` documents
-        // why): the order-aware schedule must beat the forced order-four
-        // execution of the identical arithmetic, at both instantiated orders.
-        // The nudge perturbs the left cell edge so no evaluation is
-        // loop-invariant across calls.
-        if cfg!(debug_assertions) {
-            return;
-        }
-        let mut gate = SpeedGate::open("FLEX-MOMENT-ORDER-932");
-        let jet1 = paired_interleaved(
-            15,
-            2_000,
-            0x9320_F1E1,
-            |nudge| {
-                let mut left = left1.clone();
-                left.v += nudge;
-                base_moment_jets(&c1, &left, true, &right1, true, &numeric)
-                    .iter()
-                    .map(|moment| moment.v + moment.g[0])
-                    .sum::<f64>()
-            },
-            |nudge| {
-                let mut left = left1.clone();
-                left.v += nudge;
-                let left = ForcedOrder4(left);
-                base_moment_jets(&forced_c1, &left, true, &forced_right1, true, &numeric)
-                    .iter()
-                    .map(|moment| moment.0.v + moment.0.g[0])
-                    .sum::<f64>()
-            },
-        );
-        gate.faster("jet1", &jet1, "instantiated_order", "forced_order4");
-        let jet2 = paired_interleaved(
-            15,
-            2_000,
-            0x9320_F1E2,
-            |nudge| {
-                let mut left = left2.clone();
-                left.v += nudge;
-                base_moment_jets(&c2, &left, true, &right2, true, &numeric)
-                    .iter()
-                    .map(|moment| moment.v + moment.g[0] + moment.h[0])
-                    .sum::<f64>()
-            },
-            |nudge| {
-                let mut left = left2.clone();
-                left.v += nudge;
-                let left = ForcedOrder4(left);
-                base_moment_jets(&forced_c2, &left, true, &forced_right2, true, &numeric)
-                    .iter()
-                    .map(|moment| moment.0.v + moment.0.g[0] + moment.0.h[0])
-                    .sum::<f64>()
-            },
-        );
-        gate.faster("jet2", &jet2, "instantiated_order", "forced_order4");
-        gate.finish();
-    }
-
     /// #932 item-2 Phase B-base: `base_moment_jets` must carry the exact
     /// θ-derivatives of the normalization base moments `M_0..M_4`, interior
     /// `e^{−Δq}` closure and moving-edge sliver together, at every order it
@@ -5421,10 +4005,11 @@ mod moment_engine_tests {
             let c: [J; 4] = std::array::from_fn(|k| linear(fixture.c[k], fixture.dc[k]));
             base_moment_jets(
                 &c,
-                &linear(fixture.left, left_velocity),
-                true,
-                &linear(fixture.right, fixture.right_velocity),
-                fixture.right_finite,
+                Some(&linear(fixture.left, left_velocity)),
+                fixture
+                    .right_finite
+                    .then(|| linear(fixture.right, fixture.right_velocity))
+                    .as_ref(),
                 numeric,
             )
         }
@@ -5740,7 +4325,7 @@ mod moment_engine_tests {
         let da = tangent_jet(&a_jet);
         // du[u] = value-0 tangent carrying velocity v[u] in slot 0.
         let du: Vec<Jet2> = (0..p).map(|u| seeded(0.0, v[u])).collect();
-        let jets = cell_coeff_jets(&a_jet, base_c, &fixed, g_axis, &da, &du);
+        let jets = cell_coeff_jets(base_c, &fixed, g_axis, &ab_monomials(&da, &du[g_axis]), &du);
 
         // Scalar reference: the TRUE multivariate Taylor `c_k(a(θ), {θ_u(θ)})` with
         // CORRECT factorials on every repeated axis. The non-g axes are linear in
@@ -5812,7 +4397,8 @@ mod moment_engine_tests {
         // g-slot Hessian — isolating `∂²c/∂b²` cleanly.)
         let da_iso = Jet2::from_parts(0.0, &vec![0.0; p], &[]);
         let du_iso: Vec<Jet2> = (0..p).map(|u| Jet2::primary(0.0, u, p)).collect();
-        let jets_iso = cell_coeff_jets(&da_iso, base_c, &fixed, g_axis, &da_iso, &du_iso);
+        let ab_iso = ab_monomials(&da_iso, &du_iso[g_axis]);
+        let jets_iso = cell_coeff_jets(base_c, &fixed, g_axis, &ab_iso, &du_iso);
         for k in 0..4 {
             let hgg = jets_iso[k].h[g_axis * p + g_axis];
             assert!(
@@ -5901,12 +4487,8 @@ mod moment_engine_tests {
             seeded(dc_da0[3], dc_daa[3]),
         ];
         let template = seeded(0.0, 0.0);
-        let edge_l = seeded(zl, 0.0); // fixed edge: no motion
-        let edge_r = seeded(zr, 0.0);
         let numeric0 = moments_at(0.0);
-        let d_jet = flex_timepoint_d_cell(
-            &template, &c_jets, &chi_jets, &edge_l, true, &edge_r, true, &numeric0,
-        );
+        let d_jet = flex_timepoint_d_cell(&template, &c_jets, &chi_jets, None, None, &numeric0);
 
         assert!(
             (d_jet.value() - d_scalar(0.0)).abs() <= 1e-10 * (1.0 + d_scalar(0.0).abs()),
@@ -5961,7 +4543,7 @@ mod moment_engine_tests {
         let a_jet = seeded(0.3, a_u);
         let da = tangent_jet(&a_jet);
         let du: Vec<Jet2> = (0..p).map(|u| seeded(0.0, v[u])).collect();
-        let chi = cell_chi_poly_jets(&a_jet, &fixed, g_axis, &da, &du);
+        let chi = cell_chi_poly_jets(&fixed, g_axis, &ab_monomials(&da, &du[g_axis]), &du);
 
         let chi_scalar = |theta: f64| -> [f64; 4] {
             let da = a_u * theta;
@@ -6590,288 +5172,6 @@ mod moment_engine_tests {
         );
     }
 
-    fn make_complete_family_map_fixture() -> (SurvivalMarginalSlopeFamily, Vec<ParameterBlockState>)
-    {
-        let mut family = make_ghw_flex_family(1);
-        let knots = Array1::from(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
-        let degree = 3usize;
-        let wiggle_width = time_wiggle_basis_ncols(&knots, degree).expect("timewiggle basis width");
-        let time_width = 1 + wiggle_width;
-        let mut entry_design = Array2::zeros((1, time_width));
-        let mut exit_design = Array2::zeros((1, time_width));
-        let mut derivative_design = Array2::zeros((1, time_width));
-        entry_design[[0, 0]] = 0.25;
-        exit_design[[0, 0]] = 0.45;
-        derivative_design[[0, 0]] = 0.15;
-        family.design_entry = DesignMatrix::from(entry_design);
-        family.design_exit = DesignMatrix::from(exit_design);
-        family.design_derivative_exit = DesignMatrix::from(derivative_design);
-        family.offset_entry = Arc::new(Array1::from(vec![0.20]));
-        family.offset_exit = Arc::new(Array1::from(vec![0.35]));
-        family.derivative_offset_exit = Arc::new(Array1::from(vec![0.80]));
-        family.marginal_design = DesignMatrix::from(
-            Array2::from_shape_vec((1, 1), vec![0.30]).expect("marginal fixture shape"),
-        );
-        family.slope_layout = DesignMatrix::from(
-            Array2::from_shape_vec((1, 1), vec![0.40]).expect("slope fixture shape"),
-        )
-        .into();
-        family.influence_absorber = Some(
-            Array2::from_shape_vec((1, 2), vec![0.20, -0.15]).expect("influence fixture shape"),
-        );
-        family.time_wiggle_knots = Some(knots);
-        family.time_wiggle_degree = Some(degree);
-        family.time_wiggle_ncols = wiggle_width;
-        family.event = Arc::new(Array1::from(vec![1.0]));
-        family.weights = Arc::new(Array1::from(vec![0.9]));
-        family.z =
-            Arc::new(Array2::from_shape_vec((1, 1), vec![0.2]).expect("score fixture shape"));
-        family.gaussian_frailty_sd = Some(0.6);
-
-        let mut beta_time = Array1::zeros(time_width);
-        beta_time[0] = 0.10;
-        for local in 0..wiggle_width {
-            beta_time[1 + local] = 0.006 + 0.002 * local as f64;
-        }
-        let beta_marginal = Array1::from(vec![0.12]);
-        let beta_slope = Array1::from(vec![0.20]);
-        let score_width = family
-            .score_warp
-            .as_ref()
-            .expect("score runtime")
-            .basis_dim();
-        let link_width = family.link_dev.as_ref().expect("link runtime").basis_dim();
-        let beta_score =
-            Array1::from_iter((0..score_width).map(|axis| 0.004 * (1.0 + axis as f64)));
-        let beta_link = Array1::from_iter((0..link_width).map(|axis| -0.003 + 0.001 * axis as f64));
-        let beta_influence = Array1::from(vec![0.03, -0.02]);
-        let time_eta = family.design_exit.dot_row(0, &beta_time) + family.offset_exit[0];
-        let marginal_eta = family.marginal_design.dot_row(0, &beta_marginal);
-        let slope_eta = family
-            .slope_layout
-            .coefficient_design()
-            .dot_row(0, &beta_slope);
-        let states = vec![
-            ParameterBlockState {
-                beta: beta_time,
-                eta: Array1::from(vec![time_eta]),
-            },
-            ParameterBlockState {
-                beta: beta_marginal,
-                eta: Array1::from(vec![marginal_eta]),
-            },
-            ParameterBlockState {
-                beta: beta_slope,
-                eta: Array1::from(vec![slope_eta]),
-            },
-            ParameterBlockState {
-                beta: beta_score,
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_link,
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_influence,
-                eta: Array1::zeros(1),
-            },
-        ];
-        (family, states)
-    }
-
-    #[test]
-    fn complete_family_map_owns_every_coefficient_block_and_log_sigma_scale_stack() {
-        let (family, states) = make_complete_family_map_fixture();
-        let primary = flex_primary_slices(&family);
-        let slices = block_slices(&family, &states);
-        let sigma = family.gaussian_frailty_sd.expect("fixture sigma");
-        let sigma2 = sigma * sigma;
-        let alpha = sigma2 / (1.0 + sigma2);
-        let scale = family.probit_frailty_scale();
-        let first = FlexFamilyRowDirection {
-            entry: 0.07,
-            exit: -0.04,
-            derivative_exit: 0.03,
-            probit_scale: -scale * alpha,
-        };
-        let second = FlexFamilyRowDirection {
-            entry: -0.02,
-            exit: 0.05,
-            derivative_exit: -0.01,
-            probit_scale: scale * alpha * (3.0 * alpha - 2.0),
-        };
-        let jets = family
-            .build_flex_family_coefficient_jets::<Jet2>(
-                0, &states, &primary, &slices, first, second, None,
-            )
-            .expect("complete family coefficient map");
-        let q = family
-            .row_dynamic_q_geometry(0, &states)
-            .expect("analytic dynamic q geometry");
-        let check = |actual: f64, expected: f64, channel: &str| {
-            let tolerance = 1024.0 * f64::EPSILON * (1.0 + actual.abs().max(expected.abs()));
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "{channel}: actual={actual:.17e}, expected={expected:.17e}, tolerance={tolerance:.3e}"
-            );
-        };
-        for local in 0..slices.time.len() {
-            let axis = slices.time.start + local;
-            check(jets.q0.v.g[axis], q.dq0_time[local], "q0 time");
-            check(jets.q1.v.g[axis], q.dq1_time[local], "q1 time");
-            check(jets.qd1.v.g[axis], q.dqd1_time[local], "qd1 time");
-        }
-        for local in 0..slices.marginal.len() {
-            let axis = slices.marginal.start + local;
-            check(jets.q0.v.g[axis], q.dq0_marginal[local], "q0 marginal");
-            check(jets.q1.v.g[axis], q.dq1_marginal[local], "q1 marginal");
-            check(jets.qd1.v.g[axis], q.dqd1_marginal[local], "qd1 marginal");
-        }
-        assert_eq!(
-            jets.g.v.g[slices.slope.start],
-            family.slope_layout.coefficient_design().to_dense()[[0, 0]],
-        );
-        let h_primary = primary.h.as_ref().expect("score primary").start;
-        let h_coefficient = slices.score_warp.as_ref().expect("score slice").start;
-        assert_eq!(jets.du[h_primary].v.g[h_coefficient], 1.0);
-        let w_primary = primary.w.as_ref().expect("link primary").start;
-        let w_coefficient = slices.link_dev.as_ref().expect("link slice").start;
-        assert_eq!(jets.du[w_primary].v.g[w_coefficient], 1.0);
-        let influence_primary = primary.infl.expect("influence primary");
-        let influence_range = slices.influence.as_ref().expect("influence slice");
-        assert_eq!(jets.du[influence_primary].v.g[influence_range.start], 0.20);
-        assert_eq!(
-            jets.du[influence_primary].v.g[influence_range.start + 1],
-            -0.15
-        );
-        assert_eq!(jets.scale_ratio.v.value(), 1.0);
-        check(jets.scale_ratio.g.value(), -alpha, "ds/s");
-        check(
-            jets.scale_ratio.h.value(),
-            alpha * (3.0 * alpha - 2.0),
-            "d2s/s",
-        );
-        assert!(jets.scale_ratio.g.g.iter().all(|value| *value == 0.0));
-        assert!(jets.scale_ratio.h.h.iter().all(|value| *value == 0.0));
-    }
-
-    #[test]
-    fn complete_family_row_dual2_jet2_and_jet3_share_channels_without_fd() {
-        let (family, states) = make_complete_family_map_fixture();
-        let slices = block_slices(&family, &states);
-        let scale = family.probit_frailty_scale();
-        let first = FlexFamilyRowDirection {
-            entry: 0.04,
-            exit: -0.03,
-            derivative_exit: 0.02,
-            probit_scale: -0.08 * scale,
-        };
-        let second = FlexFamilyRowDirection {
-            entry: -0.01,
-            exit: 0.025,
-            derivative_exit: 0.015,
-            probit_scale: 0.03 * scale,
-        };
-        let order2 = family
-            .flex_family_direction_row_terms(0, &states, first, second, None)
-            .expect("Dual2<Jet2> family row");
-        let direction =
-            Array1::from_iter((0..slices.total).map(|axis| -0.035 + 0.007 * (axis % 9) as f64));
-        let order3 = family
-            .flex_family_direction_row_terms(0, &states, first, second, Some(&direction))
-            .expect("Dual2<Jet3> family row");
-        let assert_same = |left: &FlexFamilyCoefficientTerms,
-                           right: &FlexFamilyCoefficientTerms,
-                           channel: &str| {
-            assert_eq!(
-                left.objective.to_bits(),
-                right.objective.to_bits(),
-                "{channel} V"
-            );
-            for axis in 0..slices.total {
-                assert_eq!(
-                    left.gradient[axis].to_bits(),
-                    right.gradient[axis].to_bits(),
-                    "{channel} g[{axis}]"
-                );
-                for other in 0..slices.total {
-                    assert_eq!(
-                        left.hessian[[axis, other]].to_bits(),
-                        right.hessian[[axis, other]].to_bits(),
-                        "{channel} H[{axis},{other}]"
-                    );
-                }
-            }
-        };
-        assert_same(&order2.first, &order3.first, "first");
-        assert_same(&order2.second, &order3.second, "second");
-        let drift = order3.directional.expect("nonzero Jet3 beta drift");
-        let expected_value = order2.first.gradient.dot(&direction);
-        let tolerance =
-            |actual: f64, expected: f64| 1.0e-10 * (1.0 + actual.abs().max(expected.abs()));
-        assert!(
-            (drift.objective - expected_value).abs() <= tolerance(drift.objective, expected_value),
-            "family beta drift V {} != g·d {}",
-            drift.objective,
-            expected_value,
-        );
-        for axis in 0..slices.total {
-            let expected_gradient = order2.first.hessian.row(axis).dot(&direction);
-            assert!(
-                (drift.gradient[axis] - expected_gradient).abs()
-                    <= tolerance(drift.gradient[axis], expected_gradient),
-                "family beta drift g[{axis}] {} != H[row]·d {}",
-                drift.gradient[axis],
-                expected_gradient,
-            );
-        }
-        assert!(drift.hessian.iter().all(|value| value.is_finite()));
-        assert!(drift.hessian.iter().any(|value| *value != 0.0));
-
-        // A design direction is not a beta direction: its epsilon seed owns
-        // both X_psi beta and X_psi.  With the fixture's scalar marginal
-        // design this gives two independent analytic identities, including
-        // the pullback-map contribution to the marginal score.
-        let x = family.marginal_design.to_dense()[[0, 0]];
-        let x_psi = 0.17;
-        let beta = states[1].beta[0];
-        let design = family
-            .flex_family_design_direction_row_terms(
-                0,
-                &states,
-                first,
-                second,
-                1,
-                &Array1::from(vec![x_psi]),
-            )
-            .expect("Dual2<Jet3> family-by-design row");
-        assert_same(&order2.first, &design.first, "design first base");
-        assert_same(&order2.second, &design.second, "design second base");
-        let design_drift = design.directional.expect("nonzero design drift");
-        let marginal_axis = slices.marginal.start;
-        let h_psi = x_psi * beta;
-        let expected_design_objective = order2.first.gradient[marginal_axis] * h_psi / x;
-        assert!(
-            (design_drift.objective - expected_design_objective).abs()
-                <= tolerance(design_drift.objective, expected_design_objective),
-            "family-by-design objective {} != analytic {}",
-            design_drift.objective,
-            expected_design_objective,
-        );
-        let expected_design_score = x_psi * order2.first.gradient[marginal_axis] / x
-            + h_psi * order2.first.hessian[[marginal_axis, marginal_axis]] / x;
-        assert!(
-            (design_drift.gradient[marginal_axis] - expected_design_score).abs()
-                <= tolerance(design_drift.gradient[marginal_axis], expected_design_score,),
-            "family-by-design marginal score {} != analytic pullback {}",
-            design_drift.gradient[marginal_axis],
-            expected_design_score,
-        );
-        assert!(design_drift.hessian.iter().all(|value| value.is_finite()));
-        assert!(design_drift.hessian.iter().any(|value| *value != 0.0));
-    }
-
     /// `flex_timepoint_inputs_generic` at Jet4 must match a scalar finite difference
     /// of the real intercept solve with active score-warp and link-deviation primaries.
     #[test]
@@ -7047,7 +5347,6 @@ mod moment_engine_tests {
                 .map(|u| Jet4::primary(0.0, u, p, dir1[u], dir2[u]))
                 .collect();
             let q_jet4 = add_const(&du4[primary.q1], q1);
-            let scale_ratio4 = const_jet_like(&template4, 1.0);
             let residual_probe = |a: &Jet4| {
                 calibration_residual_jet(
                     a,
@@ -7055,7 +5354,6 @@ mod moment_engine_tests {
                     primary.g,
                     &du4,
                     &q_jet4,
-                    &scale_ratio4,
                     &calibration,
                 )
             };
@@ -7114,7 +5412,6 @@ mod moment_engine_tests {
             primary.g,
             primary.infl,
             &q_jet4,
-            &const_jet_like(&template4, 1.0),
             z_obs,
             o_infl,
             obs_coeff,
