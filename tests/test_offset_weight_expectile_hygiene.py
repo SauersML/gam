@@ -4,7 +4,7 @@ pyGAM audit findings (bench/pygam_audit):
 
 * **F9** — an all-zero or 0/1 offset column was stored as a ``binary`` schema
   column at fit time, so any other offset at predict time was refused
-  (``column 'off' is binary in schema``). An offset or a prior weight is
+  (``column 'off' holds only 0 and 1``). An offset or a prior weight is
   real-valued by role, whatever values the training rows held.
 * **F10** — ``expectile_tau`` was silently ignored unless the family was
   expectile, and ``expectile_tau=1.5`` was accepted there. The asymmetry is a

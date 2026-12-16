@@ -4380,7 +4380,7 @@ mod tests {
         )
         .expect_err("1e-13 is not a binary code");
         assert!(
-            near_code.to_string().contains("expected 0 or 1"),
+            near_code.to_string().contains("column 'b' holds only 0 and 1"),
             "{near_code}"
         );
         let invalid_code =
