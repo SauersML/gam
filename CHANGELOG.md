@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
+  start for all causes, where the marginal likelihood can have no value, and were then refused.
+
+- **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
+  also refused smoothing parameters that the search only passed through, most often its first point,
+  so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
+  event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
+  stop before their search begins.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -261,9 +270,10 @@
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
   smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
-  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
-  very small detail beside them can be lost.
+  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
+  with a trend about 10,000 times the noise or more still does, because the search for its own
+  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
+  factor or random effect do count, so very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to
