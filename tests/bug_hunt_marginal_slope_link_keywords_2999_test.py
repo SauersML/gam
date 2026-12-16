@@ -1,14 +1,14 @@
-"""gam#2999: ``family="bernoulli-marginal-slope"`` read neither ``link=`` nor ``flexible_link=``.
+"""gam#2999: ``family="bernoulli-marginal-slope"`` didn't read ``link=``.
 
-``link="logit"`` (or cloglog, sas, ``flexible(probit)``) and ``flexible_link=True`` all fitted
-and predicted bit-identically to the plain probit fit, while the same links written in the
-formula were refused. The keywords are now read on the one path the formula takes:
+``link="logit"`` (or cloglog, sas, ``flexible(probit)``) fitted and predicted bit-identically to
+the plain probit fit, while the same links written in the formula were refused. The keyword is
+now read on the one path the formula takes:
 
 * a non-probit ``link=`` is refused, naming the argument and its value, on survival
   marginal-slope as well;
 * ``link="probit"`` is the family's own link, so the fit is the default one;
-* ``flexible_link=True`` and ``link="flexible(probit)"`` fit the default link deviation, the
-  model the formula's ``linkwiggle()`` gives, coefficient for coefficient.
+* ``link="flexible(probit)"`` fits the default link deviation, the model the formula's
+  ``linkwiggle()`` gives, coefficient for coefficient.
 """
 
 from __future__ import annotations
@@ -61,12 +61,12 @@ def test_link_probit_is_the_default_fit() -> None:
                           _predictions(_fit("y ~ s(x, k=5)")))
 
 
-@pytest.mark.parametrize("extra", [{"flexible_link": True}, {"link": "flexible(probit)"}])
-def test_a_flexible_link_keyword_fits_the_formula_linkwiggle(extra: dict) -> None:
-    keyword = _fit("y ~ s(x, k=5)", **extra)
+def test_a_flexible_link_keyword_fits_the_formula_linkwiggle() -> None:
+    keyword = _fit("y ~ s(x, k=5)", link="flexible(probit)")
     formula = _fit("y ~ s(x, k=5) + linkwiggle()")
     plain = _fit("y ~ s(x, k=5)")
-    assert keyword._coefficient_state() == formula._coefficient_state()
+    assert np.array_equal(keyword.coefficients, formula.coefficients)
+    assert np.array_equal(keyword.summary().covariance, formula.summary().covariance)
     assert np.array_equal(_predictions(keyword), _predictions(formula))
     assert not np.array_equal(_predictions(keyword), _predictions(plain)), (
         "the flexible link must change the fit, not be dropped"

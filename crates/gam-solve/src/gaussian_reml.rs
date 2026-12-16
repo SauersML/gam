@@ -11,9 +11,7 @@ use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
-use ndarray::{
-    Array1, Array2, ArrayView1, ArrayView2, Axis, s,
-};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use opt::{DecrementBands, ObjectiveEvalError, SecondOrderSample};
 
 mod affine_face;
@@ -8469,5 +8467,17 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
             "the disputed band's contribution {disputed_trace} does not clear the bound \
              {bound:e}; the assertion above cannot distinguish the two predicates"
         );
+    }
+
+    /// A penalty that vanishes on the null space of the design leaves it unidentified (#3090).
+    #[test]
+    fn a_design_that_the_penalty_does_not_identify_is_refused() {
+        let design = array![[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]];
+        let response = array![[1.0], [2.0], [4.0]];
+        let blind = array![[1.0, 1.0], [1.0, 1.0]];
+        assert!(matches!(
+            prepare_gaussian_reml(design.view(), response.view(), blind.view(), None, None, None),
+            Err(EstimationError::ModelIsUnidentified { .. })
+        ));
     }
 }

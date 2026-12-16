@@ -8,7 +8,7 @@
 use crate::error::DataError;
 use crate::levels::LevelInterner;
 use crate::table::{
-    ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn, UnseenCategoryPolicy, is_binary_value,
+    ColumnKindTag, EncodedDataset, SchemaColumn, UnseenCategoryPolicy, is_binary_value,
 };
 use ndarray::Array2;
 use rayon::prelude::*;
@@ -179,16 +179,12 @@ impl TableBuilder {
         self.values
             .par_chunks_mut(BLOCK_ROWS * shape.1.max(1))
             .for_each(|rows| recode(rows, shape.1, &ranks));
-        Ok(EncodedDataset {
-            headers,
-            values: Array2::from_shape_vec(shape, self.values).map_err(|error| {
-                DataError::EncodingFailure {
-                    reason: format!("failed to shape the encoded table: {error}"),
-                }
-            })?,
-            column_kinds: columns.iter().map(|column| column.kind).collect(),
-            schema: DataSchema { columns },
-        })
+        let values = Array2::from_shape_vec(shape, self.values).map_err(|error| {
+            DataError::EncodingFailure {
+                reason: format!("failed to shape the encoded table: {error}"),
+            }
+        })?;
+        Ok(EncodedDataset::new(columns, values))
     }
 }
 

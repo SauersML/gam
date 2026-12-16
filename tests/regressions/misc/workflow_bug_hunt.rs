@@ -102,7 +102,7 @@ fn resolve_family_binomial_with_explicit_link_overrides_default_logit() {
         ("cloglog", StandardLink::CLogLog),
         ("logit", StandardLink::Logit),
     ] {
-        let link_choice = parse_link_choice(Some(link_name), false)
+        let link_choice = parse_link_choice(Some(link_name))
             .expect("link should parse")
             .expect("link choice should not be None when raw was provided");
         let resolved = resolve_family(
@@ -215,7 +215,7 @@ fn materialize_standard_request_keeps_full_likelihood_spec_for_sas_link() {
 fn resolve_family_explicit_family_does_not_infer_conflicting_family_from_link() {
     // beta + logit: legal (logit-inferred Binomial must not displace Beta).
     let y_unit = array![0.1, 0.5, 0.9, 0.3];
-    let logit = parse_link_choice(Some("logit"), false)
+    let logit = parse_link_choice(Some("logit"))
         .expect("logit parses")
         .expect("logit choice present");
     for family in ["beta", "beta-logit"] {
@@ -238,7 +238,7 @@ fn resolve_family_explicit_family_does_not_infer_conflicting_family_from_link() 
 
     // tweedie + log: legal (log-inferred Poisson/Gamma must not displace Tweedie).
     let y_count = array![0.0, 1.0, 2.0, 3.0];
-    let log = parse_link_choice(Some("log"), false)
+    let log = parse_link_choice(Some("log"))
         .expect("log parses")
         .expect("log choice present");
     for family in ["tweedie(p=1.5)", "tweedie-log(p=1.5)"] {
@@ -279,7 +279,7 @@ fn resolve_family_explicit_family_does_not_infer_conflicting_family_from_link() 
 #[test]
 fn resolve_family_rejects_genuinely_illegal_family_link_pairs() {
     let y_unit = array![0.1, 0.5, 0.9, 0.3];
-    let log = parse_link_choice(Some("log"), false)
+    let log = parse_link_choice(Some("log"))
         .expect("log parses")
         .expect("log choice present");
     let err = resolve_family(
@@ -297,7 +297,7 @@ fn resolve_family_rejects_genuinely_illegal_family_link_pairs() {
     );
 
     let y = array![0.0, 1.0, 1.0, 0.0];
-    let logit = parse_link_choice(Some("logit"), false)
+    let logit = parse_link_choice(Some("logit"))
         .expect("logit parses")
         .expect("logit choice present");
     let err = resolve_family(

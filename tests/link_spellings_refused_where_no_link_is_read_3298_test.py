@@ -1,8 +1,8 @@
 """gam#3298: a link spelling the fit never reads is refused by name.
 
 The multinomial family fixes its softmax link, and the Weibull survival
-likelihood has no link at all. Each accepted ``link=``, ``flexible_link=True``
-or a formula ``link(...)`` and fit bit-identically without it, so a user who
+likelihood has no link at all. Each accepted ``link=`` or a formula
+``link(...)`` and fit bit-identically without it, so a user who
 asked for a probit multinomial got a logit one with no word. Each spelling is
 now refused, naming the spelling.
 """
@@ -35,7 +35,6 @@ def _survival_data() -> dict[str, list]:
     ("formula", "options", "spelling"),
     [
         ("y ~ s(x)", {"link": "probit"}, 'link="probit"'),
-        ("y ~ s(x)", {"flexible_link": True}, "flexible_link=True"),
         ("y ~ s(x) + link(type=probit)", {}, "link(type=probit)"),
     ],
 )
@@ -48,18 +47,11 @@ def test_the_multinomial_family_refuses_every_link_spelling(formula, options, sp
     gamfit.fit(data, "y ~ s(x)", family="multinomial")
 
 
-@pytest.mark.parametrize(
-    ("options", "spelling"),
-    [
-        ({"link": "logit"}, 'link="logit"'),
-        ({"flexible_link": True}, "flexible_link=True"),
-    ],
-)
-def test_the_weibull_survival_likelihood_refuses_every_link_spelling(options, spelling) -> None:
+def test_the_weibull_survival_likelihood_refuses_a_link() -> None:
     data = _survival_data()
     with pytest.raises(gamfit.errors.GamfitError, match="weibull") as refused:
-        gamfit.fit(data, "Surv(time, event) ~ s(x)", survival_likelihood="weibull", **options)
-    assert spelling in str(refused.value)
+        gamfit.fit(data, "Surv(time, event) ~ s(x)", survival_likelihood="weibull", link="logit")
+    assert 'link="logit"' in str(refused.value)
     gamfit.fit(data, "Surv(time, event) ~ s(x)", survival_likelihood="weibull")
 
 
@@ -67,8 +59,8 @@ def test_the_weibull_survival_likelihood_refuses_every_link_spelling(options, sp
     ("formula", "options"),
     [
         ("Surv(time, event) ~ x + link(type=loglog)", {"link": "flexible(loglog)"}),
-        ("Surv(time, event) ~ x + link(type=cauchit)", {"flexible_link": True}),
-        ("Surv(time, event) ~ x", {"link": "loglog", "flexible_link": True}),
+        ("Surv(time, event) ~ x + link(type=flexible(cauchit))", {}),
+        ("Surv(time, event) ~ x", {"link": "flexible(loglog)"}),
     ],
 )
 def test_survival_location_scale_reads_a_flexible_request_from_every_spelling(
