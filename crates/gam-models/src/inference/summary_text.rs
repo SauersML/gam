@@ -4,12 +4,12 @@
 //! It reads only the [`SummaryPayload`] that `Model.summary().to_dict()`
 //! serializes, so the printed report and the dictionary cannot disagree, and
 //! every surface prints the same bytes for the same model. Numbers use
-//! [`gam_report::format_significant`], the `%g` form the other report
+//! [`crate::report::format_significant`], the `%g` form the other report
 //! surfaces share. An absent quantity prints the reason the payload carries for
 //! it; nothing prints a stand-in number.
 
 use crate::inference::saved_summary::{SummaryConvergence, SummaryPayload};
-use gam_report::{criterion_row, format_significant};
+use crate::report::{criterion_row, format_significant};
 use gam_solve::estimate::ParametricTest;
 use std::fmt::Write as _;
 

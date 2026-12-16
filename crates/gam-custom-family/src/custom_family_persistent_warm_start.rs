@@ -7,7 +7,7 @@
 
 use crate::{CachedInnerMode, ConstrainedWarmStart, normalize_active_sets};
 use gam_linalg::matrix::DesignMatrix;
-use gam_model_api::families::custom_family::{BlockwiseFitOptions, CustomFamily};
+use gam_problem::custom_family::{BlockwiseFitOptions, CustomFamily};
 use gam_problem::{CustomFamilyError, ParameterBlockSpec, PenaltyMatrix};
 use gam_runtime::warm_start::Fingerprinter;
 use gam_solve::persistent_warm_start::{

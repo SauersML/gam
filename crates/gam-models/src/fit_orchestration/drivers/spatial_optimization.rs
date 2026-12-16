@@ -5019,7 +5019,7 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     analytic_joint_hessian_available: bool,
     disable_fixed_point: bool,
     walk_signals: Option<crate::exact_mode_branch::OuterWalkSignals>,
-    outer_derivative_policy: gam_model_api::families::custom_family::OuterDerivativePolicy,
+    outer_derivative_policy: gam_problem::custom_family::OuterDerivativePolicy,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
     mut exact_efs_fn: ExactEfsFn,

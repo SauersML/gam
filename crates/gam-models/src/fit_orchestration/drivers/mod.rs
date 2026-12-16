@@ -24,7 +24,7 @@ use gam_custom_family::{
     fit_custom_family_arming_on_evidence,
 };
 
-use gam_model_kernels::bernoulli_link::{
+use crate::bernoulli_link::{
     bernoulli_natural_negative_hessian_third_derivative, bernoulli_natural_observation,
 };
 
@@ -50,7 +50,7 @@ use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 
 use gam_linalg::matrix::{DesignBlock, DesignMatrix, RandomEffectOperator, SymmetricMatrix};
 
-use gam_spec::{
+use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily,
     SasLinkState, StandardLink,
 };

@@ -184,7 +184,7 @@ pub fn select_topology(
     let formula = if request.formula.contains('~') {
         request.formula.to_string()
     } else {
-        let config = gam_config::parse_fit_config_json(request.config_json)?;
+        let config = gam_models::fit_request::parse_fit_config_json(request.config_json)?;
         auto_topology_formula(dataset, request.formula, &config)?
     };
     let latents = document.get("latent_coordinates").and_then(serde_json::Value::as_object);
@@ -248,7 +248,7 @@ pub fn select_topology(
                 Some(latent) => Some(retopologized_document(&document, latent, &name)?),
                 None => request.config_json.map(str::to_string),
             };
-            let config = gam_config::parse_fit_config_json(config_json.as_deref())?;
+            let config = gam_models::fit_request::parse_fit_config_json(config_json.as_deref())?;
             Ok((formula, config))
         });
         let (formula, config) = match prepared {
