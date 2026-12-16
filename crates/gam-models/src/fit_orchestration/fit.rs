@@ -2661,7 +2661,8 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
-/// The penalties of a survival fit in the form the average over their strengths reads.
+/// The penalties of a survival fit in the form the average over their strengths reads. One that
+/// restrains nothing keeps its place among the strengths.
 fn survival_canonical_penalties(
     penalty_blocks: &[PenaltyBlock],
     p: usize,
@@ -2670,20 +2671,33 @@ fn survival_canonical_penalties(
         .iter()
         .enumerate()
         .map(|(index, block)| {
-            gam_terms::construction::canonicalize_penalty_spec_declared(
-                &gam_terms::PenaltySpec::Block {
-                    local: block.matrix.clone(),
-                    col_range: block.range.clone(),
-                    structure_hint: None,
-                    op: None,
-                },
-                p,
-                index,
-                block.nullspace_dim,
-                "survival smoothing correction",
-            )
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("penalty {index} has a strength but restrains nothing"))
+            let width = block.range.len();
+            let canonical = if width == 0 {
+                None
+            } else {
+                gam_terms::construction::canonicalize_penalty_spec_declared(
+                    &gam_terms::PenaltySpec::Block {
+                        local: block.matrix.clone(),
+                        col_range: block.range.clone(),
+                        structure_hint: None,
+                        op: None,
+                    },
+                    p,
+                    index,
+                    block.nullspace_dim,
+                    "survival smoothing correction",
+                )
+                .map_err(|error| error.to_string())?
+            };
+            Ok(canonical.unwrap_or_else(|| gam_terms::construction::CanonicalPenalty {
+                root: Array2::zeros((0, width)).into_shared(),
+                col_range: block.range.clone(),
+                total_dim: p,
+                nullity: width,
+                local: Array2::zeros((width, width)).into_shared(),
+                positive_eigenvalues: Vec::new(),
+                op: None,
+            }))
         })
         .collect()
 }

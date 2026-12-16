@@ -186,6 +186,30 @@ fn the_units_of_an_unpenalized_column_do_not_matter() {
     assert_close(&scaled, &plain, 1e-6);
 }
 
+/// A penalty that restrains nothing keeps its place among the strengths and changes nothing.
+#[test]
+fn a_penalty_that_restrains_nothing_changes_nothing() {
+    let mut example = Example::new();
+    let strengths = array![1.5, 0.6, 5.0];
+    let inverse = example.at(&strengths.slice(s![..2]).to_owned()).1;
+    let rho_covariance = Array2::from_diag(&array![0.5, 0.3, 0.7]);
+    let correction = |example: &Example| {
+        let count = example.penalties.len();
+        QuadraticFit {
+            gram: &example.gram,
+            response: &example.response,
+            penalties: &example.penalties,
+            strengths: &strengths.slice(s![..count]).to_owned(),
+            noise: NoiseVariance::Known(0.4),
+        }
+        .smoothing_correction(&inverse, &rho_covariance.slice(s![..count, ..count]).to_owned())
+        .expect("a correction")
+    };
+    let without = correction(&example);
+    example.penalties.push(penalty(Array2::zeros((0, 3)), 1, 4));
+    assert_close(&correction(&example), &without, 1e-12);
+}
+
 /// Coefficients that no row touches have no best strength and no average.
 #[test]
 fn a_penalty_without_data_has_no_average() {

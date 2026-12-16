@@ -4143,7 +4143,9 @@ where
             ));
         }
 
-        // Vp = Vb + J·V_ρ·Jᵀ, both terms on the SAME dispersion (variance) scale.
+        // Vp = Vb + C, both terms on the SAME dispersion (variance) scale. `C` is `J·V_ρ·Jᵀ` with
+        // each parameter's own part exchanged for the average over it (`crate::strength_average`),
+        // which carries the same units.
         //
         // The smoothing correction is built from the coefficient sensitivities
         // J = dβ̂/dρ = −H⁻¹(λ_k S_k β̂), which are linear in β̂, and from
@@ -4162,7 +4164,7 @@ where
         // constraints. `beta_covariance` is then already truncated to the feasible set,
         // `Σ_π = Σ − GΔGᵀ`, and `Σ_π + J·V_ρ·Jᵀ` is the covariance of no law: on
         // `y ~ s(x, shape=convex)` it published a negative variance. The corrected law is
-        // the Gaussian of covariance `Σ + J·V_ρ·Jᵀ` and the same slope at the mode, truncated once.
+        // the Gaussian of covariance `Σ + C` and the same slope at the mode, truncated once.
         //
         // It is not the average of the truncated laws over a normal law for `log λ`. The
         // average over `δ = ρ − ρ̂` is `V(ρ̂) + V′·E[δ] + ½·V″·V_ρ + J·V_ρ·Jᵀ` to first order

@@ -200,7 +200,22 @@
   re-derives it on the training rows, and a later freeze keeps the re-derived one. Prediction
   replays the fit's `R` bit for bit.
 
-- **One smoothing-corrected covariance for every fit: `V + J·V_ρ·Jᵀ`, truncated once to the
+- **A smooth or a group effect whose smoothing parameter ran to its limit no longer gets the
+  interval of a term that is known to be flat** (gam#4631). Where the data hardly support a bend, the
+  best smoothing parameter is infinite and the curve is a straight line. The standard error then
+  treated the line as certain. On simulated tables of 150 rows with a wavy truth, the 95 % band of
+  such a curve held the truth in 32 % of cases with a Gaussian response and in 29 % with heavily
+  censored Weibull times; where the smooth kept a bend it was 93 %. The covariance of a standard fit
+  and of a single-cause survival fit is now averaged over each smoothing parameter by an integral
+  along one line, without a refit. Beforehand every number of degrees of freedom of the term is
+  equally likely. The curve stays where it was, and its distance from the average counts as variance.
+  An interval can also become narrower, where the chosen parameter smooths less than most of those
+  the data allow, so a corrected standard error can lie below the conditional one. For a response
+  that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
+  Other survival and location-scale models, and fits too large for a dense covariance, keep the
+  first-order correction. The corrected AIC counts the first-order one everywhere.
+
+- **One smoothing-corrected covariance for constrained and free fits, truncated once to the
   constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
   smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
   unconstrained custom-family fit added the matching term `½ tr(V″ V_ρ)`. Both leave out the shift
@@ -219,12 +234,8 @@
   at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
   through the orthant cubature.
 
-  The narrower intervals can cover less. On 200 simulated tables of thirty weak groups beside a
-  bound that was not active, the 95 % intervals held the truth in 96.5 % of cases and now do in
-  88 %, about as often as those of the fit without the bound. The gap is in the tables whose group
-  variance is estimated at zero, one in six, where they hold it in 64 % of cases; in the others it
-  is 95 %. The extra width had hidden it. An increasing smooth with flat stretches is held in 79 %
-  of cases, where the smooth without the constraint is in 95 %.
+  An increasing smooth with flat stretches covers too little: its 95 % band held the truth in 79 % of
+  cases, where the smooth without the constraint is at 95 %.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
