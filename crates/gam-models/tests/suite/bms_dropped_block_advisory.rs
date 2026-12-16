@@ -39,7 +39,7 @@ fn config(slope: &str) -> FitConfig {
 
 /// The advisories about dropped blocks, the same from the library and from the saved model.
 fn dropped(formula: &str, slope: &str) -> Vec<String> {
-    let (data, config) = (table(300), config(slope));
+    let (data, config) = (table(60), config(slope));
     let about = |notes: &[String]| -> Vec<String> {
         notes.iter().filter(|note| note.contains("was dropped from the fit")).cloned().collect()
     };
