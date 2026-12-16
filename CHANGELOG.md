@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
+  With several penalties on the same coefficients, one form of the gradient used the assembled sum
+  of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
+  lost put 1/2 on the gradient. The check meant to catch this allowed for more the worse the sum
+  was. In `te(x, z)` on 3,000 rows the gradient read 0.500 where the criterion was flat, and the
+  search kept stepping there. (That fit is still slow for another reason.)
+- **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
+  `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
+  in `gamfit.fit`, and the estimators had no such keyword. Write `options={"link": "probit"}`.
+
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
   file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
@@ -120,6 +130,26 @@
   and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
   that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
 
+- **A 2-D or 3-D Duchon or Matérn smooth of very many rows is fitted with one exact sparse
+  Cholesky factor.** This is the residual cascade, which takes over from the dense kernel for
+  Gaussian responses past a certain number of rows. It had three solvers. What changes:
+  - All these fits move at rounding level.
+  - Many rows at few places are fitted. Rows with equal coordinates are merged, with their
+    scatter kept in the residual. 700,000 rows at 30 places were refused before as not positive
+    semidefinite. The rows must lie at no fewer than two more places than there are coordinates.
+  - A response far from zero gets the right smoothing parameter. The residual it is chosen from
+    was 2 % off at a mean of a million noise standard deviations.
+  - A coordinate with a long tail or one far outlier can be refused where it was fitted. The fit
+    stops when the ranges of the coordinates differ by more than a factor of 1,000, and asks
+    you to rescale them. It used to compare their standard deviations.
+  - A saved cascade has a new form, so the saved-model version is 43. Models saved before have to
+    be fitted again.
+  - `gam fit` no longer prints `rel_resid`, and the Rust fit has no `certificate` field.
+
+- **Rust code that nothing in this repository used is gone:** the arrow-Schur solver, the
+  randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, and the
+  dictionary, ANOVA-atom, gated and interchange decoder modules. The Apple-GPU matrix products and
+  the GPU version of the sphere kernel are gone too; the CPU computes both.
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -139,24 +169,55 @@
     Candidates are `"euclidean"`, `"circle"`, `"sphere"`, `"torus"` and `"cylinder"`, or a mapping
     from names to those or to smooths. The constructors in `gamfit.topology` and
     `TopologyAutoSelector` are gone. The result holds `ranked` models, `winner` and `failures`.
-  - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
-    and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
-    `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.
-  - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
-    `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
-    use it, since it needs the derivatives of a decoder that a fit does not have.
+    Candidates rank on `Summary.reml_score`, the one score that compares models with different
+    unpenalized directions. The default was the raw criterion, which does not. `score=` and
+    `score_scale=` are gone, and so are `warnings` and what a `RankedTopology` repeated from its
+    model's summary.
+    `stack_topologies` is gone: it scored held-out rows of every family as Gaussian, with a
+    standard deviation read back from the prediction band. `compare_models` ranks fitted models by
+    their corrected AIC.
+  - **REML on arrays.** `gamfit.reml` has one function per problem, on anything that NumPy reads as
+    numbers. The `state` of a fit gives its gradient: `fit["state"].backward(grad_fitted=...)`. The
+    `*_backward`, `*_positions` and `*_latent` functions are gone.
+  - **Fit options with two spellings.** `link="flexible(probit)"` replaces `flexible_link=True`, and
+    `family="transformation-normal"` replaces `transformation_normal=True` and the command line's
+    `--transformation-normal`. `survival_time_anchor=` is gone: the likelihood and the data choose
+    the anchor of a survival fit.
+  - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
+    Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
+    refuses all of them now.
+  - **Diagnostics.** `diagnose` and `plot` take no `y=`: they read the response of the model. For a
+    binomial model of proportions `diagnose` reported classification scores, with every response
+    above one half as a positive case; it reports the regression scores now. A binomial response of
+    labels, such as `"yes"` and `"no"`, was refused although the fit reads it; it is scored now.
+    `plot_terms` without matplotlib names the extra to install, as `plot` does.
+  - **Tables without names.** Every model reads an array or a list of rows by what it was fitted
+    from: such a table gives `x0`, `x1`, …, and a named one gives its predictors in their order.
+    The names `x0`, `x1`, … won before whenever a named table had columns called so, and columns
+    were swapped without a word.
+  - **Refused now.** `debiased_functional("point", x1=row)` was evaluated at `x1`; `labels` of a
+    `SharedPrecisionGroup` for a model that is not there were ignored; `term_blocks` gave a
+    transformation-normal model the ranges of a model with one coefficient per basis function; and
+    `compare_models` took such a model for a Gaussian one and ranked the two together.
+  - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
+    `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
+    held in memory, and are gone. `concordance(horizon=)` and `risk_score_at` are gone too:
+    `concordance(times, events, risk_score=pred.cumulative_hazard_at(t))` does the same.
+  - **Score recipes.** `transformation_normal_stage1=` takes a `CtnStage1` or a fitted model, and no
+    mapping. `folds` and `seed` were ignored beside `fold_column`; the pair is refused now.
   - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
     `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
     differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and
     `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
-  - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`. A coordinate is
-    a number on the line, which a periodic smooth repeats and which may walk over a pole of a
-    sphere. Before, the search ended half a period from its start and at the poles, the prior
-    jumped where a coordinate wrapped, and a latent of a sphere smooth was kept on the unit circle
-    instead of on latitudes and longitudes. The derivative that moves the points was wrong for a
-    closed axis of a Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power
-    and scales per axis; it now comes from the same basis as the design, and spherical harmonics
-    and `bs=cr` have one too.
+  - **Families.** The model of a categorical response has the one name `"multinomial"`. The
+    spellings `"softmax"`, `"categorical"`, `"categorical-logit"` and `"multinomial-logit"` are gone.
+  - **Latent coordinates.** `fit(latents=, penalties=)`, `LatentCoord`, `gamfit.penalties` and
+    `gamfit.reml.gaussian_reml_optimize_latent` are gone. The criterion of such a fit has no
+    minimum: every row has a point of its own, so the points can follow the response until the
+    residual, and with it the estimated scale, is zero. With 60 rows of `tanh(t)` plus noise and
+    the true precision of the prior, the criterion with the prior is 21 at the true points and
+    −745 next to the response. A search that stopped somewhere on the way returned that place as
+    the fit.
   - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
     `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
     `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as
@@ -165,6 +226,27 @@
     attributes `error_category`, `causes` and `fields` are gone; what `fields` held is in plain
     attributes. `explain_error` is gone, since the messages say more than it did. A check in the
     Python layer raises the same classes.
+  - **Summaries.** `Summary.edf_rank_bound` is gone: it listed the engine's internal states. A smooth
+    whose effective degrees of freedom could not be bounded says so in its row of `smooth_terms`.
+  - Fixed: `validate_formula` refused the `.` term and `family="multinomial"` or described
+    another model than the fit's for them and for `family="expectile"`, counted rows of weight
+    zero, and called every refusal an error in the formula. It builds the request of the fit
+    now and raises the fit's errors. `n_columns` is gone: it was `len(columns)`.
+  - Fixed: `y ~ .` refused a table with a column such as `flipper (mm)`, and a response such as
+    `` `body mass` `` worked in no fit with `.`, `noise_formula`, `slope_formula` or `ctn_stage1`,
+    nor as `GAMRegressor().fit(df, "body mass")`. Names are quoted now wherever the library
+    writes a formula.
+  - Fixed: the `family_name` of a Weibull, location-scale, marginal-slope, latent or
+    competing-risks survival model was "Royston Parmar", and that of a transformation-normal
+    model "Gaussian Identity". They have names of their own, the same before the fit and after it.
+  - Fixed: `predict`, `check`, `sample_replicates` and the other methods on new rows refused a
+    row whose response is missing, though they do not read it. `gam predict` never did.
+  - Fixed: `id_column=` turned identifiers into text, an integer 101 into "101.0", so predictions
+    could not be joined to the table, and integers above 2^53 changed. They come back as they are.
+  - Fixed: `sample` could not draw from a survival model, since it lost the event column.
+  - Fixed: `check` refused a missing label of a `group(g)`, which `predict` takes. It lists what
+    `predict` refuses in each column now. `SchemaIssue.kind` says `missing_level`, `unseen_level`
+    or `schema_mismatch` where it said `schema_error`; `SchemaCheck.from_dict` is gone.
   - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
     conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
     error in the formula.
@@ -188,16 +270,39 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `smooth_significance` gives every smooth the same keys. A smooth with `shape=` has
+    `unavailable_reason="shape_constrained"` in place of the keys `p_value_unavailable` and
+    `explanation`. Both this test and `curvature` are in the Rust library now
+    (`gam::inference::term_reports`).
+  - `curvature` has the verdict `"undetermined"` when the interval contains zero. It said `"flat"`,
+    also for an interval too wide to tell anything.
+  - Posterior draws have `exact` only, no `is_exact`, and no `family_kind`.
+  - Coefficients have names: `Intercept`, `x`, `g[a]`, `s(x)[0]`. The coefficients of `summary()`
+    carry them, posterior draws use them in place of `beta_0`, `beta_1`, and so does `gam sample`.
+  - `Model.term_blocks` gave the terms of a survival model the first coefficients of the fit,
+    which belong to its time basis, and left out the slope formula of a marginal-slope model.
+    Each block has a `predictor` now, and the intercept is called `Intercept`, as in the summary.
   - `Summary` has its fields as attributes only: `summary["deviance"]`, `get`, `to_dict` and
     `extras` are gone, and `dataclasses.asdict(summary)` gives a dict. `gam summary --json`
     writes every field, `null` or an empty list where it left the field out before, and the
     covariance as a list of rows in `covariance`, not in `covariance_n` and `covariance_flat`.
+  - `difference_smooth` returns a table of the kind the model was fitted on, or of any
+    `return_type` that `predict` knows. It gave pandas for all of them but `"list"`, which is gone.
+  - `competing_risks_cif` takes a mapping from names to predictions only; the sequence with
+    `endpoint_names=` is gone.
   - `summary()` of posterior draws is a `pandas.DataFrame` with the mean, the standard deviation
     and the interval of each coefficient. Everything else that it held is on the draws.
   - A multinomial model draws new classes with `sample_replicates`, as other models draw new
     responses; it was `posterior_predict`. Its `predict(..., interval=)` says in `declined` why
     a row has no interval, which was only NaN before, and names its covariance in
     `covariance_source`. `n_iter_` is gone; the summary has the number.
+  - Multinomial models are saved in the same document as every other model, and files from
+    before have to be fitted again. `gam fit` writes them so that a save that fails keeps the
+    old file. The other commands of `gam` read which kind a saved model is from the start of
+    the file, where they used to parse the whole model once before they loaded it.
+  - A fitted model holds its saved bytes once, not twice. `compare_models` takes models only;
+    `gamfit.loads` opens bytes. `build_info()` has no `supported_model_classes`, a list that
+    lacked classes, and no `crate`, `engine_crate`, `python_module` and `abi3`.
   - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
     `SharedPrecisionGroup` objects only. `glm_full_conformal`,
     `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a
@@ -232,6 +337,11 @@
   scatter around one point. It has no upper bound on the curvature, integrates the unknown center
   out of the likelihood, counts `weights`, and refuses responses that reach around the sphere or
   to the end of hyperbolic space.
+  In 20 simulated settings of 4,000 samples each (20 to 240 responses in 1 to 3 dimensions,
+  curvatures -2, 0 and 2.5) the 95% interval held the truth in 93.9% to 98.9% of the samples that
+  it answered. The lowest is 20 responses at 2.5. The highest is 20 widely spread responses at -2,
+  where it refused 2,282 of the 4,000; it refused 537 and 316 in two other settings at -2, and at
+  most 171 in the rest.
 
 - **A Gaussian fit's coefficients stay right when the smoothing is very heavy.** A direct solve
   of the penalized least-squares system loses digits of the data's part once a smoothing
@@ -367,16 +477,22 @@
   held only the error of the population part, so more groups made it narrower and worse, and under
   a curved link the prediction was the value of an average group instead of the average over
   groups. The effect is now `N(0, σ_b²)` with the fitted variance between groups, the law
-  `extend_with_group` gives a level that is added by hand. Standard models only; docs/formulas.md
-  names the cases that still leave the variance out. The variance that measure-jet terms add away from their data now reaches the
-  mean under a curved link too, not only the interval. A fit with such a term and a shape
-  constraint refused every interval; it now gives one without that variance.
+  `extend_with_group` gives a level that is added by hand. In simulated Gaussian data a 95 %
+  interval covers the mean of 91 % of new groups after 20 groups of 10 rows, and of 94 to 95 %
+  with random slopes after 40 groups of 15 rows. Standard models only; docs/formulas.md names the
+  cases that still leave the variance out.
+  The variance that measure-jet terms add away from their data now reaches the mean under a curved
+  link too, not only the interval. A fit with such a term and a shape constraint refused every
+  interval; it now gives one without that variance.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
-  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+  not affected. The predictor of these fits is linear in its coefficients too, so
+  `AffineDesign.matrix` is always its gradient: `eta_gradient` is gone, and with it
+  `coefficient_start`, `coefficient_stop` and `coefficient_slice`, which always covered all
+  coefficients.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
@@ -419,14 +535,18 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **A smooth beside a very steep linear term keeps its shape.** A linear term has a penalty by
+  default. With a trend about 10,000 times the noise or more, the search stopped before that penalty
+  was weak enough, its remainder counted as noise, and `s(z)` in `y ~ x + s(z)` came out too smooth
+  or flat, without a warning. The search now goes on until the penalty no longer counts.
+
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
   smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
-  with a trend about 10,000 times the noise or more still does, because the search for its own
-  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
-  factor or random effect do count, so very small detail beside them can be lost.
+  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
+  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
+  very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to

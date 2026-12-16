@@ -1,9 +1,6 @@
-//! Typed survival-surface interpolation and resource policy.
-//!
-//! Saved survival, cumulative-hazard, hazard, and standard-error matrices all
-//! share one boundary law and one chunk geometry.  Frontends name the surface
-//! kind; they do not supply numeric extrapolation constants or independently
-//! decide when/how to tile the matrix.
+//! The law by which a saved survival, cumulative-hazard, hazard or standard-error curve is read
+//! between and beyond its grid times. Frontends name the kind of curve; they supply no
+//! extrapolation constants.
 
 use ndarray::{Array2, ArrayView1, ArrayView2};
 use rayon::prelude::*;
@@ -20,7 +17,7 @@ fn validate_dense_surface_shape(n_rows: usize, n_columns: usize) -> Result<(), S
     let cap = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     if bytes > cap {
         return Err(format!(
-            "dense survival surface {n_rows}x{n_columns} requires {bytes} bytes, exceeding the current single-materialization cap of {cap} bytes; consume survival chunks or stream CSV instead"
+            "dense survival surface {n_rows}x{n_columns} requires {bytes} bytes, exceeding the current single-materialization cap of {cap} bytes; ask for fewer rows or times at once"
         ));
     }
     Ok(())
@@ -253,28 +250,6 @@ impl<'a> SurvivalSurface<'a> {
             .map_err(|error| format!("failed to assemble survival surface: {error}"))
     }
 
-    /// Evaluate through explicit tiles chosen by the shared resource policy.
-    pub fn interpolate_chunked(
-        &self,
-        query: ArrayView1<'_, f64>,
-        chunk_policy: SurvivalSurfaceChunkPolicy,
-        people_chunk: Option<usize>,
-        time_chunk: Option<usize>,
-    ) -> Result<Array2<f64>, String> {
-        validate_dense_surface_shape(self.values.nrows(), query.len())?;
-        let chunks =
-            chunk_policy.chunks(self.values.nrows(), query.len(), people_chunk, time_chunk)?;
-        let mut output = Array2::<f64>::zeros((self.values.nrows(), query.len()));
-        for chunk in chunks {
-            for row in chunk.row_start..chunk.row_end {
-                for time_index in chunk.time_start..chunk.time_end {
-                    output[[row, time_index]] = self.value_at(row, query[time_index])?;
-                }
-            }
-        }
-        Ok(output)
-    }
-
     /// Pointwise hazard of a stored piecewise-linear cumulative-hazard
     /// surface.
     ///
@@ -345,230 +320,6 @@ impl<'a> SurvivalSurface<'a> {
     }
 }
 
-/// One half-open tile in a row × time surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SurvivalSurfaceChunk {
-    pub row_start: usize,
-    pub row_end: usize,
-    pub time_start: usize,
-    pub time_end: usize,
-}
-
-/// Resource-derived chunk geometry for survival surfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SurvivalSurfaceChunkPolicy {
-    target_cells: usize,
-}
-
-/// Convert a survival-probability matrix to failure probabilities.
-pub fn failure_probability_from_survival(
-    survival: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    validate_dense_surface_shape(survival.nrows(), survival.ncols())?;
-    let values: Result<Vec<f64>, String> = survival
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, value)| {
-            if value.is_nan() {
-                return Ok(f64::NAN);
-            }
-            if !(0.0..=1.0).contains(&value) {
-                return Err(format!(
-                    "survival probability at flat index {index} must lie in [0, 1], got {value}"
-                ));
-            }
-            Ok(1.0 - value)
-        })
-        .collect();
-    Array2::from_shape_vec(survival.dim(), values?)
-        .map_err(|error| format!("failed to assemble failure surface: {error}"))
-}
-
-/// Convert a survival-probability surface to cumulative hazard via
-/// `H = -ln(S)` without a display-oriented probability floor.
-pub fn cumulative_hazard_from_survival(
-    survival: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    validate_dense_surface_shape(survival.nrows(), survival.ncols())?;
-    let values: Result<Vec<f64>, String> = survival
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, value)| {
-            if value.is_nan() {
-                return Ok(f64::NAN);
-            }
-            if !(0.0..=1.0).contains(&value) {
-                return Err(format!(
-                    "survival probability at flat index {index} must lie in [0, 1], got {value}"
-                ));
-            }
-            Ok(-value.ln())
-        })
-        .collect();
-    Array2::from_shape_vec(survival.dim(), values?)
-        .map_err(|error| format!("failed to assemble cumulative-hazard surface: {error}"))
-}
-
-/// Validated per-row log-hazard parameters for the exponential survival
-/// fallback used by compact prediction payloads.
-pub struct ExponentialSurvivalParameters<'a> {
-    parameters: ArrayView2<'a, f64>,
-}
-
-impl<'a> ExponentialSurvivalParameters<'a> {
-    pub fn new(parameters: ArrayView2<'a, f64>) -> Result<Self, String> {
-        if parameters.ncols() == 0 {
-            return Err("survival parameter matrix must have at least one column".to_string());
-        }
-        for (row, &log_hazard) in parameters.column(0).iter().enumerate() {
-            if log_hazard.is_nan() {
-                return Err(format!(
-                    "survival log-hazard parameter at row {row} must not be NaN"
-                ));
-            }
-        }
-        Ok(Self { parameters })
-    }
-
-    fn evaluate<F>(&self, times: ArrayView1<'_, f64>, value: F) -> Result<Array2<f64>, String>
-    where
-        F: Fn(f64, f64) -> f64 + Sync,
-    {
-        validate_dense_surface_shape(self.parameters.nrows(), times.len())?;
-        if let Some((index, _)) = times.iter().enumerate().find(|(_, time)| time.is_nan()) {
-            return Err(format!(
-                "survival prediction time at index {index} must not be NaN"
-            ));
-        }
-        let rows: Vec<Vec<f64>> = (0..self.parameters.nrows())
-            .into_par_iter()
-            .map(|row| {
-                let hazard = self.parameters[[row, 0]].exp();
-                times.iter().map(|&time| value(hazard, time)).collect()
-            })
-            .collect();
-        Array2::from_shape_vec(
-            (self.parameters.nrows(), times.len()),
-            rows.into_iter().flatten().collect(),
-        )
-        .map_err(|error| format!("failed to assemble exponential survival surface: {error}"))
-    }
-
-    pub fn survival(&self, times: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-        self.evaluate(times, exponential_survival_at)
-    }
-
-    pub fn cumulative_hazard(&self, times: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-        self.evaluate(times, exponential_cumulative_hazard_at)
-    }
-
-    pub fn failure_probability(&self, times: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-        self.evaluate(times, |hazard, time| {
-            -(-exponential_cumulative_hazard_at(hazard, time)).exp_m1()
-        })
-    }
-
-    pub fn hazard(&self, times: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-        self.evaluate(times, |hazard, _| hazard)
-    }
-}
-
-#[inline]
-fn exponential_survival_at(hazard: f64, time: f64) -> f64 {
-    if time <= 0.0 {
-        return 1.0;
-    }
-    if time == f64::INFINITY {
-        return if hazard > 0.0 { 0.0 } else { 1.0 };
-    }
-    (-hazard * time).exp()
-}
-
-#[inline]
-fn exponential_cumulative_hazard_at(hazard: f64, time: f64) -> f64 {
-    if time <= 0.0 {
-        return 0.0;
-    }
-    if time == f64::INFINITY {
-        return if hazard > 0.0 { f64::INFINITY } else { 0.0 };
-    }
-    hazard * time
-}
-
-impl Default for SurvivalSurfaceChunkPolicy {
-    fn default() -> Self {
-        let target_bytes =
-            gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes;
-        Self {
-            target_cells: (target_bytes / std::mem::size_of::<f64>()).max(1),
-        }
-    }
-}
-
-impl SurvivalSurfaceChunkPolicy {
-    pub fn target_cells(self) -> usize {
-        self.target_cells
-    }
-
-    /// Shape used when neither dimension is explicitly pinned.
-    pub fn default_shape(self) -> (usize, usize) {
-        let time = (self.target_cells as f64).sqrt().floor() as usize;
-        let time = time.max(1);
-        let people = (self.target_cells / time).max(1);
-        (people, time)
-    }
-
-    pub fn should_chunk(self, n_rows: usize, n_times: usize) -> bool {
-        n_rows.saturating_mul(n_times) > self.target_cells
-    }
-
-    pub(crate) fn resolve_shape(
-        self,
-        people: Option<usize>,
-        times: Option<usize>,
-    ) -> Result<(usize, usize), String> {
-        if people == Some(0) {
-            return Err("people_chunk must be positive".to_string());
-        }
-        if times == Some(0) {
-            return Err("time_grid_chunk must be positive".to_string());
-        }
-        Ok(match (people, times) {
-            (Some(people), Some(times)) => (people, times),
-            (Some(people), None) => (people, (self.target_cells / people).max(1)),
-            (None, Some(times)) => ((self.target_cells / times).max(1), times),
-            (None, None) => self.default_shape(),
-        })
-    }
-
-    pub fn chunks(
-        self,
-        n_rows: usize,
-        n_times: usize,
-        people: Option<usize>,
-        times: Option<usize>,
-    ) -> Result<Vec<SurvivalSurfaceChunk>, String> {
-        let (people, times) = self.resolve_shape(people, times)?;
-        let row_tiles = n_rows.div_ceil(people);
-        let time_tiles = n_times.div_ceil(times);
-        let mut chunks = Vec::with_capacity(row_tiles.saturating_mul(time_tiles));
-        for row_start in (0..n_rows).step_by(people) {
-            let row_end = (row_start + people).min(n_rows);
-            for time_start in (0..n_times).step_by(times) {
-                chunks.push(SurvivalSurfaceChunk {
-                    row_start,
-                    row_end,
-                    time_start,
-                    time_end: (time_start + times).min(n_times),
-                });
-            }
-        }
-        Ok(chunks)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,23 +352,6 @@ mod tests {
             cumulative.value_at(0, f64::INFINITY).unwrap(),
             f64::INFINITY
         );
-    }
-
-    #[test]
-    fn chunk_defaults_come_from_the_runtime_byte_policy() {
-        let policy = SurvivalSurfaceChunkPolicy::default();
-        let (people, times) = policy.default_shape();
-        assert!(people > 0 && times > 0);
-        assert!(people.saturating_mul(times) <= policy.target_cells());
-        assert!(policy.target_cells() - people * times < times);
-    }
-
-    #[test]
-    fn explicit_chunk_dimension_derives_its_companion_from_the_same_budget() {
-        let policy = SurvivalSurfaceChunkPolicy::default();
-        let (people, times) = policy.resolve_shape(None, Some(8)).unwrap();
-        assert_eq!(times, 8);
-        assert_eq!(people, policy.target_cells() / 8);
     }
 
     #[test]
@@ -689,27 +423,6 @@ mod tests {
         for &time in &[-1.0, 3.0, f64::INFINITY] {
             assert_eq!(stored.value_at(0, time).unwrap(), 0.0);
         }
-    }
-
-    #[test]
-    fn exact_survival_transforms_preserve_tiny_and_large_cumulative_hazard() {
-        let survival = array![[(-100.0_f64).exp(), 0.0, 1.0]];
-        let cumulative = cumulative_hazard_from_survival(survival.view()).unwrap();
-        assert!((cumulative[[0, 0]] - 100.0).abs() < 1e-12);
-        assert_eq!(cumulative[[0, 1]], f64::INFINITY);
-        assert_eq!(cumulative[[0, 2]], 0.0);
-
-        let parameters = array![[0.0]];
-        let exponential = ExponentialSurvivalParameters::new(parameters.view()).unwrap();
-        let times = array![0.0, 1e-20, 1000.0, f64::INFINITY];
-        let cumulative = exponential.cumulative_hazard(times.view()).unwrap();
-        let failure = exponential.failure_probability(times.view()).unwrap();
-        assert_eq!(
-            cumulative.row(0).to_vec(),
-            vec![0.0, 1e-20, 1000.0, f64::INFINITY]
-        );
-        assert!((failure[[0, 1]] - 1e-20).abs() < 1e-32);
-        assert_eq!(failure[[0, 3]], 1.0);
     }
 
     #[test]

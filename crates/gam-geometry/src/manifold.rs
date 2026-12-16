@@ -156,12 +156,6 @@ pub trait RiemannianManifold: Send + Sync {
         Ok(velocity.dot(&self.metric_product(p, velocity.view())?).sqrt())
     }
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>>;
-
     /// The metric's Gram matrix `G(x)` in flattened ambient coordinates.
     ///
     /// It holds `ambient_dim()²` doubles, so it is for callers that want the
@@ -185,19 +179,6 @@ pub trait RiemannianManifold: Send + Sync {
         point: ArrayView1<'_, f64>,
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>>;
-
-    fn christoffel_symbols(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Vec<Array2<f64>>> {
-        check_len("Christoffel point", point.len(), self.ambient_dim())?;
-        Err(GeometryError::Unsupported(
-            "Christoffel symbols require a manifold-specific local chart",
-        ))
-    }
-
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64>;
 
     fn project_tangent(
         &self,
@@ -297,40 +278,6 @@ pub trait RiemannianManifold: Send + Sync {
         // Solve (BᵀGB) c = Bᵀ e for the basis coordinates of v, then v = B c.
         let c = inverse(&btgb)?.dot(&bte);
         Ok(b.dot(&c))
-    }
-
-    /// Take one metric-correct Riemannian gradient-descent step.
-    ///
-    /// `euclidean_grad` is the ambient Euclidean differential supplied by an
-    /// external objective (for example, PyTorch). This method raises that
-    /// differential through the manifold metric, scales the resulting tangent
-    /// vector by `-learning_rate`, and retracts from `point`. Keeping the whole
-    /// operation in the geometry layer prevents callers from accidentally
-    /// retracting a merely projected Euclidean differential on manifolds whose
-    /// metric is not the embedded Euclidean metric.
-    fn riemannian_gradient_step(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        learning_rate: f64,
-    ) -> GeometryResult<Array1<f64>> {
-        if !learning_rate.is_finite() || learning_rate <= 0.0 {
-            return Err(GeometryError::InvalidPoint(
-                "Riemannian gradient-step learning rate must be finite and positive",
-            ));
-        }
-        // `euclidean_grad` is a differential/covector.  Raise it through the
-        // metric first, then retract the resulting tangent vector:
-        //
-        //   e = df/dx,
-        //   grad f = Raise_x(e),
-        //   x_next = Retr_x(-eta grad f).
-        //
-        // Projecting e and retracting it directly is correct only for an
-        // induced Euclidean metric, not for affine-SPD or canonical Stiefel.
-        let gradient = self.riemannian_gradient(point, euclidean_grad)?;
-        let step = gradient.mapv(|value| -learning_rate * value);
-        self.retract(point, step.view())
     }
 
     fn retract(
@@ -654,10 +601,6 @@ pub(crate) fn identity(n: usize) -> Array2<f64> {
         out[[i, i]] = 1.0;
     }
     out
-}
-
-pub(crate) fn zero_christoffel(dim: usize) -> Vec<Array2<f64>> {
-    (0..dim).map(|_| Array2::<f64>::zeros((dim, dim))).collect()
 }
 
 pub(crate) fn wrap_angle(theta: f64) -> f64 {
@@ -1035,44 +978,6 @@ pub(crate) fn spectral_map_symmetric(
     // Reconstruction V·f(Λ)·Vᵀ, GPU-dispatched via fast_ab/fast_abt.
     use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
     Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
-}
-
-/// Thin singular value decomposition of a tall matrix `Y` (`n × k`, `n ≥ k`)
-/// via the symmetric eigendecomposition of the small `k × k` Gram matrix
-/// `YᵀY = V Σ² Vᵀ`: returns `(U, σ, V)` with `Y = U diag(σ) Vᵀ`, where `U` is
-/// `n × k` with orthonormal columns spanning `range(Y)`, `σ` holds the singular
-/// values, and `V` is `k × k` orthogonal. Forming the Gram keeps the
-/// eigenproblem at the small dimension `k`; the two products that carry the
-/// large ambient dimension `n` (`YᵀY` and `U = Y V Σ⁻¹`) are GPU-dispatched.
-///
-/// A numerically-zero singular value leaves the corresponding `U` column zero
-/// rather than dividing through, which is what the Grassmann/Stiefel geodesic
-/// needs (a zero singular value is a vanishing principal angle); a caller
-/// requiring full rank inspects `σ` itself. The Gram's eigensolve is backward
-/// stable to `k·ε·max λ`, so a direction whose Gram eigenvalue lies inside that
-/// band has no resolved singular value.
-pub(crate) fn thin_svd_gram(
-    y: &Array2<f64>,
-) -> GeometryResult<(Array2<f64>, Array1<f64>, Array2<f64>)> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
-    let (n, k) = y.dim();
-    let gram = fast_atb(y, y);
-    let (evals, v) = symmetric_eigen(&gram)?;
-    let yv = fast_ab(y, &v);
-    let eigensolve_band =
-        k as f64 * f64::EPSILON * evals.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    let mut sigma = Array1::<f64>::zeros(k);
-    let mut u = Array2::<f64>::zeros((n, k));
-    for j in 0..k {
-        sigma[j] = evals[j].max(0.0).sqrt();
-        if evals[j] > eigensolve_band {
-            let inv_sigma = 1.0 / sigma[j];
-            for i in 0..n {
-                u[[i, j]] = yv[[i, j]] * inv_sigma;
-            }
-        }
-    }
-    Ok((u, sigma, v))
 }
 
 /// Dense matrix exponential `exp(A)` via scaling-and-squaring with a truncated

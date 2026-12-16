@@ -81,93 +81,14 @@ pub enum ResidualDistribution {
     Logistic,
 }
 
-pub trait ResidualDistributionOps {
-    fn cdf(&self, z: f64) -> f64;
-    fn pdf(&self, z: f64) -> f64;
-    fn pdf_derivative(&self, z: f64) -> f64;
-    fn pdfsecond_derivative(&self, z: f64) -> f64;
-    fn pdfthird_derivative(&self, z: f64) -> f64;
-
-    /// Fourth derivative of the residual-distribution PDF, f''''(z).
-    ///
-    /// This is the m4 ingredient for the outer REML Hessian's Q[v_k, v_l] term.
-    /// The second directional derivative of the inner Hessian (used by the outer
-    /// Hessian drift) requires the 4th derivative of the composed likelihood
-    /// F_αβγδ via the Arbogast chain rule. That chain rule's leading term
-    /// m4·u_α·u_β·u_γ·u_δ needs this quantity.
-    ///
-    /// See response.md Section 6 for the mathematical derivation.
-    fn pdffourth_derivative(&self, z: f64) -> f64;
-}
-
-impl ResidualDistribution {
-    /// The inverse-link component whose CDF is this residual law.
-    #[inline]
-    fn link_component(self) -> gam_problem::LinkComponent {
-        match self {
-            ResidualDistribution::Gaussian => gam_problem::LinkComponent::Probit,
-            ResidualDistribution::Gumbel => gam_problem::LinkComponent::CLogLog,
-            ResidualDistribution::Logistic => gam_problem::LinkComponent::Logit,
-        }
-    }
-
-    #[inline]
-    fn jet(self, z: f64) -> gam_solve::mixture_link::InverseLinkJet {
-        component_inverse_link_jet(self.link_component(), z)
-    }
-}
-
-/// Every residual law is the CDF of a standard inverse link, so each
-/// derivative is read from the shared inverse-link jet and dispatchers in
-/// `gam_solve::mixture_link` (the tail-stable closed forms the row kernel
-/// already uses), never from a second hand-written copy here.
-impl ResidualDistributionOps for ResidualDistribution {
-    fn cdf(&self, z: f64) -> f64 {
-        self.jet(z).mu
-    }
-
-    fn pdf(&self, z: f64) -> f64 {
-        self.jet(z).d1
-    }
-
-    fn pdf_derivative(&self, z: f64) -> f64 {
-        self.jet(z).d2
-    }
-
-    fn pdfsecond_derivative(&self, z: f64) -> f64 {
-        self.jet(z).d3
-    }
-
-    fn pdfthird_derivative(&self, z: f64) -> f64 {
-        inverse_link_pdfthird_derivative_for_inverse_link(
-            &residual_distribution_inverse_link(*self),
-            z,
-        )
-        .expect("standard residual inverse-link third derivative is total")
-    }
-
-    /// Fourth derivative of the residual-distribution PDF.
-    ///
-    /// Gaussian: `(z⁴ − 6z² + 3) φ(z)` (probabilist's Hermite `He_4`).
-    /// Logistic: `f · (1 − 30s + 150s² − 240s³ + 120s⁴)` with `s = σ(z)`.
-    /// Gumbel: `f · (1 − 15e + 25e² − 10e³ + e⁴)` with `e = exp(z)`.
-    fn pdffourth_derivative(&self, z: f64) -> f64 {
-        inverse_link_pdffourth_derivative_for_inverse_link(
-            &residual_distribution_inverse_link(*self),
-            z,
-        )
-        .expect("standard residual inverse-link fourth derivative is total")
-    }
-}
-
-#[inline]
-pub(crate) fn residual_distribution_link(distribution: ResidualDistribution) -> StandardLink {
-    distribution.link_component().as_standard_link()
-}
-
+/// The standard inverse link whose CDF is this residual law.
 #[inline]
 pub fn residual_distribution_inverse_link(distribution: ResidualDistribution) -> InverseLink {
-    InverseLink::Standard(residual_distribution_link(distribution))
+    InverseLink::Standard(match distribution {
+        ResidualDistribution::Gaussian => StandardLink::Probit,
+        ResidualDistribution::Gumbel => StandardLink::CLogLog,
+        ResidualDistribution::Logistic => StandardLink::Logit,
+    })
 }
 
 /// Maps an `InverseLink` to its `ResidualDistribution` counterpart when the
@@ -188,7 +109,48 @@ pub fn residual_distribution_from_inverse_link(link: &InverseLink) -> Option<Res
 
 #[cfg(test)]
 mod shared_residual_jet_tests {
-    use super::{ResidualDistribution, ResidualDistributionOps};
+    use super::*;
+
+    /// The law and its derivatives under the names the tests use, read from the
+    /// inverse-link functions the row kernel calls.
+    impl ResidualDistribution {
+        fn jet(self, z: f64) -> gam_solve::mixture_link::InverseLinkJet {
+            inverse_link_jet_for_inverse_link(&residual_distribution_inverse_link(self), z)
+                .expect("a standard inverse link is defined everywhere")
+        }
+
+        pub(crate) fn cdf(self, z: f64) -> f64 {
+            self.jet(z).mu
+        }
+
+        pub(crate) fn pdf(self, z: f64) -> f64 {
+            self.jet(z).d1
+        }
+
+        pub(crate) fn pdf_derivative(self, z: f64) -> f64 {
+            self.jet(z).d2
+        }
+
+        pub(crate) fn pdfsecond_derivative(self, z: f64) -> f64 {
+            self.jet(z).d3
+        }
+
+        pub(crate) fn pdfthird_derivative(self, z: f64) -> f64 {
+            inverse_link_pdfthird_derivative_for_inverse_link(
+                &residual_distribution_inverse_link(self),
+                z,
+            )
+            .expect("a standard inverse link is defined everywhere")
+        }
+
+        pub(crate) fn pdffourth_derivative(self, z: f64) -> f64 {
+            inverse_link_pdffourth_derivative_for_inverse_link(
+                &residual_distribution_inverse_link(self),
+                z,
+            )
+            .expect("a standard inverse link is defined everywhere")
+        }
+    }
 
     #[test]
     fn gaussian_residual_derivatives_match_hermite_formulas() {

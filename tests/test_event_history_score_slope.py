@@ -107,7 +107,7 @@ def test_a_ctn_calibrated_score_composes_in_front_of_the_fit() -> None:
     liability = rng.standard_normal(n)
     prs = 0.8 * pc1 + liability
     stage1 = pd.DataFrame({"prs": prs, "pc1": pc1})
-    calib = gamfit.fit(stage1, "prs ~ s(pc1)", transformation_normal=True)
+    calib = gamfit.fit(stage1, "prs ~ s(pc1)", family="transformation-normal")
     z = np.asarray(calib.transformation_score(stage1), dtype=float)
     assert abs(z.mean()) < 0.15 and abs(z.std() - 1.0) < 0.15
     assert abs(np.corrcoef(prs, pc1)[0, 1]) > 0.35, "the raw score is confounded by construction"
