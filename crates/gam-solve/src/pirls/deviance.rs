@@ -33,7 +33,13 @@ fn mean_binomial_geometry(
         return Err(refused(mu));
     }
     let score = (1.0 - y) * (d1 / complement) - y * (d1 / mu);
-    Ok((mu.ln(), complement.ln(), score))
+    // The smaller of the pair carries the full relative precision.
+    let (log_mu, log_complement) = if mu < 0.5 {
+        (mu.ln(), (-mu).ln_1p())
+    } else {
+        ((-complement).ln_1p(), complement.ln())
+    };
+    Ok((log_mu, log_complement, score))
 }
 
 const HALF_LOG_2PI: f64 = 0.918_938_533_204_672_7;
