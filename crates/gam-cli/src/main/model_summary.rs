@@ -57,20 +57,6 @@ pub(crate) fn prediction_backend_from_model<'a>(
         })
 }
 
-/// The dense coefficient covariance [`prediction_backend_from_model`] applies,
-/// for the consumers that take the matrix itself.
-pub(crate) fn covariance_from_model(
-    model: &SavedModel,
-    mode: InferenceCovarianceMode,
-) -> Result<Array2<f64>, String> {
-    let backend = prediction_backend_from_model(model, mode)?;
-    backend
-        .apply_columns(&Array2::<f64>::eye(backend.nrows()))
-        .map_err(|e| {
-            format!("failed to recover the coefficient covariance from its saved source: {e}")
-        })
-}
-
 /// Render the covariance-provenance suffix for `gam predict` from
 /// RESULT-OWNED sources (#2296): what the evaluator actually consumed for the
 /// point estimate and for the attached uncertainty. A request is never

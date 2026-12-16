@@ -50,11 +50,10 @@ pub(crate) use gam_predict::linalg::{PredictionCovarianceBackend, rowwise_local_
 pub(crate) use gam::matrix::DesignMatrix;
 
 pub(crate) use gam_predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PredictInput, PredictUncertaintyOptions,
-    PredictOptions, PredictableModel, Prediction, UncertaintyCovarianceSource,
-    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_gam,
-    predict_gam_posterior_meanwith_backend, predict_gamwith_uncertainty,
-    predict_table, resolve_prediction_offsets,
+    FittedModelPredictExt, InferenceCovarianceMode, PredictInput, PredictOptions, PredictableModel,
+    Prediction,
+    conformal_routes::{full_conformal_prediction, split_conformal_prediction},
+    predict_gam, predict_table, resolve_prediction_offsets,
 };
 
 pub(crate) use gam::report;
@@ -87,7 +86,7 @@ pub(crate) use gam::families::survival::predict::{
     predict_survival, predict_survival_with_band, require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
     resolve_termspec_for_prediction, saved_baseline_timewiggle_components,
-    saved_survival_location_scale_fit_result, saved_survival_runtime_baseline_config,
+    saved_survival_runtime_baseline_config,
 };
 
 pub(crate) use gam::term_builder::{

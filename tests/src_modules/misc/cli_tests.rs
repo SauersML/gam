@@ -5,9 +5,9 @@ use super::{
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     SurvivalLikelihoodMode, build_survival_time_basis,
     compact_fit_result_for_batch,
-    covariance_from_model,
     fit_required_columns, formula_columns, IdColumn, load_datasetwith_model_schema_extra, parse_formula,
     parse_surv_response, parse_survival_time_basis_config, predict_gam,
+    prediction_backend_from_model,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_prediction_csv,
     write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
@@ -721,6 +721,15 @@ fn saved_fit_summary_fixture() -> SavedFitSummary {
             value_band: None,
         }),
     }
+}
+
+/// The dense coefficient covariance [`prediction_backend_from_model`] applies.
+fn covariance_from_model(
+    model: &SavedModel,
+    mode: InferenceCovarianceMode,
+) -> Result<Array2<f64>, String> {
+    let backend = prediction_backend_from_model(model, mode)?;
+    backend.apply_columns(&Array2::<f64>::eye(backend.nrows()))
 }
 
 #[test]
