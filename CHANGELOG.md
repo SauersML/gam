@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
+  dimensions.** The default power is fractional there (one half in two dimensions), and the
+  derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
+  In two dimensions the design used `r³` while its gradient was that of `r² log r`.
+
 - **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
   `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
   default), but the fitted model recorded order 1, so every prediction evaluated a different
