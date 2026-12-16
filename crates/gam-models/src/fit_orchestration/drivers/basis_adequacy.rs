@@ -462,30 +462,45 @@ pub fn basis_adequacy_canonical_family(
     }
 }
 
-/// The fitted model on `rows`: at its unpenalized maximum likelihood for a canonical family,
-/// whose score is referred to its conditional law, and at the penalized fit otherwise.
-fn null_model(
+/// One finite value on each of `rows`, from a vector over all `n` rows of the fit.
+fn on_report_rows(
+    values: ArrayView1<'_, f64>,
+    n: usize,
+    rows: &[usize],
+) -> Result<Array1<f64>, BasisAdequacyProvenance> {
+    (values.len() == n && values.iter().all(|value| value.is_finite()))
+        .then(|| select_rows(values, rows))
+        .ok_or(BasisAdequacyProvenance::NoIrlsRowState)
+}
+
+/// The fitted model of a canonical family on `rows` at its unpenalized maximum likelihood,
+/// whose score is referred to its conditional law.
+fn canonical_model(
     design: &DesignMatrix,
     fit: &UnifiedFitResult,
     response: &BasisAdequacyResponse<'_>,
+    family: CanonicalExponentialFamily,
     rows: &[usize],
 ) -> Result<NullModel, BasisAdequacyProvenance> {
     let state = fit.artifacts.pirls.as_ref().ok_or(BasisAdequacyProvenance::NoIrlsRowState)?;
-    let on_rows = |values: ArrayView1<'_, f64>| {
-        (values.len() == design.nrows() && values.iter().all(|value| value.is_finite()))
-            .then(|| select_rows(values, rows))
-            .ok_or(BasisAdequacyProvenance::NoIrlsRowState)
-    };
+    let on_rows = |values| on_report_rows(values, design.nrows(), rows);
     let eta = on_rows(state.final_eta.view())?;
-    // Read once for all terms: a lazy design is computed as it is read.
+    let y = on_rows(response.y)?;
+    let prior_weights = on_rows(response.prior_weights)?;
     let gathered = gather_design_rows(design, rows)
         .ok_or(BasisAdequacyProvenance::StatisticUnavailable)?;
-    if let Some(family) = response.canonical_family {
-        let y = on_rows(response.y)?;
-        let prior_weights = on_rows(response.prior_weights)?;
-        return NullModel::canonical(gathered, y.view(), prior_weights.view(), eta, family)
-            .ok_or(BasisAdequacyProvenance::NullFitUnavailable);
-    }
+    NullModel::canonical(gathered, y.view(), prior_weights.view(), eta, family)
+        .ok_or(BasisAdequacyProvenance::NullFitUnavailable)
+}
+
+/// The fitted model on `rows` at the penalized fit, for a score that is Gaussian or nearly so.
+fn model_at_fit(
+    design: &DesignMatrix,
+    fit: &UnifiedFitResult,
+    rows: &[usize],
+) -> Result<NullModel, BasisAdequacyProvenance> {
+    let state = fit.artifacts.pirls.as_ref().ok_or(BasisAdequacyProvenance::NoIrlsRowState)?;
+    let on_rows = |values| on_report_rows(values, design.nrows(), rows);
     let dispersion = if fit.likelihood_scale.wald_scale_is_estimated() {
         None
     } else {
@@ -499,8 +514,31 @@ fn null_model(
     let variance = on_rows(state.solveweights.view())?;
     // The likelihood's score. The working response of a Firth fit also carries the prior's.
     let score = on_rows(state.likelihood_score().view())?;
+    let gathered = gather_design_rows(design, rows)
+        .ok_or(BasisAdequacyProvenance::StatisticUnavailable)?;
     NullModel::at_fit(gathered, curvature, variance, score, dispersion)
         .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
+}
+
+/// The lack-of-fit p-value of one refinement of a smooth: do the residuals of `fit` on
+/// `design` follow the columns that `finer`, the smooth's design at a larger size, adds to it?
+/// `None` where the rows leave no test.
+///
+/// The report asks for any structure at all, with an alternative of at most
+/// [`ENRICHMENT_WIDTH_MAX`] directions, so it has no answer for a wider smooth. This asks about
+/// the refinement at hand and has one at every size. Its row cap keeps the products near
+/// [`CONDITIONAL_REFERENCE_FLOP_BUDGET`] and leaves three rows for the scale per column tested.
+pub(crate) fn refinement_lack_of_fit(
+    design: &DesignMatrix,
+    finer: &DesignMatrix,
+    fit: &UnifiedFitResult,
+) -> Option<f64> {
+    let width = design.ncols() + finer.ncols();
+    let affordable = CONDITIONAL_REFERENCE_FLOP_BUDGET / (width as f64).powi(2);
+    let rows = report_rows(design.nrows(), width, (affordable as usize).max(4 * width));
+    let finer = gather_design_rows(finer, &rows)?;
+    let tested = model_at_fit(design, fit, &rows).ok()?.test(finer).ok()?;
+    Some(tested.p_value)
 }
 
 /// The basis check of every smooth of a fitted standard model.
@@ -541,7 +579,11 @@ pub fn basis_adequacy_report(
         None => usize::MAX,
     };
     let rows = report_rows(n_rows, design.design.ncols(), reference_cap);
-    let model = null_model(&design.design, fit, response, &rows);
+    // Read once for all terms: a lazy design is computed as it is read.
+    let model = match response.canonical_family {
+        Some(family) => canonical_model(&design.design, fit, response, family, &rows),
+        None => model_at_fit(&design.design, fit, &rows),
+    };
     let test = |idx: usize| -> Result<(usize, BasisAdequacyResult), BasisAdequacyProvenance> {
         let model = model.as_ref().map_err(|reason| *reason)?;
         let width = terms[idx].coeff_range.len();

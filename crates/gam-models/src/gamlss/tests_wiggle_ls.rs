@@ -615,6 +615,44 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
     (family, states, specs, x_eta)
 }
 
+/// Away from the starting index the warp has other columns than the block specs hold, and the
+/// objective is evaluated on those. The joint gradient has to be the derivative of that objective.
+#[test]
+fn mean_wiggle_joint_gradient_moves_with_the_warp_basis_4630() {
+    let (family, start, specs, x_eta) = binomial_mean_wiggle_operator_fixture();
+    let states_at = |beta: &Array1<f64>| {
+        let (mean, warp) = beta.view().split_at(ndarray::Axis(0), x_eta.ncols());
+        let eta = x_eta.dot(&mean);
+        let etaw = family.wiggle_design(eta.view()).expect("warp basis").dot(&warp);
+        vec![
+            ParameterBlockState { beta: mean.to_owned(), eta },
+            ParameterBlockState { beta: warp.to_owned(), eta: etaw },
+        ]
+    };
+    let mut beta = ndarray::concatenate![ndarray::Axis(0), start[0].beta, start[1].beta];
+    beta[0] += 0.1;
+    beta[1] += 0.1;
+    let gradient = family
+        .exact_newton_joint_gradient_evaluation(&states_at(&beta), &specs)
+        .expect("joint gradient")
+        .expect("the family supplies a joint gradient")
+        .gradient;
+    let step = 1e-5;
+    for coordinate in 0..beta.len() {
+        let value_at = |signed: f64| {
+            let mut moved = beta.clone();
+            moved[coordinate] += signed;
+            family.evaluate(&states_at(&moved)).expect("evaluate").log_likelihood
+        };
+        let difference = (value_at(step) - value_at(-step)) / (2.0 * step);
+        assert!(
+            (gradient[coordinate] - difference).abs() <= 1e-7 * (1.0 + difference.abs()),
+            "coordinate {coordinate}: gradient {} but the objective changes by {difference}",
+            gradient[coordinate],
+        );
+    }
+}
+
 #[test]
 pub(crate) fn binomial_location_scale_expected_info_derivatives_match_finite_difference() {
     let base = binomial_location_scale_base_fixture();

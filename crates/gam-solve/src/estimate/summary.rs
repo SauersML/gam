@@ -100,8 +100,9 @@ pub enum PValueUnavailable {
     /// is standardized by) cannot be resolved from its likelihood metadata.
     DispersionUnavailable,
     /// The term is not identified apart from the rest of the model: the other
-    /// coefficients' penalized Hessian is not positive definite, or the term's
-    /// score has no variance left once they are fitted.
+    /// coefficients' penalized Hessian is not positive definite, the term's
+    /// score has no variance left once they are fitted, or a constraint that the
+    /// fit binds holds one of its coefficients.
     NotIdentified,
     /// The fit's likelihood curvature `H − S(λ)` is indefinite on the term's
     /// score once the other coefficients are fitted. A custom family's

@@ -15,10 +15,11 @@ use gam_terms::smooth::AdaptiveResolution;
 /// one-dimensional B-spline the size that the working model of the current fit
 /// needs, chosen over every size ([`needed_resolution`]), and
 /// any other basis the next one
-/// ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
-/// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
-/// statistic decides whether to try. The refit's REML/LAML evidence decides
-/// whether to keep it, and only through a comparison that is valid:
+/// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth
+/// proposes the splits whose columns the residuals follow ([`residuals_want`]):
+/// a refit takes longer than the fit in hand, and most surfaces need none. The
+/// refit's REML/LAML evidence decides whether to keep a size, and only through
+/// a comparison that is valid:
 ///
 /// * the two bases are nested with the same unpenalized null space and the
 ///   same penalty order (checked on the realized, frozen knots and centers,
@@ -31,8 +32,8 @@ use gam_terms::smooth::AdaptiveResolution;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
-///   for: this loop proposes every level unconditionally, so a refusal there is
-///   the outcome of an experiment the engine chose to run.
+///   for: a refusal there is the outcome of an experiment the engine chose to
+///   run.
 ///
 /// The refinements are tried jointly for the terms that fit the residual rank
 /// together, then smooth by smooth in formula order. The levels of a factor
@@ -183,23 +184,14 @@ fn certified_refinement(
             {
                 continue;
             }
-            if let [single] = attempt.as_slice()
-                && single.splits_several_margins()
-                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
-            {
-                log_refinements(&attempt, "not tried, the residuals show nothing");
-                open[single.term_index] = 0;
-                continue;
-            }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
             // A refit that does not converge certifies nothing, which is the
             // same state as one that converges and certifies no criterion gain:
             // the absence of evidence that the larger basis is better. It used
             // to be the one outcome that discarded the incumbent — a converged,
             // certified fit was thrown away because a refinement this loop
-            // proposes UNCONDITIONALLY refused, and the refusal reported the
-            // caller's own model as under-resolved although nothing had
-            // measured it so (#4529). It now closes the attempt on the same
+            // proposed refused, and the refusal reported the caller's own model
+            // as under-resolved (#4529). It now closes the attempt on the same
             // rule as a non-improving refit, records why, and leaves the
             // incumbent standing. Only a refit that breaks the loop's own
             // invariant — a different estimator representation for the same
@@ -257,15 +249,43 @@ fn certified_refinement(
     Ok(None)
 }
 
-/// Whether the residuals of a fit show, or were not tested for, structure that
-/// the basis of `term` cannot represent.
-fn may_lack_fit(
-    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+/// Whether the converged `result` gives a reason to refit smooth `term` at `proposed`: for a
+/// tensor smooth its residuals have to follow the columns that `proposed` adds, or leave no
+/// test. No such question is asked for the other kinds.
+fn residuals_want(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
-) -> bool {
-    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
-    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
-    !tested || lacking.any(|row| row.term_idx == term)
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
+) -> Result<bool, WorkflowError> {
+    let AdaptiveResolution::TensorIntervals(_) = proposed else {
+        return Ok(true);
+    };
+    let invariant = |reason: String| raised_fit_failure(FailureCategory::Invariant, reason);
+    let values = data.values.view();
+    let mut basis = basis.clone();
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed)
+        .map_err(invariant)?;
+    let finer = TermCollectionSpec {
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
+            basis,
+            frozen_parametric_residualization: None,
+            ..result.resolvedspec.smooth_terms[term].clone()
+        }],
+        level: result.resolvedspec.level.clone(),
+    };
+    let finer = gam_terms::smooth::build_term_collection_design(values, &finer)
+        .map_err(|error| invariant(error.to_string()))?;
+    let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+        &result.design.design,
+        &finer.design,
+        &result.fit,
+    );
+    let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
+    Ok(p_value.is_none_or(|p_value| p_value < level))
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -515,7 +535,7 @@ struct AdaptiveRefinement {
     proposed: AdaptiveResolution,
     /// Raw coefficients the refinement adds to the design.
     added_width: usize,
-    /// Whether the term has no other refinement of `current`.
+    /// Whether the term proposes no other refinement of `current`.
     only: bool,
     /// Whether the term's other refinements of `current` come before this one.
     last: bool,
@@ -530,16 +550,6 @@ impl AdaptiveRefinement {
             _ => usize::MAX,
         }
     }
-
-    fn splits_several_margins(&self) -> bool {
-        let resolutions = (&self.current, &self.proposed);
-        let (AdaptiveResolution::TensorIntervals(from), AdaptiveResolution::TensorIntervals(to)) =
-            resolutions
-        else {
-            return false;
-        };
-        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
-    }
 }
 
 /// The supports the next level of a term is looked for in, in their order.
@@ -548,9 +558,7 @@ impl AdaptiveRefinement {
 /// two for each margin, and a surface is often rough along one covariate only.
 /// So each margin is split alone first, the finest one before the others, since
 /// it is the one the data have asked for so far. All margins together come last,
-/// for a ridge across the covariates, which no margin shows alone. That is the
-/// largest refit of all and usually declined, so it is made only when the
-/// residuals show such structure ([`may_lack_fit`]).
+/// for a ridge across the covariates, which no margin shows alone.
 fn growth_directions(
     current: &AdaptiveResolution,
     support: AdaptiveResolution,
@@ -627,8 +635,9 @@ fn widest_dense_hessian() -> usize {
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
-/// `result`, in formula order, in each of its [`growth_directions`]. A term with
-/// no identifiable next level is closed. `notes` says where this machine's memory
+/// `result`, in formula order, in each of its [`growth_directions`] that the fit
+/// gives a reason for. A term with no identifiable next level is closed; one that
+/// needs none stays open. `notes` says where this machine's memory
 /// ends the sizes compared.
 fn adaptive_refinements(
     result: &StandardFitResult,
@@ -724,6 +733,13 @@ fn adaptive_refinements(
             if levels.is_empty() {
                 open[term_index] = 0;
             }
+            let mut wanted = Vec::with_capacity(levels.len());
+            for level in levels {
+                if residuals_want(result, basis, term_index, data, &level.0)? {
+                    wanted.push(level);
+                }
+            }
+            levels = wanted;
         }
         let count = levels.len();
         let numbered = levels.into_iter().enumerate();
@@ -809,6 +825,55 @@ mod adaptive_spatial_resolution_tests {
             below.is_none_or(|below| current < below && below < declined),
             "{current} -> {declined} declined, then {below:?}"
         );
+    }
+
+    /// The splits of `te(x, z)` that a fit of 1,500 rows of `surface` at the size `start` gives
+    /// a reason for, in the order they would be tried.
+    fn wanted_splits(
+        start: Option<AdaptiveResolution>,
+        surface: fn(f64, f64) -> f64,
+    ) -> Vec<AdaptiveResolution> {
+        let rows = (0..1500).map(|i| {
+            let i = f64::from(i);
+            let (x, z) = ((i + 0.5) / 1500.0, (0.618_033_988_749_895 * i).fract());
+            let turns = (0.618_033_988_749_895 * i * i).fract();
+            let noise = 0.3 * (std::f64::consts::TAU * turns).sin();
+            StringRecord::from([surface(x, z) + noise, x, z].map(|v| v.to_string()).to_vec())
+        });
+        let headers = ["y", "x", "z"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the surface");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            adaptive_resolution: Some(vec![start]),
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ te(x, z)", &data, &config).expect("the surface fits");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let levels = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new())
+            .expect("a matching term list");
+        levels.into_iter().map(|level| level.proposed).collect()
+    }
+
+    /// A refit takes longer than the fit in hand, so a tensor whose basis already carries its
+    /// surface must not ask for one, and a wave along `z` asks for a finer margin of `z` and not
+    /// of `x`. The question has an answer for a wide basis too, where a refit takes longest.
+    #[test]
+    fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
+        for start in [None, Some(AdaptiveResolution::TensorIntervals(vec![16, 16]))] {
+            let plane = wanted_splits(start, |x, z| x - 0.5 * z);
+            assert!(plane.is_empty(), "{plane:?}");
+        }
+        let along_z = wanted_splits(None, |x, z| x * (40.0 * z).sin());
+        let AdaptiveResolution::TensorIntervals(first) = &along_z[0] else {
+            panic!("a tensor proposes intervals, not {:?}", along_z[0]);
+        };
+        assert!(first[1] > first[0], "the first split is along z: {first:?}");
+        let along_x_only = |level: &AdaptiveResolution| match level {
+            AdaptiveResolution::TensorIntervals(m) => m[0] > m[1],
+            _ => false,
+        };
+        assert!(!along_z.iter().any(along_x_only), "{along_z:?}");
     }
 
     #[test]

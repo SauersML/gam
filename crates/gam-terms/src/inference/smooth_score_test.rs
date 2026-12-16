@@ -358,9 +358,14 @@ impl WorkingModel {
     }
 
     /// The full model's unpenalized residual `D′` and its degrees of freedom
-    /// `ν = n⁺ − rank(G)`; see the module docs.
-    pub fn unpenalized_residual(&self, gram: &Array2<f64>) -> Result<ScoreTestScale, SmoothScoreTestRefusal> {
-        if gram.nrows() != self.gradient.len() {
+    /// `ν = n⁺ − rank(G)`; see the module docs. `gradient` is [`Self::gradient`] in the
+    /// coordinates of `gram`, which for a constrained fit are those of the face its mode lies on.
+    pub fn unpenalized_residual(
+        &self,
+        gradient: &Array1<f64>,
+        gram: &Array2<f64>,
+    ) -> Result<ScoreTestScale, SmoothScoreTestRefusal> {
+        if gram.nrows() != gradient.len() {
             return Err(SmoothScoreTestRefusal::InconsistentFit);
         }
         // `rank(G)` is the column rank of `X`, which no column's units change, so
@@ -369,7 +374,7 @@ impl WorkingModel {
         // real small directions to the null space (gam#4415). `d` lies in
         // `range(G)`, so `dᵀG⁻d` is the same for every generalized inverse.
         let inverse = equilibrated_pseudo_inverse(gram).ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
-        let explained = self.gradient.dot(&inverse.inverse.dot(&self.gradient));
+        let explained = gradient.dot(&inverse.inverse.dot(gradient));
         let df = self.rows as f64 - inverse.rank as f64;
         let deviance = self.weighted_norm - explained;
         // `‖z − Xβ̂‖²_W` sums `n⁺` terms and `dᵀG⁻d` sums `rank` more; a difference
@@ -899,7 +904,7 @@ mod tests {
     ) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
         let scale = match scale {
             Scale::Known => ScoreTestScale::Known { covariance_scale: 1.0 },
-            Scale::Estimated => fit.working.unpenalized_residual(&fit.gram)?,
+            Scale::Estimated => fit.working.unpenalized_residual(&fit.working.gradient, &fit.gram)?,
         };
         smooth_score_test(SmoothScoreTestInput {
             working_moment: fit.working.moment.view(),
@@ -1352,7 +1357,7 @@ mod tests {
             prior: EffectPrior::Independent,
             random_effects: &[],
             prior_uncertainty: None,
-            scale: working.unpenalized_residual(&gram).expect("the residual is resolved"),
+            scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
         })
         .expect("the test is defined")
     }
@@ -1473,7 +1478,7 @@ mod tests {
                 prior: EffectPrior::Independent,
                 random_effects: &[1..groups + 1],
                 prior_uncertainty,
-                scale: working.unpenalized_residual(&gram).expect("the residual is resolved"),
+                scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
             })
             .expect("the test is defined")
         };
@@ -1503,7 +1508,7 @@ mod tests {
         let fitted = fit(&design, &null_response(&design, &mut rng));
         let saturated = WorkingModel { rows: design.x.ncols(), ..fitted.working };
         assert_eq!(
-            saturated.unpenalized_residual(&fitted.gram).unwrap_err(),
+            saturated.unpenalized_residual(&saturated.gradient, &fitted.gram).unwrap_err(),
             SmoothScoreTestRefusal::ResidualDfUnavailable
         );
     }
@@ -1517,7 +1522,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xd1);
         let y = null_response(&design, &mut rng);
         let fitted = fit(&design, &y);
-        let scale = fitted.working.unpenalized_residual(&fitted.gram).expect("the residual is resolved");
+        let scale = fitted.working.unpenalized_residual(&fitted.working.gradient, &fitted.gram).expect("the residual is resolved");
         let ScoreTestScale::Estimated { deviance, df } = scale else {
             panic!("the residual estimates the scale");
         };
@@ -1550,7 +1555,7 @@ mod tests {
         let in_units = |units: &Array1<f64>| {
             let gram = Array2::from_shape_fn(fitted.gram.dim(), |(a, b)| units[a] * fitted.gram[[a, b]] * units[b]);
             let working = WorkingModel { gradient: &fitted.working.gradient * units, ..fitted.working.clone() };
-            working.unpenalized_residual(&gram).expect("the residual is resolved")
+            working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved")
         };
         let mut units = Array1::<f64>::ones(design.x.ncols());
         let base = in_units(&units);

@@ -14,10 +14,15 @@
 //! quantity comes from the fit, also whether the scale was estimated and the residual it is then
 //! tested against (`FitArtifacts::working_model`, #3832).
 
+use crate::active_set::active_face;
+use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use crate::estimate::summary::{
     PValueUnavailable, SmoothTermSummary, compute_continuous_smoothness_order,
 };
 use crate::model_types::result_types::UnifiedFitResult;
+use gam_linalg::faer_ndarray::{
+    FaerArrayView, col_piv_qr_solve_lstsq, rrqr_nullspace_basis, rrqr_with_permutation,
+};
 use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::inference::smooth_score_test::{
     EffectPrior, PriorUncertainty, ScoreTestScale, SmoothScoreTestInput, SmoothTestResult,
@@ -27,7 +32,7 @@ use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, PenaltyStructureHint, ShapeSpec, SmoothTerm,
     TermCollectionDesign,
 };
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Axis, s};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -52,6 +57,11 @@ impl SummaryBlockOffset {
     fn global(self, range: &Range<usize>) -> Range<usize> {
         self.coefficients + range.start..self.coefficients + range.end
     }
+
+    /// The random effects of this block, in the fit's layout.
+    pub(super) fn random_effects(self, design: &TermCollectionDesign) -> Vec<Range<usize>> {
+        design.exchangeable_ranges.iter().map(|range| self.global(range)).collect()
+    }
 }
 
 /// Build the smooth/random-effect rows of a model summary.
@@ -71,7 +81,7 @@ pub fn smooth_term_summary_rows(
     fit: &UnifiedFitResult,
     offset: SummaryBlockOffset,
 ) -> Vec<SmoothTermSummary> {
-    let score_fit = ScoreTestFit::of(fit, design, offset);
+    let score_fit = ScoreTestFit::of(fit, offset.random_effects(design));
 
     let mut rows = Vec::<SmoothTermSummary>::new();
 
@@ -178,68 +188,161 @@ fn term_row(
     }
 }
 
-/// The fit-level inputs of the score test, shared by every term: `H = X'WX + S(λ)`
-/// and `X'WX` of the one inference block, pushed forward from the coefficient
-/// gauge's active frame to the saved frame of `beta` and the terms' coefficient
-/// ranges (gam#3346).
-pub(super) struct ScoreTestFit<'a> {
+/// The fit carries no curvature the test can be read off.
+const UNAVAILABLE: PValueUnavailable = PValueUnavailable::FitCurvatureUnavailable;
+
+/// The least-squares solution of `a x = b`.
+fn least_squares(a: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
+    let solved = col_piv_qr_solve_lstsq(
+        FaerArrayView::new(a).as_ref(),
+        FaerArrayView::new(b).as_ref(),
+    );
+    Array2::from_shape_fn((solved.nrows(), solved.ncols()), |(i, j)| solved[(i, j)])
+}
+
+/// [`least_squares`] with one right-hand side.
+fn solve(a: &Array2<f64>, b: &Array1<f64>) -> Array1<f64> {
+    least_squares(a, &b.view().insert_axis(Axis(1)).to_owned()).column(0).to_owned()
+}
+
+/// The face `θ = θ₀ + Fφ` of the constraints that the mode of a fit binds (gam#3568).
+///
+/// The active set is the mode's own and is taken as given, as in the effective degrees of
+/// freedom: freeing a coefficient at its bound would test a term beside values the model rules out.
+struct Face {
+    /// `F`.
+    directions: Array2<f64>,
+    /// `θ₀`, unless every binding bound is zero.
+    origin: Option<Array1<f64>>,
+}
+
+impl Face {
+    /// `None` where the mode binds no constraint.
+    fn of(posterior: &ConstrainedPosteriorGeometry) -> Result<Option<Self>, PValueUnavailable> {
+        let active = active_face(&posterior.mode, &posterior.constraints)
+            .ok_or(UNAVAILABLE)?
+            .active_idx;
+        if active.is_empty() {
+            return Ok(None);
+        }
+        let rows = posterior.constraints.a.select(Axis(0), &active);
+        let bounds = posterior.constraints.b.select(Axis(0), &active);
+        let (directions, _) = rrqr_nullspace_basis(&rows.t())
+            .map_err(|_| UNAVAILABLE)?;
+        let origin = bounds
+            .iter()
+            .any(|&bound| bound != 0.0)
+            .then(|| rows.t().dot(&solve(&rows.dot(&rows.t()), &bounds)));
+        Ok(Some(Self { directions, origin }))
+    }
+}
+
+/// The fit-level inputs of the score test, shared by every term.
+///
+/// They are held in coordinates `φ` that reach the saved coefficients as `β = β₀ + Bφ`: those of
+/// the active frame `θ` of the coefficient gauge `β = Tθ + a` (gam#3346), on the [`Face`] of a
+/// constrained fit. A term is tested in the saved coefficients again.
+pub(crate) struct ScoreTestFit<'a> {
+    /// `XᵀWz`, with the predictor at `β₀` taken out of `z`.
     working_moment: Array1<f64>,
     penalized_hessian: Cow<'a, Array2<f64>>,
     weighted_gram: Cow<'a, Array2<f64>>,
-    score_gram: Option<&'a Array2<f64>>,
+    score_gram: Option<Cow<'a, Array2<f64>>>,
+    /// `B`, unless `φ` are the saved coefficients.
+    lift: Option<Array2<f64>>,
+    /// `Tθ₀`, unless it is zero.
+    origin: Option<Array1<f64>>,
     random_effects: Vec<Range<usize>>,
-    prior_uncertainty: Option<&'a PriorUncertainty>,
+    prior_uncertainty: Option<Cow<'a, PriorUncertainty>>,
     scale: ScoreTestScale,
 }
 
 impl<'a> ScoreTestFit<'a> {
-    pub(super) fn of(
+    pub(crate) fn of(
         fit: &'a UnifiedFitResult,
-        design: &TermCollectionDesign,
-        offset: SummaryBlockOffset,
+        random_effects: Vec<Range<usize>>,
     ) -> Result<Self, PValueUnavailable> {
-        let saved = |form: Result<Option<Cow<'a, Array2<f64>>>, String>| {
-            form.ok().flatten().ok_or(PValueUnavailable::FitCurvatureUnavailable)
+        let (Some(inference), Some(penalized_hessian)) =
+            (fit.inference.as_ref(), fit.penalized_hessian())
+        else {
+            return Err(UNAVAILABLE);
         };
-        if fit.inference.is_none() {
-            return Err(PValueUnavailable::FitCurvatureUnavailable);
+        let weighted_gram = inference.weighted_gram.as_ref().ok_or(UNAVAILABLE)?;
+        let working = fit.artifacts.working_model.as_ref();
+        if working.is_some_and(|working| working.moment.len() != fit.beta.len()) {
+            return Err(UNAVAILABLE);
         }
-        let penalized_hessian = saved(fit.saved_frame_penalized_hessian())?;
-        let weighted_gram = saved(fit.saved_frame_weighted_gram())?;
-        // Under an affine gauge the penalties are centred at the shift, which
-        // every `τ = 0` null keeps as a known offset (gam#3346).
-        let centred = fit
-            .beta_from_gauge_shift()
-            .map_err(|_| PValueUnavailable::FitCurvatureUnavailable)?;
-        let working_moment = match &fit.artifacts.working_model {
-            Some(working) if working.moment.len() == fit.beta.len() => {
-                &working.moment - &weighted_gram.dot(&(&fit.beta - &*centred))
-            }
-            Some(_) => return Err(PValueUnavailable::FitCurvatureUnavailable),
-            // A family that records no working model is stationary at `β̂`, where
-            // `H·β̂ = XᵀWz`. Under a coefficient constraint it is not, and the
-            // centre of the untruncated posterior, `β̂ − H⁻¹∇`, takes its place.
-            None => match fit.geometry.as_ref().and_then(|geometry| {
-                Some((&geometry.coefficient_gauge.t_full, geometry.constrained_posterior.as_ref()?))
-            }) {
-                Some((lift, constrained)) => {
-                    let centre = constrained
-                        .unconstrained_center()
-                        .map_err(|_| PValueUnavailable::FitCurvatureUnavailable)?;
-                    penalized_hessian.dot(&lift.dot(centre))
-                }
-                None => penalized_hessian.dot(&*centred),
-            },
+        let geometry = fit.geometry.as_ref();
+        let gauge = geometry
+            .map(|geometry| &geometry.coefficient_gauge)
+            .filter(|gauge| !gauge.is_identity());
+        let posterior = geometry.and_then(|geometry| geometry.constrained_posterior.as_ref());
+        let (directions, face_origin) = match posterior.map(Face::of).transpose()?.flatten() {
+            Some(face) => (Some(face.directions), face.origin),
+            None => (None, None),
         };
-        let score_gram =
-            fit.artifacts.working_model.as_ref().and_then(|working| working.score_gram.as_ref());
+        let lift = match (gauge, &directions) {
+            (Some(gauge), Some(directions)) => Some(gauge.t_full.dot(directions)),
+            (Some(gauge), None) => Some(gauge.t_full.clone()),
+            (None, directions) => directions.clone(),
+        };
+        let on_face = |score: Array1<f64>| match &directions {
+            Some(directions) => directions.t().dot(&score),
+            None => score,
+        };
+
+        // The multipliers of the binding constraints are orthogonal to the face, so both forms of
+        // the moment agree there. Neither is read at the reported coefficients of a constrained
+        // fit, which are its posterior's mean.
+        let mut working_moment = match working {
+            Some(working) => match &lift {
+                Some(lift) => lift.t().dot(&working.moment),
+                None => working.moment.clone(),
+            },
+            // A family that records no working model is stationary at its mode, where
+            // `Hθ̂ = XᵀWz`: every penalty is centred at the origin of `θ` (gam#3443).
+            None => on_face(match (posterior, gauge) {
+                (Some(posterior), _) => penalized_hessian.dot(&posterior.mode),
+                (None, Some(gauge)) => {
+                    let centred = fit.beta_from_gauge_shift().map_err(|_| UNAVAILABLE)?;
+                    penalized_hessian.dot(&solve(&gauge.t_full, &centred))
+                }
+                (None, None) => penalized_hessian.dot(&fit.beta),
+            }),
+        };
+        // Every `τ = 0` null keeps the shift and the bounds as known offsets.
+        if let Some(gauge) = gauge
+            && working.is_some()
+            && gauge.affine_shift.iter().any(|&shift| shift != 0.0)
+        {
+            if !gauge.t_full.is_square() {
+                return Err(UNAVAILABLE);
+            }
+            let shift = solve(&gauge.t_full, &gauge.affine_shift);
+            working_moment -= &on_face(weighted_gram.dot(&shift));
+        }
+        if let Some(origin) = &face_origin {
+            working_moment -= &on_face(weighted_gram.dot(origin));
+        }
+
+        let restrict = |form: &'a Array2<f64>, columns: Option<&Array2<f64>>| match columns {
+            Some(columns) => Cow::Owned(columns.t().dot(&form.dot(columns))),
+            None => Cow::Borrowed(form),
+        };
+        let score_gram = working
+            .and_then(|working| working.score_gram.as_ref())
+            .map(|gram| restrict(gram, lift.as_ref()));
+        let penalized_hessian = restrict(penalized_hessian, directions.as_ref());
+        let weighted_gram = restrict(weighted_gram, directions.as_ref());
         // Both scales are fit-owned, so no presentation surface chooses one.
         let scale = if score_gram.is_none() && fit.likelihood_scale.wald_scale_is_estimated() {
-            fit.artifacts
-                .working_model
-                .as_ref()
-                .ok_or(PValueUnavailable::ResidualDfUnavailable)?
-                .unpenalized_residual(&weighted_gram)?
+            let working = working.ok_or(PValueUnavailable::ResidualDfUnavailable)?;
+            match &lift {
+                Some(lift) => {
+                    working.unpenalized_residual(&lift.t().dot(&working.gradient), &weighted_gram)?
+                }
+                None => working.unpenalized_residual(&working.gradient, &weighted_gram)?,
+            }
         } else {
             ScoreTestScale::Known {
                 covariance_scale: fit
@@ -247,40 +350,114 @@ impl<'a> ScoreTestFit<'a> {
                     .map_err(|_| PValueUnavailable::DispersionUnavailable)?,
             }
         };
-        let random_effects =
-            design.exchangeable_ranges.iter().map(|range| offset.global(range)).collect();
         Ok(Self {
             working_moment,
             penalized_hessian,
             weighted_gram,
             score_gram,
+            lift,
+            origin: face_origin.map(|origin| match gauge {
+                Some(gauge) => gauge.t_full.dot(&origin),
+                None => origin,
+            }),
             random_effects,
-            prior_uncertainty: fit
-                .artifacts
-                .working_model
-                .as_ref()
-                .and_then(|working| working.prior_uncertainty.as_ref()),
+            prior_uncertainty: working
+                .and_then(|working| working.prior_uncertainty.as_ref())
+                .map(Cow::Borrowed),
             scale,
         })
     }
 
-    /// The score test of the coefficients `coeff_range` under `prior`.
-    pub(super) fn test(
+    /// The score test of the saved coefficients `coeff_range` under `prior`.
+    pub(crate) fn test(
         &self,
         coeff_range: Range<usize>,
         prior: EffectPrior<'_>,
     ) -> Result<SmoothTestResult, PValueUnavailable> {
+        if let Some(lift) = &self.lift {
+            let term = 0..coeff_range.len();
+            return self.in_saved_coefficients(lift, coeff_range)?.test(term, prior);
+        }
         Ok(smooth_score_test(SmoothScoreTestInput {
             working_moment: self.working_moment.view(),
             penalized_hessian: &self.penalized_hessian,
             weighted_gram: &self.weighted_gram,
-            score_gram: self.score_gram.unwrap_or(&self.weighted_gram),
+            score_gram: self.score_gram.as_deref().unwrap_or(&self.weighted_gram),
             coeff_range,
             prior,
             random_effects: &self.random_effects,
-            prior_uncertainty: self.prior_uncertainty,
+            prior_uncertainty: self.prior_uncertainty.as_deref(),
             scale: self.scale,
         })?)
+    }
+
+    /// The same inputs in saved coefficients: those of `term` first, and then as many others as
+    /// complete a frame, so that a random effect among them is found again beside its prior.
+    ///
+    /// The others are picked by pivoting on what the rows of `B` add beyond the term's. A
+    /// coefficient the fit holds fixed is a zero row and never enters.
+    fn in_saved_coefficients(
+        &self,
+        lift: &Array2<f64>,
+        term: Range<usize>,
+    ) -> Result<ScoreTestFit<'static>, PValueUnavailable> {
+        // The penalties of the term and of a random effect are centred at zero, so the face has to
+        // hold a point where they are zero.
+        let centred = |range: &Range<usize>| {
+            range.end <= lift.nrows()
+                && self.origin.as_ref().is_none_or(|origin| {
+                    origin.slice(s![range.clone()]).iter().all(|&value| value == 0.0)
+                })
+        };
+        if !std::iter::once(&term).chain(&self.random_effects).all(centred) {
+            return Err(UNAVAILABLE);
+        }
+        let m = term.len();
+        let mut saved: Vec<usize> = term.collect();
+        let mut others = Vec::new();
+        let (free, rank) = rrqr_nullspace_basis(&lift.select(Axis(0), &saved).t())
+            .map_err(|_| UNAVAILABLE)?;
+        if rank < m {
+            return Err(PValueUnavailable::NotIdentified);
+        }
+        if free.ncols() > 0 {
+            let rest: Vec<usize> = (0..lift.nrows()).filter(|i| !saved.contains(i)).collect();
+            let added = lift.select(Axis(0), &rest).dot(&free);
+            let pivots = rrqr_with_permutation(&added.t()).map_err(|_| UNAVAILABLE)?;
+            if pivots.rank < free.ncols() {
+                return Err(UNAVAILABLE);
+            }
+            others.extend(pivots.column_permutation[..free.ncols()].iter().map(|&i| rest[i]));
+            others.sort_unstable();
+            saved.extend(&others);
+        }
+        let place = |i: usize| m + others.partition_point(|&other| other < i);
+        let frame = least_squares(&lift.select(Axis(0), &saved), &Array2::eye(saved.len()));
+        let restrict = |form: &Array2<f64>| Cow::Owned(frame.t().dot(&form.dot(&frame)));
+        // It belongs to the coefficients themselves: where one of them is not in the frame, the
+        // priors count as known.
+        let prior_uncertainty = self.prior_uncertainty.as_deref().and_then(|known| {
+            let mut known = known.clone();
+            for column in known.strengths.iter_mut().flat_map(|strength| &mut strength.columns) {
+                *column = saved.iter().position(|&i| i == *column)?;
+            }
+            Some(Cow::Owned(known))
+        });
+        Ok(ScoreTestFit {
+            working_moment: frame.t().dot(&self.working_moment),
+            penalized_hessian: restrict(&self.penalized_hessian),
+            weighted_gram: restrict(&self.weighted_gram),
+            score_gram: self.score_gram.as_deref().map(restrict),
+            lift: None,
+            origin: None,
+            random_effects: self
+                .random_effects
+                .iter()
+                .map(|range| place(range.start)..place(range.end))
+                .collect(),
+            prior_uncertainty,
+            scale: self.scale,
+        })
     }
 }
 
@@ -381,4 +558,101 @@ fn continuous_order_for_term(
     ];
     let scales = [normalized_scale(0)?, normalized_scale(1)?, normalized_scale(2)?];
     Some(compute_continuous_smoothness_order(lambda_tilde, scales))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::estimate::{FitOptions, fit_gamwith_heuristic_log_lambdas};
+    use gam_linalg::matrix::DesignMatrix;
+    use gam_problem::{LikelihoodSpec, LinearInequalityConstraints};
+    use gam_terms::inference::smooth_score_test::WorkingModel;
+    use gam_terms::smooth::BlockwisePenalty;
+
+    const ROWS: usize = 120;
+
+    /// Ridge regression of a fixed response on the harmonics `columns` beside `offset`, with the
+    /// working model a formula fit records. The first harmonic's coefficient is near one.
+    fn fit(
+        columns: &[usize],
+        offset: &Array1<f64>,
+        constraints: Option<LinearInequalityConstraints>,
+    ) -> UnifiedFitResult {
+        let turn = std::f64::consts::TAU;
+        let noise =
+            |i: usize| 0.4 * (turn * (0.618_033_988_749_895 * (i * i) as f64).fract()).sin();
+        let y = Array1::from_shape_fn(ROWS, |i| harmonic(i, 1) + 0.5 * harmonic(i, 2) + noise(i));
+        let weight = |i: usize| if i % 40 == 3 { 0.0 } else { 0.5 + (i % 3) as f64 };
+        let weights = Array1::from_shape_fn(ROWS, weight);
+        let x = Array2::from_shape_fn((ROWS, columns.len()), |(i, j)| harmonic(i, columns[j]));
+        let p = columns.len();
+        let mut fit = fit_gamwith_heuristic_log_lambdas(
+            x.clone(),
+            y.view(),
+            weights.view(),
+            offset.view(),
+            &[BlockwisePenalty::new(1..p, Array2::eye(p - 1))],
+            None,
+            LikelihoodSpec::gaussian_identity(),
+            &FitOptions {
+                compute_inference: true,
+                max_iter: 200,
+                tol: 1e-11,
+                nullspace_dims: vec![0],
+                linear_constraints: constraints,
+                ..FitOptions::default()
+            },
+        )
+        .expect("the ridge regression fits");
+        let posterior =
+            fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
+        let eta = x.dot(posterior.map_or(&fit.beta, |posterior| &posterior.mode));
+        let scores = &weights * &(&y - offset - &eta);
+        fit.artifacts.working_model = WorkingModel::new(
+            &DesignMatrix::from(x),
+            eta.view(),
+            weights.view(),
+            weights.view(),
+            scores.view(),
+        );
+        fit
+    }
+
+    /// One, and then the sines and cosines on a grid.
+    fn harmonic(row: usize, column: usize) -> f64 {
+        let turns = std::f64::consts::PI * column.div_ceil(2) as f64 * row as f64;
+        let angle = turns / (ROWS - 1) as f64;
+        if column % 2 == 1 { angle.sin() } else { angle.cos() }
+    }
+
+    /// gam#3568: a coefficient that a constraint holds at its bound is a known part of the
+    /// predictor, so the score test of another term is the one of the model that has the
+    /// column in its offset. The reported coefficients are a posterior mean inside the bound;
+    /// read from there, the full model's unpenalized residual came out negative.
+    #[test]
+    fn a_coefficient_at_its_bound_is_an_offset_to_the_score_test_3568() {
+        let all: Vec<usize> = (0..10).collect();
+        let others: Vec<usize> = all.iter().copied().filter(|&j| j != 1).collect();
+        let mut row = Array2::<f64>::zeros((1, all.len()));
+        row[[0, 1]] = 1.0;
+        let bound = LinearInequalityConstraints::new(row, Array1::from_elem(1, 2.0));
+        let held = fit(&all, &Array1::zeros(ROWS), Some(bound.expect("a finite row")));
+        assert!(held.beta[1] > 2.0 + 1e-3, "the reported mean lies inside: {}", held.beta[1]);
+        let moved = fit(&others, &Array1::from_shape_fn(ROWS, |i| 2.0 * harmonic(i, 1)), None);
+        let test = |fit: &UnifiedFitResult, range: Range<usize>| {
+            let fit = ScoreTestFit::of(fit, Vec::new()).expect("the fit carries its curvatures");
+            let penalty = [Array2::eye(range.len())];
+            fit.test(range, EffectPrior::Penalties(&penalty)).expect("the term is testable")
+        };
+        for first in [2, 5, 7] {
+            let got = test(&held, first..first + 3);
+            let want = test(&moved, first - 1..first + 2);
+            assert!(want.p_value > 0.0 && want.p_value < 1.0);
+            assert!(
+                (got.statistic - want.statistic).abs() <= 1e-7 * want.statistic
+                    && (got.p_value - want.p_value).abs() <= 1e-7,
+                "columns from {first} on: {got:?} beside {want:?}"
+            );
+        }
+    }
 }
