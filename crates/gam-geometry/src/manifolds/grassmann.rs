@@ -318,8 +318,8 @@ impl RiemannianManifold for GrassmannManifold {
 
 /// Spectral factors for the gauge-free Grassmann exponential
 /// `Y cos(√A) + Δ sinc(√A)`, `A=ΔᵀΔ`. Eigenvalues of a Gram
-/// matrix are non-negative analytically; tiny negative round-off is clamped in
-/// exactly the same way as [`thin_svd_gram`].
+/// matrix are non-negative analytically; tiny negative round-off is clamped to
+/// zero.
 fn grassmann_exp_factors(
     delta: &Array2<f64>,
 ) -> GeometryResult<(Array1<f64>, Array2<f64>, Array2<f64>, Array2<f64>)> {

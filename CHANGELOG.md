@@ -41,9 +41,9 @@
     The names `x0`, `x1`, … won before whenever a named table had columns called so, and columns
     were swapped without a word.
   - **Refused now.** `debiased_functional("point", x1=row)` was evaluated at `x1`; `labels` of a
-    `SharedPrecisionGroup` for a model that is not there were ignored; a latent could have the name
-    of a column, and the fit read one here and the other there; `term_blocks` gave a
-    transformation-normal model the ranges of a model with one coefficient per basis function.
+    `SharedPrecisionGroup` for a model that is not there were ignored; `term_blocks` gave a
+    transformation-normal model the ranges of a model with one coefficient per basis function; and
+    `compare_models` took such a model for a Gaussian one and ranked the two together.
   - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
     `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
     held in memory, and are gone. `concordance(horizon=)` and `risk_score_at` are gone too:
