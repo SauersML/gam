@@ -200,9 +200,7 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
     /// the scalar-specific [`OneSeed::seed_direction`] / [`TwoSeed::seed`].)
     fn variable(x: f64, axis: usize) -> Self;
 
-    /// Evaluate `inputs' A inputs` from one universal semantic primitive.
-    /// Order-specific scalars may lower the mechanically derived channels
-    /// directly; the default is the exact scalar program over `mul/add/scale`.
+    /// `inputsᵀ A inputs`, from `mul`, `add` and `scale`.
     fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
         inputs: &[Self],
         coefficients: &C,
@@ -2009,60 +2007,6 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
     }
     fn variable(x: f64, axis: usize) -> Self {
         Order2(crate::jet_tower::Tower2::variable(x, axis))
-    }
-
-    #[inline(always)]
-    fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
-        inputs: &[Self],
-        coefficients: &C,
-    ) -> Self {
-        assert_eq!(inputs.len(), coefficients.dimension());
-        let input_dimension = inputs.len();
-        assert!(input_dimension <= K);
-        let mut values = [0.0; K];
-        for axis in 0..input_dimension {
-            values[axis] = inputs[axis].0.v;
-        }
-        let mut projected = [0.0; K];
-        coefficients.multiply(
-            &values[..input_dimension],
-            &mut projected[..input_dimension],
-        );
-
-        let mut out = crate::jet_tower::Tower2::zero();
-        for axis in 0..input_dimension {
-            out.v += values[axis] * projected[axis];
-        }
-        for primary in 0..K {
-            let mut channel = 0.0;
-            for axis in 0..input_dimension {
-                channel += projected[axis] * inputs[axis].0.g[primary];
-            }
-            out.g[primary] = 2.0 * channel;
-        }
-        let mut input_gradient = [0.0; K];
-        let mut projected_gradient = [0.0; K];
-        for primary_b in 0..K {
-            for row in 0..input_dimension {
-                input_gradient[row] = inputs[row].0.g[primary_b];
-            }
-            coefficients.multiply(
-                &input_gradient[..input_dimension],
-                &mut projected_gradient[..input_dimension],
-            );
-            for primary_a in 0..=primary_b {
-                let mut inherited = 0.0;
-                let mut curvature = 0.0;
-                for row in 0..input_dimension {
-                    inherited += projected[row] * inputs[row].0.h[primary_a][primary_b];
-                    curvature += inputs[row].0.g[primary_a] * projected_gradient[row];
-                }
-                let channel = 2.0 * (inherited + curvature);
-                out.h[primary_a][primary_b] = channel;
-                out.h[primary_b][primary_a] = channel;
-            }
-        }
-        Order2(out)
     }
 
     #[inline(always)]
