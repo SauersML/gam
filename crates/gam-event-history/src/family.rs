@@ -1986,25 +1986,6 @@ impl RankStart {
         }
     }
 
-    /// A start that carries the given atoms and grows by none.
-    #[cfg(test)]
-    pub fn carried(
-        mark_betas: Vec<Array1<f64>>,
-        loadings: Vec<f64>,
-        log_rates: Vec<f64>,
-        log_lambdas: Vec<f64>,
-        rate_held: Vec<bool>,
-    ) -> Self {
-        Self {
-            mark_betas,
-            loadings,
-            log_rates,
-            log_lambdas,
-            rate_held,
-            atom: None,
-        }
-    }
-
     /// Per atom of the block this start describes, the dimensionless rate
     /// `ν` it is held at, or `None` when the rate is fitted.
     fn held_rates(&self) -> Vec<Option<f64>> {

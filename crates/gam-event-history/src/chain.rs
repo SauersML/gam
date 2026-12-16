@@ -42,7 +42,6 @@
 use super::cohort::EventHistoryError;
 use super::scalar::{add_real, div, exp, ln, recip, sqrt, square};
 use gam_math::nested_dual::JetField;
-use gam_math::roundoff::accumulation_growth;
 
 /// Physicists' Gauss-Hermite rule with the derived constants the chain uses.
 #[derive(Clone, Debug)]
@@ -630,20 +629,19 @@ pub(crate) struct ConcaveBounds<S> {
 }
 
 impl<S: JetField> ConcaveBounds<S> {
-    /// `interpolant = Σ_i basis_i f_i` at inner point `row` of `axis`, moved to
-    /// the bound it breaks.
+    /// The interpolant of `f` at inner point `row` of `axis`, kept within `√ε`
+    /// of its bounds.
     ///
-    /// Where the grid resolves the density nothing is moved. A function that is
-    /// linear along the axis meets its bounds with equality, so a breach within
-    /// the rounding of the interpolant is left alone: moving it would replace the
-    /// derivative channels of a resolved value by those of a line. That
-    /// allowance is capped at `√ε`, because near the hull edge at a high order
-    /// the rounding itself is large enough to matter.
+    /// The margin keeps the derivative channels of a resolved value. A function
+    /// that is linear along the axis meets its bounds with equality, and there
+    /// rounding alone would trade the interpolant's curvature for a line's. An
+    /// atom of zero loading is such a function, and its curvature in the loading
+    /// is what the rank decision reads. The margin is fixed because the rounding
+    /// grows like `e^{x²/2}` towards the hull edge, where the bounds are needed.
     fn hold<'f>(
         &self,
         axis: usize,
         row: usize,
-        basis: &[S],
         f: impl Fn(usize) -> &'f S,
         interpolant: S,
     ) -> S
@@ -677,23 +675,18 @@ impl<S: JetField> ConcaveBounds<S> {
             (own, if beside.0 < own { (own, i) } else { beside })
         };
         let value = interpolant.value();
-        if value >= lower && value <= upper.0 {
-            return interpolant;
-        }
-        let magnitude: f64 =
-            basis.iter().enumerate().map(|(j, b)| (b.value() * f(j).value()).abs()).sum();
-        let allowance = (accumulation_growth(4 * g) * magnitude).min(f64::EPSILON.sqrt());
-        let pair = if value > upper.0 + allowance {
-            upper.1
-        } else if value < lower - allowance {
-            i
+        let margin = f64::EPSILON.sqrt();
+        let (pair, margin) = if value > upper.0 + margin {
+            (upper.1, margin)
+        } else if value < lower - margin {
+            (i, -margin)
         } else {
             return interpolant;
         };
         let left = add_real(x, -nodes[pair]);
         let right = add_real(x, -nodes[pair + 1]);
         let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (nodes[pair + 1] - nodes[pair]));
-        f(pair).add(&rise.mul(&left)).add(&curvature.mul(&left).mul(&right))
+        add_real(&f(pair).add(&rise.mul(&left)).add(&curvature.mul(&left).mul(&right)), margin)
     }
 }
 
@@ -1079,7 +1072,7 @@ pub(crate) fn interpolate_at_inner_points<S: JetField>(
                         .enumerate()
                         .fold(zero.clone(), |acc, (j, b)| acc.add(&b.mul(line(j))));
                     next[inner + stride * (l + g * block)] = match bounds {
-                        Some(bounds) => bounds.hold(axis, row, row_basis, line, interpolant),
+                        Some(bounds) => bounds.hold(axis, row, line, interpolant),
                         None => interpolant,
                     };
                 }
@@ -1122,6 +1115,7 @@ pub(crate) fn log_sum_exp<S: JetField>(terms: &[S]) -> S {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_math::roundoff::accumulation_growth;
 
     /// A sum of no mass is `-inf`, and a sum of some mass is unchanged by the
     /// empty case being handled.

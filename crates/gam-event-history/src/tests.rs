@@ -2364,6 +2364,56 @@ fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
     }
 }
 
+/// A start that carries the given atoms, no mark coefficients and no new atom.
+fn atoms_start(loadings: Vec<f64>, log_rates: Vec<f64>, log_lambdas: Vec<f64>, rate_held: Vec<bool>) -> RankStart {
+    RankStart { mark_betas: Vec::new(), loadings, log_rates, log_lambdas, rate_held, atom: None }
+}
+
+/// At zero loading the curvature in the loading is a quadratic form in the
+/// residuals `s = y − μ`, `Σ_{nm} s_n s_m e^{−κ|n−m|} − Σ_n y_n`, and every order
+/// integrates it exactly. The density is then linear in every bound the filter
+/// holds it to, so a bound that acted on rounding would change the curvature
+/// (gam#4594).
+#[test]
+fn the_curvature_at_zero_loading_is_exact_at_every_order_4594() {
+    use super::scalar::Rows;
+    type Second = Rows<Rows<f64, 1>, 1>;
+    let constant = |value: f64| -> Second { Rows::seed(Rows::seed(value, [0.0]), [0.0]) };
+    let count = 40;
+    let events: Vec<f64> = (0..count).map(|n| f64::from(u8::from(n % 7 == 3))).collect();
+    let exposures: Vec<f64> = events.iter().map(|y| 0.3 * (1.0 - y)).collect();
+    let times: Vec<f64> = (0..count).map(|n| n as f64).collect();
+    let nodes = subject(&times, &exposures, &events.iter().map(|&y| vec![y]).collect::<Vec<_>>());
+    let residuals: Vec<f64> = events.iter().zip(&exposures).map(|(y, mean)| y - mean).collect();
+    for kappa in [0.005, 0.1, 0.7] {
+        let mut exact = -events.iter().sum::<f64>();
+        for (n, a) in residuals.iter().enumerate() {
+            for (m, b) in residuals.iter().enumerate() {
+                exact += a * b * (-kappa * n.abs_diff(m) as f64).exp();
+            }
+        }
+        for order in [5, 9, 17, 33] {
+            let inputs = SubjectInputs {
+                nodes: &nodes,
+                eta0: &vec![constant(0.0); count],
+                loadings: &[Rows::seed(Rows::seed(0.0, [1.0]), [1.0])],
+                rates: &[constant(kappa)],
+                time_scale: 1.0,
+                gh: &GaussHermite::new(order).expect("rule"),
+                continuation_gap: 0.0,
+                designs: None,
+                log_normaliser: None,
+            };
+            let loglik = subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik;
+            let curvature = loglik.rows[0].rows[0];
+            assert!(
+                (curvature - exact).abs() < 1e-8 * (1.0 + exact.abs()),
+                "kappa {kappa}, order {order}: curvature {curvature}, exact {exact}"
+            );
+        }
+    }
+}
+
 #[test]
 fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
     // At loading zero the computed marginal is exactly symmetric in the
@@ -2437,7 +2487,7 @@ fn the_fixed_lambda_inner_solve_converges_with_and_without_shared_risk() {
         let nodes = family.nodes();
         let design = gam_terms::smooth::build_term_collection_design(nodes.node_data.view(), &linear_spec())
             .expect("design");
-        let start = RankStart::carried(Vec::new(), vec![1.0], vec![0.0], vec![0.0], vec![false]);
+        let start = atoms_start(vec![1.0], vec![0.0], vec![0.0], vec![false]);
         let specs = vec![
             mark_block_spec("event", &design),
             latent_block_spec(nodes.total_nodes, 1, 1, &start, family.rate_band()).expect("latent spec"),
@@ -3711,13 +3761,7 @@ fn forecast_probabilities_are_coherent_under_a_latent_state() {
 fn the_latent_block_carries_fixed_loading_priors_and_free_rates() {
     // Each atom's loadings carry the prior the evidence chose, held fixed,
     // and its log-rate is an unpenalised structural coordinate.
-    let start = RankStart::carried(
-        Vec::new(),
-        vec![0.8, -0.3, 0.1, 0.5],
-        vec![-0.2, 0.9],
-        vec![1.5, -0.4],
-        vec![false, false],
-    );
+    let start = atoms_start(vec![0.8, -0.3, 0.1, 0.5], vec![-0.2, 0.9], vec![1.5, -0.4], vec![false, false]);
     let band = (1e-6, 100.0);
     let latent = super::family::latent_block_spec(400, 2, 2, &start, band).expect("latent spec");
     let initial = latent.initial_beta.expect("initial");
@@ -3746,13 +3790,7 @@ fn the_latent_block_carries_fixed_loading_priors_and_free_rates() {
     }
     // A rate held at a limit of the mesh's resolution has no coefficient:
     // the block narrows by one and the free rate keeps its slot.
-    let held = RankStart::carried(
-        Vec::new(),
-        vec![0.8, -0.3, 0.1, 0.5],
-        vec![-0.2, 0.9],
-        vec![1.5, -0.4],
-        vec![true, false],
-    );
+    let held = atoms_start(vec![0.8, -0.3, 0.1, 0.5], vec![-0.2, 0.9], vec![1.5, -0.4], vec![true, false]);
     let latent = super::family::latent_block_spec(400, 2, 2, &held, band).expect("latent spec");
     let initial = latent.initial_beta.expect("initial");
     assert_eq!(initial.len(), 5);
@@ -4965,22 +5003,8 @@ fn a_certified_rank_is_the_admitted_candidate_2627() {
     let setting = (spec.gauss_hermite_order, 0);
     // The loading prior's variance is the simulated loadings' mean square.
     let mean_square = loadings.iter().map(|a| a * a).sum::<f64>() / loadings.len() as f64;
-    let start = RankStart::carried(
-        Vec::new(),
-        loadings.to_vec(),
-        vec![f64::NEG_INFINITY],
-        vec![-mean_square.ln()],
-        vec![true],
-    );
-    let carried = |model: &EventHistoryFit| {
-        RankStart::carried(
-            model.fit.block_states[..marks].iter().map(|s| s.beta.clone()).collect(),
-            model.loadings.iter().copied().collect(),
-            model.log_rates.clone(),
-            model.atom_log_lambdas.clone(),
-            model.rate_held.clone(),
-        )
-    };
+    let start = atoms_start(loadings.to_vec(), vec![f64::NEG_INFINITY], vec![-mean_square.ln()], vec![true]);
+    let carried = |model: &EventHistoryFit| RankStart::of(model, None);
     let solved = |model: &EventHistoryFit| {
         (
             model.fit.block_states.iter().map(|s| s.beta.to_vec()).collect::<Vec<_>>(),
