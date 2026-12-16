@@ -14,6 +14,9 @@
   for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
   word. Fits that run at the same time in one process still share the setting of the latest.
 
+- **Two parts of the Rust crates that no fit called are gone**: the mixed-precision device solve
+  `gam_gpu::solver::cholesky_solve_only_gpu`, and `gam_linalg::gaussian_weighted_ridge_backward`.
+
 - **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
   to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
 

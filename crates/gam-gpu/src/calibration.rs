@@ -115,7 +115,7 @@ fn calibrate_device(ordinal: usize) -> Result<GridTimings, GpuError> {
                         .map_err(|err| format!("cpu POTRF failed: {err}"))
                 })?,
                 gpu_seconds: time_gpu_result(|| {
-                    crate::solver::cholesky_lower_on_ordinal_gpu(ordinal, a.view())
+                    crate::solver::cholesky_lower_on_ordinal(ordinal, a.view())
                 })?,
             })
         })?,

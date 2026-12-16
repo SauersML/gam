@@ -100,8 +100,5 @@ to absence before any cudarc call (#2972).
 
 Host-to-device copies use cudarc pinned allocations and a CUDA stream. The current operations are dependency ordered on one stream because `Ddgmm -> Dgemm -> Dgeam -> Dpotrf -> Dpotrs` is a true data dependency chain. Large large-scale inputs amortize transfer cost over `O(N p^2)` GEMM and `O(p^3)` factorization work.
 
-The production solve keeps Hessian assembly, factorization, master
-weights, and REML traces in `f64` to preserve CPU parity. The GPU
-dispatch policy defaults mixed precision to refinement: lower-precision
-work is accepted only behind residual/refinement checks, and the solver
-boundary uses `f64` before Cholesky or evidence derivatives are exposed.
+Hessian assembly, factorization, master weights and REML traces use `f64` on the device as on the
+CPU.
