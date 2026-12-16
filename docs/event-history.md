@@ -133,7 +133,9 @@ fit proves that, Jeffreys' prior is added on the coefficients that neither a
 smoothing penalty nor an event of the mark reaches. It counts half an event for
 each, so the fitted rate of a mark without events is `1 / (2 E)` after an
 exposure `E`, and its forecasts have a standard deviation somewhat above their
-own size. The marks and levels that have events keep their own estimates.
+own size. A rate with events of its own keeps its own estimate. A mark with fewer
+events than unpenalised coefficients gets the prior on the directions its events
+leave open.
 
 ### Quadrature
 

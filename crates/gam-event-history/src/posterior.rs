@@ -119,10 +119,10 @@ pub(crate) struct CoefficientPosterior {
 /// none, and neither has Jeffreys' prior along a single log-rate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MarkSkew {
-    /// The coordinates of the point `u`: `x = axes · u` before the curve.
-    axes: Array2<f64>,
     /// The coefficients less their mode, `root · x`.
     root: Array2<f64>,
+    /// `x` from the coefficients less their mode.
+    inverse: Array2<f64>,
     /// `T/3`.
     third: Array3<f64>,
 }
@@ -147,6 +147,12 @@ fn whitened(covariance: &Array2<f64>) -> Result<(Array2<f64>, Array2<f64>), Even
         row /= &scales;
     }
     Ok((root, inverse))
+}
+
+/// The standard normal point of a pair of draws.
+fn drawn(pair: usize, directions: usize) -> Array1<f64> {
+    let mut rng = StdRng::seed_from_u64(pair as u64);
+    (0..directions).map(|_| StandardNormal.sample(&mut rng)).collect()
 }
 
 /// `−ln(1 − x)/x`: how much longer than its start `y` a curve is along a direction
@@ -195,9 +201,8 @@ impl CoefficientPosterior {
         let mut marks = Vec::with_capacity(blocks.len());
         for block in &blocks {
             let (root, inverse) = whitened(&covariance.slice(s![block.clone(), block.clone()]).to_owned())?;
-            let axes = inverse.dot(&steps.slice(s![block.clone(), ..]));
             let width = root.ncols();
-            marks.push(MarkSkew { axes, root, third: Array3::zeros((width, width, width)) });
+            marks.push(MarkSkew { root, inverse, third: Array3::zeros((width, width, width)) });
         }
         for j in 0..widths.iter().copied().max().unwrap_or(0) {
             let along = third(j)?;
@@ -221,21 +226,15 @@ impl CoefficientPosterior {
             && self.marks.iter().zip(widths).all(|(mark, width)| {
                 let own = mark.root.ncols();
                 mark.root.nrows() == *width
-                    && mark.axes.dim() == (own, self.steps.ncols())
+                    && mark.inverse.dim() == (own, *width)
                     && mark.third.dim() == (own, own, own)
-                    && mark.root.iter().chain(&mark.axes).chain(&mark.third).all(|x| x.is_finite())
+                    && mark.root.iter().chain(&mark.inverse).chain(&mark.third).all(|x| x.is_finite())
             })
     }
 
     /// The number of pairs of draws that resolves every mean to `tolerance`.
     fn pairs(&self, tolerance: f64) -> usize {
         if self.steps.ncols() == 0 { 0 } else { 1 + (1.0 / (tolerance * tolerance)).ceil() as usize }
-    }
-
-    /// The point `u` of a pair of draws.
-    fn point(&self, pair: usize) -> Array1<f64> {
-        let mut rng = StdRng::seed_from_u64(pair as u64);
-        (0..self.steps.ncols()).map(|_| StandardNormal.sample(&mut rng)).collect()
     }
 
     /// The coefficients less their mode at the point `u`.
@@ -245,7 +244,8 @@ impl CoefficientPosterior {
         for mark in &self.marks {
             let start = end;
             end += mark.root.nrows();
-            step.slice_mut(s![start..end]).assign(&mark.curved(mark.axes.dot(u))?);
+            let curved = mark.curved(mark.inverse.dot(&step.slice(s![start..end])))?;
+            step.slice_mut(s![start..end]).assign(&curved);
         }
         Ok(step)
     }
@@ -267,7 +267,7 @@ impl CoefficientPosterior {
             .map(|batch| {
                 let mut sums = [(); 4].map(|()| Array1::<f64>::zeros(rows.nrows()));
                 for pair in batch * BATCH..((batch + 1) * BATCH).min(pairs) {
-                    let x = mark.axes.dot(&self.point(pair));
+                    let x = drawn(pair, mark.root.ncols());
                     let mean = |a: Array1<f64>, b: Array1<f64>| 0.5 * (rows.dot(&a).mapv(f64::exp_m1) + rows.dot(&b).mapv(f64::exp_m1));
                     let line = mark.root.dot(&x);
                     let line = mean(-&line, line);
@@ -308,7 +308,7 @@ impl EventHistoryPredictor {
                 .map(|pair| {
                     let point = match points {
                         Points::Axes => Array1::from_shape_fn(directions, |k| f64::from(k == pair)),
-                        Points::Drawn => posterior.point(pair),
+                        Points::Drawn => drawn(pair, directions),
                     };
                     let at = |u: &Array1<f64>| -> Result<ParameterState, EventHistoryError> {
                         let step = posterior.step(u)?;

@@ -10,8 +10,10 @@
 //! finite mode ([`JeffreysArming`]); every other fit is the penalised
 //! likelihood's own. It acts on the directions of a mark's block that no penalty
 //! reaches and along which the log-intensity of none of the mark's own events
-//! moves ([`EventHistoryFamily::with_penalties`]). A mark that has events is
-//! therefore fitted as it would be alone, whatever the other marks lack. A
+//! moves ([`EventHistoryFamily::with_penalties`]). What a mark's own events reach is
+//! therefore fitted as it would be alone, whatever the other marks lack. A mark with
+//! fewer events than unpenalised coefficients leaves directions open that its exposure
+//! alone may bound; the prior acts on those too, once another direction needs it. A
 //! penalised direction has its smoothing prior, the loadings have the prior that
 //! decides the number of factors, and neither may be counted again here.
 //!

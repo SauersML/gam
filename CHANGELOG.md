@@ -24,8 +24,8 @@
   within 0.05 posterior standard deviations.
 - **An event-history model fits a mark or a covariate level nobody had an event at.** Such a rate
   has no finite estimate, and the fit ran away or was refused. It now gets Jeffreys' prior, half an
-  event, where the fit without it proves that it needs one. Marks and levels that have events keep
-  their own estimates.
+  event, where the fit without it proves that it needs one. A rate with
+  events of its own keeps its own estimate.
 - **Event-history forecasts of rare marks were too high.** They averaged over a Gaussian posterior
   of the log-rates, whose mean rate is a factor `exp(1/(2y))` too high after `y` events: 65 % at one
   event, a tenth at five. The draws now follow the posterior's skewness, mark by mark, and the mean
