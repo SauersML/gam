@@ -416,6 +416,14 @@ pub(crate) fn try_build_latent_coord_hyper_dirs(
             identifiability_transform.clone(),
         )
         .map_err(EstimationError::from)?,
+        (SmoothBasisSpec::Duchon { .. }, BasisMetadata::Duchon { periodic: Some(axes), .. })
+            if axes.iter().any(Option::is_some) =>
+        {
+            crate::bail_invalid_estim!(
+                "a periodic Duchon smooth of a latent coordinate is not supported: the coordinate's \
+                 gradient is that of the kernel without a period"
+            );
+        }
         (
             SmoothBasisSpec::Duchon { .. },
             BasisMetadata::Duchon {
