@@ -1,9 +1,10 @@
 //! Row-wise (Khatri-Rao) Kronecker and tensor-product design operators.
 
 use crate::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, fast_ab, fast_atb, fast_atv, fast_atv_into, fast_av,
-    fast_av_into, pool_parallelism, stream_weighted_crossprod_into,
+    fast_ab, fast_atb, fast_atv, fast_av, fast_av_into, fast_xt_diag_x_with_parallelism,
+    pool_parallelism,
 };
+use crate::products::fast_atv_into;
 use super::design::DesignMatrix;
 use super::gram::certify_signed_weights;
 use super::operator::{
@@ -350,15 +351,8 @@ impl LinearOperator for TensorProductDesignOperator {
                     )
                 })?;
 
-                let mut block = Array2::<f64>::zeros((q0, q0));
-                stream_weighted_crossprod_into(
-                    b0.as_ref(),
-                    &gamma,
-                    &mut block,
-                    CrossprodStructure::Full,
-                    CrossprodAccum::Replace,
-                    pool_parallelism(),
-                );
+                let block =
+                    fast_xt_diag_x_with_parallelism(b0.as_ref(), &gamma, pool_parallelism());
                 Ok((a_flat, b_flat, block))
             })
             .collect();

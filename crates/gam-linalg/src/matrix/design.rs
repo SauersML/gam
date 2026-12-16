@@ -1,9 +1,6 @@
 //! [`DesignMatrix`](super::DesignMatrix), the dense-or-sparse design a fit is given.
 
-use crate::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, fast_atv, pool_parallelism,
-    stream_weighted_crossprod_into,
-};
+use crate::faer_ndarray::{fast_atv, fast_xt_diag_x_with_parallelism, pool_parallelism};
 use super::block_design::{BlockDesignOperator, DesignBlock};
 use super::dense_design::DenseDesignMatrix;
 use super::gram::{
@@ -128,33 +125,25 @@ impl LinearOperator for DesignMatrix {
                 let avg_nnz_row = if n > 0 { nnz_x / n } else { p };
                 let dense_regime = 4 * avg_nnz_row >= p;
                 if dense_regime {
-                    let mut xtwx = Array2::<f64>::zeros((p, p));
                     // Reserve-or-stream: the dense BLAS route runs only while
                     // its full dense footprint is admitted by the process-wide
                     // governor; a refusal picks the bounded streaming CSC path.
                     if let Ok(xd) =
                         xs.try_to_dense_governed("DesignMatrix::diag_xtw_x dense sparse route")
                     {
-                        stream_weighted_crossprod_into(
-                            &**xd,
-                            weights,
-                            &mut xtwx,
-                            CrossprodStructure::Full,
-                            CrossprodAccum::Replace,
-                            pool_parallelism(),
-                        );
-                    } else {
-                        let (symbolic, values) = xs.parts();
-                        streaming_sparse_csc_xt_diag_x(
-                            symbolic.col_ptr(),
-                            symbolic.row_idx(),
-                            values,
-                            n,
-                            p,
-                            weights.view(),
-                            &mut xtwx,
-                        );
+                        return Ok(fast_xt_diag_x_with_parallelism(&**xd, weights, pool_parallelism()));
                     }
+                    let mut xtwx = Array2::<f64>::zeros((p, p));
+                    let (symbolic, values) = xs.parts();
+                    streaming_sparse_csc_xt_diag_x(
+                        symbolic.col_ptr(),
+                        symbolic.row_idx(),
+                        values,
+                        n,
+                        p,
+                        weights.view(),
+                        &mut xtwx,
+                    );
                     return Ok(xtwx);
                 }
                 let csr = xs

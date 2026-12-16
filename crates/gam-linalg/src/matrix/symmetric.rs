@@ -1,8 +1,7 @@
 //! Symmetric-matrix container and `XᵀWX` Gram assembly.
 
 use crate::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, FaerCholesky, fast_ab, fast_av, pool_parallelism,
-    stream_weighted_crossprod_into,
+    FaerCholesky, fast_ab, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
 use super::design::DesignMatrix;
 use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, streaming_sparse_csc_xt_diag_x};
@@ -449,31 +448,24 @@ fn xt_diag_x_symmetric(
             let avg_nnz_row = if n > 0 { nnz_x / n } else { p };
             let dense_regime = 4 * avg_nnz_row >= p;
             if dense_regime {
-                let mut xtwx = Array2::<f64>::zeros((p, p));
                 // Reserve-or-stream: the dense BLAS route runs only while its
                 // full dense footprint is admitted by the process-wide
                 // governor; a refusal picks the bounded streaming CSC path.
                 if let Ok(xd) = xs.try_to_dense_governed("xt_diag_x_symmetric dense sparse route") {
-                    stream_weighted_crossprod_into(
-                        &**xd,
-                        diag,
-                        &mut xtwx,
-                        CrossprodStructure::Full,
-                        CrossprodAccum::Replace,
-                        pool_parallelism(),
-                    );
-                } else {
-                    let (symbolic, values) = xs.parts();
-                    streaming_sparse_csc_xt_diag_x(
-                        symbolic.col_ptr(),
-                        symbolic.row_idx(),
-                        values,
-                        n,
-                        p,
-                        diag.view(),
-                        &mut xtwx,
-                    );
+                    let gram = fast_xt_diag_x_with_parallelism(&**xd, diag, pool_parallelism());
+                    return Ok(SymmetricMatrix::Dense(gram));
                 }
+                let mut xtwx = Array2::<f64>::zeros((p, p));
+                let (symbolic, values) = xs.parts();
+                streaming_sparse_csc_xt_diag_x(
+                    symbolic.col_ptr(),
+                    symbolic.row_idx(),
+                    values,
+                    n,
+                    p,
+                    diag.view(),
+                    &mut xtwx,
+                );
                 return Ok(SymmetricMatrix::Dense(xtwx));
             }
             // Genuinely-sparse fallback: row-parallel accumulator that
@@ -807,9 +799,6 @@ mod tests {
     /// diagnose from the outside.
     #[test]
     fn both_xtwx_routes_agree_so_the_memory_governor_cannot_change_the_answer() {
-        use crate::faer_ndarray::{
-            CrossprodAccum, CrossprodStructure, stream_weighted_crossprod_into,
-        };
         use faer::sparse::{SparseColMat, Triplet};
 
         // Dense-regime shape (`4·avg_nnz_row ≥ p`), and wide enough that the
@@ -831,15 +820,7 @@ mod tests {
         // Signed weights, as the signed-weight route allows.
         let w = Array1::from_shape_fn(n, |i| ((i % 11) as f64 - 5.0) * 0.37 + 0.05);
 
-        let mut via_dense = Array2::<f64>::zeros((p, p));
-        stream_weighted_crossprod_into(
-            &dense,
-            &w,
-            &mut via_dense,
-            CrossprodStructure::Full,
-            CrossprodAccum::Replace,
-            pool_parallelism(),
-        );
+        let via_dense = fast_xt_diag_x_with_parallelism(&dense, &w, pool_parallelism());
 
         let (symbolic, values) = sparse.parts();
         let mut via_sparse = Array2::<f64>::zeros((p, p));

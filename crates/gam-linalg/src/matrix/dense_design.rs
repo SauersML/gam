@@ -1,8 +1,7 @@
 //! Dense designs: a materialized matrix or a lazy operator with a governed memo.
 
 use crate::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, fast_ab, fast_atv, fast_av, pool_parallelism,
-    stream_weighted_crossprod_into,
+    fast_ab, fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
 use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::materialize::{
@@ -356,16 +355,7 @@ impl LinearOperator for DenseDesignMatrix {
         certify_signed_weights("DenseDesignMatrix::diag_xtw_x", weights, self.nrows())?;
         match self {
             Self::Materialized(matrix) => {
-                let mut xtwx = Array2::<f64>::zeros((matrix.ncols(), matrix.ncols()));
-                stream_weighted_crossprod_into(
-                    matrix,
-                    weights,
-                    &mut xtwx,
-                    CrossprodStructure::Full,
-                    CrossprodAccum::Replace,
-                    pool_parallelism(),
-                );
-                Ok(xtwx)
+                Ok(fast_xt_diag_x_with_parallelism(matrix, weights, pool_parallelism()))
             }
             Self::Lazy(op) => op.diag_xtw_x(weights),
         }

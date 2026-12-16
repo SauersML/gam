@@ -1,8 +1,7 @@
 //! A design times a coefficient-side transform.
 
 use crate::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, fast_ab, fast_atv, fast_av, pool_parallelism,
-    stream_weighted_crossprod_into,
+    fast_ab, fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
 use super::dense_design::DenseDesignMatrix;
 use super::gram::certify_signed_weights;
@@ -120,16 +119,7 @@ impl LinearOperator for CoefficientTransformOperator {
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         certify_signed_weights("CoefficientTransformOperator::diag_xtw_x", weights, self.n)?;
         if let Some(combined) = self.materialized_combined() {
-            let mut xtwx = Array2::<f64>::zeros((self.p_out, self.p_out));
-            stream_weighted_crossprod_into(
-                combined,
-                weights,
-                &mut xtwx,
-                CrossprodStructure::Full,
-                CrossprodAccum::Replace,
-                pool_parallelism(),
-            );
-            return Ok(xtwx);
+            return Ok(fast_xt_diag_x_with_parallelism(combined, weights, pool_parallelism()));
         }
         let inner_xtwx = self.inner.diag_xtw_x(weights)?;
         // T^T * (X^T W X) * T
