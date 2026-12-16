@@ -237,6 +237,11 @@ opt-level = 2
 # than twice as long for gam-solve, and the tests ran no faster.
 codegen-units = 16
 
+# The matrix kernels run at half speed when their loops are split over units: the
+# crate's own tests took 38 s against 19 s, for 20 s less to compile.
+[profile.test.package.gam-linalg]
+codegen-units = 1
+
 # A named package override also reaches its build script, ahead of Cargo's
 # unoptimized build-script default. The root scanner took 104.76s unoptimized
 # versus 55.50s at opt-level 2 on the same source, with identical directive
