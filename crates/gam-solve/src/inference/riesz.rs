@@ -107,7 +107,7 @@ pub fn debias_with_penalty(
                 "Riesz representer requires SPD penalized Hessian: {err}"
             ))
         })?;
-    let sensitivity = FitSensitivity::from_faer_cholesky(&factor, p);
+    let sensitivity = FitSensitivity::from_faer_cholesky(&factor);
     let penalty_beta = penalty.dot(&beta);
     let plugin_input = RieszInput {
         beta,
