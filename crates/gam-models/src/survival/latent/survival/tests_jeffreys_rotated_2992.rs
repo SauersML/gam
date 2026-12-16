@@ -48,7 +48,7 @@ fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamil
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn((n, 3), |(i, j)| {
             0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
         }))),
-        time_linear_constraints: None,
+        time_derivative_guard_rows: None,
         quadctx: Arc::new(QuadratureContext::new()),
         baseline_theta_rows: None,
         jeffreys_armed: true,

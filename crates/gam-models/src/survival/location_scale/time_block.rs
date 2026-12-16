@@ -6,6 +6,19 @@ pub(crate) fn time_derivative_guard_constraints(
     derivative_offset_exit: &Array1<f64>,
     derivative_guard: f64,
 ) -> Result<Option<LinearInequalityConstraints>, String> {
+    Ok(time_derivative_guard_rows(
+        design_derivative_exit,
+        derivative_offset_exit,
+        derivative_guard,
+    )?
+    .map(|rows| rows.constraints))
+}
+
+pub(crate) fn time_derivative_guard_rows(
+    design_derivative_exit: &DesignMatrix,
+    derivative_offset_exit: &Array1<f64>,
+    derivative_guard: f64,
+) -> Result<Option<TimeDerivativeGuardRows>, String> {
     build_time_derivative_guard_constraints(
         design_derivative_exit,
         derivative_offset_exit,
