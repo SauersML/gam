@@ -158,8 +158,10 @@ mod tests {
     use super::*;
     use crate::linalg::PredictionCovarianceBackend;
     use crate::test_support::{input_of, mean_fit};
+    use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
     use gam_problem::{ResponseFamily, StandardLink};
     use gam_solve::mixture_link::sas_link_state_from_raw;
+    use ndarray::s;
 
     #[test]
     fn the_plugin_mean_is_the_inverse_link_of_the_linear_predictor() {
@@ -180,6 +182,59 @@ mod tests {
                 assert!((found.eta[row] - eta[row]).abs() < 1e-15);
                 assert!((found.mean[row] - mean(eta[row])).abs() < 1e-15);
             }
+        }
+    }
+
+    /// gam#2141: a flexible-link fit holds its warp index fixed, and its saved covariance is the
+    /// solver's one lifted through `β_saved = β − A·β_w`. So `Var(η)` is
+    /// `x·V_β·xᵀ + b⊥·V_w·b⊥ᵀ` with `b⊥ = B(u) − x·A`, and moving the mean coefficients by `δ` moves
+    /// `η` by `x·δ`. A warp index that follows `β_saved` breaks both, the first by the whole aliased
+    /// variance `A·V_w·Aᵀ`.
+    #[test]
+    fn frozen_warp_uncertainty_is_that_of_the_fitted_model() {
+        let knots = array![-2.0, -2.0, -2.0, -2.0, -0.7, 0.3, 1.1, 2.0, 2.0, 2.0, 2.0];
+        let width = monotone_wiggle_basis_with_derivative_order(array![0.0].view(), &knots, 3, 0)
+            .expect("a warp basis")
+            .ncols();
+        let source = array![0.2, 0.9];
+        let x = Array2::from_shape_fn((7, 2), |(i, j)| [1.0, -1.5 + 0.5 * i as f64][j]);
+        let offset = Array1::from_elem(7, 0.1);
+        let warp = SavedLinkWiggleRuntime {
+            knots: knots.to_vec(),
+            degree: 3,
+            beta: vec![0.4; width],
+            frozen_index_beta: Some(source.to_vec()),
+        };
+        let alias = Array2::from_shape_fn((2, width), |(i, j)| [0.5, 0.1 * (j + 1) as f64][i]);
+        let index = x.dot(&source) + &offset;
+        let residual_warp = warp.design(&index).expect("the warp at its index") - x.dot(&alias);
+        let (v_beta, v_warp) = (0.01, 4.0);
+        let solver = Array1::from_shape_fn(2 + width, |j| if j < 2 { v_beta } else { v_warp });
+        let mut lift = Array2::<f64>::eye(2 + width);
+        lift.slice_mut(s![..2, 2..]).assign(&(-&alias));
+        let covariance = (&lift * &solver).dot(&lift.t());
+        let input = input_of(x.clone(), offset);
+        let mut predictor = StandardPredictor {
+            warp: Some(warp),
+            ..StandardPredictor::from_coefficients(
+                array![-0.6, 0.3],
+                LikelihoodSpec::gaussian_identity(),
+            )
+        };
+
+        let gradient = predictor.gradient(&input, 0..7).expect("a gradient");
+        for (row, gradient) in gradient.outer_iter().enumerate() {
+            let (x, warp) = (x.row(row), residual_warp.row(row));
+            let expected = v_beta * x.dot(&x) + v_warp * warp.dot(&warp);
+            let found = gradient.dot(&covariance.dot(&gradient));
+            assert!((found / expected - 1.0).abs() < 1e-9, "row {row}: {found} vs {expected}");
+        }
+        let eta = predictor.linear_predictor(&input).expect("a predictor");
+        let step = array![1.0, -2.0];
+        predictor.beta += &step;
+        let moved = predictor.linear_predictor(&input).expect("the moved predictor");
+        for (change, expected) in (moved - &eta).iter().zip(&x.dot(&step)) {
+            assert!((change - expected).abs() < 1e-12, "{change} vs {expected}");
         }
     }
 

@@ -88,6 +88,12 @@
   and node. The cumulative incidence is a Gauss-Legendre integral split at the baseline's knots,
   and it completes to one with the overall survival exactly.
 
+- **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
+  `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
+  let that index move with the mean coefficients, and so did posterior draws. The standard
+  errors of the linear predictor came out far too large, which pulled the default
+  prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
+  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -124,6 +130,18 @@
   refused gradient-only search, and assembling the Hessian took 79% to 94% of its time. The cost
   for a fit above 24 coordinates that already certified is not measured. The default standard
   errors of such a fit can become smoothing-corrected.
+- **A constrained fit's published mean no longer leaves its constraints** (gam#3228). Truncating
+  the posterior moves its mean, and could carry it across a constraint that was slack at the mode
+  and had therefore been left out of the truncation. Such rows are now judged again at the
+  truncated mean and join the truncation when it brings them to their wall. Means and intervals of
+  those fits change.
+- **A constrained survival location-scale fit predicts where rounding used to refuse it.** The
+  covariance left after removing the constrained directions was formed by subtraction, and came
+  out indefinite where those directions carried nearly all the variance. It is now formed as a
+  Gram matrix.
+- **A binomial location-scale fit refuses an intercept-only log-sigma again** (gam#3879), such as
+  `noise_formula="1"`. A constant sigma is only the scale of the threshold, so there is nothing to
+  fit. It is still accepted with a known log-sigma offset that varies by row.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's

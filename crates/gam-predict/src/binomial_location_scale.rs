@@ -270,7 +270,7 @@ mod tests {
                 knots: vec![-2.0, -2.0, -2.0, -2.0, -0.7, 0.3, 1.1, 2.0, 2.0, 2.0, 2.0],
                 degree: 3,
                 beta: warp,
-                index_shift: None,
+                frozen_index_beta: None,
             }),
         }
     }
