@@ -118,8 +118,9 @@ fn push_digests(path: &str, value: &serde_json::Value, depth: usize, digests: &m
 
 fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
     let data = table(n);
-    // The Bernoulli marginal-slope family adds floating-point blocks in the order
-    // its threads finish, so its fits repeat bit for bit on one thread only.
+    // The Bernoulli marginal-slope search starts its candidates as threads come
+    // free, so another start can win from run to run. On one thread the order is
+    // fixed. Survival marginal-slope fits do not repeat either; why is not known.
     let one_thread = case.ends_with("marginal-slope");
     let fits = || {
         let saved = fit_formula_to_payload(formula.to_string(), &data, &config)
