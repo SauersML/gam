@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A yes/no fit no longer stops at a row whose fitted probability is nearly zero.** With `link=log`
+  a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
+  through the cube of its inverse variance, which overflows. The beta-logistic and sinh-arcsinh
+  links divided by a tail probability that was rounded to zero. Both now work far out in the tails.
 - **A constraint is no longer dropped without a word.** `nonnegative()`, `nonpositive()`, `bounded()`,
   `linear(min=, max=)` and `shape=` are read by standard fits only. Location-scale, survival,
   marginal-slope, transformation and link-wiggle models accepted them and fitted the term as if it
