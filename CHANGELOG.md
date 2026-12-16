@@ -34,6 +34,12 @@
   zero that one minus it rounds to one. A check then rejected the split that the same rule had just
   chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
 
+- **A logit or Poisson fit is no longer refused because a row's weight might pass zero** (gam#3113).
+  At its end a fit has to show that the model keeps its rank over the last uncertainty in the
+  smoothing parameters. That check let each row's curvature weight move along a straight line, and a
+  long step took it below zero, which no logit or Poisson weight can reach. The check now moves the
+  logarithm of the weight.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
