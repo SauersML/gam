@@ -6,6 +6,15 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **Every saved model keeps the weight column of its fit.** Only standard models and spline scans
+  did. A weighted survival, location-scale, marginal-slope, transformation-normal or residual-cascade
+  model was read back as unweighted, so its observation bands, leave-one-out diagnostics and
+  generated data treated every row as having weight one. `gam generate` now reads that column;
+  before, it failed for every weighted model.
+
+- **Saved models have to be fitted again** (format 42). The format states each fact once, and a
+  document with a field the reader does not know is refused.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
