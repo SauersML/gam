@@ -697,13 +697,33 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
                 "in term {label}: bs=re takes one numeric variable and one factor"
             )));
         };
-        // As in mgcv, the first variable is the group where neither is a column of text.
-        let (x, group) =
-            if !self.is_text(first) && self.is_text(second) { (0, 1) } else { (1, 0) };
-        if self.is_text(cols[x]) {
-            return Err(categorical_coordinate_error(label.to_string(), &vars[x], cols[x], self.ds));
-        }
-        if !self.has_effects_of(&vars[group], cols[group]) {
+        let is_text =
+            |col: usize| matches!(self.ds.column_kinds.get(col), Some(ColumnKindTag::Categorical));
+        let is_random = |var: &String| {
+            self.terms.iter().any(|term| {
+                matches!(term, ParsedTerm::RandomEffect { name, lenient_unseen: true } if name == var)
+            })
+        };
+        let group = match (is_text(first), is_text(second)) {
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => {
+                let error = categorical_coordinate_error(label.to_string(), &vars[0], first, self.ds);
+                return Err(error);
+            }
+            // Read as in mgcv, the first is the group, and `s(time, subject, bs="re")` with numbered
+            // subjects would fit a line in `subject` for every time.
+            (false, false) => vars.iter().position(is_random).ok_or_else(|| {
+                TermBuilderError::incompatible_config(format!(
+                    "in term {label}: `{0}` and `{1}` are both columns of numbers, so it is not clear \
+                     which one is the group; add group({1}) to the formula if it is `{1}`, or write \
+                     its levels as text",
+                    vars[0], vars[1]
+                ))
+            })?,
+        };
+        let x = 1 - group;
+        if !self.has_effects_of(&vars[group]) {
             self.push_factor(&vars[group], cols[group], true);
         }
         let slopes = slopes_per_level((&vars[group], cols[group]), (&vars[x], cols[x]));
@@ -711,19 +731,13 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         Ok(())
     }
 
-    fn is_text(&self, col: usize) -> bool {
-        matches!(self.ds.column_kinds.get(col), Some(ColumnKindTag::Categorical))
-    }
-
-    /// Whether the model has an effect for every level of a column, or will have one when the
-    /// whole formula is read.
-    fn has_effects_of(&self, name: &str, col: usize) -> bool {
-        self.random_terms.iter().any(|term| term.main_effect_of() == Some(col))
+    /// Whether the model has an effect for every level of the factor `name`, or will have one when
+    /// the whole formula is read.
+    fn has_effects_of(&self, name: &str) -> bool {
+        self.random_terms.iter().any(|term| term.name == name)
             || self.terms.iter().any(|term| match term {
-                ParsedTerm::RandomEffect { name: other, .. } => other == name,
-                ParsedTerm::Linear { name: other, explicit: false, .. } => {
-                    other == name && self.is_text(col)
-                }
+                ParsedTerm::RandomEffect { name: other, .. }
+                | ParsedTerm::Linear { name: other, explicit: false, .. } => other == name,
                 _ => false,
             })
     }
@@ -747,7 +761,7 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         curve: &SmoothBasisSpec,
         shape: &ShapeSpec,
     ) {
-        let has_levels = self.has_effects_of(by_name, by_col);
+        let has_levels = self.has_effects_of(by_name);
         if !has_levels && !crate::smooth::anchored_end_sets_the_level(curve) {
             self.constant_in.get_or_insert_with(|| {
                 format!("factor `{by_name}` (the main effect of `{label}`)")

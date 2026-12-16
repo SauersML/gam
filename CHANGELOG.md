@@ -20,6 +20,9 @@
   p-value. With `group(g)` in the formula as well, as the docs advised, the random intercept was in the
   model twice and its two ridges could not be told apart. It is now there once. The slopes are measured
   from the mean of `x` instead of the middle of its range.
+  With numbered groups, `s(time, subject, bs="re")` took `time` for the group and fitted a line in
+  `subject` for every time, without a word. Where both columns are numbers, `group(subject)` in the
+  formula now says which one is the group, and without it the term is refused.
   **Breaking:** `by=` is refused with `bs="re"`.
 
 - **`y ~ g*h` fits when a combination of levels has no rows.** Such a combination, or a control group

@@ -1464,11 +1464,15 @@ fn a_random_line_is_a_random_intercept_and_a_random_slope() {
         let (same, _) = fitted_and_frozen(formula, &ds);
         assert_eq!(same.design.to_dense(), design.design.to_dense(), "{formula}");
     }
-    // Without text the first variable is the group, and `+ year` is a slope and not its levels.
+    // Of two columns of numbers either could be the group. Only `group()` says which.
     let rows = (0..30).map(|i| vec![0.0, f64::from(2000 + i % 3), f64::from(i) / 29.0]);
     let numbered = continuous_dataset(&["y", "year", "x"], rows.collect());
-    let (with_trend, _) = fitted_and_frozen("y ~ year + s(year, x, bs=re)", &numbered);
-    assert_eq!(with_trend.exchangeable_ranges.len(), 2);
+    let unclear = formula_error("y ~ s(x, year, bs=re)", &numbered);
+    assert!(unclear.contains("group(year)"), "{unclear}");
+    let (named, _) = fitted_and_frozen("y ~ group(year) + s(x, year, bs=re)", &numbered);
+    assert_eq!(named.exchangeable_ranges, [1..4, 4..7]);
+    let (reversed, _) = fitted_and_frozen("y ~ group(year) + s(year, x, bs=re)", &numbered);
+    assert_eq!(reversed.design.to_dense(), named.design.to_dense());
     // A group with one row has a slope of its own too: it is a draw like the others.
     let single = curve_and_factor(&["a", "b", "c"], (0..21).map(|i| (i as f64, i.min(2))));
     let (sparse, _) = fitted_and_frozen("y ~ s(x, g, bs=re)", &single);

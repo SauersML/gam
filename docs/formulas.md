@@ -245,6 +245,8 @@ y ~ time + s(time, subject, bs="re")     # random intercept + slope around a com
 grouping column. The column may be string- or integer-valued. `s(x, g, bs="re")`
 adds that random intercept, unless the formula has it already, and a random slope
 in `x` for each level. The two have a ridge and a summary row each: `g` and `g:x`.
+Where both columns are numbers, `group(g)` in the formula says which one is the
+group; without it the term is refused.
 Unlike the slopes of `x:g`, these are draws from a population: a new group is
 predicted with the average line.
 
