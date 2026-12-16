@@ -934,19 +934,6 @@ impl OuterStationarityCertificate {
         }
     }
 
-    /// A stable label for which stationarity equation certified this point.
-    ///
-    /// Each variant has its own label, so an `AsymptoteRail` certificate is
-    /// never reported as an analytic gradient in the evidence map a reader
-    /// consults to find out which route ran.
-    pub(crate) fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AnalyticGradient { .. } => "analytic_gradient",
-            Self::FixedPoint { .. } => "fixed_point",
-            Self::AsymptoteRail { .. } => "asymptote_rail",
-        }
-    }
-
     /// The certified asymptote rails, when this is an `AsymptoteRail`.
     pub fn rails(&self) -> &[RailCoordinate] {
         match self {
