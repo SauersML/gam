@@ -1,5 +1,6 @@
 //! The first-order data of the outer coordinates and the log-determinant rates of the gradient.
 
+use super::assembly::first_then_parallel;
 use super::*;
 use crate::estimate::outer_eval_capture::{
     RhoGradientParts, certificate_parts_capture_enabled, record_certificate_parts,
@@ -163,23 +164,23 @@ impl<'a> OuterFirstOrder<'a> {
             Some(spectral) => self.fused_logdet_rates(spectral),
             None => vec![None; k],
         };
-        (0..total)
-            .into_par_iter()
-            .map(|idx| {
-                if idx >= k {
-                    return (self.drift(idx).trace_logdet(hop), penalty_rate(idx));
-                }
-                let correction =
-                    self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop));
-                if let Some(difference) = fused[idx] {
-                    return (difference + correction, 0.0);
-                }
-                let coord = &solution.penalty_coords[idx];
-                let penalty =
-                    penalty_logdet_trace(hop, idx, coord, self.curvature_lambdas[idx]);
-                (penalty + correction, penalty_rate(idx))
-            })
-            .collect()
+        let rate = |idx: usize| {
+            if idx >= k {
+                return (self.drift(idx).trace_logdet(hop), penalty_rate(idx));
+            }
+            let correction =
+                self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop));
+            if let Some(difference) = fused[idx] {
+                return (difference + correction, 0.0);
+            }
+            let coord = &solution.penalty_coords[idx];
+            let penalty = penalty_logdet_trace(hop, idx, coord, self.curvature_lambdas[idx]);
+            (penalty + correction, penalty_rate(idx))
+        };
+        let mut rates = first_then_parallel(k, &rate);
+        // A coordinate beyond the penalties is a pass over the rows, parallel inside.
+        rates.extend((k..total).map(&rate));
+        rates
     }
 
     /// `tr(G·λS) − ∂log|S_λ|₊/∂ρ` of every penalty, summed eigenpair by eigenpair (#2331).

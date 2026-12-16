@@ -222,6 +222,17 @@ fn outer_pairs(
         .collect()
 }
 
+/// `form(index)` for every index: the first alone, the others in parallel. The first one forms the
+/// products with the design that the others read from the cache, and has the whole pool for it.
+pub(super) fn first_then_parallel<T: Send>(
+    count: usize,
+    form: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let mut formed: Vec<T> = (0..count.min(1)).map(&form).collect();
+    formed.par_extend((1..count).into_par_iter().map(&form));
+    formed
+}
+
 pub(super) fn missing_pairs(solution: &InnerSolution<'_>) -> String {
     format!(
         "an outer Hessian over {} non-ρ coordinate(s) needs their second-order pair callbacks",
@@ -269,15 +280,13 @@ fn psi_pairs(
     }
     let pair_fn = solution.ext_coord_pair_fn.as_ref().ok_or_else(|| missing_pairs(solution))?;
     // Each pair is a full second-order row pass of the family, by far the dominant cost (gam#979).
-    (0..pair_count)
-        .into_par_iter()
-        .map(|index| {
-            let (row, column) = upper_triangle_pair_from_index(index, dim);
-            gam_problem::with_nested_parallel(|| {
-                Ok(OuterPair::new(pair_fn(row, column)?, trace))
-            })
-        })
-        .collect()
+    first_then_parallel(pair_count, |index| {
+        let (row, column) = upper_triangle_pair_from_index(index, dim);
+        let form = || Ok(OuterPair::new(pair_fn(row, column)?, trace));
+        if index == 0 { form() } else { gam_problem::with_nested_parallel(form) }
+    })
+    .into_iter()
+    .collect()
 }
 
 /// `Γ(Ḣᵢ, Ḣⱼ)` for every pair: the second derivative of the log-determinant along two first-order
@@ -546,13 +555,13 @@ fn second_response_traces(
             .map(|correction| correction.as_ref().map_or(0.0, trace))
             .collect());
     }
-    triples
-        .par_iter()
-        .map(|(v_i, v_j, response)| {
-            let correction = deriv.hessian_second_derivative_correction_result(v_i, v_j, response)?;
-            Ok(correction.as_ref().map_or(0.0, trace))
-        })
-        .collect()
+    first_then_parallel(triples.len(), |index| {
+        let (v_i, v_j, response) = &triples[index];
+        let correction = deriv.hessian_second_derivative_correction_result(v_i, v_j, response)?;
+        Ok(correction.as_ref().map_or(0.0, trace))
+    })
+    .into_iter()
+    .collect()
 }
 
 //   C[u]            = Xᵀ diag(c ⊙ Xu) X
