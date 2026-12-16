@@ -1,14 +1,6 @@
-//! Shared pyo3 / numpy / ndarray / `gam`-engine imports for the FFI boundary.
-//!
-//! Every FFI submodule pulls this in via `use crate::ffi_prelude::*;` so the
-//! large, hand-curated set of engine re-exports lives in exactly one place
-//! instead of being duplicated across each concern module. Re-exports are
-//! `pub(crate)` so the glob is visible to sibling FFI modules but never
-//! escapes the crate.
+//! The imports that every file of this crate uses.
 
-pub(crate) use gam::solver::estimate::{
-    EstimationError,
-};
+pub(crate) use gam::solver::estimate::EstimationError;
 
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
@@ -38,7 +30,7 @@ pub(crate) use gam_predict::input::{
 
 pub(crate) use gam::report::render_html;
 
-pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors as build_analytic_penalty_registry_from_json;
+pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
 
 pub(crate) use gam::terms::{
     AnalyticPenaltyKind, AnalyticPenaltyRegistry,

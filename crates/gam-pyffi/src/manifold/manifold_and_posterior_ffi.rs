@@ -729,7 +729,7 @@ fn read_analytic_penalties(
     penalties_json: &str,
 ) -> Result<AnalyticPenaltyRegistry, String> {
     let parse = |json: &str| serde_json::from_str(json).map_err(|error| error.to_string());
-    build_analytic_penalty_registry_from_json(
+    build_analytic_penalty_registry_from_descriptors(
         Some(&parse(latents_json)?),
         Some(&parse(penalties_json)?),
     )

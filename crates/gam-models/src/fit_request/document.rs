@@ -1,4 +1,4 @@
-use gam_models::fit_orchestration::SmoothOverride;
+use crate::fit_orchestration::SmoothOverride;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
