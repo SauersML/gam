@@ -241,7 +241,7 @@ pub type GroupMetadataValue = JsonValue;
 /// Saved multiresolution residual-cascade fit (#1032): the predict-time feature
 /// columns (d ∈ {2, 3}) plus the serializable cascade state that `from_state`
 /// rebuilds a predict-capable `ResidualCascadeFit` from. The cascade is a
-/// DIFFERENT posterior from the dense Duchon/Matérn term — never a silent swap.
+/// DIFFERENT posterior from the dense Matérn term — never a silent swap.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedResidualCascade {
     /// Training column names for the d ∈ {2, 3} scattered-smooth coordinates.
