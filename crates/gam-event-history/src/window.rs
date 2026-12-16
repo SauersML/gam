@@ -340,7 +340,8 @@ impl WindowSpec<'_> {
 
 impl Window<'_> {
     /// The survival and every mark's expected count, `horizons × (1 + marks)`,
-    /// at one parameter state under Gauss-Hermite rule `gh`.
+    /// at one parameter state under Gauss-Hermite rule `gh`. All of them are
+    /// finite: a difference of tables decides whether a forecast is resolved.
     pub(crate) fn evaluate(&self, state: &ParameterState, gh: &GaussHermite) -> Result<Array2<f64>, EventHistoryError> {
         let marks = self.model.mark_kinds().len();
         // Each run holds the densities of the state it stands at.
@@ -381,6 +382,11 @@ impl Window<'_> {
             if step.advances {
                 positions = reached;
             }
+        }
+        if table.iter().any(|value| !value.is_finite()) {
+            return Err(EventHistoryError::NumericalFailure {
+                reason: "a forecast is not finite at a state of the coefficients' posterior".to_string(),
+            });
         }
         Ok(table)
     }
