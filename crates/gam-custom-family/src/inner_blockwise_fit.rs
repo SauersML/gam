@@ -258,7 +258,6 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
     // The penalty as one function (#2954): every value, increment and curvature
     // below reads these roots.
     let penalty_roots = BlockPenaltyRoots::new(specs, block_log_lambdas, joint_bundle)?;
-    let s_lambdas = penalty_roots.s_lambdas().to_vec();
     if let Some(seed) = warm_start
         && seed.block_beta.len() == states.len()
     {

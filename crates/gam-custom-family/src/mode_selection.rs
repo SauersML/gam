@@ -230,7 +230,6 @@ pub(crate) fn fold_crossing_seed(
         offset = end;
         block_beta.push(beta);
     }
-    let blocks = block_beta.len();
     Some(ConstrainedWarmStart {
         rho: rho_current.clone(),
         block_beta,
