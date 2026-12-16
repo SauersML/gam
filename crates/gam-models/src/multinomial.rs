@@ -76,6 +76,7 @@ use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::{
     FitConfig, build_termspec_with_geometry_and_overrides,
 };
+use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor_levels};
 use crate::model_types::EstimationError;
 use crate::multinomial_posterior::softmax_with_reference;
 use crate::multinomial_reml::MultinomialFamily;
@@ -85,8 +86,10 @@ use crate::penalized_vector_glm::{
 use crate::vector_response::{
     MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
 };
-use gam_data::ColumnKindTag;
-use gam_data::EncodedDataset;
+use gam_data::{
+    ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
+    project_encoded_to_schema,
+};
 use gam_problem::{
     FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
     FixedLambdaStationarityEvidence, ResponseColumnKind,
@@ -121,48 +124,6 @@ use std::sync::Arc;
 fn multinomial_formula_penalty_scale(n_classes: usize) -> f64 {
     let k = n_classes.max(2) as f64;
     2.0 * (k - 1.0) / (k * k)
-}
-
-/// Largest smoothing-parameter dimension where exact dense outer curvature is
-/// still worth paying for multinomial formula fits.
-///
-/// `D = (K - 1) * n_penalties`. Medium-size loaded models use exact curvature
-/// so the optimizer does not wander into over-smoothed lambda caps on
-/// near-boundary softmax surfaces. The threshold was originally calibrated at
-/// `D <= 6` when each `s()` term carried ONE penalty; the double-penalty
-/// migration (wiggliness + null-space shrinkage per term, mgcv `select=TRUE`
-/// semantics) doubled `D` for the SAME models, silently flipping the
-/// reference formula fits (2 smooths, K = 3: old `D = 4`, now `D = 8`) onto
-/// the gradient-only route — where the #715 quality arm showed every
-/// wiggliness ρ driven onto the ±10 box bound (smooths collapsed toward their
-/// polynomial null space, truth-RMSE behind VGAM). `12 = 2 × 6` preserves the
-/// original classification boundary under the doubled penalty count while
-/// keeping the four-smooth penguin species quality fixture on the exact ARC
-/// path: that model is `D = 16`, and first-order BFGS can cycle along the
-/// near-separable lambda-to-zero ridge until the wall-clock budget expires
-/// (#1082). ARC observes the same exact curvature and can halt through the
-/// bound-aware cost-stall guard once the REML surface stops making useful
-/// progress.
-///
-/// CORRECTED 2026-08-08 (#2612), 16 -> 24, WITHOUT MOVING THE CALIBRATION POINT.
-/// The value above was chosen so the four-smooth penguin fixture lands on the
-/// exact path, and the `D = 16` it quotes for that fixture was computed as
-/// `(K-1) * n_penalties`. That has not been the number of outer coordinates
-/// since #1587: `equivariant_class_penalty_specs` emits one spec per class per
-/// penalty component whenever `K > 2`, so the same fixture is `8 * 3 = 24`, not
-/// `2 * 8 = 16` — confirmed against the refusal's own `last_evaluated_rho`,
-/// which carries 24 entries. The gate now reads
-/// `MultinomialFamily::joint_smoothing_dimension()`, and the threshold is the
-/// SAME fixture re-read with a corrected ruler rather than a new number: at
-/// `K = 3` the classification is unchanged (`3n <= 24` and `2n <= 16` are both
-/// `n <= 8` components), and where it differs at other `K` it differs by
-/// admitting MORE exact curvature, which is the side this constant's own
-/// rationale says is safe ("medium-D formula fits need exact curvature to keep
-/// lambda selection away from over-smoothed caps").
-const MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM: usize = 24;
-
-fn multinomial_formula_use_outer_hessian(total_rho_dim: usize) -> bool {
-    total_rho_dim <= MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM
 }
 
 /// Separation gate for the REML/LAML **formula** path.
@@ -1831,10 +1792,10 @@ pub struct MultinomialSavedModel {
     pub p_per_class: usize,
     /// Number of active classes (`K - 1`).
     pub n_active_classes: usize,
-    /// Original training column headers, in dataset-column order. Needed at
-    /// predict time so the FFI can align a fresh `Dataset` to the training
-    /// schema before evaluating the basis.
-    pub training_headers: Vec<String>,
+    /// The training table's columns, in dataset-column order. The term spec refers
+    /// to a column by its index here and to a factor level by its code here, and a
+    /// new table numbers both in its own way.
+    pub training_schema: DataSchema,
     /// Container type of the training table. `"unknown"` is the explicit value
     /// for Rust/CLI callers without a typed table container; the field is always
     /// present so persistence never invents presentation state while loading.
@@ -3087,10 +3048,11 @@ pub const MULTINOMIAL_MODEL_CLASS: &str = "multinomial";
 /// Exact multinomial persistence schema. Version 2 requires the canonical
 /// per-component lambda labels and training-table provenance; version 3 adds
 /// each smooth term's structural penalties, which the score test of
-/// [`MultinomialSavedModel::smooth_significance`] is referred to (#3569).
+/// [`MultinomialSavedModel::smooth_significance`] is referred to (#3569); version 4
+/// replaces the training column names by the training schema.
 /// Successful deserialization therefore yields a complete current model
 /// without repair.
-pub(crate) const MULTINOMIAL_MODEL_FORMAT_VERSION: u32 = 3;
+pub(crate) const MULTINOMIAL_MODEL_FORMAT_VERSION: u32 = 4;
 
 /// Round-trip persistence envelope for a fitted multinomial model. The
 /// `model_class` discriminator lets a loader tell a multinomial payload apart
@@ -3752,24 +3714,6 @@ pub(crate) fn penalized_multinomial_formula_parts(
         }
     }
 
-    // ── Outer-derivative policy: dimension-gated exact curvature ────────────
-    // Medium-D formula fits need exact curvature to keep lambda selection away
-    // from over-smoothed caps, while smooth-by-factor models still avoid the
-    // O(D²) dense Hessian path.
-    //
-    // `D` is the number of coordinates the OUTER search actually has, which is
-    // the joint penalty spec count and NOT `(K−1) · n_penalties`. Under the
-    // equivariant carrier (#1587) each penalty component emits one spec PER
-    // CLASS, so a `K = 3` model carries `3·n_penalties` coordinates; the
-    // per-block product this used to compute has not been the outer dimension
-    // for any `K > 2` model since that landing. On the four-smooth penguin
-    // fixture the two differ by 50% (`8·3 = 24` against `2·8 = 16`), which put
-    // it on the opposite side of the threshold from the one
-    // `MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM`'s own doc block says it was
-    // chosen to keep it on.
-    let total_rho_dim = family.joint_smoothing_dimension();
-    let use_outer_hessian = multinomial_formula_use_outer_hessian(total_rho_dim);
-
     // ── Convergence controls (#715, #1082, #4053) ─────────────────────────────
     // The inner joint-Newton gets the framework's production cycle budget
     // (`DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES`): near the simplex boundary the
@@ -3805,7 +3749,6 @@ pub(crate) fn penalized_multinomial_formula_parts(
         // The design/penalty spectrum determines the smoothing domain. A
         // sample-count floor changes the statistical fit and is not a prior.
         rho_lower_bound: None,
-        use_outer_hessian,
         // #1101: compute the joint Laplace posterior covariance `H⁻¹` (and the
         // influence matrix `F = H⁻¹ X'WX`) at the converged mode so the saved
         // model can surface delta-method per-class probability standard errors
@@ -4756,7 +4699,7 @@ pub fn fit_penalized_multinomial_formula(
         coefficients_flat,
         p_per_class,
         n_active_classes: m,
-        training_headers: data.headers.clone(),
+        training_schema: data.schema.clone(),
         training_table_kind: config.training_table_kind.clone(),
         lambdas: lambdas_flat,
         lambdas_per_block,
@@ -4781,33 +4724,69 @@ pub fn fit_penalized_multinomial_formula(
 }
 
 /// Replay the saved termspec to build the predict-time dense design `X` on a
-/// fresh dataset, realigning feature columns **by name** so the predict frame
-/// need not reproduce the training column order or carry the response column.
+/// fresh dataset. Columns are matched **by name** and factor levels **by label**,
+/// so the predict frame need not reproduce the training column order, carry the
+/// response column, or hold every training level. A level the fit has not seen is
+/// refused, except in a `group()` term, where it has no deviation.
 /// Shared by every multinomial predict path (probabilities, SE bands, and the
 /// posterior-predictive replicate draws).
 fn build_multinomial_predict_design(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
 ) -> Result<Array2<f64>, EstimationError> {
-    // The saved termspec stores feature columns as absolute indices into the
-    // *training* table `[response, features...]`. Realign them onto this
-    // dataset's columns by name, so prediction works on label-free new data
-    // (the response column is never referenced by any term; issue #803).
-    let predict_columns = data.column_map();
+    // Only the columns a term reads are taken and encoded: the response and any
+    // other column of the new table may be absent or hold anything (issue #803).
+    let schema = &model.training_schema;
+    let available = data.column_map();
+    let mut read = Vec::<usize>::new();
     let realigned = model.resolved_termspec.remap_feature_columns(
         |index| -> Result<usize, EstimationError> {
-            let name = model.training_headers.get(index).ok_or_else(|| {
+            let column = schema.columns.get(index).ok_or_else(|| {
                 EstimationError::InvalidInput(format!(
                     "multinomial predict: saved training column index {index} is out of bounds \
-                     for {} training headers",
-                    model.training_headers.len()
+                     for {} training columns",
+                    schema.columns.len()
                 ))
             })?;
-            resolve_role_col(&predict_columns, name, "feature")
-                .map_err(|err| EstimationError::InvalidInput(err.to_string()))
+            let source = resolve_role_col(&available, &column.name, "feature")
+                .map_err(|err| EstimationError::InvalidInput(err.to_string()))?;
+            Ok(read.iter().position(|&seen| seen == source).unwrap_or_else(|| {
+                read.push(source);
+                read.len() - 1
+            }))
         },
     )?;
-    let design = build_term_collection_design(data.values.view(), &realigned).map_err(|err| {
+    let selected = EncodedDataset {
+        headers: read.iter().map(|&column| data.headers[column].clone()).collect(),
+        values: data.values.select(ndarray::Axis(1), &read),
+        schema: DataSchema {
+            columns: read.iter().map(|&column| data.schema.columns[column].clone()).collect(),
+        },
+        column_kinds: read.iter().map(|&column| data.column_kinds[column]).collect(),
+    };
+    let specs = [&model.resolved_termspec];
+    let training_headers: Vec<String> =
+        schema.columns.iter().map(|column| column.name.clone()).collect();
+    let policy = UnseenCategoryPolicy::encode_unknown_for_columns(random_effect_group_columns(
+        &specs,
+        &training_headers,
+    ));
+    let refuse =
+        |err: DataError| EstimationError::InvalidInput(format!("multinomial predict: {err}"));
+    let frame = project_encoded_to_schema(selected, schema, &policy).map_err(refuse)?;
+    if let Some(unseen) = unseen_numeric_factor_levels(
+        &specs,
+        &training_headers,
+        schema,
+        &frame.headers,
+        frame.values.view(),
+    )
+    .into_iter()
+    .next()
+    {
+        return Err(refuse(unseen));
+    }
+    let design = build_term_collection_design(frame.values.view(), &realigned).map_err(|err| {
         EstimationError::InvalidInput(format!(
             "multinomial predict: rebuild design from saved termspec: {err}"
         ))
@@ -5318,35 +5297,6 @@ mod fisher_override_tests {
         assert_ne!(
             fit(&other_symmetric).coefficient_covariance,
             from_symmetric.coefficient_covariance
-        );
-    }
-
-    #[test]
-    fn formula_outer_route_uses_exact_curvature_for_medium_d() {
-        // The 2-smooth reference formula fit (K = 3, double-penalty terms)
-        // carries 2 terms x 2 penalties = 4 components, and the equivariant
-        // carrier gives each component one coordinate PER CLASS: D = 4 x 3 = 12.
-        // It needs exact curvature to avoid over-smoothed lambda caps
-        // (#715 arm (a)).
-        assert!(
-            multinomial_formula_use_outer_hessian(8),
-            "D=8 loaded multinomial fits need exact curvature to avoid over-smoothed lambda caps"
-        );
-        assert!(
-            multinomial_formula_use_outer_hessian(12),
-            "D=12 (2 double-penalty smooth terms, K=3) stays on exact curvature"
-        );
-    }
-
-    #[test]
-    fn formula_outer_route_uses_exact_curvature_for_the_penguin_fixture() {
-        // Four k=10 penguin smooths (K = 3) are 8 double-penalty components and
-        // therefore D = 8 x 3 = 24 outer coordinates. They must reach the exact
-        // ARC route so the #1082 cost-stall halt is available on the
-        // near-separable lambda-to-zero ridge.
-        assert!(
-            multinomial_formula_use_outer_hessian(24),
-            "the four-smooth penguin fixture needs exact ARC curvature for the #1082 stall halt"
         );
     }
 
@@ -6747,3 +6697,6 @@ mod reference_class_invariance_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod formula_outer_derivatives_3201_tests;
