@@ -34,7 +34,6 @@ pub mod chunked_kernel_design;
 pub mod construction;
 pub mod decoders;
 pub mod fit_notes;
-pub mod grid_spline_2d;
 pub mod inference;
 mod isotropic_scale;
 pub mod latent;

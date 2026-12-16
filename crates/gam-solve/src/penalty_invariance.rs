@@ -95,9 +95,7 @@
 //! # What it does NOT claim
 //!
 //! Nothing here says the deflated directions are minima. It says they are not
-//! MEASUREMENTS — the sibling distinction `gam_math::score_opt` already draws
-//! when it reports that a request is unsatisfiable rather than that a bound was
-//! violated (#2614).
+//! MEASUREMENTS (#2614).
 
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2};

@@ -5123,6 +5123,43 @@ fn optimize_rho(
     .rho)
 }
 
+/// `ln λ` at the global minimum of the REML criterion of a one-response problem given as its
+/// spectrum: each mode `(δ, c²)` has `δ > 0` and adds `ln(1 + λδ) − ln λ` to the log-determinant
+/// and `c²·λδ/(1 + λδ)` to the residual. `response_energy` is the size of the response, against
+/// which the residual has to be resolved.
+pub(crate) fn reml_log_lambda_of_spectrum(
+    modes: &[(f64, f64)],
+    unpenalized_residual: f64,
+    response_energy: f64,
+    residual_degrees_of_freedom: usize,
+) -> Result<f64, EstimationError> {
+    let no_basis = Array2::zeros((0, 0));
+    optimize_rho(
+        &GaussianRemlPrepared {
+            cache: GaussianRemlEigenCache {
+                penalty_eigenvalues: modes.iter().map(|mode| mode.0).collect(),
+                eigenvectors: no_basis.clone(),
+                coefficient_basis: no_basis.clone(),
+                data_null_basis: no_basis.clone(),
+                xtwx_fingerprint: 0,
+                penalty_fingerprint: 0,
+                logdet_xtwx: 0.0,
+                logdet_penalty_positive: 0.0,
+                penalty_rank: modes.len(),
+                nullity: 0,
+            },
+            ywy: Array1::from_elem(1, response_energy),
+            projected_rhs_squared: Array2::from_shape_fn((modes.len(), 1), |(mode, _)| modes[mode].1),
+            projected_rhs: no_basis,
+            unpenalized_residual: Array1::from_elem(1, unpenalized_residual),
+            n_effective: residual_degrees_of_freedom,
+            n_outputs: 1,
+            observation_measure: gaussian_reml_observation_measure(Array1::zeros(0).view(), 1),
+        },
+        None,
+    )
+}
+
 fn evaluate_reml_parts(
     cache: &GaussianRemlEigenCache,
     ywy: ArrayView1<'_, f64>,
