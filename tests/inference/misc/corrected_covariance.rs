@@ -1,9 +1,7 @@
 //! Every kind of fit that chooses smoothing parameters publishes the covariance corrected
 //! for their error, which intervals use by default.
 
-use crate::common::covariance::{
-    assert_corrected, assert_corrected_to_first_order, assert_covariance,
-};
+use crate::common::covariance::{assert_corrected, assert_covariance};
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, UnifiedFitResult, fit_gamwith_heuristic_log_lambdas};
@@ -26,7 +24,7 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
     let formula = "y ~ bounded(x, min=0, max=1) + s(z)";
     let fit = fit_standard(formula, &data, &config("poisson")).fit;
-    assert_corrected_to_first_order(&fit);
+    assert_corrected(&fit);
     let [conditional, corrected, correction] =
         [fit.beta_covariance(), fit.beta_covariance_corrected(), fit.smoothing_correction()]
             .map(|matrix| matrix.expect("checked above"));
@@ -174,8 +172,7 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
         survival_likelihood: Some("weibull".to_string()),
         ..FitConfig::default()
     };
-    let fit = survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config);
-    assert_corrected_to_first_order(&fit);
+    assert_corrected(&survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config));
 }
 
 /// A Gompertz hazard. A Weibull one is straight in log time and leaves nothing to smooth.

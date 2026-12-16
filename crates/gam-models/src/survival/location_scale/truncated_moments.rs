@@ -1947,6 +1947,7 @@ mod tests {
                 covariance_conditional: Some(sigma_pi.clone()),
                 covariance_corrected: None,
                 smoothing_correction: None,
+                smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 geometry,
                 penalty_block_trace: Vec::new(),
@@ -2259,6 +2260,7 @@ mod tests {
                     rho_dimension: 2,
                 },
             )),
+            smoothing_correction_first_order: None,
             smoothing_correction_absence: None,
             geometry: Some(FitGeometry {
                 coefficient_gauge: Gauge::identity(&[2, 2, 2, 2]),

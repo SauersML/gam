@@ -1054,9 +1054,8 @@
   best smoothing parameter is infinite and the curve is a straight line. The standard error then
   treated the line as certain. On simulated tables of 150 rows with a wavy truth, the 95 % band of
   such a curve held the truth in 32 % of cases with a Gaussian response and in 29 % with heavily
-  censored Weibull times; where the smooth kept a bend it was 93 %. The covariance of a standard fit
-  and of a single-cause survival fit is now averaged over each smoothing parameter by an integral
-  along one line, without a refit. Beforehand every number of degrees of freedom of the term is
+  censored Weibull times; where the smooth kept a bend it was 93 %. The covariance of a fit
+  is now averaged over each smoothing parameter by an integral along one line, without a refit. Beforehand every number of degrees of freedom of the term is
   equally likely. The curve stays where it was, and its distance from the average counts as variance.
   With several smoothing parameters each is averaged with the others at their best values.
   An interval can also become narrower, where the chosen parameter smooths less than most of those
@@ -1064,11 +1063,14 @@
   that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
   The corrected AIC counts the first-order correction everywhere.
 
-  **Not covered yet:** other survival models, models with several predictors (location-scale,
-  flexible-link and marginal-slope models) and fits too large for a dense covariance keep the
-  first-order correction. Their intervals are still too narrow where the data hardly support a term.
-  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals hold the truth in 88 %
-  of cases, and in 63 % where the group variance is estimated at zero, exactly as before.
+  This holds for models with one predictor and with several: location-scale, flexible-link,
+  marginal-slope, multinomial and all survival models, and fits with `bounded()` coefficients.
+  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals held the truth in 88 %
+  of cases before, and in 63 % where the group variance was estimated at zero.
+
+  **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
+  does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
+  a link.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:

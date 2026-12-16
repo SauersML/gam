@@ -3526,25 +3526,25 @@ fn fit_bounded_term_collection_with_design(
                 "bounded coefficient covariance cannot produce standard errors: {err}"
             ))
         })?;
-    // #2903: with lambda selected, `fit_custom_family` minted the first-order
-    // correction `C = A·V_ρ·Aᵀ`, `A = V_cond·U`, `U[:, k] = λ_k S_k θ̂`, on the latent
-    // coefficients from the certified outer rho-Hessian. The user coefficients are
-    // `M·b(θ)`, so `∂β_user/∂ρ = M·J·∂θ̂/∂ρ` and C reaches user scale through the
-    // conditional covariance's own congruence. It carries no dispersion factor,
-    // because `∂θ̂/∂ρ` has none. A fit that selects no lambda has `Vp = Vb`
-    // exactly; a penalized fit whose correction was refused keeps the typed absence.
-    let smoothing_corrected = match (
-        fit.smoothing_correction(),
-        fit.smoothing_correction_method(),
-    ) {
-        (Some(latent_correction), Some(method)) => Some((
-            bounded_latent_bilinear_to_user(latent_correction, &jac_diag, &conditioning)?,
-            method,
-        )),
-        _ => None,
+    // #2903: with lambda selected, `fit_custom_family` minted the correction `C` on the
+    // latent coefficients from the certified outer rho-Hessian, and the first-order one
+    // beside it. The user coefficients are `M·b(θ)`, so both reach user scale through the
+    // conditional covariance's own congruence. They carry no dispersion factor: the latent
+    // fit ran at the dispersion. A fit that selects no lambda has `Vp = Vb` exactly; a
+    // penalized fit whose correction was refused keeps the typed absence.
+    let to_user = |latent: Option<&Array2<f64>>| {
+        latent
+            .map(|latent| bounded_latent_bilinear_to_user(latent, &jac_diag, &conditioning))
+            .transpose()
     };
-    let covariance_corrected = match (smoothing_corrected.as_ref(), beta_covariance.as_ref()) {
-        (Some((correction, _)), Some(v_cond)) => Some(v_cond + correction),
+    let smoothing_correction = to_user(fit.smoothing_correction())?;
+    let smoothing_correction_first_order = to_user(
+        fit.inference
+            .as_ref()
+            .and_then(|inference| inference.smoothing_correction_first_order.as_ref()),
+    )?;
+    let covariance_corrected = match (smoothing_correction.as_ref(), beta_covariance.as_ref()) {
+        (Some(correction), Some(v_cond)) => Some(v_cond + correction),
         (None, Some(v_cond)) if fit_penalties.is_empty() => Some(v_cond.clone()),
         _ => None,
     };
@@ -3585,13 +3585,9 @@ fn fit_bounded_term_collection_with_design(
                 penalty_block_trace,
                 edf_rank_bound: Vec::new(),
                 edf_total,
-                smoothing_correction: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
-                smoothing_correction_first_order: None,
+                smoothing_correction,
+                smoothing_correction_method: fit.smoothing_correction_method(),
+                smoothing_correction_first_order,
                 smoothing_correction_absence,
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
