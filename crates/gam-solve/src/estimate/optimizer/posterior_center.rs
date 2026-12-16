@@ -139,12 +139,12 @@ fn shift_from_mode(
             Ok((gradient - root.t().dot(&root.dot(shift))) / covariance_scale)
         },
         |gradient| {
-            let solved = factors.transformed.certified_vector_solve(
+            let solved = factors.transformed.certified_solve(
                 &pirls.stabilizedhessian_transformed,
-                gradient,
+                &gradient.clone().insert_axis(Axis(1)),
                 "posterior centre",
             )?;
-            Ok(solved * covariance_scale)
+            Ok(&solved.column(0) * covariance_scale)
         },
     )?;
     Ok(qs.dot(&shift))
