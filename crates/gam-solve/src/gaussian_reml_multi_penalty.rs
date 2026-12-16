@@ -75,7 +75,7 @@ use gam_linalg::roundoff::{
 };
 use gam_linalg::utils::validate_finite_symmetric_matrix;
 use gam_linalg::utils::frobenius_norm;
-use gam_math::compensated_sum::CompensatedSum;
+use gam_math::sparse_grid::CompensatedSum;
 use gam_problem::{DeclaredHessianForm, Derivative, HessianValue, OuterEval};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 

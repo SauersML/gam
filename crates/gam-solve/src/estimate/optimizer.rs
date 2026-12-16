@@ -8,7 +8,7 @@ use crate::estimate::prefit::{
 };
 use gam_linalg::matrix::FactorizedSystem;
 use gam_linalg::roundoff::SymmetricAssembly;
-use gam_math::compensated_sum::CompensatedSum;
+use gam_math::sparse_grid::CompensatedSum;
 use crate::model_types::FaceProbe;
 use gam_problem::OrderedRhoBounds;
 use gam_problem::dispersion_cov::se_from_covariance;

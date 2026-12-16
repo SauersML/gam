@@ -15,7 +15,7 @@
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerEigh, FaerQr, array2_to_matmut};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator};
-use gam_math::compensated_sum::CompensatedSum;
+use gam_math::sparse_grid::CompensatedSum;
 // `DeclaredHessianForm`/`Derivative` originate in `gam_problem` and are only
 // re-exported privately inside `gam_solve::rho_optimizer`; import them from the
 // canonical source, matching every other `gam-models` outer-objective site.

@@ -1,6 +1,6 @@
 pub mod bivariate_normal;
 pub mod categorical;
-pub mod compensated_sum;
+pub mod sparse_grid;
 // The generic variance-function × inverse-link exponential-dispersion row
 // kernel (families.md F2/F3).
 pub mod edm_row;
