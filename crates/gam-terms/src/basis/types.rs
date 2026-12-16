@@ -175,14 +175,6 @@ impl MaternNu {
     }
 }
 
-/// Matérn radial basis and penalties.
-#[derive(Debug, Clone)]
-pub(crate) struct MaternSplineBasis {
-    pub basis: Array2<f64>,
-    pub penalty_kernel: Array2<f64>,
-    pub num_polynomial_basis: usize,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct DuchonBasisDesign {
     pub(crate) basis: Array2<f64>,

@@ -1069,8 +1069,8 @@ pub fn duchon_sae_atom_third_jet(
 }
 
 /// Resolve the per-axis metric weights `w_a = exp(2·ψ_a)` that the Matérn
-/// forward design (`build_matern_basis` → `StreamingMaternEvaluator` /
-/// `ChunkedKernelDesignOperator`) applies, **bit-for-bit**.
+/// forward design (`build_matern_basis` → `ChunkedKernelDesignOperator`)
+/// applies, **bit-for-bit**.
 ///
 /// The forward path centres the supplied anisotropy log-scales through
 /// [`centered_aniso_contrasts`] (subtract the mean, zero tiny residuals) and
