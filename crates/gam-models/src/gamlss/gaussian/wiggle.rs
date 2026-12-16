@@ -44,11 +44,11 @@ row_program! {
 #[derive(Clone, Copy)]
 pub(crate) struct GaussianWiggleRow {
     /// Derivatives one to four of `q` in `q0`.
-    warp: [f64; 4],
-    residual: f64,
-    inv_sigma: f64,
-    kappa: f64,
-    obs_weight: f64,
+    pub(crate) warp: [f64; 4],
+    pub(crate) residual: f64,
+    pub(crate) inv_sigma: f64,
+    pub(crate) kappa: f64,
+    pub(crate) obs_weight: f64,
 }
 
 impl ChannelRow<6> for GaussianWiggleRow {

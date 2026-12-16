@@ -10,11 +10,9 @@
 //! crate-public, and `pub(crate)` helpers stay crate-internal.
 //!
 //! - [`kernel`]                  — the binomial location-scale numeric kernel:
-//!                                 the core row/derivative carriers, the q-algebra
-//!                                 (`nonwiggle_q_*`, log-likelihood, expected
-//!                                 information), the NLL towers, and the
-//!                                 directional-coefficient free functions every
-//!                                 family builds on.
+//!                                 the core row/derivative carriers, the
+//!                                 log-likelihood, the expected information and
+//!                                 the rows every family builds on.
 //! - [`location_scale`]          — the `BinomialLocationScaleFamily`: its inherent
 //!                                 math impl and the `CustomFamily` /
 //!                                 `CustomFamilyGenerative` implementations.

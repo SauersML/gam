@@ -39,40 +39,11 @@ impl BinomialLocationScaleCore {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct NonWiggleQDerivs {
-    pub(crate) q_t: f64,
-    pub(crate) q_ls: f64,
-    pub(crate) q_tl: f64,
-    pub(crate) q_ll: f64,
-    pub(crate) q_tl_ls: f64,
-    pub(crate) q_ll_ls: f64,
-}
-
-#[derive(Clone, Copy)]
 pub(crate) struct BinomialLocationScaleRow {
     pub(crate) sigma: f64,
     pub(crate) q0: f64,
     pub(crate) inverse_link: gam_solve::mixture_link::InverseLinkJet,
     pub(crate) ll: f64,
-}
-
-/// Non-wiggle location-scale map derivatives via shared scalar core.
-pub(crate) fn nonwiggle_q_derivs(eta_t: f64, sigma: f64) -> NonWiggleQDerivs {
-    let inv_sigma = sigma.recip();
-    let q_t = -inv_sigma;
-    let q_ls = eta_t * inv_sigma;
-    let q_tl = inv_sigma;
-    let q_ll = -eta_t * inv_sigma;
-    let q_tl_ls = -inv_sigma;
-    let q_ll_ls = eta_t * inv_sigma;
-    NonWiggleQDerivs {
-        q_t,
-        q_ls,
-        q_tl,
-        q_ll,
-        q_tl_ls,
-        q_ll_ls,
-    }
 }
 
 /// Classical binomial deviance `2·Σ wᵢ [y ln(y/μ) + (1−y) ln((1−y)/(1−μ))]` at

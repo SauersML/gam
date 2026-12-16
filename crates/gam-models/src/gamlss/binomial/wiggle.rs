@@ -77,11 +77,11 @@ row_program! {
 pub(crate) struct BinomialLsWiggleRow {
     pub(crate) eta_t: f64,
     pub(crate) eta_ls: f64,
-    inv_sigma: f64,
+    pub(crate) inv_sigma: f64,
     /// Derivatives one to four of `q` in `q0`.
-    warp: [f64; 4],
+    pub(crate) warp: [f64; 4],
     /// Derivatives one to four of the loss in `q`.
-    loss: [f64; 4],
+    pub(crate) loss: [f64; 4],
 }
 
 impl BinomialLsWiggleRow {

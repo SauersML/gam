@@ -7,6 +7,35 @@ use super::*;
 use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 
 #[derive(Clone, Copy)]
+struct NonWiggleQDerivs {
+    q_t: f64,
+    q_ls: f64,
+    q_tl: f64,
+    q_ll: f64,
+    q_tl_ls: f64,
+    q_ll_ls: f64,
+}
+
+/// The derivatives of `q = -eta_t / sigma` in `(eta_t, log sigma)`.
+fn nonwiggle_q_derivs(eta_t: f64, sigma: f64) -> NonWiggleQDerivs {
+    let inv_sigma = sigma.recip();
+    let q_t = -inv_sigma;
+    let q_ls = eta_t * inv_sigma;
+    let q_tl = inv_sigma;
+    let q_ll = -eta_t * inv_sigma;
+    let q_tl_ls = -inv_sigma;
+    let q_ll_ls = eta_t * inv_sigma;
+    NonWiggleQDerivs {
+        q_t,
+        q_ls,
+        q_tl,
+        q_ll,
+        q_tl_ls,
+        q_ll_ls,
+    }
+}
+
+#[derive(Clone, Copy)]
 struct NonWiggleQDirectional {
     delta_q: f64,
     delta_q_t: f64,
