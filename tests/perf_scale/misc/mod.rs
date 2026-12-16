@@ -1,4 +1,5 @@
 mod kappa_loop_n_scaling;
+mod kappa_loop_n_scaling_ladder_probe;
 mod large_scale_accuracy_sweep;
 mod large_scale_ctn_bootstrap_repro;
 mod large_scale_perf_benchmark;

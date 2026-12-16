@@ -695,7 +695,10 @@ impl gam_problem::HessianOperator for UnifiedHessianOperator {
         }
     }
 
-    /// The entries go into the caller's buffer.
+    /// Zero-alloc override for the inner-CG hot path.
+    ///
+    /// Results are written directly into the caller-supplied `out` buffer via
+    /// `par_iter_mut().enumerate()`.
     fn apply_into(
         &self,
         alpha: &ndarray::Array1<f64>,
@@ -726,19 +729,23 @@ impl gam_problem::HessianOperator for UnifiedHessianOperator {
         let psi_contrib = self
             .psi_contracted_contrib(alpha)
             .map_err(opt::ObjectiveEvalError::fatal)?;
-        let entries = first_then_parallel(out.len(), |idx| {
-            self.outer_hessian_index_entry(
-                idx,
-                alpha,
-                a_alpha,
-                &correction_m_alpha,
-                psi_contrib.as_ref(),
-            )
-        });
-        for (cell, entry) in out.iter_mut().zip(entries) {
-            *cell = entry.map_err(opt::ObjectiveEvalError::fatal)?;
-        }
-        Ok(())
+        let slice = out.as_slice_mut().ok_or_else(|| {
+            opt::ObjectiveEvalError::fatal("outer Hessian apply_into: non-contiguous output buffer")
+        })?;
+        slice
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(idx, cell)| {
+                *cell = self.outer_hessian_index_entry(
+                    idx,
+                    alpha,
+                    a_alpha,
+                    &correction_m_alpha,
+                    psi_contrib.as_ref(),
+                )?;
+                Ok::<(), String>(())
+            })
+            .map_err(opt::ObjectiveEvalError::fatal)
     }
 }
 

@@ -13,7 +13,8 @@ python calibrate.py --list
 python calibrate.py conc_rho90 weights_iv --workers 4   # appends to results.jsonl
 ```
 
-The tables compare the baseline on main at `a5a71e5` with a run after the fixes below. MCSE is `sqrt(a(1-a)/R)`.
+`results_before_fix.jsonl` holds the baseline on main at `a5a71e5`, and
+`results.jsonl` holds the run after the fixes below. MCSE is `sqrt(a(1-a)/R)`.
 With R = 500 it is 0.0134, 0.0097 and 0.0045 at .10, .05 and .01; with R = 200 it
 is 0.0212, 0.0154 and 0.0070.
 

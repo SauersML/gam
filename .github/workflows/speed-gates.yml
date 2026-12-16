@@ -3,7 +3,7 @@ name: Speed Gates
 # The #932 contract -- every compiled (Taylor-jet) row lowering that ships must
 # be at least as fast as the strongest hand path or generic tower it replaced
 # -- is asserted by wall-clock gates that only MEASURE anything in the release
-# profile: `[profile.test]` splits codegen into 16 units with
+# profile: `[profile.test.package.gam-models]` splits codegen into 16 units with
 # no LTO, while the shipped profile is one unit plus thin-LTO, and the whole
 # margin of a compiled-vs-hand row kernel can be cross-CGU inlining. Until this
 # workflow existed, `cargo test --release` ran in NO workflow, so those gates

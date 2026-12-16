@@ -35,15 +35,11 @@
 //!   for nothing. A request is granted by fit only if it also leaves room for
 //!   every *more senior* waiter's pending bytes (conservative backfill), so a
 //!   large senior request cannot be starved by a stream of small junior ones.
-//!   One quantum (1/1024 of the budget) per process is outside this order and
-//!   always granted: a small process never waits behind a large request.
 //!   Nothing sleeps or polls: a waiter blocks on its own datagram "bell",
 //!   which every transaction that changes the ledger rings for every other
 //!   waiter, and which a watcher thread rings when a holder the waiter is
-//!   stuck behind ends its record or dies. A waiter asks once more after it has
-//!   bound its bell, so no ring that could admit it is lost.
-//! * **Optional memory never waits.** A cache entry or an idle scratch buffer is
-//!   kept only if the pool has room for it at once.
+//!   stuck behind ends its record or dies. The bell is bound before the waiter
+//!   is marked pending, so no ring that could admit it is lost.
 //! * **Crashed holders are reclaimed.** A process holds an exclusive OS lock
 //!   on its own presence file (named by pid *and* start time) for as long as
 //!   its record exists. The kernel drops that lock when the process dies, so
@@ -178,8 +174,6 @@ pub(crate) enum Settlement {
     },
     /// The target does not fit yet; the record is marked pending.
     Waiting,
-    /// The target does not fit and the caller does not wait; nothing changed.
-    Full,
 }
 
 /// A read of the host-wide pool for diagnostics: who holds what, and who waits.
@@ -253,11 +247,6 @@ impl std::fmt::Display for HostPoolSnapshot {
     }
 }
 
-/// The unit a process leases the pool in, and what each process may always hold.
-fn quantum_of(budget_bytes: u64) -> u64 {
-    (budget_bytes / 1024).max(1)
-}
-
 fn total_held(ledger: &LedgerFile) -> u64 {
     ledger
         .holders
@@ -310,10 +299,8 @@ fn grant(record: &mut HolderRecord, target: u64) {
 }
 
 /// One transaction: move `me`'s record to hold exactly `target` bytes if the
-/// pool admits it now. Otherwise mark it waiting, with `waiting_ancestors` as the
-/// chain it waits under, or leave the ledger alone when the caller passes none.
-/// Pure over the ledger and the liveness oracle, so the policy is unit-testable
-/// without processes.
+/// pool admits it now, otherwise mark it waiting. Pure over the ledger and the
+/// liveness oracle, so the policy is unit-testable without processes.
 ///
 /// `alive` answers, for each `(pid, start_time)`, whether that exact process
 /// still exists; it is consulted only when a request does not fit.
@@ -322,7 +309,7 @@ pub(crate) fn settle(
     me: ProcessIdentity,
     label: &str,
     target: u64,
-    waiting_ancestors: Option<&[u32]>,
+    ancestors: &[u32],
     alive: &mut LivenessProbe<'_>,
 ) -> Settlement {
     // A record with this pid but another start time belongs to a dead
@@ -369,10 +356,7 @@ pub(crate) fn settle(
         }
     };
     let need = target - held_now;
-    let admits = |ledger: &LedgerFile, index: usize| {
-        target <= quantum_of(ledger.budget_bytes) || fits(ledger, index, need, true)
-    };
-    if !admits(ledger, index) {
+    if !fits(ledger, index, need, true) {
         // Contention: reclaim the records of processes that are gone.
         let others: Vec<(u32, u64)> = ledger
             .holders
@@ -393,18 +377,12 @@ pub(crate) fn settle(
             index = position(ledger).expect("this process's record survives reclamation");
         }
     }
-    if admits(ledger, index) {
+    if fits(ledger, index, need, true) {
         grant(&mut ledger.holders[index], target);
         return Settlement::Settled {
             beyond_budget: false,
         };
     }
-    let Some(ancestors) = waiting_ancestors else {
-        if held_now == 0 {
-            ledger.holders.remove(index);
-        }
-        return Settlement::Full;
-    };
     {
         let record = &mut ledger.holders[index];
         record.pending_bytes = need;
@@ -631,10 +609,10 @@ impl HostMemoryPool {
         &self,
         presence: &mut Option<File>,
         target: u64,
-        waiting_ancestors: Option<&[u32]>,
+        ancestors: &[u32],
     ) -> std::io::Result<(Settlement, Vec<ProcessIdentity>)> {
         self.transact(presence, |ledger, alive| {
-            settle(ledger, self.me, &self.label, target, waiting_ancestors, alive)
+            settle(ledger, self.me, &self.label, target, ancestors, alive)
         })
     }
 
@@ -891,7 +869,7 @@ impl HostLease {
     pub(crate) fn new(pool: HostMemoryPool) -> Self {
         let budget_bytes = usize::try_from(pool.budget_bytes()).unwrap_or(usize::MAX);
         Self {
-            quantum: usize::try_from(quantum_of(pool.budget_bytes())).unwrap_or(usize::MAX),
+            quantum: (budget_bytes / 1024).max(1),
             budget_bytes,
             pool,
             leased: AtomicUsize::new(0),
@@ -923,23 +901,36 @@ impl HostLease {
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut bell: Option<bell::Bell> = None;
+        // Bound before any transaction can mark this process pending, so no
+        // ring that follows the mark is lost.
+        let bell = match bell::Bell::bind(&self.pool.bell_path(self.pool.me)) {
+            Ok(bell) => bell,
+            Err(error) => {
+                warn_host_pool_unusable(&error);
+                self.leased
+                    .store(self.target_for(reserved.load(Ordering::SeqCst)), Ordering::SeqCst);
+                return;
+            }
+        };
+        let mut waited = false;
         loop {
             let leased = self.leased.load(Ordering::SeqCst);
             let target = self.target_for(reserved.load(Ordering::SeqCst));
             if target <= leased {
-                if bell.is_some() {
+                if waited {
                     // This process's own releases covered the request while it
-                    // waited.
-                    self.stop_waiting(&mut session, leased);
+                    // waited: withdraw the pending record.
+                    if let Err(error) =
+                        self.pool.settle(&mut session.presence, leased as u64, &[])
+                    {
+                        warn_host_pool_unusable(&error);
+                    }
+                    self.waiting.store(false, Ordering::SeqCst);
                 }
                 return;
             }
             let ancestors = session.ancestors.clone().unwrap_or_default();
-            let failure = match self
-                .pool
-                .settle(&mut session.presence, target as u64, Some(&ancestors))
-            {
+            match self.pool.settle(&mut session.presence, target as u64, &ancestors) {
                 Ok((Settlement::Settled { beyond_budget }, _)) => {
                     self.leased.store(target, Ordering::SeqCst);
                     self.waiting.store(false, Ordering::SeqCst);
@@ -950,17 +941,15 @@ impl HostLease {
                              host-wide pool; {}",
                             self.snapshot_text()
                         );
-                    } else if bell.is_some() {
+                    } else if waited {
                         log::info!("{context}: host-wide gam memory pool granted after waiting");
                     }
                     return;
                 }
-                Ok((Settlement::Waiting | Settlement::Full, others)) => match &bell {
-                    Some(bell) => {
-                        self.watch_holders(&session, &others);
-                        bell.wait()
-                    }
-                    None => {
+                Ok((Settlement::Waiting, others)) => {
+                    if !waited {
+                        waited = true;
+                        self.waiting.store(true, Ordering::SeqCst);
                         log::warn!(
                             "{context}: waiting for {} bytes of the host-wide gam memory pool \
                              (this process already holds {leased}; its own budget admits the \
@@ -968,57 +957,28 @@ impl HostLease {
                             target - leased,
                             self.snapshot_text()
                         );
-                        // The ancestor chain lets the pool see a driver that waits on
-                        // this process.
                         if session.ancestors.is_none() {
+                            // The ancestor chain lets the pool see a driver that
+                            // waits on this process; retry at once with it.
                             session.ancestors = Some(this_process_ancestors());
+                            continue;
                         }
-                        // From here on every release, in this process or another, rings.
-                        // One that came earlier is seen by asking again.
-                        self.waiting.store(true, Ordering::SeqCst);
-                        bell::Bell::bind(&self.pool.bell_path(self.pool.me))
-                            .map(|bound| bell = Some(bound))
                     }
-                },
-                Err(error) => Err(error),
-            };
-            if let Err(error) = failure {
-                warn_host_pool_unusable(&error);
-                self.stop_waiting(&mut session, leased);
-                self.leased.store(target, Ordering::SeqCst);
-                return;
+                    self.watch_holders(&session, &others);
+                    if let Err(error) = bell.wait() {
+                        warn_host_pool_unusable(&error);
+                        self.leased.store(target, Ordering::SeqCst);
+                        self.waiting.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                Err(error) => {
+                    warn_host_pool_unusable(&error);
+                    self.leased.store(target, Ordering::SeqCst);
+                    self.waiting.store(false, Ordering::SeqCst);
+                    return;
+                }
             }
-        }
-    }
-
-    /// Cover `own_after` only if the pool has room for it now.
-    pub(crate) fn try_cover(&self, own_after: usize, reserved: &AtomicUsize) -> bool {
-        if own_after <= self.leased.load(Ordering::SeqCst) {
-            return true;
-        }
-        let mut session = match self.session.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
-        let target = self.target_for(reserved.load(Ordering::SeqCst));
-        if target <= self.leased.load(Ordering::SeqCst) {
-            return true;
-        }
-        match self.pool.settle(&mut session.presence, target as u64, None) {
-            Ok((Settlement::Waiting | Settlement::Full, _)) => return false,
-            Ok((Settlement::Settled { .. }, _)) => {}
-            Err(error) => warn_host_pool_unusable(&error),
-        }
-        self.leased.store(target, Ordering::SeqCst);
-        true
-    }
-
-    /// Withdraw this process's pending request and keep its lease of `leased`.
-    fn stop_waiting(&self, session: &mut PoolSession, leased: usize) {
-        self.waiting.store(false, Ordering::SeqCst);
-        if let Err(error) = self.pool.settle(&mut session.presence, leased as u64, None) {
-            warn_host_pool_unusable(&error);
         }
     }
 
@@ -1103,10 +1063,14 @@ impl HostLease {
             self.leased.store(keep, Ordering::SeqCst);
         }
         if keep < leased
-            && let Err(error) = self.pool.settle(&mut session.presence, keep as u64, None)
+            && let Err(error) = self.pool.settle(&mut session.presence, keep as u64, &[])
         {
             warn_host_pool_unusable(&error);
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> std::io::Result<HostPoolSnapshot> {
+        self.pool.snapshot()
     }
 
     fn snapshot_text(&self) -> String {
@@ -1144,7 +1108,7 @@ mod tests {
     }
 
     fn at(ledger: &mut LedgerFile, who: ProcessIdentity, target: u64) -> Settlement {
-        settle(ledger, who, "test", target, Some(&[]), &mut everyone_alive)
+        settle(ledger, who, "test", target, &[], &mut everyone_alive)
     }
 
     fn held(ledger: &LedgerFile, who: ProcessIdentity) -> Option<(u64, u64)> {
@@ -1209,27 +1173,6 @@ mod tests {
         assert_eq!(at(&mut ledger, a, 0), GRANTED);
         assert_eq!(at(&mut ledger, junior, 300), GRANTED);
         assert_eq!(at(&mut ledger, senior, 600), GRANTED);
-    }
-
-    #[test]
-    fn a_small_process_never_waits_and_optional_memory_never_queues() {
-        const BIG: u64 = 48 << 30;
-        let mut ledger = LedgerFile { budget_bytes: BIG, ..ledger() };
-        let (idle, waiter, small) = (process(1), process(2), process(3));
-        assert_eq!(at(&mut ledger, idle, 30 << 30), GRANTED);
-        // Nothing the idle holder does will ever admit this request.
-        assert_eq!(at(&mut ledger, waiter, 20 << 30), Settlement::Waiting);
-        assert_eq!(at(&mut ledger, small, BIG / 1024), GRANTED);
-
-        let optional = |ledger: &mut LedgerFile, who, target| {
-            settle(ledger, who, "test", target, None, &mut everyone_alive)
-        };
-        let before = ledger.holders.clone();
-        assert_eq!(optional(&mut ledger, small, 1 << 30), Settlement::Full);
-        assert_eq!(optional(&mut ledger, process(4), 1 << 30), Settlement::Full);
-        assert_eq!(ledger.holders, before);
-        assert_eq!(at(&mut ledger, waiter, 0), GRANTED);
-        assert_eq!(optional(&mut ledger, small, 1 << 30), GRANTED);
     }
 
     #[test]
@@ -1300,12 +1243,12 @@ mod tests {
         let (parent, child) = (process(10), process(11));
         assert_eq!(at(&mut ledger, parent, 700), GRANTED);
         assert_eq!(
-            settle(&mut ledger, child, "child", 600, Some(&[99]), &mut everyone_alive),
+            settle(&mut ledger, child, "child", 600, &[99], &mut everyone_alive),
             Settlement::Waiting,
             "an unrelated holder is presumed to release"
         );
         assert_eq!(
-            settle(&mut ledger, child, "child", 600, Some(&[10, 1]), &mut everyone_alive),
+            settle(&mut ledger, child, "child", 600, &[10, 1], &mut everyone_alive),
             Settlement::Settled {
                 beyond_budget: true
             }
@@ -1324,7 +1267,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            settle(&mut ledger, live, "live", 900, Some(&[]), &mut only_live),
+            settle(&mut ledger, live, "live", 900, &[], &mut only_live),
             GRANTED
         );
         assert_eq!(held(&ledger, dead), None);
@@ -1353,7 +1296,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            settle(&mut ledger, process(3), "other", 900, Some(&[]), &mut recycled),
+            settle(&mut ledger, process(3), "other", 900, &[], &mut recycled),
             GRANTED
         );
     }
@@ -1367,7 +1310,7 @@ mod tests {
         // No record, no presence file: dead (and a recycled pid is never alive).
         assert_eq!(pool.presence_alive(&[me, recycled]), vec![false, false]);
         let mut presence = None;
-        let (settled, others) = pool.settle(&mut presence, 300, Some(&[])).expect("settle");
+        let (settled, others) = pool.settle(&mut presence, 300, &[]).expect("settle");
         assert_eq!(settled, GRANTED);
         assert!(others.is_empty());
         assert!(presence.is_some(), "a record is published under its presence lock");
@@ -1376,7 +1319,7 @@ mod tests {
         let crashed = presence.take();
         drop(crashed);
         assert_eq!(pool.presence_alive(&[me]), vec![false]);
-        let (released, _) = pool.settle(&mut presence, 0, Some(&[])).expect("settle");
+        let (released, _) = pool.settle(&mut presence, 0, &[]).expect("settle");
         assert_eq!(released, GRANTED);
         assert!(presence.is_none(), "no record, no presence lock");
         assert!(!this_process_ancestors().is_empty(), "a test runs under some parent");
@@ -1388,7 +1331,7 @@ mod tests {
         let pool = HostMemoryPool::open_in(directory.path(), "pool", BUDGET).expect("open");
         let mut presence = None;
         let settle = |presence: &mut Option<File>, target| {
-            pool.settle(presence, target, Some(&[])).expect("settle").0
+            pool.settle(presence, target, &[]).expect("settle").0
         };
         assert_eq!(settle(&mut presence, 300), GRANTED);
         let again = HostMemoryPool::open_in(directory.path(), "pool", BUDGET).expect("open");
