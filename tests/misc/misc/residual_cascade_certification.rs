@@ -239,11 +239,7 @@ fn cascade_matches_dense_wendland_kernel_solve() {
     }
     let (_, kernel_coeff) = best.expect("kernel REML grid found no PD point");
 
-    // The estimator-quality oracle is deliberately finite-resolution: four
-    // levels are the last data-identified design on this 240-row fixture.
-    // Automatic refinement has a separate boundary test below; conflating that
-    // certificate with this norm-equivalence comparison used to send the
-    // quality oracle into a rank-deficient fifth-level score search.
+    // Four levels are the last complete design that 240 rows identify.
     let fit = ResidualCascadeDesign::build(&xs, &y, &w, &[1.0, 1.0], 2.5, 4)
         .expect("identified cascade design")
         .fit_reml()
@@ -275,11 +271,7 @@ fn cascade_matches_dense_wendland_kernel_solve() {
         "dense kernel reference failed its own sanity gate: rmse {rmse_kernel}"
     );
     eprintln!("[1032-WENDLAND] rmse_cascade={rmse_cascade} rmse_kernel={rmse_kernel}");
-    // Equivalent norms admit a constant; the original certification bound is a
-    // 1.5× factor on held-out truth RMSE. (Commit 3ec23cfa5 silently relaxed this
-    // to 2.0× in a "make it green" pass without any cascade-quality change — a
-    // banned weakening; restored. The multilevel frame adapts across scales, so
-    // the cascade typically matches-or-beats the single-scale kernel here.)
+    // Equivalent norms admit a constant.
     assert!(
         rmse_cascade <= 1.5 * rmse_kernel,
         "cascade falls behind the dense kernel solve: {rmse_cascade} vs {rmse_kernel}"
@@ -349,72 +341,19 @@ fn gap_bridges_without_sagging_and_variance_grows() {
         "gap bridge missed the planted smooth: mean {gap_mean} vs truth {gap_truth}"
     );
     eprintln!("[1032-GAP] gap_var={gap_var} median_var={median_var}");
-    // The variance must GROW into the gap, not merely tie the covered median: the
-    // original certification required a 1.5× margin. (Commit 3ec23cfa5 silently
-    // relaxed `>= 1.5 * median_var` to `> median_var` in a "make it green" pass
-    // with no cascade-quality change — a banned weakening; restored. The exact
-    // posterior `σ²·x'A⁻¹x` is the highest where the prediction extrapolates on
-    // coarse bumps the data cannot pin, which is exactly the gap interior.)
+    // The posterior variance is highest where the prediction rests on coarse bumps the data
+    // cannot pin.
     assert!(
         gap_var >= 1.5 * median_var,
         "posterior variance failed to grow into the gap: {gap_var} vs covered median {median_var}"
     );
 }
 
-/// Caveat 1 (#1032 spec: the Wendland-(3,1) native-smoothness ceiling caps the
-/// recoverable Sobolev order). A deliberately high-frequency truth — finer than
-/// the `INITIAL_LEVELS` nets can resolve — must FORCE the magic-default
-/// refinement loop to add levels past `INITIAL_LEVELS = 3`, and the loop must
-/// terminate with the exact level-(L+1) gain bound as an HONEST upper bound on
-/// the remaining penalized-objective decrease. A returned fit's bound must be
-/// certified below its tolerance, proving the discretization bias is spent;
-/// structural exhaustion is a typed error, not an accepted fit. The recovered
-/// fit's in-domain error must be consistent with that certified residual — the
-/// certificate is the instrument that detects "adding a level still moves the
-/// functional", exactly as the spec requires.
-///
-/// # WHAT THIS GATE WAS RED ABOUT, AND WHAT ANSWERED IT (#2758, #2759)
-///
-/// It used to refuse on `CertifiedSpectrumCapacity` at 2893 of the 5997
-/// directions the sample identifies — a MEMORY budget. #2758 took the certified
-/// route's residency from seven-plus `m²` blocks to one packed triangle, the
-/// derived width went 2896 → 10362, and the cascade refined to all 5997. It
-/// then refused at the rank-maximal design instead, and #2759's first half
-/// closed the bracket on what that refusal was made of:
-///
-/// ```text
-///     level-(L+1) gain  ∈  [1.050801e-1, 1.055257e-1]      (bracket, closed)
-///     1e-3·rss_pen       =  2.184455e-3                     48.1x below it
-///     shipped ‖g‖²/(λd)  =  1.290191e-1                     22% conservative
-/// ```
-///
-/// So the refusal was not the certificate being cautious — the decrease is
-/// bounded away from that bar from BELOW. What the bracket left open is whether
-/// that decrease is the thing the criterion should be reading, and the answer
-/// is no. `1e-3·rss_pen` charges NOTHING for the width of the set it is buying,
-/// and the set here is 32790 candidate columns against 5997 identifiable
-/// directions: at the rank-maximal design the candidates are redundant against
-/// the data's own row space, so what they buy is penalty dilution and noise
-/// capacity, not discretization bias.
-///
-/// The charge that was missing is the candidate set's own Occam factor,
-/// `occam = log det(S/(λd))` — the log-determinant of the SAME Schur complement
-/// the gain is a quadratic form in. At the profiled σ̂² the restricted
-/// log-likelihood moves by `[dof·log(rss_pen/rss_pen_refined) − occam]/2`, so
-/// the break-even gain is `rss_pen·(1 − e^{−occam/dof})` and it is derived, not
-/// chosen. Measured on this fixture at the rung that used to refuse:
-///
-/// ```text
-///     occam            =  3.231e2       (over 32790 candidate columns)
-///     break-even gain  =  1.146e-1      against gain 1.055e-1
-///     restricted logL  = -1.318e1 nats  for one more level
-/// ```
-///
-/// and the held-out truth agrees with the likelihood rather than with the bar:
-/// refining anyway takes the 30×30-grid RMSE from 0.0155828 to 0.0155887. The
-/// gate is green because the cascade now stops where the evidence turns over,
-/// with the same assertions it always made, read on a criterion that can tell
-/// the two apart.
+/// A truth finer than the initial nets resolve makes the cascade add levels, up to a design
+/// with as many columns as the sample identifies. It returns that fit although there is no
+/// room for another level, because one more would not pay for its own dimension (#2759): its
+/// gain is far above `1e-3·rss_pen`, a bar that charges nothing for the added columns. The
+/// fit resolves the truth.
 #[test]
 fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     // Four full cycles per axis: the level-0..2 nets (covering radius h0·2^-l
@@ -441,34 +380,23 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     // Sobolev order at the native ceiling (d/2, (d+3)/2] = (1, 2.5] for d=2.
     let fit = fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("cascade fit");
 
-    // The refinement loop was forced past the initial depth to chase the
-    // high-frequency tail (INITIAL_LEVELS = 3 in residual_cascade.rs).
+    // The cascade starts with three levels.
     assert!(
         fit.num_levels() > 3,
         "high-frequency truth did not force refinement past INITIAL_LEVELS: levels {}",
         fit.num_levels()
     );
 
-    // The terminating certificate is an honest bound on the residual movement:
-    // a non-negative, finite level-(L+1) gain bound compared against its own
-    // tolerance. Returning a fit requires bound ≤ tolerance; capacity exhaustion
-    // is reported as `ResidualCascadeError::Underresolved` instead.
     let cert = fit.refinement.as_ref().expect("refinement certificate");
     assert!(
         cert.gain.is_finite() && cert.gain >= 0.0 && cert.occam.is_finite() && cert.occam >= 0.0,
         "refinement comparison is not a finite non-negative certificate: {cert}"
     );
     assert!(cert.tolerance.is_finite() && cert.tolerance > 0.0);
-    // One more level does not pay for its own dimension — the discretization is
-    // certified spent, in the same currency λ was selected in.
     assert!(
         cert.gain <= cert.tolerance && cert.evidence <= 0.0,
         "returned fit has a candidate level that still earns marginal likelihood: {cert}"
     );
-    // The regime this fixture exists to name: the design is rank-maximal, and
-    // the gain there is still far above the fixed `1e-3·rss_pen` bar that used
-    // to be read. A green gate on a fixture that had drifted out of that regime
-    // would prove nothing about #2759.
     assert_eq!(
         fit.num_centers(),
         n - 3,
@@ -482,9 +410,6 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
         1e-3 * fit.rss_pen
     );
 
-    // The certified fit recovers the high-frequency surface on held-out truth:
-    // once refinement has run, the frame resolves the planted structure rather
-    // than under-fitting it to a coarse trend.
     let grid = 30;
     let mut sse = 0.0;
     for i in 0..grid {

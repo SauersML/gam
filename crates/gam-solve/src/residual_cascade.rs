@@ -15,17 +15,21 @@
 //! the polynomial layer), the posterior mode solves `(X'WX + λD)c = X'Wy`. A row of `X`
 //! touches a bounded number of bumps per level, so the system is sparse. One exact
 //! Cholesky factor serves the coefficients, the log-determinant and the variance of
-//! every prediction.
+//! every prediction. Rows at equal coordinates enter as one site, and the right-hand side
+//! is taken around the least-squares fit of the polynomial layer: neither changes the
+//! solution, and both keep the sums free of rounding that grows with the number of rows
+//! or the size of the response.
 //!
 //! REML. λ maximizes the restricted likelihood with σ² profiled out,
 //!   `ℓ_R(λ) = −½[log|X'WX+λD| − log|λD|₊ + (n−d−1)·log σ̂²(λ)] + const`.
 //! Eliminating the polynomial layer and whitening by `D` leaves the Schur complement
 //! `B = VΘV'`. In its eigenbasis the determinant is `Σ log(1+θ_i/λ)` and the residual is
-//! `anchor − Σ p_i²/(θ_i+λ)`, so the score is a sum over modes at every λ. Interval
-//! arithmetic on that sum ([`AffineRemlProfile`]) encloses the score and its
-//! derivatives over whole λ cells, and the search certifies the global maximum. The
-//! eigenvalues are computed once per design; their memory bounds the widest design
-//! that λ can be selected for ([`CERTIFIED_SPECTRUM_MAX`]).
+//! `anchor − Σ p_i²/(θ_i+λ)`, with the polynomial layer's own residual as the anchor, so
+//! the score is a sum over modes at every λ. Interval arithmetic on that sum
+//! ([`AffineRemlProfile`]) encloses the score and its derivatives over whole λ cells, and
+//! the search certifies the global maximum. The eigenvalues are computed once per design;
+//! their memory bounds the widest design that λ can be selected for
+//! ([`CERTIFIED_SPECTRUM_MAX`]).
 //!
 //! Refinement. One more level is warranted when the restricted likelihood of the design
 //! with every candidate center appended, at the same λ, is higher (#2759). Appending
@@ -258,12 +262,56 @@ impl Geometry {
     }
 }
 
-/// The training rows: scaled coordinates, response, weights and `y'Wy`.
+/// The training rows. Those at equal coordinates are merged into one site.
 struct Observations {
+    /// Number of rows.
+    rows: usize,
+    /// Scaled coordinates, weighted mean response and total weight of each site.
     z: Vec<[f64; 3]>,
     y: Vec<f64>,
     w: Vec<f64>,
-    ytwy: f64,
+    /// Weighted sum of squares of the rows around the mean of their site: the residual that
+    /// no function lowers.
+    scatter: f64,
+}
+
+impl Observations {
+    /// Merge the rows at equal coordinates.
+    ///
+    /// The normal equations stay the same. A running sum over the rows themselves drifts:
+    /// with 700,000 rows at 30 sites by 100 times the rounding of the spectrum, which then
+    /// has negative eigenvalues.
+    fn new(geometry: &Geometry, xs: &[&[f64]], y: &[f64], w: &[f64]) -> Self {
+        let mut data = Observations {
+            rows: y.len(),
+            z: Vec::new(),
+            y: Vec::new(),
+            w: Vec::new(),
+            scatter: 0.0,
+        };
+        let mut sites = HashMap::new();
+        for (i, (&response, &weight)) in y.iter().zip(w).enumerate() {
+            let mut z = [0.0; 3];
+            for (axis, x) in xs.iter().enumerate() {
+                // Adding zero makes a negative zero positive: they are one site.
+                z[axis] = geometry.metric[axis] * x[i] - geometry.z_lo[axis] + 0.0;
+            }
+            let next = data.z.len();
+            let site = *sites.entry(z.map(f64::to_bits)).or_insert(next);
+            if site == next {
+                data.z.push(z);
+                data.y.push(response);
+                data.w.push(0.0);
+            }
+            // Mean and scatter follow the deviation from the mean so far, so neither rounds
+            // at the scale of the squared response.
+            let deviation = response - data.y[site];
+            data.w[site] += weight;
+            data.y[site] += deviation * weight / data.w[site];
+            data.scatter += weight * deviation * (response - data.y[site]);
+        }
+        data
+    }
 }
 
 /// A cascade design: nested nets, sparse design rows and the diagonal multilevel prior.
@@ -279,7 +327,12 @@ pub struct ResidualCascadeDesign {
     row_ptr: Vec<usize>,
     col_idx: Vec<u32>,
     vals: Vec<f64>,
-    /// `X'Wy`.
+    /// Cholesky factor and log-determinant of the polynomial block of `X'WX`.
+    null_chol: Vec<f64>,
+    null_logdet: f64,
+    /// Coefficients of the least-squares fit of the polynomial layer alone.
+    trend: Vec<f64>,
+    /// `X'W(y − trend)`.
     rhs: Vec<f64>,
     /// Prior precision per column at λ = 1, zero on the polynomial layer.
     pen_diag: Vec<f64>,
@@ -339,8 +392,8 @@ pub enum RefinementObstruction {
         centers: usize,
         maximum_centers: usize,
     },
-    /// The design already has as many penalized columns as the sample identifies. With
-    /// more, the REML score is flat by rank deficiency.
+    /// The design already has as many penalized columns as the sites identify. With more,
+    /// the REML score is flat by rank deficiency.
     IdentifiabilityCapacity {
         candidate_columns: usize,
         candidate_penalized_modes: usize,
@@ -525,7 +578,7 @@ struct CascadeRemlProfile {
     /// pencil `θ_i + λ·1` as two slices.
     penalty: Vec<f64>,
     projected_square: Vec<f64>,
-    /// `y'Wy − b₀'G₀₀⁻¹b₀`, the residual no λ can lower.
+    /// Residual of the polynomial layer alone, the limit for large λ.
     anchor_energy: [f64; 1],
     null_logdet: f64,
     dof: f64,
@@ -628,13 +681,6 @@ impl ResidualCascadeDesign {
                 xs.iter().map(|x| x.len()).collect::<Vec<_>>()
             ));
         }
-        if n <= dim + 1 {
-            return Err(format!(
-                "residual cascade: needs more than {} rows for the profiled REML degrees of \
-                 freedom, got {n}",
-                dim + 1
-            ));
-        }
         if metric.len() != dim || metric.iter().any(|&s| !(s.is_finite() && s > 0.0)) {
             return Err(format!(
                 "residual cascade: metric must be {dim} finite positive scales, got {metric:?}"
@@ -678,31 +724,32 @@ impl ResidualCascadeDesign {
             geometry.z_lo[axis] = lo;
             geometry.z_range[axis] = hi - lo;
         }
-        let mut data = Observations {
-            z: Vec::with_capacity(n),
-            y: y.to_vec(),
-            w: w.to_vec(),
-            ytwy: 0.0,
-        };
-        let m = dim + 1;
-        let mut rhs = vec![0.0; m];
+        let m = geometry.nullity();
+        let data = Observations::new(&geometry, xs, y, w);
+        if data.z.len() <= m {
+            return Err(format!(
+                "residual cascade: needs rows at more than {m} different points, got {}",
+                data.z.len()
+            ));
+        }
+        let mut gram = vec![0.0; m * m];
         let (mut row_ptr, mut col_idx, mut vals) = (vec![0], Vec::new(), Vec::new());
-        for i in 0..n {
-            let mut z = [0.0; 3];
-            for axis in 0..dim {
-                z[axis] = metric[axis] * xs[axis][i] - geometry.z_lo[axis];
-            }
-            for (column, value) in geometry.basis_row(&z) {
-                col_idx.push(column as u32);
-                vals.push(value);
-                rhs[column] += w[i] * y[i] * value;
+        for (z, weight) in data.z.iter().zip(&data.w) {
+            let row = geometry.basis_row(z);
+            for &(a, left) in &row {
+                for &(b, right) in &row {
+                    gram[a * m + b] += weight * left * right;
+                }
+                col_idx.push(a as u32);
+                vals.push(left);
             }
             row_ptr.push(col_idx.len());
-            data.ytwy += w[i] * y[i] * y[i];
-            data.z.push(z);
         }
+        let null_logdet = cholesky_logdet(&mut gram, m).map_err(|error| {
+            format!("residual cascade: polynomial null-space factorization failed: {error}")
+        })?;
         let widest = geometry.z_range[..dim].iter().copied().fold(0.0, f64::max);
-        Ok(ResidualCascadeDesign {
+        let mut design = ResidualCascadeDesign {
             geometry: Arc::new(geometry),
             data: Arc::new(data),
             sobolev_s,
@@ -711,10 +758,24 @@ impl ResidualCascadeDesign {
             row_ptr,
             col_idx,
             vals,
-            rhs,
+            null_chol: gram,
+            null_logdet,
+            trend: vec![0.0; m],
+            rhs: Vec::new(),
             pen_diag: vec![0.0; m],
             pen_logdet: 0.0,
-        })
+        };
+        // The second solve removes the rounding of the first, which grows with the distance
+        // of the response from zero.
+        for _ in 0..2 {
+            let moments = design.moments(&design.residuals(&design.trend));
+            let correction = chol_solve(&design.null_chol, m, &moments);
+            for (coefficient, correction) in design.trend.iter_mut().zip(correction) {
+                *coefficient += correction;
+            }
+        }
+        design.rhs = design.moments(&design.residuals(&design.trend));
+        Ok(design)
     }
 
     /// The centers a level at covering radius `h = h₀·2^{−exponent}` adds to the net: each
@@ -778,18 +839,15 @@ impl ResidualCascadeDesign {
         let delta = OVERLAP * self.h0 * 0.5_f64.powf(exponent);
         let weight = level_weight(exponent, self.sobolev_s, dim);
         let m = self.m + centers.len();
-        let mut rhs = self.rhs.clone();
-        rhs.resize(m, 0.0);
         let mut pen_diag = self.pen_diag.clone();
         pen_diag.resize(m, weight);
         let pen_logdet = self.pen_logdet + centers.len() as f64 * weight.ln();
         let level = Level::new(centers, delta, self.m, dim);
-        let data = &*self.data;
         let mut row_ptr = Vec::with_capacity(self.row_ptr.len());
         row_ptr.push(0);
         let (mut col_idx, mut vals) = (Vec::new(), Vec::new());
         let mut added = Vec::new();
-        for (i, z) in data.z.iter().enumerate() {
+        for (i, z) in self.data.z.iter().enumerate() {
             let (columns, values) = self.row(i);
             col_idx.extend_from_slice(columns);
             vals.extend_from_slice(values);
@@ -798,13 +856,12 @@ impl ResidualCascadeDesign {
             for &(column, value) in &added {
                 col_idx.push(column as u32);
                 vals.push(value);
-                rhs[column] += data.w[i] * data.y[i] * value;
             }
             row_ptr.push(col_idx.len());
         }
         let mut geometry = (*self.geometry).clone();
         geometry.levels.push(Arc::new(level));
-        ResidualCascadeDesign {
+        let mut design = ResidualCascadeDesign {
             geometry: Arc::new(geometry),
             data: Arc::clone(&self.data),
             sobolev_s: self.sobolev_s,
@@ -813,13 +870,18 @@ impl ResidualCascadeDesign {
             row_ptr,
             col_idx,
             vals,
-            rhs,
+            null_chol: self.null_chol.clone(),
+            null_logdet: self.null_logdet,
+            trend: self.trend.clone(),
+            rhs: Vec::new(),
             pen_diag,
             pen_logdet,
-        }
+        };
+        design.rhs = design.moments(&design.residuals(&design.trend));
+        design
     }
 
-    /// Columns and values of design row `i`.
+    /// Columns and values of the design row of site `i`.
     fn row(&self, i: usize) -> (&[u32], &[f64]) {
         let span = self.row_ptr[i]..self.row_ptr[i + 1];
         (&self.col_idx[span.clone()], &self.vals[span])
@@ -933,12 +995,11 @@ impl ResidualCascadeDesign {
         Some(SparseColMat::new(symbolic, entries))
     }
 
-    /// `X'WX` as the polynomial block, the block of polynomial rows and bump columns (row
-    /// by row), and the packed upper triangle of the bump block.
-    fn gram_blocks(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    /// Two blocks of `X'WX`: polynomial rows and bump columns, row by row, and the packed
+    /// upper triangle over the bumps.
+    fn gram_blocks(&self) -> (Vec<f64>, Vec<f64>) {
         let q = self.geometry.nullity();
         let rank = self.m - q;
-        let mut polynomial = vec![0.0_f64; q * q];
         let mut cross = vec![0.0_f64; q * rank];
         let mut bumps = vec![0.0_f64; packed_upper_len(rank)];
         for i in 0..self.data.y.len() {
@@ -946,30 +1007,20 @@ impl ResidualCascadeDesign {
             for (position, (&column, &value)) in columns.iter().zip(values).enumerate() {
                 let a = column as usize;
                 let weighted = self.data.w[i] * value;
-                let rest = columns[position..].iter().zip(&values[position..]);
                 if a < q {
-                    for (&column, &other) in rest {
-                        let b = column as usize;
-                        if b < q {
-                            polynomial[a * q + b] += weighted * other;
-                        } else {
-                            cross[a * rank + (b - q)] += weighted * other;
-                        }
+                    // The polynomial columns come first in every row.
+                    for (&column, &other) in columns[q..].iter().zip(&values[q..]) {
+                        cross[a * rank + (column as usize - q)] += weighted * other;
                     }
                 } else {
                     let diagonal = packed_upper_row_offset(rank, a - q);
-                    for (&column, &other) in rest {
+                    for (&column, &other) in columns[position..].iter().zip(&values[position..]) {
                         bumps[diagonal + (column as usize - a)] += weighted * other;
                     }
                 }
             }
         }
-        for a in 0..q {
-            for b in 0..a {
-                polynomial[a * q + b] = polynomial[b * q + a];
-            }
-        }
-        (polynomial, cross, bumps)
+        (cross, bumps)
     }
 
     /// The REML score's spectral form. The eigenvectors are never formed: the reduction
@@ -977,28 +1028,17 @@ impl ResidualCascadeDesign {
     fn reml_profile(&self) -> Result<CascadeRemlProfile, String> {
         let q = self.geometry.nullity();
         let rank = self.m - q;
-        let (mut null_chol, cross, mut schur) = self.gram_blocks();
-        let null_logdet = cholesky_logdet(&mut null_chol, q).map_err(|error| {
-            format!("residual cascade: polynomial null-space factorization failed: {error}")
-        })?;
-        let null_coeff = chol_solve(&null_chol, q, &self.rhs[..q]);
-        let explained: f64 = self.rhs[..q]
+        let (cross, mut schur) = self.gram_blocks();
+        // `D^{−1/2}X₁'W(y − trend)`, turned into its coordinates in the eigenbasis below.
+        let mut projected: Vec<f64> = self.rhs[q..]
             .iter()
-            .zip(&null_coeff)
-            .map(|(&b, &c)| b * c)
-            .sum();
-        let anchor_energy = self.data.ytwy - explained;
-        // `D^{−1/2}(b₁ − G₁₀G₀₀⁻¹b₀)`, turned into its coordinates in the eigenbasis below.
-        let mut projected: Vec<f64> = (0..rank)
-            .map(|j| {
-                let fitted: f64 = (0..q).map(|k| cross[k * rank + j] * null_coeff[k]).sum();
-                (self.rhs[q + j] - fitted) / self.pen_diag[q + j].sqrt()
-            })
+            .zip(&self.pen_diag[q..])
+            .map(|(&moment, &precision)| moment / precision.sqrt())
             .collect();
         let mut eliminated = vec![0.0_f64; q * rank];
         for j in 0..rank {
             let column: Vec<f64> = (0..q).map(|k| cross[k * rank + j]).collect();
-            for (k, value) in chol_solve(&null_chol, q, &column).into_iter().enumerate() {
+            for (k, value) in chol_solve(&self.null_chol, q, &column).into_iter().enumerate() {
                 eliminated[k * rank + j] = value;
             }
         }
@@ -1019,21 +1059,28 @@ impl ResidualCascadeDesign {
                 format!("residual cascade: Schur-complement eigendecomposition failed: {error}")
             })?;
         let scale = eigenvalues.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
-        let roundoff = f64::EPSILON * rank as f64 * scale;
+        // The decomposition rounds once per column, a sum in the Gram matrix once per site.
+        let bound = f64::EPSILON * rank.max(self.data.z.len()) as f64 * scale;
         if let Some(value) = eigenvalues
             .iter()
-            .find(|&&value| !(value.is_finite() && value >= -roundoff))
+            .find(|&&value| !(value.is_finite() && value >= -bound))
         {
             return Err(format!(
                 "residual cascade: penalty-whitened Schur complement is not positive \
                  semidefinite (eigenvalue {value})"
             ));
         }
-        // An eigenvalue within the decomposition's rounding is a direction the data do not
-        // identify. It is dropped, which is exact: its response coordinate is zero
-        // (`Bv = 0` gives `Zv = 0` for `B = Z'WZ`, so `v'Z'Wy = 0`), and in the determinant
-        // `log(0 + λ)` cancels one `log λ` of the penalty's rank. Kept at its rounded value
-        // it would set the small end of the λ domain and divide rounding by λ there.
+        // An eigenvalue within the rounding is a direction the data do not identify. It is
+        // dropped, which is exact: its response coordinate is zero (`Bv = 0` gives `Zv = 0`
+        // for `B = Z'WZ`, so `v'Z'Wy = 0`), and in the determinant `log(0 + λ)` cancels one
+        // `log λ` of the penalty's rank. Kept at its rounded value it would set the small end
+        // of the λ domain and divide rounding by λ there. The rounding is read off the
+        // negative eigenvalues where it exceeds the decomposition's own: the bound over the
+        // sites is far too wide for a sum of different terms, and would drop directions that
+        // many sites do identify.
+        let roundoff = eigenvalues
+            .iter()
+            .fold(f64::EPSILON * rank as f64 * scale, |roundoff, &value| roundoff.max(-value));
         let (eigenvalue, projected_square): (Vec<f64>, Vec<f64>) = eigenvalues
             .iter()
             .zip(&projected)
@@ -1044,13 +1091,25 @@ impl ResidualCascadeDesign {
             penalty: vec![1.0; eigenvalue.len()],
             eigenvalue,
             projected_square,
-            anchor_energy: [anchor_energy],
-            null_logdet,
-            dof: (self.data.y.len() - q) as f64,
+            anchor_energy: [self.misfit(&self.trend)],
+            null_logdet: self.null_logdet,
+            dof: self.residual_degrees_of_freedom(),
         })
     }
 
-    /// `y − Xc` over the leading columns `c` covers.
+    /// `X'Wr` of a value per site.
+    fn moments(&self, r: &[f64]) -> Vec<f64> {
+        let mut moments = vec![0.0; self.m];
+        for (i, (value, weight)) in r.iter().zip(&self.data.w).enumerate() {
+            let (columns, values) = self.row(i);
+            for (&column, &entry) in columns.iter().zip(values) {
+                moments[column as usize] += weight * value * entry;
+            }
+        }
+        moments
+    }
+
+    /// `y − Xc` at every site, over the leading columns `c` covers.
     fn residuals(&self, coeff: &[f64]) -> Vec<f64> {
         (0..self.data.y.len())
             .map(|i| {
@@ -1066,24 +1125,25 @@ impl ResidualCascadeDesign {
             .collect()
     }
 
-    /// Penalized residual `‖y − Xc‖²_W + λ·c'Dc`.
+    /// `‖y − Xc‖²_W` over the training rows, for `c` as in [`Self::residuals`].
     ///
     /// Formed as the sum of squares it is (#2280). `y'Wy − c'X'Wy` equals it only at the
     /// exact solution, takes the solve's error at first order, and rounds at the scale of
     /// `y'Wy`.
+    fn misfit(&self, coeff: &[f64]) -> f64 {
+        let squares = self.residuals(coeff).into_iter().zip(&self.data.w);
+        let between: f64 = squares.map(|(residual, weight)| weight * residual * residual).sum();
+        between + self.data.scatter
+    }
+
+    /// Penalized residual `‖y − Xc‖²_W + λ·c'Dc`.
     fn rss_pen(&self, lambda: f64, coeff: &[f64]) -> f64 {
-        let fit: f64 = self
-            .residuals(coeff)
-            .iter()
-            .zip(&self.data.w)
-            .map(|(&residual, &weight)| weight * residual * residual)
-            .sum();
         let penalty: f64 = coeff
             .iter()
             .zip(&self.pen_diag)
             .map(|(&c, &d)| lambda * d * c * c)
             .sum();
-        fit + penalty
+        self.misfit(coeff) + penalty
     }
 
     /// Fit at a fixed `log λ` with σ² profiled.
@@ -1116,23 +1176,25 @@ impl ResidualCascadeDesign {
             return Ok(None);
         }
         let factor = factorize_sparse_spd_strict(&precision).map_err(failed)?;
-        let coeff = solve_sparse_spd(&factor, &ArrayView1::from(&self.rhs))
+        let mut coeff = solve_sparse_spd(&factor, &ArrayView1::from(&self.rhs))
             .map_err(failed)?
             .to_vec();
+        for (coefficient, trend) in coeff.iter_mut().zip(&self.trend) {
+            *coefficient += trend;
+        }
         let rss_pen = self.rss_pen(lambda, &coeff);
         if !(rss_pen > 0.0) {
             return Err(format!(
                 "residual cascade: degenerate penalized residual {rss_pen}"
             ));
         }
-        let training_sample_size = self.data.y.len();
-        let dof = (training_sample_size - self.geometry.nullity()) as f64;
+        let dof = self.residual_degrees_of_freedom();
         let sigma2 = rss_pen / dof;
         let penalty_logdet = self.num_centers() as f64 * log_lambda + self.pen_logdet;
         let logdet = logdet_from_factor(&factor).map_err(failed)? - penalty_logdet;
         Ok(Some(ResidualCascadeFit {
             geometry: Arc::clone(&self.geometry),
-            training_sample_size,
+            training_sample_size: self.data.rows,
             precision,
             factor,
             coeff,
@@ -1170,7 +1232,7 @@ impl ResidualCascadeDesign {
                 return Err(ResidualCascadeError::RemlScoreSearchUndecomposable {
                     columns: self.m,
                     rank: self.num_centers(),
-                    identifiable: self.data.y.len() - self.geometry.nullity(),
+                    identifiable: self.identifiable_directions(),
                     subdivisions,
                     budget,
                     log_lambda_lo: lo,
@@ -1218,11 +1280,21 @@ impl ResidualCascadeDesign {
         Ok(self.fit_at(search.optimum.x)?)
     }
 
-    /// Penalized columns the design may still take before the sample no longer identifies
-    /// them or λ can no longer be selected; the limit that binds once none are left.
+    /// Restricted degrees of freedom of the training rows.
+    fn residual_degrees_of_freedom(&self) -> f64 {
+        (self.data.rows - self.geometry.nullity()) as f64
+    }
+
+    /// Directions of the penalized space the sites can identify.
+    fn identifiable_directions(&self) -> usize {
+        self.data.z.len() - self.geometry.nullity()
+    }
+
+    /// Penalized columns the design may still take before the sites no longer identify them
+    /// or λ can no longer be selected; the limit that binds once none are left.
     fn room(&self, candidate_columns: usize) -> Result<usize, RefinementObstruction> {
         let nullity = self.geometry.nullity();
-        let identifiable_directions = self.data.y.len() - nullity;
+        let identifiable_directions = self.identifiable_directions();
         let selectable = CERTIFIED_SPECTRUM_MAX - nullity;
         match identifiable_directions
             .min(selectable)
@@ -1248,41 +1320,48 @@ impl ResidualCascadeDesign {
     fn next_level(&self, fit: &ResidualCascadeFit, exponent: f64) -> Result<NextLevel, String> {
         let centers = self.new_centers(exponent);
         if centers.is_empty() {
-            return Ok(NextLevel {
-                evidence: Some(RefinementCertificate::EXHAUSTED),
-                complete: None,
-                room: Ok(0),
-            });
+            return Ok(NextLevel::Spent(RefinementCertificate::EXHAUSTED));
         }
         let total = self.num_centers() + centers.len();
-        let unformed = |obstruction| {
-            Ok(NextLevel {
+        let uncompared = |obstruction| {
+            Ok(NextLevel::Refused {
                 evidence: None,
-                complete: None,
-                room: Err(obstruction),
+                obstruction,
             })
         };
         if total > MAX_CENTERS {
-            return unformed(RefinementObstruction::CenterCapacity {
+            return uncompared(RefinementObstruction::CenterCapacity {
                 centers: total,
                 maximum_centers: MAX_CENTERS,
             });
         }
         if exponent >= MAX_LEVELS as f64 {
-            return unformed(RefinementObstruction::LevelCapacity {
+            return uncompared(RefinementObstruction::LevelCapacity {
                 levels: self.num_levels(),
                 maximum_levels: MAX_LEVELS,
             });
         }
         let complete = self.with_level(exponent, centers);
-        let evidence = complete
-            .factorized_fit(fit.log_lambda)?
-            .map(|refined| level_evidence(fit, &refined))
-            .transpose()?;
-        Ok(NextLevel {
-            evidence,
-            room: self.room(complete.m),
-            complete: Some(complete),
+        let Some(refined) = complete.factorized_fit(fit.log_lambda)? else {
+            return uncompared(RefinementObstruction::CertifiedSpectrumCapacity {
+                candidate_columns: complete.m,
+                certified_spectrum_max: CERTIFIED_SPECTRUM_MAX,
+            });
+        };
+        let evidence = level_evidence(fit, &refined)?;
+        log::trace!(
+            "[cascade] {} centers, next level at exponent {exponent}: {evidence}",
+            self.num_centers()
+        );
+        if !evidence.warrants_refinement() {
+            return Ok(NextLevel::Spent(evidence));
+        }
+        Ok(match self.room(complete.m) {
+            Ok(room) => NextLevel::Warranted { complete, room },
+            Err(obstruction) => NextLevel::Refused {
+                evidence: Some(evidence),
+                obstruction,
+            },
         })
     }
 
@@ -1290,15 +1369,7 @@ impl ResidualCascadeDesign {
     /// `|x_j'Wr|` at the residual `r` of `fit`, a fit without that level (#2700).
     fn steepest_centers(&self, fit: &ResidualCascadeFit, count: usize) -> Vec<[f64; 3]> {
         let level = &self.geometry.levels[self.num_levels() - 1];
-        let mut gradient = vec![0.0_f64; level.centers.len()];
-        for (i, residual) in self.residuals(&fit.coeff).into_iter().enumerate() {
-            let (columns, values) = self.row(i);
-            for (&column, &value) in columns.iter().zip(values) {
-                if let Some(j) = (column as usize).checked_sub(level.first_column) {
-                    gradient[j] += self.data.w[i] * residual * value;
-                }
-            }
-        }
+        let gradient = &self.moments(&self.residuals(&fit.coeff))[level.first_column..];
         let mut order: Vec<usize> = (0..gradient.len()).collect();
         order.sort_by(|&a, &b| gradient[b].abs().total_cmp(&gradient[a].abs()).then(a.cmp(&b)));
         order.truncate(count);
@@ -1308,14 +1379,20 @@ impl ResidualCascadeDesign {
 }
 
 /// What is known about the level after a fitted design.
-struct NextLevel {
-    /// The likelihood comparison; `None` when the wider design could not be formed or
-    /// factorized.
-    evidence: Option<RefinementCertificate>,
-    /// The design with every center of the level.
-    complete: Option<ResidualCascadeDesign>,
-    /// Columns the cascade may still take.
-    room: Result<usize, RefinementObstruction>,
+enum NextLevel {
+    /// It does not raise the likelihood, whether or not there is room for it.
+    Spent(RefinementCertificate),
+    /// It raises the likelihood, and the cascade may take `room` more columns.
+    Warranted {
+        /// The design with every center of the level.
+        complete: ResidualCascadeDesign,
+        room: usize,
+    },
+    /// It raises the likelihood or could not be compared, and a capacity keeps it out.
+    Refused {
+        evidence: Option<RefinementCertificate>,
+        obstruction: RefinementObstruction,
+    },
 }
 
 /// Fitted cascade.
@@ -1424,8 +1501,8 @@ impl ResidualCascadeFit {
         }
     }
 
-    /// Rebuild a fit that predicts exactly as the saved one. A payload that is not such a
-    /// fit is refused here and not in a later `predict`.
+    /// Rebuild a fit that predicts as the saved one, up to the rounding of its new Cholesky
+    /// factor. A payload that is not such a fit is refused here and not in a later `predict`.
     pub fn from_state(state: &ResidualCascadeState) -> Result<Self, String> {
         let refused = |what: &str| Err(format!("residual cascade state: {what}"));
         let positive = |values: &[f64]| values.iter().all(|&v| v.is_finite() && v > 0.0);
@@ -1566,26 +1643,6 @@ fn level_evidence(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum RefinementDecision {
-    Converged(RefinementCertificate),
-    Refine,
-    Underresolved(RefinementObstruction),
-}
-
-/// A level that does not raise the likelihood ends the cascade, also where a capacity would
-/// have refused it. Every other level is added if there is room.
-fn decide_refinement(
-    evidence: Option<RefinementCertificate>,
-    room: Result<usize, RefinementObstruction>,
-) -> RefinementDecision {
-    match (evidence, room) {
-        (Some(spent), _) if !spent.warrants_refinement() => RefinementDecision::Converged(spent),
-        (_, Ok(_)) => RefinementDecision::Refine,
-        (_, Err(obstruction)) => RefinementDecision::Underresolved(obstruction),
-    }
-}
-
 /// Fit the cascade: start at [`INITIAL_LEVELS`], select λ, and add levels until one more no
 /// longer raises the restricted likelihood.
 pub fn fit_residual_cascade(
@@ -1614,30 +1671,26 @@ pub fn fit_residual_cascade(
         let pending = if partial { vec![next - 1.0, next] } else { vec![next] };
         let mut refined = None;
         for exponent in pending {
-            let level = design.next_level(&fit, exponent)?;
-            log::trace!(
-                "[cascade] {} centers, next level at exponent {exponent}: {:?}, room {:?}",
-                design.num_centers(),
-                level.evidence,
-                level.room
-            );
-            match decide_refinement(level.evidence, level.room) {
-                RefinementDecision::Converged(spent) => {
+            match design.next_level(&fit, exponent)? {
+                NextLevel::Spent(spent) => {
                     // The level closest to being warranted has the largest evidence. Gains
                     // of levels of different width do not compare.
                     if fit.refinement.is_none_or(|best| spent.evidence > best.evidence) {
                         fit.refinement = Some(spent);
                     }
                 }
-                RefinementDecision::Refine => {
-                    refined = level.complete.zip(level.room.ok());
+                NextLevel::Warranted { complete, room } => {
+                    refined = Some((complete, room));
                     break;
                 }
-                RefinementDecision::Underresolved(obstruction) => {
+                NextLevel::Refused {
+                    evidence,
+                    obstruction,
+                } => {
                     return Err(ResidualCascadeError::Underresolved {
                         levels: design.num_levels(),
                         centers: design.num_centers(),
-                        evidence: level.evidence,
+                        evidence,
                         obstruction,
                     });
                 }
@@ -1757,33 +1810,85 @@ mod tests {
         design.with_level(exponent, design.new_centers(exponent))
     }
 
+    /// Rows at equal coordinates count as one site with their weighted mean. The fit is the one
+    /// to the means, with the scatter around them in the residual; λ is selected although the
+    /// sum over the rows themselves would drift, and only as many directions are identified
+    /// as there are sites.
     #[test]
-    fn a_level_is_decided_by_its_evidence_before_its_room() {
-        let comparison = |evidence: f64| RefinementCertificate {
-            gain: 0.25 + evidence,
-            occam: 1.0,
-            tolerance: 0.25,
-            evidence,
-        };
-        let obstruction = RefinementObstruction::LevelCapacity {
-            levels: MAX_LEVELS,
-            maximum_levels: MAX_LEVELS,
-        };
-        for room in [Ok(5), Err(obstruction)] {
-            // Breaking even is not an improvement.
-            for spent in [RefinementCertificate::EXHAUSTED, comparison(-1.0), comparison(0.0)] {
-                assert_eq!(
-                    decide_refinement(Some(spent), room),
-                    RefinementDecision::Converged(spent)
-                );
-            }
+    fn many_rows_at_few_sites_are_fitted_as_their_means() {
+        let places = Sample::scattered(30, 0x1032_0114, 0.0, false, planted_sine);
+        let mut rng = TestRng(0x1032_0115);
+        let mut rows = Sample::empty();
+        let mut means = Sample::empty();
+        let mut members = vec![Vec::new(); places.y.len()];
+        for row in 0..700_000 {
+            // The first rows name the sites in order, so that both designs have the same net.
+            let site = if row < places.y.len() {
+                row
+            } else {
+                (rng.uniform() * places.y.len() as f64) as usize
+            };
+            let y = places.y[site] + 0.5 * rng.normal();
+            let w = if members[site].len() % 7 == 0 { 0.5 } else { 1.0 };
+            rows.push(places.x1[site], places.x2[site], y, w);
+            members[site].push((y, w));
         }
-        // A comparison that is missing never ends the cascade as converged.
-        for evidence in [Some(comparison(1.0)), None] {
-            assert_eq!(decide_refinement(evidence, Ok(5)), RefinementDecision::Refine);
-            assert_eq!(
-                decide_refinement(evidence, Err(obstruction)),
-                RefinementDecision::Underresolved(obstruction)
+        let mut scatter = 0.0;
+        for (site, members) in members.iter().enumerate() {
+            let weight: f64 = members.iter().map(|&(_, w)| w).sum();
+            let mean = members.iter().map(|&(y, w)| w * y).sum::<f64>() / weight;
+            scatter += members.iter().map(|&(y, w)| w * (y - mean).powi(2)).sum::<f64>();
+            means.push(places.x1[site], places.x2[site], mean, weight);
+        }
+        let design = rows.design(2.5, 3);
+        assert!(design.num_centers() > means.identifiable(), "premise: a wide design");
+        let modes = design.reml_profile().expect("profile").eigenvalue.len();
+        assert_eq!(modes, means.identifiable());
+        let fit = design.fit_reml().expect("REML fit of the rows");
+        let reference = means.design(2.5, 3).fit_at(fit.log_lambda).expect("fit of the means");
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + b.abs());
+        for (&coefficient, &expected) in fit.coeff.iter().zip(&reference.coeff) {
+            assert!(close(coefficient, expected), "{coefficient} against {expected}");
+        }
+        assert!(close(fit.rss_pen, reference.rss_pen + scatter), "{}", fit.rss_pen);
+        assert_eq!(fit.training_sample_size(), rows.y.len());
+        assert!(close(fit.sigma2, fit.rss_pen / (rows.y.len() - 3) as f64));
+    }
+
+    /// A linear function added to the response moves the predictions by itself and leaves λ
+    /// and σ² as they are, also where it is 10⁸ times larger than the noise.
+    #[test]
+    fn a_trend_in_the_response_leaves_lambda_and_the_variance() {
+        let sample = Sample::scattered(400, 0x1032_0033, 0.05, true, planted_sine);
+        let trend = |a: f64, b: f64| 1.0e7 * (1.0 + a - 0.5 * b);
+        let mut shifted = Sample::empty();
+        for i in 0..sample.y.len() {
+            let (a, b) = (sample.x1[i], sample.x2[i]);
+            shifted.push(a, b, sample.y[i] + trend(a, b), sample.w[i]);
+        }
+        let fit = sample.design(2.5, 4).fit_reml().expect("fit");
+        let moved = shifted.design(2.5, 4).fit_reml().expect("fit with a trend");
+        // The shifted response itself carries rounding of 2e-9.
+        let tolerance = 1e-5;
+        assert!(
+            (moved.log_lambda - fit.log_lambda).abs() <= tolerance,
+            "log lambda {} against {}",
+            moved.log_lambda,
+            fit.log_lambda
+        );
+        assert!(
+            (moved.sigma2 / fit.sigma2 - 1.0).abs() <= tolerance,
+            "variance {} against {}",
+            moved.sigma2,
+            fit.sigma2
+        );
+        for i in 0..100 {
+            let (a, b) = ((i % 10) as f64 / 9.0, (i / 10) as f64 / 9.0);
+            let (expected, _) = fit.predict(&[a, b]).expect("prediction");
+            let (mean, _) = moved.predict(&[a, b]).expect("prediction");
+            assert!(
+                (mean - trend(a, b) - expected).abs() <= tolerance,
+                "{mean} minus the trend against {expected} at ({a}, {b})"
             );
         }
     }
@@ -1826,7 +1931,9 @@ mod tests {
         let norm = off_design.dot(&off_design).sqrt();
         sample.y = (design.dot(&c0) + &off_design * (planted / norm)).to_vec();
         let cascade = sample.design(2.0, 2);
-        let y_norm = cascade.data.ytwy.sqrt();
+        let moments = cascade.moments(&sample.y);
+        let ytwy: f64 = sample.y.iter().map(|y| y * y).sum();
+        let y_norm = ytwy.sqrt();
 
         for log_lambda in [-2.0_f64, 1.0] {
             let mut augmented = Array2::<f64>::zeros((n + m, m));
@@ -1854,8 +1961,8 @@ mod tests {
             );
 
             let fit = cascade.fit_at(log_lambda).expect("fit");
-            let explained: f64 = fit.coeff.iter().zip(&cascade.rhs).map(|(&c, &b)| c * b).sum();
-            let closed_form = cascade.data.ytwy - explained;
+            let explained: f64 = fit.coeff.iter().zip(&moments).map(|(&c, &b)| c * b).sum();
+            let closed_form = ytwy - explained;
             assert!(
                 (closed_form - reference).abs() > 0.5 * reference,
                 "premise: y'Wy − c'X'Wy = {closed_form:.6e} must not represent {reference:.6e}"
