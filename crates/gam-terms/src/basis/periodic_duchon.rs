@@ -1815,52 +1815,10 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
             PenaltySource::DoublePenaltyNullspace,
         )?);
     }
-    // A frozen outer-identifiability chart must reproduce the collection
-    // builder's FINAL penalty topology, not merely congruence-transform the
-    // raw trend ridge. The chart can remove the last structural null direction
-    // of the primary penalty; in that case a carried raw ridge no longer
-    // represents `null(S_primary)` and must disappear. The collection path
-    // performs this same metric-consistent rebuild after applying its global
-    // gauge. Repeating it here is what makes frozen single-term κ rebuilds and
-    // n-free penalty re-keys share that authoritative topology (#2433).
+    // A frozen chart can have taken the last free direction of the primary penalty. The ridge
+    // then goes here as it did in the fit (#2433).
     if outer_identifiability.is_some() {
-        let primary_candidate = out
-            .iter()
-            .find(|candidate| matches!(candidate.source, PenaltySource::Primary))
-            .ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "Duchon trend ridge has no primary penalty in the final coefficient chart"
-                        .to_string(),
-                )
-            })?;
-        let primary_physical = primary_candidate.matrix.scaled(
-            primary_candidate.normalization_scale,
-            "physical frozen-chart Duchon primary",
-        )?;
-        let width = primary_physical.nrows();
-        for candidate in &mut out {
-            if !matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                continue;
-            }
-            let ridge_physical = candidate.matrix.scaled(
-                candidate.normalization_scale,
-                "physical frozen-chart Duchon trend ridge",
-            )?;
-            match rebuild_metric_consistent_ridge(&primary_physical, &ridge_physical)? {
-                Some(rebuilt) => {
-                    let normalized = normalize_constructive_penalty_candidate(
-                        rebuilt,
-                        PenaltySource::DoublePenaltyNullspace,
-                    )?;
-                    candidate.matrix = normalized.matrix;
-                    candidate.normalization_scale = normalized.normalization_scale;
-                }
-                None => {
-                    candidate.matrix = ConstructiveQuadratic::zero(width);
-                    candidate.normalization_scale = 1.0;
-                }
-            }
-        }
+        rebuild_null_ridges(&mut out)?;
     }
     Ok(out)
 }
@@ -1881,25 +1839,20 @@ pub(crate) const DUCHON_COLLOCATION_OVERSAMPLE: usize = 3;
 ///   * `tension = Σ‖∇f‖²`  — gradient-design Gram (first-order roughness).
 ///
 /// Curvature is intentionally NOT here: it is the EXACT RKHS reproducing-norm
-/// `Primary` Gram (`duchon_native_penalty_candidates`). These two orders have no
-/// convergent continuous integral for the growing polyharmonic kernel, so the
-/// data-support quadrature *is* their definition — and it is `O(k)`-in-`n` (the
-/// sample size does not grow with the data). Each is a plain penalty (`op = None`)
-/// with its own REML λ; REML drives an unhelpful one to zero. Stiffness (`D2`) is
-/// absent on purpose — `Primary` is the exact, superior curvature.
-/// Emit the lower-order Hilbert-scale penalties — mass `Σ(f−f̄)²` (q=0),
-/// tension `Σ‖∇f‖²` (q=1), stiffness `Σ‖∇²f‖²` (q=2) — for a Duchon smooth.
+/// `Primary` Gram (`duchon_native_penalty_candidates`). Without a length scale
+/// these orders have no convergent integral over `R^d`, so the quadrature on the
+/// data support *is* their definition. Its size does not grow with `n`. Each
+/// penalty has its own REML λ, which drives an unhelpful one to zero. Stiffness
+/// `Σ‖∇²f‖²` is off by default for the same reason as above.
 ///
-/// Each active order routes through the shared closed-form factory, which uses
-/// the EXACT continuous reproducing-norm Gram wherever the polyharmonic
-/// integral converges (UV/IR + CPD adequacy — `n`-free, the high-`d` accuracy
-/// and scale win) and falls back to the `D_qᵀ D_q` quadrature otherwise. That
-/// quadrature is collocated on a density-blind, space-filling `O(k)`
+/// Tension and stiffness are the exact integrals over `R^d` where
+/// `DuchonPairKernel` admits the order, and the `D_qᵀ D_q` quadrature otherwise.
+/// That quadrature is collocated on a density-blind, space-filling `O(k)`
 /// farthest-point sample of the DATA SUPPORT (`select_thin_plate_knots(data,
 /// 3k)`) — never the `k` sparse centers (which under-resolve a `k`-bump basis
 /// and made these penalties explode), and never all `n` (which would scale with
-/// the data). The collocation `D_q` is built with `max_op = max active order`,
-/// so a disabled higher order never allocates its `O(d²)`-row Hessian.
+/// the data). `D_q` is built up to the highest order that uses it, so an exact or
+/// disabled one never allocates its `O(d)`-row gradient or `O(d²)`-row Hessian.
 ///
 /// The operators use the ISOTROPIC metric (`aniso = None`): the anisotropy
 /// lives entirely in the curvature (`Primary`) RKHS Gram, which carries its own
@@ -1944,15 +1897,37 @@ pub(crate) fn duchon_operator_penalty_candidates(
     if !want_mass && !want_tension && !want_stiffness {
         return Ok(Vec::new());
     }
-    // Effective spec carrying only the collocation-valid active orders.
-    let mut effective_spec = operator_penalties.clone();
-    if !want_tension {
-        effective_spec.tension = OperatorPenaltySpec::Disabled;
-    }
-    if !want_stiffness {
-        effective_spec.stiffness = OperatorPenaltySpec::Disabled;
-    }
-    let max_op = duchon_max_active_operator_derivative_order(&effective_spec);
+    // When per-axis relevance is requested (`scale_dims`) and tension is a
+    // collocation-valid active order, the single isotropic gradient penalty
+    // `Σ‖∇f‖²` is REPLACED by `dim` per-axis penalties `Σ(∂f/∂x_a)²`, each its
+    // own REML λ_a (ARD: REML shrinks an axis's contribution toward flat only
+    // when it does not earn its keep).
+    let split_tension = per_axis_relevance && want_tension;
+    // Tension and stiffness are the exact integrals over `R^d` where the kernel
+    // has a length scale and `DuchonPairKernel` admits the order. The gradient or
+    // Hessian at the collocation points, `D_qᵀD_q`, covers the rest, and every
+    // smooth without a length scale: its kernel `r^β`, `β = 4(p + s) − 2q − d`,
+    // is positive on `Z` only if `β < 2p`, while the margin above gives `β > d`
+    // and convergence at long distances `d > 4p − 2q`, so `p < q`, which `2p > q`
+    // excludes for `q ≤ 2`.
+    let hybrid = match length_scale {
+        Some(length_scale) => Some((
+            duchon_hybrid_s_order(power)?,
+            duchon_inverse_length_scale(length_scale, "Duchon operator penalties")?,
+        )),
+        None => None,
+    };
+    let exact = |q: usize, wanted: bool| {
+        let (s_order, kappa) = hybrid.filter(|_| wanted)?;
+        DuchonPairKernel::new(q, dim, p_order, s_order, kappa)
+    };
+    let tension = exact(1, want_tension && !split_tension);
+    let stiffness = exact(2, want_stiffness);
+    let max_op = if want_stiffness && stiffness.is_none() {
+        2
+    } else {
+        usize::from(want_tension && tension.is_none())
+    };
     let ops = build_duchon_collocation_operator_matriceswithworkspace(
         centers,
         collocation_points,
@@ -1966,62 +1941,44 @@ pub(crate) fn duchon_operator_penalty_candidates(
         radial_reparam.map(|v| v.view()),
         workspace,
     )?;
-    let kernel_nullspace = ops.kernel_nullspace_transform.as_ref();
-    let poly_cols = ops.polynomial_block_cols;
-    // When per-axis relevance is requested (`scale_dims`) and tension is a
-    // collocation-valid active order, the single isotropic gradient penalty
-    // `Σ‖∇f‖²` is REPLACED by `dim` per-axis penalties `Σ(∂f/∂x_a)²`, each its
-    // own REML λ_a (ARD: REML shrinks an axis's contribution toward flat only
-    // when it does not earn its keep). The isotropic-order penalties
-    // (mass, stiffness) still route through the shared factory; tension is
-    // removed from its spec here and re-emitted per-axis below. The D1 block
-    // acts on the whole function basis, including polynomial slopes.
-    let split_tension = per_axis_relevance && want_tension;
-    let factory_spec = if split_tension {
-        let mut spec = effective_spec.clone();
-        spec.tension = OperatorPenaltySpec::Disabled;
-        spec
-    } else {
-        effective_spec
+    // `D_q` already carries `Z`, the polynomial columns, the identifiability
+    // transform and the chart amplitude; the exact penalty is given the same.
+    let kernel_nullspace = ops.kernel_nullspace_transform.as_ref().ok_or_else(|| {
+        BasisError::InvalidInput("Duchon collocation operators carry no constraint basis".into())
+    })?;
+    let amplification = ops.kernel_amplification * ops.kernel_amplification;
+    let roughness = |kernel: Option<DuchonPairKernel>, design: &Array2<f64>| match kernel {
+        Some(kernel) => {
+            let [gram] = kernel.penalties(
+                centers,
+                kernel_nullspace,
+                ops.polynomial_block_cols,
+                identifiability_transform,
+            );
+            amplification * gram
+        }
+        None => symmetrize(&fast_ata(design)),
     };
-    // The collocation `D_q` already carry the kernel CPD nullspace `Z`, the
-    // polynomial padding, and the identifiability transform (final β-basis), so
-    // the factory's quadrature fallback `fast_ata(d_q)` is β-basis. Its
-    // closed-form branch rebuilds the same β-basis from `centers` via the SAME
-    // `kernel_nullspace` + `poly_cols` + `outer_identifiability`, so both
-    // branches agree. q=0 mass is always the centered quadrature Gram.
-    let mut candidates = if let Some(length_scale) = length_scale {
-        operator_penalty_candidates_closed_form(
-            centers,
-            &ops.d0,
-            &ops.d1,
-            &ops.d2,
-            ops.kernel_amplification,
-            &factory_spec,
-            p_order,
-            duchon_hybrid_s_order(power)?,
-            length_scale,
-            None,
-            kernel_nullspace,
-            poly_cols,
-            identifiability_transform,
-        )?
-    } else {
-        operator_penalty_candidates_closed_form_pure(
-            centers,
-            &ops.d0,
-            &ops.d1,
-            &ops.d2,
-            ops.kernel_amplification,
-            &factory_spec,
-            p_order,
-            power,
-            None,
-            kernel_nullspace,
-            poly_cols,
-            identifiability_transform,
-        )?
-    };
+    let mut candidates = Vec::new();
+    if want_mass {
+        // Centered over the collocation points, so constants are not penalized.
+        candidates.push(normalize_penalty_candidate(
+            symmetrize(&centered_design_gram(&ops.d0)),
+            PenaltySource::OperatorMass,
+        )?);
+    }
+    if want_tension && !split_tension {
+        candidates.push(normalize_penalty_candidate(
+            roughness(tension, &ops.d1),
+            PenaltySource::OperatorTension,
+        )?);
+    }
+    if want_stiffness {
+        candidates.push(normalize_penalty_candidate(
+            roughness(stiffness, &ops.d2),
+            PenaltySource::OperatorStiffness,
+        )?);
+    }
     if split_tension {
         for axis in 0..dim {
             candidates.push(duchon_axis_relevance_candidate(&ops.d1, dim, axis)?);

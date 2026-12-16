@@ -269,9 +269,7 @@ mod knot_scale_invariance_tests {
 
     fn row_at(x: f64, knots: ArrayView1<f64>, degree: usize) -> Vec<f64> {
         let rows = BsplineRows::new(knots, degree, 0).expect("valid clamped knots");
-        let mut row = vec![0.0; rows.ncols()];
-        rows.full_row(x, &mut row).expect("one entry per column");
-        row
+        rows.dense(ndarray::aview1(&[x])).into_iter().collect()
     }
 
     /// Regression for #2292: the Cox–de Boor recurrence is scale-free (its terms

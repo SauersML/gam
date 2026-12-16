@@ -1701,7 +1701,19 @@ pub enum PenaltySource {
         penalized_margins: Vec<usize>,
     },
     TensorGlobalRidge,
+    /// The jet energy of a measure-jet smooth at one scale of its band.
+    MeasureJetScale {
+        level: usize,
+    },
     Other(String),
+}
+
+impl PenaltySource {
+    /// Whether this is the curvature of a smooth, whose null space the ridge of the double
+    /// penalty shrinks. A smooth can have several: one for every scale or level.
+    pub(crate) fn is_curvature(&self) -> bool {
+        matches!(self, Self::Primary | Self::MeasureJetScale { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2144,10 +2156,6 @@ impl ConstructiveQuadratic {
 
     /// Sum PSD quadratics by vertically concatenating their energy factors.
     pub fn sum(terms: &[Self], context: &str) -> Result<Self, BasisError> {
-        // A sum of one keeps its declared null frame.
-        if let [only] = terms {
-            return Ok(only.clone());
-        }
         let coefficient_dim = terms.first().map(|term| term.factor.ncols()).unwrap_or(0);
         if terms
             .iter()
@@ -2165,7 +2173,13 @@ impl ConstructiveQuadratic {
             factor.slice_mut(s![start..end, ..]).assign(&term.factor);
             start = end;
         }
-        Self::from_energy_factor(factor, context)
+        let mut out = Self::from_energy_factor(factor, context)?;
+        // What every term leaves free, the sum leaves free, and nothing else.
+        let frame = terms.first().and_then(|term| term.structural_null_frame.as_ref());
+        if terms.iter().all(|term| term.structural_null_frame.as_ref() == frame) {
+            out.structural_null_frame = frame.cloned();
+        }
+        Ok(out)
     }
 
     /// The exact zero quadratic on a coefficient chart of `dimension`.

@@ -1260,7 +1260,7 @@ mod survival_only_setting_routing_tests {
             (
                 "time_basis is read only",
                 FitConfig {
-                    time_basis: "bspline".to_string(),
+                    time_basis: "linear".to_string(),
                     ..FitConfig::default()
                 },
             ),

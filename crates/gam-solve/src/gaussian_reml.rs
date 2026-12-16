@@ -5755,21 +5755,11 @@ mod tests {
                 slope * x[[row, 0]] + noise
             });
             let ridge = Array2::<f64>::eye(1);
-            let apart =
-                gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None);
-            let shared = gaussian_reml_multi_shared_dispersion_closed_form(
-                x.view(),
-                y.view(),
-                ridge.view(),
-                None,
-                None,
-            );
-            for (name, fit) in [("one variance each", apart), ("one variance", shared)] {
-                let fit = fit.expect("a fit");
-                println!("{name}, slope {slope:e}: variance {}", fit.sigma2);
-                if fit.sigma2.iter().any(|&variance: &f64| (variance - 0.0098).abs() > 0.002) {
-                    wrong.push((name, slope, fit.sigma2));
-                }
+            let fit = gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None)
+                .expect("a fit");
+            println!("slope {slope:e}: variance {}", fit.sigma2);
+            if fit.sigma2.iter().any(|&variance: &f64| (variance - 0.0098).abs() > 0.002) {
+                wrong.push((slope, fit.sigma2));
             }
         }
         assert!(wrong.is_empty(), "the noise has a variance of 0.0098: {wrong:?}");

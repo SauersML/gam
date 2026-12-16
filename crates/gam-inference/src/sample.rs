@@ -1442,7 +1442,7 @@ mod tests {
     #[test]
     fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
         use gam_models::fit_orchestration::{
-            FitConfig, FitRequest, FitResult, LinkWiggleConfig, fit_model, materialize,
+            FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
         };
         use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
 
@@ -1465,7 +1465,7 @@ mod tests {
         let FitRequest::GaussianLocationScale(location_scale) = &mut request else {
             panic!("a noise formula makes a Gaussian location-scale request");
         };
-        location_scale.wiggle = Some(LinkWiggleConfig {
+        location_scale.wiggle = Some(LinkWiggleFormulaSpec {
             degree: 3,
             num_internal_knots: 4,
             penalty_orders: vec![2],
