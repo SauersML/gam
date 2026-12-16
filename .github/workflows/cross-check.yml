@@ -1,7 +1,7 @@
 name: Compile gate (native Linux + non-Linux cross)
 
 # The push gate on main: does this commit compile, with the repository's own
-# bans enforced (the root build.rs, which `cargo check -p <member>` never runs)?
+# lints enforced?
 #
 # Native Linux checks every target of every crate, gam-pyffi included. The
 # windows-gnu check compiles the other side of every `cfg(target_os = "linux")`,
