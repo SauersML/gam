@@ -9,10 +9,8 @@
 //! without a web of explicit per-symbol imports, while each file now holds a
 //! single concern:
 //!
-//! - `errors`    — `GamlssError`, module-wide numeric constants, the low-level
-//!                   row-map / design-resolution helpers, and the `ParameterLink`
-//!                   link-identifier enum (the shared foundation every family
-//!                   builds on).
+//! - `errors`    — `GamlssError`, module-wide numeric constants and the low-level
+//!                   row-map / design-resolution helpers every family builds on.
 //! - `builders`  — block/penalty construction, term specs, fit-result types,
 //!                   the `LocationScaleFamilyBuilder` strategy + its four builders,
 //!                   and the public `fit_*` entry points (construction &

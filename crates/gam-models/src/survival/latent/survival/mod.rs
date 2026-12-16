@@ -25,7 +25,6 @@ use crate::custom_family::{
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
-use crate::gamlss::{FamilyMetadata, ParameterLink};
 use crate::model_types::UnifiedFitResult;
 use crate::probability::{
     exact_binary64_sum_sign, log1mexp_positive, signed_log_sum_exp,
@@ -424,22 +423,6 @@ impl LatentSurvivalFamily {
     pub(crate) const BLOCK_TIME: usize = 0;
     pub(crate) const BLOCK_MEAN: usize = 1;
     pub const BLOCK_LOG_SIGMA: usize = 2;
-
-    pub fn parameter_names() -> &'static [&'static str] {
-        &["time_transform", "mean"]
-    }
-
-    pub(crate) fn parameter_links() -> &'static [ParameterLink] {
-        &[ParameterLink::Identity, ParameterLink::Identity]
-    }
-
-    pub fn metadata() -> FamilyMetadata {
-        FamilyMetadata {
-            name: "latent_survival",
-            parameternames: Self::parameter_names(),
-            parameter_links: Self::parameter_links(),
-        }
-    }
 
     fn split_time_eta<'a>(
         &self,
