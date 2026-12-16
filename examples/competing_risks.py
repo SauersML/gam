@@ -19,7 +19,7 @@ data = pd.DataFrame({
     "age": age,
 })
 
-model = gamfit.fit(data, "Surv(entry, exit, cause) ~ s(age)")
+model = gamfit.fit(data, "Surv(entry, exit, cause) ~ age")
 
 new = pd.DataFrame({"entry": [0.0, 0.0], "exit": [10.0, 10.0], "age": [50.0, 70.0]})
 prediction = model.predict(new)

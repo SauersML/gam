@@ -81,7 +81,7 @@ cohort = pd.DataFrame({
     "cause": np.where(first > censored, 0.0, np.where(relapse < death, 1.0, 2.0)),
 })
 
-model = gamfit.fit(cohort, "Surv(time, cause) ~ s(age)")
+model = gamfit.fit(cohort, "Surv(time, cause) ~ age")
 people = cohort.head(3)
 prediction = model.predict(people)
 print(prediction.times)

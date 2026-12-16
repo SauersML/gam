@@ -33,7 +33,7 @@ import pandas as pd
 import gamfit
 
 rng = np.random.default_rng(0)
-n = 500
+n = 300
 x = rng.uniform(0, 1, n)
 curve = np.sin(2 * np.pi * x)
 new = pd.DataFrame({"x": [0.25, 0.75]})
