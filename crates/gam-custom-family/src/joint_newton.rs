@@ -3081,12 +3081,8 @@ pub(crate) enum JointFeasibilityLimit {
     Unlimited,
     /// `α ∈ (0, 1)`: the whole joint step was scaled by `α`.
     Scaled { alpha: f64, block: Option<usize> },
-    /// `α = 0`: a constraint row is ACTIVE at the current iterate and the
-    /// direction points strictly out of it. `trial_delta` is left UNCHANGED —
-    /// scaling it by zero would discard the step's components in every
-    /// direction the face does not block, which is exactly the magnitude the
-    /// cone projection exists to preserve. The caller must restore feasibility
-    /// by projecting onto the face.
+    /// `α = 0`: a constraint row is tight at the current iterate and the
+    /// direction points out of it. `trial_delta` is left unchanged.
     BlockedByActiveFace { block: Option<usize> },
 }
 
@@ -3125,8 +3121,7 @@ pub(crate) fn apply_joint_feasibility_limit<F: CustomFamily + ?Sized>(
     }
     if joint_alpha <= 0.0 {
         log::trace!(
-            "[PIRLS/joint-Newton] feasibility blocked by an active face (block {:?}); \
-             leaving the step for the cone projection",
+            "[PIRLS/joint-Newton] feasibility blocked by an active face (block {:?})",
             limiting_block,
         );
         return Ok(JointFeasibilityLimit::BlockedByActiveFace {
@@ -3145,35 +3140,12 @@ pub(crate) fn apply_joint_feasibility_limit<F: CustomFamily + ?Sized>(
     })
 }
 
-/// Compute the joint fraction-to-boundary feasibility scalar `α ∈ [0, 1]` that
-/// [`apply_joint_feasibility_limit`] would apply to `trial_delta`, WITHOUT
-/// mutating the step. Returns `(α, limiting_block)`. `α = 1.0` means the step is
-/// fully feasible (no binding constraint); `α < 1.0` is the min over blocks of
-/// each block's `max_feasible_step_size`.
+/// The largest fraction `α ∈ [0, 1]` of `trial_delta` every family barrier
+/// admits, and the block that sets it (`None` for a joint barrier).
 ///
-/// `α = 0.0` is an ANSWER, not an error: a constraint row is active at the
-/// current iterate and the proposed direction points strictly out of it. Until
-/// gam#2719 this arm returned `Err`, and the caller answered by shrinking the
-/// trust radius — which cannot change a ratio whose numerator is exactly zero,
-/// so the attempt ladder re-derived the same zero to its floor. Worse, the two
-/// `alpha_would_crush` gates that route this exact pathology to the
-/// magnitude-preserving cone projection read `Err(_) => false`, so the most
-/// pathological case was the one DENIED the rescue built for it. The answer is
-/// now reported and those gates fire.
-///
-/// `Err` is reserved for a malformed answer — non-finite, or outside `[0, 1]` —
-/// which is a family-implementation fault rather than a statement about the
-/// geometry. The genuine "current iterate is infeasible" condition is reported
-/// by the family's own hook (as `ContractFeasibleStepError::InfeasibleIterate`)
-/// and arrives here already rendered.
-///
-/// Split out (gam#979) so the constrained joint-Newton path can DETECT the
-/// pathological α-collapse — a binding monotonicity row at slack≈0 driving
-/// `α → 0`, which globally crushes the whole joint step and freezes β — and
-/// reroute feasibility through the magnitude-preserving cone projection in that
-/// case ONLY, while keeping the exact existing α-scaling behaviour whenever `α`
-/// is healthy. Every currently-converging arm sees byte-identical numerics off
-/// the pathology.
+/// `α = 0` is an answer, not an error: a row is tight at the iterate and the
+/// direction points out of it (gam#2719). `Err` is a malformed fraction, or the
+/// family's own report that the iterate is infeasible.
 pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
@@ -3219,17 +3191,6 @@ pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
     }
     Ok((joint_alpha, limiting_block))
 }
-
-/// Below this joint fraction-to-boundary `α`, scaling the WHOLE joint step by
-/// `α` crushes it so severely that β is effectively frozen for the cycle (the
-/// gam#979 survival hang: `α ≈ 1e-4` on a binding monotone time-derivative row
-/// reduced the step to noise while a huge time-block gradient persisted). At or
-/// above it the step retains enough magnitude that the existing α-scaling is a
-/// healthy globalization, so the constrained path keeps the legacy behaviour
-/// unchanged. The threshold is deliberately small (`1e-2`): a step scaled by
-/// `≥ 1%` still makes real progress, whereas the pathology drives `α` five-plus
-/// orders below it.
-pub(crate) const JOINT_FEASIBILITY_ALPHA_CRUSH_THRESHOLD: f64 = 1.0e-2;
 
 pub(crate) fn joint_inner_kkt_converged(residual: f64, residual_tol: f64) -> bool {
     residual.is_finite() && residual_tol.is_finite() && residual <= residual_tol
@@ -3433,27 +3394,6 @@ pub(crate) fn joint_hessian_numerical_eigenvalue_floor(
 /// exactness buys nothing there; in the endgame it converts the
 /// divided-difference model's linear sawtooth into quadratic convergence.
 pub(crate) const JEFFREYS_COMPLETION_RESIDUAL_BAND: f64 = 300.0;
-
-/// Self-vanishing Levenberg–Marquardt damping factor for the range-restricted
-/// spectral Newton step (`solve_joint_newton_step_on_spectral_range`). The
-/// caller forms the residual-scaled magnitude
-/// `μ = JOINT_SPECTRAL_LEVENBERG_FACTOR · ‖∇L − Sβ‖∞`, which the solve converts
-/// to a DIMENSIONLESS, scale-invariant Marquardt damping `ν = μ / λ_max` applied
-/// MULTIPLICATIVELY to each range curvature (`curvature·(1 + ν)`), not added
-/// (`curvature + μ`). The multiplicative form is essential on a coupled
-/// location-scale joint Hessian whose spectrum spans the penalty scale
-/// (`λ ~ e²⁴` at the oversmoothed seed) and the likelihood scale (the
-/// mean/wiggle XᵀWX curvature): an ADDITIVE μ — set by the penalty-inflated
-/// residual — swamps the small likelihood curvature and freezes that block
-/// (#826), whereas the multiplicative `1/(1+ν)` throttle is identical across all
-/// scales so no block stalls. Both forms cap the unbounded `component/λ` step
-/// along near-singular (ill-conditioned but above-`KKT_REFUSAL_RANK_TOL`)
-/// eigen-directions — the modes that make the undamped step oscillate — and both
-/// vanish as the iterate converges (`ν → 0`), recovering the exact Moore–Penrose
-/// Newton step so the KKT fixed point and the well-identified fast path are
-/// unchanged. `1e-3` keeps the damping two to three orders below the dominant
-/// curvature on a well-conditioned problem.
-pub(crate) const JOINT_SPECTRAL_LEVENBERG_FACTOR: f64 = 1.0e-3;
 
 /// Condition number above which a FULL-RANK (`nullity == 0`) penalized Hessian is
 /// treated as ill-conditioned enough that a family opting into

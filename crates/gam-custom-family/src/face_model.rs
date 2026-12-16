@@ -8,80 +8,119 @@
 //! convergence certificate is the one on their tangent. In the coordinates
 //! `D^{1/2}δ`, with `Q` an orthonormal basis of the pinned rows and
 //! `P = I − QQᵀ`, that is `P H̃ P + QQᵀ`: exact on the tangent, and unit
-//! curvature (the scale of `H̃`, whose diagonal `D` normalizes) on directions
-//! that carry no right-hand side. An ambient Hessian that is indefinite only
-//! across the face therefore still gives the undamped Newton step along it.
+//! curvature (the scale of `H̃`, whose diagonal `D` normalizes) across it. An
+//! ambient Hessian that is indefinite only across the face therefore still gives
+//! the undamped Newton step along it.
+//!
+//! The multipliers are those of the projection in the same metric `D`. What is
+//! left of the right-hand side is then the steepest-descent direction of the
+//! tight cone, which no tight row blocks, so a rejected step always becomes
+//! acceptable as the radius falls.
 
 use super::*;
 use crate::joint_newton::whitened_spectrum::WhitenedHessianSpectrum;
+use gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
 
 pub(crate) struct FaceModel {
     hessian: Array2<f64>,
     rhs: Array1<f64>,
     metric: Array1<f64>,
+    pinned: Vec<usize>,
     pub(crate) spectrum: WhitenedHessianSpectrum,
 }
 
-pub(crate) struct FaceStep {
-    pub(crate) delta: Array1<f64>,
-    /// Rows the step ends on, when it met a wall that was not already pinned.
-    pub(crate) entered_rows: Vec<usize>,
-}
-
 impl FaceModel {
-    /// `pinned` holds the pinned rows of `A`, one per row; `None` is the
-    /// unconstrained model.
     pub(crate) fn new(
-        hessian: &Array2<f64>,
-        rhs: &Array1<f64>,
+        hessian: Array2<f64>,
+        rhs: Array1<f64>,
         metric_diag: &Array1<f64>,
-        pinned: Option<&Array2<f64>>,
+        beta: &Array1<f64>,
+        constraints: &ConstraintSet,
     ) -> Result<Self, CustomFamilyError> {
+        let p = beta.len();
+        if hessian.dim() != (p, p)
+            || rhs.len() != p
+            || metric_diag.len() != p
+            || constraints.ncols() != p
+        {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "face model: {p} coefficients, Hessian {:?}, right-hand side {}, metric {}, \
+                     constraint columns {}",
+                    hessian.dim(),
+                    rhs.len(),
+                    metric_diag.len(),
+                    constraints.ncols(),
+                ),
+            });
+        }
         let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
         let metric = metric_diag.mapv(|w| positive_joint_diagonal_entry(w, floor));
-        let (hessian, rhs) = match pinned.filter(|rows| rows.nrows() > 0) {
-            None => (hessian.clone(), rhs.clone()),
-            Some(rows) => project_onto_tangent(hessian, rhs, &metric, rows)?,
-        };
-        let spectrum =
-            WhitenedHessianSpectrum::decompose(&hessian, &rhs, &metric, KKT_REFUSAL_RANK_TOL)?;
+        let root = metric.mapv(f64::sqrt);
+        let (pinned, normals) = pinned_rows(constraints, beta, &rhs, &root)?;
+        let mut hessian = hessian;
+        let mut tangent_rhs = rhs.clone();
+        if !pinned.is_empty() {
+            project_onto_tangent(&mut hessian, &mut tangent_rhs, &root, &normals)?;
+        }
+        let spectrum = WhitenedHessianSpectrum::decompose(
+            &hessian,
+            &tangent_rhs,
+            &metric,
+            KKT_REFUSAL_RANK_TOL,
+        )?;
         Ok(Self {
             hessian,
             rhs,
             metric,
+            pinned,
             spectrum,
         })
     }
 
-    /// Minimize the model within `radius` and the constraints at `beta`, which
-    /// must satisfy them.
+    /// Minimize the model within `radius` and the constraints at `beta`, the
+    /// feasible point the model was built at.
     pub(crate) fn step(
         &self,
         beta: &Array1<f64>,
-        constraints: Option<&ConstraintSet>,
+        constraints: &ConstraintSet,
         radius: f64,
-    ) -> Result<FaceStep, CustomFamilyError> {
+    ) -> Result<Array1<f64>, CustomFamilyError> {
         let free = self.spectrum.trust_region_step(radius);
-        let Some(constraints) = constraints else {
-            return Ok(FaceStep {
-                delta: free.delta,
-                entered_rows: Vec::new(),
-            });
-        };
-        let (violation, _) = constraints
-            .max_scaled_violation((beta + &free.delta).view())
-            .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
-        if violation <= gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-            return Ok(FaceStep {
-                delta: free.delta,
-                entered_rows: Vec::new(),
-            });
+        if feasible_fraction(constraints, beta, &free.delta)? == 1.0 {
+            return Ok(free.delta);
         }
-        // The step crosses a wall. `H + λD` is strictly convex once λ clears the
-        // most negative curvature by the spectrum's own resolution, and the
-        // length of its constrained minimizer falls as λ grows, because δ = 0
-        // is feasible.
-        let resolution = self.spectrum.negative_curvature_fill_bar();
+        let shift = free.trust_region_shift.unwrap_or(0.0);
+        let mut best = self.step_against_walls(beta, constraints, radius, shift)?;
+        // The convexified step is blind to a negative direction the right-hand
+        // side does not excite, so a saddle is left along that direction itself,
+        // on whichever side the walls leave open.
+        if radius.is_finite() && self.spectrum.has_resolvable_negative_curvature() {
+            let mut best_reduction = self.reduction(&best);
+            for length in [radius, -radius] {
+                let mut ray = self.most_negative_direction() * length;
+                ray *= feasible_fraction(constraints, beta, &ray)?;
+                let reduction = self.reduction(&ray);
+                if reduction > best_reduction {
+                    best = ray;
+                    best_reduction = reduction;
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// `H + λD` is strictly convex once λ clears the most negative curvature by
+    /// the spectrum's own resolution. The length of its constrained minimizer
+    /// falls as λ grows, because δ = 0 is feasible. The right-hand side is the
+    /// full one: a wall is left only when that pays for its multiplier.
+    fn step_against_walls(
+        &self,
+        beta: &Array1<f64>,
+        constraints: &ConstraintSet,
+        radius: f64,
+        free_shift: f64,
+    ) -> Result<Array1<f64>, CustomFamilyError> {
         let lowest = self
             .spectrum
             .gamma
@@ -89,29 +128,28 @@ impl FaceModel {
             .copied()
             .fold(f64::INFINITY, f64::min);
         let scale = self.spectrum.median_identified_curvature();
-        let mut shift = free
-            .trust_region_shift
-            .unwrap_or(0.0)
-            .max(resolution - lowest);
-        let in_step = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
+        let mut shift = free_shift.max(self.spectrum.negative_curvature_fill_bar() - lowest);
+        let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
-        let admitted = radius
-            * (1.0 + gam_linalg::roundoff::accumulation_growth(beta.len() + 2));
+        let admitted =
+            radius * (1.0 + gam_linalg::roundoff::accumulation_growth(beta.len() + 2));
+        let mut active = self.pinned.clone();
         loop {
             let mut convex = self.hessian.clone();
             for (j, weight) in self.metric.iter().enumerate() {
                 convex[[j, j]] += shift * weight;
             }
-            let (delta, entered_rows) = gam_solve::active_set::solve_quadratic_with_constraint_set(
-                &convex, &self.rhs, &origin, &in_step, None,
+            let (delta, rows) = gam_solve::active_set::solve_quadratic_with_constraint_set(
+                &convex,
+                &self.rhs,
+                &origin,
+                &walls,
+                Some(active.as_slice()),
             )
             .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
             let length = joint_trust_region_metric_step_norm(&delta, &self.metric);
             if length <= admitted {
-                return Ok(FaceStep {
-                    delta,
-                    entered_rows,
-                });
+                return Ok(delta);
             }
             let next = (shift + scale) * (length / radius).max(2.0) - scale;
             if !(next.is_finite() && next > shift) {
@@ -121,71 +159,134 @@ impl FaceModel {
                 )));
             }
             shift = next;
+            active = rows;
         }
+    }
+
+    fn reduction(&self, delta: &Array1<f64>) -> f64 {
+        self.rhs.dot(delta) - 0.5 * delta.dot(&self.hessian.dot(delta))
+    }
+
+    /// Unit length in the trust metric.
+    fn most_negative_direction(&self) -> Array1<f64> {
+        let gamma = &self.spectrum.gamma;
+        let lowest = (0..gamma.len()).fold(0, |low, k| if gamma[k] < gamma[low] { k } else { low });
+        &self.spectrum.evecs.column(lowest) * &self.spectrum.d_inv_sqrt
     }
 }
 
-/// `D^{1/2}(P H̃ P + QQᵀ)D^{1/2}` and `D^{1/2} P D^{-1/2} rhs`.
-fn project_onto_tangent(
-    hessian: &Array2<f64>,
-    rhs: &Array1<f64>,
-    metric: &Array1<f64>,
-    rows: &Array2<f64>,
-) -> Result<(Array2<f64>, Array1<f64>), CustomFamilyError> {
-    let p = metric.len();
-    if rows.ncols() != p || hessian.dim() != (p, p) || rhs.len() != p {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "pinned face model: {} metric entries, Hessian {:?}, right-hand side {}, rows {:?}",
-                p,
-                hessian.dim(),
-                rhs.len(),
-                rows.dim(),
-            ),
-        });
-    }
-    let root = metric.mapv(f64::sqrt);
-    let mut normals = rows / &root;
-    for mut row in normals.rows_mut() {
-        let norm = row.dot(&row).sqrt();
-        if !(norm.is_finite() && norm > 0.0) {
-            return Err(CustomFamilyError::trial_point(
-                "pinned face model: a pinned row is zero or not finite".to_string(),
-            ));
+/// The largest fraction of `delta` that keeps `beta + fraction·delta` feasible.
+/// A row the whole step leaves within the feasibility tolerance does not limit
+/// it, so drift at rounding level off a tight row never shortens a step.
+fn feasible_fraction(
+    constraints: &ConstraintSet,
+    beta: &Array1<f64>,
+    delta: &Array1<f64>,
+) -> Result<f64, CustomFamilyError> {
+    let values = constraints.values(beta.view())?;
+    let rates = constraints.values(delta.view())?;
+    let norms = constraints.all_row_norms();
+    let bounds = constraints.all_bounds();
+    let mut fraction = 1.0_f64;
+    for row in 0..values.len() {
+        if bounds[row] == f64::NEG_INFINITY {
+            continue;
         }
+        let slack = values[row] - bounds[row];
+        let end = slack + rates[row];
+        if !(end.is_finite() && norms[row].is_finite()) {
+            return Err(CustomFamilyError::trial_point(format!(
+                "constraint row {row} is not finite at the proposed step \
+                 (slack {slack:.3e}, drift {:.3e}, row norm {:.3e})",
+                rates[row], norms[row],
+            )));
+        }
+        if rates[row] < 0.0 && end < -ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norms[row] {
+            fraction = fraction.min(slack.max(0.0) / -rates[row]);
+        }
+    }
+    Ok(fraction)
+}
+
+/// The rows tight at `beta` with a positive multiplier in the metric `root²`,
+/// and those rows in the coordinates `root·δ`.
+fn pinned_rows(
+    constraints: &ConstraintSet,
+    beta: &Array1<f64>,
+    rhs: &Array1<f64>,
+    root: &Array1<f64>,
+) -> Result<(Vec<usize>, Array2<f64>), CustomFamilyError> {
+    let values = constraints.values(beta.view())?;
+    let norms = constraints.all_row_norms();
+    let bounds = constraints.all_bounds();
+    let tight: Vec<usize> = (0..constraints.nrows())
+        .filter(|&row| {
+            norms[row] > 0.0
+                && bounds[row] != f64::NEG_INFINITY
+                && values[row] - bounds[row] < ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norms[row]
+        })
+        .collect();
+    if tight.is_empty() {
+        return Ok((tight, Array2::zeros((0, beta.len()))));
+    }
+    let normals = &constraints.gather_rows(&tight)?.a / root;
+    let gradient = -(rhs / root);
+    let face = crate::blockwise_solve::positive_multiplier_face(&normals, &gradient).ok_or_else(
+        || {
+            CustomFamilyError::trial_point(format!(
+                "the multipliers of the {} constraint rows tight at this iterate could not be \
+                 certified",
+                tight.len()
+            ))
+        },
+    )?;
+    let pinned = face.iter().map(|&k| tight[k]).collect();
+    Ok((pinned, normals.select(ndarray::Axis(0), &face)))
+}
+
+/// `H ← D^{1/2}(P H̃ P + QQᵀ)D^{1/2}` and `rhs ← D^{1/2} P D^{-1/2} rhs`, with `Q`
+/// spanning the rows of `normals`.
+fn project_onto_tangent(
+    hessian: &mut Array2<f64>,
+    rhs: &mut Array1<f64>,
+    root: &Array1<f64>,
+    normals: &Array2<f64>,
+) -> Result<(), CustomFamilyError> {
+    let p = root.len();
+    let mut unit = normals.clone();
+    for mut row in unit.rows_mut() {
+        let norm = row.dot(&row).sqrt();
         row /= norm;
     }
     // Repeated and dependent rows only leave zero eigenvalues in the Gram matrix.
-    let (weights, vectors) = FaerEigh::eigh(&normals.dot(&normals.t()), Side::Lower)
+    let (weights, vectors) = FaerEigh::eigh(&unit.dot(&unit.t()), Side::Lower)
         .map_err(|error| CustomFamilyError::trial_point(format!("pinned face basis: {error:?}")))?;
     let largest = weights.iter().copied().fold(0.0_f64, f64::max);
-    let cutoff = gam_linalg::roundoff::accumulation_growth(p + normals.nrows()) * largest;
-    let mut basis_columns = Vec::new();
-    for (k, &weight) in weights.iter().enumerate() {
-        if weight > cutoff {
-            basis_columns.push(normals.t().dot(&vectors.column(k)) / weight.sqrt());
-        }
+    let cutoff = gam_linalg::roundoff::accumulation_growth(p + unit.nrows()) * largest;
+    let kept: Vec<usize> = (0..weights.len()).filter(|&k| weights[k] > cutoff).collect();
+    let mut q = unit.t().dot(&vectors.select(ndarray::Axis(1), &kept));
+    for (mut column, &k) in q.columns_mut().into_iter().zip(&kept) {
+        column /= weights[k].sqrt();
     }
-    let q = Array2::from_shape_fn((p, basis_columns.len()), |(i, k)| basis_columns[k][i]);
 
-    let mut whitened = hessian.clone();
-    for ((i, j), value) in whitened.indexed_iter_mut() {
+    for ((i, j), value) in hessian.indexed_iter_mut() {
         *value /= root[i] * root[j];
     }
-    let hq = whitened.dot(&q);
-    let qhq = q.t().dot(&hq);
-    let cross = hq.dot(&q.t());
-    whitened -= &cross;
-    whitened -= &cross.t();
-    whitened += &q.dot(&(&qhq + &Array2::<f64>::eye(q.ncols()))).dot(&q.t());
-    for ((i, j), value) in whitened.indexed_iter_mut() {
+    let hq = hessian.dot(&q);
+    let across = q.t().dot(&hq) + Array2::<f64>::eye(q.ncols());
+    let coupling = hq.dot(&q.t());
+    *hessian -= &coupling;
+    *hessian -= &coupling.t();
+    *hessian += &q.dot(&across).dot(&q.t());
+    for ((i, j), value) in hessian.indexed_iter_mut() {
         *value *= root[i] * root[j];
     }
-    symmetrize_dense_in_place(&mut whitened);
+    symmetrize_dense_in_place(hessian);
 
-    let whitened_rhs = rhs / &root;
-    let tangent_rhs = &whitened_rhs - &q.dot(&q.t().dot(&whitened_rhs));
-    Ok((whitened, tangent_rhs * &root))
+    let whitened = &*rhs / root;
+    let tangent = &whitened - &q.dot(&q.t().dot(&whitened));
+    *rhs = &tangent * root;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,11 +296,36 @@ mod tests {
     use ndarray::array;
 
     fn walls(a: Array2<f64>, b: Array1<f64>) -> ConstraintSet {
-        ConstraintSet::Dense(LinearInequalityConstraints { a, b })
+        ConstraintSet::Dense(LinearInequalityConstraints::new(a, b).expect("constraint fixture"))
     }
 
-    fn reduction(hessian: &Array2<f64>, rhs: &Array1<f64>, delta: &Array1<f64>) -> f64 {
-        rhs.dot(delta) - 0.5 * delta.dot(&hessian.dot(delta))
+    /// The model at `beta` and its step within `radius`.
+    fn solve(
+        hessian: &Array2<f64>,
+        rhs: &Array1<f64>,
+        metric: &Array1<f64>,
+        beta: &Array1<f64>,
+        set: &ConstraintSet,
+        radius: f64,
+    ) -> (FaceModel, Array1<f64>) {
+        let model = FaceModel::new(hessian.clone(), rhs.clone(), metric, beta, set).expect("model");
+        let step = model.step(beta, set, radius).expect("step");
+        assert_eq!(
+            feasible_fraction(set, beta, &step).expect("feasibility"),
+            1.0,
+            "the step leaves the constraints: {step}"
+        );
+        (model, step)
+    }
+
+    fn assert_close(actual: &Array1<f64>, expected: &[f64], tolerance: f64) {
+        assert_eq!(actual.len(), expected.len());
+        for (left, right) in actual.iter().zip(expected) {
+            assert!(
+                (left - right).abs() <= tolerance,
+                "{actual} against {expected:?}"
+            );
+        }
     }
 
     /// The Hessian has a negative direction, but only across the wall the
@@ -208,42 +334,55 @@ mod tests {
     fn curvature_across_a_pinned_wall_does_not_damp_the_step_along_it() {
         let hessian = array![[-3.0, 0.7, 0.2], [0.7, 2.0, 0.5], [0.2, 0.5, 4.0]];
         let rhs = array![-5.0, 1.0, -2.0];
-        let wall = array![[1.0, 0.0, 0.0]];
-        let model = FaceModel::new(&hessian, &rhs, &array![3.0, 2.0, 4.0], Some(&wall)).unwrap();
+        let set = walls(array![[1.0, 0.0, 0.0]], array![0.0]);
+        let (model, step) =
+            solve(&hessian, &rhs, &array![3.0, 2.0, 4.0], &Array1::zeros(3), &set, 100.0);
+        assert_eq!(model.pinned, vec![0]);
         assert!(!model.spectrum.has_resolvable_negative_curvature());
-        let step = model
-            .step(&Array1::zeros(3), Some(&walls(wall, array![0.0])), 100.0)
-            .unwrap();
         let determinant = 2.0 * 4.0 - 0.5 * 0.5;
-        let expected = [
-            0.0,
-            (4.0 * 1.0 - 0.5 * -2.0) / determinant,
-            (2.0 * -2.0 - 0.5 * 1.0) / determinant,
-        ];
-        for (actual, expected) in step.delta.iter().zip(expected) {
-            assert!((actual - expected).abs() <= 1e-13, "{actual} against {expected}");
-        }
-        assert!(step.entered_rows.is_empty());
+        assert_close(
+            &step,
+            &[
+                0.0,
+                (4.0 * 1.0 - 0.5 * -2.0) / determinant,
+                (2.0 * -2.0 - 0.5 * 1.0) / determinant,
+            ],
+            1e-13,
+        );
     }
 
-    /// Two copies of one wall pin one direction, not two.
+    /// Two copies of one wall pin one direction, and the unpinned copy does not
+    /// block the step along the other.
     #[test]
-    fn a_repeated_pinned_row_pins_one_direction() {
+    fn a_repeated_wall_pins_one_direction() {
         let hessian = array![[2.0, 0.3], [0.3, 1.0]];
         let rhs = array![-1.0, 0.5];
         let metric = array![2.0, 1.0];
-        let once = FaceModel::new(&hessian, &rhs, &metric, Some(&array![[1.0, 1.0]])).unwrap();
-        let twice =
-            FaceModel::new(&hessian, &rhs, &metric, Some(&array![[1.0, 1.0], [2.0, 2.0]])).unwrap();
-        let radius = 10.0;
-        let (once, twice) = (
-            once.spectrum.trust_region_step(radius).delta,
-            twice.spectrum.trust_region_step(radius).delta,
-        );
+        let beta = Array1::zeros(2);
+        let once = walls(array![[1.0, 1.0]], array![0.0]);
+        let twice = walls(array![[1.0, 1.0], [2.0, 2.0]], array![0.0, 0.0]);
+        let (_, once) = solve(&hessian, &rhs, &metric, &beta, &once, 10.0);
+        let (_, twice) = solve(&hessian, &rhs, &metric, &beta, &twice, 10.0);
         assert!((once[0] + once[1]).abs() <= 1e-14, "the step leaves the wall: {once}");
-        for (left, right) in once.iter().zip(&twice) {
-            assert!((left - right).abs() <= 1e-13, "{once} against {twice}");
-        }
+        assert!(once[1] > 0.1, "the step along the wall is lost: {once}");
+        assert_close(&twice, &[once[0], once[1]], 1e-13);
+    }
+
+    /// The gradient pulls the iterate off both walls it touches, so neither is
+    /// pinned and the step is the free trust-region step of an indefinite model.
+    #[test]
+    fn walls_with_no_positive_multiplier_do_not_pin() {
+        let set = walls(array![[1.0, 0.0], [0.0, 1.0]], array![0.0, 0.0]);
+        let (model, step) = solve(
+            &array![[-1.0, 0.0], [0.0, -1.0]],
+            &array![1.0, 2.0],
+            &Array1::ones(2),
+            &Array1::zeros(2),
+            &set,
+            1.0,
+        );
+        assert!(model.pinned.is_empty());
+        assert_close(&step, &[1.0 / 5.0_f64.sqrt(), 2.0 / 5.0_f64.sqrt()], 1e-12);
     }
 
     /// A step that would cross a new wall ends on it, inside the radius, at the
@@ -252,16 +391,55 @@ mod tests {
     fn a_step_that_meets_a_new_wall_stops_on_it() {
         let hessian = array![[2.0, 1.0], [1.0, 3.0]];
         let rhs = array![4.0, 1.0];
+        let metric = array![2.0, 3.0];
+        let beta = Array1::zeros(2);
         let set = walls(array![[-1.0, 0.0]], array![-0.5]);
-        let model = FaceModel::new(&hessian, &rhs, &array![2.0, 3.0], None).unwrap();
-        let step = model.step(&Array1::zeros(2), Some(&set), 100.0).unwrap();
-        assert!((step.delta[0] - 0.5).abs() <= 1e-9, "{}", step.delta);
-        assert!((step.delta[1] - (1.0 - 0.5) / 3.0).abs() <= 1e-9, "{}", step.delta);
-        assert_eq!(step.entered_rows, vec![0]);
-        let short = model.step(&Array1::zeros(2), Some(&set), 0.1).unwrap();
-        let length = joint_trust_region_metric_step_norm(&short.delta, &array![2.0, 3.0]);
-        assert!(length <= 0.1 * (1.0 + 1e-12), "length {length}");
-        assert!(reduction(&hessian, &rhs, &short.delta) > 0.0);
+        let (_, step) = solve(&hessian, &rhs, &metric, &beta, &set, 100.0);
+        assert_close(&step, &[0.5, (1.0 - 0.5) / 3.0], 1e-9);
+        let (model, short) = solve(&hessian, &rhs, &metric, &beta, &set, 0.8);
+        let length = joint_trust_region_metric_step_norm(&short, &metric);
+        assert!(length <= 0.8 * (1.0 + 1e-12), "length {length}");
+        assert!(model.reduction(&short) > 0.0);
+    }
+
+    /// Three independent walls are met in one step while a fourth stays pinned.
+    #[test]
+    fn independent_new_walls_are_met_in_one_step() {
+        let set = walls(
+            array![
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 0.0, -1.0]
+            ],
+            array![0.0, -0.25, -0.5, -0.75],
+        );
+        let (model, step) = solve(
+            &Array2::eye(4),
+            &array![-1.0, 1.0, 1.0, 1.0],
+            &Array1::ones(4),
+            &Array1::zeros(4),
+            &set,
+            1.0e6,
+        );
+        assert_eq!(model.pinned, vec![0]);
+        assert_close(&step, &[0.0, 0.25, 0.5, 0.75], 1e-9);
+    }
+
+    /// Meeting a second wall that is oblique to the pinned one must not make it
+    /// free to leave the pinned one: its multiplier is charged, so the step
+    /// decreases the true model, not only the projected one.
+    #[test]
+    fn leaving_a_pinned_wall_is_charged_its_multiplier() {
+        let hessian = array![[1.0, 0.0], [0.0, 1.0]];
+        let rhs = array![-10.0, 1.0];
+        // x ≥ 0 is pinned; x − y ≥ −0.1 is met on the way to y = 1, and x > 0
+        // would let y go further.
+        let set = walls(array![[1.0, 0.0], [1.0, -1.0]], array![0.0, -0.1]);
+        let (model, step) =
+            solve(&hessian, &rhs, &Array1::ones(2), &Array1::zeros(2), &set, 100.0);
+        assert_eq!(model.pinned, vec![0]);
+        assert_close(&step, &[0.0, 0.1], 1e-9);
     }
 
     /// At a stationary point that is a saddle along the wall, the step leaves
@@ -269,14 +447,78 @@ mod tests {
     #[test]
     fn a_saddle_on_the_face_is_left_along_its_negative_direction() {
         let hessian = array![[1.0, 0.0, 0.0], [0.0, -0.5, 0.0], [0.0, 0.0, 2.0]];
-        let rhs = array![-1.0, 0.0, 0.0];
-        let wall = array![[1.0, 0.0, 0.0]];
-        let model = FaceModel::new(&hessian, &rhs, &Array1::ones(3), Some(&wall)).unwrap();
+        let set = walls(array![[1.0, 0.0, 0.0]], array![0.0]);
+        let (model, step) = solve(
+            &hessian,
+            &array![-1.0, 0.0, 0.0],
+            &Array1::ones(3),
+            &Array1::zeros(3),
+            &set,
+            0.25,
+        );
         assert!(model.spectrum.has_resolvable_negative_curvature());
-        let set = walls(wall, array![0.0]);
-        let step = model.step(&Array1::zeros(3), Some(&set), 0.25).unwrap();
-        assert!(step.delta[0].abs() <= 1e-14);
-        assert!((step.delta[1].abs() - 0.25).abs() <= 1e-12, "{}", step.delta);
-        assert!((reduction(&hessian, &rhs, &step.delta) - 0.5 * 0.5 * 0.0625).abs() <= 1e-12);
+        assert!(step[0].abs() <= 1e-14);
+        assert!((step[1].abs() - 0.25).abs() <= 1e-12, "{step}");
+        assert!((model.reduction(&step) - 0.5 * 0.5 * 0.0625).abs() <= 1e-12);
+    }
+
+    /// The same saddle with a wall on one side of the negative direction: the
+    /// step takes the open side, at every radius, whichever side that is.
+    #[test]
+    fn a_saddle_against_a_wall_is_left_on_the_open_side() {
+        let hessian = array![[-2.0, 0.0], [0.0, 1.0]];
+        for side in [1.0, -1.0] {
+            let set = walls(array![[side, 0.0]], array![0.0]);
+            for radius in [2.0, 1e-3] {
+                let (_, step) = solve(
+                    &hessian,
+                    &Array1::zeros(2),
+                    &Array1::ones(2),
+                    &Array1::zeros(2),
+                    &set,
+                    radius,
+                );
+                assert_close(&step, &[side * radius, 0.0], 1e-12);
+            }
+        }
+    }
+
+    /// gnomon#2359: on a Hessian whose stiffest curvature is 3e9 and an iterate
+    /// of order one on a wall, the stationarity left on the face is within a
+    /// backward-stable solve of the STEP, `c·ε·‖H‖·‖δ‖`. Solving for the new
+    /// iterate instead of the step carries `ε·‖H‖·‖β‖`, five decades more.
+    #[test]
+    fn the_step_is_accurate_to_its_own_length_2359() {
+        let hessian = array![[3.27e9, 5.0, 2.0], [5.0, 50.0, 3.0], [2.0, 3.0, 20.0]];
+        let beta = array![8.9e-10, 1.45, -0.8];
+        let normal = array![0.0, 1.0, 1.0];
+        let set = walls(array![[0.0, 1.0, 1.0]], array![normal.dot(&beta)]);
+        let rhs = array![2.0e-4, -3.0e-4, -1.0e-4];
+        let (model, step) = solve(&hessian, &rhs, &hessian.diag().to_owned(), &beta, &set, 1.0);
+        assert_eq!(model.pinned, vec![0]);
+        let after = &rhs - &hessian.dot(&step);
+        let multiplier = normal.dot(&after) / normal.dot(&normal);
+        let face_residual = (&after - &(&normal * multiplier))
+            .iter()
+            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        let step_inf = step.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        let bound = 4.0 * 3.0 * f64::EPSILON * 3.27e9 * step_inf;
+        assert!(
+            face_residual <= bound,
+            "face stationarity {face_residual:.3e} exceeds the step's rounding {bound:.3e}"
+        );
+    }
+
+    #[test]
+    fn a_model_of_the_wrong_size_is_refused() {
+        let set = walls(array![[1.0, 0.0]], array![0.0]);
+        let refused = FaceModel::new(
+            Array2::eye(2),
+            array![1.0],
+            &Array1::ones(2),
+            &Array1::zeros(2),
+            &set,
+        );
+        assert!(refused.is_err());
     }
 }

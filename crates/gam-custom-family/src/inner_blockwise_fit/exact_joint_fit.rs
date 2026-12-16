@@ -317,148 +317,6 @@ fn indefinite_returned_mode_refusal(lambda_min: f64, numerical_floor: f64) -> Cu
     ))
 }
 
-/// The constrained joint-Newton candidate `β + δ`: the linear-constraint QP
-/// `min ½δᵀHδ − rhsᵀδ` subject to the constraints shifted to the increment,
-/// `Aδ ≥ b − Aβ`.
-///
-/// The QP is solved for the increment, never for the new iterate. Posed as
-/// `min ½xᵀHx − (Hβ + rhs)ᵀx`, it is the same problem in exact arithmetic, but
-/// its solution carries the arithmetic error of `Hβ`, of order `ε·‖H‖·‖β‖`,
-/// which does not shrink as the iterate converges, while the error of `δ`
-/// shrinks with `δ`. On the gnomon#2359 calibration fit (the sex ridge railed at
-/// ρ = 22.78, so λ_max(H) = 3.27e9 against λ_min = 0.29, and |β|∞ = 1.45) every
-/// step of the new-iterate form left the stationarity residual on a three-row
-/// score-warp face between 4e-8 and 3e-7, however small the step, against a
-/// gradient whose own rounding band is 3.5e-12; the certificate refused those
-/// modes, and which trial points certified depended on which step path each
-/// cycle took. The exact-face step, already in increment form, took the same
-/// iterates to 5e-14 in one cycle.
-fn constrained_newton_candidate(
-    hessian: &Array2<f64>,
-    rhs: &Array1<f64>,
-    beta: &Array1<f64>,
-    constraints: &ConstraintSet,
-    warm_active_set: Option<&[usize]>,
-) -> Result<(Array1<f64>, Vec<usize>), CustomFamilyError> {
-    let delta_constraints =
-        crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
-    let (delta, active_set) = gam_solve::active_set::solve_quadratic_with_constraint_set(
-        hessian,
-        rhs,
-        &Array1::<f64>::zeros(beta.len()),
-        &delta_constraints,
-        warm_active_set,
-    )
-    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
-    Ok((beta + &delta, active_set))
-}
-
-#[cfg(test)]
-mod constrained_newton_candidate_tests {
-    use super::constrained_newton_candidate;
-    use gam_problem::{ConstraintSet, LinearInequalityConstraints};
-    use ndarray::array;
-
-    /// gnomon#2359: on a Hessian whose stiffest curvature is 3e9 and an iterate
-    /// of order one sitting on a constraint wall, the candidate's stationarity
-    /// on its face must be within a backward-stable solve's `c·ε·‖H‖·‖δ‖` of the
-    /// STEP, not the `ε·‖H‖·‖β‖` of `Hβ` that the new-iterate form of the same QP
-    /// carries. Measured: 7.8e-13 for the increment, 3.3e-8 for the new iterate,
-    /// against a bound of 5.2e-11.
-    #[test]
-    fn constrained_newton_candidate_is_accurate_to_its_step_2359() {
-        let hessian = array![[3.27e9, 5.0, 2.0], [5.0, 50.0, 3.0], [2.0, 3.0, 20.0]];
-        let beta = array![8.9e-10, 1.45, -0.8];
-        let a = array![[0.0, 1.0, 1.0]];
-        let b = array![a.row(0).dot(&beta)];
-        let constraints =
-            ConstraintSet::Dense(LinearInequalityConstraints::new(a.clone(), b).expect("one row"));
-        // A residual pushing into the wall by more than the QP's feasibility tolerance.
-        let rhs = array![2.0e-4, -3.0e-4, -1.0e-4];
-        let (candidate, active) =
-            constrained_newton_candidate(&hessian, &rhs, &beta, &constraints, None)
-                .expect("the constrained Newton QP solves");
-        assert_eq!(
-            active,
-            vec![0],
-            "the pushed-into wall is active at the candidate"
-        );
-        let delta = &candidate - &beta;
-        let after = &rhs - &hessian.dot(&delta);
-        let normal = a.row(0);
-        let multiplier = normal.dot(&after) / normal.dot(&normal);
-        let face_residual = (&after - &(&normal * multiplier))
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        let hessian_norm = hessian
-            .rows()
-            .into_iter()
-            .map(|row| row.iter().map(|value| value.abs()).sum::<f64>())
-            .fold(0.0_f64, f64::max);
-        let delta_norm = delta
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        let bound = 4.0 * 3.0 * f64::EPSILON * hessian_norm * delta_norm;
-        assert!(
-            face_residual <= bound,
-            "face stationarity {face_residual:.3e} exceeds the step's rounding {bound:.3e}; \
-             the new-iterate form carries eps*|H|*|beta| = {:.3e}",
-            f64::EPSILON * hessian_norm * 1.45
-        );
-    }
-
-    /// gnomon#2359: the simple-lower-bound branch keeps the new-iterate form
-    /// (`H·β + rhs`), but it solves for the increment internally from the
-    /// gradient `H·β − (H·β + rhs)`, so its error is the rounding of `H·β` row by
-    /// row, `ε·Σ_l|H_jl β_l|`, not the `ε·‖H‖·‖β‖` of the general QP. On the same
-    /// stiff Hessian, iterate and residual, its free-coordinate stationarity must
-    /// stay within that componentwise band.
-    #[test]
-    fn simple_lower_bound_step_error_is_componentwise_2359() {
-        let hessian = array![[3.27e9, 5.0, 2.0], [5.0, 50.0, 3.0], [2.0, 3.0, 20.0]];
-        let beta = array![8.9e-10, 1.45, -0.8];
-        let constraints = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(array![[0.0, 0.0, 1.0]], array![-0.8])
-                .expect("one coordinate bound"),
-        );
-        let bounds = crate::blockwise_solve::extract_simple_lower_bounds(&constraints, 3)
-            .expect("the bound classifies")
-            .expect("a coordinate row is a simple lower bound");
-        let rhs = array![2.0e-4, -3.0e-4, -1.0e-4];
-        let rhs_beta = &hessian.dot(&beta) + &rhs;
-        let (candidate, active) = crate::blockwise_solve::solve_quadratic_with_simple_lower_bounds(
-            &hessian, &rhs_beta, &beta, &bounds, None,
-        )
-        .expect("the bounded Newton QP solves");
-        assert_eq!(
-            active,
-            vec![0],
-            "the pushed-into bound is active at the candidate"
-        );
-        let delta = &candidate - &beta;
-        let after = &rhs - &hessian.dot(&delta);
-        let free_residual = after
-            .iter()
-            .take(2)
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        let componentwise = hessian
-            .rows()
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .zip(beta.iter())
-                    .map(|(h, b)| (h * b).abs())
-                    .sum::<f64>()
-            })
-            .fold(0.0_f64, f64::max);
-        let bound = 64.0 * 3.0 * f64::EPSILON * componentwise;
-        assert!(
-            free_residual <= bound,
-            "free stationarity {free_residual:.3e} exceeds the componentwise band {bound:.3e}"
-        );
-    }
-}
-
 #[cfg(test)]
 mod rounding_tests {
     use super::joint_stationarity_rounding_band;
@@ -2197,25 +2055,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             );
         }
 
-        let solve_joint_constraints_dense = joint_constraints.is_some() || joint_hessian_is_dense;
-        if cycle == 0 {
-            log::debug!(
-                "[JN-BRANCH-DIAG #1040] cycle=0 joint_constraints_is_some={} joint_pcg_attempt={:?} joint_hessian_is_dense={} solve_joint_constraints_dense={} -> branch={} total_p={} levenberg_on_ill_cond={}",
-                joint_constraints.is_some(),
-                joint_pcg_attempt,
-                joint_hessian_is_dense,
-                solve_joint_constraints_dense,
-                if solve_joint_constraints_dense && joint_constraints.is_some() {
-                    "CONSTRAINED_QP"
-                } else if !joint_hessian_is_dense {
-                    "MATRIX_FREE_PCG"
-                } else {
-                    "DENSE_SPECTRAL"
-                },
-                total_p,
-                family.levenberg_on_ill_conditioning(),
-            );
-        }
         // Exact trust-region subproblem factorization (gam#979). Populated on
         // the unconstrained dense-spectral path with the metric-whitened
         // eigendecomposition of the penalized Hessian, so the trust loop below
@@ -2240,326 +2079,43 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // operator's action by construction of `materialize_joint_hessian_source`)
         // and removes the dominant residual per-cycle row work on this path.
         let mut materialized_dense_unpenalized: Option<Array2<f64>> = None;
-        let (
-            candidate_beta,
-            joint_active_set,
-            joint_step_spectral_nullity,
-            joint_reduced_face_kind,
-        ) = if solve_joint_constraints_dense && let Some(constraints) = joint_constraints.as_ref() {
-            let mut lhs = materialize_joint_hessian_source(
-                &joint_hessian_source,
-                total_p,
-                "joint Newton inner constrained Hessian materialization",
-            )?;
-            let exact_lhs = if true_jeffreys_hessian_required {
-                assemble_true_joint_objective_hessian(
-                    lhs.clone(),
-                    &ranges,
-                    &s_lambdas,
-                    joint_bundle,
-                    head_jeffreys_term.as_ref().map(|(_, hphi)| hphi),
-                    head_jeffreys_completion.as_ref(),
-                    "joint Newton constrained true-Hessian endgame",
-                )?
-            } else {
-                let mut matrix = lhs.clone();
-                add_joint_penalty_to_matrix(
-                    &mut matrix,
-                    &ranges,
-                    &s_lambdas,
-                    0.0,
-                    joint_bundle,
-                );
-                if let Some(curvature) = head_jeffreys_curvature.as_ref() {
-                    matrix += curvature;
-                }
-                matrix
-            };
-            add_joint_penalty_to_matrix(
-                &mut lhs,
-                &ranges,
-                &s_lambdas,
-                trace_diagonal_ridge,
-                joint_bundle,
-            );
-            if joint_solver_diagonal_ridge != trace_diagonal_ridge {
-                for d in 0..lhs.nrows() {
-                    lhs[[d, d]] += joint_solver_diagonal_ridge - trace_diagonal_ridge;
-                }
-            }
+        let mut face_model: Option<FaceModel> = None;
+        let (candidate_beta, joint_step_spectral_nullity) = if let Some(constraints) =
+            joint_constraints.as_ref()
+        {
             check_linear_feasibility(&beta_joint, constraints).map_err(|e| {
                 CustomFamilyError::trial_point(format!(
                     "joint Newton constrained solve [cycle={cycle}]: {e}"
                 ))
             })?;
-            let warm_joint_active =
-                flatten_joint_active_set(&cached_active_sets, &block_constraints);
-            let lower_bounds = extract_simple_lower_bounds(constraints, total_p)?;
-            // Newton IRLS step in absolute-β space:
-            //
-            //   β_new = H_pen⁻¹ (H_L β + ∇ℓ)
-            //
-            // where H_pen = H_L + S, derived from Newton's update
-            //   β_new = β + H_pen⁻¹(∇ℓ − Sβ)
-            //         = H_pen⁻¹(H_pen β + ∇ℓ − Sβ)
-            //         = H_pen⁻¹(H_L β + ∇ℓ).
-            //
-            // The QP `min 0.5 β' H_pen β − rhs_beta' β` has unconstrained
-            // optimum β = H_pen⁻¹ rhs_beta, so rhs_beta = H_pen β + (∇ℓ − Sβ)
-            // gives the correct Newton update. Passing raw grad_joint (=∇ℓ)
-            // would collapse to β = H_pen⁻¹ ∇ℓ, which at the true optimum
-            // (∇ℓ = Sβ̂) gives H_pen⁻¹ Sβ̂ ≠ β̂ — wrong fixed point.
-            let penalty_beta_joint = apply_joint_block_penalty(
-                &ranges,
-                &s_lambdas,
-                &beta_joint,
-                0.0,
-                joint_bundle,
-            );
+            let mut hessian = materialize_joint_hessian_source(
+                &joint_hessian_source,
+                total_p,
+                "joint Newton inner constrained Hessian materialization",
+            )?;
+            add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, 0.0, joint_bundle);
+            if let Some(curvature) = head_jeffreys_curvature.as_ref() {
+                hessian += curvature;
+            }
+            let penalty_beta_joint =
+                apply_joint_block_penalty(&ranges, &s_lambdas, &beta_joint, 0.0, joint_bundle);
             let mut rhs_step = &grad_joint - &penalty_beta_joint;
-            // Reuse the head-β Jeffreys triple (consistently attenuated in
-            // `head_jeffreys_term` — both ∇Φ and H_Φ scaled by one scalar,
-            // gam#826/#872/#715). Skipped when the cheap pre-check certifies
-            // well-conditioning: ∇Φ = 0 and H_Φ = 0 there, so neither
-            // rhs_step nor lhs change.
-            // The QP is convexified only after every objective component is
-            // assembled. Projecting H_Φ by itself is not legitimate:
-            // H_Φ+completion may be indefinite while H+S stabilizes the full
-            // objective, or vice versa. The reduced-face and ambient spectra
-            // below retain `exact_lhs`; the QP receives a full-matrix
-            // modified-Newton geometry solely for globalization.
-            if let Some((grad_phi, hphi)) = head_jeffreys_term.as_ref()
+            if let Some((grad_phi, _)) = head_jeffreys_term.as_ref()
                 && grad_phi.len() == rhs_step.len()
             {
                 rhs_step += grad_phi;
-                let curvature = head_jeffreys_curvature.as_ref().unwrap_or(hphi);
-                lhs += curvature;
             }
-            // The constrained QP cannot drop ker(H_pen) the way the
-            // spectral range solve does. A numerical gauge therefore
-            // needs positive curvature so the minimizer is unique, but
-            // adding the residual-scaled μ to every diagonal also damps
-            // weak IDENTIFIED modes. The 4,800-row CTN measured the result:
-            // a stable 79-row face, flat objective, and residual contraction
-            // of 0.9998 per cycle. `symmetric_constrained_hessian_geometry`
-            // installs μ only on the certified null projector, leaving
-            // range(H_pen) on the exact Newton equation. A family that
-            // explicitly owns the separate full-rank ill-conditioning case
-            // retains its ambient policy.
-            //
-            // Scale gauge curvature by the PROJECTED stationarity residual,
-            // not the raw RHS: at a constrained optimum the raw RHS includes
-            // the non-vanishing multiplier mass Aᵀλ, while the projected
-            // residual is the actual distance from KKT and tends to zero.
-            let rhs_inf = rhs_step.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-            let floor_scale = if current_kkt_norm.is_finite() {
-                current_kkt_norm.min(rhs_inf)
-            } else {
-                rhs_inf
-            };
-            let constrained_levenberg_mu = JOINT_SPECTRAL_LEVENBERG_FACTOR * floor_scale;
-            // MODIFIED-NEWTON CONVEXIFICATION (gam#1040 / gam#979). The
-            // exact survival marginal-slope joint NLL Hessian is INDEFINITE
-            // on the flat baseline-hazard λ valley (the linear baseline +
-            // the z·exp(slope) cross-coupling carry genuine negative
-            // curvature away from the optimum). The active-set QP below
-            // minimizes `½βᵀHβ − rhs_betaᵀβ`; with an indefinite `H` that
-            // model has a direction that LOWERS the local quadratic
-            // objective while moving AWAY from the KKT point. The
-            // trust-region wrapper gates acceptance on the objective-
-            // reduction ratio ρ — NOT on the stationarity residual — so it
-            // accepts every such step at ρ≈1 and GROWS its radius while the
-            // stationarity residual DIVERGES (the measured 3.5e4 → 9.5e6
-            // blow-up on the time block). The unconstrained dense-spectral
-            // path never exhibits this because `WhitenedHessianSpectrum`
-            // already reflects negative-curvature modes to `|γ|`; the
-            // constrained branch must do the same to its dense `lhs`.
-            // Reflecting (not clamping-to-zero) keeps the curvature
-            // magnitude so the QP stays bounded and the step length matches
-            // the dense path; at a genuine constrained optimum the reduced
-            // Hessian is PSD so this is a no-op and the converged β is
-            // unchanged.
-            //
-            // NEWTON-DECREMENT CERTIFICATE ON THE CONSTRAINED PATH
-            // (gam#1040 / gam#1088). The dense-spectral branch populates
-            // `joint_spectrum` (line ~1493) so the convergence loop's
-            // Newton-decrement exit can terminate the geometric/linear tail
-            // when the achievable model descent `½ Σ c_k²/|γ_k|` drops below
-            // `objective_tol`. The constrained branch never set it, so a
-            // weakly-identified survival-MS fit (the n≈2e5 slope block,
-            // step clamped by the trust region, residual creeping ~7%/cycle)
-            // had no early-exit and ground the whole budget. Build the same
-            // D-whitened spectrum from the penalized `lhs` (decrement reflects
-            // negative modes via `.abs()` internally, so the pre-reflection
-            // `lhs` is the right input) and the augmented stationarity RHS, so
-            // the decrement read is consistent with the dense path. Diagnostic
-            // only for the convergence test — it does NOT change the QP step.
-            let spectrum_started = std::time::Instant::now();
-            let spectrum_scope = gam_runtime::process_monitor::track_scope(format!(
-                "joint Newton ambient spectrum cycle={cycle} p={total_p}"
-            ));
-            if let Ok(spectrum) = whitened_spectrum::WhitenedHessianSpectrum::decompose(
-                &exact_lhs,
-                &rhs_step,
+            let model = FaceModel::new(
+                hessian,
+                rhs_step,
                 &joint_trust_metric_diag,
-                KKT_REFUSAL_RANK_TOL,
-            ) {
-                joint_spectrum = Some(spectrum);
-            }
-            drop(spectrum_scope);
-            let spectrum_elapsed = spectrum_started.elapsed();
-            // gam#4567: unconditional. A one-second-per-occurrence bar on a per-cycle cost prints
-            // nothing while that cost accumulates across cycles into the whole wall: at 133 cycles
-            // a phase costing 0.9s each is 119s of silence. The threshold made the timer a
-            // reporter of single slow cycles, which is not the question the wall asks.
-            log::debug!(
-                "[STAGE] joint-newton cycle={cycle} phase=ambient-spectrum p={total_p} elapsed_s={:.6}",
-                spectrum_elapsed.as_secs_f64(),
-            );
-            // A coordinate bound and a general linear inequality define the
-            // same active-face geometry. Both QP routes store constraint-row
-            // indices, so both must use the exact tangent Hessian before any
-            // ambient convexification can alter its identified directions.
-            let exact_face_candidate = if let Some(active_rows) = warm_joint_active.as_deref() {
-                let reduced_face_started = std::time::Instant::now();
-                let reduced_face_scope = gam_runtime::process_monitor::track_scope(format!(
-                    "joint Newton reduced face cycle={cycle} p={total_p} warm_rows={}",
-                    active_rows.len(),
-                ));
-                let result = certified_reduced_face_candidate(
-                    &exact_lhs,
-                    &rhs_step,
-                    &beta_joint,
-                    constraints,
-                    active_rows,
-                    &joint_trust_metric_diag,
-                    joint_trust_radius,
-                );
-                drop(reduced_face_scope);
-                let reduced_face_elapsed = reduced_face_started.elapsed();
-                log::debug!(
-                    "[STAGE] joint-newton cycle={cycle} phase=reduced-face p={total_p} elapsed_s={:.6} warm_rows={}",
-                    reduced_face_elapsed.as_secs_f64(),
-                    active_rows.len(),
-                );
-                result?
-            } else {
-                None
-            };
-            let reduced_face_kind = exact_face_candidate.as_ref().map(|(_, _, kind)| *kind);
-            let metric_projection_started = std::time::Instant::now();
-            let metric_projection_scope = gam_runtime::process_monitor::track_scope(format!(
-                "joint Newton metric projection cycle={cycle} p={total_p}"
-            ));
-            let solve_result = if let Some((candidate, active, _)) = exact_face_candidate {
-                Ok((candidate, active))
-            } else {
-                let convexification_started = std::time::Instant::now();
-                let convexification_scope = gam_runtime::process_monitor::track_scope(format!(
-                    "joint Newton convexification cycle={cycle} p={total_p}"
-                ));
-                let constrained_geometry = symmetric_constrained_hessian_geometry(
-                    &lhs,
-                    constrained_levenberg_mu,
-                    family.levenberg_on_ill_conditioning(),
-                )?;
-                drop(convexification_scope);
-                let convexification_elapsed = convexification_started.elapsed();
-                log::debug!(
-                    "[STAGE] joint-newton cycle={cycle} phase=convexification p={total_p} elapsed_s={:.6}",
-                    convexification_elapsed.as_secs_f64(),
-                );
-                if cycle <= 2 {
-                    let min_eval_raw = constrained_geometry.raw_min_eigenvalue;
-                    let min_eval_refl = constrained_geometry.stabilized_min_eigenvalue;
-                    log::debug!(
-                        "[JN-REFLECT-DIAG #1040] cycle={cycle} CONSTRAINED_QP lambda_min_signed_raw={min_eval_raw:.3e} lambda_min_signed_reflected={min_eval_refl:.3e} nullity={} condition={:.3e} (reflection {})",
-                        constrained_geometry.nullity,
-                        constrained_geometry.condition,
-                        // Both minima are read off one eigendecomposition, so a
-                        // stabilization that moved no eigenvalue leaves them equal.
-                        if min_eval_refl != min_eval_raw {
-                            "CHANGED the spectrum"
-                        } else {
-                            "NO-OP"
-                        },
-                    );
-                }
-                // The free solve and bound-multiplier KKT test must use this
-                // same convexified Hessian. Mixing the reflected step model
-                // with the original indefinite curvature or the bare gradient
-                // makes release and entry contradict each other (gam#979).
-                let lhs = constrained_geometry.matrix;
-                if let Some(bounds) = lower_bounds.as_ref() {
-                    let rhs_beta = &lhs.dot(&beta_joint) + &rhs_step;
-                    solve_quadratic_with_simple_lower_bounds(
-                        &lhs,
-                        &rhs_beta,
-                        &beta_joint,
-                        bounds,
-                        warm_joint_active.as_deref(),
-                    )
-                } else {
-                    constrained_newton_candidate(
-                        &lhs,
-                        &rhs_step,
-                        &beta_joint,
-                        constraints,
-                        warm_joint_active.as_deref(),
-                    )
-                }
-            };
-            drop(metric_projection_scope);
-            let metric_projection_elapsed = metric_projection_started.elapsed();
-            log::debug!(
-                "[STAGE] joint-newton cycle={cycle} phase=metric-projection p={total_p} rows={} elapsed_s={:.6}",
-                constraints.nrows(),
-                metric_projection_elapsed.as_secs_f64(),
-            );
-            match solve_result {
-                Ok((beta_new, active_set)) => {
-                    // Durable constrained-QP liveness: per-cycle active-face
-                    // size + ‖β‖∞ distinguishes a changing working set from a
-                    // stable face with a blowing-up free direction
-                    // (near-separation). WARN reaches bounded workflow captures;
-                    // cond/nullity/diagnosis come from `format_structured_log`
-                    // at any refused exit.
-                    log::debug!(
-                        "[gam#979 constrained-QP] cycle={} path={} warm_rows={} active_set_rows={} beta_inf={:.4e}",
-                        cycle,
-                        match reduced_face_kind {
-                            Some(ReducedFaceCandidateKind::ExactNewton) => "exact-face",
-                            Some(ReducedFaceCandidateKind::ReducedNewton) => "reduced-newton",
-                            Some(ReducedFaceCandidateKind::RegularizedNewton) => {
-                                "regularized-newton"
-                            }
-                            None if lower_bounds.is_some() => "simple",
-                            None => "linear",
-                        },
-                        warm_joint_active.as_ref().map_or(0, |v| v.len()),
-                        active_set.len(),
-                        beta_new.iter().map(|v| v.abs()).fold(0.0_f64, f64::max),
-                    );
-                    (beta_new, Some(active_set), 0usize, reduced_face_kind)
-                }
-                Err(error) => {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "joint constrained Newton QP failed at cycle {cycle} \
-                             (constraint_rows={}, warm_active_rows={}, beta_inf={:.6e}, \
-                             rhs_inf={:.6e}): {error}",
-                        constraints.nrows(),
-                        warm_joint_active.as_ref().map_or(0, Vec::len),
-                        beta_joint
-                            .iter()
-                            .map(|value| value.abs())
-                            .fold(0.0_f64, f64::max),
-                        rhs_step
-                            .iter()
-                            .map(|value| value.abs())
-                            .fold(0.0_f64, f64::max),
-                    )));
-                }
-            }
+                &beta_joint,
+                constraints,
+            )?;
+            let delta = model.step(&beta_joint, constraints, f64::INFINITY)?;
+            let indefinite_face = model.spectrum.has_resolvable_negative_curvature();
+            face_model = Some(model);
+            (&beta_joint + &delta, usize::from(indefinite_face))
         } else {
             // Stationarity residual: r = S*beta - gradient (for penalized NLL)
             let penalty_beta = apply_joint_block_penalty(
@@ -3101,13 +2657,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                      at this iterate"
                 )));
             }
-            (
-                beta_joint.clone() + &delta,
-                None,
-                spectral_nullity_for_step,
-                None,
-            )
+            (beta_joint.clone() + &delta, spectral_nullity_for_step)
         };
+        let joint_spectrum = face_model
+            .as_ref()
+            .map(|model| &model.spectrum)
+            .or(joint_spectrum.as_ref());
         // Hessian-source build (and any QP solve immediately above) are
         // done by the time we reach `delta`. Capture the wall-clock
         // before the line-search phase so the end-of-cycle summary can
@@ -3572,7 +3127,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // the same exact full-objective accept/reject test.
         const JOINT_TRUST_MAX_ATTEMPTS: usize = 24;
         let mut search_delta = delta.clone();
-        let search_joint_active_set: Option<Vec<usize>> = joint_active_set.clone();
         // A constrained Newton step can discover a different critical cone.
         // Residual/objective-rate samples collected on the previous active
         // face are not evidence about stationarity on the new face: the KKT
@@ -3603,7 +3157,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // product per cycle — an `O(n·p)` operator row-sweep on the matrix-free
         // DENSE_SPECTRAL path that produced no value (gam#1040).
         let dogleg_cauchy: Option<Array1<f64>> =
-            if search_joint_active_set.is_none() && joint_spectrum.is_none() {
+            if joint_spectrum.is_none() {
                 let mut p_sd = Array1::<f64>::zeros(total_p);
                 let metric_floor = crate::covariance::joint_metric_resolution_floor(
                     joint_trust_metric_diag.view(),
@@ -3639,45 +3193,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             } else {
                 None
             };
-        // SELF-CONCORDANT DAMPING (gam#979). For a family that declares
-        // its penalized inner objective self-concordant, compute once per
-        // cycle the damped-Newton `α = 1/(1+λ_N)` from the spectrum's
-        // Newton decrement. Consumed ONLY by the α-crush rescue arm of the
-        // first trust attempt (the measured barrier-overshoot pathology),
-        // where `α·δ_N` replaces the radius-clamped step; every other arm,
-        // every later attempt, and every non-flagged family are
-        // byte-identical. `None` outside the damped phase (λ_N below the
-        // quadratic-phase threshold), where plain Newton owns the endgame.
-        let self_concordant_damping: Option<f64> =
-            if !true_jeffreys_hessian_required && family.inner_objective_is_self_concordant() {
-                joint_spectrum.as_ref().and_then(|spectrum| {
-                    self_concordant_damped_step_alpha(spectrum.newton_decrement())
-                })
-            } else {
-                None
-            };
         let mut model_rejects = 0usize;
         let mut likelihood_rejects = 0usize;
         let mut objective_rejects = 0usize;
-        // Feasibility-path rejections (gam#979 survival monotone cone). The two
-        // constrained-path `continue`s — the `apply_joint_feasibility_limit`
-        // α-crush `Err` (current iterate infeasible / no positive step) and the
-        // `project_point_strictly_into_feasible_cone` `None` (degenerate /
-        // empty-interior cone at this trial) — consume a trust attempt but were
-        // NOT counted by any of model/likelihood/objective. On the survival
-        // marginal-slope monotone-cone pathology this is the DOMINANT reject
-        // path (the trial step keeps crossing the binding time-derivative cone
-        // at slack≈0), so `model + likelihood + objective < MAX_ATTEMPTS`
-        // ALWAYS, `all_attempts_rejected` was permanently false, and the
-        // fully-rejected stall guard below NEVER armed — the inner joint-Newton
-        // spun to `inner_loop_hard_ceiling` every outer ρ-evaluation (the 1322 s
-        // hang; #1040). A feasibility rejection IS a "no descent the local model
-        // can reconcile at this β" signal exactly like an objective rejection,
-        // so counting it restores the partition invariant
-        // `model + likelihood + objective + feasibility == MAX_ATTEMPTS` the
-        // stall guard relies on. Off the constrained pathology this counter
-        // stays 0 (those `continue`s are never taken on a feasible/unconstrained
-        // arm), so every converging fit is byte-identical.
         let mut feasibility_rejects = 0usize;
         let mut first_likelihood_reject: Option<String> = None;
         // Watch the trust ratio across the attempt ladder, so a fully-rejected
@@ -3750,205 +3268,58 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         for trust_attempt in 0..JOINT_TRUST_MAX_ATTEMPTS {
             line_search_attempts = trust_attempt + 1;
             accepted_joint_workspace = None;
-            // Dogleg globalization (gam#826/#808): when the unconstrained
-            // Newton path is in force and a finite Cauchy leg was built,
-            // construct the dogleg blend of the Cauchy and Newton points at
-            // the current per-block radii. Otherwise (constrained-QP path,
-            // or after the preconditioned-descent fallback replaced
-            // `search_delta`) fall back to box-truncating the search step.
             let mut trial_delta;
-            // gam#979: set when the constrained-QP candidate is taken
-            // untruncated because the global α-crush would otherwise collapse
-            // a feasible, within-trust QP step (see the gated bypass below).
-            let mut qp_feasible_bypass = false;
-            // Self-concordant damped first trial (gam#979): live only on
-            // the cycle's FIRST attempt; a rejection falls through to the
-            // byte-identical trust-region attempts below.
-            let sc_first_trial_alpha = if trust_attempt == 0 {
-                self_concordant_damping
-            } else {
-                None
-            };
-            let mut block_step_norms = if let Some(spectrum) = joint_spectrum.as_ref() {
-                // FACE-AWARE CONSTRAINED PATH (gam#979 CTN).
+            let mut block_step_norms = if let (Some(model), Some(constraints)) =
+                (face_model.as_ref(), joint_constraints.as_ref())
+            {
+                trial_delta = model.step(&beta_joint, constraints, joint_trust_radius)?;
+                joint_trust_region_block_metric_norms(
+                    &trial_delta,
+                    &ranges,
+                    &joint_trust_metric_diag,
+                )
+            } else if let Some(spectrum) = joint_spectrum.as_ref() {
+                // Exact Moré–Sorensen trust-region step at the current radius
+                // (gam#979). The step already lies in the `D`-metric ball, so
+                // no dogleg blend or box-truncation is applied: on a shrink the
+                // direction is RE-SOLVED (bending toward the gradient), the
+                // property the dogleg/truncation lacked. Re-solving reuses the
+                // cached factorization at O(p) cost.
                 //
-                // `search_delta` is authoritative when it is an exact/reduced
-                // positive-curvature Newton step, a reduced spectral
-                // completion, or the D-metric projected gradient selected at
-                // a fully pinned face. Replacing any of these with an
-                // unconstrained Moré-Sorensen step changes the critical cone.
-                // That replacement used to happen whenever the QP step
-                // exceeded the trust radius. On the 4,800-row Duchon CTN it
-                // converted a feasible O(1e-2) proposal into an O(1e-4)
-                // projected step, repeatedly changed the active face, and
-                // left the KKT residual near 20--30.
-                //
-                // Global scaling by one alpha is the correct globalization
-                // for this case. Both beta and beta + search_delta are cone-
-                // feasible, so every point on their convex segment remains
-                // feasible. The projected-gradient variational inequality (or
-                // the positive-curvature QP optimality condition) certifies
-                // `rhs' delta > 0`, so the same segment is first-order descent.
-                // Use one alpha across every block (per-block clipping would
-                // change direction and can leave the cone). The ordinary
-                // family feasibility limiter still runs below for any
-                // additional nonlinear constraint not represented by the QP.
-                let constrained_search_delta_is_authoritative =
-                    constrained_search_delta_owns_trust_step(
-                        joint_reduced_face_kind,
-                        search_joint_active_set.is_some(),
-                        Some(spectrum.has_resolvable_negative_curvature()),
-                    );
-                // CONSTRAINED-PATH REFLECTED-QP RESCUE (gam#979 n3000 grind).
-                //
-                // On the constrained path `search_delta` is the *reflected*
-                // active-set QP step: the QP convexifies the indefinite
-                // survival-marginal-slope penalized Hessian by reflecting its
-                // negative-curvature modes to `|γ|` (`symmetric_negative_
-                // curvature_reflected`, line ~1490). The reflection changes
-                // WHICH monotone-derivative-guard rows bind, so the QP settles
-                // to a step whose active set is INCOMPLETE relative to the true
-                // KKT (`active_set_incomplete`): the huge time-block stationarity
-                // residual is never absorbed by the reported multipliers, and
-                // taking that step and then globally α-crushing it (the
-                // `apply_joint_feasibility_limit` fraction-to-boundary below)
-                // collapses β to ~1e-4/cycle, grinding the whole 30-cycle budget
-                // (the measured 478s Weibull-n3000 hang / 600s CI TIMEOUTs).
-                //
-                // The gam#979 `qp_feasible_bypass` rescue that skips the α-crush
-                // lived only in the box-truncation branch below, which became
-                // UNREACHABLE once the decrement diagnostic started populating
-                // `joint_spectrum` on the constrained path (line ~1488) — routing
-                // it into this branch. Resurrect the rescue here, but with the
-                // EXACT Moré–Sorensen step from the UNREFLECTED penalized Hessian
-                // (`spectrum`, decomposed from the true `lhs` at line ~1482): it
-                // handles the indefiniteness rigorously (no reflection, no
-                // incomplete active set), and the convex monotone cone projection
-                // just below (gam#1108) restores feasibility. Because the cone is
-                // convex the projected iterate is feasible, so the α-crush is
-                // skipped (`qp_feasible_bypass`). GATED on the α-crush pathology
-                // (α below the crush threshold) exactly as the original bypass
-                // was, so every healthy constrained arm (α≈1, the binary BMS
-                // score-warp monotonicity fit) takes the byte-identical
-                // reflected-QP-step path unchanged.
-                let constrained_alpha_would_crush = search_joint_active_set.is_some()
-                    && match compute_joint_feasibility_alpha(
-                        family,
-                        &states,
-                        &ranges,
-                        &search_delta,
-                    ) {
-                        Ok((alpha, _)) => alpha < JOINT_FEASIBILITY_ALPHA_CRUSH_THRESHOLD,
-                        // Err = current iterate infeasible / no positive step;
-                        // fall through to the reflected-QP step, which surfaces the
-                        // same Err downstream and shrinks the radius.
-                        Err(_) => false,
-                    };
-                if constrained_search_delta_is_authoritative {
-                    // A full-space convex QP direction and a reduced-face
-                    // direction both own their feasible chord. In the latter
-                    // case, ambient negative curvature is inaccessible and
-                    // has already been handled inside the face tangent.
-                    // Scaling the whole chord to the trust radius preserves
-                    // A_active·delta=0 and cone feasibility; replacing it
-                    // with an ambient spectrum step destroys both invariants.
+                // If the already-computed Newton/QP step lies inside the
+                // current global trust ball, take it directly instead of asking
+                // the trust-region solver to recover the boundary solution at
+                // `r == ‖δ_N‖`. The boundary multiplier is mathematically zero
+                // in that case, but finite precision can produce a tiny positive
+                // multiplier and perturb an exact quadratic one-step solve by
+                // O(1e-6), which is large relative to the inner KKT floor. The
+                // direct step is the exact unconstrained minimizer of the local
+                // model and is still trust-region feasible.
+                let search_norm = joint_trust_region_metric_step_norm(
+                    &search_delta,
+                    &joint_trust_metric_diag,
+                );
+                if !spectrum.has_resolvable_negative_curvature()
+                    && search_norm.is_finite()
+                    && joint_trust_radius.is_finite()
+                    // Inside the ball up to the norm's own rounding: a sum of
+                    // `p` squares of two roundings each.
+                    && search_norm
+                        <= joint_trust_radius
+                            * (1.0
+                                + gam_linalg::roundoff::accumulation_growth(
+                                    search_delta.len() + 2,
+                                ))
+                {
                     trial_delta = search_delta.clone();
-                    let qp_norms = joint_trust_region_block_metric_norms(
-                        &trial_delta,
-                        &ranges,
-                        &joint_trust_metric_diag,
-                    );
-                    let alpha_trust = qp_norms
-                        .iter()
-                        .zip(joint_block_trust_radii.iter())
-                        .filter(|(norm, _)| norm.is_finite() && **norm > 0.0)
-                        .map(|(norm, radius)| (radius / norm).min(1.0))
-                        .fold(1.0_f64, f64::min);
-                    if alpha_trust.is_finite() && alpha_trust < 1.0 {
-                        trial_delta.mapv_inplace(|value| value * alpha_trust);
-                        qp_norms.iter().map(|norm| norm * alpha_trust).collect()
-                    } else {
-                        qp_norms
-                    }
-                } else if constrained_alpha_would_crush {
-                    qp_feasible_bypass = true;
-                    // SELF-CONCORDANT DAMPED CRUSH REPLACEMENT (gam#979).
-                    // This arm is reached exactly on the barrier-overshoot
-                    // pathology: the fraction-to-boundary α the legacy path
-                    // would apply is below the crush threshold, i.e. the
-                    // Newton proposal steps deep past the −log h' barrier's
-                    // region of model validity and the crush would gut it to
-                    // ~1e-4·δ_N (the measured ~0.998×/cycle residual crawl).
-                    // For a family that declares its inner objective
-                    // self-concordant, the damped Newton step `α·δ_N`,
-                    // α = 1/(1+λ_N), is the classical largest step with a
-                    // guaranteed objective decrease — a principled,
-                    // barrier-aware step length where the D-metric radius
-                    // carries no barrier information. First attempt only;
-                    // a rejection falls back to the byte-identical
-                    // radius-clamped rescue below. The authoritative
-                    // face-chord arm above is deliberately untouched: an
-                    // interior-damped step there pulls every accepted
-                    // iterate off the working band, wipes the cached active
-                    // face, and forces a from-scratch QP each cycle
-                    // (measured: warm_rows=0 on all 244 cycles).
-                    if let Some(sc_alpha) = sc_first_trial_alpha {
-                        trial_delta = spectrum.trust_region_step(f64::INFINITY).delta;
-                        trial_delta.mapv_inplace(|value| value * sc_alpha);
-                    } else {
-                        trial_delta = spectrum.trust_region_step(joint_trust_radius).delta;
-                    }
-                    joint_trust_region_block_metric_norms(
-                        &trial_delta,
-                        &ranges,
-                        &joint_trust_metric_diag,
-                    )
                 } else {
-                    // Exact Moré–Sorensen trust-region step at the current radius
-                    // (gam#979). The step already lies in the `D`-metric ball, so
-                    // no dogleg blend or box-truncation is applied: on a shrink the
-                    // direction is RE-SOLVED (bending toward the gradient), the
-                    // property the dogleg/truncation lacked. Re-solving reuses the
-                    // cached factorization at O(p) cost. On the constrained path the
-                    // resulting (unconstrained) step is projected back onto the cone
-                    // just below (gam#1108), preserving this step's fast convergence
-                    // while keeping every accepted iterate feasible.
-                    //
-                    // If the already-computed Newton/QP step lies inside the
-                    // current global trust ball, take it directly instead of asking
-                    // the trust-region solver to recover the boundary solution at
-                    // `r == ‖δ_N‖`. The boundary multiplier is mathematically zero
-                    // in that case, but finite precision can produce a tiny positive
-                    // multiplier and perturb an exact quadratic one-step solve by
-                    // O(1e-6), which is large relative to the inner KKT floor. The
-                    // direct step is the exact unconstrained minimizer of the local
-                    // model and is still trust-region feasible.
-                    let search_norm = joint_trust_region_metric_step_norm(
-                        &search_delta,
-                        &joint_trust_metric_diag,
-                    );
-                    if !spectrum.has_resolvable_negative_curvature()
-                        && search_norm.is_finite()
-                        && joint_trust_radius.is_finite()
-                        // Inside the ball up to the norm's own rounding: a sum of
-                        // `p` squares of two roundings each.
-                        && search_norm
-                            <= joint_trust_radius
-                                * (1.0
-                                    + gam_linalg::roundoff::accumulation_growth(
-                                        search_delta.len() + 2,
-                                    ))
-                    {
-                        trial_delta = search_delta.clone();
-                    } else {
-                        trial_delta = spectrum.trust_region_step(joint_trust_radius).delta;
-                    }
-                    joint_trust_region_block_metric_norms(
-                        &trial_delta,
-                        &ranges,
-                        &joint_trust_metric_diag,
-                    )
+                    trial_delta = spectrum.trust_region_step(joint_trust_radius).delta;
                 }
+                joint_trust_region_block_metric_norms(
+                    &trial_delta,
+                    &ranges,
+                    &joint_trust_metric_diag,
+                )
             } else if let Some(cauchy) = dogleg_cauchy.as_ref()
                 && !tried_preconditioned_descent
             {
@@ -3962,159 +3333,31 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     &mut trial_delta,
                 )
             } else {
-                // Box-truncation branch — taken on the CONSTRAINED-QP path
-                // (search_joint_active_set is Some, so no spectrum / dogleg).
-                // `search_delta` is the active-set QP's Newton step, FEASIBLE
-                // by construction.
-                //
-                // gam#979 GATED QP-FEASIBILITY BYPASS. The default behaviour
-                // box-truncates this feasible QP step per-block (which can push
-                // it off the monotone cone face) and then the global
-                // fraction-to-boundary α-crush scales the whole joint step by a
-                // single α; on a binding monotonicity row at slack≈0 that α
-                // collapses to ~1e-4, freezing β and hanging the inner solve.
-                //
-                // Bypass that ONLY when the observable pathology is present —
-                // never on a healthy step — so every currently-converging arm
-                // (binary BMS score-warp monotonicity especially) is byte-
-                // identical. The three gate conditions:
-                //   (i)   the candidate came from the constrained QP
-                //         (search_joint_active_set.is_some()),
-                //   (ii)  the QP step is already within the joint trust region
-                //         (step_norm ≤ joint_trust_radius), so truncation is
-                //         not needed for globalization, AND
-                //   (iii) the α the legacy path WOULD apply is below the crush
-                //         threshold (it would gut the step).
-                // When all hold, take the untruncated QP step and let the
-                // magnitude-preserving cone projection below enforce
-                // feasibility. Otherwise truncate exactly as before.
-                let qp_norms = joint_trust_region_block_metric_norms(
-                    &search_delta,
+                trial_delta = search_delta.clone();
+                truncate_joint_step_to_block_metric_radii(
+                    &mut trial_delta,
                     &ranges,
                     &joint_trust_metric_diag,
-                );
-                let qp_step_norm = qp_norms.iter().copied().fold(0.0_f64, f64::max);
-                let within_trust = qp_step_norm.is_finite()
-                    && joint_trust_radius.is_finite()
-                    && qp_step_norm <= joint_trust_radius;
-                let alpha_would_crush = if search_joint_active_set.is_some() {
-                    match compute_joint_feasibility_alpha(family, &states, &ranges, &search_delta) {
-                        Ok((alpha, _)) => alpha < JOINT_FEASIBILITY_ALPHA_CRUSH_THRESHOLD,
-                        // Err = current iterate infeasible / no positive step;
-                        // fall back to the legacy truncate + α path, which will
-                        // surface the same Err and shrink the radius.
-                        Err(_) => false,
-                    }
-                } else {
-                    false
-                };
-                if search_joint_active_set.is_some() && alpha_would_crush {
-                    // gam#979 survival n3000 grind. The constrained active-set QP
-                    // returns a FEASIBLE point and the monotone cone is convex, so a
-                    // step that would trip the fraction-to-boundary α-crush (α below
-                    // threshold) must NOT be per-block-truncated: per-block truncation
-                    // pushes the joint iterate OFF the cone face, and the α-crush then
-                    // collapses it to ~1e-2, freezing β while a huge time-block
-                    // gradient persists → the 30-cycle budget grind. Instead skip the
-                    // α-crush (feasible by construction) and:
-                    //   * within trust      → take the untruncated feasible QP step;
-                    //   * exceeds the radius → scale the WHOLE joint step by a SINGLE
-                    //     global scalar to the block radii, which stays feasible by
-                    //     cone convexity (β and β+δ both feasible ⇒ β+αδ feasible),
-                    //     unlike per-block truncation which breaks it.
-                    // A feasible boundary step with ρ≈1 then lets the TR GROW the
-                    // radius back, curing the collapse-and-grind after one bad
-                    // far-field-nonlinear step shrank it. (Reached only on the
-                    // observable pathology — constrained candidate whose α WOULD
-                    // crush — so every healthy/converging constrained arm is
-                    // untouched.)
-                    qp_feasible_bypass = true;
-                    trial_delta = search_delta.clone();
-                    if within_trust {
-                        qp_norms
-                    } else {
-                        let alpha_trust = qp_norms
-                            .iter()
-                            .zip(joint_block_trust_radii.iter())
-                            .filter(|(norm, _)| norm.is_finite() && **norm > 0.0)
-                            .map(|(norm, radius)| (radius / norm).min(1.0))
-                            .fold(1.0_f64, f64::min);
-                        if alpha_trust.is_finite() && alpha_trust < 1.0 {
-                            trial_delta.mapv_inplace(|v| v * alpha_trust);
-                            qp_norms.iter().map(|n| n * alpha_trust).collect()
-                        } else {
-                            qp_norms
-                        }
-                    }
-                } else {
-                    trial_delta = search_delta.clone();
-                    truncate_joint_step_to_block_metric_radii(
-                        &mut trial_delta,
-                        &ranges,
-                        &joint_trust_metric_diag,
-                        &joint_block_trust_radii,
-                    )
-                }
+                    &joint_block_trust_radii,
+                )
             };
-            // FEASIBILITY ENFORCEMENT (gam#979 survival flex non-convergence).
-            //
-            // The global `apply_joint_feasibility_limit` enforces feasibility
-            // by a single fraction-to-boundary scalar `α` applied to the WHOLE
-            // joint step. On a binding monotonicity row at slack≈0 with
-            // negative drift, `α` collapses to ~1e-4, globally crushing the
-            // step so β moves ~1e-4/cycle while a huge time-block gradient
-            // (|g|≈720) persists: the objective drifts down ~50/cycle but the
-            // KKT residual never clears, the inner joint-Newton grinds the full
-            // cycle budget, and the seed is rejected — the survival
-            // marginal-slope hang.
-            //
-            // When the gated bypass above fired (`qp_feasible_bypass`), the
-            // pathology is present (constrained-QP candidate, within trust, α
-            // below the crush threshold): SKIP the α-crush and let the
-            // magnitude-preserving cone projection below enforce feasibility,
-            // which keeps the unconstrained step components and only corrects
-            // the binding directions. Off the pathology the α-crush runs
-            // exactly as before — a no-op when `α = 1` (healthy), the legacy
-            // scaling when `α ∈ (0, 1)` — so every converging arm is
-            // byte-identical.
-            //
-            // The alpha-crush refusal carries the ONLY statement of which block
-            // refused and why -- which constraint row, and whether the current
-            // iterate is infeasible or merely sits on a face with the ray
-            // pointing out of it. Discarding it with `.is_err()` made a whole
-            // class of stalls unattributable: the survival location-scale
-            // linkwiggle fit (gam#2695) spends 379 rejections here, 379 of them
-            // from one block, and the refusal message printed none of that.
-            //
-            // `α = 0` IS NO LONGER A REFUSAL (gam#2719). It says a constraint
-            // row is active at β and the ray points out of it — a statement
-            // about the FACE, not about the step length. Answering it with a
-            // radius shrink cannot converge: `slack / -drift` is invariant
-            // under `δ ↦ cδ` once its numerator is zero, so the ladder spent
-            // all JOINT_TRUST_MAX_ATTEMPTS re-deriving the same zero, which is
-            // exactly why the measured count is 24 per cycle. The correct
-            // mechanism is the cone projection immediately below — it keeps the
-            // step's magnitude in every direction the face does not block —
-            // and it is available precisely when the blocking block's cone is
-            // REPRESENTED in `joint_constraints`. When it is not, the family
-            // declared a barrier it cannot express as linear rows, no
-            // projection exists, and the pre-#2719 shrink-and-retry is still
-            // the only tool.
-            let alpha_crush_outcome = if qp_feasible_bypass {
-                Ok(JointFeasibilityLimit::Unlimited)
-            } else {
-                apply_joint_feasibility_limit(family, &states, &ranges, &mut trial_delta)
-            };
-            let joint_feasibility_limit = match alpha_crush_outcome {
+            // The family may bound the step by a barrier it does not state as
+            // linear rows. A step of the face model already satisfies the rows,
+            // so a block that reports a tight one of them has nothing to add.
+            let joint_feasibility_limit = match apply_joint_feasibility_limit(
+                family,
+                &states,
+                &ranges,
+                &mut trial_delta,
+            ) {
                 Ok(limit) => limit,
-                Err(alpha_crush_reason) => {
+                Err(refusal) => {
                     log::debug!(
-                        "[PIRLS/joint-Newton feasibility] cycle {} attempt {} rejected at radius {:.6e} (qp_feasible_bypass={}): {}",
+                        "[PIRLS/joint-Newton feasibility] cycle {} attempt {} rejected at radius {:.6e}: {}",
                         cycle,
                         trust_attempt,
                         joint_trust_radius,
-                        qp_feasible_bypass,
-                        alpha_crush_reason
+                        refusal
                     );
                     feasibility_rejects += 1;
                     joint_trust_radius = shrink_active_joint_block_trust_radii(
@@ -4126,15 +3369,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 }
             };
             if let JointFeasibilityLimit::BlockedByActiveFace { block } = joint_feasibility_limit {
-                let face_is_projectable = block
+                let stated_as_rows = block
                     .and_then(|idx| block_constraints.get(idx))
-                    .is_some_and(Option::is_some)
-                    && joint_constraints.is_some();
-                if !face_is_projectable {
+                    .is_some_and(Option::is_some);
+                if !stated_as_rows {
                     log::debug!(
                         "[PIRLS/joint-Newton feasibility] cycle {} attempt {} rejected at radius {:.6e}: \
                          block {:?} is blocked by an active face it does not represent as linear \
-                         constraints, so no projection can restore the step",
+                         constraints",
                         cycle,
                         trust_attempt,
                         joint_trust_radius,
@@ -4147,183 +3389,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         0.25,
                     );
                     continue;
-                }
-                log::trace!(
-                    "[PIRLS/joint-Newton feasibility] cycle {} attempt {}: block {:?} is blocked by \
-                     an active face; routing the step to the cone projection instead of scaling it \
-                     to zero",
-                    cycle,
-                    trust_attempt,
-                    block,
-                );
-            }
-            // CONSTRAINED-PATH FEASIBILITY PROJECTION (gam#1108 / gam#979). The
-            // trust-region trial step (Moré–Sorensen / dogleg / box-trunc) is
-            // taken in the UNCONSTRAINED D-metric ball, so the step can cross
-            // the monotone time-derivative cone `Aβ ≥ b`. The next cycle's
-            // `check_linear_feasibility` gate would then reject the accepted
-            // iterate — the interval-censored survival warm-start abort.
-            // Project the trial iterate back onto the cone with the exact
-            // identity-Hessian active-set projection, preserving the trust
-            // step's fast convergence while guaranteeing every accepted iterate
-            // is feasible. This is the feasibility mechanism for the gated
-            // QP-bypass case (gam#979, where the α-crush is skipped) and the
-            // safety net for any truncation-induced infeasibility on the
-            // constrained path. No-op when the joint design is unconstrained or
-            // the trial is already feasible (the common case — including a
-            // bypassed QP step, which is feasible by construction);
-            // `block_step_norms` is recomputed from the projected step just
-            // below so the trust-radius bookkeeping stays consistent.
-            let mut projection_moved_the_trial = false;
-            if let Some(constraints) = joint_constraints.as_ref() {
-                let trial_beta = &beta_joint + &trial_delta;
-                if check_linear_feasibility(&trial_beta, constraints).is_err() {
-                    // Project ONTO the cone in the trust metric, landing on the
-                    // rows that bind, not strictly inside it. The seed-style
-                    // projection retreated `ACTIVE_SET_INTERIOR_SEED_MARGIN` off
-                    // every face, so the row that clipped this step was never
-                    // tight at the accepted point, the accepted face stayed
-                    // empty, `certified_reduced_face_candidate` never ran, and
-                    // the next ambient trust step was clipped on the same row —
-                    // the survival location-scale 1569 deadlock (gam#2695,
-                    // gam#2714): scaled slack shuttling between 1e-8 and 1e-6 on
-                    // one time-block row for sixty cycles with accepted steps of
-                    // 1e-22 while the QP already listed that row as active. The
-                    // face the projection lands on is exactly the working face
-                    // the next cycle's reduced-face Newton solves on.
-                    let warm_face =
-                        flatten_joint_active_set(&cached_active_sets, &block_constraints);
-                    match gam_solve::active_set::project_point_onto_constraint_set_in_metric(
-                        &trial_beta,
-                        Some(&joint_trust_metric_diag),
-                        constraints,
-                        warm_face.as_deref(),
-                    ) {
-                        Ok((projected, _binding_rows)) => {
-                            trial_delta = &projected - &beta_joint;
-                            projection_moved_the_trial = true;
-                        }
-                        Err(_) => {
-                            // Projection found no feasible point (degenerate /
-                            // empty cone at this trial). Since the global α-crush is gated off on
-                            // the constrained path, preserve the old safety
-                            // net here: shrink the active block trust radii and
-                            // retry, exactly as the α-crush `Err` branch did
-                            // (gam#979). Without this an infeasible trial would
-                            // reach the next cycle's `check_linear_feasibility`
-                            // QP gate and hard-error.
-                            log::debug!(
-                                "[PIRLS/joint-Newton feasibility] cycle {} attempt {} rejected at radius {:.6e}: cone projection found no feasible point",
-                                cycle,
-                                trust_attempt,
-                                joint_trust_radius
-                            );
-                            feasibility_rejects += 1;
-                            joint_trust_radius = shrink_active_joint_block_trust_radii(
-                                &mut joint_block_trust_radii,
-                                &block_step_norms,
-                                0.25,
-                            );
-                            continue;
-                        }
-                    }
-                }
-            }
-            // PROJECTION-GUTTED TRUST STEP (gam#2621). The step above was sized
-            // in the UNCONSTRAINED `D`-metric ball; when the cone projection had
-            // to move it, the part of it that pointed out of the cone is gone, and
-            // what survives is no longer the step the trust region sized. Measured
-            // on the gaussian location-scale fixture: the Moré–Sorensen step sits
-            // exactly on the boundary (`‖δ‖_D = 3.926429e-1 = radius`, to every
-            // digit) and the projection returns `‖δ‖_D = 7.170632e-2` — 82% of the
-            // norm removed. Two things then went wrong at once. The controller
-            // recomputes `block_step_norms` from the PROJECTED step just below, so
-            // `step_hit_trust_boundary` compared `5.36e-2` against `3.926e-1` and
-            // was false for every block: the grow branch never fired and all three
-            // radii stayed byte-identical for 40 consecutive cycles while ρ ≈ 0.95
-            // said the model was excellent. And the surviving step bought no
-            // stationarity — the residual ROSE from `4.011e1` to `6.207e1` over
-            // those 40 cycles while the objective fell monotonically — so the solve
-            // exited on the residual-stall guard at cycle 39 of a 1200-cycle
-            // budget. A projected step cannot grow the radius that produced it, so
-            // the crawl is a fixed point of the controller, not a budget miss.
-            //
-            // `search_delta` is the active-set QP's chord: `candidate_beta −
-            // beta_joint` with BOTH endpoints in the convex cone, so every point on
-            // it is feasible and it needs no projection. It is available here and
-            // was passed over only because `constrained_search_delta_owns_trust_step`
-            // requires the AMBIENT spectrum to be curvature-free, which it is not on
-            // this fixture (`γ_min = −1.457e-1`, two modes, fourteen orders above
-            // the numerical floor) — even though that ambient negative curvature can
-            // be unreachable inside the cone, exactly as the face-authoritative arm
-            // above notes of its own case.
-            //
-            // So do not choose between them by a threshold on how much the
-            // projection took: rank them on the quantity the trust region already
-            // judges every step by, the predicted decrease of the same true
-            // penalized quadratic model that `predicted_reduction` uses below. The
-            // winner is by construction no worse than either candidate alone, there
-            // is no new constant, and the negative-curvature escape is kept whenever
-            // the projected Moré–Sorensen step really is the better step on the
-            // model. Scaling the chord uses ONE global scalar to the block radii,
-            // never per-block clipping: `β` and `β + search_delta` are both
-            // feasible, so cone convexity keeps `β + α·search_delta` feasible, while
-            // per-block clipping would leave the face. The two extra Hessian
-            // applications are paid only on an attempt where the projection actually
-            // moved the step.
-            if projection_moved_the_trial && search_joint_active_set.is_some() {
-                let mut chord = search_delta.clone();
-                let chord_norms = joint_trust_region_block_metric_norms(
-                    &chord,
-                    &ranges,
-                    &joint_trust_metric_diag,
-                );
-                let chord_alpha = chord_norms
-                    .iter()
-                    .zip(joint_block_trust_radii.iter())
-                    .filter(|(norm, _)| norm.is_finite() && **norm > 0.0)
-                    .map(|(norm, radius)| (radius / norm).min(1.0))
-                    .fold(1.0_f64, f64::min);
-                if chord_alpha.is_finite() && chord_alpha > 0.0 {
-                    if chord_alpha < 1.0 {
-                        chord.mapv_inplace(|value| value * chord_alpha);
-                    }
-                    let candidate_model = JointTrustRegionModel {
-                        source: effective_hessian_source,
-                        ranges: &ranges,
-                        s_lambdas: &s_lambdas,
-                        joint_bundle,
-                        jeffreys_curvature: head_jeffreys_curvature.as_ref(),
-                    };
-                    let projected_gain = candidate_model.predicted_reduction_at(
-                        &rhs,
-                        &trial_delta,
-                        &mut hpen_delta,
-                        &mut tr_penalty_scratch,
-                    );
-                    let chord_gain = candidate_model.predicted_reduction_at(
-                        &rhs,
-                        &chord,
-                        &mut hpen_delta,
-                        &mut tr_penalty_scratch,
-                    );
-                    if let Some(chord_gain) = chord_gain
-                        && chord_gain > projected_gain.unwrap_or(f64::NEG_INFINITY)
-                    {
-                        log::debug!(
-                            "[PIRLS/joint-Newton/TR cycle={} attempt={}] gam#2621 cone \
-                             projection removed the trust step's descent: projected model gain \
-                             {:?} vs feasible QP chord {:.3e} (chord α={:.3e}); taking the \
-                             chord, which needs no projection and can still reach its trust \
-                             boundary",
-                            cycle,
-                            trust_attempt,
-                            projected_gain,
-                            chord_gain,
-                            chord_alpha,
-                        );
-                        trial_delta = chord;
-                    }
                 }
             }
             if trust_attempt == 0 {
@@ -4510,7 +3575,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // comment on the preconditioned branch already promised it
                 // "preserves linear constraints when present" — this makes the
                 // implementation honor that contract.
-                let constrained_path_active = search_joint_active_set.is_some();
+                let constrained_path_active = face_model.is_some();
                 if !tried_preconditioned_descent && !constrained_path_active {
                     match joint_preconditioned_descent_delta(
                         effective_hessian_source,
@@ -4994,52 +4059,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             } else {
                 format!("r={:.3e}->{:.3e}", old_radius, joint_trust_radius)
             };
-            // Surface the TR-policy decision so future failures
-            // distinguish "TR is throttling Newton" from "TR is not
-            // the bottleneck — Newton itself finds short steps".
-            // For the large-scale linear-convergence pattern the policy
-            // is consistently `hold_inside` (ρ≈1, |δ| ≪ radius),
-            // which proves the TR is not what is keeping the step
-            // small — that came up before via "(held)" alone but
-            // the explicit decision label makes the inference
-            // immediate instead of requiring step/radius arithmetic
-            // in the reader's head.
-            //
-            // `prop_pred` is the same model's decrease at the WHOLE proposal
-            // the chord was taken from (gam#2714). When the chord is that
-            // proposal scaled to the region, a convex model reads at least
-            // `pred` there, so `prop_pred < pred` says the proposal and the
-            // model it is judged on disagree about curvature along it; read
-            // only when the line is printed.
-            let proposal_pred = if log::log_enabled!(log::Level::Debug) {
-                let mut proposal_hpen = Array1::<f64>::zeros(total_p);
-                let mut proposal_penalty_scratch = Array1::<f64>::zeros(total_p);
-                JointTrustRegionModel {
-                    source: effective_hessian_source,
-                    ranges: &ranges,
-                    s_lambdas: &s_lambdas,
-                    joint_bundle,
-                    jeffreys_curvature: head_jeffreys_curvature.as_ref(),
-                }
-                .predicted_reduction_at(
-                    &rhs,
-                    &search_delta,
-                    &mut proposal_hpen,
-                    &mut proposal_penalty_scratch,
-                )
-                .unwrap_or(f64::NAN)
-            } else {
-                f64::NAN
-            };
             let tr_attempt_sig = format!(
-                "{:<9}  ρ={:+.3e}  Δobj={:+.3e}  pred={:+.3e}  ray={:+.3e} convex={}  prop_pred={:+.3e}  {}  decision={:<22}  |δ|={:.3e}  |δ|∞={:.3e}  |prop|∞={:.3e}",
+                "{:<9}  ρ={:+.3e}  Δobj={:+.3e}  pred={:+.3e}  ray={:+.3e} convex={}  {}  decision={:<22}  |δ|={:.3e}  |δ|∞={:.3e}  |prop|∞={:.3e}",
                 phase,
                 trust_update.rho,
                 actual_reduction,
                 predicted_reduction,
                 reduction_along_ray,
                 model_certified_convex,
-                proposal_pred,
                 radius_field,
                 trust_update.decision.label(),
                 step_norm,
@@ -5135,7 +4162,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         );
                     }
                 }
-                if let Some(joint_active_set) = search_joint_active_set.as_ref() {
+                if let Some(constraints) = joint_constraints.as_ref() {
                     // Face provenance belongs to the ACCEPTED estimator state,
                     // not to the path the local QP took to its full endpoint.
                     // Globalization may accept only a strict subsegment of that
@@ -5154,11 +4181,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     // alone, while redundant co-tight observation rows never
                     // enter the cached equality system.
                     let accepted_beta = flatten_state_betas(&states, specs);
-                    let accepted_joint_active = canonical_accepted_active_rows(
-                        joint_constraints.as_ref(),
-                        &accepted_beta,
-                        joint_active_set,
-                    )?;
+                    let accepted_joint_active =
+                        canonical_accepted_active_rows(constraints, &accepted_beta)?;
                     let accepted_face = if accepted_joint_active.is_empty() {
                         None
                     } else {
