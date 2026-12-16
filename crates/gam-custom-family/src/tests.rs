@@ -1658,17 +1658,6 @@ pub(crate) struct CountingHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for CountingHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Array2::eye(2)))
@@ -1787,15 +1776,6 @@ pub(crate) struct FusedTrialWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for FusedTrialWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn directional_derivative(
         &self,
         direction: &Array1<f64>,
@@ -1958,15 +1938,6 @@ pub(crate) fn fused_trial_returns_workspace_and_exact_likelihood_together() {
 }
 
 impl ExactNewtonJointHessianWorkspace for InnerPreludeCountingWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(array![[1.0]]))
@@ -2245,15 +2216,6 @@ impl DeclaredDenseQuarticWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for DeclaredDenseQuarticWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(array![[self.served_curvature()]]))
     }
@@ -2582,17 +2544,6 @@ struct IntentRefiningHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for IntentRefiningHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.dense_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Array2::eye(2)))
@@ -6837,15 +6788,6 @@ pub(crate) struct ReturnedModeSaddleWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for ReturnedModeSaddleWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(self.hessian.clone()))
     }
@@ -7791,15 +7733,6 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
     struct FixedJointQuadraticWorkspace;
 
     impl ExactNewtonJointHessianWorkspace for FixedJointQuadraticWorkspace {
-        fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-            // No directional cache to prime, in any mode.
-            match eval_mode {
-                EvalMode::ValueOnly
-                | EvalMode::ValueAndGradient
-                | EvalMode::ValueGradientHessian => Ok(()),
-            }
-        }
-
         fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
             Ok(Some(Array2::eye(2)))
         }
