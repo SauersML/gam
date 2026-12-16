@@ -14,6 +14,18 @@
 
 use super::*;
 
+/// Only the corrector can say that a fit needs no correction, so a fit without one is refused,
+/// not scored as if it needed none.
+fn registered_corrector()
+-> Result<&'static dyn gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector, EstimationError>
+{
+    gam_problem::laplace_sampler_contract::laplace_marginal_corrector().ok_or(
+        EstimationError::HookUnregistered {
+            computation: "the block correction of the smoothing criterion",
+        },
+    )
+}
+
 impl<'a> RemlState<'a> {
     /// Adaptive, block-local Laplace-to-sampling fallback for the inner
     /// marginalization loop (issue #784).
@@ -183,6 +195,25 @@ impl<'a> RemlState<'a> {
         self.block_correction_decision
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuses before its search a fit that a missing hook would refuse at its optimum, where
+    /// the block correction is decided and the smoothing parameters' posterior is checked.
+    pub(crate) fn require_hooks(
+        &self,
+        decides_correction: bool,
+        checks_posterior: bool,
+    ) -> Result<(), EstimationError> {
+        if self.canonical_penalties.is_empty() {
+            return Ok(());
+        }
+        if decides_correction && self.block_correction_family_decline().is_none() {
+            registered_corrector()?;
+        }
+        if checks_posterior {
+            super::eval::registered_escalator()?;
+        }
+        Ok(())
     }
 
     /// Price the Laplace criterion until the search certifies its optimum, and
@@ -417,13 +448,7 @@ impl<'a> RemlState<'a> {
             return Ok((zero(), 0.0));
         }
 
-        // Only the corrector can say that this fit needs no correction, so a fit without one is
-        // refused, not scored as if it needed none.
-        let corrector = gam_problem::laplace_sampler_contract::laplace_marginal_corrector().ok_or(
-            EstimationError::HookUnregistered {
-                computation: "the block correction of the smoothing criterion",
-            },
-        )?;
+        let corrector = registered_corrector()?;
 
         // The eigensystem every step below reads: the block's directions `v_r`,
         // their curvatures `λ_r`, and the resolvent the mode and gap terms are

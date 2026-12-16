@@ -2,6 +2,13 @@ use super::*;
 use crate::model_types::SmoothingCorrectionMethod;
 use std::sync::atomic::Ordering;
 
+pub(super) fn registered_escalator()
+-> Result<&'static dyn gam_problem::rho_posterior::RhoPosteriorEscalator, EstimationError> {
+    gam_problem::rho_posterior::rho_posterior_escalator().ok_or(EstimationError::HookUnregistered {
+        computation: "the check of the smoothing parameters' posterior",
+    })
+}
+
 /// Structured outcome of [`RemlState::compute_smoothing_correction_outcome`].
 ///
 /// `FirstOrder` carries the analytic correction `J V_ρ Jᵀ` as its square-root
@@ -294,11 +301,7 @@ impl<'a> RemlState<'a> {
         if final_rho.is_empty() {
             return Ok((RhoPosteriorOutcome::NotApplicable, None));
         }
-        let escalator = gam_problem::rho_posterior::rho_posterior_escalator().ok_or(
-            EstimationError::HookUnregistered {
-                computation: "the check of the smoothing parameters' posterior",
-            },
-        )?;
+        let escalator = registered_escalator()?;
         let outer_hessian = match self.compute_lamlhessian_consistent(final_rho) {
             Ok(outer_hessian) => outer_hessian,
             Err(error) => {

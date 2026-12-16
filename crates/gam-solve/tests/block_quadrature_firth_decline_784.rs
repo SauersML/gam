@@ -22,7 +22,10 @@ use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, set_laplace_marginal_corrector,
 };
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::estimate::{EstimationError, ExternalOptimOptions, evaluate_externalgradient};
+use gam_solve::estimate::{
+    EstimationError, ExternalOptimOptions, evaluate_externalgradient,
+    optimize_external_designwith_heuristic_log_lambdas,
+};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 
@@ -130,10 +133,8 @@ fn binomial_fixture(n: usize) -> (Array1<f64>, Array2<f64>, Vec<BlockwisePenalty
     (y, x, penalties)
 }
 
-fn outer_gradient(firth_bias_reduction: Option<bool>) -> Result<Array1<f64>, EstimationError> {
-    let (y, x, penalties) = binomial_fixture(120);
-    let n = y.len();
-    let opts = ExternalOptimOptions {
+fn options(firth_bias_reduction: Option<bool>, max_iter: usize) -> ExternalOptimOptions {
+    ExternalOptimOptions {
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
@@ -145,14 +146,19 @@ fn outer_gradient(firth_bias_reduction: Option<bool>) -> Result<Array1<f64>, Est
         optimize_sas: false,
         compute_inference: true,
         skip_rho_posterior_inference: false,
-        max_iter: 300,
+        max_iter,
         tol: 1.0e-12,
         nullspace_dims: vec![0, 0],
         linear_constraints: None,
         firth_bias_reduction,
         rho_prior: Default::default(),
         persistent_warm_start_store: None,
-    };
+    }
+}
+
+fn outer_gradient(firth_bias_reduction: Option<bool>) -> Result<Array1<f64>, EstimationError> {
+    let (y, x, penalties) = binomial_fixture(120);
+    let n = y.len();
     let rho = Array1::from(vec![0.0_f64, 0.5]);
     let weights = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
@@ -162,7 +168,7 @@ fn outer_gradient(firth_bias_reduction: Option<bool>) -> Result<Array1<f64>, Est
         x,
         offset.view(),
         &penalties,
-        &opts,
+        &options(firth_bias_reduction, 300),
         &rho,
     )
 }
@@ -181,12 +187,22 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
 #[test]
 fn block_quadrature_is_declined_under_firth_and_consulted_without_it_784() {
     // Without a corrector nothing can say whether this fit needs the correction. It used to be
-    // scored as if it did not.
-    let refusal = outer_gradient(None).expect_err("a fit without a corrector is refused");
-    assert!(
-        refusal.to_string().contains("no implementation registered"),
-        "{refusal}"
+    // scored as if it did not. A search of one iteration certifies no optimum, so its refusal
+    // came before the search.
+    let (y, x, penalties) = binomial_fixture(120);
+    let search = optimize_external_designwith_heuristic_log_lambdas(
+        y.view(),
+        Array1::ones(y.len()).view(),
+        x,
+        Array1::zeros(y.len()).view(),
+        penalties,
+        None,
+        &options(None, 1),
     );
+    for refusal in [outer_gradient(None).err(), search.err()] {
+        let refusal = refusal.expect("a fit without a corrector is refused").to_string();
+        assert!(refusal.contains("the block correction of the smoothing criterion"), "{refusal}");
+    }
     outer_gradient(Some(true)).expect("a Firth fit needs no corrector");
     drop(set_laplace_marginal_corrector(Box::new(DiagnosticCounter)));
     let plain = diagnostic_calls_for(None);
