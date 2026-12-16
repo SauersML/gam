@@ -4185,14 +4185,14 @@ mod in_place_design_tests {
     #[test]
     fn in_place_transform_is_the_product_and_keeps_the_other_columns() {
         let design = design();
-        for kept in [5, 3, 0] {
-            let t = Array2::from_shape_fn((5, kept), |(i, j)| ((i * 3 + j) as f64).cos());
-            let product = design.slice(s![.., ..5]).dot(&t);
-            let expected =
-                ndarray::concatenate![Axis(1), product.view(), design.slice(s![.., 5..])];
+        for (leading, kept) in [(5, 5), (5, 3), (5, 0), (0, 0)] {
+            let t = Array2::from_shape_fn((leading, kept), |(i, j)| ((i * 3 + j) as f64).cos());
+            let product = design.slice(s![.., ..leading]).dot(&t);
+            let others = design.slice(s![.., leading..]);
+            let expected = ndarray::concatenate![Axis(1), product.view(), others];
             let got = transform_leading_columns(design.clone(), &t).expect("a narrower transform");
             assert!(largest_difference(&got, &expected) <= 1e-14);
-            assert_eq!(got.slice(s![.., kept..]), design.slice(s![.., 5..]));
+            assert_eq!(got.slice(s![.., kept..]), others);
         }
         assert!(transform_leading_columns(design, &Array2::zeros((5, 6))).is_err());
     }
