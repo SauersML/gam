@@ -10,7 +10,7 @@
 //! + degree)`, so each case still evaluates the same knots at the same abscissae
 //! it did as a standalone file.
 
-use gam::terms::basis::evaluate_bspline_basis_scalar;
+use gam::terms::basis::{SplineScratch, evaluate_bspline_basis_scalar};
 use ndarray::Array1;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -51,9 +51,10 @@ fn assert_partition_of_unity(degree: usize) {
         let low = knots[degree];
         let high = knots[knots.len() - degree - 1];
         let mut out = vec![0.0; num_basis];
+        let mut scratch = SplineScratch::new(degree);
         for _ in 0..1000 {
             let x = rng.random_range(low..high);
-            evaluate_bspline_basis_scalar(x, knots.view(), degree, &mut out)
+            evaluate_bspline_basis_scalar(x, knots.view(), degree, &mut out, &mut scratch)
                 .expect("B-spline evaluation should succeed");
             let sum: f64 = out.iter().sum();
             assert!(

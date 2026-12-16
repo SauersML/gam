@@ -22,7 +22,7 @@ use gam_problem::RhoPrior;
 
 use faer::Side;
 
-use faer::sparse::SparseColMat;
+use faer::sparse::{SparseColMat, Triplet};
 
 use ndarray::parallel::prelude::*;
 

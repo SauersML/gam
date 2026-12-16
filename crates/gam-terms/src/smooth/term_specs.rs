@@ -714,17 +714,6 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
-impl SmoothTermSpec {
-    /// Records that a basis parameter moved this term's design. Its frozen row-space
-    /// correction belongs to the design before the move
-    /// ([`ParametricResidualizationChart::correction_is_stale`]).
-    fn mark_design_moved(&mut self) {
-        if let Some(chart) = self.frozen_parametric_residualization.as_mut() {
-            chart.correction_is_stale = true;
-        }
-    }
-}
-
 /// The predict-time replay record of a span-preserving parametric
 /// orthogonalization (#2747): this term's realized block is `X·T − C·R`.
 ///
@@ -764,8 +753,7 @@ pub struct ParametricResidualizationChart {
     pub correction: Array2<f64>,
     /// Whether `correction` has stopped being the value of the fixed projection
     /// on this term's design: set when an outer search moves the term's own
-    /// basis parameters (its length scale, anisotropy or curvature) on a frozen
-    /// spec.
+    /// basis parameters (its length scale or anisotropy) on a frozen spec.
     ///
     /// `R` is a function of the realized design, so it moves with those
     /// parameters while `C` and `T` do not (the gauge's own contract,
@@ -3585,8 +3573,10 @@ pub fn set_spatial_length_scale(
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
-    if moved {
-        term.mark_design_moved();
+    // The term's design moves with its length scale, and its frozen row-space
+    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
+    if moved && let Some(chart) = term.frozen_parametric_residualization.as_mut() {
+        chart.correction_is_stale = true;
     }
     match &mut term.basis {
         SmoothBasisSpec::ThinPlate { spec, .. } => {
@@ -3922,12 +3912,12 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    if cc.kappa == next_kappa {
-        return Ok(false);
+    if cc.kappa != next_kappa {
+        cc.kappa = next_kappa;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    cc.kappa = next_kappa;
-    term.mark_design_moved();
-    Ok(true)
 }
 
 pub(crate) fn spatial_identifiability_policy(
@@ -4293,8 +4283,12 @@ pub fn set_spatial_aniso_log_scales(
         SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.as_ref(),
         _ => None,
     };
-    if current != Some(&eta) {
-        term.mark_design_moved();
+    // The term's design moves with its anisotropy, and its frozen row-space
+    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
+    if current != Some(&eta)
+        && let Some(chart) = term.frozen_parametric_residualization.as_mut()
+    {
+        chart.correction_is_stale = true;
     }
     match &mut term.basis {
         SmoothBasisSpec::Matern { spec, .. } => {
@@ -5841,6 +5835,24 @@ pub(crate) fn tensor_product_design_from_sparse_marginals(
     })
 }
 
+pub(crate) fn dense_local_margin_to_sparse(
+    dense: &Array2<f64>,
+) -> Result<SparseColMat<usize, f64>, BasisError> {
+    let expected_row_nnz = dense.ncols().min(4);
+    let mut triplets =
+        Vec::<Triplet<usize, usize, f64>>::with_capacity(dense.nrows() * expected_row_nnz);
+    for ((row, col), &value) in dense.indexed_iter() {
+        if value != 0.0 {
+            triplets.push(Triplet::new(row, col, value));
+        }
+    }
+    SparseColMat::try_new_from_triplets(dense.nrows(), dense.ncols(), &triplets).map_err(|e| {
+        BasisError::SparseCreation(format!(
+            "failed to convert tensor marginal design to sparse form: {e:?}"
+        ))
+    })
+}
+
 /// One margin's factors in the te and t2 tensor penalties. Every factor is a
 /// functional of the margin's functions, never of its coefficients (SPEC rule 5).
 struct TensorMarginSeparableFactors {
@@ -6453,10 +6465,18 @@ pub(crate) fn build_tensor_bspline_basis(
         // marginal cache used by `tensor_product_design_from_marginals`
         // and `TensorProductDesignOperator`.
         let dense_marginal = built.design.to_dense();
-        let sparse_view = built.design.as_sparse().map(|sparse| {
-            let inner: &SparseColMat<usize, f64> = sparse;
-            inner.clone()
-        });
+        let sparse_view: Option<SparseColMat<usize, f64>> = match built.design.as_sparse() {
+            Some(sd) => {
+                let inner: &SparseColMat<usize, f64> = sd;
+                Some(inner.clone())
+            }
+            None => match (&marginalspec.knotspec, marginal_periodic) {
+                (BSplineKnotSpec::PeriodicUniform { .. }, _) | (_, Some(_)) => {
+                    Some(dense_local_margin_to_sparse(&dense_marginal)?)
+                }
+                _ => None,
+            },
+        };
         marginal_sparse.push(sparse_view);
         marginal_designs.push(dense_marginal);
         // A periodic margin carries the plain derivative roughness `∮(f^{(m)})²`,

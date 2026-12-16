@@ -5,8 +5,8 @@
 //! coordinates are fitted jointly as one vector-valued Gaussian GAM with one smoothing
 //! parameter per smooth shared across every coordinate
 //! ([`gam_models::response_geometry::fit_shared_tangent_reml`]), and predictions are
-//! mapped back onto the manifold. A constant-curvature geometry that names no curvature has it
-//! estimated from the spread of the responses, in a formula without terms.
+//! mapped back onto the manifold. For a constant-curvature geometry the curvature is an
+//! estimand: `κ̂` is fitted from the responses first and the tangent chart is built at it.
 //!
 //! The fitted model is one container ([`ResponseGeometryModel`]) that every front door
 //! saves, loads, predicts and summarizes through; it embeds the scalar template model
@@ -23,9 +23,8 @@ use gam_models::response_geometry::{
     SharedTangentPenalty, SharedTangentRemlRequest, fit_shared_tangent_reml,
 };
 use gam_solve::estimate::EstimationError;
-use gam_terms::inference::formula_dsl::parse_formula;
 use gam_terms::smooth::TermCollectionDesign;
-use ndarray::{Array1, Array2, Array3, ArrayView1, Axis};
+use ndarray::{Array1, Array2, Array3, Axis};
 use serde::{Deserialize, Serialize};
 
 /// Schema tag of the saved response-geometry container.
@@ -407,22 +406,10 @@ pub fn fit_response_geometry(
     for (index, name) in request.response_columns.iter().enumerate() {
         y.column_mut(index).assign(&column(dataset, name)?);
     }
+    // Curvature as an estimand (#944, #1104): κ̂ comes from the responses, and the tangent
+    // chart is built at it.
     let label = request.geometry.trim().to_ascii_lowercase();
-    let estimates_curvature = label
-        .strip_prefix("constant_curvature")
-        .is_some_and(|given| !given.contains("kappa") && !given.contains("curvature"));
-    let (geometry, curvature) = if estimates_curvature {
-        // The criterion scores the responses as noise around one point. A curve they follow
-        // counts as noise too, and moves the estimate far from the truth.
-        let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
-        if !parsed.terms.is_empty() {
-            return Err(ResponseGeometryError::Invalid(
-                "the curvature of the response space cannot be estimated beside predictors; name \
-                 it, as in constant_curvature(kappa=-1), or estimate it with a formula without \
-                 terms (y ~ 1)"
-                    .to_string(),
-            ));
-        }
+    let (geometry, curvature) = if label.split('(').next() == Some("constant_curvature") {
         let dim = match ResponseManifold::parse(&label, n_columns)? {
             ResponseManifold::ConstantCurvature { dim, .. } => dim,
             other => {
@@ -463,8 +450,7 @@ pub fn fit_response_geometry(
         (label, None)
     };
     // The chart origin of a weighted fit is the weighted intrinsic mean, where the
-    // weighted mass lives (#2125); the tangent regression reads the same weights. An
-    // estimated curvature belongs to the origin it was estimated at.
+    // weighted mass lives (#2125); the tangent regression reads the same weights.
     let weights = fit_config
         .weight_column
         .as_deref()
@@ -473,9 +459,7 @@ pub fn fit_response_geometry(
     let (tangent, base_point, coordinates) = log_map(
         y.view(),
         &geometry,
-        curvature
-            .as_ref()
-            .map(|estimate| ArrayView1::from(&estimate.base_point)),
+        None,
         request.coordinates.as_deref(),
         request.reference,
         weights.as_ref().map(|w| w.view()),
