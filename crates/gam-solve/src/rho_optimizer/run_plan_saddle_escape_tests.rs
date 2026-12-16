@@ -191,10 +191,14 @@ fn run_bimodal_terminal(owns_terminal: bool) -> (f64, f64) {
         finalize_installed: Arc::clone(&finalize_installed),
     };
     // Seed AT the stationary point (∇ = ρ = 0) so the outer search certifies
-    // at iteration 0 and control passes straight into the terminal sequence.
+    // at iteration 0 and control passes straight into the terminal sequence. The
+    // box leaves less than one e-fold to either side, so the walk along level tails
+    // evaluates nothing: each of its evaluations would flip the basin once more, and
+    // the two values compared here would agree or not by its parity.
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_bounds(array![-0.9], array![0.9])
         .with_initial_rho(array![0.0]);
     let result = problem
         .run(&mut obj, "bimodal-terminal")
@@ -1726,10 +1730,15 @@ fn a_curvature_the_criterion_cannot_resolve_certifies_when_no_trial_evaluates_30
         None,
         "an unresolvable verdict is not a PSD claim"
     );
+    // The adjudicator itself evaluates nothing here
+    // (`saddle_adjudication_unresolvable_3036_tests` pins that). The planted point is
+    // level in its only coordinate, so the certificate also asks whether it sits on a
+    // tail (`flat_tail`), and that walk ends at its first refused trial each way.
     assert_eq!(
         off_point.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "resolvability is decided from the eigenvalue and the resolution, before any trial"
+        2,
+        "resolvability is decided from the eigenvalue and the resolution, before any trial; \
+         only the tail walk may ask, once each way"
     );
 }
 

@@ -602,6 +602,28 @@ fn the_inner_residual_energy_is_charged_to_the_objective_band_2954() {
     );
 }
 
+/// Where the value's own error is above `τ_stat` the curvature rung certifies at that error,
+/// and the certificate still says how far its value can sit above the minimum: a basis fitted
+/// there is compared with a larger one by that bound (#3993). `V = n·(0.6 + ½ρ²)` with an inner
+/// residual energy of `0.01 = 40·τ_stat`: at `ρ = 2e-3` and `3e-3` the decrease left, `½·n·ρ²`,
+/// is `4e-3` and `9e-3`, and `λ̂²` twice that, below and above the error.
+#[test]
+fn a_point_certified_at_the_criterions_own_error_records_its_bound_3993() {
+    const QUADRATIC_3993: fn(f64) -> [f64; 3] = |rho| [0.6 + 0.5 * rho * rho, rho, 1.0];
+    let energy = 40.0 * TAU_STAT_2954;
+    for theta in [2.0e-3, 3.0e-3] {
+        let (outcome, standing) =
+            certify_scripted_2954(2_000, theta, (-20.0, 20.0), None, QUADRATIC_3993, Some(energy));
+        let certificate = outcome.expect("the decrease left is below the criterion's error");
+        assert_eq!(certificate.stationarity.rung().label, "curvature-resolvability");
+        assert_eq!(standing[0], theta, "certified where it stands");
+        let bound = certificate.criterion_error.expect("the decrement bounds the decrease left");
+        let left = 1_000.0 * theta * theta;
+        assert!(bound.decrease_left >= left && bound.decrease_left <= 2.1 * left, "{bound:?}");
+        assert!(bound.value_band >= energy, "{bound:?}");
+    }
+}
+
 /// `V = n·(0.6 + ½ρ²)`, handed over where `λ̂² = n·ρ² = 1.5·tol`, with `tol` the
 /// decrease the verdict may leave to the minimum. The decrement bounds the
 /// decrease left, `V − V* = ½λ̂²` here, only up to the factor two a general
