@@ -3993,10 +3993,7 @@ impl FittedModel {
     /// η-variance scale. Terms not yet frozen (no `frozen_quadrature` or
     /// non-`UserProvided` centers) are skipped with a warning. Returns
     /// `Ok(None)` when no measure-jet term contributes, so the request's
-    /// `extrapolation_variance` stays `None`. A model whose predictor cannot add
-    /// the term to its band (any class but `Standard`, or a link wiggle: their
-    /// generic interval drivers refuse it) also returns `Ok(None)`, with a
-    /// warning that its band omits the term.
+    /// `extrapolation_variance` stays `None`.
     ///
     /// `data` must be the RAW (unclipped) prediction matrix in prediction
     /// column order — clipping to the training ranges would freeze the
@@ -4023,16 +4020,6 @@ impl FittedModel {
                 .iter()
                 .any(|t| matches!(t.basis, SmoothBasisSpec::MeasureJet { .. }))
         {
-            return Ok(None);
-        }
-        // Only a standard model without a link wiggle adds this term to its band;
-        // the others refuse it.
-        if self.predict_model_class() != PredictModelClass::Standard || self.has_link_wiggle() {
-            log::debug!(
-                "measure-jet extrapolation variance is fused only by the standard, \
-                 link-wiggle-free predictor; the {:?} model's interval omits it",
-                self.predict_model_class()
-            );
             return Ok(None);
         }
         let fit = self

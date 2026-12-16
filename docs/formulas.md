@@ -265,6 +265,8 @@ Not everything has this yet. In the following cases a new group has the effect 0
 is **missing** from the mean and the intervals, which are then too narrow for it: location-scale,
 survival, marginal-slope, transformation-normal and multinomial models; fits with a shape
 constraint or a flexible link; `s(x, site, bs="re")`; and draws (`sample`, `sample_replicates`).
+The variance that a measure-jet term adds away from its data is missing in the same models and
+fits.
 
 `factor()` and `group()` take no options: the penalty
 strength is always estimated, so `factor(site, k=3)` is rejected as an
