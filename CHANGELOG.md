@@ -31,7 +31,10 @@
   - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`: the smooth that
     takes the latent says where its coordinates repeat. A latent of a sphere smooth was kept on the
     unit circle instead of on latitudes and longitudes, and one of a smooth with several periodic
-    axes was not wrapped.
+    axes was not wrapped. The derivative that moves the points was wrong for a closed axis of a
+    Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power and scales per
+    axis; it now comes from the same basis as the design, and spherical harmonics and `bs=cr`
+    have one too.
   - **Errors.** A check in the Python layer raises the same classes as the engine: `DataError` for
     the contents of a table, `FormulaError` for an argument, `SchemaMismatchError` for a table
     that does not fit the model. All are still `ValueError`.

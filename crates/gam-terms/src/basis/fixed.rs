@@ -20,6 +20,8 @@ pub enum FixedBasis {
         degree: usize,
         penalty_order: usize,
     },
+    /// A cubic spline given by its values at the knots.
+    CubicRegression(CubicRegressionBasis),
     /// The products of one function of each axis; the function of the last axis varies fastest.
     Tensor(Vec<FixedBasis>),
     Duchon(FixedDuchonBasis),
@@ -103,7 +105,7 @@ impl FixedBasis {
     /// How many coordinates a point has.
     pub fn dim(&self) -> usize {
         match self {
-            Self::BSpline { .. } | Self::ClosedBSpline { .. } => 1,
+            Self::BSpline { .. } | Self::ClosedBSpline { .. } | Self::CubicRegression(_) => 1,
             Self::Tensor(margins) => margins.len(),
             Self::Duchon(basis) => basis.dim(),
             Self::Matern { centers, .. } => centers.ncols(),
@@ -116,9 +118,25 @@ impl FixedBasis {
         match self {
             Self::BSpline { knots, degree, .. } => knots.len() - degree - 1,
             Self::ClosedBSpline { functions, .. } | Self::Sphere { functions, .. } => *functions,
+            Self::CubicRegression(basis) => basis.knots.len(),
             Self::Tensor(margins) => margins.iter().map(Self::columns).product(),
             Self::Duchon(basis) => basis.columns(),
             Self::Matern { centers, .. } => centers.nrows(),
+        }
+    }
+
+    /// Whether the design has a derivative at every point. A straight piece ends in a kink, and a
+    /// kernel can have a cone point or a pole at its center.
+    pub fn is_differentiable(&self) -> bool {
+        match self {
+            Self::BSpline { degree, .. } | Self::ClosedBSpline { degree, .. } => *degree > 1,
+            Self::CubicRegression(_) => true,
+            Self::Tensor(margins) => margins.iter().all(Self::is_differentiable),
+            Self::Duchon(basis) => basis.is_differentiable(),
+            Self::Matern { nu, .. } => !matches!(nu, MaternNu::Half),
+            Self::Sphere { spec, .. } => {
+                spec.method == SphereMethod::Harmonic || spec.penalty_order > 1
+            }
         }
     }
 
@@ -141,6 +159,7 @@ impl FixedBasis {
                 domain.1 - domain.0,
                 *penalty_order,
             ),
+            Self::CubicRegression(basis) => Ok(basis.penalty()),
             Self::Tensor(_) => crate::bail_invalid_basis!(
                 "a tensor product has one penalty for each axis; take the penalty of a margin"
             ),
@@ -207,6 +226,9 @@ impl FixedBasis {
                     return Ok(design.insert_axis(Axis(2)));
                 }
                 periodic_bspline_derivative_nd(points, *domain, *degree, *functions, order)
+            }
+            Self::CubicRegression(basis) => {
+                Ok(basis.partials(points.column(0), order).insert_axis(Axis(2)))
             }
             Self::Tensor(margins) => {
                 let dim = margins.len();
@@ -310,6 +332,12 @@ mod tests {
         };
         let closed =
             || FixedBasis::closed_bspline((-0.1, 1.4), 6, 3, 2).expect("a closed spline");
+        // The points reach beyond these knots.
+        let values = || {
+            CubicRegressionBasis::new(Array1::from(vec![0.2, 0.35, 0.6, 0.75]))
+                .map(FixedBasis::CubicRegression)
+                .expect("a cubic regression spline")
+        };
         let line = |dim: usize| vec![None; dim];
         // Every kernel of the constructor: (centers, m, periods, length_scale, power).
         let duchons = [
@@ -335,7 +363,8 @@ mod tests {
         let mut bases = vec![
             open(3),
             closed(),
-            FixedBasis::Tensor(vec![open(3), closed(), open(2)]),
+            values(),
+            FixedBasis::Tensor(vec![open(2), closed(), values()]),
             FixedBasis::matern(scattered(6, 2, 0.2), MaternNu::FiveHalves, 0.8)
                 .expect("a Matérn basis"),
             sphere(None),

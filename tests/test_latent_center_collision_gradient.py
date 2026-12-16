@@ -9,12 +9,6 @@ row's gradient `∂φ(‖t − c‖)/∂t` has norm `|φ'(r)|`:
   fit proceeds;
 * a kernel with a cone point at the center (Matérn ν = 1/2) has no gradient there,
   and the fit is refused by name when the latent operator is built.
-
-Before, both classes died on "fit_table panicked inside Rust boundary: ...
-DegenerateAtCollision": the collision classifier read the Duchon block's
-opposite-signed ψ-scaling exponent and demanded a finite Hessian scalar where the
-gradient needs only `φ'(0⁺) = 0`, and `LatentCoordDerivativeOp::materialize_local`
-turned the error into a panic.
 """
 
 from __future__ import annotations

@@ -1391,6 +1391,12 @@ fn unit_mean_weights(
     }
     match weights {
         None => Ok(Array1::ones(rows)),
+        // Such a row would still count in the volume terms and bound the search.
+        Some(given) if given.iter().any(|&weight| weight == 0.0) => {
+            Err(ResponseGeometryError::InvalidInput(
+                "a row of weight zero has no part in a curvature estimate; leave it out".into(),
+            ))
+        }
         Some(_) => crate::normalize_weights(rows, weights)
             .map(|shares| shares * rows as f64)
             .map_err(ResponseGeometryError::InvalidInput),

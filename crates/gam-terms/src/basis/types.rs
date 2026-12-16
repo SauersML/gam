@@ -913,8 +913,8 @@ pub enum SpatialIdentifiability {
 }
 
 pub(crate) use sphere_half_angle::{
-    SphereTrig, ambient_half_angle_separation, half_angle_partials, half_angle_second_partials,
-    half_angle_separation, half_angle_separation_scalar,
+    SphereTrig, half_angle_partials, half_angle_second_partials, half_angle_separation,
+    half_angle_separation_scalar,
 };
 
 pub(crate) use sphere_kernels::{
@@ -1639,10 +1639,6 @@ pub enum BasisMetadata {
         /// serde-serialized, so it carries no `#[serde]` attributes).
         is_cr: Vec<bool>,
         identifiability_transform: Option<Array2<f64>>,
-    },
-    SphereHarmonics {
-        max_degree: usize,
-        radians: bool,
     },
     /// Wrap an inner basis metadata to record a multiplicative `by` (continuous or
     /// factor) along a column of the dataset.

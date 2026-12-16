@@ -15,7 +15,7 @@ pub struct FixedDuchonBasis {
     order: usize,
     kernel: Kernel,
     /// Spans the kernel coefficients orthogonal to the polynomials at the centers.
-    z: Array2<f64>,
+    pub(crate) z: Array2<f64>,
     /// The exponents of each free monomial, one per axis.
     monomials: Vec<Vec<usize>>,
     /// Where the monomials are centered, as in a formula smooth: at the mean of the centers, or at
@@ -190,6 +190,17 @@ impl FixedDuchonBasis {
     /// How many columns the design has.
     pub fn columns(&self) -> usize {
         self.z.ncols() + self.monomials.len()
+    }
+
+    /// Whether the kernel has a gradient at its center: near it the kernel is `r^(2(m + s) − d)`,
+    /// or `r^(2m − 1)` along each axis.
+    pub fn is_differentiable(&self) -> bool {
+        let exponent = |power: f64| 2.0 * (self.order as f64 + power) - self.dim() as f64;
+        match &self.kernel {
+            Kernel::PerAxis { .. } => self.order > 1,
+            Kernel::Power { power, .. } => exponent(*power) > 1.0,
+            Kernel::Blended { power, .. } => exponent(*power as f64) > 1.0,
+        }
     }
 
     /// The matrix `S` with `βᵀSβ` the squared norm of `f = Φ·β` in the kernel's native space, in

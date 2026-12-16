@@ -284,10 +284,8 @@ pub(crate) fn radial_basis_cartesian_derivative(
 /// where `r_{nk} = ‖t_n − c_k‖_2`.
 ///
 /// This is the load-bearing primitive for differentiating a Duchon design
-/// against its *first* kernel argument (i.e. per-row latent coordinates
-/// `t_n`); the full per-row gradient is reconstructed at the call site as
-/// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}` (see
-/// `crate::latent::LatentCoordValues::design_gradient_wrt_t`).
+/// against its *first* kernel argument; the full per-row gradient is
+/// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}`.
 ///
 /// `length_scale = None` selects the scale-free pure-Duchon spectrum.
 ///
@@ -1265,84 +1263,6 @@ pub fn matern_input_location_hessian_nd(
                         value += q * weights[a];
                     }
                     out[[n, k, a, c]] = value;
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// N-D Sobolev-sphere first-derivative jet `∂Φ/∂t` per row, on the unit
-/// sphere `S^{dim−1}`.
-///
-/// `points` is `(n_rows, dim)` ambient unit vectors `t_n ∈ ℝ^dim`,
-/// `centers` is `(n_centers, dim)` ambient unit vectors `c_k`. The kernel is a
-/// function of `u = sin²(γ/2) = |t − c|²/4`, and the chain rule gives
-///
-/// ```text
-///     ∂Φ_{n,k} / ∂t_n = dK/du · ∂u/∂t_n = −½ · dK/du · c_k,
-/// ```
-///
-/// since `u = (1 − t·c)/2`. Taking the separation as `|t − c|²/4` rather than
-/// as `1 − t·c` is the ambient twin of the lat/lon fix in #2489: it is a sum of
-/// squares, so it resolves nearby points to full relative precision and is
-/// exactly `0` for a row that coincides with a center — which is the ordinary
-/// case, since centers are selected from the data.
-///
-/// When `project_to_tangent` is `true`, each per-row gradient is projected
-/// through [`crate::latent::LatentManifold::Sphere`] onto
-/// `T_{t_n} S^{dim-1}` as `g − (g · t_n) t_n`, which is the correct
-/// Riemannian input-location derivative for embedded-sphere latent updates.
-/// Passing `false` returns the un-projected ambient jet.
-///
-/// Returned tensor shape: `(n_rows, n_centers, dim)`.
-pub fn sphere_first_derivative_nd(
-    points: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    penalty_order: usize,
-    project_to_tangent: bool,
-) -> Result<Array3<f64>, BasisError> {
-    let n_rows = points.nrows();
-    let n_centers = centers.nrows();
-    let dim = points.ncols();
-    if !(1..=4).contains(&penalty_order) {
-        crate::bail_invalid_basis!(
-            "sphere_first_derivative_nd: penalty_order must be in 1..=4; got {penalty_order}"
-        );
-    }
-    if dim == 0 {
-        crate::bail_invalid_basis!(
-            "sphere_first_derivative_nd: points must have at least one column".into(),
-        );
-    }
-    if centers.ncols() != dim {
-        crate::bail_invalid_basis!(
-            "sphere_first_derivative_nd: points have dim {} but centers have dim {}",
-            dim,
-            centers.ncols()
-        );
-    }
-    let tangent_projector =
-        project_to_tangent.then_some(crate::latent::LatentManifold::Sphere { dim });
-    let mut out = Array3::<f64>::zeros((n_rows, n_centers, dim));
-    let mut ambient = Array1::<f64>::zeros(dim);
-    for n in 0..n_rows {
-        for k in 0..n_centers {
-            let sep = ambient_half_angle_separation(points.row(n), centers.row(k));
-            let dk_du = wahba_sphere_kernel_sobolev_derivative_dhav(sep, penalty_order);
-            // ∂u/∂t_a = −c_a/2, from u = (1 − t·c)/2.
-            let dk = -0.5 * dk_du;
-            for a in 0..dim {
-                ambient[a] = dk * centers[[k, a]];
-            }
-            if let Some(manifold) = &tangent_projector {
-                let tangent = manifold.project_to_tangent(points.row(n), ambient.view());
-                for a in 0..dim {
-                    out[[n, k, a]] = tangent[a];
-                }
-            } else {
-                for a in 0..dim {
-                    out[[n, k, a]] = ambient[a];
                 }
             }
         }

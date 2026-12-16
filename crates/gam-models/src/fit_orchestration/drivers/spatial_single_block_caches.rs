@@ -715,18 +715,13 @@ impl SingleBlockLatentCoordDesignCache {
                         rebuilt_width
                     );
                 }
-                let hyper_dirs = try_build_latent_coord_hyper_dirs(
-                    latent.clone(),
+                let hyper_dirs = latent_coord_hyper_dirs(
+                    &latent,
                     &spec,
                     &rebuilt,
-                    &[term_index],
+                    term_index,
                     analytic_rho_count,
-                )?
-                .ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "failed to build latent-coordinate hyper_dirs".to_string(),
-                    )
-                })?;
+                )?;
                 Ok(gam_solve::latent_cache::ComputedLatentDesign {
                     design: rebuilt,
                     hyper_dirs,
