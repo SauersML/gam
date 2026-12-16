@@ -499,10 +499,8 @@ pub fn bessel_i0_log_and_ratio(eta: f64) -> (f64, f64) {
 /// recurrence, cosine initial guess). Returns `(nodes, weights)` with nodes
 /// ascending; for odd `n` the central node is exactly `0.0`.
 ///
-/// Canonical home for the routine previously triplicated in
-/// `gam-terms/basis/closed_form_penalty.rs`, `gam-model-kernels/
-/// cubic_cell_kernel.rs`, and `gam-models/survival/base.rs`; this copy runs
-/// Newton until a step stops contracting, with no pass cap or step threshold.
+/// Newton runs until a step stops contracting, with no pass cap or step
+/// threshold.
 pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut tmp: Vec<(f64, f64)> = Vec::with_capacity(n);
     let half = n.div_ceil(2);

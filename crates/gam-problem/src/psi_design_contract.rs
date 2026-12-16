@@ -1,5 +1,5 @@
 //! The neutral ψ (hyperparameter) design-derivative contract carriers and
-//! operator traits shared by the `CustomFamily` trait layer (`gam-model-api`)
+//! operator traits shared by the `CustomFamily` trait layer
 //! and the solver: the per-block ψ-derivative carrier, the matrix-free
 //! `CustomFamilyPsiDerivativeOperator` trait (+ its dense-materialization
 //! extension), and the joint-Hessian source-preference / materialization-intent

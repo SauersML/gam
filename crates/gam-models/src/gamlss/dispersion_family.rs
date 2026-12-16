@@ -1726,7 +1726,7 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
                 }
             };
             let inverse_link = InverseLink::Standard(link);
-            let likelihood = gam_spec::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+            let likelihood = gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
                 response,
                 inverse_link.clone(),
             ));

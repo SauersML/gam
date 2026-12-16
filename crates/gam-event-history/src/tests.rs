@@ -23,7 +23,7 @@ use super::forecast::{
 use super::predictor::EventHistoryPredictor;
 use super::marginal::{Evaluation, SubjectInputs, subject_marginal};
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
-use gam_model_api::families::custom_family::BlockwiseFitOptions;
+use gam_problem::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
 use gam_math::jet_scalar::{OneSeed, TwoSeed};
 use gam_math::nested_dual::JetField;
@@ -2825,11 +2825,11 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
 #[derive(Clone)]
 struct Traced(EventHistoryFamily);
 
-impl gam_model_api::families::custom_family::CustomFamily for Traced {
+impl gam_problem::custom_family::CustomFamily for Traced {
     fn evaluate(
         &self,
         block_states: &[ParameterBlockState],
-    ) -> Result<gam_model_api::families::custom_family::FamilyEvaluation, String> {
+    ) -> Result<gam_problem::custom_family::FamilyEvaluation, String> {
         let out = self.0.evaluate(block_states)?;
         emit(&format!(
             "[trace] evaluate latent={:?} beta={:?} ll={}",
@@ -2909,7 +2909,7 @@ impl gam_model_api::families::custom_family::CustomFamily for Traced {
         &self,
         block_states: &[ParameterBlockState],
         specs: &[gam_problem::ParameterBlockSpec],
-    ) -> Result<Option<gam_model_api::families::custom_family::ExactNewtonJointGradientEvaluation>, String> {
+    ) -> Result<Option<gam_problem::custom_family::ExactNewtonJointGradientEvaluation>, String> {
         self.0
             .exact_newton_joint_gradient_evaluation(block_states, specs)
     }
@@ -2966,7 +2966,7 @@ fn traced_fixed_lambda_inner_solve_on_the_null_cohort() {
         )
         .expect("latent spec"),
     ];
-    let options = gam_model_api::families::custom_family::BlockwiseFitOptions::default();
+    let options = gam_problem::custom_family::BlockwiseFitOptions::default();
     let result = gam_custom_family::fit_custom_family_fixed_log_lambdas(
         &Traced(family),
         &specs,
@@ -3120,7 +3120,7 @@ fn traced_fixed_lambda_inner_solve_on_the_loaded_cohort_reports_its_cost() {
         )
         .expect("latent spec"),
     ];
-    let options = gam_model_api::families::custom_family::BlockwiseFitOptions::default();
+    let options = gam_problem::custom_family::BlockwiseFitOptions::default();
     let clock = std::time::Instant::now();
     let traced = Traced(family);
     let result =
