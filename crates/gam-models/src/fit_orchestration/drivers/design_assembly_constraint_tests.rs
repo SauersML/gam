@@ -2512,7 +2512,6 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };

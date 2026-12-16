@@ -254,7 +254,6 @@ jobs:
           RUNTIME_ARTIFACT: ${{ needs.resolve-runtime.outputs.artifact }}
         run: |
           set -euo pipefail
-          rm -rf dist
           mkdir -p dist target/release
           gh run download "$RUNTIME_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "$RUNTIME_ARTIFACT" \
