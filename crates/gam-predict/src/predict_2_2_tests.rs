@@ -3,7 +3,7 @@ use crate::{
     InferenceCovarianceMode, IntervalReference, PredictPosteriorMeanResult,
     PredictUncertaintyOptions, enrich_posterior_mean_bounds, predict_gamwith_uncertainty,
 };
-use gam_spec::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, array};
 
 fn like(response: ResponseFamily, link: StandardLink) -> LikelihoodSpec {
