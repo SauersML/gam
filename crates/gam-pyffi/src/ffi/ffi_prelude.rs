@@ -135,7 +135,7 @@ pub(crate) use pyo3::exceptions::{PyTypeError, PyValueError};
 
 pub(crate) use pyo3::prelude::*;
 
-pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyType};
+pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyType};
 
 pub(crate) use serde::{Deserialize, Serialize};
 

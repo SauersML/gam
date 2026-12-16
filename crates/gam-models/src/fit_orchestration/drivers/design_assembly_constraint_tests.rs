@@ -2091,8 +2091,7 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
     };
     let design = build_term_collection_design(data.view(), &spec_collection)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic tensor design", e));
-    let sd = &design.smooth;
-    let dense = sd.term_designs[0].to_dense();
+    let dense = design.smooth.term_designs[0].to_dense();
     assert_eq!(dense.ncols(), 56);
     for j in 0..dense.ncols() {
         assert!((dense[[0, j]] - dense[[1, j]]).abs() < 1e-12);
@@ -2103,10 +2102,10 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
     // over the other margin (#3951): the part along the other margin's penalty-null
     // functions (the constant, for a periodic margin) and the part along their
     // complement. Two margins, two parts each, and no double penalty.
-    let mut sources: Vec<(usize, Vec<usize>)> = sd
-        .penaltyinfo
+    let penalties = &design.smooth.terms[0].active_penalties;
+    let mut sources: Vec<(usize, Vec<usize>)> = penalties
         .iter()
-        .map(|info| match &info.penalty.source {
+        .map(|penalty| match &penalty.info.source {
             gam_terms::basis::PenaltySource::TensorMarginal { dim, range_margins } => {
                 (*dim, range_margins.clone())
             }
@@ -2120,7 +2119,7 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
         "a te() of two periodic margins carries each margin's roughness split over the \
          other margin's null and range functions"
     );
-    assert!(sd.penalties.iter().all(|p| p.local.nrows() == 56));
+    assert!(penalties.iter().all(|penalty| penalty.matrix.nrows() == 56));
 
     let frozen = freeze_term_collection_from_design(&spec_collection, &design)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze periodic tensor", e));

@@ -1191,8 +1191,6 @@ error_to_pyerr!(
 // Arrays whose shapes do not fit together: the caller's arrays, or ones sized
 // from the caller's `n_obs` / `latent_dim`.
 error_to_pyerr!(shape_error_to_pyerr, ndarray::ShapeError, DataError);
-// A JSON payload the caller handed in (a saved model, a spec) that does not parse.
-error_to_pyerr!(serde_json_error_to_pyerr, serde_json::Error, FormulaError);
 
 /// A survival fit's refusal takes the class of its fit category.
 pub(crate) fn survival_error_to_pyerr(err: gam::families::survival::SurvivalError) -> PyErr {
