@@ -954,8 +954,8 @@ pub(crate) fn conditioning_gate_weight_fourth(
 /// Whether the Jeffreys term is provably the zero term at this Hessian. `dense` forms `H`, or
 /// declines with `None`.
 ///
-/// The conditioning gate is off once `λ_min` reaches both [`CONDITIONING_GATE_ABSOLUTE_CLEAR`] and
-/// [`CONDITIONING_GATE_RELATIVE_CLEAR`]`·λ_max`. `λ_max ≤ ‖H‖_F`, and a Cholesky factor of `H − τI`
+/// The conditioning gate is off once `λ_min` reaches both `CONDITIONING_GATE_ABSOLUTE_CLEAR` and
+/// `CONDITIONING_GATE_RELATIVE_CLEAR·λ_max`. `λ_max ≤ ‖H‖_F`, and a Cholesky factor of `H − τI`
 /// proves `λ_min ≥ τ` up to its backward error `γ·tr H` (Higham, *ASNA* 2nd ed., Thm 10.3), so one
 /// factorization decides. A few products with `H` cannot: a small Ritz residual places some
 /// eigenvalue near the Ritz value and says nothing about a smaller one. When the factorization
