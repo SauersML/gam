@@ -1311,6 +1311,50 @@ mod tests {
         assert_mean(&gammas(1), free, 5.0, "mean of the free G");
     }
 
+    /// Every variance of a Gaussian whose scales differ by `10⁴` is recovered from a
+    /// reference that has four of the five wrong by four times, so the draws come from
+    /// a refitted metric far from the identity.
+    #[test]
+    fn every_variance_of_unequal_scales_is_recovered_from_a_wrong_reference() {
+        let scales = array![0.01, 0.1, 1.0, 10.0, 100.0];
+        let precision = scales.mapv(|scale: f64| scale.powi(-2));
+        let center = Array1::<f64>::zeros(scales.len());
+        let hessian = Array2::from_diag(&(&precision * &array![4.0, 0.25, 1.0, 0.25, 4.0]));
+        let evaluator = || -> LogDensity<'_> {
+            let precision = precision.clone();
+            Box::new(move |beta, gradient| {
+                gradient.assign(&-(beta * &precision));
+                Some(0.5 * beta.dot(gradient))
+            })
+        };
+        let draws = sample_reflective_hmc(
+            &GaussianReference {
+                center: &center,
+                penalized_hessian: &hessian,
+                sqrt_scale: 1.0,
+            },
+            &center,
+            None,
+            Some(&evaluator),
+            4000,
+            20,
+        )
+        .expect("draws")
+        .chains;
+        // The mean is known to be zero, so x²/σ² has mean 1 and variance 2.
+        let squares = &draws * &draws * &precision;
+        for (axis, (_, ess)) in split_rhat_and_ess(squares.view()).into_iter().enumerate() {
+            let ratio = squares.index_axis(Axis(2), axis).mean().expect("draws");
+            let band = 5.0 * (2.0 / ess).sqrt();
+            assert!(band < 0.4, "scale {}: band {band} is too wide", scales[axis]);
+            assert!(
+                (ratio - 1.0).abs() < band,
+                "scale {}: sampled over true variance {ratio}, band {band}",
+                scales[axis]
+            );
+        }
+    }
+
     #[test]
     fn a_seed_reproduces_its_draws() {
         let draws = |seed| log_gamma_draws(None, 50, seed).0;
