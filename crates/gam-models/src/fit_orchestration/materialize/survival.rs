@@ -299,23 +299,49 @@ pub(crate) fn materialize_survival<'a>(
             ),
         )?;
     }
-    // The threshold and log-sigma time margins exist only in the location-scale
-    // likelihood. Every other mode would build the template and drop it.
-    if survival_mode != SurvivalLikelihoodMode::LocationScale {
-        for (name, set, block) in [
-            ("threshold_time_k", config.threshold_time_k.is_some(), "threshold"),
-            ("sigma_time_k", config.sigma_time_k.is_some(), "log-sigma"),
-        ] {
-            if set {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "{name} applies to the survival location-scale likelihood; survival_likelihood='{}' has no {block} block to vary along follow-up",
-                        config.resolved_survival_likelihood()
-                    ),
-                });
-            }
+    // A time margin exists only where its block does. Any other mode would build
+    // the template and drop it.
+    for (name, set, block, owner) in [
+        (
+            "threshold_time_k",
+            config.threshold_time_k.is_some(),
+            "threshold",
+            SurvivalLikelihoodMode::LocationScale,
+        ),
+        (
+            "sigma_time_k",
+            config.sigma_time_k.is_some(),
+            "log-sigma",
+            SurvivalLikelihoodMode::LocationScale,
+        ),
+        (
+            "slope_time_k",
+            config.slope_time_k.is_some(),
+            "slope",
+            SurvivalLikelihoodMode::MarginalSlope,
+        ),
+    ] {
+        if set && survival_mode != owner {
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "{name} applies to the survival {} likelihood; survival_likelihood='{}' has no {block} block to vary along follow-up",
+                    crate::survival::construction::survival_likelihood_modename(owner),
+                    config.resolved_survival_likelihood()
+                ),
+            });
         }
     }
+    // The marginal-slope score. CTN composition supplies its generated column
+    // before materialization.
+    let score_column = match config.z_column.as_deref() {
+        _ if survival_mode != SurvivalLikelihoodMode::MarginalSlope => None,
+        Some(z_column) => Some(z_column),
+        None => {
+            return Err(WorkflowError::InvalidConfig {
+                reason: "marginal-slope survival materialization requires z_column".to_string(),
+            });
+        }
+    };
     // Hoist the survival marginal-slope z-column exclusion check above the
     // time-basis / termspec construction below.  Those downstream steps fail
     // fast on small or tightly-spaced time data (e.g. an I-spline of degree 3
@@ -324,9 +350,7 @@ pub(crate) fn materialize_survival<'a>(
     // Checking here keeps the user-visible error tied to the actual config
     // problem the caller can fix (rename `z` or remove the alias) rather than
     // to an unrelated basis-shape failure further downstream.
-    if matches!(survival_mode, SurvivalLikelihoodMode::MarginalSlope)
-        && let Some(z_column) = config.z_column.as_deref()
-    {
+    if let Some(z_column) = score_column {
         let slope_parsed_for_check = match config.slope_formula.as_deref() {
             Some(ls_formula) => Some(
                 parse_matching_auxiliary_formula(ls_formula, &parsed.response, "slope_formula")?
@@ -374,6 +398,14 @@ pub(crate) fn materialize_survival<'a>(
     {
         return Err(
             "latent hazard-window families require a non-linear scalar baseline target; use baseline_target weibull, gompertz, or gompertz-makeham"
+                .to_string()
+                .into(),
+        );
+    }
+    if effective_timewiggle.is_some() && baseline_cfg.target == SurvivalBaselineTarget::Linear {
+        return Err(
+            "timewiggle requires a non-linear scalar survival baseline target; \
+             use baseline_target weibull, gompertz, or gompertz-makeham"
                 .to_string()
                 .into(),
         );
@@ -447,29 +479,8 @@ pub(crate) fn materialize_survival<'a>(
     } else {
         None
     };
-    if effective_timewiggle.is_some() && baseline_cfg.target == SurvivalBaselineTarget::Linear {
-        return Err(
-            "timewiggle requires a non-linear scalar survival baseline target; \
-             use baseline_target weibull, gompertz, or gompertz-makeham"
-                .to_string()
-                .into(),
-        );
-    }
-
-    // CTN composition supplies its generated score before materialization.
-    let marginal_slope_aliased_col_map = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        match config.z_column.as_deref() {
-            Some(z_column) => Some(column_map_with_alias(col_map, "z", z_column)),
-            None => {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: "marginal-slope survival materialization requires z_column"
-                        .to_string(),
-                });
-            }
-        }
-    } else {
-        None
-    };
+    let marginal_slope_aliased_col_map =
+        score_column.map(|z_column| column_map_with_alias(col_map, "z", z_column));
     let termspec_col_map = marginal_slope_aliased_col_map.as_ref().unwrap_or(col_map);
     let mut termspec = build_termspec_with_geometry_and_overrides(
         &parsed.terms,
@@ -592,13 +603,6 @@ pub(crate) fn materialize_survival<'a>(
     // primitive the threshold and sigma margins use, so the three blocks share
     // one knot rule, one degree admission check and one replay path.
     let slope_template = if let Some(k) = config.slope_time_k {
-        if survival_mode != SurvivalLikelihoodMode::MarginalSlope {
-            return Err(WorkflowError::InvalidConfig {
-                reason: "slope_time_k applies to the survival marginal-slope likelihood; \
-                         the slope block does not exist in the other survival modes"
-                    .to_string(),
-            });
-        }
         build_time_varying_survival_covariate_template(
             &age_entry,
             &age_exit,
@@ -651,20 +655,6 @@ pub(crate) fn materialize_survival<'a>(
             level: Default::default(),
         }
     };
-    // Both supplied and CTN-generated scores have an explicit column here.
-    let marginal_z_column_name = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        match config.z_column.as_deref() {
-            Some(name) => Some(name),
-            None => {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: "marginal-slope survival materialization requires z_column"
-                        .to_string(),
-                });
-            }
-        }
-    } else {
-        None
-    };
     let (
         marginal_z,
         marginal_slopespec,
@@ -683,7 +673,7 @@ pub(crate) fn materialize_survival<'a>(
         let main_linkwiggle =
             effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
         if let Some(ls_formula) = config.slope_formula.as_deref() {
-            let default_z_column = marginal_z_column_name.expect("z column present when no recipe");
+            let default_z_column = score_column.expect("marginal-slope requires its score column above");
             let (_, ls_parsed) =
                 parse_matching_auxiliary_formula(ls_formula, &parsed.response, "slope_formula")?;
             if ls_parsed.linkspec.is_some() {
@@ -749,7 +739,7 @@ pub(crate) fn materialize_survival<'a>(
                 Some(base_link),
             )
         } else {
-            let default_z_column = marginal_z_column_name.expect("z column present when no recipe");
+            let default_z_column = score_column.expect("marginal-slope requires its score column above");
             validate_marginal_slope_z_column_exclusion(
                 parsed,
                 parsed,
