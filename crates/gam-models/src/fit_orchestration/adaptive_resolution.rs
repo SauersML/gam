@@ -36,7 +36,8 @@ use gam_terms::smooth::AdaptiveResolution;
 ///
 /// The refinements are tried jointly for the terms that fit the residual rank
 /// together, then alone in formula order. A tensor smooth has several
-/// ([`growth_directions`]) and joins no other term. A term none of whose
+/// ([`growth_directions`]) and joins no other term: its margins are compared with
+/// each other, and the one with the best criterion is split. A term none of whose
 /// refinements is certified better or converges, or one of whose realized
 /// refinements is not nested, is closed and never proposed again. A number of
 /// knots declined that way closes only itself and what lies above it: the
@@ -173,7 +174,12 @@ fn certified_refinement(
         }
         attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
 
+        let mut best: Option<Larger> = None;
         for attempt in attempts {
+            // Only the other margins of the same tensor compete with a gain in hand.
+            if best.as_ref().is_some_and(|best| !best.competes_with(&attempt)) {
+                break;
+            }
             if attempt
                 .iter()
                 .any(|refinement| open[refinement.term_index] == 0)
@@ -242,16 +248,41 @@ fn certified_refinement(
                 if improves { "certified better" } else { "not better" },
             );
             log_refinements(&attempt, &verdict);
-            if improves {
-                return Ok(Some((candidate_config, candidate)));
-            }
-            if let [single] = attempt.as_slice() {
+            if let Some(ceiling) = ceiling.filter(|_| improves) {
+                if best.as_ref().is_none_or(|best| ceiling < best.ceiling) {
+                    let one_margin = match attempt.as_slice() {
+                        [single] if !single.last => Some(single.term_index),
+                        _ => None,
+                    };
+                    let fit = (candidate_config, candidate);
+                    best = Some(Larger { ceiling, one_margin, fit });
+                }
+            } else if let [single] = attempt.as_slice() {
                 open[single.term_index] = single.sizes_left();
             }
+        }
+        if let Some(best) = best {
+            return Ok(Some(best.fit));
         }
         refinements = adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
     }
     Ok(None)
+}
+
+/// A refinement certified better than the current fit.
+struct Larger {
+    ceiling: f64,
+    /// The tensor term it splits one of several margins of.
+    one_margin: Option<usize>,
+    fit: (FitConfig, FormulaFitResult),
+}
+
+impl Larger {
+    /// Whether `attempt` splits another single margin of the same tensor.
+    fn competes_with(&self, attempt: &[&AdaptiveRefinement]) -> bool {
+        matches!(attempt, [single] if self.one_margin == Some(single.term_index)
+            && !single.splits_several_margins())
+    }
 }
 
 /// Whether the residuals of a fit show, or were not tested for, structure that
@@ -526,8 +557,7 @@ impl AdaptiveRefinement {
 ///
 /// Splitting every interval of a tensor smooth multiplies its coefficients by
 /// two for each margin, and a surface is often rough along one covariate only.
-/// So each margin is split alone first, the finest one before the others, since
-/// it is the one the data have asked for so far. All margins together come last,
+/// So each margin is split alone first. All margins together come last,
 /// for a ridge across the covariates, which no margin shows alone. That is the
 /// largest refit of all and usually declined, so it is made only when the
 /// residuals show such structure ([`may_lack_fit`]).
@@ -539,9 +569,7 @@ fn growth_directions(
     let (TensorIntervals(now), TensorIntervals(most)) = (current, &support) else {
         return vec![support];
     };
-    let mut margins: Vec<usize> = (0..now.len()).collect();
-    margins.sort_by_key(|&margin| std::cmp::Reverse(now[margin]));
-    let alone = margins.into_iter().map(|margin| {
+    let alone = (0..now.len()).map(|margin| {
         let mut bounds = now.clone();
         bounds[margin] = most[margin];
         TensorIntervals(bounds)
@@ -852,7 +880,7 @@ mod adaptive_spatial_resolution_tests {
     }
 
     #[test]
-    fn a_tensor_grows_its_finest_margin_first_and_all_together_last() {
+    fn a_tensor_splits_each_margin_alone_and_all_together_last() {
         use AdaptiveResolution::{InternalKnots, TensorIntervals};
         let current = TensorIntervals(vec![4, 8]);
         let supports = growth_directions(&current, TensorIntervals(vec![99, 99]));
@@ -861,7 +889,7 @@ mod adaptive_spatial_resolution_tests {
             .filter_map(|support| chain_proposal(&current, support, 0, 1000, width))
             .map(|(level, _)| level)
             .collect();
-        assert_eq!(levels, [vec![4, 16], vec![8, 8], vec![8, 16]].map(TensorIntervals));
+        assert_eq!(levels, [vec![8, 8], vec![4, 16], vec![8, 16]].map(TensorIntervals));
         let one = growth_directions(&InternalKnots(8), InternalKnots(99));
         assert_eq!(one, [InternalKnots(99)]);
     }
