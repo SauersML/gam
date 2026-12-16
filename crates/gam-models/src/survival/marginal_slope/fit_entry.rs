@@ -756,20 +756,20 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             .iter()
             .any(|measure| !matches!(measure, crate::bms::LatentMeasureKind::StandardNormal))
         {
-            let (persisted, runtime) = build_joint_latent_law(
+            let span = latent_calibration.conditioning.as_ref().map(|design| design.view());
+            let law = build_joint_latent_law(
                 spec.z.view(),
                 spec.weights.view(),
-                &score_covariance,
-                latent_calibration
-                    .conditioning
-                    .as_ref()
-                    .map(|design| design.view()),
+                score_covariance.pooled_covariance(),
+                score_covariance.model(),
+                span,
                 &score_maps,
                 &latent_calibration.per_score,
                 DEFAULT_JOINT_LATENT_NODES,
             )
             .map_err(FitFailure::unclassified)?;
-            joint_latent_law = Some(persisted);
+            let runtime = law.runtime(span, n).map_err(FitFailure::unclassified)?;
+            joint_latent_law = Some(law);
             Some(Arc::new(SurvivalLatentLaw::from_joint(
                 latent_calibration.primary_measure().clone(),
                 runtime,
@@ -2737,18 +2737,18 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             .map_err(FitFailure::numerical)?;
             (rows, noise, law.nodes.len())
         } else {
-            let (_, joint_law) = build_joint_latent_law(
+            let span = latent_calibration.conditioning.as_ref().map(|design| design.view());
+            let joint_law = build_joint_latent_law(
                 spec.z.view(),
                 spec.weights.view(),
-                &score_covariance,
-                latent_calibration
-                    .conditioning
-                    .as_ref()
-                    .map(|design| design.view()),
+                score_covariance.pooled_covariance(),
+                score_covariance.model(),
+                span,
                 &score_maps,
                 &latent_calibration.per_score,
                 DEFAULT_JOINT_LATENT_NODES,
             )
+            .and_then(|law| law.runtime(span, n))
             .map_err(FitFailure::unclassified)?;
             let (rows, noise) = crate::bms::closed_form_certificate_pass(
                 n,
@@ -2936,12 +2936,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                 certificate.fitted.label(),
                 certificate.summary()
             );
-            if let crate::bms::LatentLawConsumed::EstimatedMovingLaw {
-                certificate: slot, ..
-            } = &mut latent_law_consumed
-            {
-                *slot = Some(certificate);
-            }
+            latent_law_consumed = arms.choice(certificate)?.consumed;
         } else {
             log::debug!(
                 "[survival-marginal-slope latent-z] at the converged {} fit the moving-law \
