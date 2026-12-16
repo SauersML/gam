@@ -23,7 +23,7 @@ fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>
     let design = build_term_collection_design(data.values.view(), &result.resolvedspec)
         .expect("rebuild the design")
         .design;
-    println!(
+    eprintln!(
         "{formula}: EDF {:?}, {} outer iterations, lambdas {:?}",
         result.fit.edf_total(),
         result.fit.outer_iterations,
