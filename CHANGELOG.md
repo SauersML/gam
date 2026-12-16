@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **A debiased functional's standard error is that of the debiased estimate.** `debiased_functional`
+  centred its 95% interval on the penalty-debiased estimate but took its width from the plug-in
+  estimate, which leaves out the noise the correction adds. For a 20-column cubic B-spline fit of a
+  sine at one point (n=150, noise sd 0.5, λ fixed at 1) the reported standard error was 0.109 against
+  a true 0.121, and the interval covered 92.0%. The uncertainty of an estimated λ is still not in it.
+  The low-level `gamfit._rust.debiased_functional` takes the penalty matrix `penalty` in place of
+  `penalty_beta`.
+
+- **NUTS draws have the right spread again.** Under an adapted metric the sampler ended its
+  trajectories by two turn tests that disagreed, and coordinates wider than the rest were drawn with
+  too much variance. Draws for a given seed change.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does

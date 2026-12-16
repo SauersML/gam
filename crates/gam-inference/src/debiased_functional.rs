@@ -22,7 +22,7 @@ use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::inference::saved_summary::prediction_model_class_label;
 use gam_models::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam_problem::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::inference::riesz::{RieszInput, SmoothFunctional, debias_with_dense_hessian};
+use gam_solve::inference::riesz::{SmoothFunctional, debias_with_penalty};
 use gam_terms::smooth::{
     TermCollectionDesign, TermCollectionSpec, build_term_collection_derivative_design,
     build_term_collection_design, smooth_term_feature_cols,
@@ -88,6 +88,7 @@ pub struct DebiasedFunctionalReport {
     pub target: &'static str,
     pub theta_plugin: f64,
     pub theta_debiased: f64,
+    /// The standard error of `theta_debiased`.
     pub se: f64,
     pub penalty_bias: f64,
     pub ci_lower: f64,
@@ -220,8 +221,7 @@ pub fn debiased_functional(
             x.ncols()
         ));
     }
-    // The penalty gradient `S(λ)β = (H − XᵀWX)β`.
-    let penalty_beta = (&*h - &xwx_owned).dot(&beta);
+    let penalty = &*h - &xwx_owned;
 
     let row_scores = gaussian_identity_row_scores(
         &design_built,
@@ -240,15 +240,15 @@ pub fn debiased_functional(
         standard.data.view(),
     )?;
 
-    let input = RieszInput {
-        beta: beta.view(),
-        functional_gradient: gradient.view(),
-        row_scores: row_scores.view(),
-        penalty_beta: penalty_beta.view(),
-        leverage: None,
-    };
-    let report = debias_with_dense_hessian(&input, h.view())
-        .map_err(|e| format!("debiased_functional: Riesz engine error: {e}"))?;
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        row_scores.view(),
+        None,
+        h.view(),
+        penalty.view(),
+    )
+    .map_err(|e| format!("debiased_functional: Riesz engine error: {e}"))?;
 
     let theta_plugin = report.theta_plugin + functional_affine;
     let theta_debiased = report.theta_onestep + functional_affine;

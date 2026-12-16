@@ -1030,7 +1030,7 @@ class Model:
         dict
             ``theta_plugin`` (plug-in estimate without debiasing),
             ``theta_debiased`` (Neyman-orthogonal one-step estimate),
-            ``se`` (influence-function standard error),
+            ``se`` (influence-function standard error of ``theta_debiased``),
             ``penalty_bias`` (estimated regularization bias removed),
             ``ci_lower`` / ``ci_upper`` (95% normal-approximation CI).
         """

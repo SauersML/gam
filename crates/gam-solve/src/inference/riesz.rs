@@ -1,5 +1,5 @@
 use faer::Side;
-use gam_linalg::faer_ndarray::FaerCholesky;
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerCholeskyFactor};
 use crate::model_types::EstimationError;
 use crate::sensitivity::FitSensitivity;
 use ndarray::{Array1, ArrayView1, ArrayView2};
@@ -23,6 +23,8 @@ pub struct RieszRepresenter {
 pub struct RieszDebiasReport {
     pub theta_plugin: f64,
     pub theta_onestep: f64,
+    /// The standard error of `theta_plugin` from [`debias_with_dense_hessian`],
+    /// and of `theta_onestep` from [`debias_with_penalty`].
     pub se: f64,
     pub penalty_bias: f64,
     pub representer: RieszRepresenter,
@@ -105,15 +107,66 @@ pub fn debias_with_dense_hessian(
     penalized_hessian: ArrayView2<'_, f64>,
 ) -> Result<RieszDebiasReport, EstimationError> {
     let p = input.beta.len();
-    validate_square_hessian(penalized_hessian, p)?;
-    let h = penalized_hessian.to_owned();
-    let factor = h.cholesky(Side::Lower).map_err(|err| {
-        EstimationError::InvalidInput(format!(
-            "Riesz representer requires SPD penalized Hessian: {err}"
-        ))
-    })?;
+    let factor = factor_penalized_hessian(penalized_hessian, p)?;
+    debias_with_sensitivity(input, &FitSensitivity::from_faer_cholesky(&factor, p))
+}
+
+/// The one-step estimate with its own standard error.
+///
+/// With `r = H⁻¹g` the one-step estimate is `(g + S r)ᵀβ̂`, a linear functional
+/// of the fit whose gradient is `g + S r`. Its influence is that functional's,
+/// `−n·s_iᵀH⁻¹(g + S r)`. The influence of `g` alone omits the noise the penalty
+/// correction adds, so an interval around the one-step estimate built from it
+/// covers too rarely.
+pub fn debias_with_penalty(
+    beta: ArrayView1<'_, f64>,
+    functional_gradient: ArrayView1<'_, f64>,
+    row_scores: ArrayView2<'_, f64>,
+    leverage: Option<ArrayView1<'_, f64>>,
+    penalized_hessian: ArrayView2<'_, f64>,
+    penalty: ArrayView2<'_, f64>,
+) -> Result<RieszDebiasReport, EstimationError> {
+    let p = beta.len();
+    validate_square(penalty, p, "penalty")?;
+    let factor = factor_penalized_hessian(penalized_hessian, p)?;
     let sensitivity = FitSensitivity::from_faer_cholesky(&factor, p);
-    debias_with_sensitivity(input, &sensitivity)
+    let penalty_beta = penalty.dot(&beta);
+    let plugin_input = RieszInput {
+        beta,
+        functional_gradient,
+        row_scores,
+        penalty_beta: penalty_beta.view(),
+        leverage,
+    };
+    let plugin = debias_with_sensitivity(&plugin_input, &sensitivity)?;
+    let onestep_gradient = &functional_gradient + &penalty.dot(&plugin.representer.coefficients);
+    let onestep = debias_with_sensitivity(
+        &RieszInput {
+            functional_gradient: onestep_gradient.view(),
+            ..plugin_input
+        },
+        &sensitivity,
+    )?;
+    Ok(RieszDebiasReport {
+        se: onestep.se,
+        representer: onestep.representer,
+        ..plugin
+    })
+}
+
+fn factor_penalized_hessian(
+    penalized_hessian: ArrayView2<'_, f64>,
+    p: usize,
+) -> Result<FaerCholeskyFactor, EstimationError> {
+    validate_square(penalized_hessian, p, "penalized Hessian")?;
+    penalized_hessian
+        .to_owned()
+        .cholesky(Side::Lower)
+        .map_err(|err| {
+            EstimationError::InvalidInput(format!(
+                "Riesz representer requires SPD penalized Hessian: {err}"
+            ))
+        })
 }
 
 pub(crate) fn debias_with_sensitivity(
@@ -297,19 +350,20 @@ fn validate_input(input: &RieszInput<'_>) -> Result<(), EstimationError> {
     Ok(())
 }
 
-fn validate_square_hessian(
-    penalized_hessian: ArrayView2<'_, f64>,
+fn validate_square(
+    matrix: ArrayView2<'_, f64>,
     p: usize,
+    what: &str,
 ) -> Result<(), EstimationError> {
-    if penalized_hessian.nrows() != p || penalized_hessian.ncols() != p {
+    if matrix.dim() != (p, p) {
         gam_problem::bail_invalid_estim!(
-            "Riesz penalized Hessian must be {p}x{p}, got {}x{}",
-            penalized_hessian.nrows(),
-            penalized_hessian.ncols()
+            "Riesz {what} must be {p}x{p}, got {}x{}",
+            matrix.nrows(),
+            matrix.ncols()
         );
     }
-    if penalized_hessian.iter().any(|value| !value.is_finite()) {
-        gam_problem::bail_invalid_estim!("Riesz penalized Hessian must be finite");
+    if matrix.iter().any(|value| !value.is_finite()) {
+        gam_problem::bail_invalid_estim!("Riesz {what} must be finite");
     }
     Ok(())
 }
@@ -444,6 +498,56 @@ mod tests {
         }
         let expected_theta = gradient.dot(&beta) + oracle.dot(&penalty_beta);
         assert!((report.theta_onestep - expected_theta).abs() < 1e-12);
+    }
+
+    /// A penalized least-squares one-step estimate is linear in the response,
+    /// `θ̂ = Σ ℓ_i y_i`, so its influence at row `i` is `n·ℓ_i·(y_i − μ̂_i)`. The
+    /// weights `ℓ_i` are read off by estimating from each unit response.
+    #[test]
+    fn onestep_standard_error_is_that_of_the_onestep_estimate() {
+        let (n, p) = (15usize, 4usize);
+        let x = Array2::from_shape_fn((n, p), |(i, j)| (i as f64 / 7.0 - 1.0).powi(j as i32));
+        let mut penalty = Array2::<f64>::zeros((p, p));
+        penalty[[2, 2]] = 3.0;
+        penalty[[3, 3]] = 5.0;
+        penalty[[2, 3]] = 1.0;
+        penalty[[3, 2]] = 1.0;
+        let h = &x.t().dot(&x) + &penalty;
+        let gradient = array![1.0, 0.3, 0.09, 0.027];
+        let estimate = |y: &Array1<f64>| {
+            let beta = dense_solve(h.clone(), x.t().dot(y));
+            let residual = x.dot(&beta) - y;
+            let row_scores = &x * &residual.insert_axis(ndarray::Axis(1));
+            debias_with_penalty(
+                beta.view(),
+                gradient.view(),
+                row_scores.view(),
+                None,
+                h.view(),
+                penalty.view(),
+            )
+            .expect("one-step report")
+        };
+        let y = Array1::from_shape_fn(n, |i| (1.7 * i as f64).sin());
+        let report = estimate(&y);
+        let mu = x.dot(&dense_solve(h.clone(), x.t().dot(&y)));
+        let mut linear_estimate = 0.0;
+        for i in 0..n {
+            let mut unit = Array1::<f64>::zeros(n);
+            unit[i] = 1.0;
+            let weight = estimate(&unit).theta_onestep;
+            linear_estimate += weight * y[i];
+            let expected = n as f64 * weight * (y[i] - mu[i]);
+            assert!(
+                (report.representer.influence[i] - expected).abs() < 1e-10,
+                "row {i}: influence {} against {expected}",
+                report.representer.influence[i]
+            );
+        }
+        assert!((linear_estimate - report.theta_onestep).abs() < 1e-10);
+        let expected_se = plugin_standard_error(&report.representer.centered_influence)
+            .expect("standard error");
+        assert_eq!(report.se, expected_se);
     }
 
     #[test]

@@ -33,7 +33,7 @@ use gam::inference::lawley::{
     RhoPenaltyComponent, RowExpectedJets, RowKappas, lawley_lr_bartlett_factor,
     lawley_lr_correction_estimated_lambda,
 };
-use gam::inference::riesz::{RieszInput, SmoothFunctional, debias_with_dense_hessian};
+use gam::inference::riesz::{SmoothFunctional, debias_with_penalty};
 use gam::inference::structure_evidence::{
     AtomBirthGate, CandidateProbe, ClaimKind, GateVerdict, ProbePlan, StructureCertificate,
     e_benjamini_hochberg, e_bh_claim_verdicts,
@@ -916,22 +916,19 @@ fn riesz_functional_gradient(
 }
 
 /// Riesz-representer debiased / Neyman-orthogonal estimate of a smooth
-/// functional of a fitted model (issue #1055). This surfaces the previously
-/// unreachable `src/inference/riesz.rs` engine: the orthogonal correction is
-/// always on (it strictly improves coverage under regularization), so there is
-/// no flag.
+/// functional of a fitted model (issue #1055).
 ///
-/// The debiasing solves the Riesz representer `α = H⁻¹ g` against the *penalized*
-/// fitted Hessian `H`, returns the penalty-debiased one-step estimate
-/// `θ̂ = gᵀβ̂ + αᵀ(S β̂)`, and the influence-function plug-in standard error
-/// `SE = sd(ψ)/√n` with `ψ_i = −n·s_iᵀα` (own-observation removed analytically
-/// when `leverage` is supplied).
+/// The debiasing solves the Riesz representer `r = H⁻¹ g` against the *penalized*
+/// fitted Hessian `H` and returns the one-step estimate `θ̂ = (g + S r)ᵀβ̂` with
+/// its influence-function standard error `SE = sd(ψ)/√n`,
+/// `ψ_i = −n·s_iᵀH⁻¹(g + S r)` (own-observation removed analytically when
+/// `leverage` is supplied).
 ///
 /// Inputs (all in the fitted coefficient basis):
 /// * `beta` — fitted coefficients `β̂` (length `p`).
 /// * `penalized_hessian` — the `p × p` penalized fitted Hessian `H` (SPD).
 /// * `row_scores` — per-row score contributions `s_i = ∂nll_i/∂β` (`n × p`).
-/// * `penalty_beta` — penalty gradient `S β̂` (length `p`).
+/// * `penalty` — the `p × p` penalty `S` inside `H`, at the fitted `λ`.
 /// * `target` — the named estimand (see [`riesz_functional_gradient`]).
 /// * `design_row`, `design_row_b`, `design_matrix`, `weights` — the design
 ///   payload the chosen `target` consumes.
@@ -942,7 +939,7 @@ fn riesz_functional_gradient(
 /// "ci_upper"}` (95% normal CI on the debiased estimate).
 #[pyfunction]
 #[pyo3(signature = (
-    beta, penalized_hessian, row_scores, penalty_beta, target,
+    beta, penalized_hessian, row_scores, penalty, target,
     design_row = None, design_row_b = None, design_matrix = None,
     weights = None, leverage = None
 ))]
@@ -951,7 +948,7 @@ pub(crate) fn debiased_functional<'py>(
     beta: numpy::PyReadonlyArray1<'py, f64>,
     penalized_hessian: numpy::PyReadonlyArray2<'py, f64>,
     row_scores: numpy::PyReadonlyArray2<'py, f64>,
-    penalty_beta: numpy::PyReadonlyArray1<'py, f64>,
+    penalty: numpy::PyReadonlyArray2<'py, f64>,
     target: &str,
     design_row: Option<numpy::PyReadonlyArray1<'py, f64>>,
     design_row_b: Option<numpy::PyReadonlyArray1<'py, f64>>,
@@ -962,7 +959,7 @@ pub(crate) fn debiased_functional<'py>(
     let beta = beta.as_array().to_owned();
     let hessian = penalized_hessian.as_array().to_owned();
     let scores = row_scores.as_array().to_owned();
-    let penalty_beta = penalty_beta.as_array().to_owned();
+    let penalty = penalty.as_array().to_owned();
     let design_row = design_row.map(|a| a.as_array().to_owned());
     let design_row_b = design_row_b.map(|a| a.as_array().to_owned());
     let design_matrix = design_matrix.map(|a| a.as_array().to_owned());
@@ -977,15 +974,15 @@ pub(crate) fn debiased_functional<'py>(
         weights.as_ref(),
     )?;
 
-    let input = RieszInput {
-        beta: beta.view(),
-        functional_gradient: gradient.view(),
-        row_scores: scores.view(),
-        penalty_beta: penalty_beta.view(),
-        leverage: leverage.as_ref().map(|l| l.view()),
-    };
-    let report = debias_with_dense_hessian(&input, hessian.view())
-        .map_err(|err| py_value_error(format!("debiased_functional: {err}")))?;
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        scores.view(),
+        leverage.as_ref().map(|l| l.view()),
+        hessian.view(),
+        penalty.view(),
+    )
+    .map_err(|err| py_value_error(format!("debiased_functional: {err}")))?;
 
     let half_width = 1.959_963_984_540_054 * report.se;
     let out = PyDict::new(py);
@@ -1202,7 +1199,7 @@ mod tests {
     fn debiased_functional_seam_returns_finite_estimate_and_se_on_a_fit() {
         // A genuine penalized least-squares fit (the same regime the engine's
         // own oracle test uses), driven through the #1055 pyffi seam helper
-        // `riesz_functional_gradient` + `debias_with_dense_hessian`. Asserts the
+        // `riesz_functional_gradient` + `debias_with_penalty`. Asserts the
         // surfaced debiased path yields a finite estimate and SE, and that the
         // weighted-average-derivative target recovers the truth better than the
         // (oversmoothed) plug-in.
@@ -1241,8 +1238,6 @@ mod tests {
                 row_scores[[row, col]] = x[[row, col]] * residual;
             }
         }
-        let penalty_beta = penalty.dot(&beta_hat);
-
         let gradient = riesz_functional_gradient(
             "average_derivative",
             None,
@@ -1252,14 +1247,15 @@ mod tests {
         )
         .expect("seam builds average-derivative gradient");
 
-        let input = RieszInput {
-            beta: beta_hat.view(),
-            functional_gradient: gradient.view(),
-            row_scores: row_scores.view(),
-            penalty_beta: penalty_beta.view(),
-            leverage: None,
-        };
-        let report = debias_with_dense_hessian(&input, h.view()).expect("debiased report");
+        let report = debias_with_penalty(
+            beta_hat.view(),
+            gradient.view(),
+            row_scores.view(),
+            None,
+            h.view(),
+            penalty.view(),
+        )
+        .expect("debiased report");
 
         assert!(report.theta_onestep.is_finite(), "debiased estimate finite");
         assert!(
