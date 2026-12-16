@@ -981,20 +981,19 @@ impl CustomFamilyPsiSecondDesignAction {
                 ),
             });
         }
-        // The implicit second-design derivative `∂²X/∂ψ_i∂ψ_j` is nonzero when
-        // the two ψ axes act on the SAME implicit operator. That is either (a) an
-        // anisotropic group sharing one operator (`implicit_group_id` Some and
-        // equal — the Diag/Cross axis pair below), or (b) a plain ISOTROPIC
-        // single-length-scale block whose lone axis carries no group id
-        // (`implicit_group_id == None`): its self-second-derivative (the ψψ
-        // DIAGONAL, `implicit_axis == implicit_axis`) is still genuinely nonzero.
-        // The old `is_some()` guard silently returned `None` (⇒ a ZERO second
-        // design derivative) for that isotropic diagonal, dropping the entire
-        // `∂²X/∂ψ² = J̈` contribution from every ψψ joint-Hessian second
-        // derivative (gam#1607: the matern-length-scale outer-Hessian ψψ term).
-        let same_operator = deriv_i.implicit_group_id == deriv_j.implicit_group_id
-            && (deriv_i.implicit_group_id.is_some()
-                || deriv_i.implicit_axis == deriv_j.implicit_axis);
+        // `∂²X/∂ψ_i∂ψ_j` is nonzero for two axes of one anisotropic group and for a
+        // coordinate with itself (gam#1607). A smooth with a single length scale carries
+        // no group and numbers its axis 0, so two such smooths of one block agree in both:
+        // only their operators tell them apart. Each moves its own columns, and the
+        // design has no derivative across the pair.
+        let same_operator = match (deriv_i.implicit_group_id, deriv_j.implicit_group_id) {
+            (Some(group_i), Some(group_j)) => group_i == group_j,
+            (None, None) => deriv_j
+                .implicit_operator
+                .as_ref()
+                .is_some_and(|other| Arc::ptr_eq(op, other)),
+            _ => false,
+        };
         if !same_operator {
             return Ok(None);
         }
@@ -1728,42 +1727,24 @@ pub fn resolve_custom_family_x_psi_psi_map(
         });
     }
 
-    // Prefer operator action when dimensions match.
-    if let Some(op) = deriv_i.implicit_operator.as_ref()
-        && op.n_data() == n
-        && op.p_out() == p
-    {
-        // Same-operator predicate — see `from_second_derivative` for the full
-        // rationale. Crucially, an ISOTROPIC single-axis block (`group_id ==
-        // None`) still has a nonzero ψψ DIAGONAL self-second-derivative, so the
-        // old `is_some()` guard must not short-circuit it to zero (gam#1607).
-        let same_operator = deriv_i.implicit_group_id == deriv_j.implicit_group_id
-            && (deriv_i.implicit_group_id.is_some()
-                || deriv_i.implicit_axis == deriv_j.implicit_axis);
-        if !same_operator {
-            return Ok(PsiDesignMap::Zero {
-                nrows: row_range.end - row_range.start,
-                ncols: p,
-            });
-        }
-        match CustomFamilyPsiSecondDesignAction::from_second_derivative(
+    // As for the first derivative, a supplied operator is authoritative: one of another
+    // shape is an error, not a design that stands still.
+    if deriv_i.implicit_operator.is_some() {
+        let action = CustomFamilyPsiSecondDesignAction::from_second_derivative(
             deriv_i,
             deriv_j,
             n,
             p,
             row_range.clone(),
             label,
-        )? {
-            Some(action) => {
-                return Ok(PsiDesignMap::Second { action });
-            }
-            None => {
-                return Ok(PsiDesignMap::Zero {
-                    nrows: row_range.end - row_range.start,
-                    ncols: p,
-                });
-            }
-        }
+        )?;
+        return Ok(match action {
+            Some(action) => PsiDesignMap::Second { action },
+            None => PsiDesignMap::Zero {
+                nrows: row_range.len(),
+                ncols: p,
+            },
+        });
     }
 
     // Dense fallback guarded by policy, reading from the per-second-derivative
