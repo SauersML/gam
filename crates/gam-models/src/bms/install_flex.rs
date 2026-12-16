@@ -30,6 +30,16 @@ pub struct CrossBlockIdentifiabilityWarning {
     pub reason: String,
 }
 
+impl CrossBlockIdentifiabilityWarning {
+    /// The advisory of a fit that is smaller than the requested one.
+    pub(crate) fn advisory(&self) -> String {
+        format!(
+            "the {} block was dropped from the fit, because {} already reproduce it: {}",
+            self.candidate_label, self.anchor_summary, self.reason
+        )
+    }
+}
+
 /// Rebuild a reparameterised candidate block's design, penalties and seed.
 fn rebuild_reparameterised_block(
     candidate: &mut DeviationPrepared,
