@@ -25,15 +25,9 @@ an exact function of the design.
 `gamfit.validate_formula(...)` validates a formula and data against the
 parser and schema without fitting.
 
-Research/inference instruments used by the SAE and structure-discovery
-workflows live in submodules: `gamfit.sae` has `split_likelihood_log_e`,
-`e_bh_dictionary_certificate`, `log_e_from_p_value`,
-`select_probe_by_expected_evidence`, `expected_resolution_budget`, and
-`plan_probe_for_contested_claim`; `gamfit.inference` has
-`glm_full_conformal`. These are low-level
-building blocks rather than `Model` methods; see the
-[API reference](api-reference.md) for signatures. (`debiased_functional`, by
-contrast, is a `Model` method.)
+`gamfit.inference.glm_full_conformal` is a low-level building block rather than
+a `Model` method; see the [API reference](api-reference.md) for its signature.
+(`debiased_functional`, by contrast, is a `Model` method.)
 
 ## summary()
 

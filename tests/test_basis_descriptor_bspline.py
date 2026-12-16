@@ -2,7 +2,7 @@
 
 Covers: shape conventions, autograd-consistency between ``.evaluate`` and
 ``.jacobian`` / ``.hessian``, partition-of-unity, and bit-equality with the
-standalone ``gamfit.torch.bspline_basis``.
+standalone ``gamfit._torch_basis.bspline_basis``.
 """
 
 from __future__ import annotations
@@ -61,8 +61,8 @@ def test_partition_of_unity_interior() -> None:
 
 
 def test_bit_equality_with_standalone() -> None:
-    """``spec.evaluate(x) == gamfit.torch.bspline_basis(x, ...)`` exactly."""
-    import gamfit.torch as gtorch
+    """``spec.evaluate(x) == gamfit._torch_basis.bspline_basis(x, ...)`` exactly."""
+    import gamfit._torch_basis as gtorch
 
     spec = _make_spec()
     x = torch.linspace(0.05, 0.95, 13, dtype=torch.float64)

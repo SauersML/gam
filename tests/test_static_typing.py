@@ -53,13 +53,13 @@ def test_mypy_strict_rejects_a_misuse_of_the_public_api(tmp_path: Path) -> None:
         "import gamfit\n"
         "\n"
         "model: gamfit.Model = gamfit.fit({'y': [1.0]}, 3)\n"
-        "gamfit.sae.adjudicate_atom_shape(model, folds='five')\n",
+        "gamfit.compare_models(model, names=3)\n",
         encoding="utf-8",
     )
     result = _mypy(str(misuse))
     assert result.returncode == 1, result.stdout + result.stderr
     # (line, error code) of every error: an integer formula matches no ``fit``
-    # overload, and both ``adjudicate_atom_shape`` arguments have the wrong type.
+    # overload, and both ``compare_models`` arguments have the wrong type.
     errors = sorted(
         (int(match.group(1)), match.group(2))
         for match in re.finditer(r"misuse\.py:(\d+): error: .*\[([a-z-]+)\]$", result.stdout, re.M)
