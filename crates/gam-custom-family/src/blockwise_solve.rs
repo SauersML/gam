@@ -668,7 +668,7 @@ impl BlockPenaltyRoots {
 
     /// The depth of the accumulation [`Self::value`] charges, which the roots'
     /// shapes alone fix: the deepest term's `q + r + 2`, plus one per term summed.
-    pub(crate) fn accumulation_depth(&self) -> usize {
+    fn accumulation_depth(&self) -> usize {
         self.terms
             .iter()
             .map(|term| term.root.ncols() + term.root.nrows() + 2)

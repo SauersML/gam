@@ -128,15 +128,15 @@ impl JeffreysInformation {
 
     /// `None` where the gate holds the term at zero. `workspace` is the full-data workspace at
     /// `states`, whose rows it may read.
-    pub(crate) fn into_term<F: CustomFamily + Clone + Send + Sync + 'static>(
-        self,
+    pub(crate) fn term<F: CustomFamily + Clone + Send + Sync + 'static>(
+        &self,
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         basis: &Array2<f64>,
         workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     ) -> Result<Option<JeffreysTerm>, CustomFamilyError> {
-        let Self { matrix, plan, strength } = self;
+        let &Self { ref matrix, ref plan, strength } = self;
         if !plan.is_active() {
             return Ok(None);
         }
@@ -156,13 +156,13 @@ impl JeffreysInformation {
             family,
             states,
             specs,
-            &matrix,
+            matrix,
             basis,
-            &plan,
+            plan,
             motion.as_ref(),
         )?;
         let term = plan.term_from_rotated_rows(&rows)?.scaled(strength);
-        Ok(Some(JeffreysTerm { plan, strength, rows, term, completion }))
+        Ok(Some(JeffreysTerm { plan: plan.clone(), strength, rows, term, completion }))
     }
 }
 

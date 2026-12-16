@@ -749,14 +749,6 @@ pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
     Ok((joint_alpha, limiting_block))
 }
 
-pub(crate) fn joint_quadratic_predicted_reduction(
-    rhs: &Array1<f64>,
-    hpen_delta: &Array1<f64>,
-    delta: &Array1<f64>,
-) -> f64 {
-    rhs.dot(delta) - 0.5 * delta.dot(hpen_delta)
-}
-
 pub(crate) fn joint_line_search_log_likelihood<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     line_search_options: &BlockwiseFitOptions,
