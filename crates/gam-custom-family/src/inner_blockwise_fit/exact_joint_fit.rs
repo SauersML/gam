@@ -1245,14 +1245,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             let refusal = 'trial: {
                 // A family barrier it does not state as linear rows. A step of the
                 // face model already satisfies the rows.
-                match apply_joint_feasibility_limit(family, &states, &ranges, &mut delta) {
-                    Ok(JointFeasibilityLimit::BlockedByActiveFace { block })
-                        if !block
+                match compute_joint_feasibility_alpha(family, &states, &ranges, &delta) {
+                    Ok((fraction, block)) if fraction <= 0.0 => {
+                        let stated_as_rows = block
                             .and_then(|index| block_constraints.get(index))
-                            .is_some_and(Option::is_some) =>
-                    {
-                        break 'trial Refusal::Feasibility;
+                            .is_some_and(Option::is_some);
+                        if !stated_as_rows {
+                            break 'trial Refusal::Feasibility;
+                        }
                     }
+                    Ok((fraction, _)) if fraction < 1.0 => delta *= fraction,
                     Ok(_) => {}
                     Err(_) => break 'trial Refusal::Feasibility,
                 }
@@ -1304,14 +1306,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 let early_exit_slack =
                     joint_objective_roundoff_slack(objective, objective, resolution.measured())
                         .max(accumulation_to(objective, trial_phi).roundoff_ceiling());
-                let evaluated = match fused_first_attempt_log_likelihood(
-                    family,
-                    options,
-                    specs,
-                    &trial,
-                    attempt,
-                    use_workspace,
-                ) {
+                let fused = if attempt == 0 && use_workspace {
+                    joint_line_search_log_likelihood_with_workspace(family, options, specs, &trial)
+                } else {
+                    Ok(None)
+                };
+                let evaluated = match fused {
                     Ok(Some((value, workspace))) => Ok((value, Some(workspace))),
                     Ok(None) => joint_line_search_log_likelihood(
                         family,

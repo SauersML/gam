@@ -535,16 +535,8 @@ pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
 ) -> Option<gam_solve::model_types::OuterHessianAbsence> {
     use gam_solve::model_types::OuterHessianAbsence;
 
-    // The analytic outer Hessian is routed to ARC whenever the realized family
-    // exposes second-order calculus. Matrix-free Hessian support is a
-    // representation capability used by the evaluator; it must not be hidden
-    // from the outer optimizer by a cost-based first-order policy.
-    //
-    // An armed Jeffreys term is part of that calculus: its exact outer Hessian
-    // needs the family's third information derivative for the mode-response
-    // completion and the mixed H_Φ drift (`JeffreysCalculus`).
-    // Without it no exact curvature exists, and declaring one made every seed
-    // evaluation refuse at the completion instead of searching first-order.
+    // An armed Jeffreys term needs the family's third information derivative for its exact
+    // outer Hessian (`JeffreysCalculus`).
     if !options.use_outer_hessian {
         Some(OuterHessianAbsence::DisabledByOptions)
     } else if !include_exact_newton_logdet_h(family, options) {
@@ -573,26 +565,14 @@ pub(crate) fn include_exact_newton_logdet_s<F: CustomFamily + ?Sized>(
 }
 
 /// The band `ε_f` one evaluation of the inner objective is accurate to, as the
-/// Sun–Nocedal ratio of [`opt::TrustRegionPolicy::noise_tolerant`] reads it:
-/// every realized reduction is `F(β) − F(β + δ)`, a difference of two
-/// evaluations, so its error is at most `2ε_f` (gam#3240).
+/// Sun–Nocedal ratio of [`opt::TrustRegionPolicy::noise_tolerant`] reads it (gam#3240).
 ///
-/// `evaluation_roundoff_ceiling` is [`ObjectiveAccumulation::roundoff_ceiling`]
-/// of [`ObjectiveAccumulation::between_endpoints`]: the arithmetic's upper bound
-/// on the rounding of that DIFFERENCE, both endpoints' sums and log-determinants
-/// charged. Half of it is therefore a per-evaluation band whose `2ε_f` bounds
-/// the difference's error, which is exactly the hypothesis of the ratio's
-/// lemma. `measured_resolution` is [`ObjectiveResolutionWitness::measured`], a
-/// backtracking ladder's reading of what one evaluation carried; the witness
-/// refuses readings above the ceiling, but it bounds ONE evaluation, and an
-/// evaluation whose rounding is concentrated at one endpoint can carry more
-/// than the symmetric half. The band is the larger of the two, so it is never
-/// below what the solve has seen.
-///
-/// A ceiling the accumulation cannot size (`+∞`, non-finite inputs) bounds
-/// nothing; the band is then whatever was measured, `0` before any ladder,
-/// which is the classical ratio. Every term is computed from this evaluation's
-/// own arithmetic: there is no relative constant and no objective scale.
+/// A realized reduction is a difference of two evaluations.
+/// [`ObjectiveAccumulation::between_endpoints`] bounds the rounding of that difference, so half
+/// of its ceiling is the band of one evaluation. One evaluation can carry more than half when its
+/// rounding sits at one endpoint, so the band is never below what
+/// [`ObjectiveResolutionWitness::measured`] has seen. A ceiling that is not finite bounds
+/// nothing.
 pub(crate) fn joint_objective_evaluation_band(
     measured_resolution: f64,
     evaluation_roundoff_ceiling: f64,
@@ -646,34 +626,13 @@ pub(crate) fn update_joint_trust_region_radius(
 }
 
 /// The smallest change in the inner objective that is a fact about `β` rather
-/// than about the arithmetic.
+/// than about the arithmetic: what [`ObjectiveResolutionWitness::measured`] has
+/// seen, and at least the rounding of an evaluation that does not cancel.
 ///
-/// `measured_resolution` is [`ObjectiveResolutionWitness::measured`] — the
-/// solve's own measurement of what ONE evaluation of `F = −ℓ + ½βᵀS_λβ − Φ`
-/// carries in rounding, or `0.0` before any ladder has been able to make that
-/// measurement. The `64ε(1 + |old| + |trial|)` term below is the resolution a
-/// NON-cancelling evaluation would have, and it is kept as the floor for the
-/// (common) case where nothing has been measured yet.
-///
-/// # Why `ε·|F|` is not the resolution (gam#2612)
-///
-/// It is the resolution only when `F` is accumulated from terms no larger than
-/// `F`. A penalized objective is not: on the #2612 banded witness the armed
-/// refit sits at `|β|∞ = 74.7` with a selected `λ` of `e^8.42 = 4530`, so
-/// `½βᵀS_λβ` is a cancellation at scale `λ‖β‖² ≈ 2.5e7` whose RESULT is `O(10)`
-/// — one evaluation carries `≈1.5e-10` where `ε|F|` claims `3.6e-15`. Measured
-/// on that fixture's own backtracking ladder: `‖δ‖` falls six decades, the
-/// predicted reduction falls with it from `6.7e-11` to `5.9e-16`, and the
-/// realized change does not move off `-1e-10 … -3e-10`. A change that ignores
-/// `‖δ‖` is not the objective moving.
-///
-/// The hard `1e-10` this used to carry instead — introduced in `f0d14c78a`
-/// with no derivation — is exactly that quantity guessed. It was 1.5× too
-/// small on the banded fixture and 20× too small on penguins, and the cost of
-/// missing it is not a slower solve: the trust region shrinks on the noise, a
-/// shorter step has a smaller true reduction against the SAME noise, and the
-/// radius ratchets to its `1e-12` floor with the residual parked five orders
-/// above tolerance.
+/// `ε·|F|` alone is not the resolution. At `λ = 4530` and `|β| = 75` the penalty
+/// is a cancellation at `2.5e7` whose result is of order ten, and one evaluation
+/// carries `1.5e-10` where `ε·|F|` claims `3.6e-15` (gam#2612). A controller that
+/// misses this shrinks on the noise until the radius is at its floor.
 pub(crate) fn joint_objective_roundoff_slack(
     old_objective: f64,
     trial_objective: f64,
@@ -687,89 +646,30 @@ pub(crate) fn joint_objective_roundoff_slack(
     }
 }
 
-/// The magnitude ONE evaluation of the inner objective ACCUMULATES, as opposed
-/// to the value it returns — and the largest rounding that magnitude can
-/// produce (gam#2748).
+/// What one evaluation of the inner objective accumulates, as opposed to the
+/// value it returns, and the largest rounding that can produce (gam#2748).
 ///
-/// # Why the measurement needs a ceiling at all
-///
-/// [`ObjectiveResolutionWitness`] reads a backtracking ladder and concludes
-/// "one evaluation of `F` carries this much rounding" from a discrepancy that
-/// failed to shrink at the model remainder's rate. Its identity
-/// `actual − predicted = O(‖δ‖³)` is an ASYMPTOTIC statement, valid where the
-/// Taylor remainder governs the discrepancy. A ladder whose rungs are all far
-/// outside that regime — a near-singular Newton system proposing `‖δ‖∞ = 4.1e7`
-/// from `‖β‖∞ = 64` — has a discrepancy that is pure model error at every rung,
-/// and model error does not obey the remainder's rate either. The witness then
-/// reads its non-decay as arithmetic.
-///
-/// MEASURED on gam#2748's `papuan_oce4_matern_k6` `_flexible` cell: one cycle-0
-/// ladder rejected four steps (`Δobj = −2.06e11 … −3.22e9` against predictions
-/// of `+2.06e10 … +6.40e8`), and its fifth rung reported
-/// `MEASURED resolution = 9.658287e8` — for an objective whose value at the
-/// incumbent was `2.0e3`. That number then became the trust controller's noise
-/// floor on the SAME attempt, so an `actual_reduction` of `−8.049e8` (an
-/// INCREASE of eight hundred million) was `≤ floor` and accepted at `ρ := 1`.
-/// `β` moved to `‖β‖∞ = 1.592e5`, the binomial saturated, the gradient went to
-/// `1e-13` because saturated rows carry no curvature, and the solve certified
-/// the plateau. The measurement licensed its own acceptance.
-///
-/// # The ceiling, which is not a chosen constant
-///
-/// Rounding in a sum of `m` terms is bounded by `γ_m·Σ|terms|`, with
-/// `γ_m = m·u/(1 − m·u)` — the textbook forward-error bound for the summation
-/// the evaluation performs, in the roundoff owner's denomination. Both factors
-/// are facts about this evaluation: `m` is the number of summands it charges,
-/// and `Σ|terms|` is bounded by the magnitudes the objective accumulates. So no
-/// rounding claim above `γ_m·Σ|terms|` can be true, whatever a ladder appears
-/// to show.
-///
-/// The accumulation is NOT `|F|`, which is the whole content of gam#2612: the
-/// penalty's rounding is its own accumulation, carried explicitly here as each
-/// endpoint's. It was the dense `β·(S_λβ)` pass over signed `S_ij`, summing
-/// `½Σ|β_i S_ij β_j|` while returning `O(10)` (gam#2959); it is now the root
-/// form's (#2954, [`crate::blockwise_solve::BlockPenaltyRoots::value`]), whose
-/// terms `λ‖R_kβ‖²` do not cancel. That charge is what kept the ceiling far above the resolutions gam#2612 was
-/// opened to measure (its banded witness measures `6.1e-11` against a ceiling
-/// of `1.2e-6`) while refusing this one by nine orders. The cruder
-/// `max|S_λ|·‖β‖₁²` it replaced sat four decades higher on the survival
-/// marginal-slope fixture and admitted an evaluator gap (gam#2952) as rounding.
+/// Rounding in a sum of `m` terms is at most `γ_m·Σ|terms|`. A backtracking ladder
+/// far outside the quadratic model's validity shows a discrepancy that does not
+/// decay either, and [`ObjectiveResolutionWitness`] would read that model error as
+/// rounding: one such ladder claimed `9.7e8` for an objective of `2.0e3`, and then
+/// accepted a step that raised it by `8e8`. No claim above this bound can be true.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ObjectiveAccumulation {
-    /// Number of summands charged: the likelihood's rows, plus the penalty entries
-    /// when a caller charges an explicit accumulation of `½βᵀS_λβ`.
+    /// The likelihood's rows and the penalty's own summands.
     pub(crate) summed_terms: usize,
-    /// An upper bound on `Σ|terms|` over everything the evaluation accumulates:
-    /// the objective values themselves plus the penalty's own cancellation
-    /// scale.
+    /// An upper bound on `Σ|terms|`: the objective values and the penalty's accumulation.
     pub(crate) magnitude: f64,
-    /// The rounding the evaluation's NON-summed terms carry, summed over both
-    /// endpoints of the comparison: today the Jeffreys log-determinant's
-    /// certified `value_roundoff_bound` (gam#2718). A log-determinant with a
-    /// direction at the `1e-10·λ_max` floor rounds by `ε·1e10` in that
-    /// direction — orders above what the same evaluation's likelihood sum can
-    /// carry, and invisible to a ceiling that counts only summed terms. On
-    /// the `bms_covariance_declined_2718` fixture the ladder measured
-    /// `6e-8..1e-7` five times and a summed-terms ceiling of `1e-11` refused
-    /// every one, so the controller kept its `ε|F|` floor and ratcheted the
-    /// radius to `1e-12`.
+    /// The certified rounding of the Jeffreys log-determinant at both endpoints
+    /// (gam#2718). A direction at the `1e-10·λ_max` floor rounds by `ε·1e10`, orders
+    /// above what the summed terms carry.
     pub(crate) logdet_roundoff: f64,
 }
 
 impl ObjectiveAccumulation {
-    /// `γ_m·Σ|terms| + logdet_roundoff` — the largest rounding one evaluation can
-    /// carry, with `γ_m = m·u/(1 − m·u)` from the roundoff owner
-    /// ([`gam_linalg::roundoff::accumulation_growth`]).
-    ///
-    /// `m` is the number of summands charged. Any parenthesization of an
-    /// `m`-term sum rounds by at most `γ_m·Σ|terms|`, so one `γ_m` covers a
-    /// sequential and a tree reduction alike. The magnitude carries no additive
-    /// constant: a sum whose summands are all zero is exact, and a `+1` inside
-    /// would set a floor unrelated to what was summed (gam#2959).
-    ///
-    /// Non-finite or absurd inputs yield `f64::INFINITY`, i.e. no ceiling: this
-    /// guard exists to refuse an impossible measurement, never to suppress a
-    /// legitimate one it cannot size.
+    /// `γ_m·Σ|terms| + logdet_roundoff`. A sum whose summands are all zero is exact, so
+    /// there is no additive constant (gam#2959). Inputs that are not finite give no
+    /// ceiling.
     pub(crate) fn roundoff_ceiling(&self) -> f64 {
         if !self.magnitude.is_finite() || !self.logdet_roundoff.is_finite() {
             return f64::INFINITY;
@@ -781,14 +681,9 @@ impl ObjectiveAccumulation {
         growth * self.magnitude.abs() + self.logdet_roundoff.max(0.0)
     }
 
-    /// What comparing one evaluation of `F = −ℓ + ½βᵀS_λβ − Φ` at each of two
-    /// coefficient vectors accumulates (gam#2748, gam#2959).
-    ///
-    /// The summands are the likelihood's rows and the penalty's accumulation
-    /// depth. The magnitude is both objective values plus each endpoint's penalty
-    /// accumulation, `(depth, magnitude)` of the root form
+    /// What a comparison of `F = −ℓ + ½βᵀS_λβ − Φ` at two coefficient vectors
+    /// accumulates. The penalty is charged as its root form sums it
     /// ([`crate::blockwise_solve::BlockPenaltyRoots::value`], #2954).
-    /// The log-determinant rounding is both endpoints' certified bound.
     pub(crate) fn between_endpoints(
         likelihood_rows: usize,
         penalty_entries: usize,
@@ -807,80 +702,36 @@ impl ObjectiveAccumulation {
     }
 }
 
-/// The inner objective's evaluation resolution, MEASURED from the trust
-/// region's own backtracking ladder rather than assumed from `|F|` (gam#2612).
+/// The inner objective's evaluation resolution, measured on the trust region's own
+/// backtracking ladder (gam#2612).
 ///
-/// # The identity it reads
-///
-/// For a twice-differentiable `F` and the quadratic model `m` the step solves,
-/// `actual − predicted = O(‖δ‖³)`: shrink the step by `t` and the discrepancy
-/// must shrink by at least `t²` (it shrinks by `t³` when the model carries the
-/// exact Hessian, and by `t²` when it carries an approximate one). So a
-/// discrepancy that survives a shrink of two decades is NOT the model's
-/// remainder. It is what one evaluation of `F` carries in rounding, and it is
-/// therefore a lower bound on the smallest objective change this solve can
-/// referee.
-///
-/// That is a measurement, not a bound: it needs no operation count, no
-/// per-family statement about its own arithmetic, and no constant. It exists
-/// only after a cycle has actually backtracked across two decades — a solve
-/// whose cycles accept on the first attempt never makes one, and is therefore
-/// byte-unchanged.
-///
-/// # Why the solver needs it
-///
-/// The trust controller's ratio and the [`joint_objective_roundoff_slack`] accept
-/// band both need it. When the true resolution is four orders above `ε|F|`
-/// (see that function's doc block) a rejection is a coin flip, and — because
-/// the response to a rejection is to SHRINK, which weakens the next attempt's
-/// evidence while leaving the noise untouched — it is a coin flip that only
-/// ever falls one way. The measurement is what lets the accept test say "these
-/// two points are indistinguishable" instead of "the model was wrong".
+/// The model's error `actual − predicted` falls at least as `‖δ‖²`, and as `‖δ‖³`
+/// for an exact Hessian. A discrepancy that survives a shrink of two decades is
+/// therefore no model error but what one evaluation carries in rounding, and no
+/// smaller change of `F` can be judged. A solve that never backtracks that far
+/// measures nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ObjectiveResolutionWitness {
-    /// Largest `‖δ‖` seen this ladder with a finite discrepancy, and the
-    /// discrepancy `|actual − predicted|` there.
+    /// The largest `‖δ‖` of this ladder and `|actual − predicted|` there.
     coarsest_step_norm: f64,
     coarsest_discrepancy: f64,
-    /// Smallest `‖δ‖` seen this ladder, and its discrepancy.
+    /// The smallest `‖δ‖` of this ladder and its discrepancy.
     finest_step_norm: f64,
     finest_discrepancy: f64,
-    /// The resolution measured so far in THIS solve, monotone: a later ladder
-    /// can only widen it. Rounding does not get smaller because the iterate
-    /// moved, and a solve that has once been shown unable to referee changes
-    /// of a given size must not forget it on the next cycle (the #2612 ladder
-    /// makes its measurement in cycle 4 and every cycle after it has only two
-    /// attempts at the radius floor — far too short a ladder to re-measure).
+    /// The largest resolution any ladder of this solve has shown.
     measured: f64,
-    /// The largest `(claim, ceiling)` this solve REFUSED, so the refusal is
-    /// reportable rather than silent (gam#2748). A ladder whose non-decay
-    /// exceeds what the arithmetic can produce has measured model error, and
-    /// the reader needs to know that happened — it is the signature of steps
-    /// taken far outside the quadratic model's validity.
+    /// The largest claim above its ceiling, with that ceiling (gam#2748).
     refused: Option<(f64, f64)>,
 }
 
-/// The step-norm span a ladder must cover before "the discrepancy did not
-/// shrink" is a statement rather than a coincidence, and the exponent the
-/// shrink is required to beat.
-///
-/// Two decades: the model remainder falls by at least `10⁴` across them
-/// (`t²` with `t = 10⁻²`), so a discrepancy that falls by less than that is
-/// not the remainder. The exponent is `2`, not `3`, so an approximate-Hessian
-/// model — divided-difference `H_Φ`, a Gauss–Newton block — is never mistaken
-/// for a noise floor.
+/// The decades of step norm a ladder must span before its discrepancy says anything,
+/// and the rate the model's error falls at.
 const OBJECTIVE_RESOLUTION_LADDER_DECADES: f64 = 2.0;
 const OBJECTIVE_RESOLUTION_REMAINDER_EXPONENT: i32 = 2;
 
 impl ObjectiveResolutionWitness {
-    /// Record one trust-region attempt. `actual`/`predicted` are the same
-    /// quantities the accept test compares; `step_norm` is the metric norm of
-    /// the step they were measured across.
-    /// Record one trust-region attempt. `actual`/`predicted` are the same
-    /// quantities the accept test compares; `step_norm` is the metric norm of
-    /// the step they were measured across; `accumulation` describes what ONE
-    /// evaluation of the objective at these points sums over, and bounds what
-    /// rounding it can possibly carry (gam#2748).
+    /// Record one trust-region attempt over a step of metric norm `step_norm`.
+    /// `accumulation` bounds the rounding it can carry.
     pub(crate) fn observe(
         &mut self,
         step_norm: f64,
@@ -904,13 +755,6 @@ impl ObjectiveResolutionWitness {
             self.finest_discrepancy = discrepancy;
         }
         if let Some(resolution) = self.ladder_verdict() {
-            // A CLAIM ABOUT ROUNDING THAT THE ARITHMETIC CANNOT PRODUCE IS NOT
-            // A MEASUREMENT (gam#2748). See [`ObjectiveAccumulation`] for the
-            // bound and for the cell that made this necessary. Refusing is the
-            // conservative direction in both consumers: the trust controller
-            // keeps its own `ε|F|` floor and goes on shrinking, and the
-            // shrink-undo below never fires — which is exactly what a ladder
-            // whose rungs are outside the model's validity should get.
             let ceiling = accumulation.roundoff_ceiling();
             if resolution <= ceiling {
                 self.measured = self.measured.max(resolution);
@@ -923,10 +767,8 @@ impl ObjectiveResolutionWitness {
         }
     }
 
-    /// Start a new ladder. The per-solve `measured` value survives; the
-    /// coarsest/finest pair does not, because the two ends must come from ONE
-    /// cycle's shrink sequence to be comparable (different cycles are at
-    /// different `β` and different radii).
+    /// Start a new ladder. Discrepancies at different `β` are not comparable; what the
+    /// solve has measured stays.
     pub(crate) fn start_ladder(&mut self) {
         self.coarsest_step_norm = 0.0;
         self.coarsest_discrepancy = 0.0;
@@ -934,21 +776,17 @@ impl ObjectiveResolutionWitness {
         self.finest_discrepancy = 0.0;
     }
 
-    /// The resolution this solve has measured, or `0.0` if no ladder has yet
-    /// spanned enough to make the statement.
+    /// The resolution this solve has measured, `0.0` before any ladder spanned enough.
     pub(crate) fn measured(&self) -> f64 {
         self.measured
     }
 
-    /// The largest `(claim, ceiling)` pair this solve refused as an impossible
-    /// statement about its own arithmetic, if any (gam#2748).
+    /// The largest `(claim, ceiling)` the arithmetic cannot have produced.
     pub(crate) fn refused(&self) -> Option<(f64, f64)> {
         self.refused
     }
 
-    /// `Some(discrepancy at the finest step)` when this ladder spans at least
-    /// [`OBJECTIVE_RESOLUTION_LADDER_DECADES`] and the discrepancy failed to
-    /// fall by the model remainder's own rate over that span.
+    /// The discrepancy at the finest step where it fell more slowly than the model's error.
     fn ladder_verdict(&self) -> Option<f64> {
         if !(self.coarsest_step_norm > 0.0 && self.finest_step_norm > 0.0) {
             return None;
@@ -971,15 +809,7 @@ pub(crate) fn joint_trust_region_metric_step_norm(
     metric_diag: &Array1<f64>,
 ) -> f64 {
     assert_eq!(delta.len(), metric_diag.len());
-    joint_trust_region_metric_step_norm_view(delta.view(), metric_diag.view())
-}
-
-pub(crate) fn joint_trust_region_metric_step_norm_view(
-    delta: ArrayView1<f64>,
-    metric_diag: ArrayView1<f64>,
-) -> f64 {
-    assert_eq!(delta.len(), metric_diag.len());
-    let floor = crate::covariance::joint_metric_resolution_floor(metric_diag);
+    let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
     delta
         .iter()
         .zip(metric_diag.iter())
@@ -988,12 +818,7 @@ pub(crate) fn joint_trust_region_metric_step_norm_view(
         .sqrt()
 }
 
-/// The absolute floor and ceiling every joint trust radius is clamped to.
-///
-/// [`update_joint_trust_region_radius`] constructs its controller with exactly
-/// this pair, so any site that moves a radius WITHOUT going through that call
-/// must clamp to the same one or the two disagree about what a collapsed
-/// region is.
+/// The floor and ceiling of every joint trust radius.
 pub(crate) const JOINT_TRUST_RADIUS_FLOOR: f64 = 1.0e-12;
 pub(crate) const JOINT_TRUST_RADIUS_CEILING: f64 = 1.0e6;
 
@@ -1025,16 +850,9 @@ pub(crate) fn joint_dogleg_step(
     cauchy + &(leg * fraction.clamp(0.0, 1.0))
 }
 
-/// Unconstrained Cauchy point of the joint penalized quadratic model in the
-/// block-diagonal M-metric: `δ_C = τ·p_sd` with `p_sd = M⁻¹·rhs` (the M-metric
-/// steepest-descent direction of the model `m(δ) = −rhs·δ + ½·δᵀHδ` at δ=0)
-/// and `τ = (rhs·p_sd)/(p_sd·H·p_sd)` minimizing the model along `p_sd`. When
-/// the curvature `p_sd·H·p_sd ≤ 0` the model is unbounded below along `p_sd`,
-/// so `δ_C` is just `p_sd` (the dogleg's boundary scaling then takes it to the
-/// radius — a descent step on the indefinite/flat direction). `h_psd` must be
-/// `H_pen·p_sd` for the SAME penalized (and Firth-augmented, when armed) Hessian
-/// the trust-region model uses, so the dogleg path is consistent with the
-/// accept/reject quadratic.
+/// The Cauchy point of the joint quadratic model along `p_sd = M⁻¹·rhs`, with `h_psd = H·p_sd`
+/// for the model's own Hessian. Along a direction without positive curvature the model has no
+/// minimum, and the step is `p_sd` itself, which the dogleg cuts at the radius.
 pub(crate) fn joint_cauchy_step(
     rhs: &Array1<f64>,
     p_sd: &Array1<f64>,
@@ -1042,8 +860,6 @@ pub(crate) fn joint_cauchy_step(
 ) -> Array1<f64> {
     let directional = rhs.dot(p_sd);
     if !directional.is_finite() || directional <= 0.0 {
-        // `p_sd` is not an ascent direction of −m (no descent on the objective);
-        // emit a zero Cauchy step so the dogleg falls back to the Newton leg.
         return Array1::zeros(p_sd.len());
     }
     let curvature = p_sd.dot(h_psd);
@@ -1054,8 +870,6 @@ pub(crate) fn joint_cauchy_step(
             delta.mapv_inplace(|v| tau * v);
         }
     }
-    // Non-positive curvature: leave δ_C = p_sd; the dogleg scales it to the
-    // trust boundary (the model decreases without bound along p_sd there).
     delta
 }
 
@@ -1072,85 +886,14 @@ pub(crate) fn shrunk_trust_radius(radius: f64, refused_step_norm: f64) -> f64 {
         .clamp(JOINT_TRUST_RADIUS_FLOOR, JOINT_TRUST_RADIUS_CEILING)
 }
 
-/// What the joint fraction-to-boundary rule decided about a trial step.
-///
-/// The distinction that matters is between a fraction that is a *globalization*
-/// and one that is a *refusal in disguise*. Scaling by `α` is a globalization
-/// while `α` leaves the step recognizable; at `α = 0` it annihilates the step,
-/// and no trust-radius shrink can rescue it — `slack / -drift` is invariant
-/// under `δ ↦ cδ` once its numerator is zero, so the attempt ladder re-derives
-/// the same zero at every rung (gam#2719: 24 attempts per cycle, all of them).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum JointFeasibilityLimit {
-    /// `α = 1`: nothing limits the step; `trial_delta` is untouched.
-    Unlimited,
-    /// `α ∈ (0, 1)`: the whole joint step was scaled by `α`.
-    Scaled { alpha: f64, block: Option<usize> },
-    /// `α = 0`: a constraint row is tight at the current iterate and the
-    /// direction points out of it. `trial_delta` is left unchanged.
-    BlockedByActiveFace { block: Option<usize> },
-}
-
-pub(crate) fn apply_joint_feasibility_limit<F: CustomFamily + ?Sized>(
-    family: &F,
-    states: &[ParameterBlockState],
-    ranges: &[(usize, usize)],
-    trial_delta: &mut Array1<f64>,
-) -> Result<JointFeasibilityLimit, CustomFamilyError> {
-    // Collect each block's feasibility α and apply the *minimum* to the
-    // JOINT trial step, not to each block in isolation.
-    //
-    // The joint Newton direction δ̂ = H⁻¹(−g) is the unique descent direction
-    // for the local quadratic model up to a positive scalar; any α·δ̂ with
-    // α ∈ (0, 1] is still a descent direction on the joint objective.
-    // Scaling ONLY one block by α produces (α·δ̂_A, δ̂_B, …), which is
-    // neither δ̂ nor α·δ̂ and is not, in general, a descent direction on
-    // the joint quadratic.
-    //
-    // Production survival_marginal_slope failure mode at large scale:
-    // the time block returned α ≈ 1e-4 (monotonicity guard); per-block
-    // scaling crushed δ_time to ~2.3e-4 while slope kept its full
-    // unconstrained Newton step. The joint step was no longer a Newton
-    // direction; the time-block gradient stayed at ‖g_time‖ ≈ 5.6e8 for
-    // the next 15+ cycles, triggering the linearized-rate stall
-    // early-exit on every outer seed.
-    //
-    // Scaling the joint step by min α preserves Newton direction; the
-    // trust-region/line-search already chooses the appropriate step size
-    // within direction, this barrier check just enforces feasibility on
-    // top of that direction.
-    let (joint_alpha, limiting_block) =
-        compute_joint_feasibility_alpha(family, states, ranges, trial_delta)?;
-    if joint_alpha >= 1.0 {
-        return Ok(JointFeasibilityLimit::Unlimited);
-    }
-    if joint_alpha <= 0.0 {
-        log::trace!(
-            "[PIRLS/joint-Newton] feasibility blocked by an active face (block {:?})",
-            limiting_block,
-        );
-        return Ok(JointFeasibilityLimit::BlockedByActiveFace {
-            block: limiting_block,
-        });
-    }
-    trial_delta.mapv_inplace(|v| joint_alpha * v);
-    log::trace!(
-        "[PIRLS/joint-Newton] feasibility scaled joint step by α={:.3e} (block {:?} binding)",
-        joint_alpha,
-        limiting_block,
-    );
-    Ok(JointFeasibilityLimit::Scaled {
-        alpha: joint_alpha,
-        block: limiting_block,
-    })
-}
-
 /// The largest fraction `α ∈ [0, 1]` of `trial_delta` every family barrier
 /// admits, and the block that sets it (`None` for a joint barrier).
 ///
-/// `α = 0` is an answer, not an error: a row is tight at the iterate and the
-/// direction points out of it (gam#2719). `Err` is a malformed fraction, or the
-/// family's own report that the iterate is infeasible.
+/// The caller scales the whole step by it. A fraction applied to one block alone would
+/// leave a step that is no Newton direction and need not descend. `α = 0` is an answer and
+/// not an error: a row is tight at the iterate and the direction points out of it, which no
+/// shorter step changes (gam#2719). `Err` is a malformed fraction, or the family's own report
+/// that the iterate is infeasible.
 pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
@@ -1174,14 +917,7 @@ pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
             }
         }
     }
-    // The JOINT barrier, after the per-block ones and on the same footing
-    // (gam#2765). A domain whose argument reads more than one block cannot be
-    // stated per block: every block answers `None` — each is individually free
-    // — while the joint ray leaves the domain. `limiting_block` stays `None`
-    // when this is what binds, which is exactly the right thing downstream: a
-    // joint barrier has no single block's linear cone to project onto, so the
-    // `BlockedByActiveFace` handler falls through to shrink-and-retry rather
-    // than to a projection that does not exist.
+    // A domain whose argument reads several blocks cannot be stated per block (gam#2765).
     if let Some(alpha_max) = family.max_feasible_joint_step_size(states, trial_delta)? {
         if !alpha_max.is_finite() || !(0.0..=1.0).contains(&alpha_max) {
             return Err(CustomFamilyError::trial_point(format!(
@@ -1196,37 +932,23 @@ pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
     }
     Ok((joint_alpha, limiting_block))
 }
+
 pub(crate) const PCG_ETA_MAX: f64 = 1.0e-1;
 
 pub(crate) const PCG_GAMMA: f64 = 0.9;
 
 pub(crate) const PCG_ALPHA: f64 = 1.618_033_988_749_895;
 
-/// The smallest relative residual worth asking of the inner joint-Newton CG
-/// solve `(H + S)δ = rhs`, with `rhs = ∇L − Sβ` (gam#3285).
+/// The smallest relative residual worth asking of the CG solve `(H + S)δ = rhs` (gam#3285).
 ///
-/// `rounding_band` is the `∞`-norm rounding band of `rhs` itself (the
-/// `joint_stationarity_rounding_band` the KKT certificate reads): the
-/// right-hand side is only known to that band, so a linear residual below it
-/// buys no accuracy in the step. CG stops at `‖r‖₂ ≤ η‖rhs‖₂`. When the floor
-/// `η = band/‖rhs‖₂` binds, the stop gives `‖r‖∞ ≤ ‖r‖₂ ≤ band`: the residual
-/// the floor accepts is inside the band in the norm the certificate measures,
-/// so the floor is conservative and never accepts a residual the band would
-/// resolve. It is capped at `PCG_ETA_MAX`, the loosest forcing
-/// Eisenstat–Walker admits, so an iterate already stationary to within its
-/// band (`‖rhs‖₂ ≤ band`) still gets a contracting step `η < 1`. Below both
-/// sits `γ_rows`, the relative residual the recurrence can resolve on `rows`
-/// unknowns at all (the band `pcg_core` raises every target to).
-///
-/// This replaces the literal `1e-8` floor the forcing used to clamp to: near
-/// the mode Eisenstat–Walker drives `η` toward zero, and the literal floor
-/// then asked CG for digits the right-hand side does not have.
+/// `rounding_band` is the `∞`-norm band `rhs` itself is known to, so a residual below it
+/// buys no accuracy in the step. `‖r‖₂ ≤ band` implies `‖r‖∞ ≤ band`, the norm the
+/// certificate measures. The floor is capped at `PCG_ETA_MAX`, so that an iterate within its
+/// band still gets a contracting step, and it is never below `γ_rows`, what the recurrence can
+/// resolve.
 pub(crate) fn joint_pcg_forcing_floor(rounding_band: f64, rhs_norm_2: f64, rows: usize) -> f64 {
     let arithmetic = gam_linalg::roundoff::accumulation_growth(rows.max(1));
     let band_ratio = rounding_band / rhs_norm_2;
-    // `rhs = 0` gives `band/0 = ∞`, capped to `PCG_ETA_MAX` (CG returns the
-    // zero step at once). A NaN ratio carries no resolution information, so
-    // only the arithmetic floor remains.
     let resolution = if band_ratio.is_nan() {
         0.0
     } else {
@@ -1235,15 +957,9 @@ pub(crate) fn joint_pcg_forcing_floor(rounding_band: f64, rhs_norm_2: f64, rows:
     resolution.max(arithmetic)
 }
 
-/// Eisenstat–Walker adaptive forcing term for the inner PCG tolerance:
-/// when the previous outer KKT residual is known, scale the next inner
-/// solve's relative tolerance by `γ·(‖r_cur‖/‖r_prev‖)^α`, capped at
-/// `PCG_ETA_MAX` and floored at `resolution_floor`
-/// ([`joint_pcg_forcing_floor`]). On the first cycle (no previous
-/// residual) we use the loose `PCG_ETA_MAX` to avoid over-solving when
-/// the iterate is far from the optimum. A residual pair that gives no finite
-/// ratio carries no forcing information, so the step is solved to the
-/// resolution floor: as tight as the right-hand side can be resolved.
+/// The Eisenstat–Walker forcing `γ·(‖r_cur‖/‖r_prev‖)^α`, between `resolution_floor`
+/// ([`joint_pcg_forcing_floor`]) and `PCG_ETA_MAX`. The first cycle has no ratio and solves
+/// loosely; a pair without a finite ratio says nothing and is solved to the floor.
 pub(crate) fn joint_pcg_eisenstat_walker_forcing(
     prev_kkt_norm: Option<f64>,
     current_kkt_norm: f64,
@@ -1455,38 +1171,11 @@ pub(crate) fn joint_line_search_log_likelihood<F: CustomFamily + Clone + Send + 
         .map_err(CustomFamilyError::trial_point)
 }
 
-/// Fused accept-trial likelihood: build the joint-Newton Hessian workspace at
-/// the trial β and read its log-likelihood, returning the workspace so the
-/// post-accept `gradient_reload` reuses it instead of re-streaming all `n` rows.
+/// The trial's likelihood read off a new workspace, which an accepted step then reads its
+/// gradient from, so it streams the rows once instead of twice (gam#979). `None` where the
+/// family's workspaces give no likelihood.
 ///
-/// Why this exists (gam#979 inner-loop `gradient_reload` cost). The trust-region
-/// accept/reject decision needs only the scalar log-likelihood, and
-/// [`joint_line_search_log_likelihood`] supplies it via the family's cheap
-/// early-exit row sweep — the right tool for a *rejected* backtracking trial,
-/// which short-circuits before the sweep finishes. But on the *accepted* trial
-/// that sweep runs to completion (≈ one full row stream) and is then immediately
-/// discarded: `gradient_reload` re-streams every row to build the gradient
-/// workspace at the same β. At biobank scale (n≈194k, BMS flex) each stream
-/// re-runs the per-row intercept Newton + cell-moment math, so the accepted
-/// cycle pays the row stream *twice* (~5s of redundant `gradient_reload` work
-/// per accepted cycle, the dominant inner cost once the operator-reused Hessian
-/// drops to ~0.05s).
-///
-/// When the workspace can report a joint log-likelihood
-/// ([`inner_joint_workspace_log_likelihood_available`]), building the workspace
-/// once and reading `joint_log_likelihood_evaluation()` yields the SAME scalar
-/// (both evaluate `Σ wᵢ log Φ` at the trial β) while leaving the per-row
-/// gradient cache materialised. Threaded forward as the accepted workspace, the
-/// reload then short-circuits through `joint_gradient_evaluation()` without a
-/// second stream — collapsing the accepted cycle from two row passes to one.
-///
-/// The early-exit threshold is intentionally NOT applied here: this path is
-/// taken only for a trial expected to accept (the caller gates on the first
-/// attempt of a cycle), where the full sweep happens regardless, and the
-/// workspace build has no monotone-lower-bound short-circuit to exploit. A
-/// rejected first attempt simply discards the workspace, costing one full sweep
-/// instead of an early-exited one — paid back many-fold on the common
-/// accept-on-first-attempt path.
+/// It has no early exit, so it suits only the first trial of a cycle, which is usually accepted.
 pub(crate) fn joint_line_search_log_likelihood_with_workspace<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -1518,11 +1207,7 @@ pub(crate) fn coefficient_line_search_options(
     early_exit_threshold: f64,
 ) -> BlockwiseFitOptions {
     let mut line_search_options = options.clone();
-    // Preserve `outer_score_subsample` so the trial-objective and the
-    // Hessian/gradient share a row measure: the trust-region ratio
-    // ρ = [F(β) − F(β + δ)] / [−g·δ − ½·δᵀHδ] is only valid when
-    // numerator and denominator evaluate the same measure. Disable
-    // *auto*-install so no mid-iteration mask rebuild can occur.
+    // The trial keeps the model's rows, or the trust-region ratio compares two objectives.
     line_search_options.auto_outer_subsample = false;
     line_search_options.early_exit_threshold = Some(early_exit_threshold);
     line_search_options

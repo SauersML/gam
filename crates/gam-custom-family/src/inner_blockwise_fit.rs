@@ -49,23 +49,6 @@ mod accepted_face_tests {
     }
 }
 
-pub(crate) fn fused_first_attempt_log_likelihood<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    options: &BlockwiseFitOptions,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    trust_attempt: usize,
-    joint_workspace_requested: bool,
-) -> Result<Option<(f64, Arc<dyn ExactNewtonJointHessianWorkspace>)>, CustomFamilyError> {
-    if trust_attempt == 0 && joint_workspace_requested {
-        joint_line_search_log_likelihood_with_workspace(family, options, specs, states)
-    } else {
-        Ok(None)
-    }
-}
-
 /// Seat every constrained block's starting β inside the constraint set THIS
 /// evaluation declares, before anything evaluates the family there (#2714).
 ///

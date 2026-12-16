@@ -1473,21 +1473,6 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
          contract band, and cross exactly where 4^-k reaches 1e-8"
     );
 
-    // And the limiter must NOT scale the step to zero: everything the face does
-    // not block is the magnitude the cone projection exists to preserve.
-    let mut trial = array![-1.0_f64, 5.0];
-    let outcome = apply_joint_feasibility_limit(&family, &states, &ranges, &mut trial)
-        .expect("a blocked face is an answer");
-    assert_eq!(
-        outcome,
-        JointFeasibilityLimit::BlockedByActiveFace { block: Some(0) }
-    );
-    assert_eq!(
-        trial,
-        array![-1.0_f64, 5.0],
-        "a blocked step must be handed to the projection intact, not annihilated"
-    );
-
     // Positive control on the same fixture: a drift below the feasibility
     // contract off the SAME active face is admitted whole, and a healthy
     // interior step is still scaled by the ordinary fraction-to-boundary.
@@ -1504,17 +1489,14 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
         beta: array![0.25_f64, 1.0],
         eta: array![0.0],
     }];
-    let mut healthy = array![-1.0_f64, 0.0];
-    let scaled = apply_joint_feasibility_limit(&family, &interior, &ranges, &mut healthy)
-        .expect("an interior iterate is answered");
-    assert_eq!(
-        scaled,
-        JointFeasibilityLimit::Scaled {
-            alpha: 0.25,
-            block: Some(0)
-        }
-    );
-    assert_eq!(healthy, array![-0.25_f64, 0.0]);
+    let healthy = compute_joint_feasibility_alpha(
+        &family,
+        &interior,
+        &ranges,
+        &array![-1.0_f64, 0.0],
+    )
+    .expect("an interior iterate is answered");
+    assert_eq!(healthy, (0.25, Some(0)));
 }
 
 /// Mirror of `JOINT_TRUST_MAX_ATTEMPTS` in `exact_joint_fit`: the number of

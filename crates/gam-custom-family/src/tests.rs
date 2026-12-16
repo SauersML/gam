@@ -1549,23 +1549,15 @@ pub(crate) fn fused_trial_workspace_error_is_not_scalarized() {
         advertises_log_likelihood: true,
         outcome: FusedTrialWorkspaceOutcome::Workspace(FusedTrialLogLikelihood::Error),
     };
-    let error = match fused_first_attempt_log_likelihood(
+    let error = match joint_line_search_log_likelihood_with_workspace(
         &family,
         &BlockwiseFitOptions::default(),
         &[],
         &[],
-        0,
-        true,
     ) {
         Err(error) => error,
-        Ok(_) => panic!("the trust-attempt gate must propagate workspace evaluation errors"),
+        Ok(_) => panic!("a workspace's evaluation error is no absent capability"),
     };
-    // #2667 made the inner solve carry a TYPED refusal instead of rendering it
-    // to a bare `String`, so the family's own reason is now the payload of
-    // `CustomFamilyError::TrialPoint` rather than the whole rendering. The
-    // assertion is on the reason the family emitted, which is what this test is
-    // about; asserting the un-prefixed rendering would be asserting that the
-    // typing was never done.
     assert_eq!(
         error.to_string(),
         "inner solve refused this trial point: fused-trial-log-likelihood-error"
