@@ -2190,23 +2190,32 @@ impl<'a> RemlState<'a> {
         }
     }
 
+    /// The bundle at `rho`, stored under `key`. Every request at one point gets
+    /// the same bundle, so what one evaluation puts into its cells serves the
+    /// next.
+    fn eval_bundle(
+        &self,
+        rho: &Array1<f64>,
+        key: Option<Vec<u64>>,
+        rows: BundleRows,
+    ) -> Result<Arc<EvalShared>, EstimationError> {
+        if let Some(existing) = self.cache_manager.cached_eval_bundle(&key).filter(|bundle| {
+            rows == BundleRows::SufficientStatistics || bundle.rows == BundleRows::Observed
+        }) {
+            return Ok(existing);
+        }
+        let bundle = Arc::new(self.prepare_eval_bundlewithkey_and_row_policy(rho, key, rows)?);
+        self.cache_manager.store_eval_bundle(Arc::clone(&bundle));
+        Ok(bundle)
+    }
+
     /// The bundle at `rho` with fitted observation rows, for consumers that
     /// read them (post-fit inference, ext-coordinate builders, EFS).
     pub(crate) fn obtain_eval_bundle(
         &self,
         rho: &Array1<f64>,
-    ) -> Result<EvalShared, EstimationError> {
-        let key = self.rhokey_sanitized(rho);
-        if let Some(existing) = self
-            .cache_manager
-            .cached_eval_bundle(&key)
-            .filter(|bundle| bundle.rows == BundleRows::Observed)
-        {
-            return Ok(existing);
-        }
-        let bundle = self.prepare_eval_bundlewithkey(rho, key)?;
-        self.cache_manager.store_eval_bundle(bundle.clone());
-        Ok(bundle)
+    ) -> Result<Arc<EvalShared>, EstimationError> {
+        self.eval_bundle(rho, self.rhokey_sanitized(rho), BundleRows::Observed)
     }
 
     /// The bundle at `rho` for the pure-ρ outer criterion: its value, gradient
@@ -2224,21 +2233,13 @@ impl<'a> RemlState<'a> {
     pub(crate) fn obtain_outer_eval_bundle(
         &self,
         rho: &Array1<f64>,
-    ) -> Result<EvalShared, EstimationError> {
-        if !self.gaussian_fixed_cache_eligible() {
-            return self.obtain_eval_bundle(rho);
-        }
-        let key = self.rhokey_sanitized(rho);
-        if let Some(existing) = self.cache_manager.cached_eval_bundle(&key) {
-            return Ok(existing);
-        }
-        let bundle = self.prepare_eval_bundlewithkey_and_row_policy(
-            rho,
-            key,
-            BundleRows::SufficientStatistics,
-        )?;
-        self.cache_manager.store_eval_bundle(bundle.clone());
-        Ok(bundle)
+    ) -> Result<Arc<EvalShared>, EstimationError> {
+        let rows = if self.gaussian_fixed_cache_eligible() {
+            BundleRows::SufficientStatistics
+        } else {
+            BundleRows::Observed
+        };
+        self.eval_bundle(rho, self.rhokey_sanitized(rho), rows)
     }
 
     /// Fixes audit answer C for design-moving ext-coords: when the realized
@@ -2249,18 +2250,8 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
         theta: &Array1<f64>,
-    ) -> Result<EvalShared, EstimationError> {
-        let key = self.rhokey_sanitized(theta);
-        if let Some(existing) = self
-            .cache_manager
-            .cached_eval_bundle(&key)
-            .filter(|bundle| bundle.rows == BundleRows::Observed)
-        {
-            return Ok(existing);
-        }
-        let bundle = self.prepare_eval_bundlewithkey(rho, key)?;
-        self.cache_manager.store_eval_bundle(bundle.clone());
-        Ok(bundle)
+    ) -> Result<Arc<EvalShared>, EstimationError> {
+        self.eval_bundle(rho, self.rhokey_sanitized(theta), BundleRows::Observed)
     }
 
     pub(crate) fn objective_innerhessian(
@@ -4372,8 +4363,7 @@ impl<'a> RemlState<'a> {
             sparse_exact: None,
             firth_dense_operator,
             penalty_pseudologdet: std::sync::OnceLock::new(),
-            root_scale_hessian_operator: std::sync::OnceLock::new(),
-            criterion_rank_decision: Arc::new(std::sync::OnceLock::new()),
+            criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
             block_local_correction: Default::default(),
@@ -4497,8 +4487,7 @@ impl<'a> RemlState<'a> {
             })),
             firth_dense_operator,
             penalty_pseudologdet: std::sync::OnceLock::new(),
-            root_scale_hessian_operator: std::sync::OnceLock::new(),
-            criterion_rank_decision: Arc::new(std::sync::OnceLock::new()),
+            criterion_rank_decision: std::sync::OnceLock::new(),
             // Seeded, not left empty: this bundle's sparse system and its
             // `logdet_s_pos` / `det1_values` were already built from THESE
             // components, and a later consumer re-deriving them would be free

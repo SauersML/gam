@@ -1094,17 +1094,6 @@ impl<'a> RemlState<'a> {
 
         let pirls_result = bundle.pirls_result.as_ref();
 
-        // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
-        // subtracts the Jeffreys part from it (`super::firth_laplace`).
-        let firth_free = match bundle.firth_dense_operator {
-            Some(_) => Some(self.effectivehessian(pirls_result)?),
-            None => None,
-        };
-        let h_original = self.bundle_matrix_in_original_basis(
-            pirls_result,
-            firth_free.as_ref().unwrap_or(bundle.h_total.as_ref()),
-        );
-
         let beta = self.sparse_exact_beta_original(pirls_result);
 
         let e_for_logdet = &pirls_result.reparam_result.e_transformed;
@@ -1118,90 +1107,8 @@ impl<'a> RemlState<'a> {
             mode,
         )?;
 
-        // Every evaluation order prices this one spectral operator. A value-only
-        // Cholesky would resolve the smallest modes of an ill-conditioned H
-        // differently, so the search would rank one surface and differentiate
-        // another (#2834).
-        // The root must use the applied split-projected penalties, just as
-        // the inner solve and the outer penalty derivatives do (#2834).
-        // `reml::laml_logdet` builds the complete operator from this root
-        // instead of from the assembled matrix's spectrum, whose error is
-        // `O(ε·κ(H))` — the residual noise that stalls the outer line search
-        // once one λ has run away. It verifies for itself that the root
-        // reproduces the caller's `H`, and declines otherwise, so an
-        // active-constraint projection or a frame mismatch keeps the assembled
-        // value rather than silently getting the wrong one.
-        let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-        let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
-        let root_inputs = super::laml_logdet::HessianRootInputs {
-            design: self.x(),
-            weights: pirls_result.finalweights.view(),
-            penalties: root_penalties.as_slice(),
-            lambdas: &root_lambdas,
-            data_root: Some(&self.data_root_cache),
-        };
-        let hessian_op: Arc<DenseSpectralOperator> = {
-            let build_spectral = || -> Result<std::sync::Arc<DenseSpectralOperator>, EstimationError> {
-                let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
-                    &h_original,
-                    penalty_rank,
-                );
-                // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
-                // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
-                // owe it to its own error alone; a root that reproduces this `H` and
-                // resolves every mode says so and prices it (gam#2644, gam#2735).
-                let whole = assembled
-                    .as_ref()
-                    .ok()
-                    .filter(|op| op.active_rank() == op.dim())
-                    .map(|op| (op.raw_spectrum(), op.logdet()));
-                let resolved = whole.is_some_and(|(spectrum, logdet)| {
-                    super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
-                });
-                if !resolved
-                    && let Some(root) = bundle.root_scale_hessian_operator.get_or_init(|| {
-                        super::laml_logdet::root_scale_hessian_operator(
-                            &root_inputs,
-                            &h_original,
-                            whole,
-                        )
-                        .map(std::sync::Arc::new)
-                    })
-                {
-                    return Ok(std::sync::Arc::clone(root));
-                }
-                assembled.map(std::sync::Arc::new).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
-                    ))
-                })
-            };
-            let operator = build_spectral()?;
-            let decision = || {
-                let root_priced = bundle
-                    .root_scale_hessian_operator
-                    .get()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|root| std::sync::Arc::ptr_eq(root, &operator));
-                super::CriterionRankDecision {
-                    predicate: if root_priced {
-                        super::CriterionRankPredicate::RootScale
-                    } else {
-                        super::CriterionRankPredicate::IdentifiedSubspace
-                    },
-                    penalty_rank,
-                    hessian: std::sync::Arc::new(h_original.clone()),
-                    operator: std::sync::Arc::clone(&operator),
-                }
-            };
-            // Under the constrained Laplace term this operator is `M`, which the
-            // assembly replaces by `Λ` in the criterion's log-determinant, so its
-            // rank is not the rank the criterion charges (gam#2765).
-            if !self.prices_constrained_laplace(pirls_result) {
-                bundle.publish_criterion_rank_decision(decision);
-            }
-            operator
-        };
+        let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
+        let hessian_op = Arc::clone(&decision.operator);
 
         let nullspace_dim = beta.len().saturating_sub(penalty_rank) as f64;
 
@@ -1211,22 +1118,16 @@ impl<'a> RemlState<'a> {
             use faer::Side;
             use gam_linalg::faer_ndarray::FaerEigh;
             let h_logdet = hessian_op.logdet();
-            let (h_above_one, h_min, h_max, h_eig_str) = match h_original.eigh(Side::Lower) {
-                Ok((evals, _)) => {
-                    let above = evals.iter().filter(|&&s| s > 1.0).count();
-                    let mn = evals.iter().copied().fold(f64::INFINITY, f64::min);
-                    let mx = evals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let mut sorted: Vec<f64> = evals.to_vec();
-                    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                    let s = sorted
-                        .iter()
-                        .map(|v| format!("{v:.3e}"))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (above as i64, mn, mx, s)
-                }
-                Err(_) => (-1, f64::NAN, f64::NAN, String::from("err")),
-            };
+            let mut h_eigs = hessian_op.raw_spectrum().to_vec();
+            h_eigs.sort_by(|a, b| b.total_cmp(a));
+            let h_above_one = h_eigs.iter().filter(|&&s| s > 1.0).count();
+            let h_max = h_eigs.first().copied().unwrap_or(f64::NEG_INFINITY);
+            let h_min = h_eigs.last().copied().unwrap_or(f64::INFINITY);
+            let h_eig_str = h_eigs
+                .iter()
+                .map(|v| format!("{v:.3e}"))
+                .collect::<Vec<_>>()
+                .join(",");
             // Penalty Sλ = EᵀE eigenvalues (the SAME e_for_logdet that feeds
             // log|S|+). Sorted spectrum is basis-invariant; compare per-mode λ·d_i
             // against the sorted H spectrum to see which modes are data-dominated
@@ -1330,32 +1231,120 @@ impl<'a> RemlState<'a> {
         Ok(assembly)
     }
 
-    /// The evaluation bundle at `rho` and the rank decision the dense criterion
-    /// priced there (#2959 D1).
-    ///
-    /// An outer evaluation served from the outer-eval cache builds no assembly,
-    /// so the decision may not be published yet. Then the criterion's own builder
-    /// is run once, which publishes it: the decision is always the builder's, never a
-    /// second call to its predicate. The sparse route prices a strict
-    /// factorization and publishes none.
-    pub(crate) fn criterion_rank_decision_at(
+    /// The spectral operator the dense criterion prices at `bundle`'s point, with
+    /// the rank decision behind it. `H` is decomposed once per point, whatever
+    /// orders are evaluated there.
+    fn dense_rank_decision(
         &self,
         rho: &Array1<f64>,
-    ) -> Result<(EvalShared, Option<std::sync::Arc<super::CriterionRankDecision>>), EstimationError>
-    {
-        let bundle = self.obtain_eval_bundle(rho)?;
-        if bundle.criterion_rank_decision().is_none()
-            && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
-        {
-            self.build_auto_assembly(
-                rho,
-                &bundle,
-                super::reml_outer_engine::EvalMode::ValueAndGradient,
-                false,
-            )?;
+        bundle: &EvalShared,
+        penalty_rank: usize,
+    ) -> Result<Arc<super::CriterionRankDecision>, EstimationError> {
+        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
+
+        if let Some(decision) = bundle.criterion_rank_decision.get() {
+            return Ok(Arc::clone(decision));
         }
-        let decision = bundle.criterion_rank_decision();
-        Ok((bundle, decision))
+        let pirls_result = bundle.pirls_result.as_ref();
+
+        // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
+        // subtracts the Jeffreys part from it (`super::firth_laplace`).
+        let firth_free = match bundle.firth_dense_operator {
+            Some(_) => Some(self.effectivehessian(pirls_result)?),
+            None => None,
+        };
+        let h_original = self.bundle_matrix_in_original_basis(
+            pirls_result,
+            firth_free.as_ref().unwrap_or(bundle.h_total.as_ref()),
+        );
+
+        // Every evaluation order prices this one spectral operator. A value-only
+        // Cholesky would resolve the smallest modes of an ill-conditioned H
+        // differently, so the search would rank one surface and differentiate
+        // another (#2834).
+        // The root must use the applied split-projected penalties, just as
+        // the inner solve and the outer penalty derivatives do (#2834).
+        // `reml::laml_logdet` builds the complete operator from this root
+        // instead of from the assembled matrix's spectrum, whose error is
+        // `O(ε·κ(H))` — the residual noise that stalls the outer line search
+        // once one λ has run away. It verifies for itself that the root
+        // reproduces the caller's `H`, and declines otherwise, so an
+        // active-constraint projection or a frame mismatch keeps the assembled
+        // value rather than silently getting the wrong one.
+        let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
+        let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
+        let root_inputs = super::laml_logdet::HessianRootInputs {
+            design: self.x(),
+            weights: pirls_result.finalweights.view(),
+            penalties: root_penalties.as_slice(),
+            lambdas: &root_lambdas,
+            data_root: Some(&self.data_root_cache),
+        };
+        let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
+            &h_original,
+            penalty_rank,
+        );
+        // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
+        // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
+        // owe it to its own error alone; a root that reproduces this `H` and
+        // resolves every mode says so and prices it (gam#2644, gam#2735).
+        let whole = assembled
+            .as_ref()
+            .ok()
+            .filter(|op| op.active_rank() == op.dim())
+            .map(|op| (op.raw_spectrum(), op.logdet()));
+        let resolved = whole.is_some_and(|(spectrum, logdet)| {
+            super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
+        });
+        let root = (!resolved)
+            .then(|| super::laml_logdet::root_scale_hessian_operator(&root_inputs, &h_original, whole))
+            .flatten();
+        let predicate = if root.is_some() {
+            super::CriterionRankPredicate::RootScale
+        } else {
+            super::CriterionRankPredicate::IdentifiedSubspace
+        };
+        let operator = match root {
+            Some(root) => root,
+            None => assembled.map_err(|e| {
+                EstimationError::InvalidInput(format!(
+                    "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
+                ))
+            })?,
+        };
+        let decision = Arc::new(super::CriterionRankDecision {
+            predicate,
+            penalty_rank,
+            hessian: Arc::new(h_original),
+            operator: Arc::new(operator),
+        });
+        Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)))
+    }
+
+    /// The rank the criterion's `½log|H|₊` charges at `bundle`'s point (#2959 D1).
+    ///
+    /// The sparse route prices a strict factorization and has no such decision.
+    /// Under the constrained Laplace term the dense operator is `M`, which the
+    /// assembly replaces by `Λ` in the criterion's log-determinant, so its rank is
+    /// not the rank the criterion charges (gam#2765).
+    pub(crate) fn criterion_rank_decision(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+    ) -> Result<Option<Arc<super::CriterionRankDecision>>, EstimationError> {
+        let pirls_result = bundle.pirls_result.as_ref();
+        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd
+            || self.prices_constrained_laplace(pirls_result)
+        {
+            return Ok(None);
+        }
+        let (penalty_rank, _) = self.dense_penalty_logdet_derivs(
+            rho,
+            &pirls_result.reparam_result.e_transformed,
+            bundle,
+            super::reml_outer_engine::EvalMode::ValueOnly,
+        )?;
+        self.dense_rank_decision(rho, bundle, penalty_rank).map(Some)
     }
 
     /// Build an `InnerAssembly` with the backend `bundle` was prepared for. Both

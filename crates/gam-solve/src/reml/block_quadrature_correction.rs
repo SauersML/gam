@@ -440,27 +440,12 @@ impl<'a> RemlState<'a> {
         // `log|H|` (#2644), which prices each soft mode to its own scale — the
         // same eigenpairs the Laplace term was priced on.
         //
-        // The decision is published by the spectral assembly. A value-only
-        // probe on the transformed route prices a Cholesky factor and publishes
-        // none, so the assembly is run once at a derivative order to obtain it,
-        // exactly as `criterion_rank_decision_at` does: `Δ_b` must be one
-        // function of ρ whether the evaluation carries a gradient or not.
         // Only a sparse-exact backend, or a spectral operator priced on an
         // active-constraint face's free basis, leaves no full-frame decision;
         // the criterion priced no spectrum of this frame's `H` there, so the
         // assembled matrix's own is the only one.
-        if bundle.criterion_rank_decision().is_none()
-            && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
-        {
-            self.build_auto_assembly(
-                rho,
-                bundle,
-                super::reml_outer_engine::EvalMode::ValueAndGradient,
-                false,
-            )?;
-        }
         let sym_h = (h_total + &h_total.t()) * 0.5;
-        let (evals, evecs) = match bundle.criterion_rank_decision() {
+        let (evals, evecs) = match self.criterion_rank_decision(rho, bundle)? {
             Some(decision) => {
                 let evals = Array1::from(decision.operator.raw_eigenvalues.clone());
                 // `H_orig = Qs·H·Qsᵀ` with `Qs` orthogonal, so this frame's

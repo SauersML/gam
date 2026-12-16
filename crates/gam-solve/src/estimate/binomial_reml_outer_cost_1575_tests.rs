@@ -791,7 +791,7 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
             Ok(eval) => format!("{:.12e}", eval.cost),
             Err(err) => format!("ERR {err}"),
         };
-        let stateful_inner = describe(state.obtain_eval_bundle(&trial).map(|b| b.pirls_result));
+        let stateful_inner = describe(state.obtain_eval_bundle(&trial).map(|b| Arc::clone(&b.pirls_result)));
         if stateful_inner.starts_with("REFUSED") {
             stateful_refusals += 1;
         }

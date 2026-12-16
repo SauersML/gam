@@ -3540,7 +3540,9 @@ where
             let criterion = if final_rho.is_empty() {
                 None
             } else {
-                Some(reml_state.criterion_rank_decision_at(&final_rho)?)
+                let bundle = reml_state.obtain_eval_bundle(&final_rho)?;
+                let decision = reml_state.criterion_rank_decision(&final_rho, &bundle)?;
+                Some((bundle, decision))
             };
             let (spectrum, priced_pirls, decision_reason, root_priced) = match criterion
                 .as_ref()

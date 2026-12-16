@@ -310,13 +310,19 @@ mod tests {
         .expect("state")
     }
 
-    fn bundle_with_inner_kkt_residual(bundle: &EvalShared, residual: Array1<f64>) -> EvalShared {
+    fn bundle_with_inner_kkt_residual(
+        state: &RemlState<'_>,
+        rho: &Array1<f64>,
+        residual: Array1<f64>,
+    ) -> EvalShared {
+        let mut bundle = state
+            .prepare_eval_bundlewithkey(rho, None)
+            .expect("inner mode");
         let mut pirls_result = bundle.pirls_result.as_ref().clone();
         pirls_result.lastgradient_norm = residual.dot(&residual).sqrt();
         pirls_result.penalized_gradient_transformed = residual;
-        let mut cloned = bundle.clone();
-        cloned.pirls_result = Arc::new(pirls_result);
-        cloned
+        bundle.pirls_result = Arc::new(pirls_result);
+        bundle
     }
 
     fn evaluate_synthetic_psi_value_without_inner_kkt(
@@ -370,9 +376,8 @@ mod tests {
         let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-12, false);
         let state = build_logit_state(&y, &w, &x, &s, &cfg);
         let rho = array![0.2];
-        let base = state.obtain_eval_bundle(&rho).expect("base inner mode");
         let residual = array![0.18, -0.11, 0.07];
-        let capped = bundle_with_inner_kkt_residual(&base, residual);
+        let capped = bundle_with_inner_kkt_residual(&state, &rho, residual);
 
         let corrected = state
             .evaluate_unified_value_only_with_synthetic_ext_count(&rho, &capped, 1)
@@ -414,8 +419,7 @@ mod tests {
         let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-12, false);
         let state = build_logit_state(&y, &w, &x, &s, &cfg);
         let rho = array![0.2];
-        let base = state.obtain_eval_bundle(&rho).expect("base inner mode");
-        let stationary = bundle_with_inner_kkt_residual(&base, Array1::zeros(x.ncols()));
+        let stationary = bundle_with_inner_kkt_residual(&state, &rho, Array1::zeros(x.ncols()));
 
         let corrected = state
             .evaluate_unified_value_only_with_synthetic_ext_count(&rho, &stationary, 1)
@@ -4841,17 +4845,10 @@ pub(crate) enum BundleRows {
     SufficientStatistics,
 }
 
-/// Holds the state for the outer REML optimization and supplies cost and
-/// gradient evaluations to the `opt` optimizer.
+/// The inner solution at one outer point, and what has been derived from it.
 ///
-/// The `cache` field uses `RefCell` to enable interior mutability. This is a crucial
-/// performance optimization. The `cost_andgrad` closure required by the BFGS
-/// optimizer takes an immutable reference `&self`. However, we want to cache the
-/// results of the expensive P-IRLS computation to avoid re-calculating the fit
-/// for the same `rho` vector, which can happen during the line search.
-/// `RefCell` allows us to mutate the cache through a `&self` reference,
-/// making this optimization possible while adhering to the optimizer's API.
-#[derive(Clone)]
+/// Requests at one point share it behind an `Arc`: the cells fill on first use
+/// and stay filled for the next evaluation there.
 pub(crate) struct EvalShared {
     pub(crate) key: Option<Vec<u64>>,
     pub(crate) pirls_result: Arc<PirlsResult>,
@@ -4891,21 +4888,9 @@ pub(crate) struct EvalShared {
     /// factorizes the canonical-TRANSFORMED, possibly constraint-projected
     /// penalties, a genuinely different matrix, not a duplicate of this one.)
     pub(crate) penalty_pseudologdet: std::sync::OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
-    /// Root-scale value, inverse and derivatives for this evaluation point.
-    ///
-    /// `None` inside the cell means the upgrade was examined and declined (the
-    /// assembled spectrum already resolves the criterion, or the root could not
-    /// be shown to reproduce this `H`); an empty cell means it has not been
-    /// examined yet. Caching it here is what keeps the extra `O(n·p²)` Gram to
-    /// once per ρ rather than once per value/gradient/Hessian call at that ρ.
-    pub(crate) root_scale_hessian_operator:
-        std::sync::OnceLock<Option<Arc<reml_outer_engine::DenseSpectralOperator>>>,
-    /// The rank decision the dense criterion priced at this evaluation point,
-    /// published by its builder (#2959 D1). Shared across the bundle's clones, so
-    /// the copy the cache keeps carries what the evaluation's own copy decided.
-    /// Empty until a builder prices a spectral operator here: the value-only
-    /// Cholesky and the sparse route publish none.
-    pub(crate) criterion_rank_decision: Arc<std::sync::OnceLock<Arc<CriterionRankDecision>>>,
+    /// The spectral operator the dense criterion prices at this point and the
+    /// rank decision behind it ([`RemlState::dense_rank_decision`]).
+    pub(crate) criterion_rank_decision: std::sync::OnceLock<Arc<CriterionRankDecision>>,
     /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, in the
     /// ORIGINAL coefficient frame (#2454).
     ///
@@ -4954,8 +4939,7 @@ pub(crate) struct EvalShared {
 
 /// The [`EvalShared::block_local_correction`] slot. Unlike the bundle's
 /// `OnceLock` caches it can be upgraded once, from an entry computed without
-/// the ρ-Hessian to one with it; a clone copies the entry, as a cloned
-/// `OnceLock` does.
+/// the ρ-Hessian to one with it.
 #[derive(Default)]
 pub(crate) struct BlockLocalCorrectionCell(std::sync::Mutex<Option<BlockLocalCorrectionCache>>);
 
@@ -4990,12 +4974,6 @@ impl BlockLocalCorrectionCell {
         if !keep {
             *slot = Some(entry);
         }
-    }
-}
-
-impl Clone for BlockLocalCorrectionCell {
-    fn clone(&self) -> Self {
-        Self(std::sync::Mutex::new(self.slot().clone()))
     }
 }
 
@@ -5084,23 +5062,6 @@ impl EvalShared {
             (Some(a), Some(b)) => a == b,
             _ => false,
         }
-    }
-
-    /// Publish the rank decision the builder priced at this point. The first
-    /// builder to price a spectral operator here decides; every later build at
-    /// the same point prices the same matrix with the same predicate.
-    pub(crate) fn publish_criterion_rank_decision(
-        &self,
-        decision: impl FnOnce() -> CriterionRankDecision,
-    ) {
-        self.criterion_rank_decision
-            .get_or_init(|| Arc::new(decision()));
-    }
-
-    /// The rank decision a builder published at this point, if one priced a
-    /// spectral operator here.
-    pub(crate) fn criterion_rank_decision(&self) -> Option<Arc<CriterionRankDecision>> {
-        self.criterion_rank_decision.get().map(Arc::clone)
     }
 
     /// Lazily build — once per evaluation point — the original-frame
@@ -5671,7 +5632,7 @@ impl OuterEvalLru {
 pub(crate) struct EvalCacheManager {
     pub(crate) pirls_cache: RwLock<PirlsLruCache>,
     pub(crate) penalty_subspace_cache: RwLock<PenaltySubspaceCache>,
-    pub(crate) current_eval_bundle: RwLock<Option<EvalShared>>,
+    pub(crate) current_eval_bundle: RwLock<Option<Arc<EvalShared>>>,
     /// Bounded multi-slot LRU of converged outer evaluations keyed by the
     /// sanitized rho-bits (#1575).
     ///
@@ -5734,16 +5695,16 @@ impl EvalCacheManager {
 
     /// The cached bundle at `key`, whichever rows it carries; callers that
     /// read rows check [`EvalShared::rows`].
-    pub(crate) fn cached_eval_bundle(&self, key: &Option<Vec<u64>>) -> Option<EvalShared> {
-        let guard = self
-            .current_eval_bundle
+    pub(crate) fn cached_eval_bundle(&self, key: &Option<Vec<u64>>) -> Option<Arc<EvalShared>> {
+        self.current_eval_bundle
             .read()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it");
-        let bundle: &EvalShared = guard.as_ref()?;
-        bundle.matches(key).then(|| bundle.clone())
+            .expect("current eval bundle lock is poisoned: a writer panicked while holding it")
+            .as_ref()
+            .filter(|bundle| bundle.matches(key))
+            .cloned()
     }
 
-    pub(crate) fn store_eval_bundle(&self, bundle: EvalShared) {
+    pub(crate) fn store_eval_bundle(&self, bundle: Arc<EvalShared>) {
         *self
             .current_eval_bundle
             .write()
