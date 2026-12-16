@@ -13,7 +13,7 @@
 //!   integrals, each resolved on a grid placed from its own prefix, with the
 //!   prior's absolute mass intact.
 
-use crate::chain::{Grid, SplitDensity, log_standard_prior, log_sum_exp};
+use crate::chain::{Grid, SplitDensity, log_standard_prior, log_sum_exp, precision_factor};
 use crate::cohort::EventHistoryError;
 use crate::marginal::{ForwardPass, NodeLikelihood, Spell, SubjectInputs, centred_baseline, condition, node_likelihood};
 use crate::scalar::{add_real, div, exp, ln, sqrt};
@@ -379,7 +379,7 @@ impl<S: JetField> Statistics<S> {
         }
     }
 
-    /// The product grid at the mode of `φ L`, scaled by its curvature.
+    /// The product grid at the mode of `φ L`, on the axes of its curvature.
     ///
     /// The mode is searched on the values alone. The coefficient channels then
     /// follow it by the implicit function theorem: from the converged value,
@@ -412,7 +412,7 @@ impl<S: JetField> Statistics<S> {
         Ok(means)
     }
 
-    /// The grid centred at `means`, which must be the mode, with the scales
+    /// The grid centred at `means`, which must be the mode, with the covariance
     /// its curvature gives. The mode is held to the score's rounding floor
     /// ([`Statistics::score_floor`]), the resolution the placement reaches.
     fn grid_at(&self, inputs: &SubjectInputs<'_, S>, means: Vec<S>) -> Result<Grid<S>, EventHistoryError> {
@@ -422,14 +422,7 @@ impl<S: JetField> Statistics<S> {
         if !value.value().is_finite() || self.score_excess(inputs.loadings, &means, &gradient, &precision) > 1.0 {
             return Err(failure("static posterior grid placement has an unresolved score"));
         }
-        let zero = like.constant_like(0.0);
-        let mut scales = Vec::with_capacity(atoms);
-        for k in 0..atoms {
-            let mut unit = vec![zero.clone(); atoms];
-            unit[k] = like.constant_like(1.0);
-            scales.push(sqrt(&solve(&precision, &unit)?[k]));
-        }
-        Ok(Grid::new(inputs.gh, &means, &scales, like))
+        Ok(Grid::new(inputs.gh, means, precision_factor(&precision, atoms), (0..atoms).collect(), like))
     }
 
     /// `ln ∫ φ(z) exp(linear · z − Σ_d exp(log_hazard_d + a_d · z)) dz`, on the
@@ -867,7 +860,7 @@ mod tests {
         };
         let statistics = Statistics::whole(&inputs, &[true]);
         let grid = statistics.place(&inputs).unwrap();
-        let means: Vec<Jet> = grid.axes.iter().map(|axis| axis.mu.clone()).collect();
+        let means = grid.centre.clone();
         let (_, gradient, _) = statistics.objective(inputs.loadings, &means);
         for (k, g) in gradient.iter().enumerate() {
             for (c, channel) in channels(g).iter().enumerate() {

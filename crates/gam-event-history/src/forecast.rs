@@ -613,11 +613,9 @@ struct WindowIntegrand<'a> {
     gl_weights: &'a [f64],
     gh: &'a GaussHermite,
     /// Whether the filter interpolates its density onto a new grid at every
-    /// node. A dynamic factor's does: `marginal::filter_step` carries the
-    /// log density through `chain::ForwardKernel`, which evaluates the rule's
-    /// Lagrange basis at every target point (`gh.lagrange_basis(&raw)`). A
-    /// static factor's grid is conditioned in place (`static_state::filter`),
-    /// and a rank-zero window has no grid.
+    /// node. A dynamic factor's does (`chain::ForwardKernel`). A static
+    /// factor's grid is conditioned in place (`static_state::filter`), and a
+    /// rank-zero window has no grid.
     interpolates: bool,
     runs: &'a [KilledRun],
 }
@@ -740,21 +738,12 @@ impl KilledProcess for WindowIntegrand<'_> {
         self.cell_under(self.gh, left, right, from)
     }
 
-    /// `ε · Λ · nodes`, over the nodes a halved cell's chronology filters. A
-    /// dynamic factor's filter carries its density onto a new grid at every
-    /// node through the rule's Lagrange interpolant, which amplifies nodal
-    /// roundoff by the rule's Lebesgue constant `Λ_G`: the charge the fit's own
-    /// certificate reads for the same route. It is this rule's constant, the
-    /// rule whose values the window returns. A companion's values enter only its
-    /// measured gap, so the next rung's constant, which grows exponentially with
-    /// the order, is never charged to them. A static factor's grid is
-    /// conditioned in place and a rank-zero window has no grid: nothing is
-    /// interpolated, and `Λ` is one.
+    /// The rounding noise of the nodes a halved cell's chronology filters
+    /// ([`GaussHermite::rounding_noise`]). A static factor's grid is conditioned
+    /// in place and a rank-zero window has no grid: nothing is interpolated.
     fn roundoff(&self) -> f64 {
-        // The kernel interpolates over every latent axis at once (gam#4585).
-        let amplification =
-            if self.interpolates { self.gh.tensor_lebesgue_constant(self.model.atoms) } else { 1.0 };
-        f64::EPSILON * amplification * (2 * self.gl_nodes.len() + 1) as f64
+        let axes = if self.interpolates { self.model.atoms } else { 0 };
+        self.gh.rounding_noise(axes, 2 * self.gl_nodes.len() + 1)
     }
 }
 
