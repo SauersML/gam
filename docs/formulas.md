@@ -481,33 +481,22 @@ y ~ te(x, z, shape=[monotone_increasing, none])     # increasing in x at every z
 y ~ s(x, by=g, shape=monotone_increasing)           # every level of factor g
 ```
 
-Accepted spellings (case and hyphens are ignored): `none`;
-`monotone_increasing` (`monotonic_increasing`, `increasing`, `mono_inc`,
-`mpi`); `monotone_decreasing` (`monotonic_decreasing`, `decreasing`,
-`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`).
+The shapes are `none`, `monotone_increasing`, `monotone_decreasing`, `convex`
+and `concave`.
 
 The constraint is exact, not a penalty and not a check on a grid of points.
-The B-spline coefficients are written as `β = C·δ`, where `δ` holds
-successive coefficient differences (monotone) or knot-scaled slope
-differences (convex/concave), and the solver enforces `δ ≥ 0`. A
-non-negative control-polygon difference makes the spline itself monotone
-(or convex) everywhere on the knot range. The roughness penalty stays the
-function penalty `βᵀSβ`, carried into `δ` coordinates by congruence.
+The coefficients `β` of a B-spline are its control points, and the solver
+holds their successive differences (monotone) or knot-scaled slope differences
+(convex/concave) to one sign, as rows `A·β ≥ 0`. That makes the spline itself
+monotone (or convex) everywhere on the knot range. The basis, its centring and
+its penalties are those of the smooth without `shape=`.
 
-A shape-constrained smooth is centred like an unconstrained one. The chart
-drops the constant ("level") direction, which the B-spline partition of
-unity would otherwise make identical to the intercept. It also subtracts
-each increment column's weighted training mean, which leaves every
-coefficient difference, and so the cone, unchanged. The fitted term then
-sums to zero over the training rows and the intercept carries the level.
-`identifiability=` takes `sum_tozero` (the default) or `none`. With `none`,
-the constant stays in the chart as an unbounded level coordinate. `linear`
-is refused because removing a linear trend is not compatible with the cone.
+`identifiability=` takes `sum_tozero` (the default) or `none`. Centring moves
+every control point by the same amount, so it leaves the rows unchanged.
+`linear` is refused because removing a linear trend is not compatible with the
+cone.
 
-**Lists.** `shape=[a, b]` imposes every listed shape. A single shape keeps
-the `δ ≥ 0` chart above; a list enters the solver as the merged inequality
-rows `A·β ≥ 0`, written in the same centred chart (difference rows annihilate
-constants, so centring leaves them exact). Duplicate atoms are merged, and a
+**Lists.** `shape=[a, b]` imposes every listed shape. Duplicate atoms are merged, and a
 monotone row made redundant by a curvature constraint is dropped: under
 `concave` a spline is non-decreasing exactly when its last slope is, so only
 that endpoint row is kept. Contradictions are refused with the class they

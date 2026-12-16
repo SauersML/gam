@@ -216,9 +216,8 @@ fn monotone_decreasing_shape_binds_on_non_monotone_data() {
     // The sign-flipped twin of `monotone_increasing_shape_binds_on_non_monotone_data`.
     // The same sin(pi x) hump is non-monotone, but now a `monotone_decreasing`
     // constraint binds on the *rising* half [0,0.5]: the feasible fit must start
-    // at its plateau and never rise. This exercises the `sign = -1` arm of the
-    // box reparameterization (`shape_order_and_sign` → order 1, sign −1), which
-    // the increasing test never touches; a regression that mishandled the sign
+    // at its plateau and never rise. This exercises the `sign = -1` arm of
+    // `shape_order_and_sign`, which the increasing test never touches; a regression that mishandled the sign
     // (e.g. flipping the cone the wrong way, or silently dropping it) would make
     // the constrained fit either rise like the unconstrained one or collapse.
     let n = 400usize;

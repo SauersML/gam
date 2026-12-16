@@ -1872,10 +1872,7 @@ fn exact_gaussian_boundary(
     let design = realize_standard_design(request).map_err(|err| WorkflowError::InvalidConfig {
         reason: format!("deterministic Gaussian candidate could not build its design: {err}"),
     })?;
-    if design.design.ncols() == 0
-        || design.coefficient_lower_bounds.is_some()
-        || design.linear_constraints.is_some()
-    {
+    if design.design.ncols() == 0 || design.linear_constraints.is_some() {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
     let adjusted_response = request.y.as_ref() - request.offset.as_ref() - &design.affine_offset;

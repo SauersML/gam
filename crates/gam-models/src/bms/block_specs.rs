@@ -1000,7 +1000,6 @@ fn reparameterize_slope_design_reduced(
         nullspace_dims: new_nullspace_dims,
         penaltyinfo: Vec::new(),
         dropped_penaltyinfo: Vec::new(),
-        coefficient_lower_bounds: None,
         linear_constraints: None,
         intercept_range: 0..0,
         linear_ranges: Vec::new(),
@@ -1015,8 +1014,6 @@ fn reparameterize_slope_design_reduced(
             penaltyinfo: Vec::new(),
             dropped_penaltyinfo: Vec::new(),
             terms: Vec::new(),
-            coefficient_lower_bounds: None,
-            linear_constraints: None,
         },
     })
 }
@@ -1762,7 +1759,6 @@ mod runaway_tests {
             nullspace_dims: Vec::new(),
             penaltyinfo: Vec::new(),
             dropped_penaltyinfo: Vec::new(),
-            coefficient_lower_bounds: None,
             linear_constraints: None,
             intercept_range,
             linear_ranges,
@@ -1777,8 +1773,6 @@ mod runaway_tests {
                 penaltyinfo: Vec::new(),
                 dropped_penaltyinfo: Vec::new(),
                 terms: Vec::new(),
-                coefficient_lower_bounds: None,
-                linear_constraints: None,
             },
         }
     }

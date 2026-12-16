@@ -3590,7 +3590,7 @@ pub(crate) fn penalized_multinomial_formula_parts(
     // applied to a matrix is a second source of truth for the same rows.
     let raw_training_design = x_dense.clone();
     let parametric_standardization: Vec<(usize, f64, f64)> =
-        if design.coefficient_lower_bounds.is_some() || design.linear_constraints.is_some() {
+        if design.linear_constraints.is_some() {
             Vec::new()
         } else {
             let p_total = x_dense.ncols();

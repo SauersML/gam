@@ -657,7 +657,7 @@ fn detection_falls_through_for_ineligible_shapes() {
 
     // Shape-constrained smooth ⇒ not an unconstrained Gaussian posterior.
     let shaped = fit_spline_scan_from_formula(
-        "y ~ s(x, double_penalty=false, shape=increasing)",
+        "y ~ s(x, double_penalty=false, shape=monotone_increasing)",
         &data,
         &cfg,
     )

@@ -630,21 +630,6 @@ pub(super) fn assert_term_collection_designs_match(
         );
     }
     match (
-        left.coefficient_lower_bounds.as_ref(),
-        right.coefficient_lower_bounds.as_ref(),
-    ) {
-        (Some(lb_left), Some(lb_right)) => {
-            let diff = max_abs_diff_vector(lb_left, lb_right);
-            let band = two_assembly_band(lb_left.iter().copied(), lb_right.iter().copied(), 1);
-            assert!(
-                diff <= band,
-                "{label} lower-bound mismatch max_abs={diff:e} exceeds the two-assembly band {band:e}"
-            );
-        }
-        (None, None) => {}
-        _ => panic!("{label} lower-bound presence mismatch"),
-    }
-    match (
         left.linear_constraints.as_ref(),
         right.linear_constraints.as_ref(),
     ) {

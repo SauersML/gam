@@ -623,9 +623,7 @@ pub(crate) fn combine_slope_surface_designs(
             .ok_or_else(|| "missing slope surface spec".to_string())?;
         return Ok((design, spec, SlopeTopology::shared()));
     }
-    if designs.iter().any(|design| {
-        design.linear_constraints.is_some() || design.coefficient_lower_bounds.is_some()
-    }) {
+    if designs.iter().any(|design| design.linear_constraints.is_some()) {
         return Err(
             "per-z slope surface concatenation does not support coefficient bounds or linear constraints"
                 .to_string(),
@@ -661,8 +659,6 @@ pub(crate) fn combine_slope_surface_designs(
     combined.smooth.penaltyinfo.clear();
     combined.smooth.dropped_penaltyinfo.clear();
     combined.smooth.terms.clear();
-    combined.smooth.coefficient_lower_bounds = None;
-    combined.smooth.linear_constraints = None;
 
     for (surface_idx, design) in designs.into_iter().enumerate() {
         let width = design.design.ncols();
@@ -708,7 +704,6 @@ pub(crate) fn combine_slope_surface_designs(
     combined.nullspace_dims = nullspace_dims;
     combined.penaltyinfo = penaltyinfo;
     combined.dropped_penaltyinfo = dropped_penaltyinfo;
-    combined.coefficient_lower_bounds = None;
     combined.linear_constraints = None;
     combined.intercept_range = 0..0;
     combined.linear_ranges = linear_ranges;
@@ -1017,7 +1012,7 @@ pub(crate) fn tensorize_slope_design_over_time(
                 .to_string(),
         );
     }
-    if design.coefficient_lower_bounds.is_some() || design.linear_constraints.is_some() {
+    if design.linear_constraints.is_some() {
         return Err(
             "a follow-up-varying slope does not support coefficient bounds or linear \
              constraints: they are stated in the covariate coordinate chart, and the time tensor \

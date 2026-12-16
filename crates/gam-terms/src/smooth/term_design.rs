@@ -13,9 +13,6 @@
 // gam-models drivers still call are `pub` (re-exported from `smooth.rs`).
 use super::*;
 
-use super::shape_constraints::{
-    linear_constraints_from_lower_bounds_global, merge_linear_constraints_global,
-};
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, MaternIdentifiability,
@@ -295,27 +292,6 @@ fn build_term_collection_design_inner_with_policy_and_plan(
     let mut nullspace_dims = Vec::<usize>::new();
     let mut penaltyinfo = Vec::<PenaltyBlockInfo>::new();
     let mut dropped_penaltyinfo = Vec::<DroppedPenaltyBlockInfo>::new();
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(p_total, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    let mut linear_constraintrows = Vec::<Array1<f64>>::new();
-    let mut linear_constraint_b = Vec::<f64>::new();
-
-    for (j, linear) in spec.linear_terms.iter().enumerate() {
-        let col = p_intercept + j;
-        if let Some(lb) = linear.coefficient_min {
-            let mut row = Array1::<f64>::zeros(p_total);
-            row[col] = 1.0;
-            linear_constraintrows.push(row);
-            linear_constraint_b.push(lb);
-        }
-        if let Some(ub) = linear.coefficient_max {
-            let mut row = Array1::<f64>::zeros(p_total);
-            row[col] = -1.0;
-            linear_constraintrows.push(row);
-            linear_constraint_b.push(-ub);
-        }
-    }
-
     // Every non-intercept effect owns one independent REML coordinate. For a
     // scalar linear basis `b_j`, the physical null-recovery penalty is its
     // empirical function Gram `G_j = n⁻¹b_jᵀb_j`, so `β_j²G_j` is exactly the
@@ -443,47 +419,8 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         "term-collection penalty metadata bookkeeping diverged"
     );
 
-    if let Some(lb_smooth) = smooth.coefficient_lower_bounds.as_ref() {
-        let start = p_intercept + p_lin + p_rand;
-        coefficient_lower_bounds
-            .slice_mut(s![start..(start + p_smooth)])
-            .assign(lb_smooth);
-        any_bounds = true;
-    }
-    if let Some(lin_smooth) = smooth.linear_constraints.as_ref() {
-        let mut a_global = Array2::<f64>::zeros((lin_smooth.a.nrows(), p_total));
-        let start = p_intercept + p_lin + p_rand;
-        a_global
-            .slice_mut(s![.., start..(start + p_smooth)])
-            .assign(&lin_smooth.a);
-        for r in 0..a_global.nrows() {
-            linear_constraintrows.push(a_global.row(r).to_owned());
-            linear_constraint_b.push(lin_smooth.b[r]);
-        }
-    }
-
-    // Canonical constraint path: convert any explicit lower bounds into linear
-    // inequalities and merge into the global constraint matrix. This keeps fitting
-    // behavior independent of user-facing lower-bound options.
-    let lower_bound_constraints = if any_bounds {
-        linear_constraints_from_lower_bounds_global(&coefficient_lower_bounds)
-    } else {
-        None
-    };
-    let explicit_linear_constraints = if linear_constraintrows.is_empty() {
-        None
-    } else {
-        let mut a = Array2::<f64>::zeros((linear_constraintrows.len(), p_total));
-        for (i, row) in linear_constraintrows.iter().enumerate() {
-            a.row_mut(i).assign(row);
-        }
-        Some(LinearInequalityConstraints {
-            a,
-            b: Array1::from_vec(linear_constraint_b),
-        })
-    };
     let linear_constraints =
-        merge_linear_constraints_global(explicit_linear_constraints, lower_bound_constraints)?;
+        collection_linear_constraints(&spec.linear_terms, p_intercept, &smooth, p_total);
 
     Ok(TermCollectionDesign {
         design,
@@ -492,11 +429,6 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         nullspace_dims,
         penaltyinfo,
         dropped_penaltyinfo,
-        coefficient_lower_bounds: if any_bounds {
-            Some(coefficient_lower_bounds)
-        } else {
-            None
-        },
         linear_constraints,
         intercept_range: 0..p_intercept,
         linear_ranges,
@@ -2151,8 +2083,6 @@ fn apply_global_smooth_identifiability(
             penaltyinfo,
             dropped_penaltyinfo,
             terms,
-            coefficient_lower_bounds,
-            linear_constraints,
         } = smooth;
         return Ok((
             SmoothDesign {
@@ -2162,8 +2092,6 @@ fn apply_global_smooth_identifiability(
                 penaltyinfo,
                 dropped_penaltyinfo,
                 terms,
-                coefficient_lower_bounds,
-                linear_constraints,
             },
             affine_offset,
         ));
@@ -2200,13 +2128,12 @@ fn apply_global_smooth_identifiability(
         // block. So it bypasses both the owner analysis and the frozen-skip
         // gate below.
         let replay_z = frozen_global_orthogonality(termspec);
-        // A shape cone (coordinate bounds or exact inequality rows) is written
+        // A shape cone is written
         // in the term's own coefficient chart; residualizing that chart against
         // other blocks would move the constant and linear directions the cone
         // is anchored on, so shaped terms keep their local chart.
         let skip_global_transform = replay_z.is_none()
             && (smooth_has_frozen_identifiability(termspec)
-                || term.lower_bounds_local.is_some()
                 || term.linear_constraints_local.is_some());
         // A marginally-centered tensor interaction (`ti(...)`, MarginalSumToZero)
         // has ALREADY removed each axis's main effect analytically, in
@@ -2587,19 +2514,12 @@ fn apply_global_smooth_identifiability(
             // is already placed.
             SmoothPenaltyDemand::DesignOnly => (Vec::new(), Vec::new()),
         };
-        let linear_constraints_constrained =
-            if let Some(lin_local) = term.linear_constraints_local.as_ref() {
-                if let Some(gauge) = coefficient_gauge.as_ref() {
-                    Some(LinearInequalityConstraints {
-                        a: lin_local.a.dot(&gauge.block_transform(0)),
-                        b: lin_local.b.clone(),
-                    })
-                } else {
-                    Some(lin_local.clone())
-                }
-            } else {
-                None
-            };
+        local_linear_constraints[idx] = term.linear_constraints_local.clone().map(|mut rows| {
+            if let Some(gauge) = coefficient_gauge.as_ref() {
+                rows.a = rows.a.dot(&gauge.block_transform(0));
+            }
+            rows
+        });
 
         // A rebuild that REPLAYED a frozen chart must re-export it, or the next
         // freeze would drop it and the model would stop being predictable.
@@ -2632,7 +2552,6 @@ fn apply_global_smooth_identifiability(
         local_designs[idx] = Some(design_constrained);
         local_active_penalties[idx] = active_penalties;
         local_dropped_penalties[idx] = dropped_penalties;
-        local_linear_constraints[idx] = linear_constraints_constrained;
         // Factor-smooth kinds cannot absorb the realized transform into their
         // metadata, so it is exported on the term instead and persisted onto
         // the spec by `freeze_term_collection_from_design` (#978):
@@ -2653,17 +2572,11 @@ fn apply_global_smooth_identifiability(
         local_metadata[idx] = Some(placed_metadata);
     }
 
-    let total_p: usize = local_dims.iter().sum();
     let mut terms_out = Vec::<SmoothTerm>::with_capacity(smooth.terms.len());
     let mut penalties_global = Vec::<BlockwisePenalty>::new();
     let mut nullspace_dims_global = Vec::<usize>::new();
     let mut penaltyinfo_global = Vec::<PenaltyBlockInfo>::new();
     let mut dropped_penaltyinfo_global = Vec::<DroppedPenaltyBlockInfo>::new();
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(total_p, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    let mut linear_constraintsrows: Vec<Array1<f64>> = Vec::new();
-    let mut linear_constraints_b: Vec<f64> = Vec::new();
-
     let mut col_start = 0usize;
     for idx in 0..smooth.terms.len() {
         let p_local = local_dims[idx];
@@ -2698,7 +2611,6 @@ fn apply_global_smooth_identifiability(
             metadata: local_metadata[idx]
                 .clone()
                 .expect("local metadata must exist for every smooth term"),
-            lower_bounds_local: smooth.terms[idx].lower_bounds_local.clone(),
             linear_constraints_local: local_linear_constraints[idx].clone(),
             // The final raw-basis → coefficient chart, including any
             // stage-2 joint-null Q and global orthogonality Z, is embedded in
@@ -2714,24 +2626,6 @@ fn apply_global_smooth_identifiability(
             // new basis parameter can put its result back into it (#2747).
             collection_gauge: local_collection_gauge[idx].clone(),
         });
-        if let Some(lin_local) = &local_linear_constraints[idx] {
-            for r in 0..lin_local.a.nrows() {
-                let mut row = Array1::<f64>::zeros(total_p);
-                row.slice_mut(s![col_start..col_end])
-                    .assign(&lin_local.a.row(r));
-                linear_constraintsrows.push(row);
-                linear_constraints_b.push(lin_local.b[r]);
-            }
-        }
-        if let Some(lb_local) = smooth.terms[idx].lower_bounds_local.as_ref()
-            && lb_local.len() == p_local
-        {
-            coefficient_lower_bounds
-                .slice_mut(s![col_start..col_end])
-                .assign(lb_local);
-            any_bounds = true;
-        }
-
         col_start = col_end;
     }
 
@@ -2757,23 +2651,6 @@ fn apply_global_smooth_identifiability(
             penaltyinfo: penaltyinfo_global,
             dropped_penaltyinfo: dropped_penaltyinfo_global,
             terms: terms_out,
-            coefficient_lower_bounds: if any_bounds {
-                Some(coefficient_lower_bounds)
-            } else {
-                None
-            },
-            linear_constraints: if linear_constraintsrows.is_empty() {
-                None
-            } else {
-                let mut a = Array2::<f64>::zeros((linear_constraintsrows.len(), total_p));
-                for (i, row) in linear_constraintsrows.iter().enumerate() {
-                    a.row_mut(i).assign(row);
-                }
-                Some(LinearInequalityConstraints {
-                    a,
-                    b: Array1::from_vec(linear_constraints_b),
-                })
-            },
         },
         smooth.affine_offset,
     ))

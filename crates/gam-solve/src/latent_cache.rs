@@ -898,12 +898,6 @@ impl CachedDesign {
             .design
             .nrows()
             .saturating_mul(self.design.design.ncols());
-        count = count.saturating_add(
-            self.design
-                .coefficient_lower_bounds
-                .as_ref()
-                .map_or(0, |values| values.len()),
-        );
         count = count.saturating_add(self.radial_distances.squared.len());
         count = count.saturating_add(self.radial_distances.distance.len());
         count = count.saturating_add(

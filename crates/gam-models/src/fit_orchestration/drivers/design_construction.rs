@@ -3703,25 +3703,6 @@ fn enforce_term_constraint_feasibility(
     for term in &design.smooth.terms {
         let gr = (smooth_start + term.coeff_range.start)..(smooth_start + term.coeff_range.end);
         let beta_local = fit.beta.slice(s![gr.clone()]).to_owned();
-        if let Some(lb) = term.lower_bounds_local.as_ref() {
-            let mut worst = 0.0_f64;
-            let mut worst_idx = 0usize;
-            for i in 0..lb.len().min(beta_local.len()) {
-                if lb[i].is_finite() {
-                    let viol = (lb[i] - beta_local[i]).max(0.0);
-                    if viol > worst {
-                        worst = viol;
-                        worst_idx = i;
-                    }
-                }
-            }
-            if worst > tol {
-                violations.push(format!(
-                    "term='{}' kind=lower-bound maxviolation={:.3e} coeff_index={}",
-                    term.name, worst, worst_idx
-                ));
-            }
-        }
         if let Some(lin) = term.linear_constraints_local.as_ref() {
             let mut worst = 0.0_f64;
             let mut worstrow = 0usize;

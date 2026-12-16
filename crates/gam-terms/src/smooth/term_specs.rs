@@ -2,10 +2,7 @@ pub use error::SmoothError;
 
 use input_standardization::estimate_isotropic_scale;
 
-use shape_constraints::{
-    ShapeRealization, bspline_shape_cone_chart, plan_shape_realization,
-    validate_shape_request,
-};
+use shape_constraints::{shape_constraint_rows, validate_shape_request};
 pub use shape_constraints::{
     ShapeExpr, ShapeSet, ShapeSpec, parse_shape_expr, parse_shape_spec, resolve_shape_spec,
     shape_expr_from_json, shape_tensor_margin_count,
@@ -127,33 +124,26 @@ pub enum ShapeConstraint {
     Concave,
 }
 
-/// Parse a shape-constraint string into a [`ShapeConstraint`].
-///
-/// This is the single source of truth shared by the formula DSL
-/// (`s(x, shape=...)`) and the `smooths={...}` override path
-/// (`Smooth.shape_constraint`). The accepted spellings cover the canonical
-/// Python `ShapeConstraintLiteral` strings exactly
-/// (`"none"` / `"monotone_increasing"` / `"monotone_decreasing"` /
-/// `"convex"` / `"concave"`) plus a few common aliases. Hyphens and case are
-/// normalized, so `"Monotone-Increasing"` and `"mono_inc"` both resolve to
-/// [`ShapeConstraint::MonotoneIncreasing`].
+/// Parse the name of one shape: `none`, `monotone_increasing`, `monotone_decreasing`, `convex` or
+/// `concave`, for the formula's `shape=` and for `Smooth.shape_constraint` alike.
 pub fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, String> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
+    let name = raw.trim().to_ascii_lowercase();
+    match name.as_str() {
         "" | "none" => Ok(ShapeConstraint::None),
-        "monotone_increasing" | "monotonic_increasing" | "increasing" | "mono_inc" | "mpi" => {
-            Ok(ShapeConstraint::MonotoneIncreasing)
+        "monotone_increasing" => Ok(ShapeConstraint::MonotoneIncreasing),
+        "monotone_decreasing" => Ok(ShapeConstraint::MonotoneDecreasing),
+        "convex" => Ok(ShapeConstraint::Convex),
+        "concave" => Ok(ShapeConstraint::Concave),
+        other => {
+            use crate::removed_spellings::{SHAPES, canonical_for};
+            Err(match canonical_for(SHAPES, other) {
+                Some(canonical) => format!("unknown shape `{other}`; use `{canonical}`"),
+                None => format!(
+                    "unknown shape `{other}`; use none, monotone_increasing, monotone_decreasing, \
+                     convex or concave"
+                ),
+            })
         }
-        "monotone_decreasing" | "monotonic_decreasing" | "decreasing" | "mono_dec" | "mpd" => {
-            Ok(ShapeConstraint::MonotoneDecreasing)
-        }
-        "convex" | "cvx" => Ok(ShapeConstraint::Convex),
-        "concave" | "ccv" => Ok(ShapeConstraint::Concave),
-        other => Err(format!(
-            "unknown shape constraint {other:?}; expected one of \
-             \"none\", \"monotone_increasing\", \"monotone_decreasing\", \
-             \"convex\", \"concave\""
-        )),
     }
 }
 
@@ -686,9 +676,6 @@ pub struct SmoothTerm {
     pub active_penalties: Vec<ActivePenalty>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
-    /// Optional term-local lower bounds for constrained coefficients.
-    /// `-inf` means unconstrained.
-    pub lower_bounds_local: Option<Array1<f64>>,
     /// Optional term-local inequality constraints in local coefficient coordinates.
     /// `A_local * beta_local >= b_local`.
     pub linear_constraints_local: Option<LinearInequalityConstraints>,
@@ -848,12 +835,29 @@ pub struct SmoothDesign {
     pub penaltyinfo: Vec<PenaltyBlockInfo>,
     pub dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo>,
     pub terms: Vec<SmoothTerm>,
-    /// Optional smooth-block lower bounds in smooth coefficient coordinates.
-    /// Length equals `total_smooth_cols()` when present.
-    pub coefficient_lower_bounds: Option<Array1<f64>>,
-    /// Optional smooth-block inequality constraints:
-    /// `A_smooth * beta_smooth >= b`.
-    pub linear_constraints: Option<LinearInequalityConstraints>,
+}
+
+/// Every inequality `A β ≥ b` of a model with `width` coefficients: the bounds of its linear terms,
+/// which start at `first_linear`, then the shape rows of its smooths, which end the vector.
+pub fn collection_linear_constraints(
+    linear_terms: &[LinearTermSpec],
+    first_linear: usize,
+    smooth: &SmoothDesign,
+    width: usize,
+) -> Option<LinearInequalityConstraints> {
+    let first_smooth = width - smooth.total_smooth_cols();
+    let bounds: Vec<_> = linear_terms.iter().map(LinearTermSpec::bound_rows).collect();
+    LinearInequalityConstraints::embed_blocks(
+        width,
+        (bounds.iter().enumerate())
+            .filter_map(|(index, rows)| Some((first_linear + index, rows.as_ref()?)))
+            .chain(smooth.terms.iter().filter_map(|term| {
+                Some((
+                    first_smooth + term.coeff_range.start,
+                    term.linear_constraints_local.as_ref()?,
+                ))
+            })),
+    )
 }
 
 impl SmoothDesign {
@@ -877,8 +881,6 @@ pub(crate) struct RawSmoothDesign {
     pub penaltyinfo: Vec<PenaltyBlockInfo>,
     pub dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo>,
     pub terms: Vec<SmoothTerm>,
-    pub coefficient_lower_bounds: Option<Array1<f64>>,
-    pub linear_constraints: Option<LinearInequalityConstraints>,
 }
 
 /// Penalty-source tag of the latent-scale ridge a `bounded()` coefficient
@@ -983,6 +985,19 @@ pub struct LinearTermSpec {
 }
 
 impl LinearTermSpec {
+    /// The rows that hold the term's one coefficient inside its bounds.
+    fn bound_rows(&self) -> Option<LinearInequalityConstraints> {
+        let lower = self.coefficient_min.map(|lower| (1.0, lower));
+        let rows: Vec<(f64, f64)> = lower
+            .into_iter()
+            .chain(self.coefficient_max.map(|upper| (-1.0, -upper)))
+            .collect();
+        (!rows.is_empty()).then(|| LinearInequalityConstraints {
+            a: Array2::from_shape_fn((rows.len(), 1), |(row, _)| rows[row].0),
+            b: rows.iter().map(|row| row.1).collect(),
+        })
+    }
+
     /// Return the effective list of feature columns. Backfills from
     /// `feature_col` for legacy specs that predate the multi-column field.
     pub fn effective_feature_cols(&self) -> Vec<usize> {
@@ -2004,9 +2019,6 @@ pub struct TermCollectionDesign {
     pub nullspace_dims: Vec<usize>,
     pub penaltyinfo: Vec<PenaltyBlockInfo>,
     pub dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo>,
-    /// Optional global coefficient lower bounds for constrained fitting.
-    /// Length equals `design.ncols()` when present. Unconstrained entries are `-inf`.
-    pub coefficient_lower_bounds: Option<Array1<f64>>,
     /// Optional global inequality constraints:
     /// `A * beta >= b`.
     pub linear_constraints: Option<LinearInequalityConstraints>,
@@ -6378,10 +6390,41 @@ pub struct LocalSmoothTermBuild {
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
     pub linear_constraints: Option<LinearInequalityConstraints>,
-    /// Coordinate lower bounds realizing a single 1-D shape atom's exact cone
-    /// in this build's centred cone chart, in local coefficients (`None` for
-    /// unconstrained smooths and for shapes realized as `linear_constraints`).
-    pub shape_lower_bounds: Option<Array1<f64>>,
+}
+
+impl LocalSmoothTermBuild {
+    /// Rotate the term's coefficients to `Q = [U_range | U_null]` of its joint penalty `Σ_k S_k`,
+    /// which leaves that penalty full rank on the range columns, and return the applied `Q`.
+    ///
+    /// `Q` is orthogonal, so the likelihood is unchanged, `X ← XQ`, `S_k ← QᵀS_kQ`, and every
+    /// frame and factor of a penalty moves with its matrix. A shaped smooth keeps the chart its
+    /// rows are written in.
+    pub fn absorb_joint_null(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<crate::basis::JointNullRotation>, BasisError> {
+        use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
+        let Some(rotation) = self.joint_null_rotation.take() else {
+            return Ok(None);
+        };
+        if self.linear_constraints.is_some() {
+            return Ok(None);
+        }
+        let q = &rotation.rotation;
+        self.design = apply_smooth_transform_to_design(self.design.clone(), q, name)?;
+        for penalty in &mut self.active_penalties {
+            penalty.matrix = fast_ab(&fast_atb(q, &penalty.matrix), q);
+            for frame in [&mut penalty.null_eigenvectors, &mut penalty.info.structural_null_frame] {
+                *frame = frame.as_ref().map(|frame| fast_atb(q, frame));
+            }
+            // `(AQ)ᵀ(AQ) = QᵀSQ`: the rank is read from this factor, so it must be the
+            // rotated penalty's.
+            penalty.info.energy_factor =
+                penalty.info.energy_factor.as_ref().map(|factor| fast_ab(factor, q));
+            penalty.info.kronecker_factors = None;
+        }
+        Ok(Some(rotation))
+    }
 }
 
 #[derive(Clone)]
@@ -7403,7 +7446,6 @@ pub(crate) fn build_factor_smooth(
         dropped_penalties,
         metadata,
         linear_constraints: None,
-        shape_lower_bounds: None,
     })
 }
 
@@ -7468,99 +7510,6 @@ pub(crate) fn resolve_factor_smooth_levels(
     });
     bits.dedup();
     Ok(bits)
-}
-
-/// Build a shape-constrained 1-D B-spline directly in its exact cone chart.
-///
-/// The raw clamped basis is built first to realize knots and degree; the cone
-/// chart `β = C δ` from [`bspline_shape_cone_chart`] is then replayed through
-/// the builder as a `FrozenTransform`, so the design, the penalty congruence,
-/// the constrained-chart null ridge, and the prediction-time freeze all share
-/// one transform. Under the default sum-to-zero identifiability the chart drops
-/// the level coordinate — the one the model intercept already carries — and
-/// centres the rest on the fitting rows, which leaves every control-point
-/// difference, and hence the cone, unchanged.
-fn build_shape_cone_bspline_basis_1d(
-    x: ArrayView1<'_, f64>,
-    spec: &BSplineBasisSpec,
-    term: &SmoothTermSpec,
-    atom: ShapeConstraint,
-    realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
-    let centring_weights = match &spec.identifiability {
-        // A frozen spec already carries the realized cone chart.
-        BSplineIdentifiability::FrozenTransform { .. } => {
-            return build_bspline_basis_1d_realizing(x, spec, realize_penalties);
-        }
-        BSplineIdentifiability::None => None,
-        BSplineIdentifiability::WeightedSumToZero { weights } => Some(weights.clone()),
-        BSplineIdentifiability::RemoveLinearTrend
-        | BSplineIdentifiability::OrthogonalToDesignColumns { .. } => {
-            crate::bail_invalid_basis!(
-                "shape={} on term '{}' supports only sum-to-zero or no identifiability constraint; removing a linear trend or projecting out design columns does not preserve the shape cone",
-                term.shape,
-                term.name
-            );
-        }
-    };
-    let mut raw_spec = spec.clone();
-    raw_spec.identifiability = BSplineIdentifiability::None;
-    let raw = build_bspline_basis_1d(x, &raw_spec)?;
-    let BasisMetadata::BSpline1D {
-        knots,
-        degree: Some(degree),
-        periodic: None,
-        auto_shrink_note,
-        ..
-    } = &raw.metadata
-    else {
-        crate::bail_invalid_basis!(
-            "shape-constrained term '{}' requires realized open B-spline knot and degree metadata",
-            term.name
-        );
-    };
-    let raw_column_means = match centring_weights {
-        None => None,
-        Some(weights) => {
-            let n = raw.design.nrows();
-            let weights = weights.unwrap_or_else(|| Array1::ones(n));
-            if weights.len() != n {
-                crate::bail_dim_basis!(
-                    "sum-to-zero weights for term '{}' have length {} but the basis has {} rows",
-                    term.name,
-                    weights.len(),
-                    n
-                );
-            }
-            let total = weights.sum();
-            if !(total.is_finite() && total > 0.0) {
-                crate::bail_invalid_basis!(
-                    "sum-to-zero weights for term '{}' must have a finite positive total; got {total}",
-                    term.name
-                );
-            }
-            Some(raw.design.transpose_vector_multiply(&weights) / total)
-        }
-    };
-    let chart = bspline_shape_cone_chart(
-        atom,
-        knots.view(),
-        *degree,
-        raw_column_means.as_ref().map(|means| means.view()),
-    )?;
-    let mut chart_spec = spec.clone();
-    chart_spec.knotspec = BSplineKnotSpec::Provided(knots.clone());
-    chart_spec.degree = *degree;
-    chart_spec.identifiability = BSplineIdentifiability::FrozenTransform { transform: chart };
-    let mut built = build_bspline_basis_1d(x, &chart_spec)?;
-    if let BasisMetadata::BSpline1D {
-        auto_shrink_note: note,
-        ..
-    } = &mut built.metadata
-    {
-        *note = auto_shrink_note.clone();
-    }
-    Ok(built)
 }
 
 pub fn build_single_local_smooth_term(
@@ -7634,26 +7583,10 @@ pub(crate) fn build_single_local_smooth_term_for(
                     data.ncols()
                 );
             }
-            if let Some(atom) = term.shape.single_atom() {
-                build_shape_cone_bspline_basis_1d(
-                    data.column(*feature_col),
-                    spec,
-                    term,
-                    atom,
-                    realize_penalties,
-                )?
-            } else {
-                // A conjunction keeps the spec's own identifiability chart; its
-                // cone rows are mapped through that chart after the build.
-                // Endpoint boundary conditions are structural for B-splines: the
-                // basis builder bakes their homogeneous nullspace transform into
-                // the design, penalties, and stored raw-basis transform.
-                build_bspline_basis_1d_realizing(
-                    data.column(*feature_col),
-                    spec,
-                    realize_penalties,
-                )?
-            }
+            // Endpoint boundary conditions are structural for B-splines: the
+            // basis builder bakes their homogeneous nullspace transform into
+            // the design, penalties, and stored raw-basis transform.
+            build_bspline_basis_1d_realizing(data.column(*feature_col), spec, realize_penalties)?
         }
         SmoothBasisSpec::ThinPlate {
             feature_cols,
@@ -8064,15 +7997,7 @@ pub(crate) fn build_single_local_smooth_term_for(
     let filtered = crate::basis::filter_penalty_candidates(penalty_candidates)?
         .with_build_numbering(&build_numbering)?;
     dropped_penalties_t.extend(filtered.dropped);
-    // A single 1-D atom was built in its centred cone chart and is realized as
-    // coordinate bounds there; conjunctions and per-margin tensor cones enter
-    // the solver as exact inequality rows mapped into this build's chart.
-    let (shape_lower_bounds, shape_linear_constraints) =
-        match plan_shape_realization(term, &metadata, p_local)? {
-            ShapeRealization::Unconstrained => (None, None),
-            ShapeRealization::Box(bounds) => (Some(bounds), None),
-            ShapeRealization::Linear(constraints) => (None, Some(constraints)),
-        };
+    let linear_constraints = shape_constraint_rows(term, &metadata, p_local)?;
     // Joint-null absorption rotation. Fresh fit specs compute Q from the final
     // per-smooth penalty set (after all in-smooth reparameterizations have
     // already been applied). Frozen specs already carry the complete realized
@@ -8097,8 +8022,7 @@ pub(crate) fn build_single_local_smooth_term_for(
         joint_null_rotation,
         dropped_penalties: dropped_penalties_t,
         metadata,
-        linear_constraints: shape_linear_constraints,
-        shape_lower_bounds,
+        linear_constraints,
     })
 }
 
@@ -8155,101 +8079,12 @@ pub(crate) fn build_smooth_design_from_planned_terms(
     let mut nullspace_dims_global = Vec::<usize>::new();
     let mut penaltyinfo_global = Vec::<PenaltyBlockInfo>::new();
     let mut dropped_penaltyinfo_global = Vec::<DroppedPenaltyBlockInfo>::new();
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(total_p, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    // Each linear-constraint row only touches the current term's column slice.
-    // Track `(col_start, col_end, local_row_values)` and assemble the final
-    // dense `Array2` in one pass, avoiding per-row `Array1::zeros(total_p)`
-    // allocation plus a row-by-row copy at the end.
-    let mut linear_constraintsrows: Vec<(usize, usize, Array1<f64>)> = Vec::new();
-    let mut linear_constraints_b: Vec<f64> = Vec::new();
-
     let mut col_start = 0usize;
     for (term, mut built) in planned_terms.iter().zip(local_builds.into_iter()) {
         let p_local = built.dim;
         let col_end = col_start + p_local;
-        let lb_local = built.shape_lower_bounds.take();
 
-        // Stage-2 joint-null absorption rotation. Fired *before* the
-        // penalty / design / global aggregation loops below so that every
-        // subsequent reference to `built.active_penalties` and `built.design`
-        // sees the post-rotation values.
-        //
-        // The math: when the smooth's joint penalty `Σ_k S_k` has a
-        // non-trivial null space, eigh selects `Q = [U_range | U_null]`
-        // with null columns at the tail. Setting `β_raw = Q · γ` and
-        // applying:
-        //     design        ← X · Q
-        //     penalties[k]  ← Qᵀ · S_k · Q   (block-diag, zero null tail)
-        // yields a model whose fitted γ is invariant to the rotation
-        // (since likelihood depends only on `X · β_raw = X · Q · γ`), but
-        // whose penalty is full-rank on the range columns. The large-scale
-        // failing case (cert refusal in the joint-Newton inner solve)
-        // resolves because `H_pen = H_loglik + S` becomes full rank on
-        // the smooth's range columns.
-        //
-        // Rotation is suppressed when the smooth carries coordinate-wise
-        // shape constraints (`lb_local` or `built.linear_constraints`):
-        // those encode a cone in the original coordinate system and a
-        // general orthogonal rotation breaks the cone geometry. Smooths
-        // with shape constraints typically have full-rank joint penalty
-        // (their structural shape comes from the cone, not from null
-        // directions in the penalty), so suppression is rarely a loss.
-        //
-        // `applied_rotation` carries the Q that was applied (or `None`
-        // if no rotation fired). It is persisted onto `SmoothTerm` below
-        // so prediction-side `X_new_raw · Q` replay can reproduce the
-        // exact rotation. Persistence through the saved-model artifact
-        // is a follow-up — see the doc on `SmoothTerm.joint_null_rotation`.
-        let applied_rotation: Option<crate::basis::JointNullRotation> = match (
-            built.joint_null_rotation.take(),
-            lb_local.is_some(),
-            built.linear_constraints.is_some(),
-        ) {
-            (Some(rot), false, false) => {
-                let q = &rot.rotation;
-                built.design =
-                    apply_smooth_transform_to_design(built.design.clone(), q, &term.name)?;
-                for penalty in &mut built.active_penalties {
-                    let qt_s = gam_linalg::faer_ndarray::fast_atb(q, &penalty.matrix);
-                    penalty.matrix = gam_linalg::faer_ndarray::fast_ab(&qt_s, q);
-                    penalty.null_eigenvectors = penalty
-                        .null_eigenvectors
-                        .as_ref()
-                        .map(|basis| gam_linalg::faer_ndarray::fast_atb(q, basis));
-                    // The energy factor is a congruence away exactly as the
-                    // matrix is: coordinates transform as `v = Q v′`, so a factor
-                    // whose rows act on the old coordinates acts as `A·Q` on the
-                    // new ones, and `(AQ)ᵀ(AQ) = QᵀAᵀAQ = QᵀSQ` is the rotated
-                    // matrix above. Left behind, it would describe a different
-                    // chart's penalty and the rank read from it would be a rank
-                    // for a block nobody prices.
-                    penalty.info.energy_factor = penalty
-                        .info
-                        .energy_factor
-                        .as_ref()
-                        .map(|factor| gam_linalg::faer_ndarray::fast_ab(factor, q));
-                    // `Q` is orthogonal, so `null(Qᵀ S Q) = Qᵀ null(S)` and the
-                    // image of an orthonormal frame is orthonormal — a declared
-                    // structural null frame transports EXACTLY here (unlike the
-                    // non-orthogonal shape-constraint chart in
-                    // `build_single_local_smooth_term`, which has to withdraw
-                    // it). Rotating it alongside `null_eigenvectors`
-                    // is what keeps the declaration a statement about the same
-                    // subspace after the rotation instead of a stale frame in
-                    // the pre-rotation coordinates (#2761).
-                    penalty.info.structural_null_frame = penalty
-                        .info
-                        .structural_null_frame
-                        .as_ref()
-                        .map(|frame| gam_linalg::faer_ndarray::fast_atb(q, frame));
-                    penalty.info.kronecker_factors = None;
-                }
-                Some(rot)
-            }
-            (Some(_), _, _) => None,
-            (None, _, _) => None,
-        };
+        let applied_rotation = built.absorb_joint_null(&term.name)?;
 
         for active_penalty in &built.active_penalties {
             let global_index = penalties_global.len();
@@ -8269,19 +8104,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
                 termname: Some(term.name.clone()),
                 penalty: info.clone(),
             });
-        }
-
-        if let Some(lin_local) = &built.linear_constraints {
-            for r in 0..lin_local.a.nrows() {
-                linear_constraintsrows.push((col_start, col_end, lin_local.a.row(r).to_owned()));
-                linear_constraints_b.push(lin_local.b[r]);
-            }
-        }
-        if let Some(lb_local) = &lb_local {
-            coefficient_lower_bounds
-                .slice_mut(s![col_start..col_end])
-                .assign(lb_local);
-            any_bounds = true;
         }
 
         if let Some(term_offset) = built.affine_offset.as_ref() {
@@ -8307,7 +8129,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
             active_penalties: built.active_penalties,
             dropped_penalties: built.dropped_penalties,
             metadata: built.metadata,
-            lower_bounds_local: lb_local,
             linear_constraints_local: built.linear_constraints,
             joint_null_rotation: applied_rotation,
             unabsorbed_global_orthogonality: None,
@@ -8338,23 +8159,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
         penaltyinfo: penaltyinfo_global,
         dropped_penaltyinfo: dropped_penaltyinfo_global,
         terms: terms_out,
-        coefficient_lower_bounds: if any_bounds {
-            Some(coefficient_lower_bounds)
-        } else {
-            None
-        },
-        linear_constraints: if linear_constraintsrows.is_empty() {
-            None
-        } else {
-            let mut a = Array2::<f64>::zeros((linear_constraintsrows.len(), total_p));
-            for (i, (cs, ce, values)) in linear_constraintsrows.iter().enumerate() {
-                a.row_mut(i).slice_mut(s![*cs..*ce]).assign(values);
-            }
-            Some(LinearInequalityConstraints {
-                a,
-                b: Array1::from_vec(linear_constraints_b),
-            })
-        },
     })
 }
 

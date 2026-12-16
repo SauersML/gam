@@ -100,6 +100,24 @@ pub(crate) const SPHERE_METHODS: &[RemovedSpelling] = &[
     ("spherical-harmonic", "harmonic"),
 ];
 
+/// `shape=` values.
+pub(crate) const SHAPES: &[RemovedSpelling] = &[
+    ("monotone-increasing", "monotone_increasing"),
+    ("monotonic_increasing", "monotone_increasing"),
+    ("increasing", "monotone_increasing"),
+    ("mono_inc", "monotone_increasing"),
+    ("mpi", "monotone_increasing"),
+    ("monotone-decreasing", "monotone_decreasing"),
+    ("monotonic_decreasing", "monotone_decreasing"),
+    ("decreasing", "monotone_decreasing"),
+    ("mono_dec", "monotone_decreasing"),
+    ("mpd", "monotone_decreasing"),
+    ("cvx", "convex"),
+    ("cx", "convex"),
+    ("ccv", "concave"),
+    ("cv", "concave"),
+];
+
 /// Formula term functions.
 pub(crate) const TERM_FUNCTIONS: &[RemovedSpelling] = &[
     ("smooth", "s"),

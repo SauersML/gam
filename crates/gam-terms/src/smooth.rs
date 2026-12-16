@@ -1,8 +1,6 @@
 // Split from the original oversized module; keep included in order.
 include!("smooth/prelude.rs");
 
-mod coefficient_transforms;
-
 mod error;
 
 pub mod input_standardization;

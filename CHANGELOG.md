@@ -39,6 +39,12 @@
   rows, which had no p-value there, get one. A smooth's p-value in the tails is still too small:
   `docs/pvalues.md` gives the sizes.
 
+- **A shaped smooth is the smooth without `shape=`, held to its shape.** A smooth with one shape was
+  built in coefficients of its own. It now has the basis and penalties of `s(x)`, as a list of
+  shapes and `te()` already had.
+  **Breaking:** each shape has one name. `increasing`, `mono_inc`, `mpi`, `cvx` and the like are
+  refused with the name to use.
+
 - **Smooths wrap where the formula says.** `duchon(x, periodic=true, period=2*pi)` wrapped at the
   observed range and ignored the period, and `te(x, z, bs='cyclic')` left both margins open unless
   it was written `bs=c('cyclic', 'cyclic')`. Both now wrap.

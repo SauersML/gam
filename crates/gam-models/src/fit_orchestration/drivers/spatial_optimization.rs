@@ -2693,63 +2693,10 @@ fn wrap_local_build_as_realization(
     termspec: &SmoothTermSpec,
 ) -> Result<SingleSmoothTermRealization, String> {
     let p_local = local.dim;
-    let lb_local = local.shape_lower_bounds.take();
 
-    // Stage-2 joint-null absorption rotation, same logic as the main
-    // aggregation loop in `build_smooth_design_withworkspace_unvalidated`:
-    // apply Q when Some AND the smooth has no shape constraints.
-    let applied_rotation: Option<gam_terms::basis::JointNullRotation> = match (
-        local.joint_null_rotation.take(),
-        lb_local.is_some(),
-        local.linear_constraints.is_some(),
-    ) {
-        (Some(rot), false, false) => {
-            let q = &rot.rotation;
-            local.design =
-                apply_smooth_transform_to_design(local.design.clone(), q, &termspec.name).map_err(
-                    |e| {
-                        format!(
-                            "joint-null absorption rotation failed for term '{}': {}",
-                            termspec.name, e
-                        )
-                    },
-                )?;
-            for penalty in &mut local.active_penalties {
-                let qt_s = gam_linalg::faer_ndarray::fast_atb(q, &penalty.matrix);
-                penalty.matrix = gam_linalg::faer_ndarray::fast_ab(&qt_s, q);
-                penalty.null_eigenvectors = penalty
-                    .null_eigenvectors
-                    .as_ref()
-                    .map(|basis| gam_linalg::faer_ndarray::fast_atb(q, basis));
-                // Same transport the aggregation loop this mirrors performs:
-                // `Q` is orthogonal, so `null(Qᵀ S Q) = Qᵀ null(S)` and a
-                // declared structural null frame moves with it. Leaving it in
-                // pre-rotation coordinates would hand the double-penalty
-                // rebuild a frame for the wrong chart (#2761).
-                penalty.info.structural_null_frame = penalty
-                    .info
-                    .structural_null_frame
-                    .as_ref()
-                    .map(|frame| gam_linalg::faer_ndarray::fast_atb(q, frame));
-                // And the energy factor, by the same congruence: coordinates
-                // transform as `v = Q v′`, so a factor whose rows act on the old
-                // coordinates acts as `A·Q` on the new ones, and
-                // `(AQ)ᵀ(AQ) = QᵀAᵀAQ = QᵀSQ` is the rotated matrix above. It is
-                // what the frozen rank is read from, so a factor left in
-                // pre-rotation coordinates would hand the reader a rank for a
-                // block nobody prices (gam#2959, gam#1561).
-                penalty.info.energy_factor = penalty
-                    .info
-                    .energy_factor
-                    .as_ref()
-                    .map(|factor| gam_linalg::faer_ndarray::fast_ab(factor, q));
-                penalty.info.kronecker_factors = None;
-            }
-            Some(rot)
-        }
-        (Some(_), _, _) => None,
-        (None, _, _) => None,
-    };
+    let applied_rotation = local
+        .absorb_joint_null(&termspec.name)
+        .map_err(|error| error.to_string())?;
 
     let smooth_term = SmoothTerm {
         parametric_residualization: None,
@@ -2763,7 +2710,6 @@ fn wrap_local_build_as_realization(
         active_penalties: local.active_penalties.clone(),
         dropped_penalties: local.dropped_penalties.clone(),
         metadata: local.metadata.clone(),
-        lower_bounds_local: lb_local,
         linear_constraints_local: local.linear_constraints.clone(),
         joint_null_rotation: applied_rotation,
         // Single-term realizations never run the global ownership pass, so
@@ -2956,65 +2902,6 @@ fn rebuild_smooth_auxiliary_state(
         .into());
     }
 
-    let total_p = smooth.total_smooth_cols();
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(total_p, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    let mut linear_constraintrows: Vec<Array1<f64>> = Vec::new();
-    let mut linear_constraint_b: Vec<f64> = Vec::new();
-
-    for term in &smooth.terms {
-        let range = term.coeff_range.clone();
-        if let Some(lb_local) = term.lower_bounds_local.as_ref() {
-            if lb_local.len() != range.len() {
-                return Err(SmoothError::dimension_mismatch(format!(
-                    "smooth lower-bound cache mismatch for term '{}': bounds={}, coeffs={}",
-                    term.name,
-                    lb_local.len(),
-                    range.len()
-                ))
-                .into());
-            }
-            coefficient_lower_bounds
-                .slice_mut(s![range.clone()])
-                .assign(lb_local);
-            any_bounds = true;
-        }
-        if let Some(lin_local) = term.linear_constraints_local.as_ref() {
-            if lin_local.a.ncols() != range.len() {
-                return Err(SmoothError::dimension_mismatch(format!(
-                    "smooth linear-constraint cache mismatch for term '{}': cols={}, coeffs={}",
-                    term.name,
-                    lin_local.a.ncols(),
-                    range.len()
-                ))
-                .into());
-            }
-            for r in 0..lin_local.a.nrows() {
-                let mut row = Array1::<f64>::zeros(total_p);
-                row.slice_mut(s![range.clone()]).assign(&lin_local.a.row(r));
-                linear_constraintrows.push(row);
-                linear_constraint_b.push(lin_local.b[r]);
-            }
-        }
-    }
-
-    smooth.coefficient_lower_bounds = if any_bounds {
-        Some(coefficient_lower_bounds)
-    } else {
-        None
-    };
-    smooth.linear_constraints = if linear_constraintrows.is_empty() {
-        None
-    } else {
-        let mut a = Array2::<f64>::zeros((linear_constraintrows.len(), total_p));
-        for (i, row) in linear_constraintrows.iter().enumerate() {
-            a.row_mut(i).assign(row);
-        }
-        Some(LinearInequalityConstraints {
-            a,
-            b: Array1::from_vec(linear_constraint_b),
-        })
-    };
     smooth.dropped_penaltyinfo = dropped_penaltyinfo_by_term
         .iter()
         .flat_map(|infos| infos.iter().cloned())
@@ -3035,101 +2922,12 @@ fn rebuild_term_collection_auxiliary_state(
         .into());
     }
 
-    let p_total = design.design.ncols();
-    let smooth_start = p_total.saturating_sub(design.smooth.total_smooth_cols());
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(p_total, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    let mut linear_constraintrows: Vec<Array1<f64>> = Vec::new();
-    let mut linear_constraint_b: Vec<f64> = Vec::new();
-
-    for (linear, (_, range)) in spec.linear_terms.iter().zip(design.linear_ranges.iter()) {
-        if range.len() != 1 {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "linear term '{}' expected one coefficient column, found {}",
-                linear.name,
-                range.len()
-            ))
-            .into());
-        }
-        let col = range.start;
-        if let Some(lb) = linear.coefficient_min {
-            let mut row = Array1::<f64>::zeros(p_total);
-            row[col] = 1.0;
-            linear_constraintrows.push(row);
-            linear_constraint_b.push(lb);
-        }
-        if let Some(ub) = linear.coefficient_max {
-            let mut row = Array1::<f64>::zeros(p_total);
-            row[col] = -1.0;
-            linear_constraintrows.push(row);
-            linear_constraint_b.push(-ub);
-        }
-    }
-
-    if let Some(lb_smooth) = design.smooth.coefficient_lower_bounds.as_ref() {
-        if lb_smooth.len() != design.smooth.total_smooth_cols() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "smooth lower-bound width mismatch: bounds={}, smooth_cols={}",
-                lb_smooth.len(),
-                design.smooth.total_smooth_cols()
-            ))
-            .into());
-        }
-        coefficient_lower_bounds
-            .slice_mut(s![
-                smooth_start..(smooth_start + design.smooth.total_smooth_cols())
-            ])
-            .assign(lb_smooth);
-        any_bounds = true;
-    }
-    if let Some(lin_smooth) = design.smooth.linear_constraints.as_ref() {
-        if lin_smooth.a.ncols() != design.smooth.total_smooth_cols() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "smooth linear-constraint width mismatch: cols={}, smooth_cols={}",
-                lin_smooth.a.ncols(),
-                design.smooth.total_smooth_cols()
-            ))
-            .into());
-        }
-        let mut a_global = Array2::<f64>::zeros((lin_smooth.a.nrows(), p_total));
-        a_global
-            .slice_mut(s![
-                ..,
-                smooth_start..(smooth_start + design.smooth.total_smooth_cols())
-            ])
-            .assign(&lin_smooth.a);
-        for r in 0..a_global.nrows() {
-            linear_constraintrows.push(a_global.row(r).to_owned());
-            linear_constraint_b.push(lin_smooth.b[r]);
-        }
-    }
-
-    let lower_bound_constraints = if any_bounds {
-        linear_constraints_from_lower_bounds_global(&coefficient_lower_bounds)
-    } else {
-        None
-    };
-    let explicit_linear_constraints = if linear_constraintrows.is_empty() {
-        None
-    } else {
-        let mut a = Array2::<f64>::zeros((linear_constraintrows.len(), p_total));
-        for (i, row) in linear_constraintrows.iter().enumerate() {
-            a.row_mut(i).assign(row);
-        }
-        Some(LinearInequalityConstraints {
-            a,
-            b: Array1::from_vec(linear_constraint_b),
-        })
-    };
-
-    design.coefficient_lower_bounds = if any_bounds {
-        Some(coefficient_lower_bounds)
-    } else {
-        None
-    };
-    design.linear_constraints =
-        merge_linear_constraints_global(explicit_linear_constraints, lower_bound_constraints)
-            .map_err(|error| error.to_string())?;
+    design.linear_constraints = collection_linear_constraints(
+        &spec.linear_terms,
+        design.intercept_range.end,
+        &design.smooth,
+        design.design.ncols(),
+    );
     design.dropped_penaltyinfo = design.smooth.dropped_penaltyinfo.clone();
     Ok(())
 }
@@ -4247,7 +4045,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             active_penalties,
             dropped_penalties,
             metadata,
-            lower_bounds_local,
             linear_constraints_local,
             joint_null_rotation,
             ..
@@ -4664,7 +4461,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         target_term.active_penalties = active_penalties;
         target_term.dropped_penalties = dropped_penalties;
         target_term.metadata = metadata;
-        target_term.lower_bounds_local = lower_bounds_local;
         target_term.linear_constraints_local = linear_constraints_local;
         target_term.joint_null_rotation = joint_null_rotation;
         // `R` moves with the design it was derived from, or the freeze ships a
