@@ -2424,6 +2424,34 @@ fn continuation_path_resolves_steps(
         })
 }
 
+/// Refuse to publish a fitted mode that the family proves is not identified: the penalized
+/// objective falls below it on the way to infinity (gam#3003).
+///
+/// Only the fitted mode is asked about. At a trial point the criterion is the Laplace value of a
+/// local mode, which exists and varies smoothly in the smoothing parameters whether or not a lower
+/// limit lies at infinity there. A search that stepped back from such points could not start under
+/// heavy smoothing, where the penalty lifts the mode above a limit that pays none, and never
+/// reached optima well below every limit.
+pub(crate) fn refuse_unidentified_mode<F: CustomFamily + ?Sized>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    inner: &BlockwiseInnerResult,
+) -> Result<(), CustomFamilyError> {
+    let refusal = family.coefficient_mode_refusal(
+        specs,
+        &inner.block_states,
+        inner.log_likelihood,
+        inner.penalty_value,
+        &inner.s_lambdas,
+    )?;
+    match refusal {
+        None => Ok(()),
+        Some(CoefficientModeRefusal::NotIdentified { reason }) => {
+            Err(CustomFamilyError::ModeNotIdentified { reason })
+        }
+    }
+}
+
 /// Bind one evaluator-owned coefficient mode to the optimizer-owned terminal
 /// certificate and consume the carrier on success.
 ///
@@ -3892,6 +3920,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     .to_string(),
         });
     }
+    refuse_unidentified_mode(family, specs, &inner)?;
     let per_block = split_labeled_log_lambdas(&rho_star, &label_layout)?;
     let mut final_options = options.clone();
     // Reconstruct only the deterministic penalty geometry needed by covariance
@@ -4543,6 +4572,7 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
                 .to_string(),
         });
     }
+    refuse_unidentified_mode(family, specs, &inner)?;
 
     if let Some((_, certified_objective)) = certified_theta
         && selected_objective.to_bits() != certified_objective.to_bits()
