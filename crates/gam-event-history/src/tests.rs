@@ -2381,113 +2381,33 @@ fn loaded_family(
     (family, dense, states)
 }
 
+/// The value, gradient and Hessian of every subject of a loaded cohort are
+/// finite at a high Gauss-Hermite order.
 #[test]
-fn smallest_prefix_with_non_finite_louis_output_at_order_21() {
+fn the_louis_output_is_finite_for_every_subject_at_order_21() {
     let cohort = loaded_cohort();
-    let (_, design_dense, _) = loaded_family(&cohort, 21);
-    let beta = array![-0.9485, 0.5452];
-    let eta = design_dense.dot(&beta);
-    let gh = GaussHermite::new(21).expect("rule");
-    let nodes = expand_nodes(&cohort, 9, 0).expect("nodes");
-    let mut report = Vec::new();
-    for (s, subj) in nodes.subjects.iter().enumerate() {
-        let n = subj.len();
-        let run = |len: usize| -> bool {
-            let prefix = SubjectNodes {
-                first_row: 0,
-                times: subj.times[..len].to_vec(),
-                gaps: subj.gaps[..len - 1].to_vec(),
-                weights: subj.weights[..len].to_vec(),
-                exposures: subj.exposures.slice(ndarray::s![..len, ..]).to_owned(),
-                counts: subj.counts.slice(ndarray::s![..len, ..]).to_owned(),
-                covariate_rows: subj.covariate_rows[..len].to_vec(),
-            };
-            let eta0: Vec<f64> = (0..len).map(|i| eta[subj.first_row + i]).collect();
-            let inputs = SubjectInputs {
-                nodes: &prefix,
-                eta0: &eta0,
-                loadings: &[1.2054],
-                rates: &[1.0587_f64.exp()],
-                time_scale: cohort.time_scale(),
-                gh: &gh,
-                continuation_gap: 0.0,
-                designs: None,
-                log_normaliser: None,
-            };
-            match subject_marginal(&inputs, with_derivatives()) {
-                Ok(out) => {
-                    out.loglik.is_finite()
-                        && out.gradient.iter().all(|v| v.is_finite())
-                        && out.hessian.iter().all(|v| v.is_finite())
-                }
-                Err(_) => false,
-            }
+    let (family, design, _) = loaded_family(&cohort, 21);
+    let eta = design.dot(&array![-0.9485, 0.5452]);
+    for (s, nodes) in family.nodes().subjects.iter().enumerate() {
+        let eta0: Vec<f64> = (0..nodes.len()).map(|i| eta[nodes.first_row + i]).collect();
+        let inputs = SubjectInputs {
+            nodes,
+            eta0: &eta0,
+            loadings: &[1.2054],
+            rates: &[1.0587_f64.exp()],
+            time_scale: cohort.time_scale(),
+            gh: family.gauss_hermite(),
+            continuation_gap: 0.0,
+            designs: None,
+            log_normaliser: None,
         };
-        if run(n) {
-            continue;
-        }
-        let mut lo = 1;
-        let mut hi = n;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if run(mid) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let bad = lo;
-        report.push(format!(
-            "subject {s}: {n} nodes, first non-finite prefix {bad}; node {}: time {} gap {} exposures {:?} counts {:?}; prefix log-lik at {bad}: {:?}",
-            bad - 1,
-            subj.times[bad - 1],
-            if bad >= 2 { subj.gaps[bad - 2] } else { 0.0 },
-            subj.exposures.row(bad - 1).to_vec(),
-            subj.counts.row(bad - 1).to_vec(),
-            {
-                let prefix = SubjectNodes {
-                    first_row: 0,
-                    times: subj.times[..bad].to_vec(),
-                    gaps: subj.gaps[..bad - 1].to_vec(),
-                    weights: subj.weights[..bad].to_vec(),
-                    exposures: subj.exposures.slice(ndarray::s![..bad, ..]).to_owned(),
-                    counts: subj.counts.slice(ndarray::s![..bad, ..]).to_owned(),
-                    covariate_rows: subj.covariate_rows[..bad].to_vec(),
-                };
-                let eta0: Vec<f64> = (0..bad).map(|i| eta[subj.first_row + i]).collect();
-                let inputs = SubjectInputs {
-                    nodes: &prefix,
-                    eta0: &eta0,
-                    loadings: &[1.2054],
-                    rates: &[1.0587_f64.exp()],
-                    time_scale: cohort.time_scale(),
-                    gh: &gh,
-                    continuation_gap: 0.0,
-                designs: None,
-                log_normaliser: None,
-            };
-                subject_marginal(&inputs, with_derivatives()).map(|o| {
-                    (
-                        o.loglik,
-                        o.gradient.iter().filter(|v| !v.is_finite()).count(),
-                        o.hessian.iter().filter(|v| !v.is_finite()).count(),
-                        o.gradient.iter().take(4).copied().collect::<Vec<_>>(),
-                    )
-                })
-            }
-        ));
-        if report.len() >= 3 {
-            break;
-        }
+        let out = subject_marginal(&inputs, with_derivatives())
+            .unwrap_or_else(|error| panic!("subject {s}: {error}"));
+        assert!(
+            out.loglik.is_finite() && out.gradient.iter().chain(&out.hessian).all(|x| x.is_finite()),
+            "subject {s} has a non-finite likelihood, gradient or Hessian"
+        );
     }
-    for line in &report {
-        emit(line);
-    }
-    assert!(
-        report.is_empty(),
-        "{} subjects with non-finite Louis output",
-        report.len()
-    );
 }
 
 #[test]
@@ -2884,162 +2804,25 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
     }
 }
 
-/// A tracing shell around the family that prints every engine call, so a
-/// stalled inner solve can be read as the sequence of points it evaluated.
-#[derive(Clone)]
-struct Traced(EventHistoryFamily);
-
-impl gam_model_api::families::custom_family::CustomFamily for Traced {
-    fn evaluate(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<gam_model_api::families::custom_family::FamilyEvaluation, String> {
-        let out = self.0.evaluate(block_states)?;
-        emit(&format!(
-            "[trace] evaluate latent={:?} beta={:?} ll={}",
-            block_states[1].beta.as_slice().expect("slice"),
-            block_states[0].beta.as_slice().expect("slice"),
-            out.log_likelihood
-        ));
-        Ok(out)
-    }
-    fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        let out = self.0.log_likelihood_only(block_states);
-        emit(&format!(
-            "[trace] value latent={:?} beta={:?} -> {:?}",
-            block_states[1].beta.as_slice().expect("slice"),
-            block_states[0].beta.as_slice().expect("slice"),
-            out
-        ));
-        out
-    }
-    fn classical_deviance(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<f64>, String> {
-        self.0.classical_deviance(block_states)
-    }
-    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        true
-    }
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-    fn output_channel_assignment(
-        &self,
-        specs: &[gam_problem::ParameterBlockSpec],
-    ) -> Option<Vec<usize>> {
-        self.0.output_channel_assignment(specs)
-    }
-    fn block_coefficient_coordinate(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        block_spec: &gam_problem::ParameterBlockSpec,
-    ) -> gam_problem::CoefficientCoordinate {
-        self.0
-            .block_coefficient_coordinate(block_states, block_index, block_spec)
-    }
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let out = self.0.exact_newton_joint_hessian(block_states)?;
-        emit(&format!(
-            "[trace] joint hessian at latent={:?}: {:?}",
-            block_states[1].beta.as_slice().expect("slice"),
-            out.as_ref().map(|h| h.diag().to_vec())
-        ));
-        Ok(out)
-    }
-    fn exact_newton_joint_loglik_gradient(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array1<f64>>, String> {
-        let out = self.0.exact_newton_joint_loglik_gradient(block_states)?;
-        emit(&format!(
-            "[trace] joint gradient {:?}",
-            out.as_ref().map(|g| g.to_vec())
-        ));
-        Ok(out)
-    }
-    fn exact_newton_joint_gradient_evaluation(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[gam_problem::ParameterBlockSpec],
-    ) -> Result<Option<gam_model_api::families::custom_family::ExactNewtonJointGradientEvaluation>, String> {
-        self.0
-            .exact_newton_joint_gradient_evaluation(block_states, specs)
-    }
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.0
-            .exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)
-    }
-    fn exact_newton_joint_hessiansecond_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.0
-            .exact_newton_joint_hessiansecond_directional_derivative(block_states, u, v)
-    }
-}
-
 #[test]
-fn traced_fixed_lambda_inner_solve_on_the_null_cohort() {
+fn the_fixed_lambda_inner_solve_converges_with_and_without_shared_risk() {
     use super::family::{latent_block_spec, mark_block_spec};
-    use gam_terms::smooth::build_term_collection_design;
-    let mut cohort = simulate_cohort(80, 6.0, -0.8, 0.5, 0.0, 0.4, 3);
-    cohort.validate().expect("valid");
-    let nodes = Arc::new(expand_nodes(&cohort, 9, 0).expect("nodes"));
-    let design =
-        build_term_collection_design(nodes.node_data.view(), &linear_spec()).expect("design");
-    let dense = design
-        .design
-        .try_to_dense_arc("test design")
-        .expect("dense");
-    let family = EventHistoryFamily::new(
-        Arc::clone(&nodes),
-        vec![dense],
-        1,
-        11,
-        cohort.time_scale(),
-        vec![None],
-        EventHistorySpec::new(Vec::new()).quadrature_tolerance,
-    )
-    .expect("family");
-    let specs = vec![
-        mark_block_spec("event", &design),
-        latent_block_spec(
-            nodes.total_nodes,
-            1,
-            1,
-            &RankStart::carried(Vec::new(), vec![1.0], vec![0.0], vec![0.0], vec![false]),
-            family.rate_band(),
+    for (loading, seed) in [(0.0, 3), (1.0, 7)] {
+        let mut cohort = simulate_cohort(80, 6.0, -0.8, 0.5, loading, 0.4, seed);
+        cohort.validate().expect("valid");
+        let (family, _, _) = loaded_family(&cohort, 11);
+        let nodes = family.nodes();
+        let design = gam_terms::smooth::build_term_collection_design(nodes.node_data.view(), &linear_spec())
+            .expect("design");
+        let start = RankStart::carried(Vec::new(), vec![1.0], vec![0.0], vec![0.0], vec![false]);
+        let specs = vec![
+            mark_block_spec("event", &design),
+            latent_block_spec(nodes.total_nodes, 1, 1, &start, family.rate_band()).expect("latent spec"),
+        ];
+        gam_custom_family::fit_custom_family_fixed_log_lambdas(
+            &family, &specs, &BlockwiseFitOptions::default(), None,
         )
-        .expect("latent spec"),
-    ];
-    let options = gam_model_api::families::custom_family::BlockwiseFitOptions::default();
-    let result = gam_custom_family::fit_custom_family_fixed_log_lambdas(
-        &Traced(family),
-        &specs,
-        &options,
-        None,
-    );
-    match result {
-        Ok(fit) => println!("[trace] converged: latent={:?}", fit.block_states[1].beta),
-        Err(error) => println!("[trace] error: {error}"),
+        .unwrap_or_else(|error| panic!("loading {loading}: the inner solve did not converge: {error}"));
     }
 }
 
@@ -3098,166 +2881,6 @@ fn gradient_and_hessian_match_central_differences_at_tiny_gaps() {
         "{} derivative entries disagree",
         mismatches.len()
     );
-}
-
-#[test]
-fn traced_fixed_lambda_inner_solve_on_the_loaded_cohort_reports_its_cost() {
-    install_test_logger();
-    use super::family::{latent_block_spec, mark_block_spec};
-    use gam_terms::smooth::build_term_collection_design;
-    let mut cohort = simulate_cohort(80, 6.0, -0.8, 0.5, 1.0, 0.4, 7);
-    cohort.validate().expect("valid");
-    let nodes = Arc::new(expand_nodes(&cohort, 9, 0).expect("nodes"));
-    let design =
-        build_term_collection_design(nodes.node_data.view(), &linear_spec()).expect("design");
-    let dense = design
-        .design
-        .try_to_dense_arc("test design")
-        .expect("dense");
-    let family = EventHistoryFamily::new(
-        Arc::clone(&nodes),
-        vec![dense],
-        1,
-        11,
-        cohort.time_scale(),
-        vec![None],
-        EventHistorySpec::new(Vec::new()).quadrature_tolerance,
-    )
-    .expect("family");
-    let total_nodes: usize = nodes.subjects.iter().map(|s| s.len()).sum();
-    emit(&format!(
-        "[cost] subjects={} nodes={} mean_nodes={:.1}",
-        nodes.subjects.len(),
-        total_nodes,
-        total_nodes as f64 / nodes.subjects.len() as f64
-    ));
-    let states = vec![
-        ParameterBlockState {
-            beta: array![-0.8, 0.5],
-            eta: Array1::zeros(nodes.total_nodes),
-        },
-        ParameterBlockState {
-            beta: array![0.7, 1.0],
-            eta: Array1::zeros(nodes.total_nodes),
-        },
-    ];
-    let mut states = states;
-    let design_dense = design.design.try_to_dense_arc("d").expect("dense");
-    states[0].eta = design_dense.dot(&states[0].beta);
-    let clock = std::time::Instant::now();
-    family.log_likelihood(&states).expect("value");
-    emit(&format!(
-        "[cost] value-only {:.3}s",
-        clock.elapsed().as_secs_f64()
-    ));
-    let clock = std::time::Instant::now();
-    family.joint_evaluation(&states).expect("joint");
-    emit(&format!(
-        "[cost] joint (value+gradient+hessian) {:.3}s",
-        clock.elapsed().as_secs_f64()
-    ));
-    let u = array![0.1, 0.2, 0.3, 0.4];
-    let clock = std::time::Instant::now();
-    family
-        .directional_hessian(&states, &u)
-        .expect("directional");
-    emit(&format!(
-        "[cost] directional hessian {:.3}s",
-        clock.elapsed().as_secs_f64()
-    ));
-    let clock = std::time::Instant::now();
-    family
-        .second_directional_hessian(&states, &u, &u)
-        .expect("second directional");
-    emit(&format!(
-        "[cost] second directional hessian {:.3}s",
-        clock.elapsed().as_secs_f64()
-    ));
-    let specs = vec![
-        mark_block_spec("event", &design),
-        latent_block_spec(
-            nodes.total_nodes,
-            1,
-            1,
-            &RankStart::carried(Vec::new(), vec![1.0], vec![0.0], vec![0.0], vec![false]),
-            family.rate_band(),
-        )
-        .expect("latent spec"),
-    ];
-    let options = gam_model_api::families::custom_family::BlockwiseFitOptions::default();
-    let clock = std::time::Instant::now();
-    let traced = Traced(family);
-    let result =
-        gam_custom_family::fit_custom_family_fixed_log_lambdas(&traced, &specs, &options, None);
-    match result {
-        Ok(fit) => {
-            emit(&format!(
-                "[cost] fixed-lambda inner solve {:.1}s cycles={} latent={:?}",
-                clock.elapsed().as_secs_f64(),
-                fit.inner_cycles,
-                fit.block_states[1].beta
-            ));
-            // Louis Hessian against a finite difference of the exact gradient
-            // at the final state, and the exact gradient against a finite
-            // difference of the value.
-            let family = &traced.0;
-            let at = |beta: &Array1<f64>, latent: &Array1<f64>| -> Vec<ParameterBlockState> {
-                let mut states = fit.block_states.clone();
-                states[0].beta = beta.clone();
-                states[0].eta = design_dense.dot(beta);
-                states[1].beta = latent.clone();
-                states
-            };
-            let beta = fit.block_states[0].beta.clone();
-            let latent = fit.block_states[1].beta.clone();
-            let base = family.joint_evaluation(&at(&beta, &latent)).expect("joint");
-            let p = beta.len() + latent.len();
-            let h = 1e-5;
-            let split = |v: &Array1<f64>| -> (Array1<f64>, Array1<f64>) {
-                (
-                    v.slice(ndarray::s![0..beta.len()]).to_owned(),
-                    v.slice(ndarray::s![beta.len()..]).to_owned(),
-                )
-            };
-            let mut full = Array1::<f64>::zeros(p);
-            full.slice_mut(ndarray::s![0..beta.len()]).assign(&beta);
-            full.slice_mut(ndarray::s![beta.len()..]).assign(&latent);
-            for i in 0..p {
-                let mut plus = full.clone();
-                plus[i] += h;
-                let mut minus = full.clone();
-                minus[i] -= h;
-                let (bp, lp) = split(&plus);
-                let (bm, lm) = split(&minus);
-                let gp = family
-                    .joint_evaluation(&at(&bp, &lp))
-                    .expect("joint")
-                    .gradient
-                    .clone();
-                let gm = family
-                    .joint_evaluation(&at(&bm, &lm))
-                    .expect("joint")
-                    .gradient
-                    .clone();
-                let vp = family.log_likelihood(&at(&bp, &lp)).expect("value");
-                let vm = family.log_likelihood(&at(&bm, &lm)).expect("value");
-                let fd_gradient = (vp - vm) / (2.0 * h);
-                let fd_row: Vec<f64> = (0..p).map(|j| -(gp[j] - gm[j]) / (2.0 * h)).collect();
-                let louis_row: Vec<f64> = (0..p).map(|j| base.hessian[[i, j]]).collect();
-                emit(&format!(
-                    "[final] coefficient {i}: gradient exact {:.9e} fd {:.9e}; -hessian row louis {:?} fd {:?}",
-                    base.gradient[i], fd_gradient, louis_row, fd_row
-                ));
-            }
-        }
-        // `fit_custom_family_fixed_log_lambdas` returns `Ok` only for a
-        // converged inner mode, so a refusal is the stall this trace reports;
-        // it fails the test instead of being printed and passed.
-        Err(error) => panic!(
-            "fixed-λ inner solve on the loaded cohort must converge; it refused after {:.1}s: {error}",
-            clock.elapsed().as_secs_f64()
-        ),
-    }
 }
 
 /// Simulate a single-mark cohort whose log-intensity is `β₀ + b(t) g` for a
