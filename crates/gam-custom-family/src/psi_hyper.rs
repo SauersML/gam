@@ -4314,7 +4314,8 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
 pub struct CustomFamilyJointHyperModeSelection {
     pub result: CustomFamilyJointHyperResult,
     pub selected_candidate: usize,
-    pub screened_objectives: Vec<Option<f64>>,
+    /// Per start, in order, why it certified no mode; the start past the saddle,
+    /// where one certified a mode, is the last entry.
     pub rejected_candidates: Vec<Option<String>>,
     /// Exact owned coefficient mode that produced `result`.
     ///
@@ -4379,7 +4380,7 @@ fn canonicalize_screened_objective(
 /// true or false by moving theta and must not be retried at every seed.
 fn mode_profile_exhausted_error(
     rejected_candidates: &[Option<String>],
-    rejection_is_rho_local: &[bool],
+    every_rejection_is_rho_local: bool,
 ) -> CustomFamilyError {
     let reasons = rejected_candidates
         .iter()
@@ -4395,7 +4396,7 @@ fn mode_profile_exhausted_error(
     let reason = format!(
         "no coefficient-mode candidate produced a finite converged profile objective: {reasons}"
     );
-    if rejection_is_rho_local.iter().all(|rho_local| *rho_local) {
+    if every_rejection_is_rho_local {
         CustomFamilyError::trial_point(reason)
     } else {
         CustomFamilyError::UnsupportedConfiguration { reason }
@@ -4438,19 +4439,13 @@ fn joint_mode_starts<F: CustomFamily + ?Sized>(
         .collect()
 }
 
-/// Profile a nonconvex coefficient mode without assembling expensive outer
-/// derivatives for every candidate.
+/// Evaluate the outer criterion at the published mode (gam#3173).
 ///
 /// The starts are the caller's, completed with the fit's fixed start
-/// (`joint_mode_starts`). Every start is solved once at the requested
-/// derivative quality while assembling only its value. The winner is the
-/// certified candidate with the lowest penalized objective, the published-mode
-/// rule of gam#3173 (`lowest_penalized_index`: candidate order keeps ties
-/// within rounding). It owns the exact [`BlockwiseInnerResult`] used for that
-/// value; requested derivatives are assembled directly from that same mode.
-/// If the winning branch cannot provide the requested derivative payload, the
-/// evaluation errors instead of silently changing the profiled objective by
-/// selecting a worse coefficient basin.
+/// (`joint_mode_starts`). Each is solved once, and the certified mode with the
+/// lowest penalized objective (`lowest_penalized_index`) is the one priced, in
+/// `eval_mode`. A published mode that cannot be priced refuses the evaluation: a
+/// higher mode in its place would change the profiled objective.
 pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -4473,22 +4468,51 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     let starts = joint_mode_starts(family, candidates);
     let candidates = starts.as_slice();
 
-    let mut screened_objectives = vec![None; candidates.len()];
-    let mut penalized_objectives: Vec<Option<PenalizedObjective>> = vec![None; candidates.len()];
-    let mut rejected_candidates = vec![None; candidates.len()];
-    // Whether each candidate's rejection is a property of THIS theta. The two
-    // in-loop rejections below (non-convergence, non-finite objective) are
-    // rho-local by construction, so the default is `true` and only a typed
-    // evaluator error can lower it.
-    let mut rejection_is_rho_local = vec![true; candidates.len()];
-    let mut screened_results: Vec<Option<OuterObjectiveEvalResult>> =
-        (0..candidates.len()).map(|_| None).collect();
     let penalty_counts = validate_blockspecs(specs)?;
+    let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
     let has_psi_derivatives = !hyper_layout.is_empty();
+    let psi_dim = hyper_layout.len();
+    let (eval_options, _) =
+        derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
+    let criterion_options = criterion_inner_solve_options(family, &eval_options, psi_dim);
+    let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
+    let certified_mode = |start: Option<&ConstrainedWarmStart>| {
+        let uncached =
+            warm_start_without_cached_inner_for_psi_derivatives(start, has_psi_derivatives);
+        let mut inner = inner_blockwise_fit(
+            family,
+            specs,
+            &per_block,
+            solve_options,
+            uncached.as_ref().or(start),
+        )?;
+        certify_inner_mode(
+            family,
+            specs,
+            &eval_options,
+            &mut inner,
+            rho_current.len(),
+            psi_dim,
+        )?;
+        Ok::<_, CustomFamilyError>(inner)
+    };
+    let priced = |inner: BlockwiseInnerResult| {
+        evaluate_custom_family_hyper_internal_shared(
+            family,
+            specs,
+            &eval_options,
+            &penalty_counts,
+            rho_current,
+            Arc::clone(&hyper_layout),
+            None,
+            gam_problem::RhoPrior::Flat,
+            eval_mode,
+            Some(inner),
+        )
+    };
     // The penalty roots at this θ, for comparing candidates' penalized objectives (#2954,
     // gam#3173). One candidate is its own selection.
     let roots = if candidates.len() > 1 {
-        let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
         Some(BlockPenaltyRoots::new(
             specs,
             &per_block,
@@ -4497,141 +4521,71 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     } else {
         None
     };
-    for (candidate_idx, warm_start) in candidates.iter().enumerate() {
-        let (eval_options, strict_warm_start) = derivative_quality_options_and_warm_start(
-            options,
-            warm_start.as_ref(),
-            has_psi_derivatives,
-        );
-        let candidate = match evaluate_custom_family_hyper_internal_shared(
-            family,
-            specs,
-            &eval_options,
-            &penalty_counts,
-            rho_current,
-            Arc::clone(&hyper_layout),
-            strict_warm_start
-                .as_ref()
-                .map(|warm| &warm.inner)
-                .or_else(|| warm_start.as_ref().map(|warm| &warm.inner)),
-            gam_problem::RhoPrior::Flat,
-            EvalMode::ValueOnly,
-            None,
-        ) {
-            Ok(candidate) => candidate,
+    let mut modes = Vec::with_capacity(candidates.len());
+    let mut penalized_objectives = Vec::with_capacity(candidates.len());
+    let mut rejected_candidates = Vec::with_capacity(candidates.len());
+    let mut every_rejection_is_rho_local = true;
+    for start in candidates {
+        match certified_mode(start.as_ref().map(|start| &start.inner)) {
+            Ok(inner) => {
+                penalized_objectives.push(match roots.as_ref() {
+                    Some(roots) => Some(penalized_objective_at_mode(family, specs, roots, &inner)?),
+                    None => None,
+                });
+                modes.push(Some(inner));
+                rejected_candidates.push(None);
+            }
             Err(error) => {
-                // Keep the producer's verdict, not just its prose. Rendering
-                // the error to `String` here is exactly the discard
-                // `CustomFamilyError::into_trial_point` documents, and the
-                // aggregate below is the only thing the outer search sees.
-                rejection_is_rho_local[candidate_idx] = error.is_trial_point_infeasible();
-                rejected_candidates[candidate_idx] = Some(format!("evaluator error: {error}"));
-                continue;
+                every_rejection_is_rho_local &= error.is_trial_point_infeasible();
+                penalized_objectives.push(None);
+                modes.push(None);
+                rejected_candidates.push(Some(error.to_string()));
             }
-        };
-        if !candidate.inner_converged {
-            // Rho-local by the same rule `InnerSolveNotConverged` is: the
-            // inner solve missed its condition at THIS theta.
-            rejected_candidates[candidate_idx] =
-                Some("inner coefficient solve did not converge".to_string());
-            continue;
-        }
-        if !candidate.objective.is_finite() {
-            // Likewise: the profiled objective becomes finite by moving theta.
-            rejected_candidates[candidate_idx] =
-                Some("profile objective was non-finite".to_string());
-            continue;
-        }
-        if let Some(roots) = roots.as_ref() {
-            match penalized_objective_at_mode(family, specs, roots, &candidate.inner) {
-                Ok(penalized) => penalized_objectives[candidate_idx] = Some(penalized),
-                Err(error) => {
-                    rejection_is_rho_local[candidate_idx] = error.is_trial_point_infeasible();
-                    rejected_candidates[candidate_idx] =
-                        Some(format!("penalized objective unavailable: {error}"));
-                    continue;
-                }
-            }
-        }
-        screened_objectives[candidate_idx] = Some(candidate.objective);
-        screened_results[candidate_idx] = Some(candidate);
-    }
-
-    // gam#3173: one start past the saddle, spent only where the fold record of the mode the rule
-    // would publish says the barrier to the next basin is below the correction the Laplace series
-    // makes for it ([`fold_crossing_seed`]). A losing mode's fold never reaches the criterion, and
-    // a probe seeded off one — usually the walk's incumbent — would make the published value
-    // depend on which basin the walk carried. It is an extra candidate and nothing else: the rule
-    // below still publishes the lowest penalized `f`, so the probe can only lower the criterion,
-    // and a probe that certifies no mode discovers nothing and is simply not among the
-    // candidates. It needs the penalty roots to be priced against the others, so it is spent only
-    // where they were built — an evaluation whose caller already handed more than one start.
-    if let Some(roots) = roots.as_ref()
-        && let Some(published) = lowest_penalized_index(&penalized_objectives)
-        && let Some(seed) = screened_results[published]
-            .as_ref()
-            .and_then(|result| fold_crossing_seed(rho_current, result))
-    {
-        let (probe_options, _) =
-            derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
-        match evaluate_custom_family_hyper_internal_shared(
-            family,
-            specs,
-            &probe_options,
-            &penalty_counts,
-            rho_current,
-            Arc::clone(&hyper_layout),
-            Some(&seed),
-            gam_problem::RhoPrior::Flat,
-            EvalMode::ValueOnly,
-            None,
-        ) {
-            Ok(probe) if probe.inner_converged && probe.objective.is_finite() => {
-                match penalized_objective_at_mode(family, specs, roots, &probe.inner) {
-                    Ok(penalized) => {
-                        log::debug!(
-                            "[mode selection #3173] the start past the saddle certified a mode, \
-                             f={:.9e}",
-                            penalized.value
-                        );
-                        screened_objectives.push(Some(probe.objective));
-                        penalized_objectives.push(Some(penalized));
-                        rejected_candidates.push(None);
-                        rejection_is_rho_local.push(true);
-                        screened_results.push(Some(probe));
-                    }
-                    Err(error) => log::debug!(
-                        "[mode selection #3173] the start past the saddle reached a mode this \
-                         theta cannot price: {error}"
-                    ),
-                }
-            }
-            Ok(_) => log::debug!(
-                "[mode selection #3173] the start past the saddle certified no mode; the basin it \
-                 was aimed at is not there"
-            ),
-            Err(error) => log::debug!(
-                "[mode selection #3173] the start past the saddle was refused: {error}"
-            ),
         }
     }
-
     let selected = if roots.is_some() {
         lowest_penalized_index(&penalized_objectives)
     } else {
-        screened_objectives.iter().position(Option::is_some)
+        modes.iter().position(Option::is_some)
     };
-    let Some(selected_candidate) = selected else {
+    let Some((mut selected_candidate, published)) =
+        selected.and_then(|index| Some((index, modes[index].take()?)))
+    else {
         return Err(mode_profile_exhausted_error(
             &rejected_candidates,
-            &rejection_is_rho_local,
+            every_rejection_is_rho_local,
         ));
     };
+    let mut evaluation = priced(published)?;
+
+    // gam#3173: one start past the saddle, spent only where the published mode's fold record says
+    // the barrier to the next basin is below the correction the Laplace series makes for it
+    // ([`fold_crossing_seed`]). It can only lower the published `f`, and a probe that certifies no
+    // mode discovers nothing.
+    if let Some(roots) = roots.as_ref()
+        && let Some(seed) = fold_crossing_seed(rho_current, &evaluation)
+    {
+        match certified_mode(Some(&seed)) {
+            Ok(crossed) => {
+                penalized_objectives
+                    .push(Some(penalized_objective_at_mode(family, specs, roots, &crossed)?));
+                rejected_candidates.push(None);
+                let probe = penalized_objectives.len() - 1;
+                if lowest_penalized_index(&penalized_objectives) == Some(probe) {
+                    selected_candidate = probe;
+                    evaluation = priced(crossed)?;
+                }
+            }
+            Err(error) => log::debug!(
+                "[mode selection #3173] the start past the saddle certified no mode: {error}"
+            ),
+        }
+    }
+
     // The one line that shows a basin change between two evaluations at one θ: which start the
     // rule published, and how far the nearest rival's `f` sat above it (gam#3173). A single
     // start is its own selection and prices no penalized objective, so it writes no line.
     if let Some(published) = penalized_objectives[selected_candidate].as_ref() {
-        let certified = penalized_objectives.iter().filter(|entry| entry.is_some()).count();
         let runner_up_gap = penalized_objectives
             .iter()
             .enumerate()
@@ -4640,72 +4594,32 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
             .reduce(f64::min)
             .map(|rival| rival - published.value);
         log::debug!(
-            "[mode selection #3173] exact-joint rho=[{}]: {certified} of {} start(s) certified \
-             a mode; published start {selected_candidate}, f={:.9e}; runner-up gap {}",
+            "[mode selection #3173] exact-joint rho=[{}]: {} of {} start(s) certified a mode; \
+             published start {selected_candidate}, f={:.9e}; runner-up gap {}",
             join_rho(rho_current),
-            screened_objectives.len(),
+            penalized_objectives.iter().flatten().count(),
+            penalized_objectives.len(),
             published.value,
             runner_up_gap.map_or_else(|| "none".to_string(), |gap| format!("{gap:.3e}")),
         );
     }
 
-    if matches!(eval_mode, EvalMode::ValueOnly) {
-        let owned = outer_eval_result_into_joint_hyper_owned_result(
-            screened_results[selected_candidate]
-                .take()
-                .expect("ranked candidate retains its screened result"),
-        );
-        return Ok(CustomFamilyJointHyperModeSelection {
-            result: owned.result,
+    if !matches!(eval_mode, EvalMode::ValueOnly) {
+        validate_requested_best_mode_derivatives(
+            &evaluation,
+            eval_mode,
+            rho_current.len() + psi_dim,
             selected_candidate,
-            screened_objectives,
-            rejected_candidates,
-            mode: owned.mode,
-        });
+        )?;
+    } else if !evaluation.objective.is_finite() {
+        return Err(CustomFamilyError::trial_point(
+            "the published mode's profile objective is not finite",
+        ));
     }
-
-    let screened_winner = screened_results[selected_candidate]
-        .take()
-        .expect("ranked candidate retains its screened result");
-    let screened_objective = screened_winner.objective;
-    let selected_inner = screened_winner.inner;
-    let (eval_options, _) =
-        derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
-    let mut derivative_eval = evaluate_custom_family_hyper_internal_shared(
-        family,
-        specs,
-        &eval_options,
-        &penalty_counts,
-        rho_current,
-        Arc::clone(&hyper_layout),
-        None,
-        gam_problem::RhoPrior::Flat,
-        eval_mode,
-        Some(selected_inner),
-    )
-    .map_err(|error| CustomFamilyError::UnsupportedConfiguration {
-        reason: format!(
-            "best coefficient-mode candidate {selected_candidate} failed requested derivative assembly: {error}"
-        ),
-    })?;
-    let derivative_objective = derivative_eval.objective;
-    derivative_eval.objective = canonicalize_screened_objective(
-        screened_objective,
-        derivative_objective,
-        selected_candidate,
-    )?;
-    derivative_eval.criterion_components[0] += derivative_eval.objective - derivative_objective;
-    validate_requested_best_mode_derivatives(
-        &derivative_eval,
-        eval_mode,
-        rho_current.len() + hyper_layout.len(),
-        selected_candidate,
-    )?;
-    let owned = outer_eval_result_into_joint_hyper_owned_result(derivative_eval);
+    let owned = outer_eval_result_into_joint_hyper_owned_result(evaluation);
     Ok(CustomFamilyJointHyperModeSelection {
         result: owned.result,
         selected_candidate,
-        screened_objectives,
         rejected_candidates,
         mode: owned.mode,
     })
@@ -4737,7 +4651,6 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
     let CustomFamilyJointHyperModeSelection {
         result: screened_result,
         selected_candidate,
-        screened_objectives,
         rejected_candidates,
         mode,
     } = selection;
@@ -4815,7 +4728,6 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
     Ok(CustomFamilyJointHyperModeSelection {
         result: owned.result,
         selected_candidate,
-        screened_objectives,
         rejected_candidates,
         mode: owned.mode,
     })
@@ -5616,7 +5528,7 @@ mod mode_profile_exhausted_verdict_tests {
             Some("evaluator error: inner solve refused this trial point: h' <= 0".to_string()),
             Some("inner coefficient solve did not converge".to_string()),
         ];
-        let error = mode_profile_exhausted_error(&rejected, &[true, true]);
+        let error = mode_profile_exhausted_error(&rejected, true);
         assert!(
             error.is_trial_point_infeasible(),
             "a profile whose candidates all refused THIS theta must let the outer \
@@ -5639,7 +5551,7 @@ mod mode_profile_exhausted_verdict_tests {
             Some("evaluator error: inner solve refused this trial point: h' <= 0".to_string()),
             Some("evaluator error: block layout is over-parameterized".to_string()),
         ];
-        let error = mode_profile_exhausted_error(&rejected, &[true, false]);
+        let error = mode_profile_exhausted_error(&rejected, false);
         assert!(
             !error.is_trial_point_infeasible(),
             "a structural rejection must not be graded rho-local: {error}"
@@ -5658,7 +5570,7 @@ mod mode_profile_exhausted_verdict_tests {
     /// identical failures.
     #[test]
     fn a_reasonless_rejection_defaults_to_the_trial_point_verdict_979() {
-        let error = mode_profile_exhausted_error(&[None], &[true]);
+        let error = mode_profile_exhausted_error(&[None], true);
         assert!(error.is_trial_point_infeasible(), "{error}");
         assert!(error.to_string().contains("no finite converged result"));
     }

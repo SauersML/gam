@@ -4687,11 +4687,7 @@ fn owned_mode_from_selection(
     selection: CustomFamilyJointHyperModeSelection,
 ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
     let CustomFamilyJointHyperModeSelection {
-        result,
-        selected_candidate,
-        screened_objectives,
-        mode,
-        ..
+        result, mode, ..
     } = selection;
     if !result.inner_converged || !mode.inner.converged {
         return Err(CustomFamilyError::Optimization {
@@ -4699,20 +4695,11 @@ fn owned_mode_from_selection(
             reason: "the selected coefficient branch was not converged".to_string(),
         });
     }
-    let screened_objective = screened_objectives
-        .get(selected_candidate)
-        .and_then(|objective| *objective)
-        .ok_or_else(|| CustomFamilyError::Optimization {
-            context: "owned coefficient-mode selection objective identity",
-            reason: "the selected candidate has no finite screened profile objective".to_string(),
-        })?;
-    if screened_objective.to_bits() != result.objective.to_bits()
-        || result.objective.to_bits() != mode.objective.to_bits()
-    {
+    if result.objective.to_bits() != mode.objective.to_bits() {
         return Err(CustomFamilyError::Optimization {
             context: "owned coefficient-mode selection objective identity",
             reason: format!(
-                "selected profile objective changed across screening/result/mode ownership: screened={screened_objective:.17e}, result={:.17e}, mode={:.17e}",
+                "selected profile objective changed between the result and its mode: result={:.17e}, mode={:.17e}",
                 result.objective, mode.objective,
             ),
         });

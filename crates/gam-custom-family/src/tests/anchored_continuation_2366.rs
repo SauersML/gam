@@ -2109,7 +2109,7 @@ fn an_exact_joint_evaluation_completes_its_starts_with_the_fits_fixed_start_3173
     )
     .expect("an evaluation at rho=0.5 certifies a mode");
     assert_eq!(
-        completed.screened_objectives.len(),
+        completed.rejected_candidates.len(),
         2,
         "the driver's one start is completed with the fit's fixed start"
     );
@@ -2135,7 +2135,7 @@ fn an_exact_joint_evaluation_completes_its_starts_with_the_fits_fixed_start_3173
     )
     .expect("a family that certifies one mode still certifies the start it was handed");
     assert_eq!(
-        one_start.screened_objectives.len(),
+        one_start.rejected_candidates.len(),
         1,
         "a family whose inner objective has one mode is solved from one start"
     );
@@ -2165,7 +2165,7 @@ fn an_exact_joint_evaluation_completes_its_starts_with_the_fits_fixed_start_3173
     )
     .expect("an evaluation that already carries the fixed start certifies a mode");
     assert_eq!(
-        already_carried.screened_objectives.len(),
+        already_carried.rejected_candidates.len(),
         2,
         "the fit's fixed start is taken once"
     );
@@ -2218,7 +2218,7 @@ fn the_start_past_the_saddle_is_spent_from_the_published_mode_3173() {
     )
     .expect("an evaluation at rho=0.5 certifies a mode");
     assert_eq!(
-        selection.screened_objectives.len(),
+        selection.rejected_candidates.len(),
         3,
         "the two starts, and the probe past the published shallow mode's saddle"
     );
