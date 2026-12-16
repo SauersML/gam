@@ -3353,11 +3353,6 @@ fn refuse_a_lower_state(
                 "[CERTIFICATE] {context}: {evaluations} values further along the smoothing \
                  parameters, none lower; infinite in effect: {at_infinity:?}"
             );
-            // The scan left the objective elsewhere, and a certificate is measured from the
-            // terminal state's own baseline.
-            if terminal_state_is_reset(obj, config) {
-                obj.reset();
-            }
             own_certified_point_again(obj, config, context, result)?;
             certificate.lambdas_at_infinity = at_infinity;
             result.criterion_certificate = Some(certificate.clone());
@@ -3386,14 +3381,19 @@ fn refuse_a_lower_state(
 /// and fit assembly compares it with the certified point bit by bit (#2155).
 ///
 /// The certificate was judged on the first evaluation, so it stands only when this one gives
-/// the same value to rounding. Anything else means that the criterion depends on what was
-/// evaluated before.
+/// the same value to rounding. Where the terminal state is a reset one, both start from that
+/// baseline: an inner solve that started from the last probe's coefficients would end
+/// elsewhere within its tolerance. Any other change means that the criterion depends on what
+/// was evaluated before.
 fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<(), EstimationError> {
+    if terminal_state_is_reset(obj, config) {
+        obj.reset();
+    }
     let restored = obj
         .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
         .map_err(|err| {
@@ -3404,6 +3404,10 @@ fn own_certified_point_again(
         })?;
     let bound = outer_value_agreement_bound(result.final_value, restored.cost);
     let change = (restored.cost - result.final_value).abs();
+    log::debug!(
+        "[CERTIFICATE] {context}: evaluated the certified point again, value changed by \
+         {change:.3e} (bound {bound:.3e})"
+    );
     if change.is_nan() || change > bound {
         let reason = format!(
             "the certified point does not reproduce its value after probing elsewhere: \

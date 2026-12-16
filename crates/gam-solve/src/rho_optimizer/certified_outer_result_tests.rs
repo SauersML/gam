@@ -55,3 +55,45 @@ fn a_certified_point_that_changes_its_value_is_refused() {
         assert_eq!(outcome.is_ok(), stands, "certified at {certified}: {outcome:?}");
     }
 }
+
+/// An inner solve that starts from the last point's coefficients ends elsewhere within its
+/// tolerance. An objective whose terminal state is a reset one is reset before the certified
+/// point is evaluated again, so probes elsewhere do not cost it the certificate.
+#[test]
+fn a_certified_point_is_evaluated_again_from_its_own_baseline() {
+    let warm_started = |last: &mut Option<f64>, rho: &Array1<f64>| {
+        let distance = last.replace(rho[0]).map_or(0.0, |last| (last - rho[0]).abs());
+        1.0 + 1.0e-6 * distance
+    };
+    let problem = OuterProblem::new(1).with_gradient(Derivative::Analytic);
+    for (resettable, stands) in [(true, true), (false, false)] {
+        let mut obj = problem.build_objective(
+            None::<f64>,
+            move |last: &mut Option<f64>, rho: &Array1<f64>| Ok(warm_started(last, rho)),
+            move |last: &mut Option<f64>, rho: &Array1<f64>| {
+                Ok(OuterEval {
+                    cost: warm_started(last, rho),
+                    gradient: Array1::zeros(1),
+                    hessian: HessianValue::Unavailable,
+                    inner_beta_hint: None,
+                })
+            },
+            Some(|last: &mut Option<f64>| *last = None),
+            None::<fn(&mut Option<f64>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        );
+        if resettable {
+            obj = obj.with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
+        }
+        let certified = Array1::zeros(1);
+        let value = obj.eval_cost(&certified).expect("the certified value");
+        obj.eval_cost(&Array1::from_elem(1, 8.0)).expect("a probe");
+        let plan = OuterPlan {
+            solver: Solver::Arc,
+            hessian_source: HessianSource::Analytic,
+        };
+        let mut result = OuterResult::new(certified, value, 3, true, plan);
+        let outcome =
+            own_certified_point_again(&mut obj, &problem.config(), "a probed point", &mut result);
+        assert_eq!(outcome.is_ok(), stands, "resettable {resettable}: {outcome:?}");
+    }
+}
