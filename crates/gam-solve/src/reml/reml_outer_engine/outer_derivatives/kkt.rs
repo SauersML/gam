@@ -20,10 +20,11 @@ pub(crate) struct KktThetaCorrections {
 /// the same object, on the inner stationarity system's own operator (#2695).
 ///
 /// At fixed β̂ each coordinate `i` contributes a score derivative `r_i = ∂_θᵢ r`
-/// and a frozen Hessian drift `A_i = ∂_θᵢ H|_β̂`:
-///   * ρ coordinates: `r_i = a_i = λ_i S_i β̂`, `A_i[v] = λ_i S_i v`;
-///   * ψ/ext coordinates: `r_i = coord.g` (= score_ψ + S_ψ β̂),
-///     `A_i[v] = B_i v` (the FROZEN ψ Hessian drift, no IFT correction).
+/// and a Hessian drift `A_i = ∂_θᵢ H|_β̂ − D_βH[K r_i]`:
+///   * ρ coordinates: `r_i = a_i = λ_i S_i β̂`, `∂_θᵢ H|_β̂ = λ_i S_i`;
+///   * ψ/ext coordinates: `r_i = coord.g` (= score_ψ + S_ψ β̂), `∂_θᵢ H|_β̂ = B_i`.
+/// The family term is what the curvature of `F` along `q` adds at second order: the exact mode is
+/// `β̂ − q − ½K F‴[q, q]`, and `−½r_iᵀK F‴[q, q] = −½qᵀD_βH[K r_i]q`.
 /// Both are supplied uniformly by the caller through `score_derivs` and the
 /// `drift_apply(i, v) = A_i v` closure, so the SAME algebra produces every
 /// block — there is no separate ρ-only and ψ-only code path to drift apart.

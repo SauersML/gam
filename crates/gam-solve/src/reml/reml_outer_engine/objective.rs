@@ -1433,12 +1433,7 @@ pub(crate) fn reml_laml_evaluate(
     // generalized `compute_kkt_residual_theta_corrections` emits all blocks from
     // ONE factorization with one algebra: ρ coordinates feed `r_i = λ_iS_iβ̂`,
     // `A_i[v] = λ_iS_i v`; ψ/ext coordinates feed `r_i = coord.g`, `A_i[v] =
-    // B_i v` (the frozen ψ Hessian drift). It vanishes identically at exact KKT.
-    let ext_frozen_drifts: Vec<DriftDerivResult> = (0..ext_dim)
-        .map(|ext_idx| {
-            hyper_coord_total_drift_result(&solution.ext_coords[ext_idx].drift, None, hop.dim())
-        })
-        .collect();
+    // B_i v`, each with its family term. It vanishes identically at exact KKT.
     let kkt_theta_corrections = if let Some(r) = kkt_residual_vec
         .as_ref()
         .filter(|_| kkt_residual_correction_active && (k + ext_dim) > 0)
@@ -1467,18 +1462,25 @@ pub(crate) fn reml_laml_evaluate(
                 )
             })
             .collect();
+        let ext_total_drifts: Vec<DriftDerivResult> = solution
+            .ext_coords
+            .iter()
+            .zip(ext_corrections)
+            .map(|(coord, correction)| {
+                hyper_coord_total_drift_result(&coord.drift, correction.as_ref(), hop.dim())
+            })
+            .collect();
         let drift_apply = |idx: usize, v: &Array1<f64>| -> Array1<f64> {
             if idx < k {
                 rho_total_drifts[idx].apply(v)
             } else {
-                ext_frozen_drifts[idx - k].apply(v)
+                ext_total_drifts[idx - k].apply(v)
             }
         };
         // The KKT-correction self-derivative term `δ_ij·C_i` is non-zero only
         // for coordinates whose r_i and A_i scale multiplicatively with their
         // own coordinate. ρ coordinates do (`λ_i = exp(ρ_i)` ⇒ `∂_ρᵢrᵢ = rᵢ`,
-        // `∂_ρᵢAᵢ = Aᵢ`); ψ/ext coordinates feed a FROZEN drift (`∂A = 0`) and
-        // an affine score, so their second self-derivative is zero here.
+        // `∂_ρᵢAᵢ = Aᵢ`); a ψ/ext coordinate has no such self-derivative here.
         let mut exponential_self_coupling = vec![true; k];
         exponential_self_coupling.extend(std::iter::repeat_n(false, ext_dim));
         Some(compute_kkt_residual_theta_corrections(
