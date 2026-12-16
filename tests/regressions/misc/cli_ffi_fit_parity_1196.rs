@@ -7,8 +7,8 @@
 //! `StandardFitRequest` and then call the shared `fit_model`. Because the two
 //! request builders were independent, they could (and did) resolve a *different*
 //! outer-REML optimization policy for the same model — the CLI hand-built
-//! `FitOptions { tol: 1e-6, skip_rho_posterior_inference: false, .. }` while the
-//! formula/FFI path used `1e-10` / `true`, so the same shape-constrained smooth
+//! `FitOptions { tol: 1e-6, .. }` while the
+//! formula/FFI path used `1e-10`, so the same shape-constrained smooth
 //! that the CLI fit cleanly NaN-aborted under `gamfit.fit`.
 //!
 //! The structural fix routes BOTH request builders through one policy source,
@@ -20,7 +20,7 @@
 //!      `StandardFitRequest` is EXACTLY `canonical_standard_fit_options(config,
 //!      ..)` — i.e. the shared policy source is actually what flows into the fit,
 //!      not a parallel-but-equal hand-built block. This is the field that #1191
-//!      diverged on (`tol` / `skip_rho_posterior_inference`).
+//!      diverged on (`tol`).
 //!
 //!   2. The FFI's standard entry `fit_formula_to_payload` and the CLI's
 //!      `fit_from_formula` yield bit-comparable β̂. Both run the
@@ -131,10 +131,6 @@ fn assert_parity_for(formula: &str, ds: &gam::inference::data::EncodedDataset, c
     assert_eq!(
         got.tol, canonical.tol,
         "materialized FitOptions.tol must equal the shared canonical policy (#1191 divergence field)"
-    );
-    assert_eq!(
-        got.skip_rho_posterior_inference, canonical.skip_rho_posterior_inference,
-        "materialized FitOptions.skip_rho_posterior_inference must equal the shared canonical policy"
     );
     assert_eq!(
         got.max_iter, canonical.max_iter,

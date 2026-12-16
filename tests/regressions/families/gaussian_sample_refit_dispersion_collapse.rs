@@ -100,7 +100,6 @@ fn gaussian_saved_model_subset_sampling_does_not_tighten_posterior() {
     let cfg = NutsConfig {
         n_samples: 256,
         seed: 521,
-        ..NutsConfig::for_dimension(p)
     };
 
     let all_rows = sample_saved_model(

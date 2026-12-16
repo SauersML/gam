@@ -111,6 +111,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // v42 records where the posterior of a curved-link fit is centred
 // (`FitArtifacts::posterior_center`), which a posterior-mean prediction averages around. A v41
 // document does not say, and its fitted coefficients are not that centre.
+// It also drops `rho_posterior` from the fit artifacts: the smoothing-parameter posterior
+// diagnostic it recorded is gone (#938).
 pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.

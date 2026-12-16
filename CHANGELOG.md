@@ -9,6 +9,66 @@
   event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
   stop before their search begins.
 
+- **The smoothing-parameter posterior diagnostic is gone** (#938). It drew smoothing parameters
+  around the fitted ones, graded the plug-in intervals from the weights of those draws, and could go on
+  to quadrature or NUTS over the smoothing parameters. It cost at least 2155 refits, ran only when a Rust
+  caller cleared `skip_rho_posterior_inference`, and no command, summary or Python call showed its
+  result. The uncertainty of the smoothing parameters is still in the smoothing-corrected covariance
+  that `summary()`, `predict()` and `sample()` use. Gone from Rust: `inference::rho_posterior`,
+  `gam_problem::rho_posterior`, the option, the two `FitArtifacts` fields, and
+  `psis::{shape_standard_error, reliable_sample_size}`. `WeightTailShape` lives in `gam_solve::psis`.
+  With it go the `general-mcmc` dependency and 498 of the 931 packages in the lock file. Models saved
+  before this version must be refitted.
+
+- **A debiased functional's standard error is that of the debiased estimate.** `debiased_functional`
+  centred its 95% interval on the penalty-debiased estimate but took its width from the plug-in
+  estimate, which leaves out the noise the correction adds. For a 20-column cubic B-spline fit of a
+  sine at one point (n=150, noise sd 0.5, λ fixed at 1) the reported standard error was 0.109 against
+  a true 0.121, and the interval covered 92.0%. The uncertainty of an estimated λ is still not in it.
+  The low-level `gamfit._rust.debiased_functional` and `gamfit._rust.skovgaard_r_star`, which nothing
+  in the package called, are gone, with the Skovgaard module behind the second.
+
+- **Posterior draws of a survival fit describe the fitted model.** `sample()` on a Royston-Parmar or
+  Weibull fit rebuilt a different likelihood from the one fitted: it dropped the prior weights and
+  the offset column, left the time basis uncentred, added a Weibull fit's saved baseline to the
+  coefficients that already carry it, and let time coefficients go negative, where the cumulative
+  hazard decreases. The draws now come from the fitted posterior inside the fitted cone, by
+  reflective Hamiltonian Monte Carlo (`method == "hmc"`). A survival fit saves its weight column.
+  Competing-risks fits, which `sample()` refused, and marginal-slope fits draw their Laplace
+  posterior.
+
+- **`sample()` draws 1000 per chain unless told otherwise.** The default grew with the number of
+  coefficients, to 10,000 draws per chain from ten coefficients up, on the reasoning that
+  autocorrelation grows with dimension. The draws are nearly independent at any dimension, and `ess`
+  reports what they are worth. `samples=` and `--samples` still set the count.
+
+- **One sampler draws every GLM posterior.** NUTS, the Pólya-Gamma Gibbs samplers and the CUDA
+  Pólya-Gamma path are gone. `sample()` runs Hamiltonian Monte Carlo split around the fit's
+  Laplace approximation and corrected by a Metropolis test. On simulated fits with 500 to 20,000
+  rows it gave 10 to 18 times the effective draws per second of NUTS (Poisson) and 2.5 to 50 times
+  those of Pólya-Gamma Gibbs (logit). Every family and link the solver fits is now sampled exactly:
+  beta regression drew from its Laplace approximation, and Student-t, inverse-Gaussian and the
+  learnable binomial links were refused. `method` is `"hmc"` where it was `"nuts"`, `"polya-gamma"`
+  or `"polya-gamma-jeffreys"`, and draws for a given seed change.
+
+- **The prediction interval of a binomial row hardly slows down with the number of trials.** The
+  band for a new row's observed proportion walked every count from zero to the number of trials, so
+  its cost grew with the trials without limit. Above 2048 trials the tails now come from a short
+  sum, 2.4 to 400 times faster at 65,536 trials. The edges are the same. The Tweedie band sums over
+  the square root of the expected number of jumps where it summed over all of them. A
+  negative-binomial band is right at counts of a million and more, where its distribution function
+  was off by a percent near the median, and at dispersions of 1e14 and more, where rounding cut the
+  band short (68 to 82 for 81 to 120 at a mean of 100 and a dispersion of 1e15).
+
+- **Simultaneous bands keep the spread of a contrast that cancels.** With fewer curve points than
+  coefficients the band was read off `C V C'`. Where the coefficients share a large variance that the
+  contrast removes, rounding made that matrix indefinite and the call failed. It now reads a factor
+  of `V`.
+
+- **`sample()` refuses a direction the fit does not determine.** For a fit that stores no covariance
+  and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
+  that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
