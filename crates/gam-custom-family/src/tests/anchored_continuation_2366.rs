@@ -1383,3 +1383,92 @@ fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
         "a mode published without a selection names no excess"
     );
 }
+
+/// `f(β; ρ) = −Σᵢ aᵢ·exp(−½((β − cᵢ)/w)²) + ½e^ρβ²`: three wells, each deeper than the one to
+/// its right.
+#[derive(Clone)]
+struct ThreeWellFamily;
+
+impl ThreeWellFamily {
+    /// The derivative of `−ℓ` of an order up to three.
+    fn derivative(block_states: &[ParameterBlockState], order: usize) -> f64 {
+        const WIDTH: f64 = 0.7;
+        let beta = block_states[0].beta[0];
+        [(1.0, 2.0), (1.4, 0.0), (4.0, -2.0)]
+            .into_iter()
+            .map(|(depth, center): (f64, f64)| {
+                let u = (beta - center) / WIDTH;
+                let hermite = [1.0, -u, u * u - 1.0, 3.0 * u - u * u * u][order];
+                -depth * (-0.5 * u * u).exp() * hermite / WIDTH.powi(order as i32)
+            })
+            .sum()
+    }
+}
+
+impl CustomFamily for ThreeWellFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        Ok(FamilyEvaluation {
+            log_likelihood: -Self::derivative(block_states, 0),
+            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
+                gradient: array![-Self::derivative(block_states, 1)],
+                hessian: SymmetricMatrix::Dense(array![[Self::derivative(block_states, 2)]]),
+            }],
+        })
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(array![[Self::derivative(block_states, 2)]]))
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(array![[Self::derivative(block_states, 3) * direction[0]]]))
+    }
+}
+
+/// #3173: at `λ = 0.2` the right and the middle well both sit near their folds, with shares of
+/// 10.6 and 2.4, and the left one does not. From the right well one crossing reaches the middle
+/// mode, whose own fold asks for the next. Stopping after the first would publish the middle mode
+/// here and the left one when the search returns to this θ from the middle mode.
+#[test]
+fn crossings_repeat_until_the_published_mode_is_its_own_answer_3173() {
+    let options = double_well_options();
+    let evaluate = |start: f64| {
+        evaluate_custom_family_joint_hyper_best_mode_shared(
+            &ThreeWellFamily,
+            &[double_well_spec(start)],
+            &options,
+            &array![0.2_f64.ln()],
+            Arc::new(test_design_hyper_layout(vec![Vec::new()])),
+            &[],
+            EvalMode::ValueOnly,
+        )
+        .expect("an evaluation certifies a mode")
+    };
+    let mode_of = |selection: &CustomFamilyJointHyperModeSelection| {
+        selection.result.warm_start.block_beta_view(0).expect("one coefficient")[0]
+    };
+    let crossed = evaluate(2.0);
+    assert_eq!(
+        crossed.rejected_candidates.len(),
+        3,
+        "the right well's mode, the middle one past its saddle, and the left one past that"
+    );
+    assert_eq!(crossed.selected_candidate, 2);
+    let published = mode_of(&crossed);
+    assert!((published + 1.93757).abs() < 1e-4, "the left well's mode; got {published}");
+    let again = evaluate(published);
+    assert_eq!(again.selected_candidate, 0, "the published mode is its own answer");
+    assert!((mode_of(&again) - published).abs() < 1e-8);
+    assert!((again.result.objective - crossed.result.objective).abs() < 1e-10);
+}

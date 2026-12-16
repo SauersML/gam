@@ -77,7 +77,7 @@ pub(crate) fn inner_objective_may_have_several_modes<F: CustomFamily + ?Sized>(f
 /// An evaluation at the published mode.
 pub(crate) struct PublishedMode {
     pub(crate) evaluation: OuterObjectiveEvalResult,
-    /// The distinct start the mode came from. The start past the saddle follows the given ones.
+    /// The distinct start the mode came from. The starts past a saddle follow the given ones.
     pub(crate) start: usize,
     /// Why each distinct start certified no mode.
     pub(crate) refusals: Vec<Option<CustomFamilyError>>,
@@ -89,6 +89,10 @@ pub(crate) struct PublishedMode {
 /// rounding keeps the earlier start. `certify` solves and certifies a mode from one start; `price`
 /// evaluates the criterion at a mode. A published mode that cannot be priced refuses the
 /// evaluation, since a higher mode in its place would change the criterion.
+///
+/// The crossing repeats until the start past the published mode's saddle leads nowhere lower. An
+/// evaluation that begins at the published mode therefore publishes it again, and the criterion
+/// does not change when a search returns to a θ it has seen.
 pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
     family: &F,
     rho: &Array1<f64>,
@@ -128,23 +132,25 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
         return Err(no_certified_mode(refusals));
     };
     let mut evaluation = price(inner)?;
-    if inner_objective_may_have_several_modes(family)
+    while inner_objective_may_have_several_modes(family)
         && let Some(seed) = fold_crossing_seed(rho, &evaluation)
     {
-        match certify(Some(&seed)) {
-            Ok(inner) => {
-                let objective = inner.objective;
-                if objective.resolvably_below(&evaluation.inner.objective) {
-                    start = objectives.len();
-                    evaluation = price(inner)?;
-                }
-                objectives.push(Some(objective));
-                refusals.push(None);
-            }
+        let inner = match certify(Some(&seed)) {
+            Ok(inner) => inner,
             Err(refusal) => {
-                log::debug!("[mode selection] no mode past the saddle at rho={rho:.6e}: {refusal}")
+                log::debug!("[mode selection] no mode past the saddle at rho={rho:.6e}: {refusal}");
+                break;
             }
+        };
+        let objective = inner.objective;
+        let lower = objective.resolvably_below(&evaluation.inner.objective);
+        objectives.push(Some(objective));
+        refusals.push(None);
+        if !lower {
+            break;
         }
+        start = objectives.len() - 1;
+        evaluation = price(inner)?;
     }
     let published = evaluation.inner.objective;
     evaluation.incumbent_mode_excess = objectives[0]
@@ -196,8 +202,7 @@ fn no_certified_mode(refusals: Vec<Option<CustomFamilyError>>) -> CustomFamilyEr
 /// at `s* = −2σ/t₃`. This is `β̂ + 2s*·v`: past it, so an inner solve started there descends into
 /// the neighbouring basin where one exists and returns to `β̂` where it does not. At a saddle-node
 /// fold the vanishing minimum and the saddle coincide, and the mountain-pass inequality then puts
-/// the rival basin strictly below — which is why the probe is worth exactly one solve there and
-/// none anywhere else.
+/// the rival basin strictly below, which is why a probe is worth a solve there and nowhere else.
 ///
 /// The displacement is in the stacked coefficient frame the mode-response operator acts on, so it
 /// is split across the blocks by their own widths, and a displacement of any other length names no

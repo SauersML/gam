@@ -466,8 +466,8 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
 pub struct CustomFamilyJointHyperModeSelection {
     pub result: CustomFamilyJointHyperResult,
     pub selected_candidate: usize,
-    /// Per start, in order, why it certified no mode; the start past the saddle,
-    /// where one certified a mode, is the last entry.
+    /// Per start, in order, why it certified no mode. The starts past a saddle that
+    /// certified one follow the given starts.
     pub rejected_candidates: Vec<Option<String>>,
     /// Exact owned coefficient mode that produced `result`.
     ///
