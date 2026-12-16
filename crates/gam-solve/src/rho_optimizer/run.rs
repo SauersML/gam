@@ -2218,6 +2218,8 @@ pub(crate) fn certificate_meets_curvature_requirement(
         // criterion cannot resolve at any allowed step (#3036) supports the
         // same statement: no descent along it is representable.
         || certificate.curvature.withdrawn_by_criterion()
+        // No solver can supply the terms a model does not publish.
+        || matches!(certificate.curvature, CurvatureEvidence::Incomplete { .. })
 }
 
 pub(crate) fn certificate_hessian_is_psd_off_railed_above_gradient_floor(
@@ -4487,10 +4489,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             )
         }),
         // #3331: the Newton decrement bounds the decrease left to the minimum;
-        // no other rung bounds the criterion value, so only it records one.
+        // no other rung bounds the criterion value, so only it records one. A Hessian that
+        // lacks terms bounds nothing.
         criterion_error: decrement_decided
             .as_ref()
-            .filter(|_| !flatness_moved_face)
+            .filter(|_| {
+                !flatness_moved_face && terminal_evidence.missing_curvature.get().is_none()
+            })
             .and_then(|(decision, _)| match &decision.verdict {
                 opt::DecrementVerdict::Certified(evidence) => Some(CriterionErrorBound {
                     decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
@@ -4562,6 +4567,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         clearance.cleared && clearance.interior_min_eigenvalue < -clearance.decided_at_resolution
     });
     result.saddle_escape_reseed = None;
+    let mut criterion_descends = false;
     if certificate.is_stationary()
         && (!certificate.curvature_not_refused()
             || strict_curvature_refused
@@ -4592,6 +4598,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             context,
         ) {
             SaddleAdjudication::Descended(point) => {
+                criterion_descends = true;
                 // A descent the criterion resolves falsifies the floor's premise
                 // that this direction is indistinguishable from zero, so the
                 // floor is withdrawn and the measured negative curvature refuses.
@@ -4701,6 +4708,24 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 log::debug!("[CERTIFICATE] {context}: saddle escape declined -- {reason}");
             }
         }
+    }
+    // A Hessian that lacks terms settles nothing by itself: a positive one shows no minimum and a
+    // negative one refuses no point. A descent the criterion itself resolved still refuses.
+    if let Some(&missing) = terminal_evidence.missing_curvature.get()
+        && !criterion_descends
+    {
+        log::warn!(
+            "{context}: the curvature at the optimum was not checked, because the model does not \
+             publish {missing}"
+        );
+        certificate.curvature = CurvatureEvidence::Incomplete { missing };
+        certificate.curvature_floor = None;
+        result.criterion_certificate = Some(certificate.clone());
+        curvature_requirement_met = certificate_meets_curvature_requirement(
+            &certificate,
+            config.require_measured_psd,
+            fidelity,
+        );
     }
     if !certificate.certifies() || !curvature_requirement_met {
         // Mint the #2392 reseeds fresh for THIS refused point: clear any value a

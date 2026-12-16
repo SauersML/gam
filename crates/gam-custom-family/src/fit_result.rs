@@ -116,8 +116,16 @@ fn certified_smoothing_correction(
             gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared { reason },
         ));
     };
-    // A coordinate on a rail has no finite variance (#2337).
     let certificate = result.criterion_certificate();
+    if let gam_solve::model_types::CurvatureEvidence::Incomplete { missing } = certificate.curvature
+    {
+        return Ok(Err(
+            gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
+                refusal: format!("the outer Hessian lacks {missing}"),
+            },
+        ));
+    }
+    // A coordinate on a rail has no finite variance (#2337).
     let mut excluded = certificate.lambdas_railed.clone();
     excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
     let no_gradient = Array1::<f64>::zeros(0);

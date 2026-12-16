@@ -37,6 +37,19 @@ pub struct PsiCalculus<F> {
     jeffreys: Option<Arc<JeffreysCalculus<F>>>,
     /// Whether the criterion's curvature carries the Jeffreys completion.
     completion_priced: bool,
+    /// Where the certificate reads which second-order terms the family does not publish.
+    missing: Arc<std::sync::OnceLock<&'static str>>,
+}
+
+/// Whether the axis moves its block's design. The likelihood does not depend on a design axis
+/// that moves only the penalty.
+fn moves_design(layout: &CustomFamilyHyperLayout, psi: usize) -> bool {
+    layout.design_derivative(psi).is_some_and(|(_, _, derivative)| {
+        derivative.implicit_operator.is_some()
+            || std::iter::once(&derivative.x_psi)
+                .chain(derivative.x_psi_psi.iter().flatten())
+                .any(|matrix| matrix.iter().any(|&value| value != 0.0))
+    })
 }
 
 /// A likelihood ψ curvature as one matrix.
@@ -58,7 +71,8 @@ pub(crate) fn dense_drift(drift: &DriftDerivResult) -> Array2<f64> {
 }
 
 /// Every axis's exact first-order likelihood terms: from the workspace, and from the family's
-/// hook for an axis no workspace serves. A design axis neither serves moves the penalty alone.
+/// hook for an axis no workspace serves. Only an axis that moves the penalty alone may go
+/// unserved.
 pub(crate) fn first_order_terms<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
@@ -91,6 +105,14 @@ pub(crate) fn first_order_terms<F: CustomFamily + ?Sized>(
             };
             match (terms, layout.family_axis(psi)) {
                 (Some(terms), _) => Ok(terms),
+                (None, None) if moves_design(layout, psi) => {
+                    Err(CustomFamilyError::UnsupportedConfiguration {
+                        reason: format!(
+                            "hyper axis {psi} moves a design and the family publishes no \
+                             first-order likelihood terms for it"
+                        ),
+                    })
+                }
                 (None, None) => Ok(ExactNewtonJointPsiTerms::zeros(total)),
                 (None, Some(axis)) => Err(CustomFamilyError::trial_point(format!(
                     "family-owned hyper axis {axis} has no exact first-order V_i/g_i/H_i terms"
@@ -100,9 +122,8 @@ pub(crate) fn first_order_terms<F: CustomFamily + ?Sized>(
         .collect()
 }
 
-/// A pair's exact second-order likelihood terms. `None` for two design axes whose pair moves the
-/// penalty alone; a pair that touches a family-owned axis moves the likelihood, so its absence is
-/// an error and not a zero.
+/// A pair's exact second-order likelihood terms. A pair that touches a family-owned axis moves
+/// the likelihood, so its absence is an error.
 pub(crate) fn second_order_terms<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
@@ -213,6 +234,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             jeffreys_rows,
             jeffreys: jeffreys.cloned(),
             completion_priced,
+            missing: gam_solve::estimate::outer_eval_capture::missing_curvature_record(),
         };
         let coords = calculus.first_order(second_order)?;
         if !second_order {
@@ -449,11 +471,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             i,
             j,
         )?
-        .unwrap_or_else(|| ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi: 0.0,
-            score_psi_psi: Array1::zeros(total),
-            hessian_psi_psi: Array2::zeros((total, total)),
-            hessian_psi_psi_operator: None,
+        .unwrap_or_else(|| {
+            if moves_design(&self.layout, i) && moves_design(&self.layout, j) {
+                self.missing.get_or_init(|| {
+                    "the likelihood's second derivatives along two moving design axes"
+                });
+            }
+            ExactNewtonJointPsiSecondOrderTerms {
+                objective_psi_psi: 0.0,
+                score_psi_psi: Array1::zeros(total),
+                hessian_psi_psi: Array2::zeros((total, total)),
+                hessian_psi_psi_operator: None,
+            }
         });
         let hessian = match terms.hessian_psi_psi_operator {
             Some(operator) => DriftDerivResult::Operator(operator),
@@ -698,11 +727,19 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                 )?
                 .map(DriftDerivResult::Dense),
         };
-        if likelihood.is_none() && self.layout.family_axis(psi).is_some() {
-            return Err(CustomFamilyError::trial_point(format!(
-                "family-owned hyper axis {psi} has no exact D_beta H_i[u] term for the requested \
-                 direction"
-            )));
+        if likelihood.is_none() {
+            if self.layout.family_axis(psi).is_some() {
+                return Err(CustomFamilyError::trial_point(format!(
+                    "family-owned hyper axis {psi} has no exact D_beta H_i[u] term for the \
+                     requested direction"
+                )));
+            }
+            if moves_design(&self.layout, psi) {
+                self.missing.get_or_init(|| {
+                    "the likelihood curvature's mixed derivative in a design axis and the \
+                     coefficients"
+                });
+            }
         }
         let Some(jeffreys) = self.jeffreys.as_ref() else {
             return Ok(likelihood);

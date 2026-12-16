@@ -22,6 +22,7 @@ use crate::estimate::EstimationError;
 use crate::model_types::ProjectedKktResidual;
 use ndarray::{Array1, Array2};
 use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 /// Which derivative order one probe evaluation returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,6 +628,9 @@ pub struct CertificateEvidence {
     /// correction spliced into it. `None` when no correction is spliced, which
     /// is an exact zero and not a missing term (#3004).
     pub quadrature: Option<QuadratureCharge>,
+    /// The terms the outer Hessian lacks because the model does not publish them. The evaluation's
+    /// pair callbacks fill it, on any thread and as late as the Hessian's materialization.
+    pub missing_curvature: Arc<OnceLock<&'static str>>,
 }
 
 /// The #784 block-local quadrature's error in an evaluation's value (#3004).
@@ -717,6 +721,14 @@ pub(crate) fn republish_certificate_evidence(evidence: &CertificateEvidence) {
             *state = evidence.clone();
         }
     });
+}
+
+/// The record an evaluation names its outer Hessian's missing terms in: the armed capture's,
+/// or one nobody reads.
+pub fn missing_curvature_record() -> Arc<OnceLock<&'static str>> {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        slot.borrow().as_ref().map_or_else(Arc::default, |state| Arc::clone(&state.missing_curvature))
+    })
 }
 
 /// Whether an outer certificate is listening for the next evaluation's evidence (#2954).
