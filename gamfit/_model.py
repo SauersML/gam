@@ -31,10 +31,8 @@ from ._survival import (
     competing_risks_cif,
 )
 from ._tables import (
-    detect_table_kind,
     identifiers,
     normalize_table,
-    numpy_table_width,
     restore_output_table,
 )
 
@@ -83,10 +81,10 @@ class Model:
     """Fitted scalar GAM/GLM model shell.
 
     :func:`gamfit.fit` and :func:`gamfit.loads` return it for a scalar response.
-    A method that takes rows takes any table that :func:`gamfit.fit` takes. A 2-D
-    NumPy array has no column names: a model fitted from an array reads its columns
-    as ``x0, x1, ...``, and a model fitted from a named table takes them as its
-    predictor columns in the order of the training table, exactly that many.
+    A method that takes rows takes any table that :func:`gamfit.fit` takes. An
+    array or a list of rows has no column names: a model fitted from one reads its
+    columns as ``x0, x1, ...``, and a model fitted from a named table takes them as
+    its predictor columns in the order of the training table, exactly that many.
 
     :meth:`save` and :meth:`dumps` keep a model; ``pickle``, ``copy`` and ``joblib``
     go through the same bytes.
@@ -105,15 +103,10 @@ class Model:
     def _table(self, data: Any) -> tuple[Any, str]:
         """``data`` with only the columns of the table the model was fitted from."""
         fitted = self._prediction_model.training_headers
-        positional_headers = None
-        if detect_table_kind(data) == "numpy":
-            positional_headers = rust_module().positional_prediction_headers(
-                self._prediction_model, numpy_table_width(data)
-            )
         return normalize_table(
             data,
             columns=None if fitted is None else set(fitted),
-            positional_headers=positional_headers,
+            positional_headers=self._prediction_model.positional_headers,
         )
 
     def predict(
@@ -794,6 +787,8 @@ class Model:
             ``ci_lower`` / ``ci_upper`` (normal approximation, at ``ci_level``).
         """
         rows, _ = self._table(data)
+        if x0 is None and x1 is not None:
+            raise FormulaError("x1 is the second row of a contrast, and x0 is missing")
         queries = [row for row in (x0, x1) if row is not None]
         query_rows = None
         if queries:

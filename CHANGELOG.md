@@ -39,6 +39,14 @@
   - **Diagnostics.** `diagnose` and `plot` take no `y=`: they read the response of the model. For a
     binomial model of proportions `diagnose` reported classification scores, with every response
     above one half as a positive case; it reports the regression scores now.
+  - **Tables without names.** Every model reads an array or a list of rows by what it was fitted
+    from: such a table gives `x0`, `x1`, …, and a named one gives its predictors in their order.
+    The names `x0`, `x1`, … won before whenever a named table had columns called so, and columns
+    were swapped without a word.
+  - **Refused now.** `debiased_functional("point", x1=row)` was evaluated at `x1`; `labels` of a
+    `SharedPrecisionGroup` for a model that is not there were ignored; a latent could have the name
+    of a column, and the fit read one here and the other there; `term_blocks` gave a
+    transformation-normal model the ranges of a model with one coefficient per basis function.
   - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
     `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
     held in memory, and are gone. `concordance(horizon=)` and `risk_score_at` are gone too:

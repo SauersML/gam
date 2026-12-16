@@ -421,16 +421,6 @@ fn fit_table_columns(
         .map_err(workflow_error_to_pyerr)
 }
 
-/// See [`gam_predict::model_frame::positional_headers`].
-#[pyfunction]
-fn positional_prediction_headers(
-    model: PyRef<'_, PyFittedModel>,
-    width: usize,
-) -> PyResult<Vec<String>> {
-    gam_predict::model_frame::positional_headers(&model.model, width)
-        .map_err(frame_error_to_pyerr)
-}
-
 /// Evaluate the labelled-data CTM score `Phi^-1(F_hat(y_i | x_i))`.
 /// Ordinary `predict_table` remains response-scale `E[Y|x]`; keeping these as
 /// distinct typed entries prevents a conditional mean from being consumed as
@@ -526,7 +516,10 @@ fn predict_table_conformal(
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let calibration = calibration_rows.training_rows(py, &model)?;
+    let source = &calibration_rows.dataset;
+    let calibration = py
+        .detach_on_pool(|| gam_predict::model_frame::project_labelled_to_model_schema(&model, source))
+        .map_err(frame_error_to_pyerr)?;
     let payload = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
             &model,

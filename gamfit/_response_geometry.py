@@ -43,7 +43,9 @@ class ResponseGeometryModel:
 
     def predict(self, data: Any, *, return_type: str | None = None) -> Any:
         """The predicted response at the rows of ``data``, one column per response column."""
-        rows, input_kind = normalize_table(data)
+        rows, input_kind = normalize_table(
+            data, positional_headers=self._native.positional_headers
+        )
         response = self._native.predict(rows)
         return restore_output_table(
             dict(zip(self.response_columns, response.T.tolist())),

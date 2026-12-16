@@ -62,6 +62,16 @@ def test_the_automatic_term_is_written_out() -> None:
     assert "." not in found.formula
 
 
+def test_a_column_that_varies_only_in_rows_of_weight_zero_is_left_out() -> None:
+    data = {name: values for name, values in _data().items() if name in {"x", "label", "w"}}
+    data["w"][:15] = 0.0
+    data["idle"] = np.r_[np.arange(15.0), np.zeros(105)]
+    options = {"weights": "w", "family": "multinomial"}
+    found = gamfit.validate_formula(data, "label ~ .", **options)
+    assert found.formula == gamfit.fit(data, "label ~ .", **options).formula
+    assert "idle" not in found.formula
+
+
 def test_a_response_with_classes_is_checked_too() -> None:
     found = gamfit.validate_formula(_data(), "label ~ s(x)", family="multinomial")
     assert (found.family_name, found.model_class) == ("multinomial", "multinomial")

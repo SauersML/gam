@@ -38,7 +38,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(latent_conditional_residual_table, module)?)?;
     module.add_function(wrap_pyfunction!(residuals_table, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table_columns, module)?)?;
-    module.add_function(wrap_pyfunction!(positional_prediction_headers, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table_conformal, module)?)?;
     // #1098: exact Gaussian full-conformal prediction set (no calibration fold).
     module.add_function(wrap_pyfunction!(predict_table_full_conformal, module)?)?;

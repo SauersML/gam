@@ -274,6 +274,11 @@ pub(super) fn summary_predictor_blocks<'a>(
 ) -> Result<Vec<SummaryPredictorBlock<'a>>, String> {
     use gam_solve::estimate::{BlockRole, SummaryBlockOffset};
     let payload = model.payload();
+    if matches!(payload.family_state, FittedFamily::TransformationNormal { .. }) {
+        return Err("a term of a transformation-normal model has coefficients for every basis \
+                    function of the response, so it has no table of its own"
+            .to_string());
+    }
     let frozen = |spec: Option<&'a TermCollectionSpec>, field: &'static str| {
         let spec = spec.ok_or_else(|| {
             format!("model was saved without `{field}`; refit to recover the per-smooth table")
@@ -1182,8 +1187,17 @@ fn serialize_rows<S: serde::Serializer>(
 /// own reason it has no corrected AIC to rank on.
 fn comparison_candidate(
     name: String,
-    summary: SummaryPayload,
+    model: &FittedModel,
 ) -> Result<gam_solve::evidence::ComparisonCandidate, String> {
+    let summary = saved_model_summary(model).map_err(|error| error.to_string())?;
+    // A survival model goes by its baseline or its predictors, and these are what two models of
+    // one likelihood may differ in.
+    let family = match &model.payload().family_state {
+        FittedFamily::Survival { .. } | FittedFamily::LatentSurvival { .. } => {
+            model.likelihood().pretty_name().to_string()
+        }
+        _ => summary.family_name,
+    };
     let criteria = summary.information_criteria;
     let (Some(aic_corrected), Some(edf_corrected), Some(aic_conditional)) = (
         criteria.aic_corrected,
@@ -1202,7 +1216,7 @@ fn comparison_candidate(
         .ok_or_else(|| format!("compare_models: model '{name}' publishes no edf_total"))?;
     Ok(gam_solve::evidence::ComparisonCandidate {
         name,
-        family: summary.family_name,
+        family,
         n_obs: summary.n_obs,
         response_fingerprint: summary.response_fingerprint,
         null_deviance: summary.null_deviance,
@@ -1221,10 +1235,7 @@ pub fn compare_saved_models(
 ) -> Result<gam_solve::evidence::ModelComparison, String> {
     let candidates = models
         .iter()
-        .map(|(name, model)| {
-            let summary = saved_model_summary(model).map_err(|err| err.to_string())?;
-            comparison_candidate(name.clone(), summary)
-        })
+        .map(|(name, model)| comparison_candidate(name.clone(), model))
         .collect::<Result<Vec<_>, String>>()?;
     gam_solve::evidence::compare_models(candidates)
 }

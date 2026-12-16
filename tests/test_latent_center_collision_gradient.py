@@ -102,6 +102,13 @@ def test_only_the_standard_fit_takes_a_latent() -> None:
         gamfit.fit(data.assign(t=theta), "y ~ s(t)", latents=latents, noise_formula="1")
 
 
+def test_a_latent_has_a_name_of_its_own() -> None:
+    data, theta, _rgb = _fixture()
+    latent = gamfit.smooth.LatentCoord(d=1, init=theta, aux_u=theta)
+    with pytest.raises(gamfit.errors.GamfitError, match="name of a column"):
+        gamfit.fit(data.assign(t=theta), "y ~ s(t)", latents={"t": latent})
+
+
 def test_a_latent_is_a_latent_coord() -> None:
     data, theta, _ = _fixture()
     with pytest.raises(TypeError, match=r"latents\['t'\] is a dict"):

@@ -2,7 +2,9 @@
 
 use crate::*;
 use crate::saved_model::unsaved;
-use gam::families::fit_orchestration::{FitFailure, expand_automatic_fit_formula};
+use gam::families::fit_orchestration::{
+    FitFailure, drop_zero_weight_rows, expand_automatic_fit_formula,
+};
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, MultinomialSmoothContrast,
     fit_penalized_multinomial_formula,
@@ -16,6 +18,7 @@ pub(crate) fn fit(
     formula: &str,
     fit_config: &FitConfig,
 ) -> Result<Vec<u8>, WorkflowError> {
+    let dataset = &*drop_zero_weight_rows(dataset, fit_config)?;
     let automatic = expand_automatic_fit_formula(formula, dataset, fit_config)?;
     let request = MultinomialFitRequest::new(dataset, &automatic.formula, fit_config);
     fit_penalized_multinomial_formula(&request)
@@ -71,6 +74,18 @@ impl PyMultinomialModel {
     #[getter]
     fn training_table_kind(&self) -> &str {
         &self.model.training_table_kind
+    }
+
+    /// See [`gam_predict::model_frame::positional_headers`].
+    fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
+        let required = self.model.prediction_required_columns().map_err(py_value_error)?;
+        gam_predict::model_frame::positional_headers(
+            &self.model.training_table_kind,
+            &self.training_headers(),
+            &required,
+            width,
+        )
+        .map_err(frame_error_to_pyerr)
     }
 
     #[getter]

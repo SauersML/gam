@@ -157,6 +157,12 @@ impl PyFittedModel {
         &self.model.training_table_kind
     }
 
+    /// See [`gam_predict::model_frame::positional_headers`].
+    fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
+        gam_predict::model_frame::model_positional_headers(&self.model, width)
+            .map_err(frame_error_to_pyerr)
+    }
+
     /// What the fit changed in the request, such as a basis reduced to the support of the data.
     #[getter]
     fn inference_notes(&self) -> Vec<String> {

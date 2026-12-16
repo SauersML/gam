@@ -99,7 +99,7 @@ use gam_solve::estimate::SmoothPValueUnavailable;
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
 /// reaching across crates for it.
 pub use gam_solve::model_types::InferenceCovarianceMode;
-use gam_terms::inference::formula_dsl::parse_formula;
+use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
 use gam_terms::inference::smooth_test::SmoothTestResult;
 use gam_terms::smooth::{
     PenaltyBlockInfo, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
@@ -108,6 +108,7 @@ use gam_terms::term_builder::resolve_role_col;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3};
 use opt::{BacktrackConfig, backtracking_line_search};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Formula-adapter penalty calibration for multinomial softmax REML.
@@ -3047,6 +3048,14 @@ pub const SAVED_MULTINOMIAL_KIND: &str = "multinomial";
 const SAVED_MULTINOMIAL_VERSION: u64 = 5;
 
 impl MultinomialSavedModel {
+    /// The columns a prediction reads.
+    pub fn prediction_required_columns(&self) -> Result<BTreeSet<String>, String> {
+        let parsed = parse_formula(&self.formula).map_err(|error| error.to_string())?;
+        let mut columns = BTreeSet::new();
+        parsed_term_column_names(&parsed.terms, &mut columns);
+        Ok(columns)
+    }
+
     /// The saved document of this model.
     pub fn to_saved_bytes(&self) -> Result<Vec<u8>, SavedModelError> {
         self.validate().map_err(inconsistent)?;

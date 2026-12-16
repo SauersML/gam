@@ -66,7 +66,7 @@ def _hyperbolic_dataset(n: int = 360, seed: int = 11) -> pd.DataFrame:
 
 
 # #1512 triage / #1464 residual: at this low-signal configuration (radius=0.45,
-# centers=10, seed=0) the curvature estimator correctly reports verdict="flat"
+# centers=10, seed=0) the curvature estimator correctly reports verdict="undetermined"
 # with a symmetric CI straddling zero (flatness_p_value=1.0) — the hyperbolic
 # sign is genuinely UNIDENTIFIED at this radius. The point estimate kappa_hat
 # then lands at a chart boundary and can be POSITIVE (+2.47) even though the

@@ -76,6 +76,16 @@ pub fn project_observed_to_model_schema(
     project_columns_to_model_schema(model, source, &columns)
 }
 
+/// As [`project_to_model_schema`], for rows with the response, whose weights nothing reads.
+pub fn project_labelled_to_model_schema(
+    model: &FittedModel,
+    source: &EncodedDataset,
+) -> Result<EncodedDataset, ModelFrameError> {
+    let mut columns = needed_columns(model)?;
+    columns.extend(formula_response_column(&model.formula));
+    project_columns_to_model_schema(model, source, &columns)
+}
+
 /// One reason why a model cannot predict from a frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameIssue {
@@ -119,36 +129,39 @@ pub fn frame_issues(
     Ok(issues)
 }
 
-/// The names that the `width` columns of an array without names take. A model fitted
-/// from an array reads `x0, x1, ...`. One fitted from a named table takes the columns as
-/// its predictors in the order of the training table, exactly that many.
+/// The names that the `width` columns of a table without names take. A model fitted from an
+/// array or a list of rows reads `x0, x1, ...`. One fitted from a named table takes the columns
+/// as its predictors, the ones of `training_headers` in `required`, in that order and exactly
+/// that many, whatever they are called.
 pub fn positional_headers(
-    model: &FittedModel,
+    training_table_kind: &str,
+    training_headers: &[String],
+    required: &BTreeSet<String>,
     width: usize,
 ) -> Result<Vec<String>, ModelFrameError> {
-    let required = needed_columns(model)?;
-    let synthetic: Vec<String> = (0..width).map(|index| format!("x{index}")).collect();
-    if required.iter().all(|name| synthetic.contains(name)) {
-        return Ok(synthetic);
+    if matches!(training_table_kind, "numpy" | "rows") {
+        return Ok((0..width).map(|index| format!("x{index}")).collect());
     }
-    let predictors: Vec<String> = model
-        .training_headers
-        .iter()
-        .flatten()
-        .filter(|name| required.contains(name.as_str()))
-        .cloned()
-        .collect();
-    let ordered = predictors.len() == required.len();
-    if ordered && predictors.len() == width {
+    let predictors: Vec<String> =
+        training_headers.iter().filter(|name| required.contains(*name)).cloned().collect();
+    if predictors.len() == width {
         return Ok(predictors);
     }
     Err(ModelFrameError::SchemaMismatch(format!(
-        "a positional array binds to the model's {} predictor column(s) {:?} in \
-         training-table order, but the input has {width} column(s); pass a table \
-         with named columns or an array of matching width",
-        required.len(),
-        if ordered { predictors } else { required.into_iter().collect() },
+        "a table without column names binds to the model's {} predictor column(s) {predictors:?} \
+         in training-table order, but it has {width} column(s); pass a table with named columns \
+         or one of matching width",
+        predictors.len(),
     )))
+}
+
+/// [`positional_headers`] of a model with one response.
+pub fn model_positional_headers(
+    model: &FittedModel,
+    width: usize,
+) -> Result<Vec<String>, ModelFrameError> {
+    let headers = model.training_headers.as_deref().unwrap_or_default();
+    positional_headers(&model.training_table_kind, headers, &needed_columns(model)?, width)
 }
 
 /// The score `Phi^-1(F(y | x))` of each labelled row under a transformation-normal model, or
@@ -169,9 +182,7 @@ pub fn transformation_scores(
             class.name()
         )));
     }
-    let mut columns = needed_columns(model)?;
-    columns.extend(formula_response_column(&model.formula));
-    let table = project_columns_to_model_schema(model, source, &columns)?;
+    let table = project_labelled_to_model_schema(model, source)?;
     observed_scores(model, table.values.view(), &table.column_map()).map_err(ModelFrameError::Other)
 }
 

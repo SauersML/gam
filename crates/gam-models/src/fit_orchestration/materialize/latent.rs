@@ -1,11 +1,13 @@
 use super::*;
 
-/// The `rows` of a latent's `field` as a matrix with one row for each of the `n` rows of the table.
+/// The `rows` of a latent's `field` as a matrix with one row for each of the `n` rows that are
+/// fitted: a row of weight zero is not among them.
 fn latent_matrix(field: &str, rows: &[Vec<f64>], n: usize) -> Result<Array2<f64>, String> {
     let columns = rows.first().map_or(0, Vec::len);
     if rows.len() != n || columns == 0 || rows.iter().any(|row| row.len() != columns) {
         return Err(format!(
-            "{field} must have one row for each of the {n} rows of the table, all of one length"
+            "{field} must have one row for each of the {n} rows of the table with a weight above \
+             zero, all of one length"
         ));
     }
     Array2::from_shape_vec((n, columns), rows.concat())
@@ -57,6 +59,9 @@ pub(super) fn prepare_standard_latent_coord(
         return Err(format!(
             "a fit estimates the points of one latent, but latents has '{name}' and '{other}'"
         ));
+    }
+    if data.headers.contains(name) {
+        return Err(format!("latents['{name}'] has the name of a column of the table"));
     }
     let (n, d) = (data.values.nrows(), latent.d);
     let field = |field: &str| format!("latents['{name}'].{field}");

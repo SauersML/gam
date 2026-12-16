@@ -90,7 +90,11 @@ class MultinomialModel:
         return self._model.saved()
 
     def _table(self, data: Any) -> Any:
-        return normalize_table(data, columns=self._model.training_headers)[0]
+        return normalize_table(
+            data,
+            columns=self._model.training_headers,
+            positional_headers=self._model.positional_headers,
+        )[0]
 
     def predict(
         self, data: Any, *, interval: float | None = None
