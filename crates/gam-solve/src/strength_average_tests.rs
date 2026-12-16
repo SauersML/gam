@@ -148,6 +148,58 @@ fn the_average_is_the_integral_over_refits() {
     }
 }
 
+/// A slope of a million standard deviations of the noise, under a ridge. The ridge costs nothing
+/// only where its strength is about `(noise/slope)²`, thirty-four powers of `e` below the curvature
+/// of the data. The reference is a sum over `ln λ` from the closed form of one coefficient.
+#[test]
+fn a_steep_slope_keeps_its_strength_far_below_the_data() {
+    let (rows, degrees, slope, noise) = (150.0_f64, 149.0_f64, 1e5_f64, 0.06_f64);
+    let residual = degrees * noise * noise;
+    // The distance from `slope`, the variance factor `1/H` and the penalized deviance.
+    let refit = |strength: f64| {
+        let curvature = rows + strength;
+        let short = slope * strength / curvature;
+        (-short, curvature.recip(), residual + short * slope * rows)
+    };
+    let (mut total, mut mean, mut second) = (0.0, 0.0, 0.0);
+    for node in -8000..=2000 {
+        let strength = (node as f64 * 0.01).exp();
+        let (away, factor, deviance) = refit(strength);
+        let freedom_lost = rows * strength * factor * factor;
+        let volume = -(factor * strength).ln();
+        let weight = freedom_lost * (-0.5 * (degrees * (deviance / residual).ln() + volume)).exp();
+        total += weight;
+        mean += weight * away;
+        second += weight * (deviance / degrees * factor + away * away);
+    }
+    mean /= total;
+    let variance = second / total - mean * mean;
+
+    let best = (noise / slope).powi(2);
+    let (away, factor, deviance) = refit(best);
+    let average = QuadraticFit {
+        gram: &array![[rows]],
+        response: &array![rows * slope],
+        penalties: &[penalty(array![[1.0]], 0, 1)],
+        strengths: &array![best],
+        noise: NoiseVariance::Profiled {
+            estimate: deviance / degrees,
+            deviance,
+            degrees,
+            floor: rows * slope * slope,
+        },
+    }
+    .averaged_over(0)
+    .expect("the line has an average")
+    .expect("the data see the slope");
+    let direction = average.directions[[0, 0]];
+    let law = average.noise * factor
+        + direction * direction * (average.between[[0, 0]] + average.change()[0]);
+    assert!((law / variance - 1.0).abs() <= 1e-3, "variance {law} against {variance}");
+    let gap = (away + average.shift[0] - mean).abs();
+    assert!(gap <= 1e-3 * variance.sqrt(), "the mean is off by {gap}, the variance is {variance}");
+}
+
 /// The average leaves the strength, so the strength it starts from may not matter, not even one at
 /// its limit.
 #[test]

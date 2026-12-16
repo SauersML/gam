@@ -2481,12 +2481,6 @@ pub fn first_order_smoothing_correction(
 ) -> Result<Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>, String>
 {
     let (p_total, k_outer) = u_mat.dim();
-    if !outer_gradient.is_empty() && outer_gradient.len() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer gradient has {} coordinate(s) for {k_outer}",
-            outer_gradient.len()
-        ));
-    }
     if v_cond.dim() != (p_total, p_total) {
         return Err(format!(
             "smoothing correction: V_cond shape {:?} ≠ ({p_total}, {p_total})",
