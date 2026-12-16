@@ -133,8 +133,7 @@ pub use state::{
 use loop_driver::assert_symmetric_tol;
 
 pub(crate) use loop_driver::{
-    fisher_working_weights, fit_model_for_fixed_rho_configured, start_working_weights,
-    working_rows,
+    fit_model_for_fixed_rho_configured, start_working_weights, working_rows,
 };
 
 pub use loop_driver::{

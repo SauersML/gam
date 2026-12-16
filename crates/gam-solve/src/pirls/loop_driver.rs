@@ -655,18 +655,7 @@ pub(crate) fn start_working_weights(
         config.link_kind.sas_state(),
     );
     let eta = x.matrixvectormultiply(&beta) + &offset;
-    fisher_working_weights(y, &eta, priorweights, &config.likelihood, &config.link_kind)
-}
-
-/// The Fisher working weights `w·(dμ/dη)²/V(μ)` at the linear predictor `eta`.
-pub(crate) fn fisher_working_weights(
-    y: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<'_, f64>,
-    likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
-) -> Result<Array1<f64>, EstimationError> {
-    Ok(working_rows(y, eta, priorweights, likelihood, inverse_link)?.0)
+    Ok(working_rows(y, &eta, priorweights, &config.likelihood, &config.link_kind)?.0)
 }
 
 /// The Fisher working weights and the working response at the linear predictor `eta`. The score
