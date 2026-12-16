@@ -1452,7 +1452,7 @@ pub(crate) fn batched_penalty_subspace_traces_match_exact_kernel_on_ill_conditio
 // When a linear-inequality active set (from a `monotone_decreasing` /
 // `convex` / `concave` shape constraint binding on the data) reduces the
 // inner solve onto a free subspace `β = z β_f`, the penalty coordinates
-// must be projected onto the SAME subspace. Otherwise `InnerSolutionBuilder::
+// must be projected onto the SAME subspace. Otherwise `InnerAssembly::
 // build` trips its `assert_eq!(coord.dim(), beta.len())` — the panic the
 // released gamfit surfaced as `fit_table panicked inside Rust boundary`.
 //
@@ -2234,11 +2234,9 @@ pub(crate) fn build_sentinel_tripwire_solution(
     };
 
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -1.25,
         penalty_quadratic: 0.4,
         hessian_op: hop,
-        mode_response_op: None,
         beta: array![0.5, -0.25],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::eye(2))],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -2247,23 +2245,10 @@ pub(crate) fn build_sentinel_tripwire_solution(
             second: Some(array![[0.0]]),
         },
         deriv_provider: Box::new(deriv_provider),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 2,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
         kkt_residual,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -2412,11 +2397,9 @@ pub(crate) fn value_gradient_hessian_prefers_family_supplied_outer_operator() {
     };
 
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -1.25,
         penalty_quadratic: 0.4,
         hessian_op: hop,
-        mode_response_op: None,
         beta: array![0.5, -0.25],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::eye(2))],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -2425,28 +2408,14 @@ pub(crate) fn value_gradient_hessian_prefers_family_supplied_outer_operator() {
             second: Some(array![[0.0]]),
         },
         deriv_provider: Box::new(deriv_provider),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 2,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         // Profiled Gaussian does not satisfy the fixed-dispersion IFT
         // identity used by the projected KKT residual correction, so an
         // inconsistent envelope gradient remains a soft "unavailable
         // derivative" result rather than a missing-residual contract
         // violation.
         dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
 
     let result = reml_laml_evaluate(&solution, &[0.0], EvalMode::ValueGradientHessian, None)
@@ -3495,11 +3464,9 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
     };
 
     let mut solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -2.3,
         penalty_quadratic: 0.6,
         hessian_op: hop.clone(),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -3508,15 +3475,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
             second: Some(array![[0.13]]),
         },
         deriv_provider: Box::new(deriv_provider),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 3,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
@@ -3550,10 +3509,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
                 ld_s: 0.04,
             })
         })),
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
     let lambdas = [0.2_f64.exp()];
     assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
@@ -3635,11 +3591,9 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
             }) as ContractedPsiSecondOrderFn
         });
         InnerSolution {
-            cone_normalizer: None,
             log_likelihood: -2.3,
             penalty_quadratic: 0.6,
             hessian_op: hop.clone(),
-            mode_response_op: None,
             beta: beta.clone(),
             penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root.clone())],
             penalty_logdet: PenaltyLogdetDerivs {
@@ -3648,15 +3602,7 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
                 second: Some(array![[0.13]]),
             },
             deriv_provider: Box::new(deriv_provider),
-            firth: None,
-            hessian_logdet_correction: 0.0,
-            penalty_subspace_trace: None,
-            rho_curvature_scale: 1.0,
-            rho_prior: gam_problem::RhoPrior::Flat,
             n_observations: 3,
-            nullspace_dim: 0.0,
-            gaussian_weight_log_sum_half: 0.0,
-            dp_floor_scale: 1.0,
             dispersion: DispersionHandling::Fixed {
                 phi: 1.0,
                 include_logdet_h: true,
@@ -3685,10 +3631,8 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
                     ld_s: 0.04,
                 })
             })),
-            fixed_drift_deriv: None,
             contracted_psi_second_order,
-            kkt_residual: None,
-            active_constraints: None,
+            ..plain_solution()
         }
     };
 
@@ -3854,11 +3798,9 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
 
     let beta = array![0.4, -0.7, 0.2, 0.1];
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -2.3,
         penalty_quadratic: 0.6,
         hessian_op: hop.clone(),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(penalty_root_0),
@@ -3870,7 +3812,6 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
             second: Some(array![[0.13, 0.02], [0.02, 0.09]]),
         },
         deriv_provider: Box::new(deriv_provider),
-        firth: None,
         hessian_logdet_correction: logdet_h_proj - hop.logdet(),
         penalty_subspace_trace: Some(Arc::new(PenaltySubspaceTrace {
             dropped_basis: Array2::zeros((u_s.nrows(), 0)),
@@ -3879,24 +3820,14 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
             h_proj_inverse,
             logdet_correction: 0.0,
         })),
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 4,
         nullspace_dim: 2.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: true,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
     let lambdas = [0.2_f64.exp(), (-0.1_f64).exp()];
     assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-12);
@@ -3921,11 +3852,9 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
     let h_proj = h[[1, 1]];
 
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -2.3,
         penalty_quadratic: 0.6,
         hessian_op: hop.clone(),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -3934,7 +3863,6 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
             second: Some(array![[0.13]]),
         },
         deriv_provider: Box::new(deriv_provider),
-        firth: None,
         hessian_logdet_correction: h_proj.ln() - hop.logdet(),
         penalty_subspace_trace: Some(Arc::new(PenaltySubspaceTrace {
             dropped_basis: Array2::zeros((2, 0)),
@@ -3943,12 +3871,8 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
             h_proj_inverse: array![[1.0 / h_proj]],
             logdet_correction: 0.0,
         })),
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 4,
         nullspace_dim: 1.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
@@ -3982,10 +3906,7 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
                 ld_s: 0.04,
             })
         })),
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
     assert_outer_hessian_matches_its_definition(&solution, &[0.2_f64.exp()], 1e-10);
 }
@@ -4168,11 +4089,9 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
     let penalty_root_0 =
         Array2::from_shape_fn((3, dim), |(row, col)| 0.3 * ((row + 1) as f64 * col as f64).sin());
     let mut solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -8.0,
         penalty_quadratic: 0.9,
         hessian_op: Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap()),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(penalty_root_0),
@@ -4183,16 +4102,8 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
             first: array![0.8, 0.6],
             second: Some(array![[0.11, 0.03], [0.03, 0.17]]),
         },
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 320_000,
         nullspace_dim: 1.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::ProfiledGaussian,
         ext_coords: vec![HyperCoord {
             a: -0.21,
@@ -4226,10 +4137,7 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
                 ld_s: 0.04,
             })
         })),
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
     let lambdas = [0.2_f64.exp(), (-0.4_f64).exp()];
     assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
@@ -4260,11 +4168,9 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
     let penalty_root = Array2::from_shape_vec((1, 1), vec![1.0]).unwrap();
 
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: 0.0,
         penalty_quadratic: 0.0,
         hessian_op: Arc::new(op),
-        mode_response_op: None,
         beta: array![beta_hat],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -4272,16 +4178,7 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
             first: array![1.0],
             second: None,
         },
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 10,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         // Use Fixed dispersion so the gradient is exactly the
         // Laplace/REML form `½(λβ̂²S β̂ + tr(H⁻¹λS) − tr(S⁺λS))`
         // without the smooth-floor / profiling factors the test
@@ -4291,13 +4188,7 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
             include_logdet_h: true,
             include_logdet_s: true,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
     let rho = [lambda.ln()];
 
@@ -4442,11 +4333,9 @@ pub(crate) fn test_reml_laml_evaluate_gaussian_basic() {
     let op = DenseSpectralOperator::from_symmetric(&h).unwrap();
 
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: -5.0, // −0.5 × deviance = −0.5 × 10
         penalty_quadratic: 2.0,
         hessian_op: Arc::new(op),
-        mode_response_op: None,
         beta: array![1.0, 0.5],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(
             Array2::eye(2), // S₁ = I (penalty root for param 1)
@@ -4456,24 +4345,9 @@ pub(crate) fn test_reml_laml_evaluate_gaussian_basic() {
             first: array![1.0],
             second: None,
         },
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 100,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
 
     let rho = [0.0]; // λ = 1
@@ -4497,11 +4371,9 @@ pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
     let firth_value = -1.7;
 
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: 0.0,
         penalty_quadratic: 0.0,
         hessian_op: Arc::new(DenseSpectralOperator::from_symmetric(&Array2::eye(2)).unwrap()),
-        mode_response_op: None,
         beta: Array1::zeros(2),
         penalty_coords: Vec::new(),
         penalty_logdet: PenaltyLogdetDerivs {
@@ -4509,28 +4381,14 @@ pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
             first: Array1::zeros(0),
             second: None,
         },
-        deriv_provider: Box::new(GaussianDerivatives),
         firth: Some(ExactJeffreysTerm::value_only(firth_value)),
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 3,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: false,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
 
     let result = reml_laml_evaluate(&solution, &[], EvalMode::ValueOnly, None).unwrap();
@@ -4612,11 +4470,9 @@ pub(crate) fn family_outer_hessian_operator_short_circuits_dense_pairwise_assemb
         matrix: supplied.clone(),
     });
     let solution = InnerSolution {
-        cone_normalizer: None,
         log_likelihood: 0.0,
         penalty_quadratic: 0.4,
         hessian_op: Arc::new(DenseSpectralOperator::from_symmetric(&array![[3.0]]).unwrap()),
-        mode_response_op: None,
         beta: array![0.2],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(array![[1.0]])],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -4625,27 +4481,13 @@ pub(crate) fn family_outer_hessian_operator_short_circuits_dense_pairwise_assemb
             second: Some(array![[0.0]]),
         },
         deriv_provider: Box::new(FamilyOperatorDerivatives { op: provider_op }),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 1,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: true,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     };
 
     let result =
@@ -4685,14 +4527,12 @@ pub(crate) fn build_projected_rho_gradient_solution(rho: f64) -> InnerSolution<'
     let projected_logdet = h[[1, 1]].ln();
 
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood: 0.0,
         penalty_quadratic: 0.0,
         hessian_op: Arc::new(
             DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::HardPseudo)
                 .unwrap(),
         ),
-        mode_response_op: None,
         beta: Array1::zeros(2),
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(array![[0.0, 1.0]])],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -4703,7 +4543,6 @@ pub(crate) fn build_projected_rho_gradient_solution(rho: f64) -> InnerSolution<'
         deriv_provider: Box::new(FixedCorrectionDerivatives {
             correction: array![[4.0, 0.0], [0.0, 0.0]],
         }),
-        firth: None,
         hessian_logdet_correction: projected_logdet - full_logdet,
         penalty_subspace_trace: Some(Arc::new(PenaltySubspaceTrace {
             dropped_basis: Array2::zeros((2, 0)),
@@ -4712,24 +4551,14 @@ pub(crate) fn build_projected_rho_gradient_solution(rho: f64) -> InnerSolution<'
             h_proj_inverse: array![[1.0 / h[[1, 1]]]],
             logdet_correction: 0.0,
         })),
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 10,
         nullspace_dim: 1.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: false,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -4871,6 +4700,24 @@ pub(crate) fn gaussian_penalty_logdet_fd(
     }
 }
 
+/// A solution with nothing optional and no coefficients; a test replaces the parts it is about.
+pub(crate) fn plain_solution<'dp>() -> InnerSolution<'dp> {
+    InnerSolution::new(
+        0.0,
+        0.0,
+        Array1::zeros(0),
+        0,
+        Arc::new(DenseSpectralOperator::from_symmetric(&Array2::eye(1)).unwrap()),
+        Vec::new(),
+        PenaltyLogdetDerivs {
+            value: 0.0,
+            first: Array1::zeros(0),
+            second: None,
+        },
+        DispersionHandling::ProfiledGaussian,
+    )
+}
+
 /// Helper: build an InnerSolution for a Gaussian model at a given rho.
 /// The Hessian H = X'X + Σ λₖ Sₖ depends on rho through the penalty,
 /// so we must rebuild InnerSolution for each rho evaluation.
@@ -4919,35 +4766,18 @@ pub(crate) fn build_gaussian_test_solution(rho: &[f64]) -> InnerSolution<'_> {
     let penalty_logdet = gaussian_penalty_logdet_fd(p, &s1, &s2, rho);
 
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood,
         penalty_quadratic: penalty_quad,
         hessian_op: Arc::new(op),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(r1),
             PenaltyCoordinate::from_dense_root(r2),
         ],
         penalty_logdet,
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: n,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -4973,11 +4803,9 @@ pub(crate) fn build_large_dense_spectral_gaussian_solution(rho: f64) -> InnerSol
     let log_likelihood = -0.5 * deviance;
 
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood,
         penalty_quadratic: penalty_quad,
         hessian_op: Arc::new(op),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::<f64>::eye(p))],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -4985,24 +4813,9 @@ pub(crate) fn build_large_dense_spectral_gaussian_solution(rho: f64) -> InnerSol
             first: array![p as f64],
             second: None,
         },
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: n,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -6388,11 +6201,9 @@ pub(crate) fn build_leak_proof_solution(
     };
 
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood: log_lik,
         penalty_quadratic: penalty_quad,
         hessian_op: Arc::new(hop),
-        mode_response_op: None,
         beta,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(r1),
@@ -6404,27 +6215,16 @@ pub(crate) fn build_leak_proof_solution(
             second: None,
         },
         deriv_provider: Box::new(deriv_provider),
-        firth: None,
         hessian_logdet_correction,
         penalty_subspace_trace,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: n,
         nullspace_dim: (p - r_rank) as f64,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: true,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -6650,35 +6450,19 @@ pub(crate) fn build_gaussian_solution_at_beta(
     let penalty_logdet = gaussian_penalty_logdet_fd(p, &s1, &s2, rho);
 
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood,
         penalty_quadratic: penalty_quad,
         hessian_op: Arc::new(op),
-        mode_response_op: None,
         beta: beta_hat,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(r1),
             PenaltyCoordinate::from_dense_root(r2),
         ],
         penalty_logdet,
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: n,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
         kkt_residual,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -7115,14 +6899,12 @@ pub(crate) fn build_scaled_curvature_solution(rho: &[f64], s: f64) -> InnerSolut
     let hessian_logdet_correction = -p * s.ln();
 
     InnerSolution {
-        cone_normalizer: None,
         // β = 0 isolates the log|H| term — penalty quadratic and its
         // ρ-derivative vanish independently of λ, leaving the gradient
         // entirely a `0.5 · tr(K · ∂H/∂ρ)` test.
         log_likelihood: 0.0,
         penalty_quadratic: 0.0,
         hessian_op: hop,
-        mode_response_op: None,
         beta: array![0.0_f64, 0.0],
         penalty_coords: vec![penalty_coord],
         penalty_logdet: PenaltyLogdetDerivs {
@@ -7134,16 +6916,9 @@ pub(crate) fn build_scaled_curvature_solution(rho: &[f64], s: f64) -> InnerSolut
             first: array![2.0],
             second: Some(array![[0.0]]),
         },
-        deriv_provider: Box::new(GaussianDerivatives),
-        firth: None,
         hessian_logdet_correction,
-        penalty_subspace_trace: None,
         rho_curvature_scale: s,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 10,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         // Fixed-dispersion with logdet_h on, logdet_s off makes the
         // cost reduce to `0.5 · (hop.logdet() + correction)` plus
         // ρ-independent constants.  Pure log|H| derivative test.
@@ -7152,13 +6927,7 @@ pub(crate) fn build_scaled_curvature_solution(rho: &[f64], s: f64) -> InnerSolut
             include_logdet_h: true,
             include_logdet_s: false,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -7733,7 +7502,6 @@ fn mode_response_solution(
     deriv_provider: Box<dyn HessianDerivativeProvider + 'static>,
 ) -> InnerSolution<'static> {
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood: 0.0,
         penalty_quadratic: 0.0,
         hessian_op: spd([3.0, 5.0]),
@@ -7749,27 +7517,13 @@ fn mode_response_solution(
             second: None,
         },
         deriv_provider,
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 20,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: true,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        kkt_residual: None,
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
@@ -8084,11 +7838,9 @@ fn fold_fixture_solution(
     deriv_provider: Box<dyn HessianDerivativeProvider + 'static>,
 ) -> InnerSolution<'static> {
     InnerSolution {
-        cone_normalizer: None,
         log_likelihood: 0.0,
         penalty_quadratic: 0.0,
         hessian_op: spd(curvature),
-        mode_response_op: None,
         beta: array![0.7, -1.3],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(array![
             [1.0, 0.0],
@@ -8100,27 +7852,14 @@ fn fold_fixture_solution(
             second: None,
         },
         deriv_provider,
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         n_observations: 20,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
             include_logdet_h: true,
             include_logdet_s: true,
         },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
         kkt_residual: Some(ProjectedKktResidual::from_active_projected(array![0.0, 0.0])),
-        active_constraints: None,
+        ..plain_solution()
     }
 }
 
