@@ -888,7 +888,8 @@ impl ConstrainedPosteriorGeometry {
     }
 
     /// This posterior with the uncertainty `C = J·V_ρ·Jᵀ` of the smoothing parameters added to the
-    /// covariance `Σ` of its Gaussian. `normals` is `(Σ + C)·Aᵀ`, and `shift` is `C·g` with `g` the
+    /// covariance `Σ` of its Gaussian. `self` is the conditional law, the one without `C`.
+    /// `normals` is `(Σ + C)·Aᵀ`, and `shift` is `C·g` with `g` the
     /// slope of the log density at the mode ([`Self::slope_at_mode`]). A constraint too far away to
     /// matter leaves the correction of an unconstrained fit.
     ///
