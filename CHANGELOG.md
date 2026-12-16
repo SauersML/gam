@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **`s(time, subject, bs="re")` with numbered subjects is refused unless the formula names the
+  group.** Where both columns are numbers, the first one was taken for the group, so the term fitted a
+  line in `subject` for every time, without a word. `group(subject)` in the formula now says which one
+  it is, in either order. Without it, write the levels as text.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
