@@ -78,7 +78,12 @@ fn rare_events() -> (Vec<f64>, Vec<f64>) {
 /// process start (`init_parallelism`); install it here so these fits run the
 /// criterion the Python and CLI fits run.
 fn install_production_correctors() {
-    gam_inference::register_fit_hooks();
+    drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
+        gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
+    )));
+    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(Box::new(
+        gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator,
+    )));
 }
 
 fn assert_certified_proper_fit(label: &str, xs: &[f64], ys: &[f64], firth: bool) {

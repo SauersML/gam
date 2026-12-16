@@ -64,7 +64,14 @@ fn initialize() {
     INIT.call_once(|| {
         log::set_logger(&PROBE_COUNTER).expect("this binary installs the only logger");
         log::set_max_level(log::LevelFilter::Debug);
-        gam_inference::register_fit_hooks();
+        drop(
+            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
+                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
+            )),
+        );
+        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
+            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
+        ));
         // Match the public fitting startup's stack allowance for survival jets.
         rayon::ThreadPoolBuilder::new()
             .stack_size(64 << 20)

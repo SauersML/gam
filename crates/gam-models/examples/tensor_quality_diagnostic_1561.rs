@@ -106,7 +106,6 @@ fn fixture(output: &Path, poisson: bool) -> Result<(), Box<dyn std::error::Error
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    gam_inference::register_fit_hooks();
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
         return Err("expected OUTPUT_DIRECTORY".into());

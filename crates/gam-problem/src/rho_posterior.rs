@@ -239,6 +239,9 @@ pub enum RhoPosteriorNotComputed {
     /// `skip_rho_posterior_inference` set, and the seam runs only on request
     /// (#3010).
     InferenceNotRequested,
+    /// No adequacy producer is registered (a build that never links the
+    /// sampler tier).
+    EscalatorUnregistered,
     /// The outer Hessian at `ρ̂` could not be formed.
     OuterHessianUnavailable { reason: String },
 }
@@ -252,6 +255,7 @@ impl fmt::Display for RhoPosteriorNotComputed {
             Self::InferenceNotRequested => {
                 f.write_str("the fit did not request rho-posterior inference")
             }
+            Self::EscalatorUnregistered => f.write_str("no rho-posterior producer is registered"),
             Self::OuterHessianUnavailable { reason } => {
                 write!(f, "the outer Hessian at rho_hat is unavailable: {reason}")
             }
@@ -394,8 +398,10 @@ pub enum RhoPosteriorEscalation {
 /// caller-supplied criterion closures cross this surface — no gam-inference type
 /// is threaded, so the trait can live in this neutral crate.
 ///
-/// When no impl is registered the getter returns `None`, and gam-solve refuses a
-/// fit that asks for the check.
+/// When no impl is registered (a build that never links the sampler tier) the
+/// getter returns `None`, and gam-solve records
+/// [`RhoPosteriorNotComputed::EscalatorUnregistered`] and runs no escalation,
+/// leaving the plug-in + first-order intervals.
 pub trait RhoPosteriorEscalator: Send + Sync {
     /// Tier-0 PSIS `ρ`-adequacy diagnostic. `criterion` evaluates the outer criterion
     /// `−log π(ρ|y)` at any `ρ`, or says why it cannot; a draw it cannot value
@@ -447,7 +453,8 @@ pub fn set_rho_posterior_escalator(
 }
 
 /// The registered `ρ`-posterior adequacy/escalation producer, or `None` when
-/// the embedding has not registered one.
+/// the sampler tier is not linked / not yet initialized (gam-solve then records
+/// `EscalatorUnregistered` and runs no escalation, leaving plug-in intervals).
 pub fn rho_posterior_escalator() -> Option<&'static dyn RhoPosteriorEscalator> {
     RHO_POSTERIOR_ESCALATOR.get().map(|b| b.as_ref())
 }
@@ -544,6 +551,7 @@ mod tests {
             RhoPosteriorOutcome::NotApplicable,
             RhoPosteriorOutcome::default(),
             RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested),
+            RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::EscalatorUnregistered),
             RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::OuterHessianUnavailable {
                 reason: "singular".to_string(),
             }),

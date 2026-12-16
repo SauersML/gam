@@ -879,14 +879,6 @@ pub enum EstimationError {
         stage: BlockQuadratureCorrectionStage,
     },
 
-    /// A computation this crate reaches through a hook has no implementation in the process.
-    /// The fit without it is another one than the program's, so there is none.
-    #[error(
-        "{computation} has no implementation registered in this process; call \
-         gam::init_parallelism() before fitting"
-    )]
-    HookUnregistered { computation: &'static str },
-
     #[error("Fatal outer-objective evaluation failure ({context}): {source}")]
     OuterObjectiveEvaluationFailed {
         context: String,
@@ -1390,7 +1382,6 @@ impl EstimationError {
             | Self::FitDidNotConverge { .. }
             | Self::GradientUnavailable { .. }
             | Self::LayoutError { .. }
-            | Self::HookUnregistered { .. }
             | Self::InvalidInput { .. }
             | Self::FitResultInvariantViolated { .. }
             | Self::ProfiledResidualUnresolved { .. }
@@ -1574,7 +1565,6 @@ impl EstimationError {
             // Hessian and the penalty were not one operator.
             | Self::EdfTraceOutsideRank { .. }
             | Self::GradientUnavailable { .. }
-            | Self::HookUnregistered { .. }
             | Self::LayoutError(_) => FailureCategory::Invariant,
             Self::InvalidStabilization(_)
             | Self::BasisError(_)
@@ -1706,7 +1696,6 @@ impl EstimationError {
             Self::FitDidNotConverge { .. } => "EstimationError::FitDidNotConverge",
             Self::GradientUnavailable { .. } => "EstimationError::GradientUnavailable",
             Self::LayoutError(_) => "EstimationError::LayoutError",
-            Self::HookUnregistered { .. } => "EstimationError::HookUnregistered",
             Self::InnerSolveUnresolvedAtRho { .. } => "EstimationError::InnerSolveUnresolvedAtRho",
             Self::ModelIsUnidentified { .. } => "EstimationError::ModelIsUnidentified",
             Self::SingularFactorPivot { .. } => "EstimationError::SingularFactorPivot",

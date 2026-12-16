@@ -2,13 +2,6 @@ use super::*;
 use crate::model_types::SmoothingCorrectionMethod;
 use std::sync::atomic::Ordering;
 
-pub(super) fn registered_escalator()
--> Result<&'static dyn gam_problem::rho_posterior::RhoPosteriorEscalator, EstimationError> {
-    gam_problem::rho_posterior::rho_posterior_escalator().ok_or(EstimationError::HookUnregistered {
-        computation: "the check of the smoothing parameters' posterior",
-    })
-}
-
 /// Structured outcome of [`RemlState::compute_smoothing_correction_outcome`].
 ///
 /// `FirstOrder` carries the analytic correction `J V_ρ Jᵀ` as its square-root
@@ -279,13 +272,10 @@ impl<'a> RemlState<'a> {
         final_rho: &Array1<f64>,
         continuation: &crate::estimate::rho_domain::CriterionContinuation,
         railed_rho: &[usize],
-    ) -> Result<
-        (
-            gam_problem::rho_posterior::RhoPosteriorOutcome,
-            Option<gam_problem::rho_posterior::RhoPosteriorEscalation>,
-        ),
-        EstimationError,
-    > {
+    ) -> (
+        gam_problem::rho_posterior::RhoPosteriorOutcome,
+        Option<gam_problem::rho_posterior::RhoPosteriorEscalation>,
+    ) {
         // DATA types contract-downed to gam-problem (#1521); the adequacy /
         // escalation COMPUTATION (`rho_posterior_adequacy`,
         // `escalate_rho_posterior`) lives UP in the monolith
@@ -299,20 +289,25 @@ impl<'a> RemlState<'a> {
             RhoPosteriorNotComputed, RhoPosteriorOutcome, RhoProposalAdequacy,
         };
         if final_rho.is_empty() {
-            return Ok((RhoPosteriorOutcome::NotApplicable, None));
+            return (RhoPosteriorOutcome::NotApplicable, None);
         }
-        let escalator = registered_escalator()?;
+        let Some(escalator) = gam_problem::rho_posterior::rho_posterior_escalator() else {
+            return (
+                RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::EscalatorUnregistered),
+                None,
+            );
+        };
         let outer_hessian = match self.compute_lamlhessian_consistent(final_rho) {
             Ok(outer_hessian) => outer_hessian,
             Err(error) => {
-                return Ok((
+                return (
                     RhoPosteriorOutcome::NotComputed(
                         RhoPosteriorNotComputed::OuterHessianUnavailable {
                             reason: error.to_string(),
                         },
                     ),
                     None,
-                ));
+                );
             }
         };
         let cost = |rho: &Array1<f64>| {
@@ -429,7 +424,7 @@ impl<'a> RemlState<'a> {
             }
             _ => None,
         };
-        Ok((outcome, escalation))
+        (outcome, escalation)
     }
 
     /// The smoothing-parameter correction of the coefficient covariance,

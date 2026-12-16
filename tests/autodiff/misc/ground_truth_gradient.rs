@@ -52,7 +52,6 @@ fn fd_central(
     rho: &Array1<f64>,
     h: f64,
 ) -> Array1<f64> {
-    gam::init_parallelism();
     let mut g = Array1::<f64>::zeros(rho.len());
     for k in 0..rho.len() {
         let mut rp = rho.clone();
@@ -174,7 +173,6 @@ fn test_log_detgradient_formula() {
 
 #[test]
 fn test_lamlgradient_nonfirthwell_conditioned() {
-    gam::init_parallelism();
     let n = 220;
     let p = 8;
     let x = build_design(42, n, p);

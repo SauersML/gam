@@ -36,7 +36,14 @@ mod weibull_scaffold_direct_sum_1561;
 fn initialize_cpu_fitting() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        gam_inference::register_fit_hooks();
+        drop(
+            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
+                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
+            )),
+        );
+        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
+            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
+        ));
         // Match the public fitting startup's stack allowance for survival jets.
         rayon::ThreadPoolBuilder::new()
             .stack_size(64 << 20)

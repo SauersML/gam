@@ -38,15 +38,3 @@ pub mod skovgaard;
 pub use gam_terms::inference::smooth_test;
 pub use gam_terms::inference::structure_evidence;
 pub mod truncated_gaussian;
-
-/// Register the two computations that `gam-solve` reaches through hooks: the block correction of
-/// the smoothing criterion and the check of the smoothing parameters' posterior. A fit that needs
-/// one of them is refused without it. Only the first call has effect.
-pub fn register_fit_hooks() {
-    drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(
-        Box::new(hmc_io::HmcIoLaplaceMarginalCorrector),
-    ));
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-        Box::new(rho_posterior::HmcIoRhoPosteriorEscalator),
-    ));
-}

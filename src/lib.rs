@@ -81,7 +81,19 @@ pub fn init_parallelism() {
         gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
             crate::gpu::linalg_dispatch::CudaGemmDispatch,
         ));
-        gam_inference::register_fit_hooks();
+        // Register the deterministic block-local higher-order LAML corrector
+        // and the post-fit rho-posterior escalator into their neutral
+        // problem-tier contracts. The former uses paired Gauss-Hermite rules,
+        // not sampled draws: its value, analytic rho derivative, and numerical
+        // error certificate are all deterministic functions of the fit.
+        drop(
+            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
+                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
+            )),
+        );
+        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
+            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
+        ));
     });
 }
 

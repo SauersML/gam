@@ -545,7 +545,6 @@ fn estimation_error_to_pyerr_with_message(err: &EstimationError, message: String
         }
         EstimationError::GradientUnavailable { .. } => GradientUnavailableError::new_err(message),
         EstimationError::LayoutError(_) => LayoutError::new_err(message),
-        EstimationError::HookUnregistered { .. } => FitInvariantError::new_err(message),
         EstimationError::PrefitRankDeficientDesignDetected { .. }
         | EstimationError::PrefitUnpenalizedSpaceExceedsObservations { .. } => {
             ModelOverparameterizedError::new_err(message)

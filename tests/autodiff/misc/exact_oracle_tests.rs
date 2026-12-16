@@ -55,7 +55,6 @@ fn fd_grad_at(
     rho: f64,
     delta: f64,
 ) -> f64 {
-    gam::init_parallelism();
     let w = Array1::ones(y.len());
     let offset = Array1::zeros(y.len());
     let s_list = vec![BlockwisePenalty::new(0..2, Array2::eye(2))];
@@ -84,7 +83,6 @@ fn analytic_grad_at(
     opts: &ExternalOptimOptions,
     rho: f64,
 ) -> f64 {
-    gam::init_parallelism();
     let w = Array1::ones(y.len());
     let offset = Array1::zeros(y.len());
     let s_list = vec![BlockwisePenalty::new(0..2, Array2::eye(2))];
