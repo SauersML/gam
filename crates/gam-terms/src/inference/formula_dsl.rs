@@ -1025,6 +1025,12 @@ mod tests {
     }
 
     #[test]
+    fn equal_bounds_are_an_offset_and_not_a_constraint() {
+        let err = term_error("linear(x, min=1, max=1)");
+        assert!(err.contains("min < max") && err.contains("offset"), "got `{err}`");
+    }
+
+    #[test]
     fn canonical_formula_spellings_parse() {
         for term in [
             "s(x, bs=tps, k=8)",
@@ -2411,11 +2417,12 @@ fn parse_linear_constraint_bounds(
     let min = parse_optional_labeled_f64_option(options, "min", raw, "linear")?;
     let max = parse_optional_labeled_f64_option(options, "max", raw, "linear")?;
     if let (Some(min), Some(max)) = (min, max)
-        && (!min.is_finite() || !max.is_finite() || min > max)
+        && (!min.is_finite() || !max.is_finite() || min >= max)
     {
         return Err(FormulaDslError::InvalidArgument {
             reason: format!(
-                "linear coefficient constraints require finite min <= max, got min={min}, max={max}: {raw}"
+                "linear coefficient constraints require finite min < max, got min={min}, max={max} \
+                 (put a coefficient of known value into the offset): {raw}"
             ),
         }
         .into());
