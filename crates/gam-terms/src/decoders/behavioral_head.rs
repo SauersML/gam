@@ -154,6 +154,14 @@ impl BehavioralHead {
         self.y.len()
     }
 
+    pub fn labels(&self) -> &Array1<f64> {
+        &self.y
+    }
+
+    pub fn row_weights(&self) -> &Array1<f64> {
+        &self.w_row
+    }
+
     /// Number of head coefficients given latent dimension `d`: one
     /// `(1 + d)` block (intercept + per-axis loading) per η-channel.
     pub fn n_coeffs(&self, latent_dim: usize) -> usize {

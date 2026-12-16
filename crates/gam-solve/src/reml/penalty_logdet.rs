@@ -416,6 +416,32 @@ pub struct PenaltyPseudologdet {
     pub(crate) block_spans: Vec<PenaltyBlockSpan>,
 }
 
+/// `Y_k = WᵀS_kW` restricted to the W columns of one span. A diagonal
+/// penalty against a span whose W columns are scaled coordinate
+/// vectors gives a diagonal `Y_k`, stored as its diagonal.
+enum ReducedY {
+    Dense(Array2<f64>),
+    Diagonal(Array1<f64>),
+}
+
+struct ReducedPenalty {
+    span: Option<usize>,
+    /// First W column `y` is indexed from.
+    rank_offset: usize,
+    y: ReducedY,
+}
+
+impl ReducedPenalty {
+    /// A projection against every W column.
+    fn over_all_columns(y: Array2<f64>) -> Self {
+        Self {
+            span: None,
+            rank_offset: 0,
+            y: ReducedY::Dense(y),
+        }
+    }
+}
+
 impl PenaltyPseudologdet {
     /// Compute tr(A B) = Σ_i Σ_k A[i,k] B[k,i] without materializing the product.
     #[inline]
@@ -1662,11 +1688,13 @@ impl PenaltyPseudologdet {
         // `S_k` itself. See `reduced_from_root`.
         // These K projections are independent and dominate derivative time for
         // large bases, so evaluate them in parallel outside existing rayon jobs.
-        let project = |s: &Array2<f64>| -> Result<Array2<f64>, String> {
+        let project = |s: &Array2<f64>| -> Result<ReducedPenalty, String> {
             let root = psd_component_root(s.view())?;
-            Ok(Self::reduced_from_root(&root.dot(&self.w_factor)))
+            Ok(ReducedPenalty::over_all_columns(Self::reduced_from_root(
+                &root.dot(&self.w_factor),
+            )))
         };
-        let y_k: Result<Vec<Array2<f64>>, String> = if !gam_runtime::parallel::at_top_level() {
+        let y_k: Result<Vec<ReducedPenalty>, String> = if !gam_runtime::parallel::at_top_level() {
             s_k_matrices.iter().map(project).collect()
         } else {
             gam_runtime::parallel::fan_out(|| s_k_matrices.par_iter().map(project).collect())
@@ -1675,64 +1703,21 @@ impl PenaltyPseudologdet {
         // malformed input, not a numerical regime: fall back to the direct
         // contraction so this routine keeps its infallible signature and the
         // failure surfaces where the component is built.
-        let y_k: Vec<Array2<f64>> = match y_k {
+        let y_k: Vec<ReducedPenalty> = match y_k {
             Ok(y) => y,
             Err(reason) => {
                 log::debug!(
                     "penalty ρ-derivative root factorization failed ({reason}); falling back to \
                      the direct WᵀS_kW contraction, whose error grows like ε·κ(S_λ)"
                 );
-                s_k_matrices.iter().map(|s| self.reduced(s)).collect()
+                s_k_matrices
+                    .iter()
+                    .map(|s| ReducedPenalty::over_all_columns(self.reduced(s)))
+                    .collect()
             }
         };
 
-        // First derivatives: ∂_ρk L = λ_k tr(Y_k).
-        let first_vals: Vec<f64> = y_k
-            .iter()
-            .enumerate()
-            .map(|(idx, y)| lambdas[idx] * (0..self.rank).map(|i| y[[i, i]]).sum::<f64>())
-            .collect();
-        let mut det1 = Array1::<f64>::zeros(k);
-        for (idx, value) in first_vals.into_iter().enumerate() {
-            det1[idx] = value;
-        }
-
-        // Second derivatives: ∂²_ρk ρl L = δ_{kl} ∂_ρk L − λ_k λ_l tr(Y_k Y_l).
-        // Y_k is symmetric (W^T S_k W with S_k symmetric), so tr(Y_k Y_l) = tr(Y_k Y_l^T).
-        let pairs = (0..k).flat_map(|ki| (0..=ki).map(move |li| (ki, li)));
-        let pair_vals: Vec<(usize, usize, f64)> = if !gam_runtime::parallel::at_top_level() {
-            pairs
-                .map(|(ki, li)| {
-                    let tr_ab = Self::trace_dense_product(&y_k[ki], &y_k[li]);
-                    let mut val = -lambdas[ki] * lambdas[li] * tr_ab;
-                    if ki == li {
-                        val += det1[ki];
-                    }
-                    (ki, li, val)
-                })
-                .collect()
-        } else {
-            gam_runtime::parallel::fan_out(|| {
-                pairs
-                    .par_bridge()
-                    .map(|(ki, li)| {
-                        let tr_ab = Self::trace_dense_product(&y_k[ki], &y_k[li]);
-                        let mut val = -lambdas[ki] * lambdas[li] * tr_ab;
-                        if ki == li {
-                            val += det1[ki];
-                        }
-                        (ki, li, val)
-                    })
-                    .collect()
-            })
-        };
-        let mut det2 = Array2::<f64>::zeros((k, k));
-        for (ki, li, val) in pair_vals {
-            det2[[ki, li]] = val;
-            det2[[li, ki]] = val;
-        }
-
-        (det1, det2)
+        Self::rho_derivatives_from_reduced(&y_k, lambdas)
     }
 
     /// Block-local variant of `rho_derivatives()` that consumes canonical
@@ -1745,20 +1730,6 @@ impl PenaltyPseudologdet {
         let k = penalties.len();
         if k == 0 || self.rank == 0 {
             return (Array1::zeros(k), Array2::zeros((k, k)));
-        }
-
-        /// `Y_k = WᵀS_kW` restricted to the W columns of one span. A diagonal
-        /// penalty against a span whose W columns are scaled coordinate
-        /// vectors gives a diagonal `Y_k`, stored as its diagonal.
-        enum ReducedY {
-            Dense(Array2<f64>),
-            Diagonal(Array1<f64>),
-        }
-        struct ReducedPenalty {
-            span: Option<usize>,
-            /// First W column `y` is indexed from.
-            rank_offset: usize,
-            y: ReducedY,
         }
 
         // `CanonicalPenalty::root` IS the `rank_k × block_dim` factor with
@@ -1821,11 +1792,7 @@ impl PenaltyPseudologdet {
                 } else {
                     w_block.t().dot(&penalty.local.dot(&w_block))
                 };
-                ReducedPenalty {
-                    span: None,
-                    rank_offset: 0,
-                    y: ReducedY::Dense(y),
-                }
+                ReducedPenalty::over_all_columns(y)
             }
         };
 
@@ -1835,6 +1802,15 @@ impl PenaltyPseudologdet {
             gam_runtime::parallel::fan_out(|| penalties.par_iter().map(project).collect())
         };
 
+        Self::rho_derivatives_from_reduced(&y_k, lambdas)
+    }
+
+    /// `∂_ρk L = λ_k tr(Y_k)` and `∂²_ρk ρl L = δ_kl ∂_ρk L − λ_k λ_l tr(Y_k Y_l)`.
+    fn rho_derivatives_from_reduced(
+        y_k: &[ReducedPenalty],
+        lambdas: &[f64],
+    ) -> (Array1<f64>, Array2<f64>) {
+        let k = y_k.len();
         let mut det1 = Array1::<f64>::zeros(k);
         for (idx, reduced) in y_k.iter().enumerate() {
             let tr: f64 = match &reduced.y {

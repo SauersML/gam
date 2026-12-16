@@ -524,15 +524,7 @@ pub(crate) fn run_outer_with_plan(
     the_plan: &OuterPlan,
     allow_certify_reseed: bool,
 ) -> Result<PlanRunOutcome, EstimationError> {
-    // Derivative/IFT masking belongs to the model domain, never to a temporary
-    // active-set search face. In particular, freezing a model-lower-rail
-    // coordinate creates a singleton search interval whose "upper" endpoint
-    // is still the MODEL LOWER bound; recording it as an active model upper
-    // bound silently erases the feasible inward derivative (#2514).
     let model_domain_bounds = outer_model_domain_bounds_template(config, cap.n_params);
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &model_domain_bounds.1,
-    );
     let bounds_template = outer_search_bounds_template(config, cap.n_params);
     let seed_as_generated = project_to_bounds(
         &outer_start_point(config, cap.n_params, &model_domain_bounds)?,

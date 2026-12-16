@@ -356,7 +356,6 @@ impl<'a> GamWorkingModel<'a> {
                 }
             }
         };
-        let factor = Arc::new(factor);
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
     }
@@ -379,19 +378,19 @@ impl<'a> GamWorkingModel<'a> {
             ))
         };
         if let Some(factor) = self.firth_design_factor.as_ref() {
-            if rows.end > factor.x_dense.nrows()
-                || out.dim() != (rows.len(), factor.x_dense.ncols())
+            if rows.end > factor.x().nrows()
+                || out.dim() != (rows.len(), factor.x().ncols())
             {
                 crate::bail_invalid_estim!(
                     "PIRLS square-root Firth design rows {:?} do not fit design={}x{} into chunk={}x{}",
                     rows,
-                    factor.x_dense.nrows(),
-                    factor.x_dense.ncols(),
+                    factor.x().nrows(),
+                    factor.x().ncols(),
                     out.nrows(),
                     out.ncols()
                 );
             }
-            out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
+            out.assign(&factor.x().slice(ndarray::s![rows, ..]));
             return Ok(());
         }
         match &self.coordinate_design {

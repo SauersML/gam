@@ -3556,7 +3556,6 @@ impl WorkingModelSurvival {
             deriv_provider: reparam_inner.deriv_provider,
             firth: None,
             nullspace_dim: None,
-            barrier_config: None,
             ext_coords: Vec::new(),
             ext_coord_pair_fn: None,
             rho_ext_pair_fn: None,

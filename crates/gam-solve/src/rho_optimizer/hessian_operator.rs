@@ -82,10 +82,11 @@ impl HessianOperator for RhoBlockAdditiveHessian {
 /// and `RepeatedHvp` pay Hessian-vector products per column, the work a
 /// matrix-free solver exists to avoid, so they stay matrix-free at any `k`.
 pub(crate) fn operator_hessian_densifies(op: &dyn HessianOperator) -> bool {
-    let dense_bytes =
-        crate::estimate::reml::reml_outer_engine::saturating_f64_matrix_bytes(op.dim(), op.dim());
-    op.materialization() == HessianMaterialization::Explicit
-        && dense_bytes
-            <= gam_runtime::resource::ResourcePolicy::default_library()
-                .max_single_materialization_bytes
+    op.materialization() == HessianMaterialization::Explicit && dense_hessian_fits(op.dim())
+}
+
+/// Whether a `k × k` matrix fits the process's single-materialization cap.
+pub(crate) fn dense_hessian_fits(k: usize) -> bool {
+    k.saturating_mul(k).saturating_mul(size_of::<f64>())
+        <= gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes
 }

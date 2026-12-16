@@ -50,15 +50,7 @@ use faer::Side;
 mod mixed;
 mod scalar_third;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
-use gam_linalg::lanczos::{SymmetricLanczosOptions, symmetric_lanczos_eigenpairs};
 use ndarray::{Array1, Array2, ArrayView2};
-use std::collections::HashMap;
-use std::sync::Arc;
-
-#[inline]
-pub(crate) fn norm2_slice(a: &[f64]) -> f64 {
-    a.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
 
 /// Replace both triangles of a dense square matrix by their arithmetic mean.
 ///
@@ -244,14 +236,8 @@ pub(crate) fn floored_inverse(lam: f64, floor: f64) -> f64 {
 /// The Jeffreys eigenvalue antiderivative `g(λ; floor)` whose derivative is
 /// exactly [`floored_inverse`] — i.e. `d/dλ g = floored_inverse(λ, floor)`.
 ///
-/// This is the SINGLE source of the per-eigenvalue value branches the
-/// `Φ = ½ Σ_i g(λ_i)` accumulation in [`joint_jeffreys_term`] computes inline;
-/// it is factored out so the `½ log|H_id|₊`-style **criterion atom**
-/// (`JeffreysLogdetAtom`) can emit its VALUE (`½ Σ g`) and its frozen
-/// directional DERIVATIVE (`½ Σ floored_inverse(λ) · Ṽ_ii`, the `tr(H_id⁺ Ḣ)`
-/// trace) as projections of one spectrum — value and gradient cannot desync
-/// because `g` and `g' = floored_inverse` are pinned here (the gam#787/#785
-/// value↔gradient-consistency invariant, now structural). The four branches
+/// The value [`gated_spectral_sum`] and its slope [`gated_spectral_rate`] both
+/// read this pair, so they cannot disagree (gam#787, gam#785). The four branches
 /// mirror the documentation on [`floored_inverse`] exactly:
 ///
 ///   * `λ ≥ Λ`:           `g = ln Λ + 1 − Λ/λ`        (TOP saturation);
@@ -497,6 +483,60 @@ pub(crate) fn floored_inverse_floor_third_sensitivity(lam: f64, floor: f64) -> f
             + profile.monomial(3, 3))
             / floor.powi(4)
     }
+}
+
+/// `G · ½ Σ_i g(λ_i; floor)`, the gate-scaled Jeffreys log-volume.
+fn gated_spectral_sum(evals: &Array1<f64>, floor: f64, gate_weight: f64) -> f64 {
+    let sum: f64 = evals
+        .iter()
+        .map(|&lam| jeffreys_antiderivative(lam, floor))
+        .sum();
+    gate_weight * 0.5 * sum
+}
+
+/// The derivative of [`gated_spectral_sum`] at a fixed gate, along a drift
+/// `Ṽ = VᵀḢ_idV` in the eigenbasis and the floor's own rate:
+/// `G · ½ [Σ_i g'(λ_i) Ṽ_ii + Σ_i ∂_floor g(λ_i) · floor_rate]`.
+fn gated_spectral_rate(
+    evals: &Array1<f64>,
+    floor: f64,
+    gate_weight: f64,
+    drift: &Array2<f64>,
+    floor_rate: f64,
+) -> f64 {
+    let mut trace: f64 = evals
+        .iter()
+        .zip(drift.diag())
+        .map(|(&lam, &rate)| floored_inverse(lam, floor) * rate)
+        .sum();
+    if floor_rate != 0.0 {
+        trace += floor_rate
+            * evals
+                .iter()
+                .map(|&lam| jeffreys_antiderivative_floor_sensitivity(lam, floor))
+                .sum::<f64>();
+    }
+    gate_weight * 0.5 * trace
+}
+
+/// `−½ G Σ_ij Ψ_ij (Ṽ_a)_ij (Ṽ_b)_ij`, the divided-difference part of `−∇²Φ`,
+/// with `Ψ` = [`floored_inverse_divided_differences`] of the same spectrum.
+fn divided_difference_curvature(
+    psi: &Array2<f64>,
+    gate_weight: f64,
+    drifts: &[Array2<f64>],
+) -> Array2<f64> {
+    let mut rows = Array2::<f64>::zeros((drifts.len(), psi.len()));
+    let mut weighted = rows.clone();
+    for (axis, drift) in drifts.iter().enumerate() {
+        for (col, (&entry, &psi_ij)) in drift.iter().zip(psi).enumerate() {
+            rows[[axis, col]] = entry;
+            weighted[[axis, col]] = psi_ij * entry;
+        }
+    }
+    let mut curvature = gam_linalg::faer_ndarray::fast_abt(&weighted, &rows);
+    curvature.mapv_inplace(|v| -0.5 * gate_weight * v);
+    curvature
 }
 
 /// Daleckii–Krein divided-difference matrix of the floored signed inverse on
@@ -957,369 +997,47 @@ pub(crate) fn conditioning_gate_weight_fourth(
     )
 }
 
-/// Safety factor by which the CONSERVATIVE spectral bounds must clear each
-/// conditioning gate before the cheap pre-check is allowed to declare the term
-/// skippable. The Lanczos bounds below are already one-sided-conservative
-/// (`λ_min` is bounded from BELOW, `λ_max` from ABOVE — see
-/// [`cheap_conditioning_bounds`]), so a clearance factor of `1` would already be
-/// correct; we demand an extra `8×` margin purely as defense-in-depth against
-/// round-off in the bound arithmetic and against a `k`-step subspace that has not
-/// yet resolved the extreme Ritz pair. The cost of being wrong is asymmetric:
-/// a false SKIP omits the curvature that prevents non-convergence (unacceptable),
-/// whereas a false FALL-THROUGH merely pays the exact dense path we would have
-/// paid anyway. The margin is therefore set firmly on the safe side.
-pub(crate) const CHEAP_PRECHECK_SAFETY_MARGIN: f64 = 8.0;
-
-/// Number of Lanczos steps for the cheap conditioning pre-check. A handful of
-/// steps with full reorthogonalization resolves the extreme Ritz pair to far
-/// better than the `8×` safety margin on the realistic spectra here (a
-/// well-conditioned joint information whose `λ_min` we only need to certify is
-/// `≳ 8` and whose ratio we only need to certify is `≳ 8e-8`), while keeping the
-/// pre-check at `O(p·k)` matvecs — negligible against the `O(p³)`/dense-`H_id`
-/// path it guards. [`jeffreys_term_skippable`] runs the bounds only when `p`
-/// exceeds this count: at or below it the Krylov space is the whole space, and
-/// the bounds would cost what the exact spectrum does.
-pub(crate) const CHEAP_PRECHECK_LANCZOS_STEPS: usize = 12;
-
-/// Relative residual below which an extreme Ritz pair counts as "converged" and
-/// its residual-augmented eigenvalue bound may be trusted. Measured against the
-/// spectral scale `θ_max` (floored at 1): once `‖H y − θ y‖ ≤ 1e-3·scale`, the
-/// extreme eigenvalue is resolved to three digits, far tighter than the `8×`
-/// safety margin the skip decision then applies. An unresolved residual returns
-/// `None` so the caller falls through to the exact dense path.
-pub(crate) const CHEAP_PRECHECK_RITZ_REL_TOL: f64 = 1e-3;
-
-/// Conservative extreme-eigenvalue bounds `(λ_min_lower, λ_max_upper)` for the
-/// reduced information `H_id = Z_Jᵀ H Z_J` on the FULL span (`Z_J = I`, so
-/// `H_id = H`), computed MATRIX-FREE from a Hessian-vector product `hv` and the
-/// dimension `p`, WITHOUT ever forming the dense `H_id` or its eigendecomposition.
+/// Whether the Jeffreys term is provably the zero term at this Hessian. `dense` forms `H`, or
+/// declines with `None`.
 ///
-/// METHOD. `k`-step Lanczos with FULL reorthogonalization builds a symmetric
-/// tridiagonal `T_k` from a dense aperiodic start vector. With full reorth the
-/// factorization `H Q_k = Q_k T_k + β_k q_{k+1} e_kᵀ` holds exactly, so each Ritz
-/// pair `(θ_i, y_i)` has the SHARP residual `‖H(Q_k y_i) − θ_i (Q_k y_i)‖ =
-/// β_k·|e_kᵀ y_i| =: res_i` (Saad, *Numerical Methods for Large Eigenvalue
-/// Problems*, §6; Parlett, *The Symmetric Eigenvalue Problem*). The residual
-/// eigenvalue bound then guarantees a true eigenvalue of `H` within `res_i` of
-/// `θ_i`.
+/// The conditioning gate is off once `λ_min` reaches both [`CONDITIONING_GATE_ABSOLUTE_CLEAR`] and
+/// [`CONDITIONING_GATE_RELATIVE_CLEAR`]`·λ_max`. `λ_max ≤ ‖H‖_F`, and a Cholesky factor of `H − τI`
+/// proves `λ_min ≥ τ` up to its backward error `γ·tr H` (Higham, *ASNA* 2nd ed., Thm 10.3), so one
+/// factorization decides. A few products with `H` cannot: a small Ritz residual places some
+/// eigenvalue near the Ritz value and says nothing about a smaller one. When the factorization
+/// fails, `H` is declined or its memory is refused, nothing is proved and the exact term runs.
 ///
-/// CONSERVATIVE one-sided bounds. The EXTREME Ritz pairs converge FIRST under
-/// Lanczos (Kaniel–Paige); the TRUST GATE below requires the extreme residuals to
-/// be small relative to the spectral scale `θ_max` before trusting the estimate,
-/// which (with full reorth, so spurious/ghost eigenvalues cannot arise) means the
-/// Krylov space has resolved BOTH ends of the spectrum — hence `θ_min`/`θ_max`
-/// ARE `λ_min`/`λ_max` to within `res_min`/`res_max`. We therefore return:
-///   * `λ_min(H) ≥ θ_min − res_min`  (LOWER bound on the smallest eigenvalue),
-///   * `λ_max(H) ≤ θ_max + res_max`  (UPPER bound on the largest eigenvalue).
-/// These bias the conditioning estimate toward "looks WORSE-conditioned than it
-/// is" — the direction that makes a SKIP decision safe: if even these pessimistic
-/// bounds clear the gate (with the caller's extra `8×` margin), the true spectrum
-/// clears it by more.
-///
-/// Returns `None` — forcing the caller to fall through to the EXACT dense path —
-/// whenever the estimate cannot be trusted: a non-finite/degenerate Krylov space
-/// (zero-start collapse) OR an UNCONVERGED extreme Ritz pair (`res_min`/`res_max`
-/// not small). The latter is the critical safety valve: if the cheap iteration
-/// has not resolved the bottom of the spectrum it NEVER authorises a skip, so a
-/// hidden small eigenvalue cannot be missed — the term is then formed exactly.
-pub(crate) fn cheap_conditioning_bounds<HvFn>(
-    mut hv: HvFn,
-    p: usize,
-) -> Result<Option<(f64, f64)>, String>
+/// The gate itself reads the reduced information `Z_JᵀHZ_J`. For orthonormal `Z_J` the spectrum of
+/// that matrix lies inside `H`'s (Cauchy interlacing), so a proof on `H` holds on every span
+/// (gam#2612).
+pub fn jeffreys_term_skippable<DenseFn>(p: usize, dense: DenseFn) -> Result<bool, String>
 where
-    HvFn: FnMut(&Array1<f64>) -> Result<Array1<f64>, String>,
-{
-    if p == 0 {
-        return Ok(None);
-    }
-    let steps = CHEAP_PRECHECK_LANCZOS_STEPS.min(p);
-    // Deterministic dense start vector with a NON-UNIFORM, aperiodic pattern. A
-    // plain all-ones vector is orthogonal to any eigenvector whose entries sum to
-    // zero — a symmetry an exactly-balanced Fisher information could exhibit,
-    // which would hide that eigenvalue from the Krylov space. Seeding each entry
-    // from an irrational-rotation sequence (`frac(i·φ) − ½`, φ the golden ratio)
-    // gives a deterministic, reproducible (no RNG in the hot path) start that has
-    // a non-zero component along every eigenvector for any realistic operator, so
-    // the extreme Ritz pairs are resolved and the trust gate below is meaningful.
-    let mut q0 = vec![0.0_f64; p];
-    let golden = 0.618_033_988_749_894_8_f64; // frac(golden ratio)
-    for (i, qi) in q0.iter_mut().enumerate() {
-        let frac = ((i as f64 + 1.0) * golden).fract();
-        *qi = frac - 0.5;
-    }
-    let q_norm = norm2_slice(&q0);
-    if !(q_norm.is_finite() && q_norm > 0.0) {
-        return Ok(None);
-    }
-    // Single shared matrix-free Lanczos primitive with FULL reorthogonalization,
-    // so `H Q_k = Q_k T_k + β_k q_{k+1} e_kᵀ` holds exactly and the per-Ritz-pair
-    // residual `β_k·|e_kᵀ y_i|` (read from `residual_norm` and the last row of the
-    // Ritz vectors below) is a SHARP eigenvalue bound. A matvec/HVP failure or a
-    // non-finite iterate surfaces as `None` (caller falls through to the exact
-    // dense path), preserving the conservative "never authorise a skip on an
-    // unconverged check" contract.
-    let mut hv_failed: Option<String> = None;
-    let eigen = match symmetric_lanczos_eigenpairs(
-        p,
-        &q0,
-        SymmetricLanczosOptions {
-            max_steps: steps,
-            // Lucky-breakdown floor: stop (β_k reported as 0 ⇒ EXACT Ritz
-            // spectrum, tight bounds) once the next Lanczos vector is at the
-            // machine-precision noise floor of a unit-norm start, before any
-            // divide-by-≈0 can pollute the basis. Conservative: a non-breakdown
-            // small residual still propagates as a faithful (small) bound below.
-            residual_tol: f64::EPSILON,
-            local_reorthogonalize: false,
-            full_reorthogonalize: true,
-        },
-        |q, out| {
-            let qv = Array1::from_vec(q.to_vec());
-            let w = match hv(&qv) {
-                Ok(w) => w,
-                Err(e) => {
-                    hv_failed = Some(e);
-                    return Err("cheap_conditioning_bounds: HVP failed".to_string());
-                }
-            };
-            if w.len() != p || w.iter().any(|x| !x.is_finite()) {
-                return Err(
-                    "cheap_conditioning_bounds: HVP produced non-finite/ill-sized output"
-                        .to_string(),
-                );
-            }
-            out.copy_from_slice(w.as_slice().ok_or_else(|| {
-                "cheap_conditioning_bounds: HVP output not contiguous".to_string()
-            })?);
-            Ok(())
-        },
-    ) {
-        Ok(eigen) => eigen,
-        Err(_) => {
-            // Propagate a genuine HVP error to the caller; treat a Lanczos
-            // numerical degeneracy (zero-start collapse, non-finite iterate) as
-            // an untrusted estimate and fall through to the exact path.
-            if let Some(e) = hv_failed {
-                return Err(e);
-            }
-            return Ok(None);
-        }
-    };
-    let ritz = eigen.eigenvalues;
-    let ritz_vecs = eigen.eigenvectors;
-    let last_residual_norm = eigen.residual_norm;
-    let k = ritz.len();
-    if k == 0 {
-        return Ok(None);
-    }
-    // Index of the smallest / largest Ritz value and the eigenvector last
-    // components, which give the SHARP per-pair residual `β_k·|e_kᵀ y_i|` ≤ β_k.
-    let mut idx_min = 0usize;
-    let mut idx_max = 0usize;
-    for i in 1..k {
-        if ritz[i] < ritz[idx_min] {
-            idx_min = i;
-        }
-        if ritz[i] > ritz[idx_max] {
-            idx_max = i;
-        }
-    }
-    let theta_min = ritz[idx_min];
-    let theta_max = ritz[idx_max];
-    if !theta_min.is_finite() || !theta_max.is_finite() {
-        return Ok(None);
-    }
-    // Sharp Ritz residuals: `‖H y_i − θ_i y_i‖ = β_k·|e_kᵀ y_i|` (β_k =
-    // last_residual_norm, the norm of the unnormalised next Lanczos vector). The
-    // last row of `ritz_vecs` holds `e_kᵀ y_i` for every Ritz pair.
-    let last_row = k - 1;
-    let res_min = last_residual_norm * ritz_vecs[[last_row, idx_min]].abs();
-    let res_max = last_residual_norm * ritz_vecs[[last_row, idx_max]].abs();
-    // TRUST GATE (Krylov near-invariance). With FULL reorthogonalization the
-    // Lanczos factorization satisfies `H Q_k = Q_k T_k + β_k q_{k+1} e_kᵀ` exactly,
-    // and the EXTREME Ritz pairs converge FIRST (Kaniel–Paige). When the extreme
-    // residuals are small relative to the spectral scale θ_max, the Krylov space
-    // has resolved the spectrum's ENDS, so `θ_min`/`θ_max` are faithful estimates
-    // of `λ_min`/`λ_max` and the residual-augmented one-sided bounds below are
-    // sound. When a residual is NOT small (the bottom of the spectrum is
-    // unresolved — e.g. a start vector poorly aligned with the extreme
-    // eigenspace), we return `None` so the caller CONSERVATIVELY falls through to
-    // the exact dense path rather than trusting an unconverged estimate. This is
-    // the safety valve: an unconverged cheap check never authorises a skip.
-    let scale = theta_max.abs().max(1.0);
-    let converged_tol = CHEAP_PRECHECK_RITZ_REL_TOL * scale;
-    if res_min > converged_tol || res_max > converged_tol {
-        return Ok(None);
-    }
-    // Conservative one-sided bounds. Subtract/ add the SHARP residual: there is a
-    // true eigenvalue of `H` within `res_min` of `θ_min` and within `res_max` of
-    // `θ_max` (residual eigenvalue bound), and with the extreme pairs converged
-    // these ARE the extreme eigenvalues, so:
-    //   λ_min(H) ≥ θ_min − res_min,   λ_max(H) ≤ θ_max + res_max.
-    let lambda_min_lb = theta_min - res_min;
-    let lambda_max_ub = theta_max + res_max;
-    Ok(Some((lambda_min_lb, lambda_max_ub)))
-}
-
-/// Cheap MATRIX-FREE pre-check answering "is the Jeffreys term provably
-/// SKIPPABLE here?" using only Hessian-vector products against the full-span
-/// reduced information `H_id = H` — WITHOUT forming the dense `H_id` or running
-/// the `O(p³)` eigendecomposition in [`joint_jeffreys_term`].
-///
-/// Returns `true` ONLY when the CONSERVATIVE spectral bounds from
-/// `cheap_conditioning_bounds` clear BOTH conditioning gates with the
-/// `CHEAP_PRECHECK_SAFETY_MARGIN` safety factor, i.e. the fit is so clearly
-/// well-conditioned that the exact gate is certain to skip too. In that case the
-/// caller may return the EXACT-ZERO term (byte-identical to the gated-off dense
-/// path) without forming anything dense. Returns `false` (the conservative
-/// default) whenever the cheap bounds are unresolved, non-positive, or merely
-/// close to the gate — the caller then falls through to the exact dense
-/// formation + gate, so the term is still computed exactly wherever it might be
-/// needed.
-///
-/// CORRECTNESS. `cheap_conditioning_bounds` returns `λ_min_lb ≤ λ_min(H)` and
-/// `λ_max_ub ≥ λ_max(H)`. Hence
-///   `λ_min(H) ≥ λ_min_lb` and `λ_min(H)/λ_max(H) ≥ λ_min_lb/λ_max_ub`,
-/// so when `λ_min_lb ≥ MARGIN·CONDITIONING_GATE_ABSOLUTE` and
-/// `λ_min_lb/λ_max_ub ≥ MARGIN·CONDITIONING_GATE_RELATIVE` the TRUE spectrum
-/// satisfies the exact `conditioning_gate_skips` predicate by at least `MARGIN×`
-/// — the exact path would skip, so skipping cheaply is byte-identical. The
-/// converse cases never skip, preserving exactness where the term bites.
-///
-/// AND THIS DOES NOT DEPEND ON `Z_J = I` (gam#2612). The gate is evaluated on
-/// the REDUCED information `H_id = Z_Jᵀ H Z_J`, and for any `Z_J` with
-/// orthonormal columns the Rayleigh quotient bounds (Cauchy interlacing) give
-///   `λ_min(H_id) ≥ λ_min(H)` and `λ_max(H_id) ≤ λ_max(H)`,
-/// so both the absolute and the relative conditioning of `H_id` are at least as
-/// good as `H`'s:
-///   `λ_min(H_id) ≥ λ_min_lb` and `λ_min(H_id)/λ_max(H_id) ≥ λ_min_lb/λ_max_ub`.
-/// A skip certified from `H`'s bounds therefore certifies the reduced gate on
-/// ANY span, and a family that scopes `Z_J` to the directions its penalty does
-/// not reach keeps this pre-check exactly as safe as it was on the full span.
-pub(crate) fn jeffreys_term_skippable_via_matvec<HvFn>(hv: HvFn, p: usize) -> Result<bool, String>
-where
-    HvFn: FnMut(&Array1<f64>) -> Result<Array1<f64>, String>,
-{
-    let (lambda_min_lb, lambda_max_ub) = match cheap_conditioning_bounds(hv, p)? {
-        Some(bounds) => bounds,
-        None => return Ok(false),
-    };
-    if !(lambda_min_lb.is_finite() && lambda_max_ub.is_finite()) {
-        return Ok(false);
-    }
-    // The conservative lower bound must itself be positive (and large) — a
-    // non-positive `λ_min_lb` cannot certify SPD/well-conditioned, so never skip.
-    if lambda_min_lb <= 0.0 || lambda_max_ub <= 0.0 {
-        return Ok(false);
-    }
-    // A full skip now requires the SMOOTH weight to be exactly 0, i.e. the
-    // spectrum must clear the UPPER (`*_CLEAR`) knots of both ramps — not merely
-    // the lower (firing) thresholds. The conservative bounds must clear those
-    // upper knots by the safety margin.
-    let absolute_clears =
-        lambda_min_lb >= CHEAP_PRECHECK_SAFETY_MARGIN * CONDITIONING_GATE_ABSOLUTE_CLEAR;
-    let relative_clears = lambda_min_lb / lambda_max_ub
-        >= CHEAP_PRECHECK_SAFETY_MARGIN * CONDITIONING_GATE_RELATIVE_CLEAR;
-    Ok(absolute_clears && relative_clears)
-}
-
-/// EXACT dense counterpart to `jeffreys_term_skippable_via_matvec`, which
-/// [`jeffreys_term_skippable`] consults when the bounds do not certify. On the
-/// full span (`Z_J = I`, so `H_id = H`) the conditioning gate
-/// depends only on `H`'s extreme eigenvalues, so this eigendecomposes `H` EXACTLY
-/// and returns whether `conditioning_gate_weight` is exactly `0` — i.e. whether
-/// the term [`joint_jeffreys_term`] would form is exactly the zero term. A `true`
-/// here is therefore byte-identical to forming the gated-off term, with NO
-/// conservative margin needed (the eigenvalues are exact, not bounded).
-///
-/// On a NARROWER span (gam#2612) the answer stays sound rather than exact: by
-/// Cauchy interlacing `λ_min(Z_JᵀHZ_J) ≥ λ_min(H)` and `λ_max(Z_JᵀHZ_J) ≤
-/// λ_max(H)`, so the reduced information is at least as well conditioned both
-/// absolutely and relatively, and a `true` from `H`'s exact spectrum still
-/// certifies that the reduced gate is off. The direction that would be unsound —
-/// skipping when the REDUCED spectrum is worse than the full one — cannot occur.
-///
-/// This is what lets a fit SKIP the always-on Jeffreys term on its
-/// well-conditioned cycles instead of paying the full `O(p·n·special-fn)` all-axes
-/// directional-derivative sweep (and its per-row allocations) — the per-cycle /
-/// per-outer-eval cost behind the constant-scale survival location-scale #1389
-/// non-termination, where a bounded `n=300` fit ran past the 600s per-test CI cap.
-/// On a genuinely near-separating cycle the gate weight is non-zero and this
-/// returns `false`, so the exact term still fires exactly where the curvature is
-/// needed. The behaviour before #1389 — an unconditional "never skip" on small
-/// systems — assumed the exact dense path was cheap, which is true for the
-/// eigendecomposition but NOT for the family's all-axes directional-derivative
-/// sweep that the un-skipped term forces on every cycle.
-pub(crate) fn jeffreys_term_skippable_dense(h: ArrayView2<'_, f64>) -> Result<bool, String> {
-    let p = h.nrows();
-    if p == 0 || h.ncols() != p {
-        // No system / non-square: nothing to certify, fall through to the exact path.
-        return Ok(false);
-    }
-    // Symmetrize defensively: the joint Hessian is symmetric up to round-off, and
-    // `eigh` reads one triangle — averaging the two makes the spectrum independent
-    // of which triangle is trusted.
-    let mut h_sym = h.to_owned();
-    symmetrize_contiguous(&mut h_sym);
-    let (evals, _evecs) = h_sym.eigh(Side::Lower).map_err(|e| {
-        format!("jeffreys_term_skippable_dense: reduced-information eigendecomposition failed: {e}")
-    })?;
-    let lambda_max = evals.iter().copied().fold(0.0_f64, f64::max);
-    let lambda_min = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    if !(lambda_min.is_finite() && lambda_max.is_finite()) {
-        return Ok(false);
-    }
-    // Skip iff the term's OWN conditioning gate is exactly off at this spectrum —
-    // the same predicate `joint_jeffreys_term` applies, so skipping is exact.
-    Ok(conditioning_gate_weight(lambda_min, lambda_max) == 0.0)
-}
-
-/// Whether the Jeffreys term is provably the zero term at this Hessian.
-///
-/// Two certificates run cheapest first, and a `true` from either is
-/// byte-identical to forming the gated-off term:
-///
-/// - When `p` exceeds `CHEAP_PRECHECK_LANCZOS_STEPS`,
-///   `jeffreys_term_skippable_via_matvec` bounds the spectrum from that many
-///   products `hv`. At or below it the Krylov space is the whole space, so the
-///   bounds would cost what the exact spectrum does, and they do not run.
-/// - When the bounds do not certify, `dense` forms `H` (or declines with `None`)
-///   and `jeffreys_term_skippable_dense` decides from its exact spectrum. The
-///   two `p × p` copies are charged on the memory ledger, and a refused charge
-///   certifies nothing.
-///
-/// No joint dimension selects between them (#2900). A cycle neither certifies
-/// forms the term, whose own gate forms and eigendecomposes the same
-/// information, so the exact spectrum costs that cycle at most one more
-/// formation, while a well-conditioned cycle the bounds' margin refuses skips
-/// the formation and the all-axes derivatives it would build.
-pub fn jeffreys_term_skippable<HvFn, DenseFn>(
-    hv: HvFn,
-    p: usize,
-    dense: DenseFn,
-) -> Result<bool, String>
-where
-    HvFn: FnMut(&Array1<f64>) -> Result<Array1<f64>, String>,
     DenseFn: FnOnce() -> Result<Option<Array2<f64>>, String>,
 {
-    if p > CHEAP_PRECHECK_LANCZOS_STEPS && jeffreys_term_skippable_via_matvec(hv, p)? {
-        return Ok(true);
-    }
     let reservation = match gam_runtime::resource::MemoryGovernor::global()
-        .try_reserve_dense_f64_copies(p, p, 2, "Jeffreys exact conditioning pre-check")
+        .try_reserve_dense_f64_copies(p, p, 2, "Jeffreys conditioning pre-check")
     {
         Ok(reservation) => reservation,
         Err(refusal) => {
-            log::trace!("[Jeffreys pre-check] exact spectrum not formed: {refusal}");
+            log::trace!("[Jeffreys pre-check] H not formed: {refusal}");
             return Ok(false);
         }
     };
-    let skippable = match dense()? {
-        Some(h) => jeffreys_term_skippable_dense(h.view())?,
-        None => false,
+    let Some(mut h) = dense()? else {
+        return Ok(false);
     };
+    symmetrize_contiguous(&mut h);
+    let norm = h.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let trace = h.diag().iter().map(|value| value.abs()).sum::<f64>();
+    let shift = CONDITIONING_GATE_ABSOLUTE_CLEAR.max(CONDITIONING_GATE_RELATIVE_CLEAR * norm)
+        + gam_linalg::roundoff::accumulation_band(p + 3, trace);
+    if !(norm.is_finite() && shift.is_finite()) {
+        return Ok(false);
+    }
+    h.diag_mut().mapv_inplace(|value| value - shift);
+    let proved = h.cholesky(Side::Lower).is_ok();
     drop(reservation);
-    Ok(skippable)
+    Ok(proved)
 }
 
 /// Orthonormal basis of one block's Jeffreys span.
@@ -1990,28 +1708,12 @@ impl JointJeffreysPlan {
     }
 
     /// `Φ = G · ½ Σ_i g(λ_i; floor)` — the gated Jeffreys value this spectrum
-    /// carries, emitted through the same `JeffreysLogdetAtom` projection the
-    /// full value/gradient/curvature term uses, so a value-only evaluation of
-    /// a trial point and the triple at the incumbent cannot disagree.
+    /// carries. The full term reads this same method.
     pub fn value(&self) -> f64 {
         if !self.is_active() {
             return 0.0;
         }
-        super::atoms::CriterionAtom::value(&self.value_atom())
-    }
-
-    fn value_atom(&self) -> super::atoms::JeffreysLogdetAtom {
-        super::atoms::JeffreysLogdetAtom {
-            eigvals: self.evals.clone(),
-            floor: self.floor,
-            gate_weight: self.gate_weight,
-            reduced_drift: HashMap::new(),
-            floor_drift: HashMap::new(),
-            stratum: super::atoms::StratumFingerprint {
-                kept_rank: self.reduced_dim,
-                min_relative_eigengap: 0.0,
-            },
-        }
+        gated_spectral_sum(&self.evals, self.floor, self.gate_weight)
     }
 
     /// The rounding ONE evaluation of [`Self::value`] carries (gam#2718).
@@ -2442,33 +2144,13 @@ impl JointJeffreysPlan {
         let dz = pert_info.dot(&self.z_j);
         let d_red = self.z_j.t().dot(&dz);
         let a_pert = self.evecs.t().dot(&d_red).dot(&self.evecs);
-        let mut reduced_drift: HashMap<usize, Arc<Array2<f64>>> = HashMap::with_capacity(1);
-        reduced_drift.insert(0, Arc::new(a_pert.clone()));
-        let mut floor_drift: HashMap<usize, f64> = HashMap::new();
-        if self.floor_in_relative_regime {
-            floor_drift.insert(
-                0,
-                REDUCED_INFO_RELATIVE_FLOOR * a_pert[[self.idx_max, self.idx_max]],
-            );
-        }
-        // `G·½[Σ d_i Ṽ_ii + floor-response]` via the same atom the value emits.
-        let atom = super::atoms::JeffreysLogdetAtom {
-            eigvals: self.evals.clone(),
-            floor: self.floor,
-            gate_weight: self.gate_weight,
-            reduced_drift,
-            floor_drift,
-            stratum: super::atoms::StratumFingerprint {
-                kept_rank: m,
-                min_relative_eigengap: 0.0,
-            },
+        let floor_rate = if self.floor_in_relative_regime {
+            REDUCED_INFO_RELATIVE_FLOOR * a_pert[[self.idx_max, self.idx_max]]
+        } else {
+            0.0
         };
-        let dir = super::atoms::ThetaDirection {
-            index: Some(0),
-            beta_dot: None,
-            h_dot_total: None,
-        };
-        let gated_spectrum_term = super::atoms::CriterionAtom::frozen_d1(&atom, &dir);
+        let gated_spectrum_term =
+            gated_spectral_rate(&self.evals, self.floor, self.gate_weight, &a_pert, floor_rate);
         // Gate-motion term `(∂_s G)·½ Σ_i g(λ_i)`, with `∂_s G = G'_min·Ṽ_{min,min} + G'_max·Ṽ_{max,max}`.
         let phi_ungated = 0.5
             * self
@@ -3007,9 +2689,6 @@ where
     if !plan.is_active() {
         return Ok(JointJeffreysTerm::flat(0.0, p));
     }
-    // SINGLE-EMISSION (gam#931). The Jeffreys value is the plan's own
-    // projection of its spectrum through `JeffreysLogdetAtom`; the value-only
-    // trial evaluation reads the same method, so no inline branch can drift.
     let phi = plan.value();
     let m = plan.reduced_dim;
     let z_j = plan.z_j;
@@ -3054,8 +2733,8 @@ where
     // conditioning_gate_weight(λ_min(β), λ_max(β))`. Because `λ_min, λ_max` move
     // with β through the inner mode, the β-gradient of `Φ` is
     //   ∂Φ/∂β_k = G·∂U/∂β_k + (∂G/∂β_k)·U,
-    // with `∂G/∂β_k = G'_min·(Ṽ_k)_{min,min} + G'_max·(Ṽ_k)_{max,max}`. The atom's
-    // `frozen_d1` supplies the first (gate-frozen) term; the gate-motion term
+    // with `∂G/∂β_k = G'_min·(Ṽ_k)_{min,min} + G'_max·(Ṽ_k)_{max,max}`.
+    // `gated_spectral_rate` supplies the first (gate-frozen) term; the gate-motion term
     // `(∂G/∂β_k)·U` is added below. Dropping it left the inner joint-Newton
     // certifying stationarity of a DIFFERENT objective than the gate-aware value
     // the outer LAML folds, so β̂ settled off the gated-Φ mode whenever the gate
@@ -3130,83 +2809,46 @@ where
             reduced.len()
         ));
     }
-    let mut reduced_drift: HashMap<usize, Arc<Array2<f64>>> = HashMap::with_capacity(p);
-    let mut floor_drift: HashMap<usize, f64> = HashMap::new();
-    // Per-axis conditioning-gate mode motion `∂G/∂β_k` (see the gate block above).
-    // Empty when the gate is saturated (`∂G = 0`), so a clean/fully-active fit is
-    // byte-unchanged.
-    let mut gate_dot: HashMap<usize, f64> = HashMap::new();
     // Score rounding band (see the doc above): `½·|G|·b · Σ_ij |Ψ_ij|·|(Ṽ_k)_ij|`.
-    let psi_abs = floored_inverse_divided_differences(&evals, floor).mapv(f64::abs);
+    let psi = floored_inverse_divided_differences(&evals, floor);
     let band_scale = 0.5 * gate_weight.abs() * information_rounding_band;
     let mut score_rounding_band = Array1::<f64>::zeros(p);
-    for (k, a_k) in reduced.into_iter().enumerate() {
+    // Ungated Jeffreys log-volume `U = ½ Σ_i g(λ_i; floor)` (the value without the
+    // gate factor), the multiplier on the gate-motion term `(∂G/∂β_k)·U`.
+    let phi_ungated = gated_spectral_sum(&evals, floor, 1.0);
+    for (k, a_k) in reduced.iter().enumerate() {
         score_rounding_band[k] = band_scale
-            * psi_abs
+            * psi
                 .iter()
                 .zip(a_k.iter())
-                .map(|(&psi, &axis)| psi * axis.abs())
+                .map(|(&psi, &axis)| (psi * axis).abs())
                 .sum::<f64>();
-        // FLOOR-RESPONSE term (see the `floor` block above). The atom consumes
-        // `floor_dot` beside `Ṽ_k`, so `dΦ/dβ_k` remains the derivative of its
-        // own `value()`.
-        if let Some(idx_max) = lambda_max_idx {
-            let dlambda_max = a_k[[idx_max, idx_max]]; // v_maxᵀ D_k v_max
-            floor_drift.insert(k, REDUCED_INFO_RELATIVE_FLOOR * dlambda_max);
-        }
+        // FLOOR-RESPONSE term (see the `floor` block above): `v_maxᵀ D_k v_max`
+        // moves the relative floor.
+        let floor_rate = lambda_max_idx.map_or(0.0, |idx_max| {
+            REDUCED_INFO_RELATIVE_FLOOR * a_k[[idx_max, idx_max]]
+        });
+        grad[k] = gated_spectral_rate(&evals, floor, gate_weight, a_k, floor_rate);
         if gate_motion_active {
             // ∂G/∂β_k = G'_min·(Ṽ_k)_{min,min} + G'_max·(Ṽ_k)_{max,max}, the
             // first-order eigenvalue-perturbation motion of the gate arguments.
-            gate_dot.insert(
-                k,
-                gate_grad_min * a_k[[idx_min_gate, idx_min_gate]]
-                    + gate_grad_max * a_k[[idx_max_gate, idx_max_gate]],
-            );
-        }
-        reduced_drift.insert(k, Arc::new(a_k));
-    }
-    let gradient_atom = super::atoms::JeffreysLogdetAtom {
-        eigvals: evals.clone(),
-        floor,
-        gate_weight,
-        reduced_drift,
-        floor_drift,
-        stratum: super::atoms::StratumFingerprint {
-            kept_rank: m,
-            min_relative_eigengap: 0.0,
-        },
-    };
-    // Ungated Jeffreys log-volume `U = ½ Σ_i g(λ_i; floor)` (the value without the
-    // gate factor), the multiplier on the gate-motion term `(∂G/∂β_k)·U`.
-    let phi_ungated = 0.5
-        * evals
-            .iter()
-            .map(|&lam| jeffreys_antiderivative(lam, floor))
-            .sum::<f64>();
-    for k in 0..p {
-        let dir = super::atoms::ThetaDirection {
-            index: Some(k),
-            beta_dot: None,
-            h_dot_total: None,
-        };
-        grad[k] = super::atoms::CriterionAtom::frozen_d1(&gradient_atom, &dir);
-        if let Some(&gate_dot_k) = gate_dot.get(&k) {
-            grad[k] += gate_dot_k * phi_ungated;
+            grad[k] += (gate_grad_min * a_k[[idx_min_gate, idx_min_gate]]
+                + gate_grad_max * a_k[[idx_max_gate, idx_max_gate]])
+                * phi_ungated;
         }
     }
-    // EXACT Jeffreys curvature on the floored spectrum (gam#979), now emitted
-    // by the same atom that emitted `phi` and `grad`. The penalized objective is
-    // `−ℓ + ½βᵀSβ − Φ`, so the Newton system needs `−∇²Φ`. By the
+    // EXACT Jeffreys curvature on the floored spectrum (gam#979). The penalized
+    // objective is `−ℓ + ½βᵀSβ − Φ`, so the Newton system needs `−∇²Φ`. By the
     // Daleckii–Krein formula (first-order eigen-perturbation), with
     // `Ṽ_k = Vᵀ D_k V` and `Ψ` the divided differences of `d = g'`:
     //   ∇²Φ[a,b] = ½ Σ_ij Ψ_ij (Ṽ_a)_ij (Ṽ_b)_ij + ½ tr(K D_ab),
-    // and `JeffreysLogdetAtom::second_order_curvature` keeps everything except
+    // and `divided_difference_curvature` keeps everything except
     // the second-directional-Hessian term `½ tr(K D_ab)` (a genuinely
     // separating direction's `D_ab` carries its vanishing curvature factor, so
     // that remainder is O(1) exactly where the term arms — the trust region owns
     // it). So
     //   H_Φ[a,b] = −½ Σ_ij Ψ_ij (Ṽ_a)_ij (Ṽ_b)_ij,
-    // assembled as one BLAS-3 GEMM over the atom's stored rows. On an unfloored
+    // assembled as one BLAS-3 GEMM over the drifts' rows. On an unfloored
     // PSD spectrum `Ψ_ij = −1/(λ_i λ_j)` and this is the classic PSD log-det
     // Gauss-Newton curvature `½ tr(K D_a K D_b)`.
     //
@@ -3226,7 +2868,7 @@ where
     // the objective and Newton recovers its quadratic rate. It is indefinite
     // exactly where `Φ` is (mixed-sign spectrum); the exact Moré–Sorensen
     // trust-region subproblem handles that rigorously.
-    let hphi = gradient_atom.second_order_curvature(p)?;
+    let hphi = divided_difference_curvature(&psi, gate_weight, &reduced);
     Ok(JointJeffreysTerm {
         value: phi,
         gradient: grad,
@@ -3616,9 +3258,24 @@ pub struct JeffreysHphiDriftBase {
     /// Capped-inverse divided differences on `evals`, tabulated on first use by the
     /// Fréchet rows of the drift derivatives.
     divided_differences: std::sync::OnceLock<mixed::InverseDividedDifferences>,
+    /// Accounts for `a_rows`, `aw_rows` and the divided-difference triples.
+    _reservation: gam_runtime::resource::MemoryReservation,
     /// `aw_rows · a_rowsᵀ`, formed on first use: every drift whose conditioning gate
     /// moves reads it, and an outer Hessian closes `k(k+1)/2` pairs from one base.
     weighted_gram: std::sync::OnceLock<Array2<f64>>,
+}
+
+/// Reserve a drift base's two `p × m²` axis tables and its `m³` divided-difference triples, of
+/// which a floor that moves with the spectrum needs a second table.
+fn reserve_drift_base(
+    p: usize,
+    m: usize,
+    floor_moves: bool,
+) -> Result<gam_runtime::resource::MemoryReservation, String> {
+    let rows = 2 * p + m * (1 + usize::from(floor_moves));
+    gam_runtime::resource::MemoryGovernor::global()
+        .try_reserve_dense_f64_copies(rows, m * m, 1, "Jeffreys curvature drift base")
+        .map_err(|refusal| refusal.to_string())
 }
 
 /// Coefficient-axis information derivatives `{H²[d, e_a]}` rotated once into a
@@ -4249,6 +3906,7 @@ impl JeffreysHphiDriftBase {
                 m * m
             ));
         }
+        let reservation = reserve_drift_base(p, m, plan.floor_in_relative_regime)?;
         let ambient_eigenbasis = plan.ambient_eigenbasis();
         let psi = floored_inverse_divided_differences(&plan.evals, plan.floor);
         let psi_values = psi.as_slice().expect("Jeffreys kernel is contiguous");
@@ -4273,6 +3931,7 @@ impl JeffreysHphiDriftBase {
             a_rows: rows,
             aw_rows,
             divided_differences: std::sync::OnceLock::new(),
+            _reservation: reservation,
             weighted_gram: std::sync::OnceLock::new(),
         }))
     }
@@ -4307,6 +3966,7 @@ impl JeffreysHphiDriftBase {
         let idx_max = plan.idx_max;
         let information_rounding_band = plan.information_rounding_band;
         let assembly_band = plan.assembly_band;
+        let reservation = reserve_drift_base(p, m, floor_in_relative_regime)?;
         let psi = floored_inverse_divided_differences(&evals, floor);
         let ambient_eigenbasis = z_owned.dot(&evecs);
         // The β-FIXED per-axis base: `Ṽ_a = Vᵀ D_a V` and `Ψ ∘ Ṽ_a`, formed from
@@ -4362,6 +4022,7 @@ impl JeffreysHphiDriftBase {
             a_rows,
             aw_rows,
             divided_differences: std::sync::OnceLock::new(),
+            _reservation: reservation,
             weighted_gram: std::sync::OnceLock::new(),
         }))
     }
@@ -4496,6 +4157,52 @@ where
 mod tests {
     use super::*;
     use ndarray::array;
+
+    /// The value's slope is `floored_inverse` on every branch, and the value, its
+    /// rate along a drift, the floor channel and the curvature match hand values.
+    #[test]
+    fn gated_spectral_sum_and_its_derivatives_match_closed_forms() {
+        let floor = 1e-3_f64;
+        // One point inside each C¹ branch, away from the knots.
+        let cap = jeffreys_cap(floor);
+        for lam in [cap * 4.0, (floor + cap) * 0.5, floor * 0.5, -0.7_f64] {
+            let h = 1e-7 * lam.abs().max(1e-3);
+            let fd = (jeffreys_antiderivative(lam + h, floor)
+                - jeffreys_antiderivative(lam - h, floor))
+                / (2.0 * h);
+            let slope = floored_inverse(lam, floor);
+            assert!(
+                (fd - slope).abs() <= 1e-4 * slope.abs().max(1.0),
+                "slope at {lam}: difference {fd}, analytic {slope}"
+            );
+        }
+        // λ = (4, ½), G = ¾: Φ = ⅜(ln 4 + ln ½), and d = (¼, 2) against the
+        // diagonal (1, 3) gives ⅜ · 6.25.
+        let evals = array![4.0_f64, 0.5];
+        let gate = 0.75;
+        let drifts = [
+            array![[1.0, 0.2], [0.2, 3.0]],
+            array![[2.0, 0.5], [0.5, 1.0]],
+        ];
+        let value = gated_spectral_sum(&evals, floor, gate);
+        assert!((value - 0.375 * 2.0_f64.ln()).abs() < 1e-12);
+        let rate = gated_spectral_rate(&evals, floor, gate, &drifts[0], 0.0);
+        assert!((rate - 2.34375).abs() < 1e-12);
+        let psi = floored_inverse_divided_differences(&evals, floor);
+        let curvature = divided_difference_curvature(&psi, gate, &drifts);
+        for (index, want) in [
+            ((0, 0), 13.5384375),
+            ((0, 1), 4.584375),
+            ((1, 0), 4.584375),
+            ((1, 1), 1.6875),
+        ] {
+            assert!((curvature[index] - want).abs() < 1e-12, "{index:?}");
+        }
+        // Below the floor, ∂_floor g at λ = (½, ¼)·floor is (500, 750).
+        let below = array![0.5 * floor, 0.25 * floor];
+        let rate = gated_spectral_rate(&below, floor, gate, &Array2::zeros((2, 2)), 2.0e-4);
+        assert!((rate - 0.375 * 1250.0 * 2.0e-4).abs() < 1e-12);
+    }
 
     // gam#2894: the λ–floor partials of the capped inverse, read only by their finite-difference pin.
 
@@ -7884,214 +7591,62 @@ mod tests {
         assert!(hphi.iter().all(|v| *v == 0.0));
     }
 
-    // ---- cheap matrix-free conditioning pre-check ----
+    // ---- conditioning pre-check ----
 
-    /// Build a diagonal-matvec closure for a synthetic spectrum (the joint
-    /// information on the full span is `H` itself, so a diagonal `H` exercises the
-    /// Lanczos bound against a known `[λ_min, λ_max]`).
-    pub(crate) fn diag_hv(
-        diag: Vec<f64>,
-    ) -> impl FnMut(&Array1<f64>) -> Result<Array1<f64>, String> {
-        move |v: &Array1<f64>| {
-            let mut out = Array1::<f64>::zeros(v.len());
-            for (i, &d) in diag.iter().enumerate() {
-                out[i] = d * v[i];
-            }
-            Ok(out)
-        }
+    fn skippable(spectrum: &[f64]) -> bool {
+        let h = Array2::from_diag(&Array1::from_vec(spectrum.to_vec()));
+        jeffreys_term_skippable(spectrum.len(), || Ok(Some(h))).unwrap()
     }
 
     #[test]
-    pub(crate) fn cheap_precheck_skips_clearly_well_conditioned_large_p() {
-        // A wide well-conditioned spectrum: every eigenvalue in
-        // [200, 250], so λ_min = 200 clears the 8x margin on the smooth absolute
-        // clear knot (16) and the ratio 0.8 clears the relative margin. The
-        // conservative Lanczos bounds must still clear both gates ⇒ skippable.
-        // This is the common large-p fast path the pre-check exists to make
-        // matrix-free-free of any dense formation.
-        let p = 200usize;
-        let mut diag = vec![220.0; p];
-        diag[0] = 200.0; // λ_min
-        diag[1] = 250.0; // λ_max
-        let skippable = jeffreys_term_skippable_via_matvec(diag_hv(diag), p).unwrap();
-        assert!(
-            skippable,
-            "clearly well-conditioned wide fit must be skippable"
-        );
-    }
-
-    #[test]
-    pub(crate) fn cheap_precheck_does_not_skip_near_separating() {
-        // One near-zero eigenvalue (λ_min = 1e-3) below the absolute gate (1.0):
-        // the term is genuinely needed here. The conservative bounds must NOT
-        // certify skippable, so the caller falls through to the exact formation.
-        let p = 200usize;
-        let mut diag = vec![50.0; p];
-        diag[7] = 1e-3; // near-separating direction
-        let skippable = jeffreys_term_skippable_via_matvec(diag_hv(diag), p).unwrap();
-        assert!(
-            !skippable,
-            "a near-separating direction must NOT be skipped (term is needed)"
-        );
-    }
-
-    #[test]
-    pub(crate) fn skippable_runs_the_bounds_only_above_the_lanczos_steps() {
-        // At p ≤ CHEAP_PRECHECK_LANCZOS_STEPS the Krylov space is the whole space,
-        // so the bounds would cost what the exact spectrum does: no product runs
-        // and the exact spectrum decides.
-        let p = CHEAP_PRECHECK_LANCZOS_STEPS;
-        let products = std::cell::Cell::new(0usize);
-        let counting_hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-            products.set(products.get() + 1);
-            Ok(v * 100.0)
-        };
-        let h = Array2::<f64>::eye(p) * 100.0;
-        assert!(jeffreys_term_skippable(counting_hv, p, move || Ok(Some(h))).unwrap());
-        assert_eq!(products.get(), 0, "the bounds must not run at p = {p}");
-
-        // One coordinate wider, the bounds run and certify a clearly
-        // well-conditioned spectrum without forming H.
-        let wide = p + 1;
-        let mut wide_diag = vec![220.0; wide];
-        wide_diag[0] = 200.0; // λ_min
-        wide_diag[1] = 250.0; // λ_max
-        let wide_products = std::cell::Cell::new(0usize);
-        let mut wide_spectrum = diag_hv(wide_diag.clone());
-        let wide_hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-            wide_products.set(wide_products.get() + 1);
-            wide_spectrum(v)
-        };
-        let formations = std::cell::Cell::new(0usize);
-        let wide_dense = || -> Result<Option<Array2<f64>>, String> {
-            formations.set(formations.get() + 1);
-            Ok(Some(Array2::from_diag(&Array1::from_vec(wide_diag.clone()))))
-        };
-        assert!(jeffreys_term_skippable(wide_hv, wide, wide_dense).unwrap());
-        assert!(wide_products.get() > 0, "the bounds must run at p = {wide}");
-        assert_eq!(formations.get(), 0, "certified bounds must not form H");
-    }
-
-    #[test]
-    pub(crate) fn skippable_certifies_a_margin_refused_spectrum_through_the_exact_spectrum() {
-        // λ_min = 20 clears the absolute knot (16) but not the bounds' 8× margin
-        // on it (128), at a width where the bounds run. The bounds refuse, the
-        // exact spectrum certifies, and a declined formation certifies nothing.
-        let p = 200usize;
-        let mut diag = vec![50.0; p];
-        diag[3] = 20.0;
-        assert!(!jeffreys_term_skippable_via_matvec(diag_hv(diag.clone()), p).unwrap());
-        let h = Array2::from_diag(&Array1::from_vec(diag.clone()));
-        assert!(jeffreys_term_skippable(diag_hv(diag.clone()), p, move || Ok(Some(h))).unwrap());
-        let declined = || -> Result<Option<Array2<f64>>, String> { Ok(None) };
-        assert!(!jeffreys_term_skippable(diag_hv(diag), p, declined).unwrap());
-    }
-
-    #[test]
-    pub(crate) fn cheap_precheck_does_not_skip_marginal_absolute() {
-        // Absolutely marginal: λ_min = 2.0 clears the bare absolute gate (1.0) but
-        // NOT the 8× safety margin (needs ≥ 8). The conservative pre-check must
-        // refuse to skip even though the EXACT gate would skip — the asymmetric
-        // safety bias (false fall-through is cheap, false skip is fatal).
-        let p = 200usize;
-        let mut diag = vec![50.0; p];
-        diag[3] = 2.0;
-        let skippable = jeffreys_term_skippable_via_matvec(diag_hv(diag), p).unwrap();
-        assert!(
-            !skippable,
-            "λ_min within the 8× absolute margin must conservatively fall through"
-        );
-    }
-
-    #[test]
-    pub(crate) fn cheap_precheck_skip_implies_exact_gate_skips() {
-        // CONSISTENCY: wherever the cheap pre-check declares skippable, the EXACT
-        // conditioning gate on the same spectrum must also skip (return the zero
-        // term). This is the byte-identical-on-skip guarantee. Sweep a range of
-        // well-conditioned spectra and assert the implication.
-        let p = 150usize;
+    pub(crate) fn a_skipped_jeffreys_term_is_the_zero_term() {
+        let p = 60usize;
         let z = Array2::<f64>::eye(p);
         let hdir = |_: &Array1<f64>| -> Result<Option<Array2<f64>>, String> {
             Ok(Some(Array2::<f64>::zeros((p, p))))
         };
-        for &lmin in &[10.0_f64, 25.0, 80.0, 200.0] {
-            let mut diag = vec![lmin * 4.0; p];
-            diag[0] = lmin;
-            let cheap_skip = jeffreys_term_skippable_via_matvec(diag_hv(diag.clone()), p).unwrap();
-            if cheap_skip {
-                // The exact path on the same dense H must produce the zero term.
-                let mut h = Array2::<f64>::zeros((p, p));
-                for (i, &d) in diag.iter().enumerate() {
-                    h[[i, i]] = d;
-                }
+        // `(λ_min, λ_max, skipped)`: on each side of the absolute knot (16), then a spectrum far
+        // above it whose ratio is on each side of the relative knot (1e-6).
+        for (lambda_min, lambda_max, expected) in [
+            (1e-3, 50.0, false),
+            (15.0, 50.0, false),
+            (17.0, 50.0, true),
+            (200.0, 250.0, true),
+            (1e3, 1.1e9, false),
+            (1e3, 0.9e9, true),
+        ] {
+            let mut spectrum = vec![2.0 * lambda_min; p];
+            spectrum[7] = lambda_min;
+            spectrum[31] = lambda_max;
+            assert_eq!(skippable(&spectrum), expected, "[{lambda_min}, {lambda_max}]");
+            if expected {
+                let h = Array2::from_diag(&Array1::from_vec(spectrum));
                 let (phi, grad, hphi) = joint_jeffreys_term(h.view(), z.view(), hdir).unwrap();
-                assert_eq!(
-                    phi, 0.0,
-                    "cheap-skip ⇒ exact phi must be zero (byte-identical)"
-                );
-                assert!(grad.iter().all(|v| *v == 0.0));
-                assert!(hphi.iter().all(|v| *v == 0.0));
+                assert_eq!(phi, 0.0);
+                assert!(grad.iter().chain(hphi.iter()).all(|value| *value == 0.0));
             }
         }
     }
 
+    /// One large column hides a near-separated direction from a short Krylov space: twelve Lanczos
+    /// steps resolve `[138, 1e6]` here to a thousandth of `λ_max`.
     #[test]
-    pub(crate) fn dense_skip_matches_exact_gate() {
-        // #1389: the EXACT dense gate replaces the old unconditional "never skip"
-        // on small systems. A well-conditioned SMALL spectrum must be
-        // declared skippable AND be byte-identical to forming the gated-off term —
-        // the per-cycle / per-outer-eval Jeffreys all-axes sweep the constant-scale
-        // survival location-scale fit was paying on a system this size — while a
-        // near-separating small spectrum must NOT skip so the exact term still fires
-        // where the curvature is needed.
-        let p = 51; // a small joint system (the BMS-probit width)
-        let z = Array2::<f64>::eye(p);
-        let hdir = |_: &Array1<f64>| -> Result<Option<Array2<f64>>, String> {
-            Ok(Some(Array2::<f64>::zeros((p, p))))
-        };
-
-        // Well-conditioned: λ_min = 100 clears both gate knots. The exact
-        // eigenvalues need NO safety margin (unlike the conservative matvec bound),
-        // so this small system — which the old floor refused to ever skip — is now
-        // skippable, and the exact term on the same H is the zero term.
-        let mut h_ok = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            h_ok[[i, i]] = 100.0;
-        }
-        assert!(
-            jeffreys_term_skippable_dense(h_ok.view()).unwrap(),
-            "a well-conditioned small system must be skippable"
-        );
-        let (phi, grad, hphi) = joint_jeffreys_term(h_ok.view(), z.view(), hdir).unwrap();
-        assert_eq!(
-            phi, 0.0,
-            "dense-skip ⇒ exact phi must be zero (byte-identical)"
-        );
-        assert!(grad.iter().all(|v| *v == 0.0));
-        assert!(hphi.iter().all(|v| *v == 0.0));
-
-        // Near-separating: one near-zero eigenvalue (λ_min = 1e-3) below the
-        // absolute gate (1.0). The Firth term is genuinely needed ⇒ must NOT skip.
-        let mut h_bad = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            h_bad[[i, i]] = 50.0;
-        }
-        h_bad[[7, 7]] = 1e-3;
-        assert!(
-            !jeffreys_term_skippable_dense(h_bad.view()).unwrap(),
-            "a near-separating small system must NOT be skipped (term is needed)"
-        );
+    pub(crate) fn a_flat_direction_below_a_large_eigenvalue_is_never_skipped() {
+        let mut spectrum: Vec<f64> =
+            (0..38).map(|i| 200.0 * 50.0_f64.powf(f64::from(i) / 37.0)).collect();
+        spectrum.push(1e6);
+        assert!(skippable(&spectrum));
+        spectrum.insert(16, 0.01);
+        assert_eq!(conditioning_gate_weight(0.01, 1e6), 1.0);
+        assert!(!skippable(&spectrum));
     }
 
     #[test]
-    pub(crate) fn cheap_precheck_bails_on_nonfinite_matvec() {
-        // A matvec that returns non-finite values cannot certify conditioning ⇒
-        // the pre-check must return false (never skip on an unresolved estimate).
-        let p = 200usize;
-        let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-            Ok(Array1::from_elem(v.len(), f64::NAN))
-        };
-        assert!(!jeffreys_term_skippable_via_matvec(hv, p).unwrap());
+    pub(crate) fn a_declined_or_non_finite_hessian_proves_nothing() {
+        assert!(!jeffreys_term_skippable(4, || Ok(None)).unwrap());
+        let mut h = Array2::<f64>::eye(4) * 100.0;
+        h[[2, 1]] = f64::NAN;
+        assert!(!jeffreys_term_skippable(4, || Ok(Some(h))).unwrap());
     }
 
     /// Single-emission pin (gam#931) for the Jeffreys eigenvalue function

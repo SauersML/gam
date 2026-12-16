@@ -2098,9 +2098,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             && matches!(joint_gradient, gam_problem::Derivative::Analytic);
         // Survival marginal-slope now exposes exact coefficient-space and ψ-space
         // Hessian directional derivatives as HyperOperators (see the workspace
-        // overrides below). Keep analytic curvature advertised at large scale;
-        // the unified REML/LAML planner chooses the matrix-free outer-HVP route for
-        // large `(n, p, K)` shapes instead of falling back to first-order BFGS.
+        // overrides below), so analytic curvature stays advertised at large scale.
         //
         // An exact outer Hessian over ψ reads `second_order_terms` for every ψ pair and, while the
         // Jeffreys objective is armed, the ψ-mixed third information derivatives

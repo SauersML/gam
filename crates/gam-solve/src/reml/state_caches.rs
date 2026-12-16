@@ -2,8 +2,6 @@ use super::*;
 use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-pub(crate) const TK_BLOCK_SIZE: usize = 128;
-
 /// Ratio between the outer REML tolerance and the inner P-IRLS KKT tolerance
 /// every inner solve is certified at (#3536). The outer gradient is the
 /// envelope derivative at the inner mode, so an inner residual of size `r`
@@ -172,38 +170,9 @@ pub(crate) fn joint_ift_cache_matches_theta(
     true
 }
 
-/// The canonical model-domain upper face owned by the current outer problem.
-///
-/// This is deliberately not an `Array1<f64>` in the TLS slot. Temporary
-/// active-set search boxes have the same representation, and storing one there
-/// changes the derivative problem by pretending a frozen search coordinate is
-/// an active model upper bound. The private constructor keeps that semantic
-/// distinction at the state boundary; callers can only install it through the
-/// explicitly model-domain-named recording function below.
-#[derive(Clone)]
-pub(crate) struct OuterRhoModelUpperBounds {
-    values: Array1<f64>,
-}
-
-impl OuterRhoModelUpperBounds {
-    fn from_model_domain(upper: &Array1<f64>) -> Option<Self> {
-        (!upper.is_empty() && upper.iter().all(|value| value.is_finite())).then(|| Self {
-            values: upper.clone(),
-        })
-    }
-
-    pub(crate) fn get(&self, index: usize) -> Option<f64> {
-        self.values.get(index).copied()
-    }
-}
-
 thread_local! {
     pub(crate) static IFT_LATEST_OUTER_THETA: std::cell::RefCell<Option<Array1<f64>>> =
         const { std::cell::RefCell::new(None) };
-
-    static IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS:
-        std::cell::RefCell<Option<OuterRhoModelUpperBounds>> =
-            const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn record_current_outer_theta_for_ift(theta: &Array1<f64>) {
@@ -215,22 +184,8 @@ pub(crate) fn record_current_outer_theta_for_ift(theta: &Array1<f64>) {
     IFT_LATEST_OUTER_THETA.with(|slot| *slot.borrow_mut() = value);
 }
 
-pub(crate) fn record_current_outer_rho_model_upper_bounds_for_ift(upper: &Array1<f64>) {
-    let value = OuterRhoModelUpperBounds::from_model_domain(upper);
-    IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS.with(|slot| *slot.borrow_mut() = value);
-}
-
-pub(crate) fn current_outer_rho_model_upper_bounds_for_ift() -> Option<OuterRhoModelUpperBounds> {
-    IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS.with(|slot| slot.borrow().clone())
-}
-
 pub(crate) fn latest_outer_theta_for_ift() -> Option<Array1<f64>> {
     IFT_LATEST_OUTER_THETA.with(|slot| slot.borrow().clone())
-}
-
-#[inline]
-pub(crate) fn compute_gradient_for_tk(mode: super::reml_outer_engine::EvalMode) -> bool {
-    mode != super::reml_outer_engine::EvalMode::ValueOnly
 }
 
 pub(crate) fn hash_array_view(hasher: &mut Fingerprinter, values: ndarray::ArrayView1<'_, f64>) {
@@ -249,81 +204,6 @@ pub(crate) fn hash_array2<S: ndarray::Data<Elem = f64>>(
     for &value in values {
         hasher.write_f64(value);
     }
-}
-
-pub(crate) fn hash_aux_prior_strength(
-    hasher: &mut Fingerprinter,
-    strength: gam_terms::latent::AuxPriorStrength,
-) {
-    use gam_terms::latent::AuxPriorStrength;
-    match strength {
-        AuxPriorStrength::Auto => hasher.write_str("auto"),
-        AuxPriorStrength::Fixed(value) => {
-            hasher.write_str("fixed");
-            hasher.write_f64(value);
-        }
-    }
-}
-
-pub(in crate::estimate) fn latent_id_mode_cache_fingerprint(
-    id_mode: &gam_terms::latent::LatentIdMode,
-) -> u64 {
-    use gam_terms::latent::{AuxPriorFamily, LatentIdMode};
-    let mut hasher = Fingerprinter::new();
-    hasher.write_str("latent-id-mode-cache-v1");
-    match id_mode {
-        LatentIdMode::AuxPrior {
-            u,
-            family,
-            strength,
-        } => {
-            hasher.write_str("aux-prior");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxPriorDimSelection {
-            u,
-            family,
-            strength,
-            ..
-        } => {
-            hasher.write_str("aux-prior-dim-selection");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::DimSelection { .. } => hasher.write_str("dim-selection"),
-        LatentIdMode::IsometryToReference {
-            reference,
-            strength,
-        } => {
-            hasher.write_str("isometry-to-reference");
-            hash_array2(&mut hasher, reference);
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxOutcome { head, .. } => {
-            use gam_terms::decoders::behavioral_head::AuxOutcomeFamily;
-            hasher.write_str("aux-outcome");
-            match head.family() {
-                AuxOutcomeFamily::Binomial => hasher.write_str("binomial"),
-                AuxOutcomeFamily::Multinomial { n_classes } => {
-                    hasher.write_str("multinomial");
-                    hasher.write_usize(n_classes);
-                }
-            }
-            hasher.write_usize(head.n_obs());
-            hasher.write_f64(head.effective_labeled_count());
-        }
-        LatentIdMode::None => hasher.write_str("none"),
-    }
-    hasher.finish_u64()
 }
 
 pub(crate) fn hash_array3(hasher: &mut Fingerprinter, values: &ndarray::Array3<f64>) {
@@ -712,6 +592,16 @@ pub(crate) fn hash_analytic_penalty_kind(
             for &d in dims {
                 hasher.write_usize(d);
             }
+            hasher.write_usize(p.num_edges());
+            for (u, v, restriction) in p.edges() {
+                hasher.write_usize(u);
+                hasher.write_usize(v);
+                hash_array2(hasher, &restriction.r_uv);
+                hasher.write_bool(restriction.r_vu.is_some());
+                if let Some(r_vu) = &restriction.r_vu {
+                    hash_array2(hasher, r_vu);
+                }
+            }
         }
         AnalyticPenaltyKind::HarmonicRoughness(p) => {
             hasher.write_str("harmonic-roughness");
@@ -824,108 +714,20 @@ pub(crate) fn finite_nonnegative_bits_or_no_signal(value: Option<f64>) -> u64 {
         .unwrap_or(IFT_RESIDUAL_NO_SIGNAL_BITS)
 }
 
+/// A term of the outer criterion computed beside the unified evaluator, over its (ρ, ext)
+/// coordinates.
 #[derive(Clone)]
-pub(crate) struct TkCorrectionTerms {
+pub(crate) struct CriterionCorrection {
     pub(crate) value: f64,
     pub(crate) gradient: Option<Array1<f64>>,
     pub(crate) hessian: Option<Array2<f64>>,
 }
 
-pub(crate) struct TkSharedIntermediates {
-    pub(crate) h_diag: Array1<f64>,
-    pub(crate) x_m: Array1<f64>,
-    pub(crate) y: Array1<f64>,
-    pub(crate) active_blocks: Vec<TkActiveBlock>,
-    /// `Some` when the row-pair sums run through the `TkRowPairTensor` route.
-    pub(crate) row_pair_tensor: Option<TkRowPairTensor>,
-}
-
-/// How the Tierney-Kadane row-pair sums `Σ_ij c_i c_j K_ij^m (…)`, with
-/// `K_ij = x_iᵀH⁻¹x_j`, are evaluated. Both routes are exact and agree to
-/// roundoff; they differ only in work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TkRowPairRoute {
-    /// The blocked row-pair gram: `O(active²·p)` (for the ρ-Hessian block,
-    /// `O(n²·((2 + k)·p + k²))`).
-    RowPairs,
-    /// Contraction through `T = Σ_j c_j x_j⊗x_j⊗x_j`: `O((active + n)·p³)` time
-    /// and `p³` working memory.
-    Tensor,
-}
-
-impl TkRowPairRoute {
-    /// The route with less leading work for `n` rows, `active` of them with a
-    /// nonzero weight, and `p` columns: the row-pair gram forms `active²·p`
-    /// products, the tensor route `active·p³` to build `T` and `n·p³` to
-    /// contract it against every row.
-    pub(crate) fn predicted(n: usize, active: usize, p: usize) -> Self {
-        let p_cubed = p.saturating_mul(p).saturating_mul(p);
-        let row_pairs = active.saturating_mul(active).saturating_mul(p);
-        let tensor = active.saturating_add(n).saturating_mul(p_cubed);
-        if tensor < row_pairs {
-            Self::Tensor
-        } else {
-            Self::RowPairs
-        }
-    }
-
-    /// The route with less leading work for the ρ-Hessian block of
-    /// `¹⁄₁₂ Σ_ij c_i c_j K_ij³` over `n` rows, `p` columns and `k` smoothing
-    /// coordinates. The row blocks form `n²·((2 + k)·p + k²)` products: `K_ij`,
-    /// every `(K_a)_ij` and `r_i` against the design, then the `k×k` Gram of the
-    /// `(K_a)_ij`. The tensor route forms `n·(1 + k)·p³` to build its tensors
-    /// and `n·((1 + 2k)·p³ + k²·p²)` to contract them.
-    pub(crate) fn predicted_rho_hessian(n: usize, p: usize, k: usize) -> Self {
-        let p_squared = p.saturating_mul(p);
-        let p_cubed = p_squared.saturating_mul(p);
-        let per_pair = k
-            .saturating_add(2)
-            .saturating_mul(p)
-            .saturating_add(k.saturating_mul(k));
-        let row_pairs = n.saturating_mul(n).saturating_mul(per_pair);
-        let per_row = k
-            .saturating_mul(3)
-            .saturating_add(2)
-            .saturating_mul(p_cubed)
-            .saturating_add(k.saturating_mul(k).saturating_mul(p_squared));
-        let tensor = n.saturating_mul(per_row);
-        if tensor < row_pairs {
-            Self::Tensor
-        } else {
-            Self::RowPairs
-        }
-    }
-}
-
-/// Per-row contractions of `T = Σ_j c_j x_j⊗x_j⊗x_j` against `z_i = H⁻¹x_i`.
-pub(crate) struct TkRowPairTensor {
-    /// Row `i` is `r_i = T[z_i, z_i, ·] = Σ_j c_j K_ij² x_j`.
-    pub(crate) r: Array2<f64>,
-    /// `s_i = r_iᵀz_i = Σ_j c_j K_ij³`.
-    pub(crate) s: Array1<f64>,
-    /// `H⁻¹` as a dense matrix.
-    pub(crate) h_inv: Array2<f64>,
-    /// The ledger charge for `r` and `s`.
-    pub(crate) _reservation: gam_runtime::resource::MemoryReservation,
-}
-
-pub(crate) struct TkActiveBlock {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) entries: Vec<(usize, f64)>,
-}
-
 /// Family-dependent derivative context shared by all assembly builders.
-///
-/// Both `build_dense_derivative_context` and `build_sparse_derivative_context`
-/// return this, eliminating the tuple-order mismatch that previously existed
-/// between the two paths.
 pub(crate) struct DerivativeContext {
     pub(crate) deriv_provider: Box<dyn super::reml_outer_engine::HessianDerivativeProvider>,
     pub(crate) dispersion: super::reml_outer_engine::DispersionHandling,
     pub(crate) log_likelihood: f64,
-    pub(crate) firth_op: Option<std::sync::Arc<super::FirthDenseOperator>>,
-    pub(crate) barrier_config: Option<super::reml_outer_engine::BarrierConfig>,
 }
 
 /// Project a `GlmLikelihoodSpec` onto a `LikelihoodSpec` for pattern matching

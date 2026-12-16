@@ -1,5 +1,4 @@
 use super::*;
-use crate::estimate::reml::atoms::CriterionAtom;
 
 /// The coefficient columns a penalty coordinate's curvature `S_k = R_kᵀR_k`
 /// acts on: exactly the columns its root `R_k` has a nonzero entry in, because
@@ -105,7 +104,7 @@ fn overlapping_group(supports: &[Vec<bool>], idx: usize) -> Vec<usize> {
     members
 }
 
-/// `tr(G_ε(H) · λ_k S_k)` from the coordinate's penalty ROOT, when it has one.
+/// `tr(G_ε(H) · λ_k S_k)` from the coordinate's penalty ROOT.
 ///
 /// `S_k = R_kᵀR_k`, so this is `‖√λ_k R_k · G_block‖_F²`. The equivalent
 /// contraction against the SQUARED block is `O(ε·κ(H))` on a trace the theory
@@ -116,35 +115,25 @@ fn overlapping_group(supports: &[Vec<bool>], idx: usize) -> Vec<usize> {
 /// trace off that root's left singular vectors instead (#2959 D2); see
 /// [`DenseSpectralOperator::root_penalty_mode_terms`].
 ///
-/// `None` only when `lambda` is negative or not finite.
-fn penalty_logdet_trace_from_root_opt(
-    hop: &dyn HessianFactorization,
-    penalty: usize,
-    coord: &gam_problem::PenaltyCoordinate,
-    lambda: f64,
-) -> Option<f64> {
-    if let Some(terms) = hop
-        .as_exact_dense_spectral()
-        .and_then(|ds| ds.root_penalty_mode_terms(penalty, lambda))
-    {
-        return Some(terms.sum());
-    }
-    let (root, start, end) = coord.scaled_block_root(lambda)?;
-    Some(hop.trace_logdet_block_root(root.view(), start, end))
-}
-
-/// [`penalty_logdet_trace_from_root_opt`] with the squared-block fallback for a
-/// scale that admits no real root.
-pub(crate) fn penalty_logdet_trace_from_root(
+/// A scale that admits no real root (`lambda` negative or not finite) is priced
+/// from the squared block.
+pub(crate) fn penalty_logdet_trace(
     hop: &dyn HessianFactorization,
     penalty: usize,
     coord: &gam_problem::PenaltyCoordinate,
     lambda: f64,
 ) -> f64 {
-    penalty_logdet_trace_from_root_opt(hop, penalty, coord, lambda).unwrap_or_else(|| {
+    if let Some(terms) = hop
+        .as_exact_dense_spectral()
+        .and_then(|ds| ds.root_penalty_mode_terms(penalty, lambda))
+    {
+        terms.sum()
+    } else if let Some((root, start, end)) = coord.scaled_block_root(lambda) {
+        hop.trace_logdet_block_root(root.view(), start, end)
+    } else {
         let (block, start, end) = coord.scaled_block_local(1.0);
         hop.trace_logdet_block_local(&block, lambda, start, end)
-    })
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -248,7 +237,6 @@ pub(crate) fn reml_laml_evaluate(
         .map(|lambda| rho_curvature_lambda(solution, lambda))
         .collect();
     let hop = &*solution.hessian_op;
-    let upper_active_rho = active_upper_rho_mask(rho);
 
     // ─── Shared intermediates (computed once, used by both cost and gradient) ───
 
@@ -266,16 +254,9 @@ pub(crate) fn reml_laml_evaluate(
             .as_ref()
             .map_or(0.0, |kernel| kernel.logdet_correction);
     let log_det_s = solution.penalty_logdet.value;
-    // The penalty-quadratic term `½ β̂ᵀSβ̂` enters the cost ONLY through this
-    // atom (#931): its `value()` carries the production stable-basis scalar
-    // `½ · stable_penalty_term`, the SAME `value()` the full gradient-bearing
-    // `PenaltyQuadAtom` (built downstream for `rho_frozen_d1`) exposes. The cost
-    // can no longer read a raw `solution.penalty_quadratic` that the gradient
-    // atom does not own — value and ρ-derivative are projections of one atom.
-    let penalty_quad_value_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::stable_value_only(
-        0.5 * solution.penalty_quadratic,
-    );
-    let penalty_quad_value = penalty_quad_value_atom.value();
+    // `½ β̂ᵀSβ̂` as the inner solve priced it, in its stable basis: the
+    // original-basis sum of the per-coordinate energies cancels at large λ.
+    let penalty_quad_value = 0.5 * solution.penalty_quadratic;
     let (cost, profiled_scale, dp_cgrad, dp_cgrad2) = match &solution.dispersion {
         DispersionHandling::ProfiledGaussian => {
             // Gaussian REML with profiled scale:
@@ -355,7 +336,7 @@ pub(crate) fn reml_laml_evaluate(
         } => {
             // Fixed-dispersion Laplace / maximum penalized likelihood:
             //   V(ρ) = −ℓ(β̂) + ½ β̂ᵀSβ̂
-            //         + [½ log|H| + frozen-curvature TK − Firth]  if include_logdet_h
+            //         + [½ log|H| − Φ + Firth remainder]  if include_logdet_h
             //         − [½ log|S|₊]               if include_logdet_s
             //
             // The additive Gaussian normalization constant 0.5 * M * log(2πφ)
@@ -378,16 +359,7 @@ pub(crate) fn reml_laml_evaluate(
             let cost_logdet_diff = 0.5 * (logdet_pair_h - logdet_pair_s);
             let mut cost = cost_logdet_diff + (-solution.log_likelihood) + penalty_quad_value;
             if *include_logdet_h {
-                // Firth `−½ log|J|`: VALUE here, ρ-DERIVATIVE folded into the
-                // per-coordinate LAML trace (`a_i`) below — paired by
-                // construction through the Jeffreys operator. Tierney-Kadane
-                // is applied by `RemlState::apply_theta_correction_atom_to_result`
-                // after the unified evaluator returns, so this core evaluator
-                // no longer carries a loose TK value/gradient pair.
-                cost -= solution
-                    .firth
-                    .as_ref()
-                    .map_or(0.0, ExactJeffreysTerm::value);
+                cost += solution.firth.as_ref().map_or(0.0, ExactJeffreysTerm::cost);
             }
             // #2454/#2644: record the SAME two penalty-energy spellings here.
             //
@@ -440,15 +412,6 @@ pub(crate) fn reml_laml_evaluate(
         Some((pc, _, _)) => cost + pc,
         None => cost,
     };
-
-    // Add log-barrier cost for monotonicity-constrained coefficients.
-    // `barrier_cost` returns `+∞` on infeasible β by contract (continuous
-    // extension of `−τ Σ log Δ` past the boundary). Propagating that `+∞`
-    // through `cost` lets outer line-search reject the infeasible step by
-    // ordinary scalar comparison — no `Err` channel required.
-    if let Some(ref barrier_cfg) = solution.barrier_config {
-        cost += barrier_cfg.barrier_cost(&solution.beta);
-    }
 
     // ─── Implicit-function-theorem cost correction ───
     //
@@ -530,11 +493,7 @@ pub(crate) fn reml_laml_evaluate(
     // all one-step Newton displacements of the INNER stationarity system, so
     // every one of them reads this object, built on that system's own operator
     // `mode_response_operator()`.
-    let mode_kernel = ThetaModeResponseKernel::select(
-        solution.penalty_subspace_trace.as_deref(),
-        solution.active_constraints.as_deref(),
-        solution.mode_response_operator(),
-    );
+    let mode_kernel = solution.mode_response_operator();
     // gam#2765 / gam#979: the normalizer is the Gaussian integral of a quadratic model about the
     // mode, so a mode whose softest direction leaves the Laplace series without a leading term is
     // at a fold, however well it is solved. One verdict at one point refuses the value and every
@@ -567,6 +526,16 @@ pub(crate) fn reml_laml_evaluate(
             return Err(RemlLamlError::InnerModeFold(fold));
         }
         inner_mode_fold = Some(fold);
+    }
+    if let Some(unresolved) = mode_kernel.unresolved_tangent() {
+        let scores =
+            PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
+        let mut pulls = scores.iter().chain(solution.ext_coords.iter().map(|coord| &coord.g));
+        let exposed = pulls.find_map(|pull| unresolved.exposed_by(pull, &mode_kernel.solve(pull)));
+        if let Some(fold) = exposed {
+            log::debug!("[inner-mode fold] the mode moves along an unresolved direction: {fold}");
+            return Err(RemlLamlError::InnerModeFold(fold));
+        }
     }
     // #2954: the factor `log|H_β|` is read from, for the certificate's band on
     // the criterion's value. Where a kernel replaces the operator's determinant,
@@ -613,7 +582,7 @@ pub(crate) fn reml_laml_evaluate(
         // displacement it corrects, and the ρ0/ρ1 central differences read
         // 0.7806/−0.2109 against the analytic 0.7520/−0.1551 (pool jobs 1112782,
         // 1114313).
-        let w = mode_kernel.respond_one(r);
+        let w = mode_kernel.solve(r);
         let cost_correction = -0.5_f64 * r.view().dot(&w);
         let (polish_step_for_warm_start, branch) = if solution.penalty_subspace_trace.is_some() {
             (None, "projected")
@@ -705,7 +674,7 @@ pub(crate) fn reml_laml_evaluate(
                     .clone(),
                 None => residual.as_array().clone(),
             };
-            let half_energy = 0.5 * reduced.dot(&mode_kernel.respond_one(&reduced));
+            let half_energy = 0.5 * reduced.dot(&mode_kernel.solve(&reduced));
             Some(match &solution.dispersion {
                 DispersionHandling::ProfiledGaussian => half_energy * dp_cgrad / profiled_scale,
                 DispersionHandling::Fixed { .. } => half_energy,
@@ -718,8 +687,7 @@ pub(crate) fn reml_laml_evaluate(
         }
     }
 
-    // Extract logdet flags once (same for all coordinates) — needed here for
-    // the guarded TK correction, and reused for the gradient/Hessian below.
+    // Extract logdet flags once (same for all coordinates).
     let (incl_logdet_h, incl_logdet_s) = match &solution.dispersion {
         DispersionHandling::ProfiledGaussian => (true, true),
         DispersionHandling::Fixed {
@@ -798,26 +766,7 @@ pub(crate) fn reml_laml_evaluate(
 
     // ─── Gradient (uses SAME hop, SAME intermediates) ───
 
-    // When a barrier is active, wrap the inner derivative provider so that
-    // dH/dρ and d²H/dρ² include barrier-Hessian correction terms.
-    let barrier_deriv_holder: Option<BarrierDerivativeProvider<'_>> = if let Some(ref barrier_cfg) =
-        solution.barrier_config
-    {
-        match BarrierDerivativeProvider::new(&*solution.deriv_provider, barrier_cfg, &solution.beta)
-        {
-            Ok(bdp) => Some(bdp),
-            Err(e) => {
-                log::debug!("BarrierDerivativeProvider skipped (infeasible): {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let effective_deriv: &dyn HessianDerivativeProvider = match barrier_deriv_holder {
-        Some(ref bdp) => bdp,
-        None => &*solution.deriv_provider,
-    };
+    let effective_deriv: &dyn HessianDerivativeProvider = &*solution.deriv_provider;
 
     // `incl_logdet_h` / `incl_logdet_s` were extracted once above (before the
     // value-only early return) and are reused here for the gradient/Hessian.
@@ -829,33 +778,23 @@ pub(crate) fn reml_laml_evaluate(
     // Keep the dependency-ordered BFGS/line-search loops serial, but use rayon
     // here so each accepted outer iterate evaluates its objective derivatives
     // by farming out the per-coordinate Hessian/gradient work.
-    // The full gradient-bearing penalty atom. It carries the SAME stable-basis
-    // value the cost above consumed, so `value()` and `rho_frozen_d1` are
-    // projections of one object (and any fold over this atom reports the
-    // numerically-sound stable energy, not the original-basis sum).
-    let penalty_quad_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-        &lambdas,
-        &solution.penalty_coords,
-        &solution.beta,
-    )?
-    .with_stable_value(0.5 * solution.penalty_quadratic);
-    let curvature_penalty_quad_atom =
-        crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-            &curvature_lambdas,
-            &solution.penalty_coords,
-            &solution.beta,
-        )?;
-    let rho_penalty_a_k_betas: Vec<Array1<f64>> = penalty_quad_atom.block_penalty_scores().to_vec();
-    // The fixed-β cost rate `a_k` of each ρ coordinate, the scalar the profiled scale moves by.
-    let rho_frozen_cost_rates: Vec<f64> =
-        (0..k).map(|idx| penalty_quad_atom.rho_frozen_d1(idx)).collect();
-    let rho_curvature_a_k_betas: Vec<Array1<f64>> =
-        curvature_penalty_quad_atom.block_penalty_scores().to_vec();
+    let PenaltyEnergies {
+        rho_rates: rho_frozen_cost_rates,
+        scores: rho_penalty_a_k_betas,
+    } = PenaltyEnergies::new(&lambdas, &solution.penalty_coords, &solution.beta)?;
+    let rho_curvature_a_k_betas =
+        PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
     let need_family_corrections = effective_deriv.has_corrections();
+    let firth_laplace = solution
+        .firth
+        .as_ref()
+        .filter(|_| incl_logdet_h)
+        .and_then(|term| term.laplace.as_deref());
     // The constrained Laplace term's gradient reads every coordinate's mode response (gam#2765).
     let need_rho_mode_responses = need_family_corrections
         || mode == EvalMode::ValueGradientHessian
-        || cone_term.is_some();
+        || cone_term.is_some()
+        || firth_laplace.is_some();
     // Stack the K curvature-penalty RHS whenever a later stage will need
     // rho mode responses (family logdet corrections or outer Hessian
     // assembly), plus all ext-coordinate gradient RHS, into one
@@ -919,11 +858,6 @@ pub(crate) fn reml_laml_evaluate(
         //     kernel `duchon_probit_per_row_dnu_dpsi_fd_vs_analytic`
         //     pins via the FD reference `c · dη/dψ_total = c · (η_+ − η_−)/2h`.
         //
-        // The choice itself is no longer made here: it is the ONE
-        // `ThetaModeResponseKernel::select` decision (#931 pass 2), shared
-        // verbatim by `compute_outer_hessian` and
-        // `build_outer_hessian_operator`. Box-masked ρ coordinates keep
-        // their RHS column zero, which both kernel arms map to exact zeros.
         // #2612: the mode response is differentiated through the INNER
         // stationarity system, which is not always the object the logdet is
         // priced on. `mode_response_operator()` is that system's operator and
@@ -947,7 +881,7 @@ pub(crate) fn reml_laml_evaluate(
             col_idx += 1;
         }
         assert_eq!(col_idx, total_cols);
-        let solved_stack = mode_kernel.respond_stack(&rhs_stack);
+        let solved_stack = mode_kernel.solve_multi(&rhs_stack);
         let rho_v_ks = if need_rho_mode_responses {
             Some((0..k).map(|i| solved_stack.column(i).to_owned()).collect())
         } else {
@@ -1099,51 +1033,6 @@ pub(crate) fn reml_laml_evaluate(
             None
         };
 
-    let exact_dense_trace_values: Option<Vec<f64>> =
-        if incl_logdet_h && projected_trace_values.is_none() {
-            hop.as_exact_dense_spectral()
-                .map(|ds| dense_spectral_trace_logdet_drifts_batched(ds, &build_trace_drifts()))
-        } else {
-            None
-        };
-
-    // Exact trace batching for operator-backed ρ corrections.  The hot large-scale
-    // GAMLSS path has many Duchon smoothing coordinates whose correction
-    // operators share the same design and spectral factor.  Evaluating them one
-    // by one repeats the same `X·F` projection and row-kernel setup for every
-    // coordinate.  The trace is linear, so split `tr(K·(A_i + C_i))` into the
-    // cheap penalty part plus a batched exact vector of `tr(K·C_i)` values.
-    // This preserves the full first-order gradient (no iteration caps or
-    // stochastic approximation) while collapsing the per-coordinate trace pass.
-    let rho_operator_correction_traces: Option<Vec<Option<f64>>> = if incl_logdet_h
-        && solution.penalty_subspace_trace.is_none()
-    {
-        let pairs: Vec<(usize, Arc<dyn HyperOperator>)> = rho_corrections
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, correction)| match correction {
-                Some(DriftDerivResult::Operator(op)) => Some((idx, Arc::clone(op))),
-                _ => None,
-            })
-            .collect();
-        if pairs.len() >= 2 {
-            hop.as_exact_dense_spectral().map(|ds| {
-                let ops: Vec<Arc<dyn HyperOperator>> =
-                    pairs.iter().map(|(_, op)| Arc::clone(op)).collect();
-                let values = dense_spectral_trace_logdet_operators_batched(ds, &ops);
-                let mut traces = vec![None; k];
-                for ((idx, _), value) in pairs.into_iter().zip(values) {
-                    traces[idx] = Some(value);
-                }
-                traces
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     // Cancellation-free fused logdet gradient for singleton penalty blocks (a2).
     //
     // On the exact-dense-spectral path the ρ_k-gradient of `½·log|H|` subtracts
@@ -1155,14 +1044,13 @@ pub(crate) fn reml_laml_evaluate(
     // of a rank-sized sum and drifts with the host's summation order. For those
     // coordinates we fuse the subtraction eigenpair-by-eigenpair so the result is
     // host-arithmetic-independent (see
-    // `DenseSpectralOperator::fused_logdet_gradient_minus_rank_full_block`).
+    // `DenseSpectralOperator::fused_logdet_gradient_minus_rank`).
     //
-    // Three fused forms cover the exact-dense path (#2331), all cancellation-free
+    // Two fused forms cover the exact-dense path (#2331), all cancellation-free
     // reassociations of `tr(G_ε λ_k S_k) − det1[k]`:
     //   • INTEGER det derivative (proportional singleton `log|λ_k S_k|₊ =
-    //     rank·ρ_k + const`): fuse `−rank` against the block-coordinate identity
-    //     (`fused_logdet_gradient_minus_rank_full_block`, square full rank) or the
-    //     range projector `P_{S_k}` (`..._minus_rank_deficient_block`, rank-def).
+    //     rank·ρ_k + const`): fuse `−rank` against the range projector `P_{S_k}`
+    //     (`fused_logdet_gradient_minus_rank`).
     //   • FRACTIONAL det derivative (`det1[k] = λ_k·tr(S_λ⁺ S_k)`, the joint
     //     normalizer `log|Σ_l λ_l S_l|₊` — overlapping / coalesced / full-span
     //     stabilization ridge): fuse the per-direction weights `w_jk = λ_k·u_jᵀ
@@ -1218,24 +1106,19 @@ pub(crate) fn reml_laml_evaluate(
                     .map(|idx| {
                         let coord = &solution.penalty_coords[idx];
                         let rank = coord.rank();
-                        let (s_block, start, end) = coord.scaled_block_local(1.0);
+                        let drift = penalty_root_drift(coord, curvature_lambdas[idx]);
                         let det1_k = solution.penalty_logdet.first[idx];
                         // The family curvature correction C[v_k] has no paired det
                         // term; add its logdet trace back so the fused value equals
                         // `tr(G_ε·(λ_k S_k + C)) − det1[k]`.
-                        // Reuses the batched `tr(G_ε·C_k)` when it was formed
-                        // above rather than tracing each correction a second time.
-                        let correction_trace = rho_operator_correction_traces
+                        let correction_trace = rho_corrections[idx]
                             .as_ref()
-                            .and_then(|traces| traces[idx])
-                            .or_else(|| rho_corrections[idx].as_ref().map(|c| c.trace_logdet(hop)))
-                            .unwrap_or(0.0);
+                            .map_or(0.0, |c| c.trace_logdet(hop));
                         // Integer det derivative ⇒ PROPORTIONAL SINGLETON block
                         // (`log|λ_k S_k|₊ = rank·ρ_k + const`), det term is exactly
-                        // `−rank`: fuse against the block-coordinate identity
-                        // (square full rank) or the range projector `P_{S_k}`
-                        // (rank-deficient). Both are value-identical to
-                        // `trace − first[idx]` and cancellation-free at the rail.
+                        // `−rank`: fuse against the range projector `P_{S_k}`, which is
+                        // value-identical to `trace − first[idx]` and cancellation-free at
+                        // the rail.
                         let det_is_integer_rank = !penalty_supports_overlap(&penalty_supports, idx);
                         if det_is_integer_rank {
                             // The structural predicate CHOSE this identity; it did not CHECK
@@ -1267,42 +1150,10 @@ pub(crate) fn reml_laml_evaluate(
                             if !((det1_k - rank as f64).abs() <= integer_band) {
                                 return None;
                             }
-                            let is_square_full_rank = end - start == rank;
-                            let fused = if is_square_full_rank {
-                                ds.fused_logdet_gradient_minus_rank_full_block(
-                                    idx,
-                                    &s_block,
-                                    start,
-                                    end,
-                                    curvature_lambdas[idx],
-                                )
-                            } else {
-                                let (range_root, root_start, root_end) =
-                                    coord.block_local_root()?;
-                                // The root chart's span must be the span this
-                                // coordinate is being evaluated over, or the fused
-                                // gradient below reads the wrong block. Checked
-                                // unconditionally: a `debug_assert` states an
-                                // invariant that then vanishes from every shipped
-                                // build, which is where a mismatch would actually
-                                // do its damage. Two usize comparisons on a path
-                                // that follows a Cholesky are free.
-                                assert_eq!(
-                                    (root_start, root_end),
-                                    (start, end),
-                                    "block-local root chart span ({root_start}, {root_end}) \
-                                     must match the coordinate's evaluated span ({start}, {end})"
-                                );
-                                ds.fused_logdet_gradient_minus_rank_from_root_chart(
-                                    idx,
-                                    &s_block,
-                                    range_root,
-                                    start,
-                                    end,
-                                    curvature_lambdas[idx],
-                                )
-                            };
-                            return Some(fused + correction_trace);
+                            return Some(
+                                ds.fused_logdet_gradient_minus_rank(idx, &drift)
+                                    + correction_trace,
+                            );
                         }
                         // FRACTIONAL det derivative (joint normalizer,
                         // `log|Σ_l λ_l S_l|₊`): weighted fusion over the joint range
@@ -1314,11 +1165,7 @@ pub(crate) fn reml_laml_evaluate(
                             whitenings[idx].as_deref()?;
                         let (fused, weight_sum) = ds.fused_logdet_gradient_weighted_block(
                             idx,
-                            &s_block,
-                            coord.block_local_root()?.0,
-                            start,
-                            end,
-                            curvature_lambdas[idx],
+                            &drift,
                             whitening,
                             *whitening_start,
                         );
@@ -1365,7 +1212,7 @@ pub(crate) fn reml_laml_evaluate(
                 kernel.trace_projected_logdet(matrix)
             }
             (Some(kernel), DriftDerivResult::Operator(op)) => kernel.trace_operator(op.as_ref()),
-            (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_h_k(matrix, None),
+            (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_gradient(matrix),
             (None, DriftDerivResult::Operator(op)) => hop.trace_logdet_operator(op.as_ref()),
         };
     // The drift split is audit-only. The parts themselves are also published to
@@ -1390,7 +1237,7 @@ pub(crate) fn reml_laml_evaluate(
             //
             // The β-gradient derivative is λₖSₖ(β̂-μₖ); dotting it with β̂
             // would drop the μₖ'λₖSₖμₖ half of the chain rule.
-            let a_i = penalty_quad_atom.rho_frozen_d1(idx);
+            let a_i = rho_frozen_cost_rates[idx];
 
             let coord = &solution.penalty_coords[idx];
 
@@ -1418,49 +1265,11 @@ pub(crate) fn reml_laml_evaluate(
                     0.0
                 } else if let Some(ref projected_traces) = projected_trace_values {
                     projected_traces[idx]
-                } else if let Some(ref exact_traces) = exact_dense_trace_values {
-                    exact_traces[idx]
-                } else if let Some(kernel) = solution.penalty_subspace_trace.as_ref() {
-                    let drift = penalty_total_drift_result(
-                        coord,
-                        curvature_lambdas[idx],
-                        rho_corrections[idx].as_ref(),
-                    );
-                    match drift {
-                        DriftDerivResult::Dense(matrix) => kernel.trace_projected_logdet(&matrix),
-                        DriftDerivResult::Operator(op) => kernel.trace_operator(op.as_ref()),
-                    }
-                } else if let Some(correction_trace) = rho_operator_correction_traces
-                    .as_ref()
-                    .and_then(|traces| traces[idx])
-                {
-                    // The PURE-PENALTY half of the drift trace, `tr(G_ε·λ_kS_k)`,
-                    // is taken from the coordinate's ROOT (#2644): the squared
-                    // block carries `S_k`'s roundoff linearly through a metric
-                    // scaled by `σ(H)^{-1}`, i.e. `O(ε·κ(H))` on a trace bounded
-                    // by `rank(S_k)`. The moving-curvature half `C[v_k]` is not
-                    // PSD and has no root, so it keeps its own path and is added
-                    // here unchanged.
-                    penalty_logdet_trace_from_root(hop, idx, coord, curvature_lambdas[idx])
-                        + correction_trace
-                } else if rho_corrections[idx].is_none()
-                    && let Some(trace) =
-                        penalty_logdet_trace_from_root_opt(hop, idx, coord, curvature_lambdas[idx])
-                {
-                    // No moving-curvature correction, so the whole drift IS the
-                    // penalty and the root form prices all of it (#2644).
-                    trace
-                } else if coord.is_block_local() && rho_corrections[idx].is_none() {
-                    // Reached only when the scale admits no real root to price from.
-                    let (block, start, end) = coord.scaled_block_local(1.0);
-                    hop.trace_logdet_block_local(&block, curvature_lambdas[idx], start, end)
                 } else {
-                    penalty_total_drift_result(
-                        coord,
-                        curvature_lambdas[idx],
-                        rho_corrections[idx].as_ref(),
-                    )
-                    .trace_logdet(hop)
+                    penalty_logdet_trace(hop, idx, coord, curvature_lambdas[idx])
+                        + rho_corrections[idx]
+                            .as_ref()
+                            .map_or(0.0, |correction| correction.trace_logdet(hop))
                 };
                 (trace, solution.penalty_logdet.first[idx])
             };
@@ -1524,8 +1333,8 @@ pub(crate) fn reml_laml_evaluate(
                 } else {
                     (0.0, 0.0)
                 };
-            let block_quadratic = if capture_rho_parts && idx < penalty_quad_atom.lambdas.len() {
-                penalty_quad_atom.block_quadratics[idx]
+            let block_quadratic = if capture_rho_parts {
+                coord.shifted_quadratic(&solution.beta, 1.0)
             } else {
                 0.0
             };
@@ -1572,6 +1381,21 @@ pub(crate) fn reml_laml_evaluate(
                 total: value,
             });
         }
+    }
+
+    let mode_responses: Vec<&Array1<f64>> = rho_v_ks.iter().flatten().chain(&ext_v_is).collect();
+    let firth_laplace = firth_laplace
+        .map(|laplace| {
+            laplace.derivatives(
+                &solution.penalty_coords,
+                &lambdas,
+                &mode_responses,
+                mode == EvalMode::ValueGradientHessian,
+            )
+        })
+        .transpose()?;
+    if let Some(terms) = &firth_laplace {
+        grad += &terms.gradient;
     }
 
     // ─── Implicit-function-theorem gradient correction ───
@@ -1662,12 +1486,6 @@ pub(crate) fn reml_laml_evaluate(
                 ext_frozen_drifts[idx - k].apply(v)
             }
         };
-        // No coordinate is frozen while the correction is FORMED. Which
-        // components the feasible set removes is decided once, on the assembled
-        // gradient, by the KKT projection below (#2615); masking them here made
-        // the correction and the envelope block disagree about what was being
-        // differentiated.
-        let active = vec![false; k + ext_dim];
         // The KKT-correction self-derivative term `δ_ij·C_i` is non-zero only
         // for coordinates whose r_i and A_i scale multiplicatively with their
         // own coordinate. ρ coordinates do (`λ_i = exp(ρ_i)` ⇒ `∂_ρᵢrᵢ = rᵢ`,
@@ -1676,12 +1494,11 @@ pub(crate) fn reml_laml_evaluate(
         let mut exponential_self_coupling = vec![true; k];
         exponential_self_coupling.extend(std::iter::repeat_n(false, ext_dim));
         Some(compute_kkt_residual_theta_corrections(
-            &mode_kernel,
+            mode_kernel,
             &score_derivs,
             drift_apply,
             r,
             mode == EvalMode::ValueGradientHessian,
-            &active,
             &exponential_self_coupling,
         )?)
     } else {
@@ -1693,10 +1510,14 @@ pub(crate) fn reml_laml_evaluate(
 
     // #2454: publish the ρ-block audit AFTER the KKT/IFT fold, so `total` is
     // the gradient entry the caller actually consumes and
-    // `total − (fixed_beta + logdet_h + logdet_s)` is the `kkt` part.
+    // `total − (fixed_beta + logdet_h + logdet_s)` is the `kkt` part. A Firth fit's
+    // remainder belongs to `fixed_beta`, as its value does.
     if capture_rho_parts {
         for part in rho_audit_parts.iter_mut() {
             part.total = grad[part.index];
+            if let Some(terms) = &firth_laplace {
+                part.fixed_beta += terms.gradient[part.index];
+            }
         }
         crate::estimate::outer_eval_capture::record_certificate_parts(&rho_audit_parts);
         if incl_logdet_s {
@@ -1739,32 +1560,16 @@ pub(crate) fn reml_laml_evaluate(
             // all-ones intercept column. The historical range(S_+)-projected
             // kernel dropped both the penalty-null Schur curvature (ρ sign
             // flips) and the moving-subspace ψ term (~1e5 FD blow-ups).
-            // The standard dense assemblies (`build_dense_assembly`,
-            // `build_dense_original_assembly`) install no `penalty_subspace_trace`:
-            // their operator is exact on H's identified subspace (#2901 V22), so
-            // its own `G_ε(H)` with `ε = 0` on the kept eigenpairs IS `H⁺`, and
-            // they drop into the `None` arm below.
+            // `build_dense_assembly` installs no `penalty_subspace_trace`: its
+            // operator is exact on H's identified subspace (#2901 V22), so its own
+            // `G_ε(H)` with `ε = 0` on the kept eigenpairs IS `H⁺`.
             let trace_logdet_i = if !incl_logdet_h {
                 0.0
             } else if let Some(ref projected_traces) = projected_trace_values {
                 projected_traces[k + ext_idx]
-            } else if let Some(ref exact_traces) = exact_dense_trace_values {
-                exact_traces[k + ext_idx]
             } else {
                 let correction = ext_corrections[ext_idx].as_ref();
-                let drift = hyper_coord_total_drift_result(&coord.drift, correction, hop.dim());
-                match (&solution.penalty_subspace_trace, &drift) {
-                    (Some(kernel), DriftDerivResult::Dense(matrix)) => {
-                        kernel.trace_projected_logdet(matrix)
-                    }
-                    (Some(kernel), DriftDerivResult::Operator(op)) => {
-                        kernel.trace_operator(op.as_ref())
-                    }
-                    (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_h_k(matrix, None),
-                    (None, DriftDerivResult::Operator(op)) => {
-                        hop.trace_logdet_operator(op.as_ref())
-                    }
-                }
+                hyper_coord_total_drift_result(&coord.drift, correction, hop.dim()).trace_logdet(hop)
             };
 
             let value = outer_gradient_entry(
@@ -1869,7 +1674,7 @@ pub(crate) fn reml_laml_evaluate(
                 (term.profiled.as_ref(), cone_profiled_dof)
             {
                 let fixed_beta_cost_rate = if coordinate < k {
-                    penalty_quad_atom.rho_frozen_d1(coordinate)
+                    rho_frozen_cost_rates[coordinate]
                 } else {
                     solution.ext_coords[coordinate - k].a
                 };
@@ -1908,38 +1713,6 @@ pub(crate) fn reml_laml_evaluate(
                 .map_err(RemlLamlError::ConeNormalizer)?;
             grad[coordinate] += first.derivative;
             cone_first_orders.push(first);
-        }
-    }
-
-    // KKT projection onto the model's canonical upper face (#197, corrected by
-    // #2615).
-    //
-    // `active_upper_rho_mask` answers a PRIMAL question — "does this coordinate
-    // sit on its upper bound?" — and #197 used that answer alone to return
-    // exactly 0 for the entry. Sitting on the bound is not activity. At an upper
-    // bound the feasible directions are DECREASING rho, so an entry with
-    // `dV/drho_k > 0` is feasible descent the search must be allowed to take;
-    // only a NEGATIVE entry (whose descent step `-g` leaves the box) is the
-    // infeasible bound multiplier. Dropping both made the box a one-way trap:
-    // any coordinate that ever touched its upper bound reported zero derivative
-    // forever, so no optimizer could leave it, and a seed projected onto the box
-    // certified as stationary at iteration 0 with `|g| = 0`. Measured on the
-    // penguins multinomial, whose effective-df-floor walls sit ABOVE the seed:
-    // all 24 coordinates pinned, `raw_g = 0.0` at each, "→ stationary", and the
-    // shipped smoothing parameters equal the walls to the last bit — i.e. the
-    // floor constant, not REML, was selecting lambda (#2615).
-    //
-    // This is the same rule `project_gradient_vector` applies in the optimizer,
-    // stated here so the criterion's own reported gradient and the optimizer's
-    // active-set verdict cannot disagree.
-    for idx in 0..k {
-        if upper_active_rho[idx] && grad[idx] < 0.0 {
-            log::trace!(
-                "[RHO-GRAD] idx={idx} entry {:+.6e} is the infeasible upper-bound multiplier; \
-                 projected to 0",
-                grad[idx],
-            );
-            grad[idx] = 0.0;
         }
     }
 
@@ -2028,17 +1801,12 @@ pub(crate) fn reml_laml_evaluate(
     // the post-projection recursion or the unconstrained path.)
 
     // Outer Hessian (if requested).
-    // gam#2765: the constrained Laplace term's exact outer Hessian, added to whichever route
-    // assembles the rest of it.
+    // gam#2765: the constrained Laplace term's exact outer Hessian.
     let cone_hessian: Option<Array2<f64>> = match cone_term {
         Some(term)
             if mode == EvalMode::ValueGradientHessian
                 && !envelope_suppresses_outputs =>
         {
-            let rho_vs = rho_v_ks
-                .as_ref()
-                .expect("the constrained Laplace term requests every rho mode response");
-            let mode_responses: Vec<&Array1<f64>> = rho_vs.iter().chain(ext_v_is.iter()).collect();
             let assembly_start = std::time::Instant::now();
             let term_hessian = cone_laplace_outer_hessian(
                 solution,
@@ -2049,7 +1817,7 @@ pub(crate) fn reml_laml_evaluate(
                 &curvature_lambdas,
                 &rho_curvature_a_k_betas,
                 effective_deriv,
-                &mode_kernel,
+                mode_kernel,
                 cone_scale,
                 profiled_cone_hessian_scale.as_ref(),
             )?;
@@ -2066,238 +1834,53 @@ pub(crate) fn reml_laml_evaluate(
     let (hessian, hessian_absence) = if mode == EvalMode::ValueGradientHessian
         && !envelope_suppresses_outputs
     {
-        // First, allow the family to short-circuit with its own exact outer
-        // Hv operator.  Default `None` keeps the fall-through identical to
-        // the historical kernel-based assembly path; CTN/survival/GAMLSS
-        // families that implement a directional θθ HVP will return Some(op)
-        // here and skip the kernel-based dispatch entirely.
-        if let Some(family_op) = effective_deriv.family_outer_hessian_operator() {
-            // Family's own exact Hv operator. Emit the same routing markers
-            // as the kernel-based path so the bench runner's outer_h
-            // aggregation captures this route too — without these the
-            // family-op count silently disappears from the verdict, and
-            // CTN/survival/GAMLSS fits look like they never built an outer
-            // Hessian at all. The "family_op" reason is distinguishable
-            // from the kernel-based reasons so the analyzer can tell which
-            // representation a particular fit actually used.
-            let n_obs = effective_deriv
-                .scalar_glm_ingredients()
-                .map(|ing| ing.x.nrows())
-                .unwrap_or(solution.n_observations);
-            let p_dim = hop.dim();
-            let k_outer = k + solution.ext_coords.len();
-            log::debug!(
-                "[OUTER hessian-route] choice=operator reason=family_op \
-                 n={n_obs} p={p_dim} k={k_outer} \
-                 callback_kernel=false subspace_trace={subspace} \
-                 scale_prefers_operator=irrelevant",
-                subspace = solution.penalty_subspace_trace.is_some(),
-            );
-            if family_op.dim() != k_outer {
+        // A family that supplies its own exact Hessian-vector product over θ replaces the assembly.
+        let family_operator = effective_deriv.family_outer_hessian_operator();
+        let choice = if family_operator.is_some() { "operator" } else { "dense" };
+        let shape = format!("n={} p={} k={}", solution.n_observations, hop.dim(), k + ext_dim);
+        log::debug!("[OUTER hessian-route] choice={choice} {shape}");
+        let assembly_start = std::time::Instant::now();
+        let mut hessian = match family_operator {
+            Some(operator) if operator.dim() == k + ext_dim => {
+                gam_problem::HessianValue::Operator(operator)
+            }
+            Some(operator) => {
                 return Err(RemlError::DimensionMismatch {
                     reason: format!(
                         "family outer Hessian operator dimension mismatch: got {}, expected {}",
-                        family_op.dim(),
-                        k_outer
+                        operator.dim(),
+                        k + ext_dim
                     ),
                 }
                 .into());
             }
-            let assembly_start = std::time::Instant::now();
-            let mut hessian = gam_problem::HessianValue::Operator(family_op);
-            // Full-θ correction: the matrix spans (ρ ‖ ψ) = the operator's whole
-            // dimension, so this folds the cross-ρψ and ψψ blocks too, not just ρρ.
-            if let Some(kkt_hessian) = kkt_theta_corrections
-                .as_ref()
-                .and_then(|corrections| corrections.hessian.as_ref())
-            {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, kkt_hessian)?;
-            }
-            if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, ph)?;
-            }
-            if let Some(ref normalizer_hessian) = cone_hessian {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, normalizer_hessian)?;
-            }
-            log::debug!(
-                "[OUTER hessian-elapsed] choice=operator reason=family_op \
-                 n={n_obs} p={p_dim} k={k_outer} elapsed={:.3}s",
-                assembly_start.elapsed().as_secs_f64(),
-            );
-            return Ok(RemlLamlResult {
-                cost,
-                criterion_components,
-                ift_residual_energy,
-                inner_polish_step,
-                gradient: Some(grad),
-                hessian,
-                hessian_absence: None,
-                rho_mode_response_cols,
-                ext_mode_response_cols,
-                inner_mode_fold,
-            });
-        }
-        let hessian_kernel = effective_deriv.outer_hessian_derivative_kernel();
-        // Cost selects representation (operator vs dense), not capability.
-        // Both representations build the same drifts and pair traces and the
-        // operator pays its products on top, so the dense assembly is taken
-        // whenever its workspace fits the materialization cap
-        // (`outer_hessian_route_plan`).
-        //
-        // The matrix-free operator path supports both full-space and projected
-        // logdet kernels.  When a `penalty_subspace_trace` is installed, the
-        // operator traces first/second Hessian drifts through
-        // `U_S (U_Sᵀ H U_S)⁻¹ U_Sᵀ`, matching the dense analytic path without
-        // forcing p×p assembly solely for rank-deficient penalties.
-        let n_obs = effective_deriv
-            .scalar_glm_ingredients()
-            .map(|ing| ing.x.nrows())
-            .unwrap_or(solution.n_observations);
-        let p_dim = hop.dim();
-        let k_outer = k + solution.ext_coords.len();
-        let callback_operator_kernel = matches!(
-            hessian_kernel,
-            Some(OuterHessianDerivativeKernel::Callback { .. })
-        );
-        let has_subspace_trace = solution.penalty_subspace_trace.is_some();
-        let route_plan = outer_hessian_route_plan(
-            p_dim,
-            k_outer,
-            hessian_kernel.is_some(),
-            has_subspace_trace,
-        );
-        // #740: when the direction-contracted ψψ hook is installed, the operator
-        // route is strictly cheaper than dense at every scale — the dense
-        // `compute_outer_hessian` path would re-run the `K²` per-pair ψψ
-        // assembly the hook exists to avoid, whereas the operator applies the
-        // hook once per matvec. So force the operator representation whenever the
-        // hook is present (it still requires a kernel to build the operator).
-        let use_operator = route_plan.use_operator
-            || (solution.contracted_psi_second_order.is_some() && hessian_kernel.is_some());
-        let route_choice = route_plan.choice();
-        let route_reason = route_plan.reason;
-        log::debug!(
-            "[OUTER hessian-route] choice={route_choice} reason={route_reason} \
-             n={n_obs} p={p_dim} k={k_outer} \
-             callback_kernel={callback_operator_kernel} subspace_trace={has_subspace_trace} \
-             scale_prefers_operator={} dense_workspace_bytes={}",
-            route_plan.scale_prefers_operator,
-            route_plan.dense_workspace_bytes,
-        );
-        let assembly_start = std::time::Instant::now();
-        let result = if use_operator {
-            let coord_vs_for_hessian = rho_v_ks.as_ref().map(|rho_vs| {
-                let mut all = Vec::with_capacity(k + ext_dim);
-                all.extend(rho_vs.iter().cloned());
-                all.extend(ext_v_is.iter().cloned());
-                all
-            });
-            match build_outer_hessian_operator(
-                solution,
-                &lambdas,
-                effective_deriv,
-                hessian_kernel.expect("checked is_some above"),
-                coord_vs_for_hessian.as_deref(),
-                Some(&coord_corrections),
-            ) {
-                Ok(op) => {
-                    let mut hessian = gam_problem::HessianValue::Operator(Arc::new(op));
-                    // Full-θ correction (ρρ + cross-ρψ + ψψ); the matrix is the
-                    // operator's whole dimension.
-                    if let Some(kkt_hessian) = kkt_theta_corrections
-                        .as_ref()
-                        .and_then(|corrections| corrections.hessian.as_ref())
-                    {
-                        crate::objective_base::add_rho_block_dense_to_hessian(
-                            &mut hessian,
-                            kkt_hessian,
-                        )?;
-                    }
-                    if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                        crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, ph)?;
-                    }
-                    if let Some(ref normalizer_hessian) = cone_hessian {
-                        crate::objective_base::add_rho_block_dense_to_hessian(
-                            &mut hessian,
-                            normalizer_hessian,
-                        )?;
-                    }
-                    hessian
-                }
-                Err(err) => return Err(err.into()),
-            }
-        } else {
-            let reml_workspace = RemlDerivativeWorkspace {
-                curvature_lambdas: &curvature_lambdas,
-                rho_penalty_a_k_betas: &rho_penalty_a_k_betas,
-                rho_curvature_a_k_betas: &rho_curvature_a_k_betas,
-                rho_v_ks: rho_v_ks.as_deref(),
-                ext_v_is: Some(ext_v_is.as_slice()),
-                coord_corrections: &coord_corrections,
-            };
-            match compute_outer_hessian(
-                solution,
-                rho,
-                &lambdas,
-                hop,
-                effective_deriv,
-                Some(&reml_workspace),
-            ) {
-                Ok(mut h) => {
-                    // KKT-residual Hessian correction. The correction adds back
-                    // `r_iᵀKr_j + C_ij`, valid only where the base outer Hessian
-                    // already carries the exact-KKT profile term `−r_iᵀKr_j`.
-                    // The dense path computes that profile term for the cross-ρψ
-                    // and ψψ blocks ONLY when the family supplies the pair
-                    // callbacks (`rho_ext_pair_fn` / `ext_coord_pair_fn`); absent
-                    // them those blocks are left at zero, so applying the full-θ
-                    // correction there would inject an uncancelled profile term.
-                    // Apply the full k_outer × k_outer correction when the cross/
-                    // ψψ blocks exist (or there are no ext coords); otherwise add
-                    // only the ρρ sub-block, exactly as before.
-                    if let Some(kkt_hessian) = kkt_theta_corrections
-                        .as_ref()
-                        .and_then(|corrections| corrections.hessian.as_ref())
-                    {
-                        let dense_has_ext_blocks = ext_dim == 0
-                            || (solution.rho_ext_pair_fn.is_some()
-                                && solution.ext_coord_pair_fn.is_some());
-                        if dense_has_ext_blocks {
-                            h += kkt_hessian;
-                        } else {
-                            let mut sl = h.slice_mut(ndarray::s![..k, ..k]);
-                            sl += &kkt_hessian.slice(ndarray::s![..k, ..k]);
-                        }
-                    }
-                    // gam#2765: the constrained normalizer's Hessian, on the blocks this route
-                    // assembles.
-                    if let Some(ref normalizer_hessian) = cone_hessian {
-                        let dense_has_ext_blocks = ext_dim == 0
-                            || (solution.rho_ext_pair_fn.is_some()
-                                && solution.ext_coord_pair_fn.is_some());
-                        if dense_has_ext_blocks {
-                            h += normalizer_hessian;
-                        } else {
-                            let mut sl = h.slice_mut(ndarray::s![..k, ..k]);
-                            sl += &normalizer_hessian.slice(ndarray::s![..k, ..k]);
-                        }
-                    }
-                    // Add prior Hessian (second derivatives of the soft prior on ρ, ρ-only).
-                    if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                        let mut sl = h.slice_mut(ndarray::s![..k, ..k]);
-                        sl += ph;
-                    }
-                    gam_problem::HessianValue::Dense(h)
-                }
-                Err(err) => return Err(err.into()),
+            None => {
+                let remainder = firth_laplace
+                    .as_ref()
+                    .and_then(|terms| Some((terms.pairs.as_ref()?, &terms.beta_slope)));
+                gam_problem::HessianValue::Dense(compute_outer_hessian(
+                    solution,
+                    &lambdas,
+                    &mode_responses,
+                    &coord_corrections,
+                    remainder,
+                )?)
             }
         };
+        let kkt_hessian = kkt_theta_corrections
+            .as_ref()
+            .and_then(|corrections| corrections.hessian.as_ref());
+        let prior_hessian = prior_cost_gradient
+            .as_ref()
+            .and_then(|(_, _, hessian)| hessian.as_ref());
+        for addend in [kkt_hessian, prior_hessian, cone_hessian.as_ref()].into_iter().flatten() {
+            crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, addend)?;
+        }
         log::debug!(
-            "[OUTER hessian-elapsed] choice={route_choice} reason={route_reason} \
-             n={n_obs} p={p_dim} k={k_outer} elapsed={:.3}s",
+            "[OUTER hessian-elapsed] choice={choice} {shape} elapsed={:.3}s",
             assembly_start.elapsed().as_secs_f64(),
         );
-        (result, None)
+        (hessian, None)
     } else if envelope_suppresses_outputs {
         (
             gam_problem::HessianValue::Unavailable,
@@ -2417,7 +2000,7 @@ fn cone_laplace_outer_hessian(
     curvature_lambdas: &[f64],
     curvature_a_k_betas: &[Array1<f64>],
     effective_deriv: &dyn HessianDerivativeProvider,
-    mode_kernel: &ThetaModeResponseKernel<'_>,
+    mode_kernel: &dyn HessianFactorization,
     scale: f64,
     profiled_scale: Option<&ProfiledConeHessianScale<'_>>,
 ) -> Result<Array2<f64>, RemlLamlError> {
@@ -2490,13 +2073,6 @@ fn cone_laplace_outer_hessian(
         _ => None,
     };
     let mode_rhs_correction = effective_deriv.mode_response_rhs_correction();
-    // Every direction the pair loop below asks about, handed over once before it
-    // runs, so a provider with single-direction sub-blocks of `D²H` builds each
-    // of them once per direction instead of once per pair (#4528). The pair
-    // values are unchanged.
-    if effective_deriv.has_corrections() {
-        effective_deriv.prepare_pair_directions(mode_responses)?;
-    }
     // The family's fixed-β pair objects, fetched across the pool as the dense Hessian fetches its
     // own; the solution memoizes them, so the log-determinant's Hessian reads these same objects.
     let pair_indices: Vec<(usize, usize, usize, usize)> = (0..total)
@@ -2563,7 +2139,7 @@ fn cone_laplace_outer_hessian(
             if let Some(correction) = &mode_rhs_correction {
                 rhs += &correction(ext_i, ext_j, v_i, v_j)?;
             }
-            let second_response = mode_kernel.respond_one(&rhs);
+            let second_response = mode_kernel.solve(&rhs);
             states.push(PairState { i, j, pair, rhs, second_response });
         }
     }
@@ -2671,7 +2247,7 @@ fn cone_laplace_outer_hessian(
         //   d²(M/φ̂) = [M̈ − ℓ_jṀ_i − ℓ_iṀ_j]/φ̂ − (ℓ_ij − ℓ_iℓ_j)(M/φ̂)
         // and the same for `g`, so the pair motion the term contracts is taken in its own scaled
         // units. `ℓ_ij = (2/ν)·q_ij` where `q_ij` is exactly the profiled data-fit channel of the
-        // outer Hessian entry (`outer_hessian_entry`), read from the same four scalars.
+        // outer Hessian entry (`compute_outer_hessian`), read from the same four scalars.
         let mut scale_share = 0.0;
         if let Some((scale_inputs, profiled_state, coordinates, fraction_curvature, cost_rate)) =
             profiled.as_ref()

@@ -6,7 +6,7 @@
 //!   fit-owned IFT/hypergradient caches, and the fingerprinting and spec
 //!   helpers that feed them.
 //! - `gradient_hessian`: the analytic REML gradient + Hessian assembly,
-//!   Tierney–Kadane correction, mode-response, and IFT warm-start prediction.
+//!   mode-response, and IFT warm-start prediction.
 //! - `objective`: the outer objective `compute_cost` / `evaluate` surface.
 //!
 //! The shared external imports used across all three concerns live here as

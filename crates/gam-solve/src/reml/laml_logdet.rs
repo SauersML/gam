@@ -1033,22 +1033,21 @@ mod tests {
                 "{what}: {got:.9e} against {exact:.9e} at relative resolution {resolution:.1e}"
             );
         };
+        let root = |k: usize| BlockRootDrift {
+            root: penalties[k].root.view(),
+            start: 0,
+            end: p,
+            scale: lambdas[k],
+        };
         for k in 0..2 {
             let rest = |i: usize| d_data[i] + weight(1 - k, i);
             let exact: f64 = (0..p).map(|i| weight(k, i) * rest(i) / curvature(i).powi(2)).sum();
-            let block = penalties[k].root.t().dot(&penalties[k].root);
-            let diagonal =
-                operator.fused_logdet_hessian_diagonal_block(k, &block, 0, p, lambdas[k]);
+            let diagonal = operator.fused_logdet_hessian_diagonal_block(k, &root(k));
             assert_close("diagonal", diagonal, exact);
         }
         let drift = |k: usize| EigenbasisDrift::Root {
             penalty: Some(k),
-            root: BlockRootDrift {
-                root: penalties[k].root.view(),
-                start: 0,
-                end: p,
-                scale: lambdas[k],
-            },
+            root: root(k),
         };
         let cross = operator.trace_logdet_hessian_crosses(vec![drift(0), drift(1)])[[0, 1]];
         let exact = -(0..p)
