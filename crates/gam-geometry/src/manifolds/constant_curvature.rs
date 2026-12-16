@@ -15,45 +15,30 @@
 //!
 //! # Derivatives in κ
 //!
-//! The functions of `u = κt²`
+//! The distance depends on κ through
 //!
 //! ```text
-//!   C(u) = Σ_m (−u)^m / (2m)!    = cos(√κ t)        | cosh(√−κ t)
-//!   S(u) = Σ_m (−u)^m / (2m+1)!  = sin(√κ t)/(√κ t) | sinh(√−κ t)/(√−κ t)
-//!   T(w) = Σ_m (−w)^m / (2m+1)   = atan(√w)/√w      | artanh(√−w)/√−w
+//!   T(w) = Σ_m (−w)^m / (2m+1) = atan(√w)/√w | artanh(√−w)/√−w,
 //! ```
 //!
-//! are analytic through zero, `C` and `S` everywhere, so a distance has derivatives in κ at
-//! κ = 0 as anywhere else. Their derivative stacks come from the power series near zero and
-//! from the recurrences
+//! which is analytic through zero, so it has derivatives in κ at κ = 0 as anywhere else.
+//! They come from the power series near zero and away from it from the recurrence
 //!
 //! ```text
-//!   C⁽ʲ⁺¹⁾ = −S⁽ʲ⁾/2
-//!   S⁽ʲ⁺¹⁾ = (C⁽ʲ⁾ − (2j+1)·S⁽ʲ⁾) / (2u)
 //!   T⁽ʲ⁺¹⁾ = (R⁽ʲ⁾ − (2j+1)·T⁽ʲ⁾) / (2w),   R(w) = 1/(1+w)
 //! ```
 //!
-//! away from it (differentiate `2u·S′ = C − S` and `2w·T′ = R − T` j times by Leibniz).
-//! [`distance_kappa_jet`] composes them with [`gam_math::jet_tower::Tower2`].
+//! (differentiate `2w·T′ = R − T` j times by Leibniz). [`distance_kappa_jet`] composes them
+//! with [`gam_math::jet_tower::Tower2`].
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold};
 use gam_math::jet_tower::Tower2;
 
-/// Branch threshold for the `C`/`S` series in `u = κt²`. The series terms
-/// decay factorially; beyond `|u| = 0.5` the closed trig/hyperbolic forms are
-/// well-conditioned.
-///
-/// Every series below is summed until a term no longer moves its sum. On the
-/// series branch the ratio of consecutive terms has magnitude at most `0.25`
-/// for `C`/`S` (its first step in slot 0) and below `0.54` for `T` (the first
-/// step of slot 2), so the terms shrink geometrically and one fails to move
-/// the sum after finitely many steps: no term count is chosen.
-const CS_SERIES_U_MAX: f64 = 0.5;
-
-/// Branch threshold for the `T` series in `w = κr²`. `T`'s series is only
-/// geometric (radius 1), so the switch happens earlier than for `C`/`S`.
+/// Where the series for `T` ends and the closed forms begin. Its terms shrink geometrically
+/// up to here, by at most 0.54 per term (the first step of slot 2), so a term that no longer
+/// moves the sum ends it.
 const T_SERIES_W_MAX: f64 = 0.25;
 
 /// Order-≤2 derivative stack `[T, T′, T″]` (in `w`) of
@@ -78,9 +63,6 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
                 let mf = m as f64;
                 let jf = j as f64;
                 term *= -w * (mf + 1.0) * (2.0 * mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 3.0));
-                // On |w| ≤ T_SERIES_W_MAX the term ratio has magnitude below one
-                // (see `CS_SERIES_U_MAX`), so |term| shrinks monotonically and the
-                // first term too small to move `acc` ends the sum.
                 let next = acc + term;
                 if next == acc {
                     break;
@@ -106,78 +88,6 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
             r_j *= -((j + 1) as f64) / (1.0 + w);
         }
         t
-    }
-}
-
-/// Derivative stacks `([C, C′, C″], [S, S′, S″])` in `u`: the series inside
-/// `CS_SERIES_U_MAX`, the closed forms and the mutual recurrence outside.
-pub(crate) fn cs_stacks3(u: f64) -> ([f64; 3], [f64; 3]) {
-    if u.abs() <= CS_SERIES_U_MAX {
-        let mut c = [0.0; 3];
-        let mut s = [0.0; 3];
-        for j in 0..3 {
-            let mut term_c = 1.0;
-            let mut term_s = 1.0;
-            for f in 1..=j {
-                let fj = f as f64;
-                term_c *= -fj / ((2.0 * fj - 1.0) * (2.0 * fj));
-                term_s *= -fj / ((2.0 * fj) * (2.0 * fj + 1.0));
-            }
-            let mut acc_c = term_c;
-            let mut acc_s = term_s;
-            // Independent stops for the two channels: each accumulator is
-            // touched only by its own term chain, whose magnitude decreases
-            // monotonically on |u| ≤ CS_SERIES_U_MAX, and ends at its first term
-            // too small to move it.
-            let mut done_c = false;
-            let mut done_s = false;
-            let mut m = j;
-            while !(done_c && done_s) {
-                let mf = m as f64;
-                let jf = j as f64;
-                if !done_c {
-                    let ratio_c =
-                        -u * (mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 1.0) * (2.0 * mf + 2.0));
-                    term_c *= ratio_c;
-                    let next = acc_c + term_c;
-                    if next == acc_c {
-                        done_c = true;
-                    } else {
-                        acc_c = next;
-                    }
-                }
-                if !done_s {
-                    let ratio_s =
-                        -u * (mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 2.0) * (2.0 * mf + 3.0));
-                    term_s *= ratio_s;
-                    let next = acc_s + term_s;
-                    if next == acc_s {
-                        done_s = true;
-                    } else {
-                        acc_s = next;
-                    }
-                }
-                m += 1;
-            }
-            c[j] = acc_c;
-            s[j] = acc_s;
-        }
-        (c, s)
-    } else {
-        let (c0, s0) = if u > 0.0 {
-            let r = u.sqrt();
-            (r.cos(), r.sin() / r)
-        } else {
-            let r = (-u).sqrt();
-            (r.cosh(), r.sinh() / r)
-        };
-        let mut c = [c0, 0.0, 0.0];
-        let mut s = [s0, 0.0, 0.0];
-        for j in 0..2 {
-            s[j + 1] = (c[j] - (2.0 * j as f64 + 1.0) * s[j]) / (2.0 * u);
-            c[j + 1] = -s[j] / 2.0;
-        }
-        (c, s)
     }
 }
 
@@ -714,11 +624,7 @@ mod tests {
     /// Slot 0 is the closed form and each later slot the derivative of the one before it, on
     /// both sides of zero and of the switch from the series to the closed forms.
     #[test]
-    fn the_stacks_are_the_functions_and_their_derivatives() {
-        let trigonometric = |u: f64| {
-            let r = u.abs().sqrt();
-            if u > 0.0 { (r.cos(), r.sin() / r) } else { (r.cosh(), r.sinh() / r) }
-        };
+    fn the_stack_is_the_function_and_its_derivatives() {
         let arctangent = |w: f64| {
             let r = w.abs().sqrt();
             if w > 0.0 { r.atan() / r } else { r.atanh() / r }
@@ -727,17 +633,6 @@ mod tests {
         let is_near = |name: &str, at: f64, got: f64, want: f64, bound: f64| {
             assert!((got - want).abs() <= bound, "{name} at {at}: {got} is not {want}");
         };
-        for u in [-9.0, -0.51, -0.49, -0.1, 1.0e-3, 0.3, 0.49, 0.51, 2.0] {
-            let (c, s) = cs_stacks3(u);
-            let (cosine, sine) = trigonometric(u);
-            is_near("C", u, c[0], cosine, 1.0e-14 * cosine.abs().max(1.0));
-            is_near("S", u, s[0], sine, 1.0e-14 * sine.abs().max(1.0));
-            let ((c_hi, s_hi), (c_lo, s_lo)) = (cs_stacks3(u + h), cs_stacks3(u - h));
-            for j in 0..2 {
-                is_near("C′", u, c[j + 1], (c_hi[j] - c_lo[j]) / (2.0 * h), 1.0e-9);
-                is_near("S′", u, s[j + 1], (s_hi[j] - s_lo[j]) / (2.0 * h), 1.0e-9);
-            }
-        }
         for w in [-0.8, -0.26, -0.24, -0.1, 1.0e-3, 0.24, 0.26, 3.0] {
             let t = t_stacks3(w);
             is_near("T", w, t[0], arctangent(w), 1.0e-14 * t[0]);

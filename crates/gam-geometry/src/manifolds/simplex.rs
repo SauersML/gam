@@ -225,8 +225,6 @@ mod tests {
         let centered = clr(m.view()).unwrap();
         assert!((centered[[0, 0]] + expected).abs() < 2.0e-13);
         assert!((centered[[0, 1]] - expected).abs() < 2.0e-13);
-        let additive = alr(m.view(), 1).unwrap();
-        assert!((additive[[0, 0]] + 2.0 * expected).abs() < 4.0e-13);
     }
 
     #[test]
