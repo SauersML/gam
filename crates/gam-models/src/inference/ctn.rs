@@ -8,7 +8,9 @@ use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names}
 use ndarray::{Array1, Array2, Axis};
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
-use crate::fit_orchestration::{CtnStage1Recipe, FitConfig, FitFailure, WorkflowError, fit_required_columns};
+use crate::fit_orchestration::{
+    CtnStage1Recipe, FitConfig, FitFailure, WorkflowError, fit_required_columns,
+};
 use super::model::{FittedModel, FittedModelPayload, PredictModelClass};
 use super::model_payload_builders::fit_formula_to_payload;
 use super::predict_input::build_transformation_normal_observed_scores;
@@ -336,8 +338,8 @@ mod tests {
         recipe.offset_column = Some("score_offset".into());
         let config = FitConfig { ctn_stage1: Some(recipe), slope_formula: Some("1 + x".into()),
             weight_column: Some("outcome_weight".into()), ..FitConfig::default() };
-        let outcome = parse_formula("Surv(entry, exit, event) ~ x").unwrap();
-        let names = fit_required_columns(&outcome, &config).unwrap();
+        let parsed = parse_formula("Surv(entry, exit, event) ~ x").unwrap();
+        let names = fit_required_columns(&parsed, &config).unwrap();
         assert_eq!(names, ["entry", "exit", "event", "x", "pgs", "group", "score_weight", "score_offset", "outcome_weight"]
             .into_iter().map(String::from).collect());
     }

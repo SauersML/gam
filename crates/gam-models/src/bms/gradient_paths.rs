@@ -3085,7 +3085,6 @@ mod flex_primary_hessian_oracle_tests {
     use ndarray::Array1;
     use ndarray::Array2;
     use std::sync::Arc;
-    use std::sync::Mutex;
 
     /// Port of the integration-test flex fixture
     /// (`make_flex_hvp_cache_test_family`), kept in-crate so the oracle can run
@@ -3147,9 +3146,7 @@ mod flex_primary_hessian_oracle_tests {
             cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
             cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             outer_start_levels: None,
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
         };
 
         let beta_m = Array1::from_vec(vec![0.12, -0.04]);

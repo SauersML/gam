@@ -342,7 +342,7 @@ impl<'a> SurvivalModel<'a, '_> {
             col_map,
             notes,
             self.config.scale_dimensions,
-            self.config.smooth_overrides.as_ref(),
+            &self.config.smooths,
             None,
         )
     }

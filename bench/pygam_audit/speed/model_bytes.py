@@ -8,7 +8,7 @@ for n in map(int, sys.argv[1:]):
     rng = np.random.default_rng(0); x = rng.uniform(0, 1, n); y = np.sin(2*np.pi*x) + rng.normal(0, .5, n)
     c = time.process_time(); m = gamfit.fit({"x": x, "y": y}, "y ~ s(x)"); cf = time.process_time() - c
     b = m._model_bytes
-    c = time.process_time(); R.compile_model(b); cc = time.process_time() - c
+    c = time.process_time(); R._FittedModel(b); cc = time.process_time() - c
     c = time.process_time(); R.inference_notes_from_model(b); cn = time.process_time() - c
     c = time.process_time(); m.summary(); cs = time.process_time() - c
     c = time.process_time(); s = m.dumps() if hasattr(m, "dumps") else b; cd = time.process_time() - c

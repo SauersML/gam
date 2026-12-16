@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 import gamfit
-from gamfit._model import MultinomialModel
+from gamfit import MultinomialModel
 
 
 def _make_frame(n=300, seed=0):

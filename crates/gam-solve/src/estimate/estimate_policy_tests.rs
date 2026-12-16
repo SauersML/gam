@@ -2512,6 +2512,39 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
     );
 }
 
+/// A start outside the link's range fails before the first step. That is a fact about the start,
+/// so the criterion has the value it has without one.
+#[test]
+fn a_warm_start_outside_the_links_range_leaves_the_criterion_as_it_is() {
+    let (_, w, x, _) = beta_precision_anchor_fixture();
+    // Counts that stop at x = 1/2.
+    let y = x.column(1).mapv(|t| if t < 0.5 { (6.0 * (1.0 - t)).round() } else { 0.0 });
+    let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::poisson_log());
+    let cfg = RemlConfig::external(likelihood, 1e-8, false);
+    let rho = array![0.0];
+
+    let outside = array![-900.0, 0.0, 0.0];
+    let refused = crate::mixture_link::inverse_link_jet_for_inverse_link(
+        &InverseLink::Standard(StandardLink::Log),
+        outside[0],
+    );
+    assert!(
+        matches!(refused, Err(EstimationError::InverseLinkDomainViolation { .. })),
+        "the donated start must lie outside the link's range, got {refused:?}"
+    );
+
+    let cold = beta_precision_anchor_state(&y, &w, &x, &cfg);
+    let expected = cold.compute_cost(&rho).expect("the cold solve");
+    let warm = beta_precision_anchor_state(&y, &w, &x, &cfg);
+    warm.setwarm_start_original_beta(Some(outside.view()));
+    assert!(warm.current_original_basis_beta().is_some(), "the start is installed");
+    let value = warm.compute_cost(&rho).expect("the solve without its start");
+    assert!(
+        (value - expected).abs() <= 1e-10 * expected.abs(),
+        "criterion {value} after the refused start, {expected} without one"
+    );
+}
+
 /// One arm of the cold/prime/warm cache-invariance matrix: a complete
 /// production fit through the external-design entry point, with the on-disk
 /// persistent warm-start layer either structurally disabled or engaged.
