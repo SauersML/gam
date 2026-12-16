@@ -102,10 +102,11 @@ pub enum JointNewtonTerminalReason {
 /// read off slopes the solve already had; nothing here is a step size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RayRestoration {
-    /// Index of the parameter block carrying the ray.
+    /// Index of the parameter block carrying the ray. For a penalty that spans the
+    /// blocks, the one it rises in most.
     pub block: usize,
-    /// The outer ρ coordinates of that block's penalties: `rho_count` of
-    /// them, contiguous from `rho_first` (ρ is laid out block by block).
+    /// The outer ρ coordinates that rise: `rho_count` of them, contiguous from
+    /// `rho_first`. ρ is laid out block by block, then the penalties across blocks.
     pub rho_first: usize,
     pub rho_count: usize,
     /// `ln r`, the amount every one of `rho_indices` has to rise.

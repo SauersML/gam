@@ -120,11 +120,11 @@ mod rounding_tests {
 /// What the last accepted step says about the direction the solve was still
 /// descending when a stall or divergence guard stopped it (gam#2695, gam#4592).
 enum DescendingRayReading {
-    /// A block's penalty rises along the step, and raising that block's
-    /// strengths by the named ratio makes the step stationary.
+    /// A penalty rises along the step, and raising its strengths by the named ratio
+    /// makes the step stationary.
     Closable(gam_problem::RayRestoration),
-    /// The step descends the penalized objective and no block's penalty rises
-    /// along it, so no strength closes the ray.
+    /// The step descends the penalized objective and no penalty rises along it, so no
+    /// strength closes the ray.
     Unpenalized {
         likelihood_slope: f64,
         penalty_slope: f64,
@@ -137,15 +137,15 @@ enum DescendingRayReading {
 
 /// Read the direction the last accepted step was descending.
 ///
-/// Along `δ` the penalized objective changes to first order by `D = L + Σ_b P_b`, with the
-/// likelihood slope `L = −∇ℓ·δ` of the whole step and block `b`'s penalty slope
-/// `P_b = (S_λβ)_b·δ_b`. Raising block `b`'s strengths by the ratio `−(D − P_b)/P_b` makes the
-/// step stationary, and that ratio exceeds 1 exactly when `D < 0` and `P_b > 0`. Of several such
-/// blocks the one that needs the smallest raise is reported.
+/// Along `δ` the penalized objective changes to first order by `D = L + Σ_k P_k`, with the
+/// likelihood slope `L = −∇ℓ·δ` and the slope `P_k = (S_k β)·δ` of what one ratio of
+/// strengths scales: all penalties of one block, or one penalty that spans the blocks, as a
+/// multinomial's do. Raising `k` by the ratio `1 − D/P_k` makes the step stationary, and that
+/// ratio exceeds 1 exactly when `D < 0` and `P_k > 0`. The smallest such raise is reported.
 ///
-/// Where `D < 0` and no block's penalty rises, no strength closes the ray. It is a ray only
-/// while the objective still falls by more than its tolerance. Below that the solve is parked at
-/// its resolution and the slope is rounding (gam#2977).
+/// Where `D < 0` and no penalty rises, no strength closes the ray. It is a ray only while the
+/// objective still falls by more than its tolerance. Below that the solve is parked at its
+/// resolution and the slope is rounding (gam#2977).
 fn descending_ray_reading(
     from: &[Array1<f64>],
     states: &[ParameterBlockState],
@@ -158,55 +158,66 @@ fn descending_ray_reading(
     objective_tol: f64,
 ) -> DescendingRayReading {
     let start: Array1<f64> = from.iter().flatten().copied().collect();
-    let delta =
-        states.iter().flat_map(|state| state.beta.iter().copied()).collect::<Array1<f64>>() - &start;
-    let penalty_change =
-        apply_joint_block_penalty(ranges, s_lambdas, &start, joint_bundle) * &delta;
+    let end: Array1<f64> = states.iter().flat_map(|state| state.beta.iter().copied()).collect();
+    let delta = &end - &start;
+    // The slope of `½βᵀSβ` along the step, zero where the products only round to it.
+    let slope_of = |penalty: &Array2<f64>, first: usize, last: usize| {
+        let (beta, step) = (start.slice(s![first..last]), delta.slice(s![first..last]));
+        let slope = penalty.dot(&beta).dot(&step);
+        let size = penalty.mapv(f64::abs).dot(&beta.mapv(f64::abs)).dot(&step.mapv(f64::abs));
+        let rounding = gam_linalg::roundoff::accumulation_growth(2 * step.len().max(1)) * size;
+        if slope.abs() > rounding { slope } else { 0.0 }
+    };
+    // The carrying block, the first strength, the number of strengths, and the slope.
+    let mut penalties = Vec::<(usize, usize, usize, f64)>::new();
+    let mut rho_first = 0;
+    for (block, ((spec, s_lambda), &(first, last))) in
+        specs.iter().zip(s_lambdas).zip(ranges).enumerate()
+    {
+        let rho_count = spec.penalties.len();
+        penalties.push((block, rho_first, rho_count, slope_of(s_lambda, first, last)));
+        rho_first += rho_count;
+    }
+    // The strengths of penalties across blocks follow those of the blocks.
+    if let Some(bundle) = joint_bundle {
+        for (spec, &lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
+            let rise = spec.matrix.dot(&start) * &delta;
+            let share = |block: usize| rise.slice(s![ranges[block].0..ranges[block].1]).sum();
+            let block = (0..ranges.len()).max_by(|&a, &b| share(a).total_cmp(&share(b)));
+            let slope = lambda * slope_of(&spec.matrix, 0, start.len());
+            penalties.push((block.unwrap_or(0), rho_first, 1, slope));
+            rho_first += 1;
+        }
+    }
     let likelihood_slope = -gradient.dot(&delta);
-    let block_slopes: Vec<f64> =
-        ranges.iter().map(|&(start, end)| penalty_change.slice(s![start..end]).sum()).collect();
-    let penalty_slope = block_slopes.iter().sum::<f64>();
+    let penalty_slope = penalties.iter().map(|penalty| penalty.3).sum::<f64>();
     let objective_slope = likelihood_slope + penalty_slope;
     if !(objective_slope < 0.0) {
         return DescendingRayReading::NoRay;
     }
-    let direction: Arc<[f64]> = delta.iter().copied().collect();
-    let mut closing: Option<gam_problem::RayRestoration> = None;
-    let mut rho_first = 0;
-    for (block, (spec, &(start, end))) in specs.iter().zip(ranges).enumerate() {
-        let rho_count = spec.penalties.len();
-        let slope = block_slopes[block];
-        let ratio = -(objective_slope - slope) / slope;
-        if rho_count > 0
-            && slope > 0.0
-            && ratio.is_finite()
-            && ratio > 1.0
-            && closing.as_ref().is_none_or(|held| ratio.ln() < held.log_strength_ratio)
-        {
-            closing = Some(gam_problem::RayRestoration {
+    let closing = penalties
+        .into_iter()
+        .filter(|&(_, _, rho_count, slope)| rho_count > 0 && slope > 0.0)
+        .max_by(|left, right| left.3.total_cmp(&right.3));
+    match closing {
+        Some((block, rho_first, rho_count, slope)) => {
+            let (first, last) = ranges[block];
+            DescendingRayReading::Closable(gam_problem::RayRestoration {
                 block,
                 rho_first,
                 rho_count,
-                log_strength_ratio: ratio.ln(),
+                log_strength_ratio: (-objective_slope / slope).ln_1p(),
                 likelihood_slope,
                 penalty_slope: slope,
-                block_step_inf: inf_norm(&delta.slice(s![start..end]).to_owned()),
-                direction: Arc::clone(&direction),
-            });
+                block_step_inf: inf_norm(&delta.slice(s![first..last]).to_owned()),
+                direction: delta.iter().copied().collect(),
+            })
         }
-        rho_first += rho_count;
-    }
-    match closing {
-        Some(ray) => DescendingRayReading::Closable(ray),
-        None if block_slopes.iter().all(|slope| *slope <= 0.0)
-            && realized_decrease > objective_tol =>
-        {
-            DescendingRayReading::Unpenalized {
-                likelihood_slope,
-                penalty_slope,
-                step_inf: inf_norm(&delta),
-            }
-        }
+        None if realized_decrease > objective_tol => DescendingRayReading::Unpenalized {
+            likelihood_slope,
+            penalty_slope,
+            step_inf: inf_norm(&delta),
+        },
         None => DescendingRayReading::NoRay,
     }
 }
@@ -294,6 +305,76 @@ mod descending_ray_reading_4592_tests {
     #[test]
     fn an_ascending_step_reads_no_ray_4592() {
         assert!(matches!(read(0.0, -0.1, 1.0e-2), DescendingRayReading::NoRay));
+    }
+
+    /// The step of two unpenalized coefficients from `beta` under penalties that span
+    /// both, where the likelihood falls by 10 per unit of the first one's step.
+    fn read_across(penalties: Vec<Array2<f64>>, beta: [f64; 2], step: [f64; 2]) -> DescendingRayReading {
+        let block = fixture_specs().0.remove(2);
+        let strengths = vec![0.0; penalties.len()];
+        let penalties = penalties
+            .into_iter()
+            .map(|matrix| gam_problem::JointPenaltySpec {
+                label: None,
+                matrix,
+                initial_log_lambda: 0.0,
+                nullspace_dim: 1,
+                group: None,
+            })
+            .collect();
+        let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(penalties), strengths, 2)
+            .expect("rank-one penalties");
+        let states = [0, 1].map(|b| ParameterBlockState {
+            beta: array![beta[b] + step[b]],
+            eta: Array1::zeros(1),
+        });
+        descending_ray_reading(
+            &beta.map(|value| array![value]),
+            &states,
+            &array![10.0 * step[0].signum(), 0.0],
+            &[(0, 1), (1, 2)],
+            &[Array2::zeros((1, 1)), Array2::zeros((1, 1))],
+            &[block.clone(), block],
+            Some(&bundle),
+            1.0e-2,
+            1.0e-9,
+        )
+    }
+
+    /// A multinomial's class blocks carry no penalty of their own: every strength belongs
+    /// to a penalty across them. Here `β = (1, 0)` and `δ = (0.1, 0.05)`, so the penalties
+    /// `(β₀ − β₁)²` and `(β₀ + β₁)²` rise by 0.05 and 0.15 and `D = −0.8`.
+    #[test]
+    fn a_penalty_across_blocks_closes_the_ray_by_its_own_strength() {
+        let across = || vec![array![[1.0, -1.0], [-1.0, 1.0]], array![[1.0, 1.0], [1.0, 1.0]]];
+        let DescendingRayReading::Closable(ray) = read_across(across(), [1.0, 0.0], [0.1, 0.05])
+        else {
+            panic!("both penalties rise along this step");
+        };
+        assert_eq!((ray.block, ray.rho_first, ray.rho_count), (0, 1, 1));
+        assert!((ray.penalty_slope - 0.15).abs() <= 1e-14);
+        assert!((ray.log_strength_ratio - (1.0_f64 + 0.8 / 0.15).ln()).abs() <= 1e-12);
+
+        let DescendingRayReading::Unpenalized { penalty_slope, .. } =
+            read_across(across(), [1.0, 0.0], [-0.1, -0.05])
+        else {
+            panic!("both penalties fall along this step");
+        };
+        assert!((penalty_slope + 0.2).abs() <= 1e-14);
+    }
+
+    /// `0.1 + 0.2` is not `0.3`, so the difference penalty rises by 5e-18 along a step
+    /// that it does not resist.
+    #[test]
+    fn a_slope_within_its_rounding_closes_no_ray() {
+        let difference = vec![array![[1.0, -1.0], [-1.0, 1.0]]];
+        assert!(difference[0].dot(&array![0.1 + 0.2, 0.3])[0] > 0.0, "the rounding is there");
+        let DescendingRayReading::Unpenalized { penalty_slope, .. } =
+            read_across(difference, [0.1 + 0.2, 0.3], [0.1, 0.0])
+        else {
+            panic!("nothing resists this step");
+        };
+        assert_eq!(penalty_slope, 0.0);
     }
 
     /// From 1e6 times its target a residual that loses 1 % per cycle needs about 1,375
