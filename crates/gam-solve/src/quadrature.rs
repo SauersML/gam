@@ -1143,53 +1143,46 @@ fn log_complement_peak_z(mu: f64, sigma: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// The point on one side of `z_peak` where the log-integrand has fallen `drop`
-/// e-folds below its maximum.
+/// The point on one side of `top` where `log_integrand` has fallen `drop` e-folds below
+/// its value there, to `resolution` of the distance from `top`, and to the last bit at
+/// a resolution of zero.
 ///
-/// The log-integrand is strictly concave, hence strictly monotone on each side
-/// of its peak, so doubling outward until the drop is exceeded and then
-/// bisecting is exact to the last bit and cannot be fooled by a second mode.
-fn log_survival_panel_edge(
-    branch: LogSurvivalBranch,
-    mu: f64,
-    sigma: f64,
-    z_peak: f64,
+/// The log-integrand has one maximum, at `top` or on this side of it, so it crosses that
+/// level once: doubling outward passes the crossing and bisecting finds it.
+fn fallen_point(
+    top: f64,
     drop: f64,
     direction: f64,
+    resolution: f64,
+    log_integrand: impl Fn(f64) -> f64,
 ) -> f64 {
-    let peak_log = branch.log_integrand(mu, sigma, z_peak);
-    let fallen = |z: f64| peak_log - branch.log_integrand(mu, sigma, z) >= drop;
+    let top_log = log_integrand(top);
+    let fallen = |z: f64| top_log - log_integrand(z) >= drop;
     let mut step = 1.0_f64;
-    let mut inner = z_peak;
-    let mut outer = z_peak + direction * step;
+    let mut inner = top;
+    let mut outer = top + direction * step;
     // Doubling a finite step leaves the exponent range within its 1024 binades,
     // so the finiteness check ends this search (#2469).
     while !fallen(outer) {
         inner = outer;
         step *= 2.0;
-        outer = z_peak + direction * step;
+        outer = top + direction * step;
         if !outer.is_finite() {
             return inner;
         }
     }
-    let (mut lo, mut hi) = if direction > 0.0 {
-        (inner, outer)
-    } else {
-        (outer, inner)
-    };
-    // Bisect until no double lies strictly inside the bracket (#2469).
     loop {
-        let mid = 0.5 * (lo + hi);
-        if !(mid > lo && mid < hi) {
-            break;
+        let mid = 0.5 * (inner + outer);
+        let settled = (outer - inner).abs() <= resolution * (outer - top).abs();
+        if settled || mid == inner || mid == outer {
+            return outer;
         }
-        if fallen(mid) == (direction > 0.0) {
-            hi = mid;
+        if fallen(mid) {
+            outer = mid;
         } else {
-            lo = mid;
+            inner = mid;
         }
     }
-    if direction > 0.0 { hi } else { lo }
 }
 
 /// `T = ∫ √(1 + σ² e^{μ+σz}) dz` across the panel, in closed form.
@@ -1268,8 +1261,10 @@ fn log_survival_panel(
     };
     let drop = LOG_SURVIVAL_PANEL_LOG_DROP
         + LOG_SURVIVAL_PANEL_ORDER_LOG_DROP * (order as f64) * (2.0 + z_peak.abs()).ln();
-    let z_lo = log_survival_panel_edge(branch, mu, sigma, z_peak, drop, -1.0);
-    let z_hi = log_survival_panel_edge(branch, mu, sigma, z_peak, drop, 1.0);
+    let edge = |direction: f64| {
+        fallen_point(z_peak, drop, direction, 0.0, |z| branch.log_integrand(mu, sigma, z))
+    };
+    let (z_lo, z_hi) = (edge(-1.0), edge(1.0));
     let arclength = log_survival_panel_arclength(mu, sigma, z_lo, z_hi);
     let requested = LOG_SURVIVAL_PANEL_ARCLENGTH_NODE_DENSITY * arclength
         + LOG_SURVIVAL_PANEL_SIGMA_NODE_SCALE * sigma.sqrt()
@@ -1616,46 +1611,9 @@ pub(crate) fn cloglog_log_survival_term_controlled(
     (jet.log_survival, jet.mode)
 }
 
-/// Panelized adaptive-Simpson refinement with Richardson extrapolation on a
-/// single panel `[a, b]`. `whole` is the one-panel Simpson estimate; the panel
-/// is bisected until the two-panel estimate agrees to `tol` (or `depth` is
-/// exhausted), then the extrapolated value is returned.
-fn adaptive_simpson_refine(
-    g: &impl Fn(f64) -> f64,
-    a: f64,
-    b: f64,
-    fa: f64,
-    fb: f64,
-    fm: f64,
-    whole: f64,
-    tol: f64,
-    depth: i32,
-) -> f64 {
-    let m = 0.5 * (a + b);
-    let lm = 0.5 * (a + m);
-    let rm = 0.5 * (m + b);
-    let flm = g(lm);
-    let frm = g(rm);
-    let left = (m - a) / 6.0 * (fa + 4.0 * flm + fm);
-    let right = (b - m) / 6.0 * (fm + 4.0 * frm + fb);
-    let est = left + right;
-    if depth <= 0 || (est - whole).abs() <= 15.0 * tol {
-        return est + (est - whole) / 15.0;
-    }
-    adaptive_simpson_refine(g, a, m, fa, fm, flm, left, 0.5 * tol, depth - 1)
-        + adaptive_simpson_refine(g, m, b, fm, fb, frm, right, 0.5 * tol, depth - 1)
-}
-
 /// Standardized half-width of the adaptive Gaussian window: `φ(15)/φ(0) =
 /// e^{-112.5}`, far below f64 resolution of any integral it bounds.
 const NORMAL_ADAPTIVE_HALF_WIDTH: f64 = 15.0;
-/// Initial panel count of the adaptive Gaussian window, fine enough that a
-/// transition cannot fall entirely between sampled points.
-const NORMAL_ADAPTIVE_INITIAL_PANELS: usize = 24;
-/// Adaptive-Simpson acceptance tolerance on the (peak-normalized) integrand.
-const NORMAL_ADAPTIVE_TOL: f64 = 1e-12;
-/// Adaptive-Simpson bisection depth limit.
-const NORMAL_ADAPTIVE_MAX_DEPTH: i32 = 40;
 
 /// `ln E[exp(−X)] = ln S(shifted_mu, σ)` for `X ~ LogNormal(shifted_mu, σ²)`, read by the
 /// lognormal kernel bundle so its magnitudes survive value-space underflow (#798).
@@ -3178,6 +3136,10 @@ pub(crate) fn probit_posterior_mean(eta: f64, se_eta: f64) -> f64 {
     gam_math::probability::normal_cdf(eta / denom)
 }
 
+/// E-folds by which a lobe has fallen at the ends of its window: `e^{−40}` is below the
+/// rounding of its integral.
+const LOBE_LOG_DROP: f64 = 40.0;
+
 /// Integral `∫_{t ≥ 0} exp(log_h(t)) dt / √(2π)` of one lobe of a Gaussian
 /// central-moment integrand over the half-line, where `log_h` is strongly
 /// concave with curvature `≤ −1` (it carries the standard-normal kernel
@@ -3185,14 +3147,11 @@ pub(crate) fn probit_posterior_mean(eta: f64, se_eta: f64) -> f64 {
 ///
 /// `jet(t)` returns `(log_h, log_h′, log_h″)` at `t > 0`.
 ///
-/// Strong log-concavity makes the integral a well-conditioned target: the lobe
-/// is unimodal with peak `t̂`, and `h(t) ≤ h(t̂)·exp(−(t − t̂)²/2)`, so the
-/// window `[max(0, t̂ − K), t̂ + K]` holds all of its mass to `exp(−K²/2)`
-/// relative. The integrand is normalized by its peak before integration, so
-/// the result keeps full relative precision however far below the f64 floor
-/// the lobe's absolute magnitude sits once exponentiated at the end — the log
-/// of the result is returned so callers can combine lobes before leaving the
-/// log domain.
+/// The integral is taken in `s = ln t`, relative to the peak value of `h`. There the
+/// integrand `t·h(t)` is analytic, has one maximum, at or above the peak of `h`, and
+/// vanishes at both ends, which is what [`settled_trapezoid`] needs. The log of the
+/// result is returned, so a lobe far below the smallest `f64` keeps its digits until the
+/// caller has combined it with the others.
 fn strongly_log_concave_half_line_log_integral(
     start: f64,
     jet: impl Fn(f64) -> (f64, f64, f64),
@@ -3202,10 +3161,10 @@ fn strongly_log_concave_half_line_log_integral(
     // gives `a = 0`; wherever `log_h′(t) > 0`, curvature `≤ −1` gives
     // `t̂ ≤ t + log_h′(t)`, and wherever `log_h′(t) < 0`, `t̂ < t`. A Newton
     // iterate outside the bracket is replaced by its midpoint, so the bracket
-    // shrinks every step and the iteration ends at f64 resolution of `t̂`.
+    // shrinks every step and the iteration ends at f64 resolution of the peak.
     let (mut a, mut b) = (0.0_f64, f64::INFINITY);
     let mut t = start;
-    let (log_peak, curvature) = loop {
+    let log_peak = loop {
         let (lh, d1, d2) = jet(t);
         if !(lh.is_finite() && d1.is_finite() && d2.is_finite()) {
             // `mu ± sigma·t` rounds to `mu`: the lobe sits below the f64
@@ -3218,52 +3177,21 @@ fn strongly_log_concave_half_line_log_integral(
         } else if d1 < 0.0 {
             b = t;
         } else {
-            break (lh, d2);
+            break lh;
         }
         let newton = t - d1 / d2;
         let next = if newton > a && newton <= b { newton } else { 0.5 * (a + b) };
         if (next - t).abs() <= f64::EPSILON * t {
-            break (lh, d2);
+            break lh;
         }
         t = next;
     };
-    let t_hat = t;
-    let lh = |t: f64| jet(t).0;
-    let g = |t: f64| (lh(t) - log_peak).exp();
-    let lo = (t_hat - NORMAL_ADAPTIVE_HALF_WIDTH).max(0.0);
-    let hi = t_hat + NORMAL_ADAPTIVE_HALF_WIDTH;
-    // The peak-normalized lobe has Laplace mass `√(2π/|log_h″(t̂)|)`; scaling
-    // the tolerance by it makes the acceptance test relative, so a lobe
-    // sharper than the kernel is resolved as tightly as a wide one.
-    let tol = NORMAL_ADAPTIVE_TOL * (2.0 * std::f64::consts::PI / -curvature).sqrt();
-    // Split the window at the peak so the maximum is a panel node and each
-    // side is monotone.
-    let half_panels = NORMAL_ADAPTIVE_INITIAL_PANELS / 2;
-    let mut normalized = 0.0;
-    for (left, right) in [(lo, t_hat), (t_hat, hi)] {
-        if right <= left {
-            continue;
-        }
-        let panel = (right - left) / half_panels as f64;
-        for p in 0..half_panels {
-            let pa = left + p as f64 * panel;
-            let pb = if p + 1 == half_panels { right } else { pa + panel };
-            let (fa, fb, fm) = (g(pa), g(pb), g(0.5 * (pa + pb)));
-            let whole = (pb - pa) / 6.0 * (fa + 4.0 * fm + fb);
-            normalized += adaptive_simpson_refine(
-                &g,
-                pa,
-                pb,
-                fa,
-                fb,
-                fm,
-                whole,
-                tol,
-                NORMAL_ADAPTIVE_MAX_DEPTH,
-            );
-        }
-    }
-    log_peak + normalized.ln() - 0.5 * (2.0 * std::f64::consts::PI).ln()
+    let top = t.ln();
+    let log_height = |s: f64| s - top + jet(s.exp()).0 - log_peak;
+    // The window only has to hold the mass, so its ends need no more than a percent.
+    let edge = |direction: f64| fallen_point(top, LOBE_LOG_DROP, direction, 0.01, &log_height);
+    let [relative] = settled_trapezoid(edge(-1.0), edge(1.0), |s| [log_height(s).exp()]);
+    log_peak + top + relative.ln() - 0.5 * (2.0 * std::f64::consts::PI).ln()
 }
 
 /// Log-domain local jet of an increasing inverse link `p` about the centre
@@ -3675,6 +3603,13 @@ mod tests {
         let (_, var) = probit_posterior_meanvariance(mu, sigma);
         let density = (-0.5 * mu * mu).exp() / (2.0 * std::f64::consts::PI).sqrt();
         assert_relative_eq!(var, (density * sigma).powi(2), max_relative = 1e-8);
+        // At `σ = 1e-6` the difference `p(x) − p(μ)` holds ten digits, and the rule may
+        // not wait for more.
+        for mu in [-20.0_f64, -3.0, 0.7, 3.0, 12.0] {
+            let slope = gam_math::probability::normal_pdf(mu);
+            let (_, var) = probit_posterior_meanvariance(mu, 1e-6);
+            assert_relative_eq!(var, (slope * 1e-6).powi(2), max_relative = 1e-8);
+        }
         // Degenerate σ is a point mass.
         assert_eq!(logit_posterior_meanvariance(0.7, 0.0).expect("logit moments").1, 0.0);
         assert_eq!(probit_posterior_meanvariance(0.7, 0.0).1, 0.0);
@@ -3768,6 +3703,8 @@ mod tests {
         let (_, var) = survival_posterior_meanvariance(&ctx, mu, sigma);
         assert_relative_eq!(var, ((mu - mu.exp()).exp() * sigma).powi(2), max_relative = 1e-8);
         assert_eq!(survival_posterior_meanvariance(&ctx, mu, 0.0).1, 0.0);
+        // `e^{−e^{12}}` underflows, and its exponent holds only ten digits after the point.
+        assert_eq!(survival_posterior_meanvariance(&ctx, 12.0, 1e-6).1, 0.0);
     }
 
     #[test]
@@ -5236,8 +5173,8 @@ mod log_survival_panel_2714_tests {
     use super::{
         LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LOG_SURVIVAL_PANEL_MAX_NODES,
         LOG_SURVIVAL_PANEL_MIN_NODES, LOG_SURVIVAL_TOWER_MAX_LOG_CANCELLATION, LogSurvivalBranch,
-        QuadratureContext, log_complement_peak_z, log_survival_jet, log_survival_panel,
-        log_survival_panel_edge,
+        QuadratureContext, fallen_point, log_complement_peak_z, log_survival_jet,
+        log_survival_panel,
     };
 
     /// #2469: the log-survival root brackets stop at their own floating-point
@@ -5272,8 +5209,10 @@ mod log_survival_panel_2714_tests {
             let peak_log = branch.log_integrand(mu, sigma, peak);
             let drop = 40.0;
             let fallen = |z: f64| peak_log - branch.log_integrand(mu, sigma, z) >= drop;
-            let upper = log_survival_panel_edge(branch, mu, sigma, peak, drop, 1.0);
-            let lower = log_survival_panel_edge(branch, mu, sigma, peak, drop, -1.0);
+            let edge = |direction: f64| {
+                fallen_point(peak, drop, direction, 0.0, |z| branch.log_integrand(mu, sigma, z))
+            };
+            let (lower, upper) = (edge(-1.0), edge(1.0));
             assert!(fallen(upper) && !fallen(upper.next_down()), "upper edge {upper:e}");
             assert!(fallen(lower) && !fallen(lower.next_up()), "lower edge {lower:e}");
         }
