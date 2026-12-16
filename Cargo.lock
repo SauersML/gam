@@ -3911,11 +3911,9 @@ name = "gam-terms"
 version = "0.3.157"
 dependencies = [
  "approx",
- "cudarc",
  "faer",
  "gam-data",
  "gam-geometry",
- "gam-gpu",
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",

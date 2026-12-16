@@ -90,7 +90,6 @@ pub enum GpuKernel {
     DenseSolve,
     MatrixFreePcg,
     SparseAssembly,
-    SpatialKernelOperator,
     /// The BMS FLEX row-primary Hessian kept device-resident with its dense
     /// designs, raced over one inner step: its build and every HVP against it.
     MarginalSlopeRows,
@@ -124,7 +123,6 @@ impl GpuKernel {
             Self::DenseSolve => "dense-solve",
             Self::MatrixFreePcg => "matrix-free-pcg",
             Self::SparseAssembly => "sparse-assembly",
-            Self::SpatialKernelOperator => "spatial-kernel-operator",
             Self::MarginalSlopeRows => "marginal-slope-rows",
             Self::MarginalSlopeRowsHostPin => "marginal-slope-rows-host-pin",
             Self::SurvivalMarginalSlopeRows => "survival-marginal-slope-rows",
@@ -493,7 +491,7 @@ pub fn log_backend_inventory_once() {
             "none"
         };
         log::trace!(
-            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,spatial-kernel-operator,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference",
+            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference",
             global_policy().as_str(),
             compiled_backends
         );
