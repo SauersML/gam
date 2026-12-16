@@ -4294,10 +4294,7 @@ fn bspline_tensor_input_location_first_derivative<'py>(
 }
 
 // ===========================================================================
-// Response-geometry transforms (simplex + sphere) and equivariant rho/jvp +
-// gauge-companion loss — rustified from gamfit/_response_geometry.py and
-// gamfit/_equivariant.py. Each pyfunction is a thin marshalled entrypoint
-// that delegates to a pure-Rust impl on ndarray views.
+// Response-geometry transforms (simplex + sphere)
 // ===========================================================================
 
 #[pyfunction]
