@@ -5,9 +5,8 @@
 //! any shape/finiteness invariant guarded by one is *silently unchecked* in
 //! the shipped wheels (`maturin build --release`) — the exact failure mode the
 //! `build.rs` ban-gate exists to prevent. #461 introduced three
-//! `debug_assert_eq!` calls in `src/families/marginal_slope_orthogonal.rs`
-//! (`influence_block_design` / `residualize_influence_columns`); they were
-//! converted to release-active `assert_eq!`.
+//! `debug_assert_eq!` calls in the marginal-slope code; they were converted to
+//! release-active `assert_eq!`.
 //!
 //! Why this test exists in addition to the build-script gate: `build.rs` only
 //! re-runs its scan when `build.rs` or `src/terms/analytic_penalties/manifest.rs` change
