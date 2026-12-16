@@ -441,7 +441,13 @@ mod tests {
     /// unpenalized column explains, however large it is.
     #[test]
     fn a_response_shift_the_model_explains_leaves_the_gaussian_criterion_unchanged() {
-        let (n, waves) = (60, 8);
+        for n in [60, 100_000] {
+            check_a_response_shift_the_model_explains(n);
+        }
+    }
+
+    fn check_a_response_shift_the_model_explains(n: usize) {
+        let waves = 8;
         let at = |row: usize| (row as f64 + 0.5) / n as f64;
         let x = Array2::from_shape_fn((n, 2 + waves), |(row, col)| match col {
             0 => 1.0,
@@ -481,13 +487,15 @@ mod tests {
             (result.cost, result.gradient.expect("gradient")[0])
         };
         let shifted = &y + &shift;
+        // `V` holds `n/2·log D_p`.
+        let tolerance = 1.0e-6 * (n as f64 / 60.0);
         for rho in [-8.0, -3.0, 2.0] {
             let (value, slope) = criterion(&y, &none, rho);
             for (carrier, offset) in [("offset", &shift), ("unpenalized column", &none)] {
                 let (other, other_slope) = criterion(&shifted, offset, rho);
                 assert!(
-                    (value - other).abs() <= 1.0e-6 && (slope - other_slope).abs() <= 1.0e-6,
-                    "{carrier}, rho={rho}: V {value:.12e} became {other:.12e}, \
+                    (value - other).abs() <= tolerance && (slope - other_slope).abs() <= tolerance,
+                    "n={n}, {carrier}, rho={rho}: V {value:.12e} became {other:.12e}, \
                      V' {slope:.12e} became {other_slope:.12e}"
                 );
             }
