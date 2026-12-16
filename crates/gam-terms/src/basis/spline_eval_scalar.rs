@@ -67,37 +67,6 @@ impl PeriodicBSplineBasisSpec {
     }
 }
 
-/// Fitted vector-valued periodic spline curve.
-///
-/// `coefficients` has shape `(num_basis, ambient_dim)`. Evaluation multiplies
-/// the periodic scalar basis row by every output column, preserving any
-/// anisotropic stretching, skew, or non-circular shape present in the training
-/// coordinates.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeriodicSplineCurve {
-    pub spec: PeriodicBSplineBasisSpec,
-    pub coefficients: Array2<f64>,
-}
-
-impl PeriodicSplineCurve {
-    /// Number of coordinates in the ambient output space.
-    pub fn ambient_dim(&self) -> usize {
-        self.coefficients.ncols()
-    }
-
-    /// Evaluate the fitted curve at arbitrary parameter values. Values outside
-    /// the base interval are wrapped modulo `period`.
-    pub fn evaluate(&self, u: ArrayView1<'_, f64>) -> Result<Array2<f64>, BasisError> {
-        if self.coefficients.nrows() != self.spec.num_basis {
-            crate::bail_dim_basis!(
-                "curve coefficient rows ({}) must equal periodic basis size ({})",
-                self.coefficients.nrows(),
-                self.spec.num_basis
-            );
-        }
-        let basis = build_periodic_bspline_basis_1d(u, &self.spec)?;
-        Ok(basis.dot(&self.coefficients))
-    }
 }
 
 /// Build a dense periodic cardinal B-spline design for one circular parameter.
@@ -130,6 +99,22 @@ pub fn build_periodic_bspline_basis_1d(
         crate::bail_invalid_basis!("periodic B-spline inputs must all be finite");
     }
     Ok(rows.dense(u))
+}
+
+/// The periodic B-spline design on the circle `domain = (left, right)` with `num_basis` controls.
+pub fn periodic_bspline_basis_dense_via_spec(
+    t: ArrayView1<'_, f64>,
+    domain: (f64, f64),
+    degree: usize,
+    num_basis: usize,
+) -> Result<Array2<f64>, BasisError> {
+    let (left, right) = domain;
+    // Only the design is read, but a spec needs a penalty order that the degree supports.
+    let penalty_order = degree.min(2);
+    build_periodic_bspline_basis_1d(
+        t,
+        &PeriodicBSplineBasisSpec::new(degree, num_basis, right - left, left, penalty_order),
+    )
 }
 
 /// The `derivative_order`-th derivative of the I-splines of `degree`.

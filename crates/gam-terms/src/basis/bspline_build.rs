@@ -380,7 +380,7 @@ fn constrained_penalties(
 /// Build a natural cubic regression spline (`bs="cr"`, #1074) from its knots.
 ///
 /// The smooth is a cubic B-spline smooth in the chart of
-/// [`natural_cubic_chart`]: its coefficients are its values at the knots. The
+/// [`CubicRegressionBasis`]: its coefficients are its values at the knots. The
 /// stored `identifiability_transform` maps from those values. `bs="cs"` differs
 /// only by `spec.double_penalty`.
 pub(crate) fn build_cubic_regression_basis_1d(
@@ -404,17 +404,14 @@ pub(crate) fn build_cubic_regression_basis_1d(
         );
     }
 
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let rows = Arc::new(BsplineRows::new(spline_knots.view(), 3, 0)?.into_owned());
-    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&chart))?;
+    let cr = CubicRegressionBasis::new(knots.clone())?;
+    let rows = Arc::new(BsplineRows::new(cr.clamped.view(), 3, 0)?.into_owned());
+    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&cr.chart))?;
     let transform =
-        bspline_identifiability_transform(&values, &spline_knots, 3, &spec.identifiability)?;
+        bspline_identifiability_transform(&values, &cr.clamped, 3, &spec.identifiability)?;
     let filtered = if realize_penalties {
         let roughness = ConstructiveQuadratic::from_energy_factor(
-            fast_ab(
-                &bspline_derivative_penalty_factor(spline_knots.view(), 3, 2)?,
-                &chart,
-            ),
+            cr.penalty_factor()?,
             "cubic-regression roughness",
         )?;
         let ridge = if spec.double_penalty {
@@ -2085,9 +2082,9 @@ pub fn bspline_function_gram(
 pub(crate) fn cubic_regression_function_gram(
     knots: &Array1<f64>,
 ) -> Result<Array2<f64>, BasisError> {
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let gram = bspline_function_gram(&spline_knots, 3)?;
-    Ok(fast_atb(&chart, &fast_ab(&gram, &chart)))
+    let cr = CubicRegressionBasis::new(knots.clone())?;
+    let gram = bspline_function_gram(&cr.clamped, 3)?;
+    Ok(fast_atb(&cr.chart, &fast_ab(&gram, &cr.chart)))
 }
 
 /// Exact slope energy `D₁ = ∫ b'(x) b'(x)ᵀ dx` of the natural cubic regression
@@ -2096,9 +2093,9 @@ pub(crate) fn cubic_regression_function_gram(
 pub(crate) fn cubic_regression_slope_energy(
     knots: &Array1<f64>,
 ) -> Result<Array2<f64>, BasisError> {
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let slopes = bspline_derivative_penalty_factor(spline_knots.view(), 3, 1)?;
-    Ok(fast_ata(&fast_ab(&slopes, &chart)))
+    let cr = CubicRegressionBasis::new(knots.clone())?;
+    let slopes = bspline_derivative_penalty_factor(cr.clamped.view(), 3, 1)?;
+    Ok(fast_ata(&fast_ab(&slopes, &cr.chart)))
 }
 
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.

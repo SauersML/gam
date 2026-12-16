@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from .errors import FormulaError
+
 
 @dataclass(frozen=True)
 class AxisLevels:
@@ -24,7 +26,7 @@ class AxisLevels:
         """The label of the level encoded as ``value``."""
         matches = np.flatnonzero(self.values == value)
         if matches.size == 0:
-            raise ValueError(f"{value!r} is not a level code; codes: {self.values.tolist()}")
+            raise FormulaError(f"{value!r} is not a level code; codes: {self.values.tolist()}")
         return self.labels[int(matches[0])]
 
 
@@ -137,7 +139,7 @@ class PartialEffect:
     def x(self) -> np.ndarray:
         """The grid as a vector, for a one-axis term."""
         if len(self.axes) != 1:
-            raise ValueError(
+            raise FormulaError(
                 f"{self.term} has axes {list(self.axes)}; use .grid, or .surface() for a product grid"
             )
         return self.grid[:, 0]
@@ -146,7 +148,7 @@ class PartialEffect:
         """Each grid row's level label on the factor axis ``axis``."""
         levels = self.axis_levels[axis]
         if levels is None:
-            raise ValueError(f"axis {self.axes[axis]!r} of {self.term} is numeric, not a factor")
+            raise FormulaError(f"axis {self.axes[axis]!r} of {self.term} is numeric, not a factor")
         return [levels.label_of(value) for value in self.grid[:, axis]]
 
     def surface(self, name: str = "fit") -> np.ndarray:
@@ -157,9 +159,9 @@ class PartialEffect:
         ``[i, j, ...]`` is the value at ``axis_values[0][i], axis_values[1][j], ...``.
         """
         if self.axis_values is None:
-            raise ValueError("surface() needs the default product grid; this effect was evaluated on a caller grid")
+            raise FormulaError("surface() needs the default product grid; this effect was evaluated on a caller grid")
         if name not in _SERIES:
-            raise ValueError(f"surface: unknown series {name!r}; choose one of {list(_SERIES)}")
+            raise FormulaError(f"surface: unknown series {name!r}; choose one of {list(_SERIES)}")
         shape = tuple(len(values) for values in self.axis_values)
         series: np.ndarray = getattr(self, name)
         return series.reshape(shape)

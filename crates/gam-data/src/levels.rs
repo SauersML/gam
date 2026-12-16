@@ -334,22 +334,3 @@ pub fn canonical_level_bits(v: f64) -> u64 {
     }
 }
 
-/// Prefix a typed Python frame stamps onto a cell that originates from a
-/// genuinely-categorical source column (string / object / categorical dtype).
-/// Schema inference and the schema-guided predict ingest
-/// (`gam-pyffi::string_records_from_rows`) both strip this prefix before
-/// recording or matching a level; its presence forces
-/// the column to `Categorical` even when every label parses as a number, so a
-/// string column labeled "0","1","2" is one centred factor level per label
-/// rather than a numeric ramp (#1317 / #1318). A leading NUL never appears in a
-/// numeric literal, so an untyped CSV/array frame (no prefix) is unaffected.
-pub const CATEGORICAL_CELL_SENTINEL: char = '\u{0}';
-
-/// Strip the leading [`CATEGORICAL_CELL_SENTINEL`] from a cell if present,
-/// returning the clean text and whether the marker was found.
-pub fn strip_categorical_sentinel(cell: &str) -> (&str, bool) {
-    match cell.strip_prefix(CATEGORICAL_CELL_SENTINEL) {
-        Some(rest) => (rest, true),
-        None => (cell, false),
-    }
-}

@@ -1387,19 +1387,12 @@ impl HyperOperator for SparseDirectionalHyperOperator {
         let c_opt = self.c_x_tau_beta.as_ref();
         let mut design_total = 0.0_f64;
         let mut correction_total = 0.0_f64;
-        let mut start = 0usize;
-        while start < n_obs {
-            let end = (start + chunk_rows).min(n_obs);
-            let Some(x_tau_f_chunk) = self.x_tau.dense_rows_times(start..end, factor) else {
-                // A latent-coordinate `X_τ` has no row chunks: keep the per-column
-                // products its matvec streams.
-                let op_factor = self.mul_mat(factor);
-                return factor
-                    .iter()
-                    .zip(op_factor.iter())
-                    .map(|(&f, &bf)| f * bf)
-                    .sum();
-            };
+        // `X_τ β̂`, and so the correction, is zero where the rows of `X_τ` are.
+        let support = self.x_tau.row_support();
+        let mut start = support.start;
+        while start < support.end {
+            let end = (start + chunk_rows).min(support.end);
+            let x_tau_f_chunk = self.x_tau.dense_rows_times(start..end, factor);
             let rows = self
                 .x_design
                 .try_row_chunk(start..end)
