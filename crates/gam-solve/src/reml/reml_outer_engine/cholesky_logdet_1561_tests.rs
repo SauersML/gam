@@ -16,7 +16,7 @@
 //! of two, so `H` is exact in floating point and `log|H|` is known in closed form.
 
 use super::*;
-use ndarray::Array2;
+use ndarray::{Array1, Array2};
 
 const DIMENSION: usize = 12;
 const KMS_RATIO: f64 = 0.5;
@@ -106,9 +106,7 @@ fn graded_hessian_logdet_is_priced_inside_its_certified_band() {
         "the fixture must exercise the defect: the eigen-priced error {spectral_error:.3e} \
          must exceed the band {factored_band:.3e} the operator now certifies"
     );
-    // Traces, solves and the logdet derivatives stay on the eigenpairs.
     assert_eq!(factored.active_rank(), DIMENSION);
-    assert_eq!(factored.raw_spectrum(), spectral.raw_spectrum());
 }
 
 #[test]
@@ -155,26 +153,44 @@ fn cholesky_logdet_is_not_installed_where_the_weyl_bound_is_tighter_or_the_mode_
     }
 }
 
-/// `λ_min(H) ≥ λ_min(A) ≥ (1 − r)/(1 + r) = 1/3`, since `D ⪰ I`. At `2^46` the
-/// eigensolver's band is above that, though its eigenvalue is good to a few percent and
-/// the LLT loses nothing to the grading. The fold test read the band alone and refused
-/// the trial as a fold of the inner mode.
+/// `λ_min(H) ≥ λ_min(A) ≥ (1 − r)/(1 + r) = 1/3`, since `D ⪰ I`. At `2^46` the eigensolver's
+/// band is above that, so the fold test refused the trial as a fold of the inner mode, and a
+/// solve along that mode was off by 5e-2. The SVD of the LLT's factor resolves the mode, and
+/// the solve is right to that SVD's error: with `‖E‖₂ ≤ band` on `L` and `x = H⁻¹b`, it is
+/// `band·(‖H⁻¹‖₂·‖Lᵀx‖ + ‖L⁻¹‖₂·‖x‖)` to first order.
 #[test]
-fn a_softest_mode_the_llt_proves_positive_is_resolved() {
+fn a_softest_mode_the_llt_proves_positive_is_resolved_and_solved() {
     let h = graded_hessian(23);
-    let softest_and_band = |op: &DenseSpectralOperator| {
+    let spectral = DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::Smooth)
+        .expect("the graded fixture decomposes");
+    let fold = |op: &DenseSpectralOperator| {
         let span = InvertedSpan::from_dense_spectral(op).expect("a fully active spectrum");
         let softest = span.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
         (softest, span.rounding_band)
     };
-    let spectral = DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::Smooth)
-        .expect("the graded fixture decomposes");
-    let (softest, band) = softest_and_band(&spectral);
+    let (softest, band) = fold(&spectral);
     assert!(softest <= band, "the fixture must exercise the defect: {softest:.3e} vs {band:.3e}");
 
+    // `b = e_0` at `D_00 = 1`, so `x = D⁻¹·A⁻¹e_0`, and `A⁻¹` is tridiagonal: its first column
+    // is `(1, −r, 0, …)/(1 − r²)`.
+    let mut rhs = Array1::<f64>::zeros(DIMENSION);
+    rhs[0] = 1.0;
+    let mut exact = Array1::<f64>::zeros(DIMENSION);
+    exact[0] = 1.0 / (1.0 - KMS_RATIO * KMS_RATIO);
+    exact[1] = -KMS_RATIO * exact[0];
+    let solve_error = |op: &DenseSpectralOperator| {
+        let gap = op.solve(&rhs) - &exact;
+        gap.dot(&gap).sqrt()
+    };
+    let assembled_error = solve_error(&spectral);
+
     let factored = spectral.with_cholesky_logdet(&h);
-    let floor = factored.softest_floor.expect("the LLT resolves every pivot");
-    assert!(floor > 0.0 && floor <= 1.0, "{floor:.3e} is not under A's unit diagonal");
-    let (softest, band) = softest_and_band(&factored);
+    let (softest, band) = fold(&factored);
     assert!(softest > band, "{softest:.3e} vs {band:.3e}");
+    let root_band = factored.root.as_ref().expect("priced from the factor").band;
+    let bound = root_band
+        * (exact.dot(&h.dot(&exact)).sqrt() / softest + exact.dot(&exact).sqrt() / softest.sqrt());
+    let error = solve_error(&factored);
+    assert!(error <= bound, "the solve is off by {error:.3e}, above {bound:.3e}");
+    assert!(assembled_error > bound, "the defect must show: {assembled_error:.3e} vs {bound:.3e}");
 }

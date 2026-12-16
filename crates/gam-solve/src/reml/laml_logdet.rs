@@ -410,27 +410,29 @@ fn root_scale_hessian_operator_inner(
             singular.len()
         ));
     }
-    // Every mode must be resolved from zero by the SVD that produced it. A
-    // backward-stable SVD of the `m×p` root perturbs it by `O(max(m,p)·ε·σ_max)`,
-    // so a singular value inside that band is roundoff. `2·log σ` would price it
-    // as curvature, and the root would call an `H` positive definite when it
-    // cannot tell that `H`'s smallest mode from zero.
+    // A backward-stable SVD of the `m×p` root perturbs it by `O(max(m,p)·ε·σ_max)`.
     let sigma_max = singular.iter().fold(0.0_f64, |acc, &sigma| acc.max(sigma));
     let root_band = (rows.len().max(p) as f64) * f64::EPSILON * sigma_max;
-    let mut logdet = 0.0_f64;
-    for i in 0..p {
-        let sigma = singular[i];
-        if !(sigma.is_finite() && sigma > root_band) {
-            return Err(format!(
-                "singular value {i} of the root is {sigma:.3e}, not resolved above the root's \
-                 rounding band {root_band:.3e}"
-            ));
-        }
-        logdet += 2.0 * sigma.ln();
-    }
-    if !logdet.is_finite() {
-        return Err(format!("the root log-determinant is {logdet}"));
-    }
+    // ── The left factor (#2959 D2). With `B = UΣVᵀ` and `B_k = √λ_k·R_k` the
+    //    penalty's rows, `B_k v_j = σ_j·U_k[:, j]`, so every trace of `H⁻¹·λ_k S_k`
+    //    is a product of `U`'s rows, accurate to the SVD's own `ε·‖B‖/gap`. Formed
+    //    from `v_j` it is not: `v_j`'s error enters through `√λ_k·R_k` and is
+    //    divided by `σ_j`, so a railed `λ_k` beside a small `σ_j` amplifies it by
+    //    `√λ_k·‖R_k‖/σ_j`, and by the square of that through the block `R_kᵀR_k`.
+    let operator = DenseSpectralOperator::from_root(
+        &singular,
+        vectors_t
+            .ok_or_else(|| "root SVD omitted requested right vectors".to_string())?
+            .t()
+            .to_owned(),
+        PseudoLogdetMode::PositiveDefinite,
+        HessianRoot {
+            band: root_band,
+            left: left.ok_or_else(|| "root SVD omitted requested left vectors".to_string())?,
+            penalties: penalty_rows,
+        },
+    )?;
+    let logdet = operator.cached_logdet;
 
     // ── The correction must be explicable as the assembled route's own error.
     //    A route that did not price every mode has nothing to agree with.
@@ -447,26 +449,7 @@ fn root_scale_hessian_operator_inner(
         }
     }
     log::trace!("[2644-logdet] installed: {logdet:.12e} (root rounding band {root_band:.3e})");
-    // ── The left factor (#2959 D2). With `B = UΣVᵀ` and `B_k = √λ_k·R_k` the
-    //    penalty's rows, `B_k v_j = σ_j·U_k[:, j]`, so every trace of `H⁻¹·λ_k S_k`
-    //    is a product of `U`'s rows, accurate to the SVD's own `ε·‖B‖/gap`. Formed
-    //    from `v_j` it is not: `v_j`'s error enters through `√λ_k·R_k` and is
-    //    divided by `σ_j`, so a railed `λ_k` beside a small `σ_j` amplifies it by
-    //    `√λ_k·‖R_k‖/σ_j`, and by the square of that through the block `R_kᵀR_k`.
-    Ok(DenseSpectralOperator::from_eigenpairs(
-        singular.mapv(|sigma| sigma * sigma),
-        vectors_t
-            .ok_or_else(|| "root SVD omitted requested right vectors".to_string())?
-            .t()
-            .to_owned(),
-        PseudoLogdetMode::PositiveDefinite,
-        None,
-    )?
-    .with_root(HessianRoot {
-        band: root_band,
-        left: left.ok_or_else(|| "root SVD omitted requested left vectors".to_string())?,
-        penalties: penalty_rows,
-    }))
+    Ok(operator)
 }
 
 #[cfg(test)]

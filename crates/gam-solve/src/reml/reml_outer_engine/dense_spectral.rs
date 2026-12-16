@@ -56,9 +56,6 @@ pub struct DenseSpectralOperator {
     /// bound is tighter than the eigensolver's Weyl bound (#1561). `None` for
     /// every other operator.
     pub(crate) factored_logdet: Option<(f64, f64)>,
-    /// A proved lower bound on `H`'s smallest eigenvalue, positive, from the same LLT.
-    /// `None` where no LLT proved one.
-    pub(crate) softest_floor: Option<f64>,
 }
 
 /// What an operator priced from a root `B = UΣVᵀ` of `H = BᵀB` keeps of that root
@@ -66,7 +63,8 @@ pub struct DenseSpectralOperator {
 pub(crate) struct HessianRoot {
     /// The rounding band of the singular values, every one of which exceeds it.
     pub(crate) band: f64,
-    /// `U`, one row per row of `B` and one column per mode, in eigenpair order.
+    /// `U`, one row per row of `B` and one column per mode, in eigenpair order. Read only for
+    /// a penalty in `penalties`, so a root that lists none leaves it empty.
     pub(crate) left: Array2<f64>,
     /// Per penalty, the rows of `B` that are its `√λ·R` and that `λ`; `None` for a
     /// penalty at `λ = 0`, which has none.
@@ -397,7 +395,6 @@ impl DenseSpectralOperator {
             epsilon,
             root: None,
             factored_logdet: None,
-            softest_floor: None,
         })
     }
 
@@ -414,11 +411,15 @@ impl DenseSpectralOperator {
     /// componentwise, `|δH| ≤ γ_(p+1)·|L||Lᵀ|` (Higham, Thm 10.3), so diagonal
     /// grading costs it nothing (`DenseCholeskyOperator`'s bound).
     ///
-    /// Only the value changes. Traces, solves and the logdet derivatives stay on
-    /// the eigenpairs, whose cancellation-free rail forms need them; both price
-    /// the one `Σ ln r_ε(σ_i)`. Admitted only for a fully active spectrum on a
-    /// positive-definite `H`; any other operator is returned unchanged, as is one
-    /// whose LLT fails or whose bound is not the tighter.
+    /// The eigenpairs carry the same normwise error, relative to their own `σ_i`, into every
+    /// trace and solve. Where that leaves `log|H|` unresolved
+    /// (`laml_logdet::assembled_logdet_is_resolved`, the rule that sends the standard route to
+    /// a root), they are taken from an SVD of `L` instead, whose error is `p·ε·‖L‖₂` on `√σ_i`. `LLᵀ = H + δH` with `‖L⁻¹ δH L⁻ᵀ‖₂` at
+    /// most the LLT's log-determinant error `δ`, so `δ < 1` and a resolved `√σ_min` prove `H`
+    /// positive definite where the eigensolver's band is above its smallest eigenvalue.
+    ///
+    /// Admitted only for a fully active spectrum on a positive-definite `H`; any other operator
+    /// is returned unchanged, as is one whose LLT fails or whose bound is not the tighter.
     ///
     /// A smooth spectrum (`ε > 0`) prices `ln r_ε(σ) = ln σ + δ(σ)`, with
     /// `δ(σ) = ln(r_ε(σ)/σ) ≈ ε²/σ²` for `σ ≫ ε`. Its value is then the LLT's
@@ -430,12 +431,6 @@ impl DenseSpectralOperator {
     /// a binomial location-scale noise covariate recorded in units 1000× smaller
     /// grew it from 5.3e-11 to 6.1e-2 and the outer search stopped on a coarser
     /// rung at a different point (gam#3879).
-    ///
-    /// The LLT also bounds the softest eigenvalue from below. It is exact for
-    /// `LLᵀ = H + δH` with `‖L⁻¹ δH L⁻ᵀ‖₂` at most its log-determinant error `δ`, so
-    /// `H ⪰ (1 − δ)·LLᵀ`, whose smallest eigenvalue is at least
-    /// `(1 − δ)/‖L⁻¹‖_F²`. With `δ < 1` that proves `H` positive definite where the
-    /// eigensolver's band `p·ε·‖H‖₂` is above its smallest eigenvalue.
     pub fn with_cholesky_logdet(mut self, h: &Array2<f64>) -> Self {
         if !self.active_mask.iter().all(|&active| active) || h.nrows() != self.n_dim {
             return self;
@@ -443,21 +438,29 @@ impl DenseSpectralOperator {
         let Ok(factor) = DenseCholeskyOperator::from_positive_definite(h) else {
             return self;
         };
-        let (Some(cholesky_error), Some(spectral_error)) =
-            (factor.logdet_forward_error(), self.logdet_forward_error())
-        else {
+        let Some(cholesky_error) = factor.logdet_forward_error() else {
             return self;
         };
-        let inverse_trace: f64 = factor.inverse_root.iter().map(|entry| entry * entry).sum();
-        self.softest_floor = Some((1.0 - cholesky_error) / inverse_trace)
-            .filter(|floor| floor.is_finite() && *floor > 0.0);
+        if cholesky_error < 1.0
+            && !crate::reml::laml_logdet::assembled_logdet_is_resolved(
+                &self.raw_eigenvalues,
+                factor.cached_logdet,
+            )
+        {
+            match self.from_cholesky_factor(&factor) {
+                Ok(resolved) => self = resolved,
+                Err(reason) => log::debug!("[#1561] the LLT's eigenpairs are not used: {reason}"),
+            }
+        }
+        let Some(spectral_error) = self.logdet_forward_error() else {
+            return self;
+        };
         let (smoothing, smoothing_error) = if self.epsilon == 0.0 {
             (0.0, 0.0)
         } else {
             if self.raw_eigenvalues.iter().any(|&sigma| !(sigma > 0.0)) {
                 return self;
             }
-            let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues);
             let epsilon = self.epsilon;
             let mut smoothing = 0.0_f64;
             let mut smoothing_error = 0.0_f64;
@@ -466,7 +469,8 @@ impl DenseSpectralOperator {
                 smoothing += (regularized / sigma).ln();
                 // δ'(σ) = r'(σ)/r(σ) − 1/σ with r'(σ) = ½(1 + σ/√(σ² + 4ε²)).
                 let slope = 0.5 * (1.0 + sigma / sigma.hypot(2.0 * epsilon));
-                smoothing_error += (slope / regularized - sigma.recip()).abs() * band;
+                smoothing_error +=
+                    (slope / regularized - sigma.recip()).abs() * self.eigenvalue_error(sigma);
             }
             (smoothing, smoothing_error)
         };
@@ -478,10 +482,68 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// This operator as priced from `root`.
-    pub(crate) fn with_root(mut self, root: HessianRoot) -> Self {
-        self.root = Some(root);
-        self
+    /// The operator of `H = BᵀB` from the singular values and right singular vectors of `B`,
+    /// or why they do not price it.
+    ///
+    /// Every mode must be resolved from zero by the SVD that produced it. A backward-stable SVD
+    /// perturbs `B` by at most `root.band`, so a singular value inside that band is roundoff:
+    /// `2·ln` of it would price roundoff as curvature, and the root would call an `H` positive
+    /// definite when it cannot tell that `H`'s smallest mode from zero.
+    pub(crate) fn from_root(
+        singular: &Array1<f64>,
+        right: Array2<f64>,
+        mode: PseudoLogdetMode,
+        root: HessianRoot,
+    ) -> Result<Self, String> {
+        if let Some((index, sigma)) = singular
+            .iter()
+            .enumerate()
+            .find(|(_, sigma)| !(sigma.is_finite() && **sigma > root.band))
+        {
+            return Err(format!(
+                "singular value {index} of the root is {sigma:.3e}, not resolved above the root's \
+                 rounding band {:.3e}",
+                root.band
+            ));
+        }
+        let mut operator =
+            Self::from_eigenpairs(singular.mapv(|sigma| sigma * sigma), right, mode, None)?;
+        operator.root = Some(root);
+        Ok(operator)
+    }
+
+    /// This operator with its eigenpairs from the factor `L` of `H = LLᵀ`: `L = VΣUᵀ` gives
+    /// `H = VΣ²Vᵀ`.
+    fn from_cholesky_factor(&self, factor: &DenseCholeskyOperator) -> Result<Self, String> {
+        let (vectors, singular, _) = factor
+            .chol
+            .lower_triangular()
+            .svd(true, false)
+            .map_err(|error| format!("the SVD of the Cholesky factor failed: {error}"))?;
+        let largest = singular.iter().copied().fold(0.0_f64, f64::max);
+        Self::from_root(
+            &singular,
+            vectors.ok_or("the SVD omitted the requested left vectors")?,
+            if self.epsilon == 0.0 {
+                PseudoLogdetMode::PositiveDefinite
+            } else {
+                PseudoLogdetMode::Smooth
+            },
+            HessianRoot {
+                band: self.n_dim as f64 * f64::EPSILON * largest,
+                left: Array2::zeros((0, self.n_dim)),
+                penalties: Vec::new(),
+            },
+        )
+    }
+
+    /// How far the computed eigenvalue `sigma` can be from `H`'s: the eigensolver's band
+    /// `p·ε·‖H‖₂`, or `2·band·√σ` where an SVD of a root moved `√σ` by at most its `band`.
+    fn eigenvalue_error(&self, sigma: f64) -> f64 {
+        match &self.root {
+            Some(root) => 2.0 * root.band * sigma.sqrt(),
+            None => gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues),
+        }
     }
 
     /// Penalty `penalty`'s rows `U_k` of the root's left factor, or `None` unless this
@@ -1574,18 +1636,13 @@ impl HessianFactorization for DenseSpectralOperator {
         if let Some((_, bound)) = self.factored_logdet {
             return Some(bound);
         }
-        let active = self
+        let bound: f64 = self
             .reg_eigenvalues
             .iter()
             .zip(self.active_mask.iter())
-            .filter(|(_, active)| **active);
-        let bound = match &self.root {
-            Some(root) => 2.0 * root.band * active.map(|(value, _)| value.sqrt().recip()).sum::<f64>(),
-            None => {
-                gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
-                    * active.map(|(value, _)| value.abs().recip()).sum::<f64>()
-            }
-        };
+            .filter(|(_, active)| **active)
+            .map(|(&value, _)| self.eigenvalue_error(value) / value.abs())
+            .sum();
         bound.is_finite().then_some(bound)
     }
 
