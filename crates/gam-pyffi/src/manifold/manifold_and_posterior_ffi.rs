@@ -1,34 +1,19 @@
-/// Typed result of a posterior-predictive η evaluation. Carried as ndarray /
-/// plain fields between the predict and bands paths and converted to numpy at
-/// the pyfunction edge; the `(n_draws, n_rows)` matrix never rides JSON.
-struct PosteriorPredictResult {
-    eta: Array2<f64>,
-    mean: Array2<f64>,
-    model_class: String,
-    family_kind: String,
-}
-
+/// The linear predictor and the mean of each row (columns) under each draw (rows).
 fn posterior_predict_impl(
     model: &FittedModel,
     dataset: EncodedDataset,
     samples: Array2<f64>,
-) -> Result<PosteriorPredictResult, String> {
-    let col_map = dataset.column_map();
-    let prediction = gam_predict::predict_posterior_draws(
-        &model,
+) -> Result<(Array2<f64>, Array2<f64>), String> {
+    let matrices = gam_predict::predict_posterior_draws(
+        model,
         dataset.values.view(),
-        &col_map,
+        &dataset.column_map(),
         model.training_headers.as_ref(),
         samples.view(),
     )
-    .map_err(|error| error.to_string())?;
-    let matrices = prediction.into_matrices();
-    Ok(PosteriorPredictResult {
-        eta: matrices.eta,
-        mean: matrices.mean,
-        model_class: prediction_model_class_label(&model),
-        family_kind: family_link_kind(&model_likelihood_spec(&model)).to_string(),
-    })
+    .map_err(|error| error.to_string())?
+    .into_matrices();
+    Ok((matrices.eta, matrices.mean))
 }
 
 fn sample_impl(
@@ -50,62 +35,14 @@ fn sample_impl(
     build_sample_payload(&model, nuts, &cfg)
 }
 
-/// plain string on the Python side (the Rust `LikelihoodSpec` itself is
-/// Returns the inverse-link kind tag emitted to the Python wrapper.
-///
-/// The tag is intentionally lower-kebab-case so it can be matched as a
-/// plain string on the Python side (the Rust `LikelihoodSpec` itself is
-/// not part of the FFI surface). Families that don't have a closed-form
-/// scalar inverse link (`royston-parmar`, `binomial-sas`,
-/// `binomial-beta-logistic`) get their own tags so the Python side can
-/// refuse to compute a response-scale prediction by string-compare
-/// instead of by guessing.
-fn family_link_kind(family: &LikelihoodSpec) -> &'static str {
-    match (&family.response, &family.link) {
-        (ResponseFamily::RoystonParmar, _) => "royston-parmar",
-        (ResponseFamily::Binomial, InverseLink::Sas(_)) => "sas",
-        (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => "beta-logistic",
-        _ => family.link_function().name(),
-    }
-}
-
-/// Extract the `LikelihoodSpec` carried by the saved model's `family_state`.
-/// Latent-survival / latent-binary states have no GLM-style likelihood; they
-/// map to `RoystonParmar` with an identity link for the response-scale tag.
-fn model_likelihood_spec(model: &FittedModel) -> LikelihoodSpec {
-    match &model.payload().family_state {
-        gam::inference::model::FittedFamily::Standard { likelihood, .. }
-        | gam::inference::model::FittedFamily::LocationScale { likelihood, .. }
-        | gam::inference::model::FittedFamily::MarginalSlope { likelihood, .. }
-        | gam::inference::model::FittedFamily::Survival { likelihood, .. }
-        | gam::inference::model::FittedFamily::TransformationNormal { likelihood, .. } => {
-            likelihood.clone()
-        }
-        gam::inference::model::FittedFamily::LatentSurvival { .. }
-        | gam::inference::model::FittedFamily::LatentBinary { .. } => LikelihoodSpec::new(
-            ResponseFamily::RoystonParmar,
-            InverseLink::Standard(StandardLink::Identity),
-        ),
-    }
-}
-
 fn build_sample_payload(
     model: &FittedModel,
     nuts: NutsResult,
     cfg: &NutsConfig,
 ) -> Result<SamplePayload, String> {
-    let fit = gam::families::survival::predict::saved_fit_result(model)?;
-    let coefficient_names = coefficient_names(model, fit);
-    if coefficient_names.len() != nuts.samples.ncols() {
-        return Err(format!(
-            "the draws have {} coefficients and the fit has {}",
-            nuts.samples.ncols(),
-            coefficient_names.len()
-        ));
-    }
     Ok(SamplePayload {
+        coefficient_names: draw_names(model, nuts.samples.ncols())?,
         samples: nuts.samples,
-        coefficient_names,
         posterior_mean: nuts.posterior_mean,
         posterior_std: nuts.posterior_std,
         rhat: nuts.rhat,
@@ -118,7 +55,6 @@ fn build_sample_payload(
             seed: cfg.seed,
         },
         model_class: prediction_model_class_label(model),
-        family_kind: family_link_kind(&model_likelihood_spec(&model)).to_string(),
         // The badge is a property of the draws, stamped by the sampler that
         // produced them (gam#2778); nothing here re-derives it from the
         // model class.
@@ -132,7 +68,7 @@ fn build_sample_payload(
 fn difference_smooth_impl(
     model: &FittedModel,
     request: gam::inference::difference_smooth::DifferenceSmoothRequest,
-) -> Result<serde_json::Value, String> {
+) -> Result<Vec<gam::inference::difference_smooth::DifferenceSmoothRow>, String> {
     let fit = fit_result_from_saved_model_for_prediction(&model)?;
     // The band prices its SEs off the covariance the fit publishes, as
     // `summary()` and `partial_dependence` do (#2779); a fit whose correction
@@ -153,7 +89,7 @@ fn difference_smooth_impl(
     let termspec = payload.resolved_termspec.as_ref().ok_or_else(|| {
         "difference_smooth requires a saved resolved term specification".to_string()
     })?;
-    let rows = gam::inference::difference_smooth::difference_smooth_report(
+    gam::inference::difference_smooth::difference_smooth_report(
         gam::inference::difference_smooth::DifferenceSmoothInputs {
             schema,
             training_feature_ranges,
@@ -174,351 +110,7 @@ fn difference_smooth_impl(
             };
             gam_predict::partial_effect::standard_mean_design(model, rows)
         },
-    )?;
-    serde_json::to_value(rows)
-        .map_err(|err| format!("failed to serialize difference_smooth rows: {err}"))
-}
-
-/// One `curv(...)` term's #944 report, JSON-serialized for the Python surface.
-#[derive(Serialize)]
-struct CurvatureInferenceRow {
-    name: String,
-    term_idx: usize,
-    kappa_hat: f64,
-    ci_lo: f64,
-    ci_hi: f64,
-    /// `true` when the CI is left-open at the κ chart bound (profile too flat to
-    /// close the lower endpoint).
-    lo_at_bound: bool,
-    /// `true` when the CI is right-open at the κ chart bound.
-    hi_at_bound: bool,
-    /// Whether the POINT ESTIMATE `κ̂` is itself an endpoint of the κ search box
-    /// (gam#2687): `"interior"`, `"railed_at_lower_bound"`, or
-    /// `"railed_at_upper_bound"`. A railed κ̂ is a readout of the box rather
-    /// than of the data — the criterion never turned over inside it — and the
-    /// CI and flatness statistics below are conditioned on that same box.
-    kappa_hat_support: &'static str,
-    /// Sign-of-CI geometry verdict: `"spherical"`, `"hyperbolic"`, `"flat"`, or
-    /// `"indistinguishable"` (CI straddles 0).
-    verdict: &'static str,
-    /// LR statistic `2[V_p(0) − V_p(κ̂)] ≥ 0` for the interior κ = 0 test.
-    flatness_lr_stat: f64,
-    /// p-value of the κ = 0 flatness test against the interior χ²₁ reference
-    /// (no half-χ² boundary correction — κ = 0 is interior to S^d ← ℝ^d → H^d).
-    flatness_p_value: f64,
-    /// The kernel range `ℓ̂` the criterion profiles to at `κ̂` (gam#2747). Every
-    /// statistic in this row is a PROFILE over it, so it is reported rather
-    /// than hidden.
-    length_scale_hat: f64,
-    /// `false` when the user pinned the range with an explicit `length_scale=`,
-    /// in which case `κ̂` is conditional on that choice rather than profiled.
-    length_scale_estimated: bool,
-    /// Where `ℓ̂` sits in the range chart: `"interior"`,
-    /// `"distance_kernel_limit"` (the criterion reached the `ℓ → ∞` face, where
-    /// the kernel IS the geodesic distance — an arrival, and `ℓ̂` is a lower
-    /// bound), or `"locally_fixed"` (pinned, or stopped at the evaluability
-    /// wall). gam#2747.
-    length_scale_support: &'static str,
-}
-
-#[derive(Serialize)]
-struct CurvatureInferencePayload {
-    level: f64,
-    curvature_terms: Vec<CurvatureInferenceRow>,
-}
-
-/// One penalized smooth term's #1063 per-term LR significance report,
-/// JSON-serialized for the Python surface.
-///
-/// Every tested smooth gets a row with the same keys. A term whose test ran
-/// carries `p_value` or `p_value_upper_bound` (exactly one) and the inference
-/// fields; a term whose test could not run carries `unavailable_reason` (a
-/// stable label) and `unavailable_message`, with every inference field `None`.
-/// A shape-constrained term, which the test does not apply to, is in the
-/// payload's `unavailable` list instead.
-#[derive(Default, Serialize)]
-struct SmoothTermLrRow {
-    name: String,
-    term_idx: usize,
-    /// `p_value_corrected` when the reference resolves it — the point value is
-    /// larger than its certified accuracy `p_value_bound`.
-    p_value: Option<f64>,
-    /// An explicit ceiling `p ≤ p_value_upper_bound` in place of `p_value` when
-    /// the certified accuracy does not separate the tail from zero.
-    p_value_upper_bound: Option<f64>,
-    /// Why this term has no LR p-value, when it has none:
-    /// `"empty_coefficient_block"`, `"degenerate_reference"`, `"full_refit_failed"`,
-    /// `"null_fit_not_converged"`, `"null_fit_unsupported"`,
-    /// `"null_log_likelihood_not_finite"`, `"tail_not_computable"`, or
-    /// `"selection_refused"`.
-    unavailable_reason: Option<&'static str>,
-    /// The human-readable form of `unavailable_reason`, carrying the solver's
-    /// own message for the full-refit and reduced-fit reasons.
-    unavailable_message: Option<String>,
-    /// Uncorrected likelihood-ratio statistic `W = 2(ℓ_full − ℓ_null)`: `≥ 0`
-    /// at a known scale, and supported on `[reference_deterministic_offset, ∞)`
-    /// (which starts below zero) when the scale is profiled.
-    statistic_lr: Option<f64>,
-    /// The statistic's first-order null mean `Σ_j w_j = 2·tr(F_jj) − tr(F_jj²)`
-    /// (Wood's `edf1`), which is the `d` the Bartlett factor `c = 1 + Δε/d` is
-    /// denominated in — NOT a chi-square degrees of freedom. See
-    /// `reference_chi_square_df` / `reference_scale` for the reference itself.
-    ref_df: Option<f64>,
-    /// The null spectrum itself, `w_j ∈ [0, 1]` sorted descending: the p-values
-    /// are `P(Σ_j w_j χ²_1 > W)`, so this is the whole reference and not a
-    /// summary of it. Empty when the fit could not supply the spectrum, which is
-    /// exactly when `reference_source` is not `"null_spectrum"` and the
-    /// `(ν, g)` pair below is what was used instead.
-    reference_weights: Option<Vec<f64>>,
-    /// Which lane supplied the reference: `"null_spectrum"` (exact),
-    /// `"spectral_moment_match"` (the two-moment summary `g·χ²_ν`), or
-    /// `"unit_weight_fallback"` (`χ²_{max(edf, null_dim, 1)}`). The three are
-    /// not interchangeable and their errors have different signs and sizes.
-    reference_source: Option<&'static str>,
-    /// Shape of the two-moment summary, `ν = (Σw)²/Σw²`. It is the reference
-    /// only on the two non-exact lanes; on the exact lane it is a published
-    /// descriptor of the spectrum's shape.
-    reference_chi_square_df: Option<f64>,
-    /// Scale of that summary: `g = Σw²/Σw`. It is exactly `1.0` for an
-    /// unpenalized block (`w ≡ 1`), which is what makes the penalized test
-    /// degenerate to the classical `χ²_q` rather than resemble it.
-    reference_scale: Option<f64>,
-    /// Measured agreement between the two independent routes to the spectrum
-    /// (`[H⁻¹]_jj S_jj` and the influence block's trace identities), when the fit
-    /// supplied both. It is an algebraic identity, so this is a number that
-    /// should be at roundoff; it is published rather than assumed because both
-    /// of its inputs have been published in the wrong basis before.
-    reference_moment_residual: Option<f64>,
-    /// The residual degrees of freedom the fit's own profiled `σ̂` divided by,
-    /// or `None` on every family that does not estimate a Gaussian scale from a
-    /// residual sum of squares (gam#2672).
-    ///
-    /// When it is present the reference is NOT the known-scale law. gam's
-    /// profiled Gaussian LR statistic is `W = n·ln(1 + Q/V) + B` with
-    /// `Q = (D_0 − D_f)/σ²` — the quantity `reference_weights` is the spectrum
-    /// of — and `V = D_f/σ²` a random variable of the same data, so the p-value
-    /// is `P(Q − c·V > 0)` with `c = expm1((W − B)/n)`. Scoring `W` against
-    /// `Q`'s law instead is anti-conservative at `O(1/ν)`, which is what this
-    /// field lets a consumer see rather than infer: a small `ν` is a fit whose
-    /// p-value would have been materially wrong without it.
-    reference_residual_df: Option<f64>,
-    /// The deterministic part of `W`: `B = n·ln(ν_f/ν_0) + (ν_0 − ν_f)`, a
-    /// function of the two fits' residual degrees of freedom and of nothing
-    /// random. `None` alongside `reference_residual_df`.
-    reference_deterministic_offset: Option<f64>,
-    /// The CONDITIONAL tail of the corrected statistic: what the fixed-`λ` law
-    /// alone reports, before the λ̂-selection replay moves it.
-    /// `p_value_corrected − p_value_conditional` is what treating `λ̂` as chosen
-    /// rather than given is worth on this fit.
-    p_value_conditional: Option<f64>,
-    /// Certified absolute accuracy of the two p-values below: the tail
-    /// quadrature's truncation bound plus twice the selection replay's own
-    /// Monte-Carlo standard error. `0.0` on the closed-form lanes.
-    p_value_bound: Option<f64>,
-    /// Lawley LR Bartlett factor `c = 1 + Δε/d`, the fixed-λ scale of the
-    /// reference (1.0 when uncorrected).
-    bartlett_factor: Option<f64>,
-    /// Bartlett-corrected statistic `W* = W / c`.
-    statistic_corrected: Option<f64>,
-    /// Uncorrected p-value `P(χ²_d > W)`.
-    p_value_uncorrected: Option<f64>,
-    /// Corrected p-value `P(χ²_d > W*)` — the magic-by-default reported value.
-    p_value_corrected: Option<f64>,
-    /// `true` when the correction is **material** (#939 deliverable 4): it moves
-    /// the Bartlett factor or the p-value by more than 10% — the diagnostic that
-    /// `n` is too small for first-order inference on this term. `false` when no
-    /// correction was applied.
-    material: Option<bool>,
-    /// `"lawley_lr_fixed_lambda"` when the Lawley factor was applied, else
-    /// `"none"`.
-    correction_provenance: Option<&'static str>,
-}
-
-/// A smooth term the per-term LR test does not report, with its typed reason.
-#[derive(Serialize)]
-struct SmoothTermLrUnavailableRow {
-    name: String,
-    term_idx: usize,
-    /// Machine-readable reason, e.g. `"shape_constrained"`.
-    p_value_unavailable: &'static str,
-    /// One-sentence explanation of why no p-value exists.
-    explanation: &'static str,
-}
-
-#[derive(Serialize)]
-struct SmoothTermLrPayload {
-    smooth_terms: Vec<SmoothTermLrRow>,
-    unavailable: Vec<SmoothTermLrUnavailableRow>,
-}
-
-fn curvature_verdict_label(v: gam::geometry::CurvatureVerdict) -> &'static str {
-    match v {
-        gam::geometry::CurvatureVerdict::Spherical => "spherical",
-        gam::geometry::CurvatureVerdict::Hyperbolic => "hyperbolic",
-        gam::geometry::CurvatureVerdict::Flat => "flat",
-    }
-}
-
-/// For every `curv(...)` smooth the estimate of its curvature, the interval from the profile
-/// `V_p(κ)` and the test of κ = 0 (#944). Only κ moves: the terms and the family are the fit's.
-fn curvature_inference_dataset_json_impl(
-    model: &FittedModel,
-    training: &EncodedDataset,
-    level: f64,
-) -> Result<String, String> {
-    use gam::terms::smooth::SmoothBasisSpec;
-    if !(level.is_finite() && level > 0.0 && level < 1.0) {
-        return Err(format!(
-            "curvature_inference: confidence level must be in (0, 1), got {level}"
-        ));
-    }
-    let has_curvature = model.resolved_termspec.as_ref().is_some_and(|spec| {
-        spec.smooth_terms
-            .iter()
-            .any(|term| matches!(term.basis, SmoothBasisSpec::ConstantCurvature { .. }))
-    });
-    if !has_curvature {
-        return serde_json::to_string(&CurvatureInferencePayload {
-            level,
-            curvature_terms: Vec::new(),
-        })
-        .map_err(|err| format!("failed to serialize curvature inference: {err}"));
-    }
-    let standard = standard_training_request(model, training, "curvature_inference")?;
-    let mut terms_out = Vec::<CurvatureInferenceRow>::new();
-    for (term_idx, term) in standard.spec.smooth_terms.iter().enumerate() {
-        if !matches!(term.basis, SmoothBasisSpec::ConstantCurvature { .. }) {
-            continue;
-        }
-        let report = gam::families::fit_orchestration::drivers::curvature_inference_forspec(
-            standard.data.view(),
-            standard.y.view(),
-            standard.weights.view(),
-            standard.offset.view(),
-            &standard.spec,
-            term_idx,
-            standard.family.clone(),
-            level,
-        )
-        .map_err(|e| format!("curvature_inference for term {term_idx}: {e}"))?;
-        terms_out.push(CurvatureInferenceRow {
-            name: term.name.clone(),
-            term_idx,
-            kappa_hat: report.kappa_hat,
-            ci_lo: report.ci.ci_lo,
-            ci_hi: report.ci.ci_hi,
-            lo_at_bound: report.ci.lo_at_bound,
-            hi_at_bound: report.ci.hi_at_bound,
-            kappa_hat_support: report.ci.kappa_hat_support.label(),
-            verdict: curvature_verdict_label(report.ci.verdict),
-            flatness_lr_stat: report.flatness.lr_stat,
-            flatness_p_value: report.flatness.p_value,
-            length_scale_hat: report.length_scale_hat,
-            length_scale_estimated: report.length_scale_estimated,
-            length_scale_support: report.length_scale_support.label(),
-        });
-    }
-
-    let payload = CurvatureInferencePayload {
-        level,
-        curvature_terms: terms_out,
-    };
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("failed to serialize curvature inference: {err}"))
-}
-
-/// The likelihood-ratio test of every penalized smooth, Bartlett-corrected (#1063). The null fit
-/// holds the smooth's block at zero and every other smoothing parameter at the full fit's `λ̂`.
-/// The summary's Wald statistic is another one, which that correction would not fit.
-fn smooth_term_lr_inference_dataset_json_impl(
-    model: &FittedModel,
-    training: &EncodedDataset,
-) -> Result<String, String> {
-    if model.resolved_termspec.as_ref().is_some_and(|spec| spec.smooth_terms.is_empty()) {
-        return serde_json::to_string(&SmoothTermLrPayload {
-            smooth_terms: Vec::new(),
-            unavailable: Vec::new(),
-        })
-        .map_err(|err| format!("failed to serialize smooth-term LR inference: {err}"));
-    }
-    let standard = standard_training_request(model, training, "smooth_term_lr_inference")?;
-    let reports = gam::families::fit_orchestration::drivers::smooth_term_lr_inference_forspec(
-        standard.data.view(),
-        standard.y.view(),
-        standard.weights.view(),
-        standard.offset.view(),
-        &standard.spec,
-        standard.family.clone(),
-        &standard.options,
     )
-    .map_err(|e| format!("smooth_term_lr_inference: {e}"))?;
-
-    use gam::families::fit_orchestration::drivers::SmoothLrReferenceSource;
-    let smooth_terms = reports
-        .into_iter()
-        .map(|report| match report.outcome {
-            Err(reason) => SmoothTermLrRow {
-                name: report.name,
-                term_idx: report.term_idx,
-                unavailable_reason: Some(reason.label()),
-                unavailable_message: Some(reason.to_string()),
-                ..SmoothTermLrRow::default()
-            },
-            Ok(r) => SmoothTermLrRow {
-                name: r.name,
-                term_idx: r.term_idx,
-                p_value: r.p_value.value(),
-                p_value_upper_bound: r.p_value.upper_bound(),
-                unavailable_reason: None,
-                unavailable_message: None,
-                statistic_lr: Some(r.statistic_lr),
-                ref_df: Some(r.ref_df),
-                reference_weights: Some(r.ref_df_provenance.weights.clone()),
-                reference_source: Some(match r.ref_df_provenance.source {
-                    SmoothLrReferenceSource::NullSpectrum => "null_spectrum",
-                    SmoothLrReferenceSource::SpectralMomentMatch => "spectral_moment_match",
-                    SmoothLrReferenceSource::UnitWeightFallback => "unit_weight_fallback",
-                }),
-                reference_chi_square_df: Some(r.ref_df_provenance.chi_square_df),
-                reference_scale: Some(r.ref_df_provenance.scale),
-                reference_moment_residual: r.ref_df_provenance.moment_residual,
-                reference_residual_df: r.ref_df_provenance.profiled_scale.as_ref().map(|scale| {
-                    scale.residual_weights.iter().sum::<f64>() + scale.residual_unit_dimension
-                }),
-                reference_deterministic_offset: r
-                    .ref_df_provenance
-                    .profiled_scale
-                    .as_ref()
-                    .map(|scale| scale.deterministic_offset),
-                p_value_conditional: Some(r.p_value_conditional),
-                p_value_bound: Some(r.p_value_bound),
-                bartlett_factor: Some(r.bartlett_factor),
-                statistic_corrected: Some(r.statistic_corrected),
-                p_value_uncorrected: Some(r.p_value_uncorrected),
-                p_value_corrected: Some(r.p_value_corrected),
-                material: Some(r.material),
-                correction_provenance: Some(r.correction.label()),
-            },
-        })
-        .collect::<Vec<_>>();
-
-    let unavailable =
-        gam::families::fit_orchestration::drivers::smooth_term_lr_unavailable_forspec(&standard.spec)
-            .into_iter()
-            .map(|r| SmoothTermLrUnavailableRow {
-                name: r.name,
-                term_idx: r.term_idx,
-                p_value_unavailable: r.reason.label(),
-                explanation: r.reason.explanation(),
-            })
-            .collect::<Vec<_>>();
-
-    let payload = SmoothTermLrPayload {
-        smooth_terms,
-        unavailable,
-    };
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("failed to serialize smooth-term LR inference: {err}"))
 }
 
 /// One term's #2774 basis-adequacy row, JSON-serialized for the on-demand
@@ -555,7 +147,7 @@ struct BasisAdequacyPayload {
 /// residual lack-of-fit score is a function of the converged IRLS row state
 /// (weights, working response, linear predictor), which a saved model does not
 /// carry, so recomputing means REFITTING at the model's frozen spec first —
-/// the same constrained-refit shape as `smooth_term_lr_inference_json`. Callers
+/// the same constrained-refit shape as `smooth_significance`. Callers
 /// who only want to read the verdict should read `summary().basis_checks`; this
 /// entry exists for models saved before the check existed, and for a caller who
 /// wants the check against rows other than the ones a summary happens to carry.

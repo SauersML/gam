@@ -114,7 +114,7 @@ def test_curvature_method_reports_ci_and_flatness() -> None:
     assert 0.0 <= term["flatness_p_value"] <= 1.0
     # Hyperbolic truth: the curvature is real, so flatness should be rejected,
     # and the verdict must not be spherical.
-    assert term["verdict"] in {"hyperbolic", "flat", "indistinguishable"}
+    assert term["verdict"] in {"hyperbolic", "undetermined"}
     assert term["kappa_hat"] <= 1e-6
 
 

@@ -171,7 +171,7 @@ The exposed `method` string is stamped by the sampler that produced the
 draws (`PosteriorSampler` in `gam-inference`), never derived from the
 model class, so it is always one of:
 
-| `method` | Sampler | `is_exact` |
+| `method` | Sampler | `exact` |
 | --- | --- | --- |
 | `"nuts"` | No-U-Turn HMC on the exact posterior | `True` |
 | `"polya-gamma"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior | `True` |
@@ -179,10 +179,10 @@ model class, so it is always one of:
 | `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, and the transformation-normal rejection draws | `False` |
 | `"truncated-laplace"` | Reflective HMC on the inequality-truncated Gaussian approximation (shape-constrained standard fits); `rhat` / `ess` are measured | `False` |
 
-`is_exact` therefore means "the draws target the model's exact posterior
+`exact` therefore means "the draws target the model's exact posterior
 rather than a Gaussian approximation of it". A Gaussian-identity standard
 GLM is sampled by the closed-form Laplace path and reports
-`method == "laplace"`, `is_exact == False`.
+`method == "laplace"`, `exact == False`.
 
 ## SamplingConfig
 
@@ -215,13 +215,12 @@ Frozen dataclass holding the draws and convergence diagnostics.
 | `converged` | `bool` | Sampler convergence flag. Laplace draws set this to `True`; NUTS and Gibbs paths require `rhat < 1.1` and `ess > 100`. |
 | `method` | `str` | `"nuts"`, `"polya-gamma"`, `"polya-gamma-jeffreys"`, `"laplace"`, or `"truncated-laplace"` — the sampler that ran (table above). |
 | `acceptance_rate` | `float \| None` | Fraction of Metropolis proposals accepted over the kept draws, for a sampler with an accept/reject step (`"polya-gamma-jeffreys"`); `None` otherwise. |
-| `exact` | `bool` | Whether `method` targets the exact posterior; the value behind `is_exact`. |
+| `exact` | `bool` | Whether `method` targets the exact posterior (table above). |
 | `covariance_source` | `str` | `"smoothing-corrected"` (standard-GLM NUTS / Pólya-Gamma draws transported onto `V_c`, and Laplace draws from the published `Vp`) or `"conditional"` (the other MCMC routes, and any fit without a smoothing correction). Same vocabulary as `predict()`. |
 | `model_class` | `str` | Saved-model predictive class. |
-| `family_kind` | `str` | Inverse-link tag (`"identity"`, `"logit"`, `"probit"`, `"cloglog"`, `"log"`, ...). |
 | `config` | `SamplingConfig` | Echo of the sampler configuration. |
 
-Properties: `n_draws`, `n_coeffs`, `shape`, `is_exact` (the `exact` flag).
+Properties: `n_draws`, `n_coeffs`, `shape`.
 
 ### Indexing
 

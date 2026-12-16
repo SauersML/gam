@@ -36,7 +36,7 @@ pub(crate) use gam::terms::{
     AnalyticPenaltyKind, AnalyticPenaltyRegistry,
 };
 
-pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+pub(crate) use gam::types::ResponseFamily;
 
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitRequest, WorkflowError, materialize_structural,

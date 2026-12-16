@@ -46,7 +46,6 @@ __all__ = [
     "compare_models",
     "competing_risks_cif",
     "cross_fit_shared_precision_groups_json",
-    "curvature_inference_json",
     "diagnostics_from_predictions",
     "difference_smooth_rows",
     "encoded_table_from_arrow",
@@ -96,7 +95,7 @@ __all__ = [
     "sheaf_harmonic_modes",
     "simplex_frechet_mean",
     "sklearn_fit_metadata",
-    "smooth_term_lr_inference_json",
+    "smooth_significance",
     "sphere_frechet_mean",
     "stack_topologies_gaussian",
     "stacked_predictive_mean",
@@ -109,6 +108,7 @@ __all__ = [
     "survival_score_grid_from_times",
     "sync_log_level_from_python",
     "term_blocks_for_model",
+    "term_curvatures",
     "transformation_score_table",
     "validate_formula_json",
     "write_saved_model_file",
@@ -331,8 +331,6 @@ def competing_risks_cif(times: NDArray[np.float64], cumulative_hazards: Sequence
 
 def cross_fit_shared_precision_groups_json(models: Sequence[_FittedModel], request_json: str) -> str: ...
 
-def curvature_inference_json(model: _FittedModel, rows: _EncodedTable, level: float | None) -> str: ...
-
 def diagnostics_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> dict[Any, Any]: ...
 
 def difference_smooth_rows(model: _FittedModel, view: str, group: str | None, pairs: Sequence[tuple[str, str]] | None, n: int, level: float | None, simultaneous: bool, n_sim: int | None, seed: int | None, marginalise_random: bool, group_means: bool, template: _EncodedTable | None) -> Any: ...
@@ -405,7 +403,7 @@ def posterior_draw_bands(eta: NDArray[np.float64], mean: NDArray[np.float64], le
 
 def posterior_predict_bands_table(model: _FittedModel, rows: _EncodedTable, samples: NDArray[np.float64], level: float) -> dict[Any, Any]: ...
 
-def posterior_predict_table(model: _FittedModel, rows: _EncodedTable, samples: NDArray[np.float64]) -> dict[Any, Any]: ...
+def posterior_predict_table(model: _FittedModel, rows: _EncodedTable, samples: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 def predict_table(model: _FittedModel, rows: _EncodedTable, interval: float | None, covariance_mode: str | None = ..., observation_interval: bool = ..., time_grid: Sequence[float] | None = ...) -> Any: ...
 
@@ -431,7 +429,7 @@ def simplex_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> 
 
 def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target_column: str | None = ..., has_external_target: bool = ..., has_sample_weight: bool = ...) -> tuple[str, list[str], str, str | None]: ...
 
-def smooth_term_lr_inference_json(model: _FittedModel, rows: _EncodedTable) -> str: ...
+def smooth_significance(model: _FittedModel, rows: _EncodedTable) -> Any: ...
 
 def sphere_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> NDArray[np.float64]: ...
 
@@ -456,6 +454,8 @@ def survival_score_grid_from_times(train_times: Sequence[float]) -> NDArray[np.f
 def sync_log_level_from_python(effective_level: int) -> None: ...
 
 def term_blocks_for_model(model: _FittedModel) -> list[tuple[str, str, int, int, str | None]]: ...
+
+def term_curvatures(model: _FittedModel, rows: _EncodedTable, level: float) -> Any: ...
 
 def transformation_score_table(model: _FittedModel, rows: _EncodedTable) -> NDArray[np.float64]: ...
 

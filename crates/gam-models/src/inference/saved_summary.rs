@@ -623,7 +623,7 @@ fn predictor_block_smooth_terms(
 /// surfacing it is a pure read — no refit, no original data needed. The verdict
 /// here is the point-estimate sign tag only; the level-α geometry decision
 /// (and the κ = 0 flatness p-value) is the profile-CI from
-/// `curvature_inference_json`, which re-profiles `V_p(κ)` against the data.
+/// `gam_inference::term_reports::term_curvatures`, which re-profiles `V_p(κ)` against the data.
 fn summary_curvature_estimands(model: &FittedModel) -> Vec<SummaryCurvatureRow> {
     use gam_terms::smooth::SmoothBasisSpec;
     let payload = model.payload();
@@ -1283,7 +1283,7 @@ pub struct SummaryCoefficientRow {
 /// built from a saved model without the training rows, so it cannot run the
 /// per-term constrained refits the second-order test needs. The
 /// **second-order-accurate, Bartlett-corrected likelihood-ratio** p-value is
-/// computed on demand by `smooth_term_lr_inference_json` (Python
+/// computed on demand by `gam_inference::term_reports::smooth_significance` (Python
 /// `Model.smooth_significance(data)`), which auto-applies the exact Lawley
 /// factor whenever the family carries closed-form cumulant jets (#939/#1063).
 #[derive(Serialize)]
@@ -1334,7 +1334,7 @@ fn serialize_smooth_pvalue_unavailable<S: serde::Serializer>(
 /// estimate the fit ALREADY produced and is surfaced with zero refit. The
 /// profile-CI and the interior κ = 0 flatness LR test require re-profiling
 /// `V_p(κ)` against the original data and are produced on demand by the
-/// `curvature_inference_json` entry (which the data-carrying caller invokes).
+/// `gam_inference::term_reports::term_curvatures` entry (which the data-carrying caller invokes).
 #[derive(Serialize)]
 pub struct SummaryCurvatureRow {
     /// `curv(...)` term name.
@@ -1345,7 +1345,7 @@ pub struct SummaryCurvatureRow {
     pub kappa_hat: f64,
     /// Sign-of-κ̂ geometry tag: `"spherical"` (κ̂>0), `"flat"` (κ̂=0), or
     /// `"hyperbolic"` (κ̂<0). A point estimate only — the level-α verdict comes
-    /// from the profile-CI endpoints via `curvature_inference_json`.
+    /// from the profile-CI endpoints via `gam_inference::term_reports::term_curvatures`.
     pub geometry: &'static str,
 }
 
@@ -1512,7 +1512,7 @@ pub struct SummaryPayload {
     /// Fitted curvature estimates for any `curv(...)` constant-curvature smooths
     /// (#944). Empty when the model has no constant-curvature term. κ̂ is the
     /// estimate the fit already produced; the CI and flatness p-value are
-    /// produced on demand by `curvature_inference_json`.
+    /// produced on demand by `gam_inference::term_reports::term_curvatures`.
     pub curvature_estimands: Vec<SummaryCurvatureRow>,
     /// Per-smooth basis-adequacy evidence (#2774): does the fit's residual still
     /// carry structure in each smooth's covariates that its realized basis

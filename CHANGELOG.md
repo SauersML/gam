@@ -68,6 +68,13 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `smooth_significance` gives every smooth the same keys. A smooth with `shape=` has
+    `unavailable_reason="shape_constrained"` in place of the keys `p_value_unavailable` and
+    `explanation`. Both this test and `curvature` are in the Rust library now
+    (`gam::inference::term_reports`).
+  - `curvature` has the verdict `"undetermined"` when the interval contains zero. It said `"flat"`,
+    also for an interval too wide to tell anything.
+  - Posterior draws have `exact` only, no `is_exact`, and no `family_kind`.
   - Coefficients have names: `Intercept`, `x`, `g[a]`, `s(x)[0]`. The coefficients of `summary()`
     carry them, posterior draws use them in place of `beta_0`, `beta_1`, and so does `gam sample`.
   - `Model.term_blocks` gave the terms of a survival model the first coefficients of the fit,

@@ -24,32 +24,21 @@ fn posterior_bands_to_py(
     Ok(out.unbind())
 }
 
-fn posterior_predict_result_to_py(
-    py: Python<'_>,
-    result: PosteriorPredictResult,
-) -> PyResult<Py<PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("eta", result.eta.into_pyarray(py))?;
-    out.set_item("mean", result.mean.into_pyarray(py))?;
-    out.set_item("model_class", result.model_class)?;
-    out.set_item("family_kind", result.family_kind)?;
-    Ok(out.unbind())
-}
-
+/// The fields of `gamfit.results.PosteriorPredictive`.
 #[pyfunction]
-fn posterior_predict_table(
-    py: Python<'_>,
+fn posterior_predict_table<'py>(
+    py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
     rows: PyRef<'_, PyEncodedTable>,
     samples: PyReadonlyArray2<'_, f64>,
-) -> PyResult<Py<PyDict>> {
+) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
-    let result = detach_py_result(py, "posterior_predict_table", move || {
+    let (eta, mean) = detach_py_result(py, "posterior_predict_table", move || {
         posterior_predict_impl(&model, dataset, samples)
     })?;
-    posterior_predict_result_to_py(py, result)
+    Ok((eta.into_pyarray(py), mean.into_pyarray(py)))
 }
 
 #[pyfunction]
@@ -66,10 +55,7 @@ fn posterior_predict_bands_table(
     posterior_bands_to_py(
         py,
         "posterior_predict_bands_table",
-        move || {
-            posterior_predict_impl(&model, dataset, samples)
-                .map(|draws| (draws.eta, draws.mean))
-        },
+        move || posterior_predict_impl(&model, dataset, samples),
         level,
     )
 }
@@ -99,35 +85,44 @@ fn posterior_credible_interval(
     Ok(intervals.into_pyarray(py).unbind())
 }
 
-/// The estimate, interval and flatness test of the curvature of every `curv(...)` smooth (#944),
-/// as JSON. `rows` are the training data, for the refits along the profile.
+/// `work` without the GIL, and its result as Python dicts and lists.
+fn detach_to_py<T: Serialize>(
+    py: Python<'_>,
+    context: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send,
+) -> PyResult<PyObject> {
+    let value = detach_py_result(py, context, move || {
+        serde_json::to_value(work()?).map_err(|error| error.to_string())
+    })?;
+    json_value_to_py(py, &value)
+}
+
+/// [`gam::inference::term_reports::term_curvatures`] with the training data `rows`.
 #[pyfunction]
-fn curvature_inference_json(
+fn term_curvatures(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
     rows: PyRef<'_, PyEncodedTable>,
-    level: Option<f64>,
-) -> PyResult<String> {
+    level: f64,
+) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     let training = rows.training_rows(py, &model)?;
-    detach_py_result(py, "curvature_inference_json", move || {
-        curvature_inference_dataset_json_impl(&model, &training, level.unwrap_or(0.95))
+    detach_to_py(py, "term_curvatures", move || {
+        gam::inference::term_reports::term_curvatures(&model, &training, level)
     })
 }
 
-/// The likelihood-ratio test of every penalized smooth (#1063), as JSON. A tested term has every
-/// key, and exactly one of `p_value`, `p_value_upper_bound` and `unavailable_reason`. `rows` are
-/// the training data, for the null fits.
+/// [`gam::inference::term_reports::smooth_significance`] with the training data `rows`.
 #[pyfunction]
-fn smooth_term_lr_inference_json(
+fn smooth_significance(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
     rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<String> {
+) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     let training = rows.training_rows(py, &model)?;
-    detach_py_result(py, "smooth_term_lr_inference_json", move || {
-        smooth_term_lr_inference_dataset_json_impl(&model, &training)
+    detach_to_py(py, "smooth_significance", move || {
+        gam::inference::term_reports::smooth_significance(&model, &training)
     })
 }
 
@@ -139,7 +134,7 @@ fn smooth_term_lr_inference_json(
 /// this recomputes the report, which means refitting at the model's frozen spec
 /// — the residual lack-of-fit score is a function of converged IRLS row state a
 /// saved model does not carry. Same data requirement, and for the same reason,
-/// as `smooth_term_lr_inference_json`.
+/// as `smooth_significance`.
 #[pyfunction]
 fn basis_adequacy_json(
     py: Python<'_>,
@@ -278,10 +273,7 @@ fn difference_smooth_rows(
         group_means,
         template,
     };
-    let rows = detach_py_result(py, "difference_smooth_rows", move || {
-        difference_smooth_impl(&model, request)
-    })?;
-    json_value_to_py(py, &rows)
+    detach_to_py(py, "difference_smooth_rows", move || difference_smooth_impl(&model, request))
 }
 
 /// Marshalling for [`gam::inference::shared_precision::shared_precision_updates`]
@@ -332,11 +324,7 @@ fn check_payload_from_model(
 ) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     let dataset = &rows.dataset;
-    let check = detach_py_result(py, "check_payload_from_model", move || {
-        let check = schema_check_encoded(&model, dataset)?;
-        serde_json::to_value(check).map_err(|error| error.to_string())
-    })?;
-    json_value_to_py(py, &check)
+    detach_to_py(py, "check_payload_from_model", move || schema_check_encoded(&model, dataset))
 }
 
 #[pyfunction]

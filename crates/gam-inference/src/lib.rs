@@ -34,6 +34,7 @@ pub mod row_metric;
 pub mod sample;
 pub mod shared_precision;
 pub mod skovgaard;
+pub mod term_reports;
 pub mod training_request;
 pub use gam_terms::inference::smooth_test;
 pub use gam_terms::inference::structure_evidence;

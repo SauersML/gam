@@ -12,7 +12,7 @@ tools that answer them.
 | `gam partial-effect MODEL --term TERM` | The same numbers from the CLI, as JSON or CSV. |
 | `model.term_blocks` | Each term's name, kind and coefficient columns. |
 | `model.variance_share(data)` | How much of the fitted predictor's variance each term carries. |
-| `model.smooth_significance()` | Per-smooth Wald tests. |
+| `model.smooth_significance(data)` | A likelihood-ratio test of each smooth. |
 | `model.difference_smooth(...)` | The difference between two levels' smooths, with bands. See [difference-smooths.md](difference-smooths.md). |
 
 ## Partial effects

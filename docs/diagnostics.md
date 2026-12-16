@@ -83,8 +83,8 @@ The CLI equivalent is `gam -v …` (`-vv` for the finer records).
 A smooth with `shape=monotone_increasing` (or `monotone_decreasing`, `convex`,
 `concave`) reports `edf` and `ref_df` in `summary().smooth_terms` but no
 `chi_sq` or `p_value`. The row carries `p_value_unavailable =
-"shape_constrained"` instead, and `model.smooth_significance(data)` returns the
-same reason in place of an LR row. The printed summary (Python and CLI) names
+"shape_constrained"` instead, and `model.smooth_significance(data)` gives the
+same reason as `unavailable_reason`. The printed summary (Python and CLI) names
 the reason under the smooth table.
 
 Why the number is withheld:

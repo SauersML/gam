@@ -4,7 +4,7 @@ use survival_prediction::{
     CompetingRisksTable, survival_model_class, survival_prediction_into_py,
 };
 
-use gam::families::inference::coefficient_layout::{coefficient_layout, coefficient_names};
+use gam::families::inference::coefficient_layout::{coefficient_layout, draw_names};
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
     saved_model_summary, scan_introspection, scan_smooth_label,
@@ -278,8 +278,6 @@ struct PredictionPayload {
     point_column: &'static str,
     /// The point columns of a joint expectile fit, one per level in increasing order.
     point_columns: Option<Vec<String>>,
-    /// Inverse-link family kind tag (`identity`, `logit`, `probit`, `log`, ...).
-    family: String,
     /// The conformal construction that made the interval (#942).
     interval_method: Option<String>,
     /// The covariance behind a model-based interval.
@@ -306,15 +304,7 @@ struct SamplePayload {
     ess: f64,
     converged: bool,
     config: SampleConfigPayload,
-    /// Short identifier for the saved model's predictive class (e.g.
-    /// "standard", "gaussian location-scale"). Lets the Python wrapper
-    /// pick the right posterior-predict path without re-parsing the
-    /// model.
     model_class: String,
-    /// Inverse-link kind tag used by the Python wrapper to apply the
-    /// correct response-scale transform (`identity`, `logit`, `probit`,
-    /// `cloglog`, `log`, ...).
-    family_kind: String,
     /// The sampler that produced the draws, stamped by that sampler itself
     /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
     /// `"polya-gamma-jeffreys"`, `"laplace"`, `"truncated-laplace"`, or
@@ -841,7 +831,7 @@ fn fit_table(
 /// model's likelihood; `None` for every other response family.
 #[pyfunction]
 fn student_t_parameters_from_model(model: PyRef<'_, PyFittedModel>) -> Option<(f64, f64)> {
-    match model_likelihood_spec(&model.model).response {
+    match model.model.likelihood().response {
         ResponseFamily::StudentT { sigma, nu } => Some((sigma, nu)),
         _ => None,
     }
@@ -1234,7 +1224,6 @@ fn sample_table(
     out.set_item("converged", payload.converged)?;
     out.set_item("config", config)?;
     out.set_item("model_class", payload.model_class)?;
-    out.set_item("family_kind", payload.family_kind)?;
     out.set_item("method", payload.method)?;
     out.set_item("acceptance_rate", payload.acceptance_rate)?;
     out.set_item("exact", payload.exact)?;

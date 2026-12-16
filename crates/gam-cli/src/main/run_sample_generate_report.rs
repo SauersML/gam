@@ -1,5 +1,5 @@
 use super::*;
-use gam::families::inference::coefficient_layout::coefficient_names;
+use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::{saved_model_report_input, saved_model_summary};
 use gam::families::inference::summary_text::render_summary_text;
 
@@ -113,13 +113,7 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".posterior.csv"));
 
     let n_coeffs = nuts.samples.ncols();
-    let names = coefficient_names(&model, gam::families::survival::predict::saved_fit_result(&model)?);
-    if names.len() != n_coeffs {
-        return Err(CliError::from(format!(
-            "the draws have {n_coeffs} coefficients and the fit has {}",
-            names.len()
-        )));
-    }
+    let names = draw_names(&model, n_coeffs)?;
 
     // Write raw posterior samples CSV with appropriate column headers.
     {

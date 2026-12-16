@@ -85,8 +85,8 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(posterior_predict_bands_table, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_draw_bands, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_credible_interval, module)?)?;
-    module.add_function(wrap_pyfunction!(curvature_inference_json, module)?)?;
-    module.add_function(wrap_pyfunction!(smooth_term_lr_inference_json, module)?)?;
+    module.add_function(wrap_pyfunction!(term_curvatures, module)?)?;
+    module.add_function(wrap_pyfunction!(smooth_significance, module)?)?;
     module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
     module.add_function(wrap_pyfunction!(model_debiased_functional, module)?)?;
     module.add_function(wrap_pyfunction!(term_blocks_for_model, module)?)?;
@@ -272,7 +272,6 @@ fn predict_dataset_with_options_impl(
         model_class: prediction_model_class_label(model),
         point_column: model_class.point_column(),
         point_columns: model.expectile_curve_columns(),
-        family: family_link_kind(&model_likelihood_spec(model)).to_string(),
         // The plain dataset predict path returns the model-based credible /
         // predictive band (or no interval at all); a conformal provenance tag
         // is only attached by the dedicated conformal predict entries.
@@ -679,7 +678,6 @@ fn predict_encoded_table_conformal_impl(
         model_class: prediction_model_class_label(&model),
         point_column: model.predict_model_class().point_column(),
         point_columns: None,
-        family: family_link_kind(&model_likelihood_spec(&model)).to_string(),
         interval_method: Some(
             "split-conformal (distribution-free, finite-sample marginal coverage)".to_string(),
         ),
@@ -724,8 +722,7 @@ fn predict_encoded_table_full_conformal_impl(
         },
         conformal_level,
     )?;
-    let likelihood = model_likelihood_spec(&model);
-    let interval_method = if likelihood.is_gaussian_identity() {
+    let interval_method = if model.likelihood().is_gaussian_identity() {
         format!(
             "full-conformal with REML re-selection of the smoothing strength on the \
              augmented rows (finite-sample ≥{:.0}% coverage wherever \
@@ -753,7 +750,6 @@ fn predict_encoded_table_full_conformal_impl(
         model_class: prediction_model_class_label(&model),
         point_column: model.predict_model_class().point_column(),
         point_columns: None,
-        family: family_link_kind(&likelihood).to_string(),
         interval_method: Some(interval_method),
         covariance_source: None,
         point_covariance_source: None,
@@ -919,7 +915,6 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
         model_class,
         point_column,
         point_columns,
-        family,
         interval_method,
         covariance_source,
         point_covariance_source,
@@ -931,7 +926,6 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     if let Some(point_columns) = point_columns {
         out.set_item("point_columns", point_columns)?;
     }
-    out.set_item("family", family)?;
     for (key, value) in [
         ("interval_method", interval_method),
         ("covariance_source", covariance_source),

@@ -107,16 +107,12 @@ against the known-scale law. `reference_residual_df` and
 estimated-scale score tests in `summary()` use the same signed form.
 
 The raw statistic is then Bartlett-corrected, `W* = W / c`, with the exact
-Lawley factor `c`. The headline value is `p_value_corrected`.
+Lawley factor `c` at the fitted smoothing parameters. `p_value_conditional` is
+the tail of `W*` at those parameters. The headline value `p_value_corrected`
+also accounts for their having been chosen from the same data.
 `correction_provenance` says which factor was used:
 
-- `"lawley_lr_estimated_lambda"`: the factor includes the sampling variation
-  of the estimated smoothing parameters, so the p-value accounts for `λ̂`
-  having been chosen from the same data. `p_value_conditional` is the tail at
-  fixed `λ`, before that adjustment, and `rho_variation_shift` is the part of
-  the factor due to it.
-- `"lawley_lr_fixed_lambda"`: the fixed-`λ` factor alone, used when the
-  estimated-`λ` terms are unavailable.
+- `"lawley_lr_fixed_lambda"`: the Lawley factor.
 - `"none"`: the family has no closed-form cumulants or the null refit did not
   converge, so the uncorrected reference stands.
 

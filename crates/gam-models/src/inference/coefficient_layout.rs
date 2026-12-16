@@ -12,7 +12,7 @@ use super::saved_summary::{
 };
 use crate::survival::predict::saved_fit_result;
 use gam_data::DataSchema;
-use gam_solve::estimate::UnifiedFitResult;
+use gam_solve::estimate::{FittedBlock, UnifiedFitResult};
 use gam_terms::smooth::{
     SmoothBasisSpec, TermCollectionLayout, TermCollectionSpec, frozen_term_collection_layout,
 };
@@ -58,7 +58,7 @@ pub fn coefficient_layout(model: &FittedModel) -> Result<CoefficientLayout, Stri
 /// A name for each coefficient of `fit`, the fit of `model`: `Intercept`, `x` for a linear term,
 /// `g[a]` for the level `a` of a group, `s(x)[0]` for a smooth, after `slope.` or `marginal.` in a
 /// model with two formulas. A coefficient that no formula owns has the name of its part of the
-/// model, as in `time[0]`.
+/// model, as in `time[0]`, or `time2[0]` when it is the second of its kind (competing risks).
 pub fn coefficient_names(model: &FittedModel, fit: &UnifiedFitResult) -> Vec<String> {
     layout_in_fit(model, fit)
         .map(|layout| layout.names)
@@ -73,15 +73,30 @@ fn numbered(name: &str, count: usize) -> Vec<String> {
 }
 
 fn block_names(fit: &UnifiedFitResult) -> Vec<String> {
-    let mut names: Vec<String> = fit
-        .blocks
-        .iter()
-        .flat_map(|block| numbered(block.role.name(), block.beta.len()))
-        .collect();
+    let mut names = Vec::new();
+    for (index, block) in fit.blocks.iter().enumerate() {
+        let same = |blocks: &[FittedBlock]| {
+            blocks.iter().filter(|other| other.role == block.role).count()
+        };
+        let role = block.role.name();
+        names.extend(match same(&fit.blocks) {
+            1 => numbered(role, block.beta.len()),
+            _ => numbered(&format!("{role}{}", same(&fit.blocks[..=index])), block.beta.len()),
+        });
+    }
     if names.len() != fit.beta.len() {
         names = numbered("coefficient", fit.beta.len());
     }
     names
+}
+
+/// [`coefficient_names`] for the columns of `count` posterior draws of `model`.
+pub fn draw_names(model: &FittedModel, count: usize) -> Result<Vec<String>, String> {
+    let names = coefficient_names(model, saved_fit_result(model)?);
+    if names.len() != count {
+        return Err(format!("the draws have {count} coefficients and the fit has {}", names.len()));
+    }
+    Ok(names)
 }
 
 fn layout_in_fit(model: &FittedModel, fit: &UnifiedFitResult) -> Result<CoefficientLayout, String> {
