@@ -195,37 +195,12 @@ impl Default for ConstantCurvatureBasisSpec {
     }
 }
 
-/// Validate that every row of `points` is finite and inside the
-/// κ-stereographic chart: `1 + κ‖x‖² > 0`, the open ball `‖x‖ < 1/√(−κ)` for
-/// κ < 0 and vacuous for κ ≥ 0.
-///
-/// **The vacuity on the κ ≥ 0 branch is not a gap, and this doc used to read as
-/// if it were** (gam#2687 quoted the old wording — *"automatic for κ ≥ 0"* — as
-/// evidence that the code did not implement its own comment). The two branches
-/// have different constraints, of different ARITY, enforced at different sites:
-///
-/// * **κ < 0 — a PER-POINT gauge, enforced here.** `λ(p) = 1 + κ‖p‖²` is the
-///   conformal factor's denominator; it vanishes when `p` reaches the Poincaré
-///   ball's boundary. One point is enough to violate it, so a per-row scan is
-///   the right check and this function is where it belongs. It runs on data
-///   **and** centers, because both are points the kernel evaluates.
-/// * **κ > 0 — a PER-PAIR fold, enforced by the κ box.** `λ` really cannot
-///   vanish for κ ≥ 0, but the quantity that does is
-///   `D = 1 + 2κ⟨x,c⟩ + κ²‖x‖²‖c‖²`, the Möbius denominator of
-///   `w = (−x) ⊕_κ c`, which is `(1 − κ‖x‖‖c‖)²` for an anti-aligned pair and
-///   vanishes at the antipodal fold `κ = 1/(‖x‖‖c‖)`. No per-point predicate can
-///   see it — it is a property of a PAIR — so the retreat is taken upstream, by
-///   [`constant_curvature_kappa_bounds`](crate::smooth::constant_curvature_kappa_bounds),
-///   which caps `|κ|` at `F/R²` over `R = max‖p‖` on `data ∪ centers` (gam#2716:
-///   over `data` alone, a user-provided center past `2·max‖x‖` put the box past
-///   the fold and made it doubly covered).
-///
-/// So there is exactly one wall per branch and each is checked against its own
-/// geometry; neither is the other mirrored. Gated by
-/// `spherical_branch_folds_at_kappa_r2_one_so_the_kappa_window_is_symmetric_2687`
-/// (gam-geometry) and by `crate::smooth::constant_curvature_kappa_box_tests`,
-/// which drives both endpoints of the shipped box through this function and
-/// through the shipped `distance`.
+/// Check that every row of `points` is finite and inside the κ-stereographic chart, where
+/// `1 + κ‖x‖² > 0`: the open ball `‖x‖ < 1/√(−κ)` for κ < 0, and everywhere for κ ≥ 0. What can
+/// go wrong for κ > 0 concerns two points, which are antipodal at `κ‖x‖‖c‖ = 1`; the distance
+/// refuses such a pair, and
+/// [`constant_curvature_kappa_bounds`](crate::smooth::constant_curvature_kappa_bounds) keeps the
+/// search away from it.
 pub(crate) fn validate_chart_points(
     points: ArrayView2<'_, f64>,
     kappa: f64,
@@ -832,111 +807,42 @@ pub fn build_constant_curvature_basis(
     })
 }
 
-/// Select constant-curvature centers.
-///
-/// Upper bound on `max‖c‖²`, the largest squared chart radius among the centers
-/// `select_constant_curvature_centers` will return for `strategy` on `data` —
-/// computed WITHOUT materializing them.
-///
-/// Every κ bound is denominated in a chart radius, and the set that radius must
-/// be taken over is the one the kernel EVALUATES: `K_κ` calls
-/// `ConstantCurvature::distance(x, c)` for each (data row, center) pair and
-/// `validate_chart_points` checks data **and** centers. Taking the radius over
-/// `data` alone is only correct while every center is inside the data hull
-/// (gam#2716). Two strategies break that:
-///
-/// * [`CenterStrategy::UserProvided`] — left verbatim by
-///   `select_constant_curvature_centers`, so a center may sit at any radius.
-/// * [`CenterStrategy::UniformGrid`] — the Cartesian product of per-axis
-///   linspaces over the data's *bounding box*, so a corner center sits at the
-///   bounding box corner, radius up to `√d·max‖x‖`, outside the hull for `d ≥ 2`.
-///
-/// Every other strategy assigns either a data row verbatim (equal-mass leaves,
-/// farthest point) or a convex combination of data rows (k-means centroids), so
-/// `max‖c‖ ≤ max‖x‖` and this returns exactly the data radius — which is what
-/// makes the κ box bit-identical to its pre-#2716 value on every data-driven
-/// strategy. The origin-snap in `select_constant_curvature_centers` only ever
-/// moves a center toward the origin, so it cannot invalidate an upper bound.
-///
-/// The match is exhaustive rather than wildcarded: a new strategy has to state
-/// its own radius law instead of silently inheriting a wrong one.
-pub(crate) fn constant_curvature_center_chart_radius2(
+/// The largest squared distance from the origin among the points a constant-curvature kernel
+/// evaluates: the rows, and the centers that `strategy` places on them. Centers are rows or means
+/// of rows, except given ones, which may be anywhere (gam#2716), and those of a grid over the
+/// rows' bounding box, which has a corner up to `√d` times as far out as any row. A value that is
+/// not finite is left out here; the basis refuses it by name.
+pub(crate) fn constant_curvature_chart_radius2(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
     strategy: &CenterStrategy,
 ) -> f64 {
-    match strategy {
-        CenterStrategy::Auto(inner) => {
-            constant_curvature_center_chart_radius2(data, feature_cols, inner)
-        }
-        CenterStrategy::DuchonSpectral { knots, .. } => {
-            constant_curvature_center_chart_radius2(data, feature_cols, knots)
-        }
-        CenterStrategy::UserProvided(centers) => {
-            let mut max_r2 = 0.0_f64;
-            for row in centers.outer_iter() {
-                let mut r2 = 0.0_f64;
-                for &v in row.iter() {
-                    if v.is_finite() {
-                        r2 += v * v;
-                    }
-                }
-                max_r2 = max_r2.max(r2);
-            }
-            max_r2
-        }
-        CenterStrategy::UniformGrid { .. } => {
-            // The grid spans `[min_c, max_c]` per axis, so the extreme center
-            // radius is realized at the bounding-box corner whose coordinate is
-            // `max(|min_c|, |max_c|)` on every axis simultaneously.
-            let mut corner_r2 = 0.0_f64;
-            for &c in feature_cols.iter() {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for row in data.outer_iter() {
-                    if let Some(&v) = row.get(c)
-                        && v.is_finite()
-                    {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
-                }
-                if lo.is_finite() && hi.is_finite() {
-                    let extreme = lo.abs().max(hi.abs());
-                    corner_r2 += extreme * extreme;
-                }
-            }
-            corner_r2
-        }
-        CenterStrategy::EqualMass { .. }
+    let squared = |value: Option<&f64>| {
+        value.filter(|value| value.is_finite()).map_or(0.0, |value| value * value)
+    };
+    let farthest_row = data
+        .outer_iter()
+        .map(|row| feature_cols.iter().map(|&column| squared(row.get(column))).sum::<f64>())
+        .fold(0.0, f64::max);
+    let farthest_center = match realized_center_strategy(strategy) {
+        CenterStrategy::UserProvided(centers) => centers
+            .outer_iter()
+            .map(|center| center.iter().map(|value| squared(Some(value))).sum::<f64>())
+            .fold(0.0, f64::max),
+        CenterStrategy::UniformGrid { .. } => feature_cols
+            .iter()
+            .map(|&column| {
+                data.outer_iter().map(|row| squared(row.get(column))).fold(0.0, f64::max)
+            })
+            .sum(),
+        CenterStrategy::Auto(_)
+        | CenterStrategy::DuchonSpectral { .. }
+        | CenterStrategy::EqualMass { .. }
         | CenterStrategy::EqualMassCovarRepresentative { .. }
         | CenterStrategy::FarthestPoint { .. }
-        | CenterStrategy::KMeans { .. } => {
-            constant_curvature_data_chart_radius2(data, feature_cols)
-        }
-    }
-}
-
-/// `max‖x‖²` over the term's feature columns of `data`, the other half of the
-/// evaluated pair set. Non-finite coordinates are skipped rather than poisoning
-/// the maximum (the basis build refuses them separately, by row and name).
-pub(crate) fn constant_curvature_data_chart_radius2(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-) -> f64 {
-    let mut max_r2 = 0.0_f64;
-    for row in data.outer_iter() {
-        let mut r2 = 0.0_f64;
-        for &c in feature_cols.iter() {
-            if let Some(&v) = row.get(c)
-                && v.is_finite()
-            {
-                r2 += v * v;
-            }
-        }
-        max_r2 = max_r2.max(r2);
-    }
-    max_r2
+        | CenterStrategy::KMeans { .. } => 0.0,
+    };
+    f64::max(farthest_row, farthest_center)
 }
 
 /// The stereographic constant-curvature chart has a distinguished pole: the

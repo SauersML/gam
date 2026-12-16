@@ -82,9 +82,7 @@ pub use constant_curvature_smooth::{
     realized_constant_curvature_length_scale,
 };
 
-pub(crate) use constant_curvature_smooth::{
-    constant_curvature_center_chart_radius2, constant_curvature_data_chart_radius2,
-};
+pub(crate) use constant_curvature_smooth::constant_curvature_chart_radius2;
 
 pub use measure_jet_predict::{
     MeasureJetExtrapolationSpectrum, measure_jet_ambient_gradient,

@@ -2735,124 +2735,33 @@ pub fn constant_curvature_term_spec(
         })
 }
 
-/// The fraction of the way from κ = 0 to the nearest singular κ that the outer
-/// search is allowed to consume. Each branch has its own singularity and its own
-/// gauge, and this one fraction is the retreat applied to both (#2687):
+/// The part `F` of the way from κ = 0 to the nearest singular κ that the search may go. There is
+/// a singular κ on both sides, at `|κ| = 1/R²` for points at distance `R` from the origin (#2687):
 ///
-/// * **κ < 0 — the chart edge, a PER-POINT gauge.** `λ(p) = 1 + κ‖p‖²` is the
-///   conformal factor's denominator and vanishes at `κ = −1/‖p‖²`: the point
-///   reaches the boundary of the Poincaré ball. The retreat is `λ ≥ 1 − F`, so
-///   the gauge may lose at most this fraction of its flat (κ = 0) value of 1.
-/// * **κ > 0 — the antipodal fold, a PER-PAIR gauge.** The per-point gauge is
-///   vacuous there (`‖p‖² ≥ 0`), and it is not what the kernel evaluates anyway.
-///   Every distance goes through `w = (−x) ⊕_κ c`, whose Möbius denominator
-///   `D = 1 + 2κ⟨x,c⟩ + κ²‖x‖²‖c‖²` is `(1 − κ‖x‖‖c‖)²` for an anti-aligned pair
-///   and **vanishes at `κ = +1/(‖x‖‖c‖)`** — the two points are exactly
-///   antipodal and `w` passes through infinity. Past the fold the chart is not
-///   merely inaccurate but folded: the pair's scale-free geodesic separation is
-///   exactly invariant under `κ ↦ 1/(κ‖x‖²‖c‖²)`, so every κ beyond it
-///   duplicates one before it. `√D` is the pair's gauge — literally
-///   `|1 ∓ κ‖x‖‖c‖|`, the same shape as `λ` — and the retreat is the same
-///   `√D ≥ 1 − F`, i.e. `κ‖x‖‖c‖ ≤ F`.
+/// * κ < 0: a point reaches the edge of the Poincaré ball, where `1 + κ‖p‖²` is 0.
+/// * κ > 0: two points are antipodal. The distance divides by
+///   `D = 1 + 2κ⟨x,c⟩ + κ²‖x‖²‖c‖²`, which is `(1 − κ‖x‖‖c‖)²` for points on opposite sides. A κ
+///   beyond this one repeats the geometry of `1/(κ‖x‖²‖c‖²)`, which is before it.
 ///
-/// Both gauges hit their wall at `|κ| = 1/R²` when `‖x‖ = ‖c‖ = R`, which is why
-/// the window is symmetric on a cloud whose centers reach the data radius; it is
-/// not one branch's constraint mirrored onto the other. Gated by
-/// `spherical_branch_folds_at_kappa_r2_one_so_the_kappa_window_is_symmetric_2687`
-/// in `gam-geometry`, which pins the fold, the refusal, and the involution.
-///
-/// ## Where the retreat is derived (#2687, #2902)
-///
-/// The measurement is in
-/// `gam_geometry::manifolds::constant_curvature_antipodal_resolution_tests`.
-/// Differencing the shipped Möbius route against the cancellation-free closed
-/// form `d = (4/√κ)·arctan(√κ R)` gives
-///
-/// ```text
-///   rel_err(∂d/∂κ)   ≈ ε / D
-///   rel_err(∂²d/∂κ²) ≈ ε / D^{3/2}
-/// ```
-///
-/// The outer route consumes the exact κ-Hessian (`Derivative::Analytic`,
-/// `d²V/dκ²`), and a Newton step needs half its mantissa: `ε/D^{3/2} ≤ √ε`,
-/// i.e. `D ≥ ε^{1/3}`. The worst evaluated pair has `D = (1 − F)²`, so the
-/// retreat that keeps every evaluated pair's Hessian at half the mantissa is
-/// `F = 1 − ε^{1/6}`, i.e. `κR² ≈ 0.99754`. Nothing about the window is left to
-/// choose.
-///
-/// It used to be `F = 0.5`, a hand-supplied retreat (SPEC rule 20) argued from
-/// one #2687 fixture whose profiled criterion is monotone, where a wider box
-/// moves the rail. A rail at the model's own wall is an honest outcome, not a
-/// reason to cage the estimator. The price of the old fraction was measured on
-/// the #1464 mirror datasets: disk radius 0.68 and planted κ = ±2, so
-/// `κR² = 0.925` sits inside the chart. The `0.5` window was ±1.081 and could not
-/// represent the truth, so both fits railed at +1.081. The derived window is
-/// ±2.157.
-///
-/// κ = 0 (flat) is the centre of the window, an interior point of the
-/// `S^d ← ℝ^d → H^d` family — exactly the reachability the raw-κ (not log-κ)
-/// coordinate exists to preserve.
+/// `F` follows from what the search needs (#2902). Against the closed form
+/// `d = (4/√κ)·arctan(√κ R)`, the relative error of `∂d/∂κ` is about `ε/D` and that of
+/// `∂²d/∂κ²` about `ε/D^{3/2}`, as `constant_curvature_antipodal_resolution_tests` in
+/// `gam-geometry` measures. A Newton step on the exact Hessian needs half the digits,
+/// `ε/D^{3/2} ≤ √ε`, and the worst pair has `D = (1 − F)²`, so `F = 1 − ε^{1/6} ≈ 0.99754`.
+/// With `F = 0.5` two fits to data of curvature ±2 (#1464) both ended at the bound 1.08.
 pub fn constant_curvature_kappa_chart_fraction() -> f64 {
     1.0 - f64::EPSILON.powf(1.0 / 6.0)
 }
 
-/// `(κ_min, κ_max)` outer-optimization window for a constant-curvature term,
-/// derived over the configuration the basis actually EVALUATES.
+/// The window `±F/R²` in which the curvature of a term is searched, with `F` from
+/// [`constant_curvature_kappa_chart_fraction`] and `R` the largest distance from the origin among
+/// the rows and the centers, since the kernel is evaluated between rows and centers and between
+/// centers (#2716).
 ///
-/// Let `R = max‖p‖` over every point the basis touches — the term's feature
-/// columns AND the centers. Then
-///
-/// ```text
-///   (κ_min, κ_max) = ( −F/R² , +F/R² )
-/// ```
-///
-/// which is the pre-#2716 formula with `R` taken over the right set. `R_c` comes
-/// from `constant_curvature_center_chart_radius2`,
-/// which bounds `max‖c‖²` per strategy WITHOUT materializing the centers.
-///
-/// ## Why `R` and not the two walls separately
-///
-/// The two walls really are different objects — the κ<0 wall is the per-POINT
-/// chart gauge `1 + κ‖p‖²`, the κ>0 wall is the per-PAIR antipodal fold at
-/// `κ‖p‖‖q‖ = 1` — and taking each over its own set would give
-/// `κ_max = F/(R_x·R_c)`, wider than `F/R²` whenever the centers sit inside the
-/// data hull. That is mathematically the tighter statement and it is the wrong
-/// bound to ship, for a reason that is not visible from the geometry:
-///
-/// **the box has to be freeze-invariant.** `freeze_term_collection_from_design`
-/// rewrites a fitted term's `CenterStrategy` as `UserProvided(realized centers)`,
-/// so the SAME configuration is described data-driven before the fit and
-/// user-provided after it. A `κ_max` that reads the realized center radius moves
-/// between those two descriptions — measured: on the #944 coverage fixture the
-/// fit railed at `1.412031543260163` (its data-driven `F/R_x²`) and inference
-/// then computed `1.4127975943783915` from the frozen centers, so κ̂ was no
-/// longer at its own bound, was classified interior, and the whole fit was
-/// refused as a non-stationary point estimate. A bound that changes when the
-/// same geometry is re-described is not a bound on the geometry.
-///
-/// `max(R_x, R_c)` is the smallest radius that survives the re-description, and
-/// it is conservative against the true evaluated-pair maximum: the RKHS penalty
-/// Gram evaluates `K_κ(centers, centers)` as well as `K_κ(data, centers)`, so the
-/// evaluated products run up to `R_c·max(R_x, R_c) ≤ R²`.
-///
-/// ## What moves, and what does not
-///
-/// Every data-driven strategy selects data rows verbatim or convex combinations
-/// of them, so `R_c ≤ R_x`, `R = R_x`, and the box is **bit-identical** to its
-/// pre-#2716 value. Two strategies move, both in the direction that was wrong:
-///
-/// * `UserProvided` — verbatim, any radius. The old upper end passed the fold
-///   once `R_c ≥ 2·R_x`, admitting two κ that produce an identical scale-free
-///   geometry for the extreme pair (the doubly-covered box #2716 measured), and
-///   the old lower end let the search reach a κ at which a center is outside the
-///   chart, where `validate_chart_points` refuses — turning a box excursion into
-///   a hard basis-build error mid-optimization rather than a rail.
-/// * `UniformGrid` — the Cartesian product of per-axis linspaces over the data's
-///   BOUNDING BOX, so a corner center sits at up to `√d·R_x`, crossing the same
-///   threshold at `d ≥ 4` with no user input at all.
-///
-/// See [`constant_curvature_kappa_chart_fraction`] for the two gauges and for
-/// where the retreat from them is derived.
+/// Pairs of a row and a center alone would allow `F/(R_x R_c)`, which is more when the centers
+/// are further in. But a saved smooth lists its centers where the fitted one had a rule to place
+/// them, so that window would change on saving; a fit at its bound was then taken for one inside
+/// it and refused (#944).
 pub fn constant_curvature_kappa_bounds(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
@@ -2864,18 +2773,14 @@ pub fn constant_curvature_kappa_bounds(
         }) => (feature_cols, spec),
         _ => return (-1.0, 1.0),
     };
-    let data_r2 = crate::basis::constant_curvature_data_chart_radius2(data, feature_cols);
-    let center_r2 = crate::basis::constant_curvature_center_chart_radius2(
+    let radius2 = crate::basis::constant_curvature_chart_radius2(
         data,
         feature_cols,
         &cc.center_strategy,
     );
-    let max_r2 = data_r2.max(center_r2);
-    // No floor on `R²`: κ has units of 1/length², so the window is `±F/R²` at
-    // every radius. In an all-origin configuration (`R = 0`) every κ gives the
-    // same design, so κ is not identified and the window is unbounded; the κ
-    // profile refuses non-finite bounds instead of searching a flat criterion.
-    let half = constant_curvature_kappa_chart_fraction() / max_r2;
+    // With every point at the origin all κ give the same design. The window is then unbounded,
+    // which the search refuses.
+    let half = constant_curvature_kappa_chart_fraction() / radius2;
     (-half, half)
 }
 
