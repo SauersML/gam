@@ -3,7 +3,7 @@
 strings (``"0"``, ``"1"``, ``"2"``, …), so the level ``"0"`` is annihilated and
 the others are forced to be proportional to their integer label.
 
-``docs/difference-smooths.md`` is explicit about the intended semantics:
+The intended semantics:
 
     Unordered by-factor smooths: ``y ~ s(x, by=group)`` expands to one centred
     smooth per categorical level. The implementation also adds an unpenalized

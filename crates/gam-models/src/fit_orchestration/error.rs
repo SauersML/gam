@@ -114,7 +114,6 @@ pub enum WorkflowError {
     /// Formula parsing / term-resolution failed before materialization; the
     /// source retains the parser-layer category and argument context.
     FormulaDsl {
-        context: &'static str,
         source: gam_terms::inference::formula_dsl::FormulaDslError,
     },
     /// A formula referenced a column that does not exist in the input data.
@@ -174,10 +173,10 @@ impl std::fmt::Display for WorkflowError {
                 ..
             } => write!(
                 f,
-                "smooth term '{term}' remains under-resolved at {current_resolution}; its \
-                 refinement to {attempted_resolution} was not certified ({reason})"
+                "smooth term '{term}' needs a larger basis than {current_resolution}, and the fit with \
+                 {attempted_resolution} was not accepted: {reason}"
             ),
-            WorkflowError::FormulaDsl { context, source } => write!(f, "{context}: {source}"),
+            WorkflowError::FormulaDsl { source } => write!(f, "{source}"),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
             // Reconstruct the display text from the structured payload so
             // CLI / `to_string()` consumers see the same prose the legacy
@@ -189,32 +188,13 @@ impl std::fmt::Display for WorkflowError {
                 available,
                 similar,
                 tsv_hint,
-            } => {
-                let label = match role {
-                    Some(r) => format!("{r} column '{name}'"),
-                    None => format!("column '{name}'"),
-                };
-                let tsv_suffix = if *tsv_hint {
-                    " — your file appears to be tab-separated; gam expects comma-separated CSV. \
-         Replace tabs with commas, or pre-convert with `tr '\\t' ',' < file.tsv > file.csv`."
-                } else {
-                    ""
-                };
-                if similar.is_empty() {
-                    write!(
-                        f,
-                        "{label} not found in data. Available columns: [{}]{tsv_suffix}",
-                        available.join(", ")
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{label} not found in data. Did you mean one of [{}]? Full list: [{}]{tsv_suffix}",
-                        similar.join(", "),
-                        available.join(", ")
-                    )
-                }
-            }
+            } => f.write_str(&gam_data::column_not_found_message(
+                name,
+                role.as_deref(),
+                available,
+                similar,
+                *tsv_hint,
+            )),
             WorkflowError::MarginalSlopeLink { context, refusal } => match refusal {
                 MarginalSlopeLinkRefusal::NonProbit => write!(
                     f,
@@ -1107,8 +1087,8 @@ mod fit_failure_tests {
             refit_failure: Some(Box::new(boundary)),
         };
         assert_eq!(refused.advice().as_deref(), Some(expected.as_str()));
-        // A failure whose estimation error has no remediation stays silent.
-        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_none());
+        // A fit that found no optimum says what to try.
+        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_some());
     }
 
     #[test]
@@ -1308,7 +1288,6 @@ impl From<crate::survival::lognormal_kernel::LognormalKernelError> for WorkflowE
 impl From<gam_terms::inference::formula_dsl::FormulaDslError> for WorkflowError {
     fn from(err: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
         Self::FormulaDsl {
-            context: "workflow formula materialization",
             source: err,
         }
     }
