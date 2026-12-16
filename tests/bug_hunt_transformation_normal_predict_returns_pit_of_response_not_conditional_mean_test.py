@@ -122,7 +122,7 @@ def test_transformation_normal_predict_returns_conditional_mean_not_pit() -> Non
         _write_csv(train_csv, ["x", "y"], [[xs[i], ys[i]] for i in range(n)])
 
         model = os.path.join(tmp, "ctm.gam")
-        fit = _run(["fit", train_csv, "y ~ s(x, k=6)", "--transformation-normal",
+        fit = _run(["fit", train_csv, "y ~ s(x, k=6)", "--family", "transformation-normal",
                     "--out", model])
         assert fit.returncode == 0, (
             f"transformation-normal fit failed:\n{fit.stdout}\n{fit.stderr}"

@@ -65,7 +65,6 @@ fn fit_request_document_from_fit_args(
         survival_likelihood: args.survival_likelihood.clone(),
         threshold_time_k: args.threshold_time_k,
         time_basis: Some(args.time_basis.clone()),
-        transformation_normal: args.transformation_normal.then_some(true),
         weights: args.weights_column.clone(),
         z_column: args.z_column.clone(),
         residual_columns: (!args.residual_columns.is_empty())
@@ -116,8 +115,23 @@ fn expand_cli_automatic_formula(
     Ok(automatic.formula)
 }
 
+/// Mistakes that would otherwise show as a syntax error, or only after the fit.
+fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) -> Result<(), String> {
+    if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
+        return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
+    }
+    match args.out.as_deref().and_then(Path::parent) {
+        Some(folder) if !folder.as_os_str().is_empty() && !folder.is_dir() => Err(format!(
+            "the folder '{}' given in --out does not exist",
+            folder.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
     let resolved_invocation = resolve_fit_invocation(&args)?;
+    refuse_swapped_arguments_and_missing_folder(&args, &resolved_invocation.formula)?;
     let fit_config = resolved_invocation.fit_config;
     let formula_text =
         expand_cli_automatic_formula(&args, resolved_invocation.formula, &fit_config)?;
@@ -154,21 +168,11 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         return Ok(run_fit_multinomial(&args, &parsed, &formula_text, &fit_config)?);
     }
     // Transformation-normal fits go through the library materializer, which refuses
-    // link(...), linkwiggle(...), frailty, a noise formula and marginal-slope
-    // settings. It reads neither Firth nor another family, so those are refused here.
-    let family_names_transformation_normal = fit_config
-        .family
-        .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("transformation-normal"));
-    if fit_config.transformation_normal || family_names_transformation_normal {
-        if fit_config.firth {
-            return Err("--firth is not supported for the transformation-normal family".into());
-        }
-        if !family_names_transformation_normal {
-            if let Some(family) = fit_config.family.as_deref() {
-                return Err(format!("--transformation-normal conflicts with --family {family}").into());
-            }
-        }
+    // link(...), linkwiggle(...), frailty, Firth, a noise formula and marginal-slope
+    // settings.
+    if gam::families::fit_orchestration::family_requests_transformation_normal(
+        fit_config.family.as_deref(),
+    ) {
         return run_library_formula_fit(&args, &parsed, formula_text, &fit_config);
     }
     // Bernoulli marginal-slope fits go through the library materializer, which
@@ -346,36 +350,6 @@ fn run_canonical_standard_fit(
             }
             Ok(())
         }
-        FitResult::SplineScan(scan) => {
-            let feature_column = standard_fast_path_feature_columns(parsed)
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    "canonical spline-scan result has no smooth feature in its formula".to_string()
-                })?;
-            cli_out!(
-                "spline-scan fit | knots={} | edf={:.3} | sigma2={:.6e} | log_lambda={:.4} | reml={:.6e}",
-                scan.knots.len(),
-                scan.edf(),
-                scan.sigma2,
-                scan.log_lambda(),
-                scan.restricted_loglik,
-            );
-            if let Some(out) = args.out.as_ref() {
-                let mut payload = assemble_spline_scan_payload(
-                    formula.to_string(),
-                    feature_column,
-                    &scan,
-                    dataset.schema.clone(),
-                    dataset.headers.clone(),
-                    dataset.feature_ranges(),
-                );
-                payload.weight_column = fit_config.weight_column.clone();
-                apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
-                write_payload_json(out, payload)?;
-            }
-            Ok(())
-        }
         FitResult::ResidualCascade(cascade) => {
             let feature_columns = standard_fast_path_feature_columns(parsed);
             if feature_columns.is_empty() {
@@ -386,13 +360,12 @@ fn run_canonical_standard_fit(
             }
             cli_out!(
                 "residual-cascade fit | levels={} | centers={} | sigma2={:.6e} | \
-                 log_lambda={:.4} | reml={:.6e} | rel_resid={:.2e}",
+                 log_lambda={:.4} | reml={:.6e}",
                 cascade.num_levels(),
                 cascade.num_centers(),
                 cascade.sigma2,
                 cascade.log_lambda(),
                 cascade.restricted_loglik,
-                cascade.certificate.solve_rel_residual,
             );
             if let Some(out) = args.out.as_ref() {
                 let mut payload = assemble_residual_cascade_payload(
@@ -402,7 +375,7 @@ fn run_canonical_standard_fit(
                     dataset.schema.clone(),
                     dataset.headers.clone(),
                     dataset.feature_ranges(),
-                )?;
+                );
                 apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
                 write_payload_json(out, payload)?;
             }
@@ -478,7 +451,6 @@ fn refuse_survival_only_settings_without_surv(fit_config: &FitConfig) -> Result<
         || fit_config.threshold_time_k.is_some()
         || fit_config.sigma_time_k.is_some()
         || fit_config.slope_time_k.is_some()
-        || fit_config.survival_time_anchor.is_some()
         || !fit_config
             .resolved_survival_likelihood()
             .eq_ignore_ascii_case("transformation")

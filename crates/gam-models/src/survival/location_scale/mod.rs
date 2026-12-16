@@ -4,7 +4,7 @@
 //!
 //! - `constants`        — module-level numeric tuning constants and guard policy.
 //! - `error`            — the [`SurvivalLocationScaleError`] type and conversions.
-//! - `residual_dist`    — residual distribution, its derivative ops, link mapping,
+//! - `residual_dist`    — residual distribution, link mapping,
 //!                          and the probit / q0 scalar numeric primitives.
 //! - `spec`             — public input / spec / result / predict-IO types, the
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
@@ -44,9 +44,7 @@ use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 
 use crate::parameter_block::ParameterBlockInput;
 
-use crate::scale_design::{
-    ScaleDeviationTransform, build_scale_deviation_operator, infer_non_intercept_start_design,
-};
+use crate::scale_design::infer_non_intercept_start_design;
 
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
 
@@ -65,13 +63,12 @@ use crate::wiggle::{
 };
 
 use gam_linalg::matrix::{
-    BlockDesignOperator, DenseDesignMatrix, DesignBlock, DesignMatrix, MultiChannelOperator,
-    RowwiseKroneckerOperator, SymmetricMatrix,
+    DenseDesignMatrix, DesignMatrix, MultiChannelOperator, RowwiseKroneckerOperator,
+    SymmetricMatrix,
 };
 
 use gam_solve::mixture_link::{
-    component_inverse_link_jet, inverse_link_jet_for_inverse_link,
-    inverse_link_pdffourth_derivative_for_inverse_link,
+    inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
     inverse_link_pdfthird_derivative_for_inverse_link,
 };
 

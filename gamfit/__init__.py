@@ -3,7 +3,7 @@
 Fit Gaussian, binomial, Poisson, and Gamma GLMs with smooth terms, random
 effects, location-scale extensions, survival likelihoods, and learnable
 links. Smoothing parameters are selected by REML or LAML; posterior
-sampling uses NUTS. Geometric / manifold smooths (cyclic 1-D, cylinder
+sampling uses HMC. Geometric / manifold smooths (cyclic 1-D, cylinder
 / torus tensor, intrinsic sphere, boundary-conditioned B-splines) make
 predictor spaces that wrap or close first-class.
 
@@ -13,10 +13,9 @@ attribute access:
 
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
-- ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
-  analytic penalties
+- ``gamfit.smooth`` -- smooth terms and their bases
 - ``gamfit.reml`` -- array-level REML / ridge primitives
-- ``gamfit.topology`` -- topology selection and stacking
+- ``gamfit.topology`` -- choice between topologies
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
 - ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
   ``gamfit.sklearn``
@@ -27,7 +26,7 @@ Quick start::
 
     model = gamfit.fit(train, "y ~ s(x)")
     pred = model.predict(test, interval=0.95)
-    posterior = model.sample(train)          # NUTS draws over coefficients
+    posterior = model.sample(train)          # posterior draws of the coefficients
     print(model.summary())
     print(posterior)                         # one-line convergence summary
     model.save("model.gam")
@@ -86,7 +85,6 @@ _SUBMODULES = frozenset(
         "errors",
         "inference",
         "manifolds",
-        "penalties",
         "reml",
         "response_geometry",
         "results",
@@ -104,7 +102,6 @@ if _TYPE_CHECKING:
         errors,
         inference,
         manifolds,
-        penalties,
         reml,
         response_geometry,
         results,
@@ -126,7 +123,7 @@ def __getattr__(name: str) -> _ModuleType | str:
         # ``importlib.metadata`` is the largest single cost of ``import gamfit``
         # after numpy, and a fit never needs it.
         # A gamfit that is not an installed distribution has no version to
-        # report, so the lookup raises instead of inventing one (gam#3157).
+        # report, so the lookup raises instead of inventing one.
         from importlib import metadata
 
         version = metadata.version("gamfit")

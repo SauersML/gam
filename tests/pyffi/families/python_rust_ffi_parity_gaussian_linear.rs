@@ -3,7 +3,7 @@
 //! Both halves must call the SAME public entry point. `gamfit.fit` reaches the
 //! estimator through `fit_materialized_standard_with_notes`, whose in-process
 //! twin is `fit_from_formula` — not `fit_model`, which is the estimator switch
-//! one level BELOW the dispatch that owns the exact-fit / spline-scan /
+//! one level BELOW the dispatch that owns the exact-fit and
 //! residual-cascade fast paths. Comparing `fit_model` against `gamfit` compares
 //! two different routes and blames the difference on the FFI: that is exactly
 //! what #2595 was, and the noiseless fixture below is the case that separates
@@ -145,14 +145,13 @@ fn python_rust_ffi_parity_gaussian_linear_case() {
     let null_dim = value["null_dim"]
         .as_f64()
         .expect("a standard formula fit publishes its penalty null-space dimension");
-    let expected_headline = gam::solver::topology_selector::tk_normalized_score(
+    let expected_headline = gam::solver::estimate::comparable_reml_score(
         raw_reml_py,
-        null_dim,
+        Some(null_dim as usize),
         value["null_space_logdet"].as_f64(),
-        1,
-        gam::solver::evidence::TopologyScoreScale::PerObservation,
     )
-    .expect("summary null-space metadata must admit the TK normalizer");
+    .expect("summary null-space metadata must admit the TK normalizer")
+    .expect("a fit with null-space metadata has a comparable criterion");
     assert!(
         (reml_py - expected_headline).abs() <= 1e-9,
         "comparable reml py={reml_py} expected={expected_headline} \

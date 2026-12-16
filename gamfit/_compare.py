@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._binding import rust_module
+from ._model import Model
 
 
 def compare_models(
@@ -17,8 +18,8 @@ def compare_models(
 ) -> dict[str, Any]:
     """Rank fitted models by their smoothing-corrected AIC.
 
-    ``fits`` are ``gamfit.Model`` objects (or their saved bytes) fitted to the
-    same data with the same response family. The criterion is
+    ``fits`` are ``gamfit.Model`` objects fitted to the same data with the same
+    response family. The criterion is
     ``aic_corrected = -2*loglik + 2*(edf_corrected + scale_dof)``, where
     ``edf_corrected`` adds the Wood-Pya-Saefken correction for having
     estimated the smoothing parameters to the conditional EDF. The plain
@@ -42,7 +43,10 @@ def compare_models(
       common parametric part); across different fixed effects the REML
       likelihoods are of different transformed data and are not comparable.
 
-    A fit with no corrected AIC (for example a spline-scan fit) is refused
+    A fit with no corrected AIC (for example a location-scale fit) is refused
     with the reason its summary records.
     """
-    return dict(rust_module().compare_models(fits, names))
+    for fit in fits:
+        if not isinstance(fit, Model):
+            raise TypeError(f"compare_models takes gamfit.Model objects; got {type(fit).__name__}")
+    return dict(rust_module().compare_models([fit._prediction_model for fit in fits], names))

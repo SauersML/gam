@@ -7,7 +7,7 @@ use gam_models::fit_orchestration::resolve_offset_column;
 use gam_models::inference::model::FittedModel;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
 use gam_problem::types::{InverseLink, ResponseFamily, StandardLink};
-use gam_solve::inference::riesz::{RieszInput, SmoothFunctional, debias_with_dense_hessian};
+use gam_solve::inference::riesz::{SmoothFunctional, debias_with_penalty};
 use gam_terms::smooth::{
     TermCollectionSpec, build_term_collection_derivative_design, build_term_collection_design,
     build_term_collection_prediction_design, smooth_term_feature_cols,
@@ -83,6 +83,7 @@ pub struct DebiasedFunctionalReport {
     pub target: &'static str,
     pub theta_plugin: f64,
     pub theta_debiased: f64,
+    /// The standard error of `theta_debiased`.
     pub se: f64,
     pub penalty_bias: f64,
     pub ci_lower: f64,
@@ -146,7 +147,7 @@ pub fn debiased_functional(
         Some(gram) => gram.into_owned(),
         None => by_row(request.weights.view()).t().dot(&*x),
     };
-    let penalty_beta = (&*hessian - &gram).dot(&beta);
+    let penalty = &*hessian - &gram;
     // The scores of `½ Σ w_i (y_i − η_i)²`, whose Hessian `XᵀWX` is, so with the prior weights
     // (#3542).
     let residual = x.dot(&beta) + &offset - &*request.y;
@@ -186,15 +187,13 @@ pub fn debiased_functional(
         }
     };
 
-    let report = debias_with_dense_hessian(
-        &RieszInput {
-            beta: beta.view(),
-            functional_gradient: gradient.view(),
-            row_scores: row_scores.view(),
-            penalty_beta: penalty_beta.view(),
-            leverage: None,
-        },
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        row_scores.view(),
+        None,
         hessian.view(),
+        penalty.view(),
     )
     .map_err(|error| format!("debiased_functional: {error}"))?;
     let theta_debiased = report.theta_onestep + constant;
@@ -263,22 +262,16 @@ fn mean(values: &Array1<f64>, weights: Option<ArrayView1<'_, f64>>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+    use gam_data::{ColumnKindTag, SchemaColumn};
     use ndarray::array;
 
     fn rows(count: usize) -> EncodedDataset {
-        EncodedDataset {
-            headers: vec!["x".to_string()],
-            values: Array2::zeros((count, 1)),
-            schema: DataSchema {
-                columns: vec![SchemaColumn {
-                    name: "x".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: Vec::new(),
-                }],
-            },
-            column_kinds: vec![ColumnKindTag::Continuous],
-        }
+        let column = SchemaColumn {
+            name: "x".to_string(),
+            kind: ColumnKindTag::Continuous,
+            levels: Vec::new(),
+        };
+        EncodedDataset::new(vec![column], Array2::zeros((count, 1)))
     }
 
     /// An input that a target leaves unread would answer another question than the caller asked.

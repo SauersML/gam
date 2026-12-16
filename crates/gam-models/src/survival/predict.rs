@@ -13,7 +13,7 @@ use ndarray::{Array1, Array2, ArrayView2, s};
 
 use crate::fit_orchestration::prepare_survival_time_stack;
 use crate::inference::model::{
-    FittedFamily, FittedModel as SavedModel, FittedModelPayload,
+    FittedModel as SavedModel, FittedModelPayload,
     SavedBaselineTimeWiggleRuntime, load_survival_time_basis_config_from_model,
     survival_baseline_config_from_model,
 };
@@ -523,22 +523,20 @@ pub fn predict_latent_window_survival(
         let q_exit = prepared.time_design_exit.dot(&time_block.beta) + &prepared.eta_offset_exit;
         let mut survival = Array1::<f64>::zeros(entry.len());
         for row in 0..entry.len() {
-            let latent_row = crate::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-                q_entry[row].exp(),
-                q_exit[row].exp(),
-                prepared.unloaded_mass_entry[row],
-                prepared.unloaded_mass_exit[row],
-            );
-            let jet = crate::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
+            let value = crate::survival::latent::latent_window_log_survival(
                 &quadrature,
-                &latent_row,
+                (q_entry[row], q_exit[row]),
+                (
+                    prepared.unloaded_mass_entry[row],
+                    prepared.unloaded_mass_exit[row],
+                ),
                 eta[row],
                 sigma,
             )
             .map_err(|error| SurvivalPredictError::NumericalFailure {
                 reason: format!("latent-window row {row} evaluation failed: {error}"),
-            })?;
-            let value = jet.log_lik.exp();
+            })?
+            .exp();
             if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
                 return Err(SurvivalPredictError::NumericalFailure {
                     reason: format!(
@@ -692,13 +690,7 @@ fn saved_model_with_survival_coefficients(
     coefficients: &Array1<f64>,
 ) -> Result<SavedModel, SurvivalPredictError> {
     let mut draw_model = model.clone();
-    let payload = match &mut draw_model {
-        SavedModel::Standard { payload }
-        | SavedModel::LocationScale { payload }
-        | SavedModel::MarginalSlope { payload }
-        | SavedModel::Survival { payload }
-        | SavedModel::TransformationNormal { payload } => payload,
-    };
+    let payload = &mut *draw_model;
 
     let beta_time = {
         let fit = payload.fit_result.as_mut().ok_or_else(|| {
@@ -3213,9 +3205,8 @@ fn predict_survival_surfaces(
     // `log Λ(t)` by the CONSTANT `X(anchor)ᵀγ`, which is why the defect is
     // invisible on ordinary right-censored data: the anchor there is the
     // earliest entry, i.e. the time origin, where `I_k(left) = 0` exactly and
-    // the shift is zero. It appears the moment the anchor moves — on any
-    // genuinely left-truncated dataset, which takes the robust interior anchor
-    // by rule (#751/#1790/#2631), and on any explicit `survival_time_anchor`.
+    // the shift is zero. It appears on any genuinely left-truncated dataset,
+    // which takes the robust interior anchor by rule (#751/#1790/#2631).
     //
     // Measured on a 1200-row `Surv(entry, exit, event) ~ s(x)` fit with hazard
     // `0.4·exp(0.9x)` (gam#2705): the same data fitted at anchor `1e-7` and at
@@ -4246,12 +4237,12 @@ fn build_marginal_slope_predict_context(
     derivative_offset_exit: &Array1<f64>,
     age_exit: &Array1<f64>,
 ) -> Result<MarginalSlopePredictContext, SurvivalPredictError> {
-    let z_name = model.z_column.as_deref()
+    let z_name = model.z_column()
         .ok_or_else(|| "saved marginal-slope model lacks score column".to_string())?;
     let z_raw = crate::inference::ctn::latent_scores(model, data, col_map)?;
 
     let slopespec = resolve_termspec_for_prediction(
-        &model.resolved_slopespec.as_ref().cloned(),
+        &model.resolved_slopespec().cloned(),
         training_headers,
         col_map,
         "resolved_slopespec",
@@ -4400,14 +4391,11 @@ fn build_joint_marginal_slope_predict_context(
                 .to_string(),
         });
     }
-    if model.latent_z_rank_int_calibration.is_some()
-        || model.latent_z_conditional_calibration.is_some()
-    {
+    if model.latent_z_conditional_calibration.is_some() {
         // gam#2949: a `K ≥ 2` model's conditional maps travel inside the joint
         // law, one per coordinate, and are applied below. A scalar map in the
-        // payload beside them would map one coordinate twice, and a rank-INT
-        // map has no per-coordinate form at all, so both are refused here as
-        // well as at save.
+        // payload beside them would map one coordinate twice, so it is refused
+        // here as well as at save.
         return Err(SurvivalPredictError::UnsupportedConfiguration {
             reason: "saved survival marginal-slope joint latent law carries its scores' \
                      conditional maps per coordinate; this model also carries a scalar \
@@ -4418,14 +4406,10 @@ fn build_joint_marginal_slope_predict_context(
     // The joint law carries every score's unit map z̃_j = (z_j − m_j)/s_j
     // (gam#4331); the replay validator already checked that the scalar
     // `latent_z_normalization` equals the law's map for score 0.
-    let z_columns = model
-        .z_columns
-        .as_ref()
+    let z_columns = Some(&model.z_columns)
         .filter(|names| names.len() == k)
         .ok_or_else(|| format!("saved K={k} survival marginal-slope model must name {k} score columns"))?;
-    let surface_specs = model
-        .resolved_slopespecs
-        .as_ref()
+    let surface_specs = Some(&model.resolved_slopespecs)
         .filter(|specs| specs.len() == k)
         .ok_or_else(|| format!("saved K={k} survival marginal-slope model must carry {k} slope surfaces"))?;
     let n = data.nrows();
@@ -6152,37 +6136,11 @@ fn location_scale_hazard_component(
 // Shared library helpers (used by the CLI wrapper too).
 // ---------------------------------------------------------------------------
 
-/// Extract the saved survival likelihood mode from the model payload.
+/// The survival likelihood a saved model was fitted with.
 pub fn require_saved_survival_likelihood_mode(
     model: &SavedModel,
 ) -> Result<SurvivalLikelihoodMode, SurvivalPredictError> {
-    if matches!(&model.family_state, FittedFamily::LatentSurvival { .. }) {
-        return match model.survival_likelihood.as_deref() {
-            Some("latent") => Ok(SurvivalLikelihoodMode::Latent),
-            Some(other) => Err(SurvivalPredictError::MissingFitMetadata { reason: format!(
-                "saved latent survival model has contradictory survival_likelihood metadata: expected 'latent', got '{other}'"
-            ) }),
-            None => Err(SurvivalPredictError::MissingFitMetadata {
-                reason:
-                    "saved latent survival model is missing survival_likelihood=latent metadata; refit"
-                        .to_string(),
-            }),
-        };
-    }
-    if matches!(&model.family_state, FittedFamily::LatentBinary { .. }) {
-        return match model.survival_likelihood.as_deref() {
-            Some("latent-binary") => Ok(SurvivalLikelihoodMode::LatentBinary),
-            Some(other) => Err(SurvivalPredictError::MissingFitMetadata { reason: format!(
-                "saved latent binary model has contradictory survival_likelihood metadata: expected 'latent-binary', got '{other}'"
-            ) }),
-            None => Err(SurvivalPredictError::MissingFitMetadata {
-                reason:
-                    "saved latent binary model is missing survival_likelihood=latent-binary metadata; refit"
-                        .to_string(),
-            }),
-        };
-    }
-    let raw = model.survival_likelihood.as_deref().ok_or_else(|| {
+    let raw = model.survival_likelihood().ok_or_else(|| {
         "saved survival model is missing survival_likelihood metadata; refit".to_string()
     })?;
     parse_survival_likelihood_mode(raw).map_err(SurvivalPredictError::from)
@@ -6635,7 +6593,6 @@ pub fn build_saved_survival_marginal_slope_predictor(
             .unwrap_or(FrailtySpec::None),
         saved_score_runtime,
         saved_link_runtime,
-        model.latent_z_rank_int_calibration.clone(),
         model.latent_z_conditional_calibration.clone(),
         // gam#2768: the survival marginal-slope now runs the same automatic
         // conditional gate BMS does, so this field is no longer always `None` —

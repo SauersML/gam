@@ -3534,41 +3534,6 @@ impl<'a> RemlState<'a> {
         .expect("Saturate policy never errors")
     }
 
-    /// The amount by which a consumer needing a ρ *distribution* must correct
-    /// the criterion's ρ-prior contribution (#2450).
-    ///
-    /// [`evaluate_configured_rho_prior`](Self::evaluate_configured_rho_prior)
-    /// evaluates an unset coordinate as exactly flat. That is right for the
-    /// deterministic REML/LAML criterion and wrong for anything that has to be
-    /// a density: a flat ρ posterior is improper on a finite λ=∞ face.
-    ///
-    /// `RHO_DISTRIBUTION_PC_UPPER` and `RHO_DISTRIBUTION_PC_TAIL_PROB` calibrate
-    /// the weak PC default for exactly this purpose. Explicit Gamma precision
-    /// priors also need the log-precision Jacobian. Every distribution consumer
-    /// adds the same correction to the fitting criterion.
-    ///
-    /// The samplers consume the cost and gradient; the curvature (diagonal,
-    /// since every term is per-coordinate) is what places them on the sampled
-    /// density's own Laplace geometry (#3293).
-    pub(crate) fn rho_prior_distribution_correction(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<crate::rho_prior_eval::DistributionCorrection, EstimationError> {
-        // The SAME weight anchoring the criterion's own prior evaluation uses
-        // (#877), so the correction is taken at the coordinate the terms it
-        // corrects were evaluated at.
-        let anchor = self.rho_weight_anchor();
-        let theta = crate::rho_prior_eval::pc_prior_rate(
-            RHO_DISTRIBUTION_PC_UPPER,
-            RHO_DISTRIBUTION_PC_TAIL_PROB,
-        );
-        let anchored = rho.mapv(|r| r - anchor);
-        crate::rho_prior_eval::distribution_correction(&self.rho_prior, &anchored, theta)
-            .map_err(|error| EstimationError::TrialPointRefused {
-                reason: format!("invalid smoothing posterior prior: {error:?}"),
-            })
-    }
-
     /// Emit the configured ρ-prior as a criterion atom after every REML/LAML
     /// prior policy has been applied. Callers project cost, gradient, and
     /// Hessian from this one object instead of making separate evaluator calls.
@@ -3671,6 +3636,17 @@ impl<'a> RemlState<'a> {
             let scale = (rounding * spread).max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
+    }
+
+    /// The residual variance of the least-squares fit, and the energy `β̂ᵀSβ̂` it gives to each
+    /// penalty. `None` for a fit without products, so for every family but the Gaussian.
+    pub(crate) fn least_squares_energies(&self) -> Option<(f64, Vec<f64>)> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let fit = products.reference.as_ref()?;
+        let (deviance, ..) =
+            crate::estimate::smooth_floor_dp(fit.weighted_rss, self.gaussian_dp_floor_scale());
+        let energies = self.canonical_penalties.iter().map(|penalty| penalty.quadratic(&fit.beta, 1.0));
+        Some((deviance / self.positive_weight_observation_count() as f64, energies.collect()))
     }
 
     /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
@@ -4207,9 +4183,6 @@ impl<'a> RemlState<'a> {
             glm_first_step_gram: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
             persistent_warm_start_key: RwLock::new(None),
-            persistent_latent_values_fingerprint: None,
-            persistent_latent_values_cache: RwLock::new(PersistentLatentValuesCache::default()),
-            analytic_penalty_registry_fingerprint: 0,
             persistent_warm_start_loaded: AtomicBool::new(false),
             persistent_warm_start_store_suppression: AtomicUsize::new(0),
             persistent_warm_start_store: std::sync::OnceLock::new(),
@@ -4433,26 +4406,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned") = None;
         self.persistent_warm_start_loaded
             .store(false, Ordering::Relaxed);
-    }
-
-    pub(in crate::estimate) fn set_analytic_penalty_registry_fingerprint(
-        &mut self,
-        fingerprint: u64,
-    ) {
-        if self.analytic_penalty_registry_fingerprint == fingerprint {
-            return;
-        }
-        self.analytic_penalty_registry_fingerprint = fingerprint;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_persistent_latent_values_fingerprint(&mut self, fingerprint: u64) {
-        self.persistent_latent_values_fingerprint = Some(fingerprint);
     }
 
     /// Creates a sanitized cache key from rho values.
@@ -5432,8 +5385,6 @@ impl<'a> RemlState<'a> {
             return None;
         }
         hash_canonical_penalties(&mut hasher, self.canonical_penalties.as_ref());
-        // Analytic penalties alter the realized fit even when X and canonical S match.
-        hasher.write_u64(self.analytic_penalty_registry_fingerprint);
         hasher.write_usize(self.nullspace_dims.len());
         for &dim in &self.nullspace_dims {
             hasher.write_usize(dim);
@@ -5459,40 +5410,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned")
             .replace(key.clone());
         Some(key)
-    }
-
-    pub(crate) fn persistent_latent_values_cache_key(&self) -> Option<String> {
-        let latent_fingerprint = self.persistent_latent_values_fingerprint?;
-        self.persistent_warm_start_cache_key()
-            .map(|key| format!("persistent-latent-values-v2:{key}:{latent_fingerprint:016x}"))
-    }
-
-    pub(crate) fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let key = self.persistent_latent_values_cache_key()?;
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .lookup(&key, n_obs, latent_dim)
-    }
-
-    pub(crate) fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(key) = self.persistent_latent_values_cache_key() else {
-            return;
-        };
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .insert(key, values.clone());
     }
 
     pub(crate) fn load_persistent_warm_start_once(&self) {

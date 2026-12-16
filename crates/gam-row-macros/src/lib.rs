@@ -8,15 +8,17 @@
 //! forward jets must preserve for IEEE-754 semantics.
 //!
 //! Local-coordinate programs can request `order2_at_zero`, `third_at_zero`,
-//! and `fourth_at_zero`. Those surfaces differentiate the same expression,
-//! substitute zero for every primary, canonicalize the remaining parameter
-//! polynomial, and rebuild it as a multivariate Horner schedule. Their emitted
-//! functions consequently accept only the runtime constants and directions.
+//! `fourth_at_zero`, and `fifth_at_zero`. Those surfaces differentiate the same
+//! expression, substitute zero for every primary, canonicalize the remaining
+//! parameter polynomial, and rebuild it as a multivariate Horner schedule. Their
+//! emitted functions consequently accept only the runtime constants and
+//! directions.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Literal, Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
@@ -32,7 +34,6 @@ enum Lowering {
     Order2,
     Third,
     Fourth,
-    Fifth,
     Order2AtZero,
     ThirdAtZero,
     FourthAtZero,
@@ -44,10 +45,28 @@ struct RowAtomInput {
     name: Ident,
     lowerings: HashSet<Lowering>,
     primaries: Vec<Ident>,
+    /// The primaries whose derivatives index the emitted matrices.
+    matrix_axes: Range<usize>,
+    /// The primaries the contracted surfaces' directions move.
+    motion_axes: Range<usize>,
     constants: Vec<Ident>,
     activity_constants: HashSet<usize>,
     scale_constants: HashSet<usize>,
     expression: Expr,
+}
+
+/// Comma-separated argument names up to a separator that is not a comma.
+fn parse_names(arguments: ParseStream<'_>) -> Result<Vec<Ident>> {
+    let mut names = Vec::new();
+    while !arguments.is_empty() && !arguments.peek(Token![;]) {
+        names.push(arguments.parse::<Ident>()?);
+        if arguments.peek(Token![,]) {
+            arguments.parse::<Token![,]>()?;
+        } else {
+            break;
+        }
+    }
+    Ok(names)
 }
 
 impl Parse for RowAtomInput {
@@ -64,7 +83,6 @@ impl Parse for RowAtomInput {
                 "order2" => Lowering::Order2,
                 "third" => Lowering::Third,
                 "fourth" => Lowering::Fourth,
-                "fifth" => Lowering::Fifth,
                 "order2_at_zero" => Lowering::Order2AtZero,
                 "third_at_zero" => Lowering::ThirdAtZero,
                 "fourth_at_zero" => Lowering::FourthAtZero,
@@ -72,7 +90,7 @@ impl Parse for RowAtomInput {
                 _ => {
                     return Err(syn::Error::new_spanned(
                         lowering,
-                        "row_atom lowerings are generic, order2, third, fourth, fifth, \
+                        "row_atom lowerings are generic, order2, third, fourth, \
                          order2_at_zero, third_at_zero, fourth_at_zero, and fifth_at_zero",
                     ));
                 }
@@ -86,13 +104,15 @@ impl Parse for RowAtomInput {
         }
         let arguments;
         parenthesized!(arguments in input);
-        let mut primaries = Vec::new();
-        while !arguments.is_empty() && !arguments.peek(Token![;]) {
-            primaries.push(arguments.parse::<Ident>()?);
-            if arguments.peek(Token![,]) {
-                arguments.parse::<Token![,]>()?;
-            } else {
-                break;
+        let mut primaries = parse_names(&arguments)?;
+        let matrix_axes = 0..primaries.len();
+        let mut motion_axes = matrix_axes.clone();
+        if arguments.peek(Token![|]) {
+            arguments.parse::<Token![|]>()?;
+            primaries.extend(parse_names(&arguments)?);
+            motion_axes = matrix_axes.end..primaries.len();
+            if motion_axes.is_empty() {
+                return Err(arguments.error("row_atom requires a primary after `|`"));
             }
         }
         let mut constants = Vec::new();
@@ -154,6 +174,8 @@ impl Parse for RowAtomInput {
             name,
             lowerings,
             primaries,
+            matrix_axes,
+            motion_axes,
             constants,
             activity_constants,
             scale_constants,
@@ -984,7 +1006,18 @@ impl Graph {
             .iter()
             .map(|&id| self.polynomial(id, parameter_count, &mut memo))
             .collect::<Vec<_>>();
-        let order = self.horner_order(&polynomials, parameter_count);
+        // Every order search below permutes only the parameters some channel
+        // reads: the place of an absent one changes nothing.
+        let read = (0..parameter_count)
+            .filter(|&parameter| {
+                polynomials
+                    .iter()
+                    .flatten()
+                    .flat_map(|polynomial| polynomial.keys())
+                    .any(|powers| powers[parameter] > 0)
+            })
+            .collect::<Vec<_>>();
+        let order = self.horner_order(&polynomials, &read, parameter_count);
         let mut roots = ids
             .iter()
             .zip(&polynomials)
@@ -994,7 +1027,7 @@ impl Graph {
             })
             .collect::<Vec<_>>();
         if parameter_count <= 6 {
-            self.extract_shared_monomials(&polynomials, &mut roots, parameter_count);
+            self.extract_shared_monomials(&polynomials, &mut roots, &read);
             loop {
                 let mut improved = false;
                 for (index, polynomial) in polynomials.iter().enumerate() {
@@ -1069,7 +1102,7 @@ impl Graph {
                             }
                         }
                     }
-                    let mut candidate_order = (0..parameter_count).collect::<Vec<_>>();
+                    let mut candidate_order = read.clone();
                     loop {
                         for (shared, remainder) in &expressions {
                             let remainder = self.polynomial_horner(remainder, &candidate_order);
@@ -1121,7 +1154,7 @@ impl Graph {
         &mut self,
         polynomials: &[Option<Polynomial>],
         roots: &mut Vec<usize>,
-        parameter_count: usize,
+        read: &[usize],
     ) {
         let terms = polynomials
             .iter()
@@ -1170,7 +1203,7 @@ impl Graph {
                     .collect::<Vec<_>>();
                 let factor_polynomial =
                     [(factor.clone(), Coefficient::ONE)].into_iter().collect::<Polynomial>();
-                let mut order = (0..parameter_count).collect::<Vec<_>>();
+                let mut order = read.to_vec();
                 loop {
                     let shared = self.polynomial_horner(&factor_polynomial, &order);
                     let mut candidate = roots.clone();
@@ -1241,9 +1274,10 @@ impl Graph {
     fn horner_order(
         &self,
         polynomials: &[Option<Polynomial>],
+        read: &[usize],
         parameter_count: usize,
     ) -> Vec<usize> {
-        let declaration = (0..parameter_count).collect::<Vec<_>>();
+        let declaration = read.to_vec();
         if parameter_count > 6 || polynomials.iter().all(Option::is_none) {
             return declaration;
         }
@@ -2084,29 +2118,68 @@ impl<'a> Scheduler<'a> {
     }
 }
 
-/// One term of a contracted surface: a derivative channel times one component
-/// of each direction, `T·u[a]·v[b]…`, with `axes[i]` indexing direction `i`.
+/// One term of a contracted surface: a derivative channel times the symmetric
+/// product of the directions over `axes`, one nondecreasing axis per direction.
 struct ContractedTerm {
     channel: usize,
     axes: Vec<usize>,
 }
 
-/// The sum `Σ T·u[a]·v[b]…` of each contracted entry, with the channels'
-/// signs moved onto the first direction where that takes fewer negations.
+fn direction_product_name(role: &str, axes: &[usize]) -> Ident {
+    let axes = axes.iter().map(usize::to_string).collect::<Vec<_>>();
+    format_ident!("__row_atom_{role}_{}", axes.join("_"))
+}
+
+/// The symmetric product of the leading directions over `axes`,
+/// `u[a]·v[b] + u[b]·v[a]` for two directions and `a < b`, defined on first use.
+///
+/// A mixed partial does not depend on the order of its axes, so every ordering
+/// of `axes` multiplies one channel and the orderings are summed once, ahead of
+/// all entries, rather than once per entry.
+fn direction_product(
+    axes: &[usize],
+    directions: &[Ident],
+    defined: &mut BTreeSet<Vec<usize>>,
+    definitions: &mut Vec<TokenStream2>,
+) -> TokenStream2 {
+    let last = &directions[axes.len() - 1];
+    if let [axis] = axes {
+        return quote!(#last[#axis]);
+    }
+    let name = direction_product_name("direction", axes);
+    if defined.insert(axes.to_vec()) {
+        let mut sum = TokenStream2::new();
+        for (slot, axis) in axes.iter().enumerate() {
+            if axes[..slot].contains(axis) {
+                continue;
+            }
+            let mut leading = axes.to_vec();
+            leading.remove(slot);
+            let leading = direction_product(&leading, directions, defined, definitions);
+            let plus = (slot > 0).then(|| quote!(+));
+            sum.extend(quote!(#plus #leading * #last[#axis]));
+        }
+        definitions.push(quote!(let #name = #sum;));
+    }
+    quote!(#name)
+}
+
+/// The sum of each contracted entry's terms, with the channels' signs moved
+/// onto the direction products where that takes fewer negations.
 ///
 /// A negative channel is the node `Neg(T)`, one negation on each such
 /// channel's own chain. Reading `T·(−u[a])` instead costs one negation per
-/// axis `a` of the first direction, shared by every entry that reads it. The
-/// binomial location-scale third at zero has four negative channels over two
-/// axes. Raced against the hand schedule, a copy of its emitted schedule lost
+/// direction product, shared by every entry that reads it. The binomial
+/// location-scale third at zero has four negative channels over two axes. Raced
+/// against the hand schedule, a copy of its emitted schedule lost
 /// (`median_ratio` 0.957 and 0.965), and the same copy with the signs on the
 /// direction won (1.033 and 1.041; job 1273155, #932). The move is taken only
 /// when it strictly lowers the count of distinct negations the surface
 /// evaluates, so a surface without negative channels is emitted unchanged.
 ///
-/// Returns the channel roots to schedule, the negated direction components
-/// to define ahead of the sums, and each entry's sum (`None` when every term
-/// of the entry is zero).
+/// Returns the channel roots to schedule, the direction products to define
+/// ahead of the sums, and each entry's sum (`None` when every term of the entry
+/// is zero).
 fn contracted_sums(
     graph: &Graph,
     entries: &[Vec<ContractedTerm>],
@@ -2114,64 +2187,59 @@ fn contracted_sums(
     primaries: &[Ident],
     constants: &[Ident],
 ) -> (Vec<usize>, Vec<TokenStream2>, Vec<Option<TokenStream2>>) {
-    let channels = entries
+    let unsigned = |channel: usize| match graph.nodes[channel] {
+        Node::Neg(value) => value,
+        _ => channel,
+    };
+    let signed_roots = entries
         .iter()
         .flatten()
         .map(|term| term.channel)
-        .collect::<BTreeSet<_>>();
-    let unsigned = channels
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let unsigned_roots = signed_roots
         .iter()
-        .filter_map(|&channel| match graph.nodes[channel] {
-            Node::Neg(value) => Some((channel, value)),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    let negated_axes = entries
+        .map(|&channel| unsigned(channel))
+        .collect::<Vec<_>>();
+    let negated_products = entries
         .iter()
         .flatten()
-        .filter(|term| unsigned.contains_key(&term.channel))
-        .map(|term| term.axes[0])
+        .filter(|term| unsigned(term.channel) != term.channel)
+        .map(|term| &term.axes)
         .collect::<BTreeSet<_>>();
-    let signed_roots = channels.iter().copied().collect::<Vec<_>>();
-    let unsigned_roots = channels
-        .iter()
-        .map(|channel| unsigned.get(channel).copied().unwrap_or(*channel))
-        .collect::<Vec<_>>();
-    let move_signs = graph.negation_count(&unsigned_roots) + negated_axes.len()
+    let move_signs = graph.negation_count(&unsigned_roots) + negated_products.len()
         < graph.negation_count(&signed_roots);
-    let first = &directions[0];
-    let negated = |axis: usize| format_ident!("__row_atom_negated_{first}_{axis}");
-    let definitions = if move_signs {
-        negated_axes
-            .iter()
-            .map(|&axis| {
-                let name = negated(axis);
-                quote!(let #name = -#first[#axis];)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut defined = BTreeSet::new();
+    let mut definitions = Vec::new();
+    if move_signs {
+        for axes in negated_products {
+            let product = direction_product(axes, directions, &mut defined, &mut definitions);
+            let name = direction_product_name("negated_direction", axes);
+            definitions.push(quote!(let #name = -#product;));
+        }
+    }
     let sums = entries
         .iter()
         .map(|terms| {
             let terms = terms
                 .iter()
                 .map(|term| {
-                    let axis = term.axes[0];
-                    let (channel, leading) = match unsigned.get(&term.channel) {
-                        Some(&value) if move_signs => {
-                            let name = negated(axis);
-                            (value, quote!(#name))
-                        }
-                        _ => (term.channel, quote!(#first[#axis])),
+                    let value = unsigned(term.channel);
+                    let (channel, product) = if move_signs && value != term.channel {
+                        let name = direction_product_name("negated_direction", &term.axes);
+                        (value, quote!(#name))
+                    } else {
+                        let product = direction_product(
+                            &term.axes,
+                            directions,
+                            &mut defined,
+                            &mut definitions,
+                        );
+                        (term.channel, product)
                     };
                     let reference = node_reference(channel, graph, primaries, constants);
-                    let rest = directions[1..]
-                        .iter()
-                        .zip(&term.axes[1..])
-                        .map(|(direction, axis)| quote!(* #direction[#axis]));
-                    quote!(#reference * #leading #(#rest)*)
+                    quote!(#reference * #product)
                 })
                 .collect::<Vec<_>>();
             let (head, tail) = terms.split_first()?;
@@ -2251,6 +2319,8 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
         name,
         lowerings,
         primaries,
+        matrix_axes,
+        motion_axes,
         constants,
         activity_constants,
         scale_constants,
@@ -2281,7 +2351,7 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
             &mut HashMap::new(),
         )
     };
-    let dimension = primaries.len();
+    let dimension = matrix_axes.len();
     let mut gradient = Vec::with_capacity(dimension);
     for axis in 0..dimension {
         gradient.push(graph.derivative(differentiated_value, axis));
@@ -2433,76 +2503,83 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
         });
     }
 
-    for (lowering, suffix, at_zero) in [
-        (Lowering::Third, "third_contracted", false),
-        (Lowering::ThirdAtZero, "third_contracted_at_zero", true),
+    for (lowering, order, at_zero) in [
+        (Lowering::Third, 1, false),
+        (Lowering::ThirdAtZero, 1, true),
+        (Lowering::Fourth, 2, false),
+        (Lowering::FourthAtZero, 2, true),
+        (Lowering::FifthAtZero, 3, true),
     ] {
         if !lowerings.contains(&lowering) {
             continue;
         }
-        let third_name = format_ident!("{name}_{suffix}");
-        let mut channels = vec![vec![Vec::new(); dimension]; dimension];
+        let ordinal = ["third", "fourth", "fifth"][order - 1];
+        let suffix = if at_zero { "_at_zero" } else { "" };
+        let surface_name = format_ident!("{name}_{ordinal}_contracted{suffix}");
+        let directions = if order == 1 {
+            vec![format_ident!("direction")]
+        } else {
+            ["direction_u", "direction_v", "direction_w"][..order]
+                .iter()
+                .map(|direction| format_ident!("{direction}"))
+                .collect()
+        };
+        let mut cells = Vec::new();
+        let mut cell_terms = Vec::new();
         let mut memo = HashMap::new();
         for row in 0..dimension {
             for column in row..dimension {
-                let mut derivatives = (0..dimension)
-                    .map(|axis| {
-                        let derivative = graph.derivative(hessian[row][column], axis);
-                        graph.normalize_ring(derivative)
-                    })
-                    .collect::<Vec<_>>();
+                let mut terms = vec![ContractedTerm {
+                    channel: hessian[row][column],
+                    axes: Vec::new(),
+                }];
+                for _ in 0..order {
+                    let mut raised = Vec::new();
+                    for term in &terms {
+                        for axis in term.axes.last().copied().unwrap_or(0)..motion_axes.len() {
+                            let derivative =
+                                graph.derivative(term.channel, motion_axes.start + axis);
+                            let mut axes = term.axes.clone();
+                            axes.push(axis);
+                            raised.push(ContractedTerm {
+                                channel: graph.normalize_ring(derivative),
+                                axes,
+                            });
+                        }
+                    }
+                    terms = raised;
+                }
                 if at_zero {
-                    for derivative in &mut derivatives {
-                        *derivative = graph.substitute_zero_primaries(*derivative, &mut memo);
+                    for term in &mut terms {
+                        term.channel = graph.substitute_zero_primaries(term.channel, &mut memo);
                     }
                 }
-                channels[row][column] = derivatives;
+                cells.push((row, column));
+                cell_terms.push(terms);
             }
         }
         if at_zero {
-            let flat = channels
+            let channels = cell_terms
                 .iter()
                 .flatten()
-                .flatten()
-                .copied()
+                .map(|term| term.channel)
                 .collect::<Vec<_>>();
-            let normalized = graph.normalize_polynomials(&flat, constants.len());
-            let mut next = normalized.into_iter();
-            for derivative in channels.iter_mut().flatten().flatten() {
-                *derivative = next.next().expect("one normalized channel per derivative");
+            let normalized = graph.normalize_polynomials(&channels, constants.len());
+            for (term, channel) in cell_terms.iter_mut().flatten().zip(normalized) {
+                term.channel = channel;
             }
         }
-        let mut cells = Vec::new();
-        let mut cell_terms = Vec::new();
-        for (row, columns) in channels.iter().enumerate() {
-            for (column, derivatives) in columns.iter().enumerate().skip(row) {
-                cells.push((row, column));
-                cell_terms.push(
-                    derivatives
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, id)| !graph.is_zero(**id))
-                        .map(|(axis, &channel)| ContractedTerm {
-                            channel,
-                            axes: vec![axis],
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
+        for terms in &mut cell_terms {
+            terms.retain(|term| !graph.is_zero(term.channel));
         }
-        let (roots, mut assignments, sums) = contracted_sums(
-            &graph,
-            &cell_terms,
-            &[format_ident!("direction")],
-            &primaries,
-            &constants,
-        );
+        let (roots, mut assignments, sums) =
+            contracted_sums(&graph, &cell_terms, &directions, &primaries, &constants);
         let mut entries = vec![vec![quote!(0.0); dimension]; dimension];
         for ((row, column), sum) in cells.into_iter().zip(sums) {
             let Some(sum) = sum else {
                 continue;
             };
-            let temporary = format_ident!("__row_atom_third_{row}_{column}");
+            let temporary = format_ident!("__row_atom_{ordinal}_{row}_{column}");
             assignments.push(quote!(let #temporary = #sum;));
             entries[row][column] = quote!(#temporary);
             entries[column][row] = quote!(#temporary);
@@ -2526,280 +2603,13 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
         };
         let surface_parameters =
             surface_constant_parameters(&constants, &activity_constants, &body);
+        let motion_dimension = motion_axes.len();
         output.push(quote! {
             #[inline(always)]
-            #visibility fn #third_name(
+            #visibility fn #surface_name(
                 #primary_parameters
                 #(#surface_parameters,)*
-                direction: &[f64; #dimension],
-            ) -> [[f64; #dimension]; #dimension] {
-                #body
-            }
-        });
-    }
-
-    for (lowering, suffix, at_zero) in [
-        (Lowering::Fourth, "fourth_contracted", false),
-        (Lowering::FourthAtZero, "fourth_contracted_at_zero", true),
-    ] {
-        if !lowerings.contains(&lowering) {
-            continue;
-        }
-        let fourth_name = format_ident!("{name}_{suffix}");
-        let mut channels = vec![vec![Vec::<Vec<usize>>::new(); dimension]; dimension];
-        let mut memo = HashMap::new();
-        for row in 0..dimension {
-            for column in row..dimension {
-                let third = (0..dimension)
-                    .map(|axis| {
-                        let derivative = graph.derivative(hessian[row][column], axis);
-                        graph.normalize_ring(derivative)
-                    })
-                    .collect::<Vec<_>>();
-                let mut fourth = third
-                    .iter()
-                    .map(|&id| {
-                        (0..dimension)
-                            .map(|axis| {
-                                let derivative = graph.derivative(id, axis);
-                                graph.normalize_ring(derivative)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                if at_zero {
-                    for derivative in fourth.iter_mut().flatten() {
-                        *derivative = graph.substitute_zero_primaries(*derivative, &mut memo);
-                    }
-                }
-                channels[row][column] = fourth;
-            }
-        }
-        if at_zero {
-            let flat = channels
-                .iter()
-                .flatten()
-                .flatten()
-                .flatten()
-                .copied()
-                .collect::<Vec<_>>();
-            let normalized = graph.normalize_polynomials(&flat, constants.len());
-            let mut next = normalized.into_iter();
-            for derivative in channels.iter_mut().flatten().flatten().flatten() {
-                *derivative = next.next().expect("one normalized channel per derivative");
-            }
-        }
-        let mut cells = Vec::new();
-        let mut cell_terms = Vec::new();
-        let zero = |id: usize| graph.is_zero(id);
-        for (row, columns) in channels.iter().enumerate() {
-            for (column, derivatives) in columns.iter().enumerate().skip(row) {
-                cells.push((row, column));
-                cell_terms.push(
-                    derivatives
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(axis_u, derivatives)| {
-                            derivatives
-                                .iter()
-                                .enumerate()
-                                .filter(move |(_, id)| !zero(**id))
-                                .map(move |(axis_v, &channel)| ContractedTerm {
-                                    channel,
-                                    axes: vec![axis_u, axis_v],
-                                })
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-        }
-        let (roots, mut assignments, sums) = contracted_sums(
-            &graph,
-            &cell_terms,
-            &[format_ident!("direction_u"), format_ident!("direction_v")],
-            &primaries,
-            &constants,
-        );
-        let mut entries = vec![vec![quote!(0.0); dimension]; dimension];
-        for ((row, column), sum) in cells.into_iter().zip(sums) {
-            let Some(sum) = sum else {
-                continue;
-            };
-            let temporary = format_ident!("__row_atom_fourth_{row}_{column}");
-            assignments.push(quote!(let #temporary = #sum;));
-            entries[row][column] = quote!(#temporary);
-            entries[column][row] = quote!(#temporary);
-        }
-        let definitions = schedule_definitions(roots, &graph, &primaries, &constants)?;
-        let primary_parameters = if at_zero {
-            quote!()
-        } else {
-            quote!(#(#primaries: f64,)*)
-        };
-        // The result is a literal, not a zero-filled array overwritten cell
-        // by cell: the literal's stores are disjoint, where a zero fill
-        // followed by the diagonal's stores overlaps two of them in flight.
-        // On the cause-specific fourth channel that overlap was the only
-        // difference from the hand kernel's assembly (#932).
-        let rows = entries.iter().map(|row| quote!([#(#row),*]));
-        let body = quote! {
-            #(#definitions)*
-            #(#assignments)*
-            [#(#rows),*]
-        };
-        let surface_parameters =
-            surface_constant_parameters(&constants, &activity_constants, &body);
-        output.push(quote! {
-            #[inline(always)]
-            #visibility fn #fourth_name(
-                #primary_parameters
-                #(#surface_parameters,)*
-                direction_u: &[f64; #dimension],
-                direction_v: &[f64; #dimension],
-            ) -> [[f64; #dimension]; #dimension] {
-                #body
-            }
-        });
-    }
-
-    // The contracted fifth `Σ_{cde} ℓ_{abcde} u_c v_d w_e`: the fourth lowering's
-    // derivative graph taken one axis further and contracted with a third
-    // direction (#2903).
-    for (lowering, suffix, at_zero) in [
-        (Lowering::Fifth, "fifth_contracted", false),
-        (Lowering::FifthAtZero, "fifth_contracted_at_zero", true),
-    ] {
-        if !lowerings.contains(&lowering) {
-            continue;
-        }
-        let fifth_name = format_ident!("{name}_{suffix}");
-        let mut channels = vec![vec![Vec::<Vec<Vec<usize>>>::new(); dimension]; dimension];
-        let mut memo = HashMap::new();
-        for row in 0..dimension {
-            for column in row..dimension {
-                let third = (0..dimension)
-                    .map(|axis| {
-                        let derivative = graph.derivative(hessian[row][column], axis);
-                        graph.normalize_ring(derivative)
-                    })
-                    .collect::<Vec<_>>();
-                let fourth = third
-                    .iter()
-                    .map(|&id| {
-                        (0..dimension)
-                            .map(|axis| {
-                                let derivative = graph.derivative(id, axis);
-                                graph.normalize_ring(derivative)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                let mut fifth = fourth
-                    .iter()
-                    .map(|ids| {
-                        ids.iter()
-                            .map(|&id| {
-                                (0..dimension)
-                                    .map(|axis| {
-                                        let derivative = graph.derivative(id, axis);
-                                        graph.normalize_ring(derivative)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                if at_zero {
-                    for derivative in fifth.iter_mut().flatten().flatten() {
-                        *derivative = graph.substitute_zero_primaries(*derivative, &mut memo);
-                    }
-                }
-                channels[row][column] = fifth;
-            }
-        }
-        if at_zero {
-            let flat = channels
-                .iter()
-                .flatten()
-                .flatten()
-                .flatten()
-                .flatten()
-                .copied()
-                .collect::<Vec<_>>();
-            let normalized = graph.normalize_polynomials(&flat, constants.len());
-            let mut next = normalized.into_iter();
-            for derivative in channels.iter_mut().flatten().flatten().flatten().flatten() {
-                *derivative = next.next().expect("one normalized channel per derivative");
-            }
-        }
-        let mut cells = Vec::new();
-        let mut cell_terms = Vec::new();
-        let zero = |id: usize| graph.is_zero(id);
-        for (row, columns) in channels.iter().enumerate() {
-            for (column, derivatives) in columns.iter().enumerate().skip(row) {
-                cells.push((row, column));
-                cell_terms.push(
-                    derivatives
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(axis_u, by_v)| {
-                            by_v.iter().enumerate().flat_map(move |(axis_v, by_w)| {
-                                by_w.iter()
-                                    .enumerate()
-                                    .filter(move |(_, id)| !zero(**id))
-                                    .map(move |(axis_w, &channel)| ContractedTerm {
-                                        channel,
-                                        axes: vec![axis_u, axis_v, axis_w],
-                                    })
-                            })
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-        }
-        let (roots, mut assignments, sums) = contracted_sums(
-            &graph,
-            &cell_terms,
-            &[
-                format_ident!("direction_u"),
-                format_ident!("direction_v"),
-                format_ident!("direction_w"),
-            ],
-            &primaries,
-            &constants,
-        );
-        let mut entries = vec![vec![quote!(0.0); dimension]; dimension];
-        for ((row, column), sum) in cells.into_iter().zip(sums) {
-            let Some(sum) = sum else {
-                continue;
-            };
-            let temporary = format_ident!("__row_atom_fifth_{row}_{column}");
-            assignments.push(quote!(let #temporary = #sum;));
-            entries[row][column] = quote!(#temporary);
-            entries[column][row] = quote!(#temporary);
-        }
-        let definitions = schedule_definitions(roots, &graph, &primaries, &constants)?;
-        let primary_parameters = if at_zero {
-            quote!()
-        } else {
-            quote!(#(#primaries: f64,)*)
-        };
-        let rows = entries.iter().map(|row| quote!([#(#row),*]));
-        let body = quote! {
-            #(#definitions)*
-            #(#assignments)*
-            [#(#rows),*]
-        };
-        let surface_parameters =
-            surface_constant_parameters(&constants, &activity_constants, &body);
-        output.push(quote! {
-            #[inline(always)]
-            #visibility fn #fifth_name(
-                #primary_parameters
-                #(#surface_parameters,)*
-                direction_u: &[f64; #dimension],
-                direction_v: &[f64; #dimension],
-                direction_w: &[f64; #dimension],
+                #(#directions: &[f64; #motion_dimension],)*
             ) -> [[f64; #dimension]; #dimension] {
                 #body
             }
@@ -2825,6 +2635,12 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
 /// A normalized local-coordinate atom whose production expansion point is
 /// identically zero can instead request the `_at_zero` lowerings. This is
 /// exact partial evaluation, not a separate derivative expression.
+///
+/// `row(a, b | s, t; ...)` separates the axes of the emitted matrices from the
+/// axes the contracted surfaces' directions move. An expected information
+/// `f(q)·q_a·q_b` is not the Hessian of a scalar in its own predictors, but it
+/// is the Hessian in `δ` at `δ = 0` of `½·f(q(η))·(q(η+δ) − q(η))²` at every
+/// `η`, so `row(δ | η; ...)` emits it with its directional derivatives.
 #[proc_macro]
 pub fn row_atom(input: TokenStream) -> TokenStream {
     match expand(parse_macro_input!(input as RowAtomInput)) {
@@ -2840,6 +2656,8 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// stack function, or declared `supplied` when a kernel builder has already
 /// evaluated the stack at the composition point (the compose's five scalar
 /// entries are the stack; nothing is called and the point is not inspected).
+/// An entry supplied as the literal `0.0` or `1.0` costs nothing: the terms it
+/// cancels are not emitted.
 /// Both direct backends consume the same symbolic SSA lowering,
 /// compute each nonzero gradient and packed Hessian component once, and scatter
 /// Hessian symmetry only at the output seam.
@@ -2855,6 +2673,16 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// `s·f'` once and reads `f''` as it is, as a hand kernel that knows the sign
 /// writes it. The generic and directional surfaces need no such knowledge
 /// (`s·s` is exactly one in floating point), so every surface still agrees.
+///
+/// A constant declared `name: stack` is a whole supplied stack: one `[f64; 5]`
+/// parameter (`[f64; 6]` with a fifth-order surface), its own leaf in
+/// `compose(name, x)`, and readable by entry as the scalars `name_0`, `name_1`, ….
+///
+/// `information(leaf, q, ...)` returns the expected information `f(q)·q_a·q_b`
+/// whose weight's stack `(f, f′, …)` is the leaf's. It is not the Hessian of a
+/// scalar, so it has no value, no gradient and no generic surface: `order2`
+/// carries the matrix, and the contracted surfaces its directional derivatives.
+/// It needs more than two primaries; `row_atom!` writes the smaller rows.
 #[proc_macro]
 pub fn row_program(input: TokenStream) -> TokenStream {
     match row_program::expand(parse_macro_input!(input as row_program::Input)) {
@@ -3098,5 +2926,32 @@ mod row_atom_tests {
             !fourth.contains("negated"),
             "the fourth reads its directions as given:\n{fourth}"
         );
+        assert_eq!(
+            fourth.matches("let __row_atom_direction_0_1 =").count(),
+            1,
+            "both orderings of a mixed pair are summed once:\n{fourth}"
+        );
+    }
+
+    /// `row(a | s; ...)` indexes its matrices by `a` and its directions by `s`.
+    /// `½·f(q(s))·(q(s+a) − q(s))²` has the information `f(q)·q_a²` as its
+    /// Hessian in `a`, so with `q(s) = q0 + s` and `f(q) = f + f1·(q − q0)` the
+    /// information is `f` and its derivative along `s` is `f1`.
+    #[test]
+    fn matrix_axes_are_separate_from_motion_axes_932() {
+        let input = syn::parse_str::<RowAtomInput>(
+            "fn information [order2_at_zero, third_at_zero](a | s; f: f64, f1: f64) {
+                0.5 * (f + f1 * s) * ((s + a) - s) * ((s + a) - s)
+            }",
+        )
+        .expect("information row atom");
+        let expanded = super::expand(input).expect("expand row atom").to_string();
+        for text in [
+            "StaticOrder2Atom :: new (0.0 , [0.0] , [f] ,)",
+            "direction : & [f64 ; 1usize]",
+            "let __row_atom_third_0_0 = f1 * direction [0usize] ;",
+        ] {
+            assert!(expanded.contains(text), "missing `{text}`:\n{expanded}");
+        }
     }
 }

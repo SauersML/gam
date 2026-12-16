@@ -32,7 +32,7 @@
 //!
 //! Not "the score is calibrated" — that is a statistical bar with a tolerance.
 //! **The fit's own latent score and the predict path's latent score are the same
-//! numbers.** `calibrate_transformation_scores` writes `block_states[0].eta` from
+//! numbers.** `publish_transformation_scores` writes `block_states[0].eta` from
 //! `row_quantities`, the exact quantity the likelihood was maximized on;
 //! `build_transformation_normal_observed_scores` is the production function
 //! behind `gamfit`'s `model.transformation_score(df)`. Evaluated on the training
@@ -123,7 +123,7 @@ fn build_fixture(n: usize, seed: u64) -> (Vec<String>, Vec<csv::StringRecord>, V
 
 fn fit_ctn(dataset: &EncodedDataset) -> (FittedModel, Array1<f64>) {
     let config = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload(
@@ -136,9 +136,7 @@ fn fit_ctn(dataset: &EncodedDataset) -> (FittedModel, Array1<f64>) {
         .fit_result
         .as_ref()
         .expect("transformation-normal payload carries a unified fit");
-    // `calibrate_transformation_scores` overwrites the single block's `eta` with
-    // `Φ⁻¹(F̂(y_i|x_i))` computed from `row_quantities` — the fit's own latent
-    // score, on the chart the likelihood was maximized on.
+    // The single block's `eta` holds the fit's own latent scores.
     let fit_eta = fitted
         .block_states
         .first()
