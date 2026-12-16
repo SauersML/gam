@@ -33,7 +33,7 @@ use crate::gamlss::{
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
     SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
-    SavedResidualCascade, SavedSplineScan, SavedSurvivalLocationScaleStructure,
+    SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, survival_baseline_targetname,
@@ -745,44 +745,11 @@ fn truncate_marginal_slope_influence_absorber(
     })
 }
 
-/// Assemble the canonical spline-scan payload (#1030/#1034): a standard
-/// Gaussian-identity model whose fit representation is the exact O(n)
-/// smoothing-spline smoother state instead of a dense `fit_result`. The CLI
-/// and FFI save paths both route through here so the scan on-disk contract
-/// cannot diverge between sources.
-pub fn assemble_spline_scan_payload(
-    formula: String,
-    feature_column: String,
-    fit: &gam_solve::spline_scan::SplineScanFit,
-    data_schema: DataSchema,
-    training_headers: Vec<String>,
-    training_feature_ranges: Vec<(f64, f64)>,
-) -> FittedModelPayload {
-    let mut payload = FittedModelPayload::new(
-        formula,
-        FittedFamily::Standard {
-            likelihood: LikelihoodSpec::gaussian_identity(),
-            link: None,
-            latent_cloglog_state: None,
-            mixture_state: None,
-            sas_state: None,
-        },
-        "gaussian".to_string(),
-    );
-    payload.spline_scan = Some(SavedSplineScan {
-        feature_column,
-        state: fit.to_state(),
-    });
-    payload.data_schema = Some(data_schema);
-    payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    payload
-}
-
 /// Assemble the canonical residual-cascade payload (#1032).
 ///
 /// The CLI and FFI save paths both route through here so the cascade on-disk
-/// contract cannot diverge between sources.  Mirrors `assemble_spline_scan_payload`
-/// but for d ∈ {2,3} scattered coordinates (the Wendland multilevel-frame state).
+/// contract cannot diverge between sources. The state is the Wendland multilevel
+/// frame over d ∈ {2,3} scattered coordinates.
 pub fn assemble_residual_cascade_payload(
     formula: String,
     feature_columns: Vec<String>,
@@ -1654,39 +1621,6 @@ fn fit_expanded_formula_to_payload(
                         fit_config,
                         result: standard_result,
                     })?
-                }
-                FitResult::SplineScan(scan) => {
-                    // The scan detection is structural on the materialized
-                    // shape, so the dispatch request's single smooth is the
-                    // same 1-D B-spline the entry point scan-routed.
-                    let feature_col = match &standard_spec.smooth_terms[0].basis {
-                        gam_terms::smooth::SmoothBasisSpec::BSpline1D { feature_col, .. } => {
-                            *feature_col
-                        }
-                        _ => {
-                            return Err(WorkflowError::SchemaMismatch {
-                                reason: "spline-scan detection accepted a non-1D basis".to_string(),
-                            });
-                        }
-                    };
-                    let feature_column =
-                        dataset.headers.get(feature_col).cloned().ok_or_else(|| {
-                            WorkflowError::SchemaMismatch {
-                                reason: format!(
-                                    "spline-scan feature column {feature_col} has no header"
-                                ),
-                            }
-                        })?;
-                    let mut scan_payload = assemble_spline_scan_payload(
-                        formula,
-                        feature_column,
-                        &scan,
-                        dataset.schema.clone(),
-                        dataset.headers.clone(),
-                        dataset.feature_ranges(),
-                    );
-                    apply_request_metadata(&mut scan_payload, fit_config, inference_notes);
-                    return Ok(scan_payload);
                 }
                 FitResult::ResidualCascade(cascade) => {
                     // The cascade fires only for a single scattered radial

@@ -21,9 +21,7 @@ use gam_inference::partial_dependence::{
 use gam_models::inference::model::{
     FittedModel, PredictModelClass, append_deployment_extension_columns,
 };
-use gam_models::inference::saved_summary::{
-    prediction_model_class_label, scan_introspection, scan_smooth_label,
-};
+use gam_models::inference::saved_summary::prediction_model_class_label;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_terms::smooth::{
@@ -43,17 +41,6 @@ fn standard_mean_termspec(
     model: &FittedModel,
     dataset: &EncodedDataset,
 ) -> Result<TermCollectionSpec, String> {
-    // A scan-routed model never materializes a dense B-spline design — the
-    // exact O(n) state-space smoother is the whole point — so there is no model
-    // matrix to export (#1046).
-    if let Some(scan) = scan_introspection(model)? {
-        return Err(format!(
-            "{} is fit by the exact O(n) state-space spline scan, which does not \
-             build a finite coefficient-frame design; term-design diagnostics \
-             are unavailable for this fitted model.",
-            scan_smooth_label(&scan)
-        ));
-    }
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
         return Err(format!(
             "design_matrix currently supports only standard GAM models; got '{}'. \

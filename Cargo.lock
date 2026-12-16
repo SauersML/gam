@@ -3639,7 +3639,6 @@ dependencies = [
  "gam-runtime",
  "gam-workspace-hack",
  "libloading 0.9.0",
- "libm",
  "log",
  "ndarray 0.17.2",
  "objc2",

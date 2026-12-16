@@ -63,18 +63,15 @@ fn linear_dataset(seed: u64, n: usize) -> (gam::data::EncodedDataset, Vec<f64>) 
 }
 
 /// The fitted function at every design row, with its posterior standard
-/// deviation, on whichever route the fit took (the single-penalty single-smooth
-/// Gaussian fit is the spline scan; the double-penalty fit is the dense
-/// two-ρ standard route).
+/// deviation.
 struct FittedCurve {
     mean: Vec<f64>,
     sd: Vec<f64>,
     edf: f64,
     lambdas: Vec<f64>,
-    route: &'static str,
 }
 
-fn fitted_curve(fit: &FitResult, xs: &[f64]) -> FittedCurve {
+fn fitted_curve(fit: &FitResult) -> FittedCurve {
     match fit {
         FitResult::Standard(std_fit) => {
             let x: Array2<f64> = match &std_fit.design.design {
@@ -103,27 +100,9 @@ fn fitted_curve(fit: &FitResult, xs: &[f64]) -> FittedCurve {
                     .expect("default fit must compute inference")
                     .edf_total,
                 lambdas: std_fit.fit.lambdas.to_vec(),
-                route: "standard",
             }
         }
-        FitResult::SplineScan(scan) => {
-            let mut mean = Vec::with_capacity(xs.len());
-            let mut sd = Vec::with_capacity(xs.len());
-            for &x in xs {
-                // `predict` returns the exact posterior (mean, VARIANCE).
-                let (m, var) = scan.predict(x).expect("spline scan predicts on its own support");
-                mean.push(m);
-                sd.push(var.sqrt());
-            }
-            FittedCurve {
-                mean,
-                sd,
-                edf: scan.edf(),
-                lambdas: vec![scan.lambda()],
-                route: "spline_scan",
-            }
-        }
-        _ => panic!("expected a standard Gaussian or spline-scan fit"),
+        _ => panic!("expected a standard Gaussian fit"),
     }
 }
 
@@ -143,8 +122,8 @@ fn bspline_double_penalty_does_not_distort_a_supported_linear_fit() {
             .expect("double-penalty fit ok");
         let off = fit_from_formula("y ~ s(x, k=20, bs=ps, double_penalty=False)", &data, &cfg)
             .expect("single-penalty fit ok");
-        let on_curve = fitted_curve(&on, &xs);
-        let off_curve = fitted_curve(&off, &xs);
+        let on_curve = fitted_curve(&on);
+        let off_curve = fitted_curve(&off);
 
         // (1) The true line, to within the fit's own uncertainty: at every
         // design row the fitted mean is within four posterior standard
@@ -163,13 +142,11 @@ fn bspline_double_penalty_does_not_distort_a_supported_linear_fit() {
                 worst_pair_z.max((on_curve.mean[i] - off_curve.mean[i]).abs() / on_curve.sd[i]);
         }
         report.push(format!(
-            "seed {seed}: double_penalty=true ({}) edf={:.6} lambdas={:?}; double_penalty=false ({}) \
+            "seed {seed}: double_penalty=true edf={:.6} lambdas={:?}; double_penalty=false \
              edf={:.6} lambdas={:?}; max |fit - truth|/sd = {worst_truth_z:.3}; \
              max |double - single|/sd = {worst_pair_z:.3e}",
-            on_curve.route,
             on_curve.edf,
             on_curve.lambdas,
-            off_curve.route,
             off_curve.edf,
             off_curve.lambdas
         ));

@@ -132,28 +132,6 @@ pub fn add_symmetric_upper(
     SparseColMat::new(SymbolicSparseColMat::new_checked(p, p, col_ptr, None, row_idx), values)
 }
 
-pub fn sparse_symmetric_upper_matvec_public<S: Data<Elem = f64>>(
-    matrix: &SparseColMat<usize, f64>,
-    vector: &ArrayBase<S, Ix1>,
-) -> Array1<f64> {
-    let mut out = Array1::<f64>::zeros(matrix.nrows());
-    let (symbolic, values) = matrix.parts();
-    let col_ptr = symbolic.col_ptr();
-    let row_idx = symbolic.row_idx();
-    for col in 0..matrix.ncols() {
-        let x_col = vector[col];
-        for idx in col_ptr[col]..col_ptr[col + 1] {
-            let row = row_idx[idx];
-            let value = values[idx];
-            out[row] += value * x_col;
-            if row != col {
-                out[col] += value * vector[row];
-            }
-        }
-    }
-    out
-}
-
 pub fn factorize_sparse_spd(
     h: &SparseColMat<usize, f64>,
 ) -> Result<SparseExactFactor, LinalgError> {
@@ -1322,34 +1300,6 @@ mod tests {
         assert_eq!(s.compute_nnz(), 6);
     }
 
-    // ── sparse_symmetric_upper_matvec_public ──────────────────────────────
-
-    #[test]
-    fn sparse_symmetric_upper_matvec_matches_dense_matvec() {
-        // Symmetric matrix A; upper-sparse encodes only the upper triangle.
-        // A * v must equal the result of the symmetric matvec.
-        let a = array![[4.0, 2.0, 0.0], [2.0, 5.0, 3.0], [0.0, 3.0, 6.0]];
-        let v = array![1.0, 2.0, 3.0];
-        let expected = a.dot(&v); // dense reference
-        let a_sparse = dense_to_sparse_symmetric_upper(&a);
-        let got = sparse_symmetric_upper_matvec_public(&a_sparse, &v);
-        for i in 0..3 {
-            approx_eq(got[i], expected[i], 1e-13);
-        }
-    }
-
-    #[test]
-    fn sparse_symmetric_upper_matvec_diagonal_only() {
-        // Pure diagonal matrix: matvec should scale each component.
-        let a = array![[3.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 7.0]];
-        let v = array![2.0, 4.0, 6.0];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a);
-        let got = sparse_symmetric_upper_matvec_public(&a_sparse, &v);
-        approx_eq(got[0], 6.0, 1e-14);
-        approx_eq(got[1], 20.0, 1e-14);
-        approx_eq(got[2], 42.0, 1e-14);
-    }
-
     // ── solve_sparse_spd / logdet_from_factor ─────────────────────────────
 
     /// The sparse SPD solve's words do not depend on the pool width, and the
@@ -1434,19 +1384,21 @@ mod tests {
                 "{label}: pools of width 1 and 4 gave different words"
             );
             let upper = canonicalize_sparse_symmetric_upper(&h).expect("upper");
-            let residual = sparse_symmetric_upper_matvec_public(&upper, &single) - &rhs;
-            let worst = residual.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
             let (symbolic, values) = upper.parts();
             let mut row_sums = vec![0.0_f64; n];
+            let mut residual = -&rhs;
             for col in 0..n {
                 for idx in symbolic.col_ptr()[col]..symbolic.col_ptr()[col + 1] {
                     let row = symbolic.row_idx()[idx];
                     row_sums[row] += values[idx].abs();
+                    residual[row] += values[idx] * single[col];
                     if row != col {
                         row_sums[col] += values[idx].abs();
+                        residual[col] += values[idx] * single[row];
                     }
                 }
             }
+            let worst = residual.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
             let h_norm = row_sums.iter().copied().fold(0.0_f64, f64::max);
             let x_norm = single.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
             let scale = h_norm * x_norm + 6.0;

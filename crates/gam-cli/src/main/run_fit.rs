@@ -346,35 +346,6 @@ fn run_canonical_standard_fit(
             }
             Ok(())
         }
-        FitResult::SplineScan(scan) => {
-            let feature_column = standard_fast_path_feature_columns(parsed)
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    "canonical spline-scan result has no smooth feature in its formula".to_string()
-                })?;
-            cli_out!(
-                "spline-scan fit | knots={} | edf={:.3} | sigma2={:.6e} | log_lambda={:.4} | reml={:.6e}",
-                scan.knots.len(),
-                scan.edf(),
-                scan.sigma2,
-                scan.log_lambda(),
-                scan.restricted_loglik,
-            );
-            if let Some(out) = args.out.as_ref() {
-                let mut payload = assemble_spline_scan_payload(
-                    formula.to_string(),
-                    feature_column,
-                    &scan,
-                    dataset.schema.clone(),
-                    dataset.headers.clone(),
-                    dataset.feature_ranges(),
-                );
-                apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
-                write_payload_json(out, payload)?;
-            }
-            Ok(())
-        }
         FitResult::ResidualCascade(cascade) => {
             let feature_columns = standard_fast_path_feature_columns(parsed);
             if feature_columns.is_empty() {
