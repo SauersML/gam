@@ -25,6 +25,8 @@ pub(crate) enum CliError {
     #[error("{reason}")]
     ArgumentInvalid { reason: String },
     #[error("{reason}")]
+    IncompatibleConfig { reason: String },
+    #[error("{reason}")]
     FileWriteFailed { reason: String },
     #[error("{reason}")]
     Internal { reason: String },
@@ -35,6 +37,7 @@ impl CliError {
         match self {
             Self::Message { advice, .. } => advice.as_deref(),
             Self::ArgumentInvalid { .. }
+            | Self::IncompatibleConfig { .. }
             | Self::FileWriteFailed { .. }
             | Self::Internal { .. } => None,
         }
@@ -43,7 +46,9 @@ impl CliError {
     pub(crate) fn error_category(&self) -> ErrorCategory {
         match self {
             Self::Message { category, .. } => *category,
-            Self::ArgumentInvalid { .. } | Self::FileWriteFailed { .. } => ErrorCategory::Formula,
+            Self::ArgumentInvalid { .. }
+            | Self::IncompatibleConfig { .. }
+            | Self::FileWriteFailed { .. } => ErrorCategory::Formula,
             Self::Internal { .. } => ErrorCategory::Internal,
         }
     }
@@ -113,6 +118,18 @@ impl From<gam::data::DataError> for CliError {
 impl From<WorkflowError> for CliError {
     fn from(err: WorkflowError) -> Self {
         Self::typed(err.to_string(), err.advice(), err.error_category())
+    }
+}
+
+impl From<gam_predict::response_geometry::ResponseGeometryError> for CliError {
+    fn from(err: gam_predict::response_geometry::ResponseGeometryError) -> Self {
+        use gam_predict::response_geometry::ResponseGeometryError;
+        match err {
+            ResponseGeometryError::Invalid(message) => Self::from(message),
+            ResponseGeometryError::Fit(error) => Self::from(error),
+            ResponseGeometryError::Engine(error) => Self::from(error),
+            ResponseGeometryError::Saved(error) => Self::from(error),
+        }
     }
 }
 

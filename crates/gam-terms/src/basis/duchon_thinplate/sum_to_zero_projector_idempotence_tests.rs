@@ -1,5 +1,5 @@
 #![cfg(test)]
-use super::apply_sum_to_zero_constraint;
+use super::sum_to_zero_transform;
 use ndarray::array;
 
 #[test]
@@ -10,9 +10,8 @@ fn sum_to_zero_transform_acts_like_true_projector_under_zz_t() {
         [0.0, 0.0, 1.0],
         [1.0, 1.0, 1.0],
     ];
-    let (constrained, z) = apply_sum_to_zero_constraint(basis.view(), None)
+    let z = sum_to_zero_transform(&basis.sum_axis(ndarray::Axis(0)))
         .expect("sum-to-zero transform should build");
-    assert!((&constrained - &basis.dot(&z)).iter().all(|v| v.abs() <= 1e-15));
 
     let p = z.dot(&z.t());
     let p2 = p.dot(&p);

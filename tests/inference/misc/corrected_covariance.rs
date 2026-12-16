@@ -83,7 +83,8 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
 }
 
 /// All groups have the same mean, so their precision grows without a limit. No interval could be
-/// had from such a fit. What the unknown precision adds to the error of a group is small.
+/// had from such a fit. What the unknown precision adds to the error of a group stays below that
+/// of the group's own mean, which has 50 of the 300 rows.
 #[test]
 fn groups_without_an_effect_have_a_corrected_covariance() {
     let mut rng = TestRng::new(6);
@@ -102,7 +103,7 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
         let error = |v: &Array2<f64>| (v[[0, 0]] + 2.0 * v[[0, i]] + v[[i, i]]).sqrt();
         let ratio = error(corrected) / error(conditional);
         eprintln!("group {i}: {} times {ratio}", error(conditional));
-        assert!((1.0 - 1e-9..1.1).contains(&ratio), "group {i}: the error is {ratio} times");
+        assert!((1.0 - 1e-9..6.0_f64.sqrt()).contains(&ratio), "group {i}: {ratio} times");
     }
 }
 

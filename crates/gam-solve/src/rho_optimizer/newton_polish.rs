@@ -381,6 +381,98 @@ pub(super) fn polish_the_mint(
     ))
 }
 
+/// The Newton steps a certified point still has in it, and the certificate at the point they
+/// reach.
+///
+/// A certificate leaves a decrease of up to `τ_stat = 1/(2n)` to the minimum. Two searches of
+/// one problem may stop anywhere inside that, so a row of weight `k` and `k` copies of it, or
+/// two starts, published fits that differed in the fourth digit. In Newton's quadratic region
+/// a step or two removes the difference. So the mint takes full Newton steps while `λ̂²` is
+/// above the criterion's own rounding `band_f` and falls at the quadratic rate. On an
+/// exponential tail it does not: one step of one e-fold shows that, and it is the last. The
+/// point is certified already: where a step raises the criterion, enters a rail margin or does
+/// not certify, the point stays (`None`), and `probes_ran` says that the evaluator has left it.
+pub(super) fn settle_the_mint(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+    inputs: MintPolish<'_>,
+    probes_ran: &mut bool,
+) -> Result<Option<OuterCriterionCertificate>, EstimationError> {
+    let MintPolish { polish, decision, evidence, cost, bounds: (lower, upper), .. } = inputs;
+    let mut record = polish.map_or_else(
+        || NewtonPolishRecord {
+            lambda_sq_before: evidence.lambda_sq,
+            lambda_sq_after: f64::INFINITY,
+            decreases: Vec::new(),
+            settled: false,
+            rails: Vec::new(),
+            entry: result.rho.to_vec(),
+        },
+        |walk| walk.record,
+    );
+    // The rate `polish_the_mint` measures.
+    if !(evidence.lambda_sq.sqrt() <= 2.0 * record.lambda_sq_after) {
+        return Ok(None);
+    }
+    record.lambda_sq_after = evidence.lambda_sq;
+    let Some(step) = inputs
+        .analytic_hessian
+        .as_ref()
+        .and_then(|hessian| free_newton_step(hessian, inputs.projected_gradient, &decision.face))
+    else {
+        return Ok(None);
+    };
+    let point = &result.rho + &step;
+    let inside = (0..point.len()).all(|k| {
+        let margin = super::bridges::coordinate_rail_margin(lower[k], upper[k]);
+        step[k] == 0.0 || (point[k] > lower[k] + margin && point[k] < upper[k] - margin)
+    });
+    if !inside {
+        return Ok(None);
+    }
+    *probes_ran = true;
+    // Each point is judged from the reset state, not from the inner mode of the one before: the
+    // value published there is the one a fit resumed at that point evaluates again.
+    let from_reset = super::run::terminal_state_is_reset(obj, config);
+    if from_reset {
+        obj.reset();
+    }
+    if let Ok((trial_cost, judged)) = judged_cost(obj, &point)
+        && trial_cost - cost <= evidence.band_f
+    {
+        let taken = DampedNewtonStep { point, cost: trial_cost, judged, t: 1.0, settling: true };
+        let mut settled = result.clone();
+        match take_polish_step(
+            obj,
+            config,
+            context,
+            &mut settled,
+            false,
+            inputs.fidelity,
+            record,
+            taken,
+            cost,
+            evidence,
+        ) {
+            Ok(certificate) => {
+                *result = settled;
+                return Ok(Some(certificate));
+            }
+            Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
+            Err(error) => log::debug!(
+                "[CERTIFICATE] {context}: the certified point stays, because the Newton step \
+                 from it does not certify: {error}"
+            ),
+        }
+    }
+    if from_reset {
+        obj.reset();
+    }
+    Ok(None)
+}
+
 /// The evidence of a verdict whose Newton decrement the arithmetic resolves as
 /// a decrease still to buy (#2954): `DecrementAboveTolerance`, and a
 /// `DecrementUnresolved` whose `λ̂²` exceeds its own rounding `band_λ²` by more
@@ -538,7 +630,7 @@ fn take_polish_step(
         settling,
     } = taken;
     log::debug!(
-        "[CERTIFICATE] {context}: Newton-decrement polish {} {}: λ̂²={:.3e} is above \
+        "[CERTIFICATE] {context}: Newton-decrement polish {} {}: λ̂²={:.3e} against \
          the tolerance {:.3e}; the Newton step at t={t:.3e} moves the \
          criterion from {cost:.9e} to {trial_cost:.9e}, and the point it reaches is judged \
          instead (#2954)",

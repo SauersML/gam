@@ -9,7 +9,6 @@ use crate::basis::{
     SphericalSplineIdentifiability, design_constraint_cross, orthogonality_transform_for_design,
     positive_spectral_frame_from_gram,
 };
-use gam_linalg::matrix::CoefficientTransformOperator;
 use ndarray::ArrayView1;
 
 /// Empirical L² mass of a scalar basis function under the uniform measure on
@@ -1424,11 +1423,11 @@ fn penalties_in_collection_chart(
     }
     let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
     let candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
-    // A gauge rebuilt a B-spline ridge in the collection chart; charge it as the
-    // frozen replay of this chart does, so fit and rebuild agree.
+    // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
+    // and the frozen replay builds it there; so does the fit.
     let candidates = match bspline_null_ridge_request(termspec) {
         Some(spec) => {
-            crate::basis::charge_placed_bspline_null_ridge_along_mean_slope(
+            crate::basis::with_placed_curve_ridge(
                 candidates,
                 spec,
                 placed_metadata,
@@ -1780,23 +1779,62 @@ fn build_parametric_constraint_block_for_term(
     Ok(c)
 }
 
+/// `X·T` stored sparse, when so many rows of `X` are empty that the product
+/// stays below the density of a sparse term collection: a smooth gated to one
+/// level of a factor.
+fn row_sparse_product(
+    x: &SparseColMat<usize, f64>,
+    transform: &Array2<f64>,
+) -> Option<DesignMatrix> {
+    let (symbolic, entries) = x.parts();
+    let mut place = vec![usize::MAX; x.nrows()];
+    for &row in symbolic.row_idx() {
+        place[row] = 0;
+    }
+    let mut rows = Vec::new();
+    for (row, place) in place.iter_mut().enumerate() {
+        if *place == 0 {
+            *place = rows.len();
+            rows.push(row);
+        }
+    }
+    if rows.len() as f64 > BLOCK_SPARSE_MAX_DENSITY * x.nrows() as f64 {
+        return None;
+    }
+    let mut occupied = Array2::<f64>::zeros((rows.len(), x.ncols()));
+    for (column, mut values) in occupied.columns_mut().into_iter().enumerate() {
+        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+            values[place[symbolic.row_idx()[entry]]] = entries[entry];
+        }
+    }
+    let product = fast_ab(&occupied, transform);
+    Some(sparse_columns(
+        x.nrows(),
+        product.ncols(),
+        (0..=product.ncols()).map(|column| column * rows.len()).collect(),
+        rows.repeat(product.ncols()),
+        product.t().iter().copied().collect(),
+    ))
+}
+
+/// `X·T` for a term's design. It stays an operator over `X`, whose cross-product
+/// is `Tᵀ(XᵀWX)T`: no dense copy of a sparse `X` or of `X·T` is made.
 pub fn apply_smooth_transform_to_design(
     design_local: DesignMatrix,
     transform: &Array2<f64>,
     termname: &str,
 ) -> Result<DesignMatrix, BasisError> {
-    let inner = match design_local {
-        DesignMatrix::Dense(inner) => inner,
-        // `X · T` stays lazy over a sparse `X`: `apply` is `X (T v)` and `diag_xtw_x` is
-        // `Tᵀ (XᵀWX) T`, so no n×p dense copy exists.
-        sparse => gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(sparse)),
-    };
-    let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
+    if let Some(product) = design_local
+        .as_sparse()
+        .and_then(|sparse| row_sparse_product(sparse, transform))
+    {
+        return Ok(product);
+    }
+    crate::basis::lazy_charted_design(design_local, transform).map_err(|e| {
         BasisError::InvalidInput(format!(
             "smooth identifiability transform failed for term '{termname}': {e}"
         ))
-    })?;
-    Ok(DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))))
+    })
 }
 
 fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
@@ -1818,12 +1856,8 @@ fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
 /// The collection build and the outer search's rebuild of a single term both come here, so a
 /// rebuilt term is in its collection's gauge.
 ///
-/// The restriction of a null-space ridge is not the ridge of the restricted null space: the
-/// gauge `Z` drops directions and does not preserve norms, so `Zᵀ R Z` would also charge
-/// directions the curvature penalties charge (#1266, #1476). Each ridge is therefore rebuilt
-/// on the null space of the restricted curvature, which is the sum over the term's `Primary`
-/// penalties: `bs="sz"` has one for every level. A term with none, such as a Wahba sphere on
-/// two centers, is null everywhere, and its restricted ridge is right as it stands.
+/// Each null-space ridge is rebuilt on the null space of the restricted curvature
+/// ([`crate::basis::rebuild_null_ridges`]).
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
     gauge: &gam_problem::Gauge,
@@ -1843,33 +1877,7 @@ fn penalty_candidates_under_collection_gauge(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let is_ridge = |candidate: &PenaltyCandidate| {
-        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-    };
-    if !candidates.iter().any(is_ridge) {
-        return Ok(candidates);
-    }
-    let physical = |candidate: &PenaltyCandidate| {
-        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
-    };
-    let curvature = candidates
-        .iter()
-        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
-        .map(physical)
-        .collect::<Result<Vec<_>, _>>()?;
-    if curvature.is_empty() {
-        return Ok(candidates);
-    }
-    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
-    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
-        let ridge =
-            crate::basis::rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?;
-        // Curvature of full rank leaves nothing to shrink, and the filter drops a zero.
-        (candidate.matrix, candidate.normalization_scale) = match ridge {
-            Some(ridge) => ridge.normalized(),
-            None => (ConstructiveQuadratic::zero(curvature.nrows()), 1.0),
-        };
-    }
+    crate::basis::rebuild_null_ridges(&mut candidates)?;
     Ok(candidates)
 }
 
@@ -2023,16 +2031,16 @@ mod gauged_ridge_tests {
     use super::*;
     use ndarray::array;
 
-    /// Two levels, each with a curvature penalty on its first coefficient, and a ridge on
-    /// the second ones, as `bs="sz"` has. In the gauge only `e₂` is free of both curvatures,
+    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels and a
+    /// measure-jet smooth for its scales. In the gauge only `e₂` is free of both curvatures,
     /// and there the ridge charges what it did: `‖R^½ Z e₂‖² = 2`. A rebuild on the null
-    /// space of one level's curvature alone also charges the other level's.
-    #[test]
-    fn a_gauged_ridge_charges_no_level_s_curvature() {
+    /// space of one of the curvatures alone also charges the other's directions.
+    fn assert_gauged_ridge_charges_no_curvature(curvatures: [PenaltySource; 2]) {
+        let [first, second] = curvatures;
         let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let candidates = [
-            (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
-            (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
+            (array![1.0, 0.0, 0.0, 0.0], first),
+            (array![0.0, 0.0, 1.0, 0.0], second),
             (array![0.0, 1.0, 0.0, 1.0], PenaltySource::DoublePenaltyNullspace),
         ]
         .into_iter()
@@ -2052,6 +2060,17 @@ mod gauged_ridge_tests {
         for (got, want) in ridge.iter().zip(&expected) {
             assert!((got - want).abs() < 1e-12, "{ridge:?}");
         }
+    }
+
+    #[test]
+    fn a_gauged_ridge_charges_no_level_s_curvature() {
+        assert_gauged_ridge_charges_no_curvature([PenaltySource::Primary, PenaltySource::Primary]);
+    }
+
+    #[test]
+    fn a_gauged_ridge_charges_no_measure_jet_scale() {
+        let scale = |level| PenaltySource::MeasureJetScale { level };
+        assert_gauged_ridge_charges_no_curvature([scale(0), scale(1)]);
     }
 }
 

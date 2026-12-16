@@ -166,10 +166,10 @@ impl ResolvedFamilyStrategy {
             (
                 _,
                 InverseLink::Standard(_) | InverseLink::Sas(_) | InverseLink::BetaLogistic(_),
-            ) => self.quadrature_meanvariance(quadctx, eta, se_eta),
+            ) => self.quadrature_meanvariance(eta, se_eta),
             (_, InverseLink::LatentCLogLog(_) | InverseLink::Mixture(_)) => {
                 let mean = self.posterior_mean(quadctx, eta, se_eta)?;
-                let (_, variance) = self.quadrature_meanvariance(quadctx, eta, se_eta)?;
+                let (_, variance) = self.quadrature_meanvariance(eta, se_eta)?;
                 Ok((mean, variance))
             }
         }
@@ -181,14 +181,9 @@ impl ResolvedFamilyStrategy {
     /// Both are moments of the departure `p(η) − p(eta)`. `E[p²] − E[p]²` is smaller
     /// than its terms by about `(p′·se_eta/p)²`, so at a small `se_eta` no digit of
     /// it is left. A node the link refuses makes the variance NaN, not zero.
-    fn quadrature_meanvariance(
-        &self,
-        quadctx: &QuadratureContext,
-        eta: f64,
-        se_eta: f64,
-    ) -> Result<(f64, f64), EstimationError> {
+    fn quadrature_meanvariance(&self, eta: f64, se_eta: f64) -> Result<(f64, f64), EstimationError> {
         let centre = self.inverse_link(eta)?;
-        let (shift, square) = normal_expectation_1d_adaptive_pair(quadctx, eta, se_eta, |x| {
+        let (shift, square) = normal_expectation_1d_adaptive_pair(eta, se_eta, |x| {
             let departure = self.inverse_link(x).unwrap_or(f64::NAN) - centre;
             (departure, departure * departure)
         });
@@ -243,7 +238,7 @@ impl ResolvedFamilyStrategy {
             }
             (ResponseFamily::Binomial, link) => {
                 let spec = &self.spec;
-                Ok(normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
+                Ok(normal_expectation_1d_adaptive(eta, se_eta, |x| {
                     inverse_link_jet_for_family_public(spec, x)
                         .map(|jet| {
                             gam_solve::mixture_link::inverse_link_complement_for_inverse_link(
@@ -256,7 +251,7 @@ impl ResolvedFamilyStrategy {
             // S = exp(−exp η), so 1 − S = −expm1(−exp η), whose digits survive where
             // S rounds to one.
             (ResponseFamily::RoystonParmar, _) => {
-                Ok(normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
+                Ok(normal_expectation_1d_adaptive(eta, se_eta, |x| {
                     -(-x.exp()).exp_m1()
                 }))
             }
@@ -415,7 +410,7 @@ mod log_link_public_jet_tests {
             );
 
             let sqrt = standard_strategy(response.clone(), StandardLink::Sqrt);
-            let (m1, m2) = normal_expectation_1d_adaptive_pair(&quadctx, eta, se, |x| {
+            let (m1, m2) = normal_expectation_1d_adaptive_pair(eta, se, |x| {
                 let mu = x * x;
                 (mu, mu * mu)
             });
@@ -490,7 +485,7 @@ mod log_link_public_jet_tests {
             assert!((variance / delta - 1.0).abs() < 1.0e-5, "{name}: {variance:e} vs {delta:e}");
 
             let (mean, variance) = strategy.posterior_meanvariance(&quadctx, eta, 0.3).unwrap();
-            let second = normal_expectation_1d_adaptive(&quadctx, eta, 0.3, |x| {
+            let second = normal_expectation_1d_adaptive(eta, 0.3, |x| {
                 strategy.inverse_link(x).unwrap().powi(2)
             });
             let direct = second - mean * mean;

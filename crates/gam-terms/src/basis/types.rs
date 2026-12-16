@@ -1333,62 +1333,6 @@ impl DuchonOperatorPenaltySpec {
     }
 }
 
-/// Resolve a fully admissible Duchon `(nullspace_order, power)` pair.
-///
-/// Three constraints fold into one resolution:
-///   (a) operator collocation up to `max_op`:        `2(p + s) > d + max_op`
-///   (b) pure-mode CPD vs polynomial nullspace P_p:  `2s < d`
-///       (Wendland Thm 8.17: pure polyharmonic kernel of order m = p+s in
-///        R^d is CPD of order `m − ⌊d/2⌋ + 1[d even, log] / m − (d−1)/2
-///        [d odd]`, and Duchon interpolation against P_p is well-posed iff
-///        CPD order ≤ p, which collapses to `2s < d` since 2s, d are
-///        integers and 2s is even.)
-///   (a) implies the kernel-existence condition `2(p + s) > d`.
-///   (b) is dropped when `length_scale` is `Some` (hybrid Matérn-blended
-///       kernel is strictly PD, CPD order 0).
-///
-/// Strategy: at the requested `nullspace_order`, take the smallest `s`
-/// satisfying (a). If that `s` violates (b) in pure mode, escalate the
-/// nullspace order by one and retry. Termination: at `p ≥ ⌈(d+max_op)/2⌉ + 1`
-/// the operator constraint (a) admits `s = 0`, and `0 < d` satisfies (b)
-/// for any `d ≥ 1`, so escalation always converges.
-///
-/// The returned nullspace order is monotone in the request: it never
-/// decreases the user's requested order — only strengthens it when pure-mode
-/// CPD requires a richer polynomial absorption space.
-pub fn resolve_duchon_orders(
-    dim: usize,
-    requested_nullspace_order: DuchonNullspaceOrder,
-    max_operator_derivative_order: usize,
-    length_scale: Option<f64>,
-) -> (DuchonNullspaceOrder, usize) {
-    assert!(dim >= 1, "Duchon basis requires dim >= 1");
-    let pure = length_scale.is_none();
-    let mut nullspace = requested_nullspace_order;
-    // Bounded loop: escalation terminates by the argument above.
-    for _ in 0..=(dim + max_operator_derivative_order + 1) {
-        let p = duchon_p_from_nullspace_order(nullspace);
-        // Smallest s with 2(p + s) > d + max_op:
-        //   2p > d + max_op            ⇒ s = 0
-        //   else s = ⌈(d + max_op + 1 − 2p) / 2⌉ = (d + max_op + 2 − 2p) / 2
-        let s_op = if 2 * p > dim + max_operator_derivative_order {
-            0
-        } else {
-            (dim + max_operator_derivative_order + 2 - 2 * p) / 2
-        };
-        if !pure || 2 * s_op < dim {
-            return (nullspace, s_op);
-        }
-        nullspace = duchon_next_nullspace_order(nullspace);
-    }
-    // Bounded-loop fallback: by the analysis in the docstring, for
-    // `p >= ceil((dim + max_op) / 2) + 1` the operator constraint admits
-    // `s = 0` and (in pure mode) `0 < dim` satisfies the kernel-existence
-    // condition. The loop above always reaches that regime within the bound,
-    // so returning the last `nullspace` with `s = 0` is a valid answer.
-    (nullspace, 0)
-}
-
 #[inline]
 pub(crate) fn duchon_next_nullspace_order(order: DuchonNullspaceOrder) -> DuchonNullspaceOrder {
     match order {
@@ -1701,7 +1645,19 @@ pub enum PenaltySource {
         penalized_margins: Vec<usize>,
     },
     TensorGlobalRidge,
+    /// The jet energy of a measure-jet smooth at one scale of its band.
+    MeasureJetScale {
+        level: usize,
+    },
     Other(String),
+}
+
+impl PenaltySource {
+    /// Whether this is the curvature of a smooth, whose null space the ridge of the double
+    /// penalty shrinks. A smooth can have several: one for every scale or level.
+    pub(crate) fn is_curvature(&self) -> bool {
+        matches!(self, Self::Primary | Self::MeasureJetScale { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2144,10 +2100,6 @@ impl ConstructiveQuadratic {
 
     /// Sum PSD quadratics by vertically concatenating their energy factors.
     pub fn sum(terms: &[Self], context: &str) -> Result<Self, BasisError> {
-        // A sum of one keeps its declared null frame.
-        if let [only] = terms {
-            return Ok(only.clone());
-        }
         let coefficient_dim = terms.first().map(|term| term.factor.ncols()).unwrap_or(0);
         if terms
             .iter()
@@ -2165,7 +2117,13 @@ impl ConstructiveQuadratic {
             factor.slice_mut(s![start..end, ..]).assign(&term.factor);
             start = end;
         }
-        Self::from_energy_factor(factor, context)
+        let mut out = Self::from_energy_factor(factor, context)?;
+        // What every term leaves free, the sum leaves free, and nothing else.
+        let frame = terms.first().and_then(|term| term.structural_null_frame.as_ref());
+        if terms.iter().all(|term| term.structural_null_frame.as_ref() == frame) {
+            out.structural_null_frame = frame.cloned();
+        }
+        Ok(out)
     }
 
     /// The exact zero quadratic on a coefficient chart of `dimension`.
@@ -2328,6 +2286,30 @@ pub struct BasisPsiDerivativeBundle {
     /// psi derivatives. Bundled callers consume this once instead of storing
     /// duplicate materialized/streaming operators in both derivative payloads.
     pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
+}
+
+impl BasisPsiDerivativeBundle {
+    /// A bundle whose design derivatives live in `design_operator` alone; its
+    /// dense matrices are empty.
+    pub(crate) fn operator_backed(
+        design_operator: ImplicitDesignPsiDerivative,
+        penalties_derivative: Vec<Array2<f64>>,
+        penaltiessecond_derivative: Vec<Array2<f64>>,
+    ) -> Self {
+        Self {
+            first: BasisPsiDerivativeResult {
+                design_derivative: Array2::zeros((0, 0)),
+                penalties_derivative,
+                implicit_operator: None,
+            },
+            second: BasisPsiSecondDerivativeResult {
+                designsecond_derivative: Array2::zeros((0, 0)),
+                penaltiessecond_derivative,
+                implicit_operator: None,
+            },
+            implicit_operator: Some(design_operator),
+        }
+    }
 }
 
 /// Per-axis psi_a derivative package for anisotropic spatial terms.

@@ -204,7 +204,7 @@ pub(crate) fn materialize_standard<'a>(
         _ => None,
     };
     if wiggle.is_some() {
-        // The second stage refits the mean jointly with the link and reads neither.
+        // The second stage refits the mean jointly with the link and does not read them.
         reject_unrealized_precision_priors(config, "a flexible link")?;
     }
 

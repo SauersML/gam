@@ -55,7 +55,7 @@ fn a_fit_without_null_space_metadata_prints_none_comparable_and_its_raw_criterio
     }
     let line = fit_line(&csv, "Surv(entry, exit, event) ~ s(x)");
     assert!(
-        line.contains("reml_score=none comparable (no null-space metadata); raw criterion "),
+        line.contains("reml_score=none comparable; raw criterion "),
         "a survival fit has its raw criterion but no null-space metadata: {line}"
     );
     assert!(

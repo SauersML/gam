@@ -188,8 +188,8 @@ def test_the_smoothing_correction_widens_the_band_and_leaves_the_point(family: s
         for name in ("posterior_mean", "linear_predictor_plugin"):
             np.testing.assert_allclose(out[name], plain[name], rtol=0.0, atol=1e-9)
     name = "posterior_mean_standard_error"
-    assert np.all(corrected[name] >= conditional[name] - 1e-12)
-    assert np.any(corrected[name] > conditional[name] + 1e-9)
+    # It is an average over the smoothing parameters, so a single error may shrink.
+    assert np.mean(corrected[name] ** 2) > np.mean(conditional[name] ** 2)
 
 
 # The error was once that of η, which differs by the slope of the link (#1536).

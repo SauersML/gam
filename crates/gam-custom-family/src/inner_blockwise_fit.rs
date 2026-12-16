@@ -904,18 +904,13 @@ fn certified_reduced_face_candidate(
                 normalized_a.row_mut(row).mapv_inplace(|value| value / norm);
                 normalized_b[row] /= norm;
             }
-            let groups = unique.iter().copied().map(|row| vec![row]).collect();
-            let (a, b, groups, _dependence) =
-                gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-                    normalized_a,
-                    normalized_b,
-                    groups,
-                );
-            let representatives = groups
-                .into_iter()
-                .filter_map(|group| group.into_iter().min())
-                .collect();
-            Ok((a, b, representatives))
+            let kept =
+                gam_solve::active_set::independent_row_positions(normalized_a.view());
+            Ok((
+                normalized_a.select(ndarray::Axis(0), &kept),
+                normalized_b.select(ndarray::Axis(0), &kept),
+                kept.into_iter().map(|row| unique[row]).collect(),
+            ))
         };
     let model_gain = |delta: &Array1<f64>| {
         let h_delta = exact_hessian.dot(delta);
@@ -1040,7 +1035,7 @@ fn certified_reduced_face_candidate(
             // expensive part.
             //
             // (The redundancy itself is now also gone at its source: the scan
-            // in `rank_reduce_rows_pivoted_qr_with_dependence` reorthogonalizes,
+            // in `independent_row_positions` reorthogonalizes,
             // so it no longer keeps a row whose independence is an artifact of
             // its own accumulated loss of orthogonality. This path does not
             // depend on that — it is total over rank-deficient faces either
@@ -1535,18 +1530,11 @@ fn canonical_accepted_active_rows(
     let Some(constraints) = constraints else {
         return Ok(endpoint_active.to_vec());
     };
-    gam_solve::active_set::ConstraintSetReducedFace::reduced_face(
+    gam_solve::active_set::independent_tight_rows(
         constraints,
         accepted_beta.view(),
         gam_solve::active_set::ACTIVE_SET_WORKING_FACE_TOL,
     )
-    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))
-    .map(|face| {
-        face.representatives
-            .into_iter()
-            .map(|row| row.index())
-            .collect()
-    })
     .map_err(|error| {
         CustomFamilyError::trial_point(format!(
             "accepted constrained-Newton canonical face reduction failed: {error}"
@@ -3925,10 +3913,26 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
     // and the envelope ρ-gradient would not be the derivative of the value
     // (gam#3371). Whenever the family arms Φ and a joint Hessian exists, the
     // joint path owns the solve, single-block and separable alike.
+    //
+    // A penalty over all coefficients is the same case: the block-coordinate
+    // cycle steps on and measures each block's own penalties only, so it would
+    // return the mode without the joint one while the outer value prices it.
     let blocks_separable = specs.len() >= 2 && family.likelihood_blocks_uncoupled();
     let jeffreys_armed = family.joint_jeffreys_term_required();
+    let jointly_penalized = options
+        .joint_penalties
+        .as_deref()
+        .is_some_and(|bundle| !bundle.is_empty());
+    if jointly_penalized && !has_joint_exacthessian {
+        return Err(CustomFamilyError::trial_point(
+            "a joint penalty needs the family's exact joint Hessian: the block-by-block solve \
+             does not carry it"
+                .to_string(),
+        ));
+    }
     let use_joint_newton = has_joint_exacthessian
         && (jeffreys_armed
+            || jointly_penalized
             || ((specs.len() >= 2 || has_workspace_source) && !blocks_separable));
     let joint_workspace_requested = use_joint_newton && has_workspace_source;
     // Row-measure consistency for the outer-score subsample (gam#1135 HT path).

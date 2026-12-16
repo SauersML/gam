@@ -31,7 +31,7 @@ use crate::survival::location_scale::{
     residual_distribution_from_inverse_link,
 };
 use crate::transformation_normal::{TransformationNormalFamily, TransformationNormalFitResult};
-use crate::wiggle::{WigglePenaltyMetadata, canonical_wiggle_function_penalties};
+use crate::wiggle::{CentredWarp, WigglePenaltyMetadata};
 use gam_data::{DataSchema, EncodedDataset};
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::types::{
@@ -215,15 +215,11 @@ impl RealizedRawPenaltyTopology {
         // fitting and saved-model replay. This is not a guessed coefficient
         // ridge: these are the exact final-function penalties named by the
         // fitted topology, in the fitted LinkWiggle raw coefficient frame.
-        let canonical = canonical_wiggle_function_penalties(
-            knots,
-            degree,
-            &metadata.derivative_orders,
-            metadata.double_penalty,
-        )
-        .map_err(|reason| {
-            format!("failed to realize standard link-wiggle penalty topology: {reason}")
-        })?;
+        let canonical = CentredWarp::new(knots, degree)
+            .and_then(|warp| warp.penalties(&metadata.derivative_orders, metadata.double_penalty))
+            .map_err(|reason| {
+                format!("failed to realize standard link-wiggle penalty topology: {reason}")
+            })?;
         if canonical.metadata != *metadata {
             return Err(format!(
                 "standard link-wiggle penalty topology {:?} disagrees with the canonical topology {:?} rebuilt from the fitted knots and derivative orders",
@@ -391,16 +387,18 @@ fn glm_conformal_penalty(
 }
 
 /// The comparable REML/LAML criterion of a standard fit: its raw criterion
-/// plus the Tierney-Kadane normalizer over its realized penalty null space,
+/// plus the normalizer over its realized penalty null space,
 /// formed exactly as the saved payload forms it, so two fits of the same data
 /// at different basis resolutions are ranked on one scale (lower is better).
+/// Under constraints both criteria are those of the fits without them, and both
+/// fits have the same constraints, so they still rank each other.
 /// `Ok(None)` when the fit has no finite criterion.
 pub(crate) fn standard_fit_comparable_reml_score(
     result: &StandardFitResult,
 ) -> Result<Option<f64>, String> {
-    let Some(raw_reml_score) = result.fit.reml_score() else {
+    if result.fit.reml_score().is_none() {
         return Ok(None);
-    };
+    }
     let topology = RealizedRawPenaltyTopology::from_standard_fit(
         &result.design,
         result.wiggle_knots.as_ref(),
@@ -412,11 +410,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::estimate::comparable_reml_score(
-        raw_reml_score,
-        Some(null_space_dim),
-        Some(null_space_logdet),
-    )
+    result
+        .fit
+        .comparable_reml_score_over(null_space_dim, null_space_logdet)
 }
 
 /// Assemble the one canonical saved payload for a standard formula fit.
@@ -438,7 +434,6 @@ pub fn assemble_standard_payload(
         wiggle_knots,
         wiggle_degree,
         wiggle_penalty_metadata,
-        wiggle_saved_index_shift,
         ..
     } = result;
     fit.fitted_link = saved_link_state;
@@ -513,7 +508,6 @@ pub fn assemble_standard_payload(
     payload.linkwiggle_knots = wiggle_knots.map(|knots| knots.to_vec());
     payload.linkwiggle_degree = wiggle_degree;
     payload.linkwiggle_penalty_metadata = wiggle_penalty_metadata;
-    payload.link_wiggle_index_shift = wiggle_saved_index_shift;
     payload.set_training_feature_metadata(dataset.headers.clone(), dataset.feature_ranges());
     payload.resolved_termspec = Some(resolved_termspec);
     payload.basis_adequacy = basis_adequacy;
@@ -2655,7 +2649,6 @@ mod survival_payload_decline_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

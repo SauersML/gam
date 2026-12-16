@@ -32,27 +32,13 @@ pub(crate) fn wrap_to_period(x: f64, start: f64, period: f64) -> f64 {
 /// The uniform knots of `num_basis` cyclic B-splines on `[start, end)`, extended
 /// by `degree` knots past each end and anchored at the domain origin.
 ///
-/// Two symmetries compete here and are PROVABLY incompatible for any anchor
-/// that is a pure function of `(start, period)`:
-///
-/// * translation equivariance — shifting the data AND the declared domain by
-///   `c` must reproduce the identical design (the model cannot depend on the
-///   coordinate origin of the covariate, e.g. day-of-year vs days-since-epoch);
-/// * sub-knot seam invariance (#1593) — re-declaring `period_start` for FIXED
-///   data should leave the spanned function space unchanged.
-///
-/// Both transformations present to this function as the same input change
-/// (`start → start + c`), differing only in whether the data moved with it, so
-/// no data-independent anchor can satisfy both. The previous #1593 cure snapped
-/// the knots to the absolute lattice `{ m·h : m ∈ ℤ }` through the global zero
-/// — sub-knot seam invariant, but translation NON-equivariant: translating data
-/// and domain by a non-multiple of `h` (e.g. `0.37h`) left the knots pinned to
-/// the old lattice and changed the fitted function space (span residual ~12% of
-/// design energy). Translation equivariance is the property a regression basis
-/// must have, so the knots anchor at the DECLARED domain origin: `period_start`
-/// is an explicit gauge choice of the model specification, exactly like knot
-/// placement for an open spline. A whole-knot seam shift (`start → start + m·h`)
-/// remains an exact circulant relabel of the same basis.
+/// Shifting the data and the domain together must reproduce the design, because a
+/// model cannot depend on the covariate's origin; so the knots start at the declared
+/// domain origin. The origin is then part of the model, as knot placement is for an
+/// open spline: moving it for fixed data by less than a knot spacing changes the
+/// function space, and by whole spacings only relabels the basis (#1593). No anchor
+/// that depends on the domain alone can have both invariances, because it sees the
+/// same change of `start` either way.
 pub(crate) fn cyclic_uniform_knot_vector(
     start: f64,
     end: f64,
@@ -126,14 +112,7 @@ mod closure_tests {
     /// data AND the declared domain by the same offset `c` (including sub-knot
     /// offsets like `0.37h`) must reproduce the identical design row-for-row,
     /// because the model cannot depend on the coordinate origin of the
-    /// covariate. This is the symmetry the old absolute-lattice anchor
-    /// (`start − start.rem_euclid(h)`) broke: unless `c` was a multiple of the
-    /// knot spacing the knots stayed pinned to the old lattice while the data
-    /// moved, changing the fitted function space (~12% span residual at
-    /// `c = 0.37h`). It is mathematically incompatible with sub-knot
-    /// seam-shift invariance for a data-independent anchor (both present as
-    /// `start → start + c`), so `period_start` is an explicit gauge of the
-    /// model spec and the knots anchor at the declared domain origin.
+    /// covariate.
     #[test]
     fn cyclic_basis_translation_equivariant() {
         let degree = 3usize;

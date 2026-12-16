@@ -4,17 +4,25 @@ use gam::families::multinomial::{
     MultinomialSavedModel, MultinomialSpreadDecline, predict_multinomial_formula,
     predict_multinomial_formula_with_se,
 };
+use gam_problem::saved_model::saved_model_header;
 
-/// Load a model for a command that has no multinomial form.
+/// The kind of the saved model at `path`. A file that cannot be read has none: the caller's own load
+/// reports the error.
+pub(crate) fn saved_model_kind(path: &Path) -> Option<String> {
+    saved_model_header(&std::fs::read(path).ok()?).ok()?.kind
+}
+
+/// Load a model for a command that reads only models with one output. The Python package has the
+/// same commands for the others.
 pub(crate) fn load_formula_model(path: &Path, command: &str) -> CliResult<SavedModel> {
-    match Model::load(path)? {
-        Model::Formula(model) => Ok(model),
-        Model::Multinomial(_) => Err(format!(
-            "`gam {command}` does not support multinomial models; multinomial supports `fit` and \
-             `predict` (per-class softmax probabilities)"
-        )
-        .into()),
-    }
+    let (kind, supported) = match saved_model_kind(path).as_deref() {
+        Some(SAVED_MULTINOMIAL_KIND) => (SAVED_MULTINOMIAL_KIND, "`fit` and `predict`"),
+        Some(SAVED_RESPONSE_GEOMETRY_KIND) => {
+            (SAVED_RESPONSE_GEOMETRY_KIND, "`fit`, `predict` and `summary`")
+        }
+        _ => return Ok(SavedModel::load_from_path(path)?),
+    };
+    Err(format!("`gam {command}` does not support {kind} models; they support {supported}").into())
 }
 
 pub(crate) fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {

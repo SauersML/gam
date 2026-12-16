@@ -112,7 +112,7 @@ impl RadialScalarKind {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
                 let (phi, q, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu)?;
+                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu, 0.0)?;
                 Ok((phi, q, t))
             }
             RadialScalarKind::Duchon {
@@ -379,6 +379,17 @@ impl RadialScalarKind {
         matches!(
             self,
             RadialScalarKind::Duchon { .. } | RadialScalarKind::PureDuchon { .. }
+        )
+    }
+
+    /// Whether an exact `(φ, q, t)` is one exponential or logarithm and a short
+    /// polynomial, and so costs less than the three Clenshaw sums of a
+    /// [`radial_profile::RadialProfile`].
+    #[inline]
+    pub(crate) fn has_elementary_triplet(&self) -> bool {
+        matches!(
+            self,
+            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. }
         )
     }
 
@@ -745,6 +756,86 @@ impl DenseDesignOperator for StreamingMaternEvaluator {
     }
 }
 
+/// `X·T` for a sparse `X`.
+fn sparse_product(x: &SparseColMat<usize, f64>, transform: &Array2<f64>) -> Array2<f64> {
+    let mut product = Array2::<f64>::zeros((x.nrows(), transform.ncols()));
+    let (symbolic, values) = x.parts();
+    // Entries in row order, so that each task owns the rows it writes.
+    let mut row_starts = vec![0usize; x.nrows() + 1];
+    for &row in symbolic.row_idx() {
+        row_starts[row + 1] += 1;
+    }
+    for row in 0..x.nrows() {
+        row_starts[row + 1] += row_starts[row];
+    }
+    let mut next = row_starts.clone();
+    let mut entries = vec![(0usize, 0.0_f64); values.len()];
+    for column in 0..x.ncols() {
+        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+            let slot = &mut next[symbolic.row_idx()[entry]];
+            entries[*slot] = (column, values[entry]);
+            *slot += 1;
+        }
+    }
+    product
+        .axis_chunks_iter_mut(Axis(0), ROWS_PER_TASK)
+        .into_par_iter()
+        .zip(row_starts[..x.nrows()].par_chunks(ROWS_PER_TASK))
+        .enumerate()
+        .for_each(|(task, (mut block, starts))| {
+            for (offset, mut out) in block.rows_mut().into_iter().enumerate() {
+                let end = row_starts[task * ROWS_PER_TASK + offset + 1];
+                for &(column, value) in &entries[starts[offset]..end] {
+                    out.scaled_add(value, &transform.row(column));
+                }
+            }
+        });
+    product
+}
+
+/// `X·T` as a dense matrix that keeps `X` and `T` beside it, so that a solver
+/// that works through them never pays for the fill.
+fn sparse_product_design(
+    x: &gam_linalg::matrix::SparseDesignMatrix,
+    transform: &Array2<f64>,
+) -> gam_linalg::matrix::DenseDesignMatrix {
+    let product = sparse_product(x, transform);
+    gam_linalg::matrix::DenseDesignMatrix::from_sparse_product(product, x, transform)
+}
+
+/// The design `X·T`: a matrix while `n × p` numbers fit the memory ceiling, an
+/// operator over `X` above it.
+pub(crate) fn charted_design(
+    design: DesignMatrix,
+    transform: &Array2<f64>,
+) -> Result<DesignMatrix, BasisError> {
+    if auto_streaming_chunk_size_for_dense(design.nrows(), transform.ncols()).is_some() {
+        return lazy_charted_design(design, transform);
+    }
+    Ok(DesignMatrix::Dense(match &design {
+        DesignMatrix::Sparse(sparse) => sparse_product_design(sparse, transform),
+        DesignMatrix::Dense(dense) => {
+            gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(&dense.to_dense(), transform))
+        }
+    }))
+}
+
+/// The design `X·T` as an operator over `X`.
+pub(crate) fn lazy_charted_design(
+    design: DesignMatrix,
+    transform: &Array2<f64>,
+) -> Result<DesignMatrix, BasisError> {
+    let inner = match design {
+        DesignMatrix::Dense(inner) => inner,
+        sparse => gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(sparse)),
+    };
+    let operator = CoefficientTransformOperator::new(inner, transform.clone())
+        .map_err(|reason| BasisError::InvalidInput(reason.to_string()))?;
+    Ok(DesignMatrix::Dense(
+        gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)),
+    ))
+}
+
 /// The design `B(x)·T` of a one-dimensional B-spline smooth, evaluated from its
 /// points whenever it is used.
 ///
@@ -799,19 +890,12 @@ impl BandedRowsDesign {
         if auto_streaming_chunk_size_for_dense(self.nrows(), self.ncols()).is_some() {
             return DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(self)));
         }
+        let sparse = gam_linalg::matrix::SparseDesignMatrix::new(
+            self.rows.sparse(self.data.view()),
+        );
         match &self.transform {
-            None => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
-                self.rows.sparse(self.data.view()),
-            )),
-            // The product keeps `B` and `T` beside it: a solver that can work
-            // through them never pays for the fill.
-            Some(transform) => {
-                DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from_sparse_product(
-                    self.to_dense(),
-                    &gam_linalg::matrix::SparseDesignMatrix::new(self.rows.sparse(self.data.view())),
-                    transform,
-                ))
-            }
+            None => DesignMatrix::Sparse(sparse),
+            Some(transform) => DesignMatrix::Dense(sparse_product_design(&sparse, transform)),
         }
     }
 
@@ -1193,40 +1277,24 @@ impl StreamingRadialState {
             }
             r2.sqrt()
         };
-        let profile = if total >= RADIAL_PROFILE_MIN_PAIRS {
-            let mut r_lo = f64::INFINITY;
-            let mut r_hi = 0.0_f64;
-            for i in 0..n {
-                for j in 0..n_knots {
-                    let r = pair_radius(i, j);
-                    if r > 0.0 {
-                        r_lo = r_lo.min(r);
-                        r_hi = r_hi.max(r);
-                    }
-                }
-            }
-            if r_lo.is_finite() && r_hi > r_lo {
-                radial_profile::RadialProfile::build(&self.radial_kind, r_lo, r_hi)
-            } else {
-                None
-            }
-        } else {
+        // The low-dimensional hybrid Duchon carriers are exact per pair, so a
+        // scalar sweep over them would not read a profile.
+        let exact_scalar_carrier =
+            matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
+                && self
+                    .radial_kind
+                    .uses_algebraic_per_axis_collision_carrier();
+        let profile = if exact_scalar_carrier {
             None
+        } else {
+            radial_profile::RadialProfile::for_sweep(&self.radial_kind, total, || {
+                radial_profile::radius_range(0..n, n_knots, &pair_radius)
+            })
         };
         for i in 0..n {
             let row_off = i * n_knots;
             for j in 0..n_knots {
                 let r = pair_radius(i, j);
-                let exact_scalar_carrier = matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
-                    && matches!(
-                        self.radial_kind,
-                        RadialScalarKind::Duchon {
-                            p_order,
-                            s_order,
-                            dim,
-                            ..
-                        } if !duchon_hybrid_stable_integral_applies(p_order, s_order, dim)
-                );
                 let exact_axis_collision = matches!(
                     self.axis_mode,
                     StreamingAxisMode::PerAxis { .. }

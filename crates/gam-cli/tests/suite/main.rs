@@ -37,8 +37,6 @@ mod formula_dsl_surface;
 #[cfg(test)]
 mod frontend_payload_parity_2470;
 #[cfg(test)]
-mod joint_events_reload_2961;
-#[cfg(test)]
 mod regression_bspline_nonzero_anchor_pin_2297;
 #[cfg(test)]
 mod regression_predict_cli_surfaces_covariance_provenance;
@@ -52,5 +50,7 @@ mod report_smooth_curve;
 mod transformation_normal_prediction;
 #[cfg(test)]
 mod royston_parmar_survival_band_3560;
+#[cfg(test)]
+mod saved_event_history;
 #[cfg(test)]
 mod survival_predict_std_error_is_response_scale;

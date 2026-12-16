@@ -62,6 +62,10 @@ impl PyPredictOptions {
         {
             return Err(format!("prediction interval must be in (0, 1); got {level}"));
         }
+        if observation_interval && interval.is_none() {
+            return Err("observation_interval=True needs interval=, the coverage of both bands"
+                .to_string());
+        }
         Ok(Self {
             interval,
             time_grid,
@@ -112,6 +116,10 @@ fn predict_encoded_table_impl(
     mut options: PyPredictOptions,
 ) -> Result<TablePrediction, ModelFrameError> {
     let model_class = model.predict_model_class();
+    if options.observation_interval {
+        gam_predict::interval_policy::require_observation_band(model)
+            .map_err(ModelFrameError::Other)?;
+    }
     // A survival prediction evaluates every row at the caller's own times when it
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
@@ -211,22 +219,12 @@ fn predict_columns(
     let offset = resolve_offset_column(&dataset, &col_map, model.offset_column.as_deref())?;
     let offset_noise =
         resolve_offset_column(&dataset, &col_map, model.noise_offset_column.as_deref())?;
-    // Resolve the analytic prior-weights column from the PREDICTION frame exactly
-    // as `generative_replicates_impl`/`sample_replicates` does (#2077). A weighted
-    // Gaussian fit has `Var(y_i) = σ²/w_i`, so the analytic observation
-    // (prediction) interval's conditional response variance is per-row `σ̂²/w_i`,
-    // not the pooled scalar `σ̂²` broadcast to every row. `resolve_weight_column`
-    // returns unit weights when the model carried no weight column, and we only
-    // forward weights when the model was actually fitted with a weight column that
-    // is present in the prediction frame — so unweighted fits stay byte-identical
-    // and a missing column degrades to unit weights (the correct default).
-    let weight_column = model
-        .weight_column
-        .as_deref()
-        .filter(|name| col_map.contains_key(*name));
-    let observation_prior_weights = match weight_column {
-        Some(_) => Some(resolve_weight_column(&dataset, &col_map, weight_column)?),
-        None => None,
+    // A new observation of weight `w` has the variance `σ²/w`, so its band needs the weight.
+    let observation_prior_weights = match model.weight_column.as_deref() {
+        Some(name) if options.observation_interval => {
+            Some(resolve_weight_column(&dataset, &col_map, Some(name))?)
+        }
+        _ => None,
     };
     let predict_input = build_predict_input_for_model(
         &model,
@@ -298,10 +296,7 @@ fn predict_columns(
         interval: options.interval,
         covariance_mode,
         observation_interval: options.observation_interval,
-        // Weighted-Gaussian observation band is heteroscedastic in the per-row
-        // prior weight `Var(y_i) = σ̂²/w_i` (#2077); unweighted fits pass `None`
-        // and stay byte-identical.
-        observation_prior_weights: observation_prior_weights.clone(),
+        observation_prior_weights,
         extrapolation_variance,
         // This entry point exposes no plug-in switch, so a curved link always
         // reports the posterior mean (SPEC: it is always the default).
@@ -567,7 +562,7 @@ fn survival_band_covariance_mode(
 /// `calibration_rows` fold — which must contain the
 /// response column. The returned interval carries finite-sample marginal
 /// coverage `≥ conformal_level` regardless of model misspecification.
-#[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None, observation_interval=false))]
+#[pyfunction(signature = (model, rows, calibration_rows, conformal_level, covariance_mode=None))]
 fn predict_table_conformal(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
@@ -575,7 +570,6 @@ fn predict_table_conformal(
     calibration_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
     covariance_mode: Option<&str>,
-    observation_interval: bool,
 ) -> PyResult<PyObject> {
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
@@ -588,7 +582,6 @@ fn predict_table_conformal(
             calibration,
             conformal_level,
             covariance_mode,
-            observation_interval,
         )
     })?;
     prediction_payload_into_py(py, payload)
@@ -600,7 +593,6 @@ fn predict_encoded_table_conformal_impl(
     calibration: EncodedDataset,
     conformal_level: f64,
     covariance_mode: Option<gam_predict::InferenceCovarianceMode>,
-    observation_interval: bool,
 ) -> Result<PredictionPayload, String> {
     let test_col_map = dataset.column_map();
     let test_offset =
@@ -637,7 +629,6 @@ fn predict_encoded_table_conformal_impl(
         },
         conformal_level,
         covariance_mode,
-        observation_interval,
     )?;
     Ok(PredictionPayload {
         columns,
@@ -986,13 +977,18 @@ fn affine_design_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let (affine, matrix) = detach_py_result(py, "affine_design_table", move || {
+    let (affine, matrix, gradient) = detach_py_result(py, "affine_design_table", move || {
         let affine = gam_predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
         let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
-        Ok((affine, matrix))
+        let gradient = affine.learned_link_gradient(&matrix);
+        Ok((affine, matrix, gradient))
     })?;
+    let matrix = matrix.into_pyarray(py);
+    // Without a learned link the predictor is linear in its coefficients: the matrix is its gradient.
+    let gradient = gradient.map_or_else(|| matrix.clone(), |gradient| gradient.into_pyarray(py));
     let out = PyDict::new(py);
-    out.set_item("matrix", matrix.into_pyarray(py))?;
+    out.set_item("matrix", matrix)?;
+    out.set_item("eta_gradient", gradient)?;
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;

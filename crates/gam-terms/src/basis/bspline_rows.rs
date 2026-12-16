@@ -76,24 +76,6 @@ pub(crate) trait BandedRows: std::fmt::Debug + Send + Sync {
         }
     }
 
-    /// The row at `x` with all `ncols` entries written out.
-    fn full_row(&self, x: f64, out: &mut [f64]) -> Result<(), BasisError> {
-        if out.len() != self.ncols() {
-            crate::bail_dim_basis!(
-                "a basis row of {} columns cannot be written to a buffer of length {}",
-                self.ncols(),
-                out.len()
-            );
-        }
-        let mut row = vec![0.0; self.support()];
-        let first = self.row(x, &mut row);
-        out.fill(0.0);
-        for (offset, &value) in row.iter().enumerate() {
-            out[self.column(first, offset)] = value;
-        }
-        Ok(())
-    }
-
     fn dense(&self, data: ArrayView1<'_, f64>) -> Array2<f64> {
         let ncols = self.ncols();
         let data = data.as_standard_layout();
@@ -399,6 +381,10 @@ mod tests {
     use super::*;
     use ndarray::Array1;
 
+    fn row_at(rows: &dyn BandedRows, x: f64) -> Vec<f64> {
+        rows.dense(ndarray::aview1(&[x])).into_iter().collect()
+    }
+
     /// `B_{i,degree}^{(order)}(x)` straight from the recursive definition, with
     /// no local support, span search or reused level. `from_left` takes the
     /// degree-0 functions on `(t_i, t_{i+1}]` instead of `[t_i, t_{i+1})`.
@@ -528,9 +514,8 @@ mod tests {
                 let rows = BsplineRows::new(case.knots.view(), case.degree, order).unwrap();
                 let (_, right) = rows.domain();
                 let knots = case.knots.as_slice().unwrap();
-                let mut got = vec![0.0; rows.ncols()];
                 for x in domain_points(&rows) {
-                    rows.full_row(x, &mut got).unwrap();
+                    let got = row_at(&rows, x);
                     let want: Vec<f64> = (0..rows.ncols())
                         .map(|i| by_definition(knots, i, case.degree, order, x, x == right))
                         .collect();
@@ -550,10 +535,7 @@ mod tests {
     fn rows_outside_the_domain_continue_the_boundary() {
         for case in cases() {
             let at = |order: usize, x: f64| {
-                let rows = BsplineRows::new(case.knots.view(), case.degree, order).unwrap();
-                let mut out = vec![0.0; rows.ncols()];
-                rows.full_row(x, &mut out).unwrap();
-                out
+                row_at(&BsplineRows::new(case.knots.view(), case.degree, order).unwrap(), x)
             };
             let linear = case.name.starts_with("clamped");
             let (left, right) = BsplineRows::new(case.knots.view(), case.degree, 0)
@@ -603,10 +585,8 @@ mod tests {
                         assert_eq!(values[slot], dense[[pattern.row_idx()[slot], column]]);
                     }
                 }
-                let mut row = vec![0.0; rows.ncols()];
                 for (index, &x) in data.iter().enumerate().step_by(41) {
-                    rows.full_row(x, &mut row).unwrap();
-                    assert_eq!(dense.row(index).to_vec(), row);
+                    assert_eq!(dense.row(index).to_vec(), row_at(rows, x));
                 }
             }
         }
@@ -629,7 +609,6 @@ mod tests {
                 for order in 0..degree {
                     let rows =
                         PeriodicBsplineRows::new(origin, period, degree, num_basis, order).unwrap();
-                    let mut got = vec![0.0; num_basis];
                     for step in 0..60 {
                         let phase = step as f64 * num_basis as f64 / 60.0 + 0.013;
                         let want: Vec<f64> = (0..num_basis)
@@ -646,7 +625,7 @@ mod tests {
                             .collect();
                         for turns in [-3.0, 0.0, 1.0] {
                             let x = origin + phase / cells_per_unit + turns * period;
-                            rows.full_row(x, &mut got).unwrap();
+                            let got = row_at(&rows, x);
                             for (column, (got, want)) in got.iter().zip(&want).enumerate() {
                                 assert!(
                                     (got - want).abs() < 1e-11,
@@ -656,10 +635,8 @@ mod tests {
                             }
                         }
                     }
-                    let mut start = vec![0.0; num_basis];
-                    rows.full_row(origin, &mut start).unwrap();
-                    rows.full_row(origin + period, &mut got).unwrap();
-                    assert_eq!(start, got, "the seam is one point");
+                    let (start, end) = (row_at(&rows, origin), row_at(&rows, origin + period));
+                    assert_eq!(start, end, "the seam is one point");
                 }
             }
         }

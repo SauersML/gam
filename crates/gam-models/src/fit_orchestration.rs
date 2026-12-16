@@ -77,7 +77,7 @@ use gam_problem::{
     ResponseColumnKind, ResponseFamily, SasLinkSpec, StandardLink, WigglePenaltyConfig,
 };
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
 use serde_json::Value as JsonValue;
 
@@ -133,7 +133,6 @@ mod entry;
 mod error;
 mod exact_gaussian;
 mod expectile;
-mod falling_link;
 mod fast_paths;
 mod fit;
 mod fit_config;

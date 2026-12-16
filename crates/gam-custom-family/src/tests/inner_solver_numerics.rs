@@ -3355,89 +3355,6 @@ pub(crate) fn quadratic_linear_constraints_refuse_a_metric_with_no_unique_minimi
     );
 }
 
-#[test]
-pub(crate) fn rank_reduce_drops_exactly_dependent_row() {
-    // Row 3 = Row 1 + Row 2 exactly. Rank reduction should drop it. It is a
-    // GENERAL-POSITION dependent (cos = 1/√2 with each representative, parallel
-    // to neither), so under the (A)-strict `ReducedFace` contract it is dropped
-    // outright with NO group entry — it carries no phantom distributed dual and
-    // re-enters via the next feasibility scan (#2378). The former loose merge
-    // folded it into whichever kept row it was most positively aligned with.
-    let a = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0],];
-    let b = array![0.0, 0.0, 0.0];
-    let member_constraint_ids = vec![vec![0], vec![1], vec![2]];
-    let (a_out, b_out, member_constraint_ids_out, _) =
-        gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-            a,
-            b,
-            member_constraint_ids,
-        );
-    assert_eq!(
-        a_out.nrows(),
-        2,
-        "should keep 2 independent rows, got {}",
-        a_out.nrows()
-    );
-    assert_eq!(b_out.len(), 2);
-    // The general-position third row carries NO group entry: only the two
-    // independent representatives remain.
-    let total_constraint_ids: usize = member_constraint_ids_out.iter().map(|g| g.len()).sum();
-    assert_eq!(
-        total_constraint_ids, 2,
-        "a general-position dependent must be dropped, not merged into a group"
-    );
-}
-
-/// A parallel dependent (Row 3 = 2·Row 1) IS still folded into its
-/// representative's group under the (A)-strict contract — it is the same
-/// half-space up to positive scale, so its whole-group release is well defined.
-#[test]
-pub(crate) fn rank_reduce_merges_parallel_dependent_row() {
-    let a = array![[1.0, 0.0], [0.0, 1.0], [2.0, 0.0],];
-    let b = array![0.0, 0.0, 0.0];
-    let member_constraint_ids = vec![vec![0], vec![1], vec![2]];
-    let (a_out, _b_out, member_constraint_ids_out, _) =
-        gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-            a,
-            b,
-            member_constraint_ids,
-        );
-    assert_eq!(a_out.nrows(), 2, "rank is 2");
-    // Row 2 is parallel to row 0, so all three ids survive in the groups.
-    let total_constraint_ids: usize = member_constraint_ids_out.iter().map(|g| g.len()).sum();
-    assert_eq!(
-        total_constraint_ids, 3,
-        "an exactly-parallel dependent stays grouped with its representative"
-    );
-    // Its group holds both {0, 2}.
-    assert!(
-        member_constraint_ids_out
-            .iter()
-            .any(|g| g.contains(&0) && g.contains(&2)),
-        "parallel rows 0 and 2 share a group: {member_constraint_ids_out:?}"
-    );
-}
-
-#[test]
-pub(crate) fn rank_reduce_preserves_full_rank_matrix() {
-    let a = array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0],];
-    let b = array![0.0, 0.0, 0.0];
-    let member_constraint_ids = vec![vec![0], vec![1], vec![2]];
-    let (a_out, b_out, member_constraint_ids_out, _) =
-        gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-            a,
-            b,
-            member_constraint_ids,
-        );
-    // All three rows are independent in R^2 (but we only have rank 2).
-    // The first two span R^2, so row 3 = row 1 + row 2 is dependent — and
-    // general-position (parallel to neither rep), so it is dropped with no group.
-    assert_eq!(a_out.nrows(), 2);
-    assert_eq!(b_out.len(), 2);
-    let total_constraint_ids: usize = member_constraint_ids_out.iter().map(|g| g.len()).sum();
-    assert_eq!(total_constraint_ids, 2);
-}
-
 /// gam#1088 fail-loudly contract, constrained arm. A `NaN` in an exact-Newton
 /// block Hessian is invalid math — the family's analytic second derivative
 /// violated its own contract — so the constrained block solve must refuse it at
@@ -6118,9 +6035,8 @@ pub(crate) fn joint_objective_roundoff_slack_accepts_large_scale_wobble() {
 }
 
 #[test]
-pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
+pub(crate) fn joint_objective_floor_only_accepts_unresolvable_model_steps() {
     let old_objective = 1.218942e5_f64;
-    let objective_tol = 1e-6 * (1.0 + old_objective.abs());
     let actual_reduction = -3.783e-10;
     let predicted_reduction = 9.481e-15;
     let trial_objective = old_objective - actual_reduction;
@@ -6130,7 +6046,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             trial_objective,
             actual_reduction,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "the repeated large-scale roundoff wobble should terminate immediately"
@@ -6142,7 +6057,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             old_objective + 2.0,
             -2.0,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "real objective increases must still be rejected"
@@ -6152,11 +6066,16 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             old_objective,
             trial_objective,
             actual_reduction,
-            10.0 * objective_tol,
-            objective_tol,
+            1e-8,
             0.0,
         ),
-        "non-negligible predicted progress must not be hidden by the floor exit"
+        "predicted progress the objective resolves must not be hidden by the floor exit"
+    );
+    // A latent-binary fit repeated this cycle more than 800 times: the promise is
+    // below the inner tolerance but above what the settlement accepts.
+    assert!(
+        !joint_objective_floor_reached(13.0, 13.0 + 3.304e-13, -3.304e-13, 4.838e-13, 0.0),
+        "a promise above the objective's resolution is a step to take"
     );
     // A positive-but-noise-level `actual_reduction` must NOT trigger the
     // floor (asymmetric guard). At rank-deficient optima the outer-gradient
@@ -6173,7 +6092,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             positive_noise_trial,
             positive_noise_actual,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "positive-noise reductions must NOT trigger the floor; symmetric exit breaks rank-deficient FD identity"

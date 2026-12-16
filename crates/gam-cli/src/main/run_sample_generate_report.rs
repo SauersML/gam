@@ -356,6 +356,9 @@ pub(crate) fn run_generate_unified(
 }
 
 pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
+    if saved_model_kind(&args.model).as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
+        return run_summary_response_geometry(&args);
+    }
     let model = load_formula_model(&args.model, "summary")?;
     let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
     // `--json` prints the payload itself, the document gamfit's
@@ -626,14 +629,9 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                             else {
                                 break;
                             };
-                            let gam::basis::PenaltySource::Other(label) = &info.penalty.source
+                            let gam::basis::PenaltySource::MeasureJetScale { level } =
+                                info.penalty.source
                             else {
-                                continue;
-                            };
-                            let Some(level_txt) = label.strip_prefix("measure_jet_scale_") else {
-                                continue;
-                            };
-                            let Ok(level) = level_txt.parse::<usize>() else {
                                 continue;
                             };
                             let Some(&c_raw) = raw_penalty_normalization_scales.get(level) else {

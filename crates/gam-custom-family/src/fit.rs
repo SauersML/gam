@@ -238,15 +238,11 @@ pub(crate) struct BlockwiseFitAssembly<'a> {
     /// joint-penalized family (the multinomial centered metric) can recover its
     /// converged smoothing. `None` for every per-block-only family.
     pub(crate) joint_log_lambdas: Option<Array1<f64>>,
-    /// First-order ρ-uncertainty smoothing correction `C` (in the REDUCED
-    /// coefficient frame; lifted through the gauge alongside the conditional
-    /// covariance) with its typed provenance (#2346). `V_c = V_cond + C` is
-    /// published as `beta_covariance_corrected`. `None` when no outer ρ
-    /// curvature was retained or the interior V_ρ is not honestly finite.
-    pub(crate) smoothing_corrected: Option<(
-        Array2<f64>,
-        gam_solve::model_types::SmoothingCorrectionMethod,
-    )>,
+    /// The smoothing correction and the covariance it gives (#2346), in the
+    /// REDUCED coefficient frame; lifted through the gauge alongside the
+    /// conditional covariance. `None` when no outer ρ curvature was retained
+    /// or the interior V_ρ is not honestly finite.
+    pub(crate) smoothing_corrected: Option<crate::covariance::SmoothingCorrected>,
     /// Why no correction was minted on a fit that selected ρ (#2677).
     pub(crate) smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
     /// Which rule selected the coefficient mode the fit reports (#2366, #2661).
@@ -255,6 +251,15 @@ pub(crate) struct BlockwiseFitAssembly<'a> {
     /// published on `FitArtifacts::improper_penalty_null_posterior`.
     pub(crate) improper_penalty_null_posterior:
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
+}
+
+/// The outer coordinates that the certificate holds at a rail, of the search box or at an
+/// asymptote.
+fn railed_coordinates(
+    certificate: &gam_solve::rho_optimizer::OuterCriterionCertificate,
+) -> Vec<usize> {
+    let asymptotes = certificate.stationarity.rails().iter().map(|rail| rail.index);
+    certificate.lambdas_railed.iter().copied().chain(asymptotes).collect()
 }
 
 /// The family's classical deviance at the converged mode, as a typed
@@ -304,10 +309,18 @@ pub(crate) fn assemble_custom_family_fit_result(
             let block_states = lift_block_states_to_raw(canonical, inner.block_states);
             let (covariance_conditional, geometry) =
                 lift_fit_geometry_to_raw(canonical, covariance_conditional, geometry)?;
-            // The correction is a coefficient-space bilinear form exactly like
+            // The corrections are coefficient-space bilinear forms exactly like
             // the conditional covariance: same gauge congruence (#2346).
-            let smoothing_corrected = smoothing_corrected
-                .map(|(c, method)| (canonical.gauge.lift_covariance(&c), method));
+            let smoothing_corrected =
+                smoothing_corrected.map(|corrected| crate::covariance::SmoothingCorrected {
+                    correction: canonical.gauge.lift_covariance(&corrected.correction),
+                    first_order: corrected
+                        .first_order
+                        .as_ref()
+                        .map(|first_order| canonical.gauge.lift_covariance(first_order)),
+                    covariance: canonical.gauge.lift_covariance(&corrected.covariance),
+                    ..corrected
+                });
             (
                 block_states,
                 covariance_conditional,
@@ -2410,6 +2423,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             mut geometry,
             reported_beta,
             improper_penalty_null_posterior,
+            ..
         } = posterior;
         let reml_term = if options.use_remlobjective {
             let logdet_h = inner
@@ -3465,6 +3479,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        likelihood,
     } = posterior;
     let rho_star_physical = expand_labeled_log_lambdas(&rho_star, &label_layout)?;
     let physical_lambdas = exact_lambdas_from_log_strengths(
@@ -3500,49 +3515,37 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // EDF. `None` (no allocation) for every per-block-only family.
     let joint_log_lambdas = (!label_layout.joint_specs.is_empty())
         .then(|| Array1::from(label_layout.joint_log_lambdas(&rho_star)));
-    // #2346: first-order ρ-uncertainty smoothing correction for the joint
-    // coefficient covariance, from the SAME analytic outer ρ-Hessian the
-    // certificate judged. Rail coordinates (box rails + typed AsymptoteRail
-    // rails) have no finite ρ-variance and are excluded (#2337 Thm 2.3);
-    // directions under the certificate's gradient floor are dropped from V_ρ,
+    // #2346: what the uncertainty of the strengths adds to the coefficients'
+    // covariance, from the SAME analytic outer ρ-Hessian the certificate judged.
+    // Directions under the certificate's gradient floor are dropped from V_ρ,
     // and a refused interior yields a typed absence, never an error.
     let (smoothing_corrected, smoothing_correction_absence) = match (
         covariance_conditional.as_ref(),
         certified_outer.final_hessian(),
     ) {
         (Some(v_cond), Some(outer_hessian)) => {
-            let certificate = certified_outer.criterion_certificate();
-            let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-            for rail in certificate.stationarity.rails() {
-                if !excluded.contains(&rail.index) {
-                    excluded.push(rail.index);
-                }
-            }
             let no_gradient = Array1::<f64>::zeros(0);
-            match crate::covariance::joint_smoothing_correction(
+            match crate::covariance::smoothing_corrected(
+                &geometry,
                 v_cond,
-                specs,
-                &label_layout,
-                &rho_star,
-                &inner.block_states,
-                outer_hessian,
-                certified_outer.final_gradient().unwrap_or(&no_gradient),
-                &excluded,
+                likelihood,
+                &crate::covariance::OuterOptimum {
+                    specs,
+                    per_block_log_lambdas: &per_block,
+                    joint_penalties: final_options.joint_penalties.as_deref(),
+                    outer_of: &label_layout.evaluator_to_outer(),
+                    rho: &rho_star,
+                    psi_scores: None,
+                    hessian: outer_hessian,
+                    gradient: certified_outer.final_gradient().unwrap_or(&no_gradient),
+                    excluded: &railed_coordinates(certified_outer.criterion_certificate()),
+                },
             )
             .map_err(|reason| CustomFamilyError::Optimization {
                 context: "fit_custom_family smoothing correction",
                 reason: reason.to_string(),
             })? {
-                Ok((correction, active_rank)) => (
-                    Some((
-                        correction,
-                        gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                            active_rank,
-                            rho_dimension: rho_star.len(),
-                        },
-                    )),
-                    None,
-                ),
+                Ok(corrected) => (Some(corrected), None),
                 Err(absence) => (None, Some(absence)),
             }
         }
@@ -3570,42 +3573,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         }
         (None, _) => (None, None),
     };
-    // gam#3229: a constrained posterior publishes the θ-mixture of its truncated node laws as
-    // its smoothing-corrected posterior, over the same `V_ρ` the first-order `C` above was
-    // minted from; `C` stays the channel the corrected-EDF reads.
-    let (smoothing_corrected, smoothing_correction_absence) =
-        match (smoothing_corrected, certified_outer.final_hessian()) {
-            (Some(corrected), Some(outer_hessian)) => {
-                let certificate = certified_outer.criterion_certificate();
-                let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                for rail in certificate.stationarity.rails() {
-                    if !excluded.contains(&rail.index) {
-                        excluded.push(rail.index);
-                    }
-                }
-                let no_gradient = Array1::<f64>::zeros(0);
-                let drifts = crate::covariance::outer_precision_drifts(
-                    specs,
-                    &rho_star,
-                    &label_layout.physical_to_outer,
-                    &label_layout.joint_specs,
-                    &label_layout.joint_to_outer,
-                    geometry.penalized_hessian.as_array().nrows(),
-                )?;
-                match crate::covariance::attach_constrained_smoothing_mixture(
-                    &mut geometry,
-                    &drifts,
-                    outer_hessian,
-                    certified_outer.final_gradient().unwrap_or(&no_gradient),
-                    &excluded,
-                    0,
-                )? {
-                    None => (Some(corrected), None),
-                    Some(absence) => (None, Some(absence)),
-                }
-            }
-            (corrected, _) => (corrected, smoothing_correction_absence),
-        };
     install_reported_posterior_mean(
         family,
         specs,
@@ -3866,6 +3833,7 @@ fn fit_custom_family_user_fixed_log_lambdas_impl<
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        ..
     } = posterior;
     install_reported_posterior_mean(
         family,
@@ -4120,8 +4088,9 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        likelihood,
     } = posterior;
-    // #2677: first-order hyperparameter-uncertainty correction over the full
+    // #2677: the hyperparameter-uncertainty correction over the full
     // certified outer coordinate θ = [ρ | ψ], from the SAME analytic outer
     // Hessian the certificate judged and the ψ scores the owning evaluation
     // assembled. A user-fixed mode has no outer uncertainty to propagate.
@@ -4130,7 +4099,6 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
         certified_outer,
     ) {
         (Some(v_cond), Some(outer)) if !rho.is_empty() || !hyper_values.is_empty() => {
-            let theta_dimension = rho.len() + hyper_values.len();
             let psi_dimension = hyper_values.len();
             match (outer.final_hessian(), psi_scores.as_ref()) {
                 (None, _) => (
@@ -4150,91 +4118,39 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
                     ),
                 ),
                 (Some(outer_hessian), recorded) => {
-                    let no_psi_scores = Array2::<f64>::zeros((v_cond.nrows(), 0));
-                    let scores = recorded.unwrap_or(&no_psi_scores);
-                    if scores.ncols() != psi_dimension {
+                    let columns = recorded.map_or(0, |scores| scores.ncols());
+                    if columns != psi_dimension {
                         return Err(CustomFamilyError::DimensionMismatch {
                             reason: format!(
-                                "owned-mode smoothing correction: {} psi score column(s) for {psi_dimension} family hyperparameter(s)",
-                                scores.ncols()
+                                "owned-mode smoothing correction: {columns} psi score column(s) for {psi_dimension} family hyperparameter(s)",
                             ),
                         });
                     }
-                    let certificate = outer.criterion_certificate();
-                    let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                    for rail in certificate.stationarity.rails() {
-                        if !excluded.contains(&rail.index) {
-                            excluded.push(rail.index);
-                        }
-                    }
                     let no_gradient = Array1::<f64>::zeros(0);
-                    match crate::covariance::owned_mode_smoothing_correction(
+                    let outer_of: Vec<Option<usize>> = (0..rho.len()).map(Some).collect();
+                    match crate::covariance::smoothing_corrected(
+                        &geometry,
                         v_cond,
-                        specs,
-                        &rho,
-                        &inner.block_states,
-                        scores,
-                        outer_hessian,
-                        outer.final_gradient().unwrap_or(&no_gradient),
-                        &excluded,
-                        inner.active_constraints.is_none(),
+                        likelihood,
+                        &crate::covariance::OuterOptimum {
+                            specs,
+                            per_block_log_lambdas: &per_block,
+                            joint_penalties: options.joint_penalties.as_deref(),
+                            outer_of: &outer_of,
+                            rho: &rho,
+                            psi_scores: recorded,
+                            hessian: outer_hessian,
+                            gradient: outer.final_gradient().unwrap_or(&no_gradient),
+                            excluded: &railed_coordinates(outer.criterion_certificate()),
+                        },
                     )? {
-                        Ok((correction, active_rank)) => (
-                            Some((
-                                correction,
-                                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                    active_rank,
-                                    rho_dimension: theta_dimension,
-                                },
-                            )),
-                            None,
-                        ),
+                        Ok(corrected) => (Some(corrected), None),
                         Err(absence) => (None, Some(absence)),
                     }
                 }
             }
         }
         _ => (None, None),
-    };
-    // gam#3229: a constrained posterior publishes the θ-mixture of its truncated node laws as
-    // its smoothing-corrected posterior, over the same `V_ρ` the first-order `C` above was
-    // minted from; `C` stays the channel the corrected-EDF reads.
-    let (smoothing_corrected, smoothing_correction_absence) = match (
-        smoothing_corrected,
-        certified_outer.and_then(|outer| outer.final_hessian()),
-    ) {
-        (Some(corrected), Some(outer_hessian)) => {
-            let outer = certified_outer.ok_or_else(|| CustomFamilyError::Optimization {
-                context: "fit_custom_family_fixed_log_lambdas_from_owned_mode smoothing mixture",
-                reason: "a certified outer Hessian was read without its certified outer optimum"
-                    .to_string(),
-            })?;
-            let certificate = outer.criterion_certificate();
-            let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-            for rail in certificate.stationarity.rails() {
-                if !excluded.contains(&rail.index) {
-                    excluded.push(rail.index);
-                }
-            }
-            let no_gradient = Array1::<f64>::zeros(0);
-            let drifts = crate::covariance::penalty_precision_drifts(
-                specs,
-                &rho,
-                geometry.penalized_hessian.as_array().nrows(),
-            )?;
-            match crate::covariance::attach_constrained_smoothing_mixture(
-                &mut geometry,
-                &drifts,
-                outer_hessian,
-                outer.final_gradient().unwrap_or(&no_gradient),
-                &excluded,
-                hyper_values.len(),
-            )? {
-                None => (Some(corrected), None),
-                Some(absence) => (None, Some(absence)),
-            }
-        }
-        (corrected, _) => (corrected, smoothing_correction_absence),
     };
     install_reported_posterior_mean(
         family,

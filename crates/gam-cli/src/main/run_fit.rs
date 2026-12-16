@@ -5,9 +5,14 @@ fn read_fit_request_json_file(path: &Path, label: &str) -> Result<String, String
         .map_err(|error| format!("failed to read {label} '{}': {error}", path.display()))
 }
 
-fn fit_request_document_from_fit_args(
+/// The request of the invocation, from `--request` or from the flags.
+pub(crate) fn fit_request_document(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::FitRequestDocument, String> {
+    if let Some(path) = args.request.as_ref() {
+        let raw = read_fit_request_json_file(path, "--request document")?;
+        return crate::config_resolve::FitRequestDocument::from_json(&raw);
+    }
     let formula = args
         .formula_positional
         .as_deref()
@@ -26,9 +31,9 @@ fn fit_request_document_from_fit_args(
         baseline_rate: args.baseline_rate,
         baseline_scale: args.baseline_scale,
         baseline_shape: args.baseline_shape,
-        baseline_target: Some(args.baseline_target.clone()),
+        baseline_target: args.baseline_target.clone(),
         expectile_tau: args.expectile_tau.clone(),
-        family: Some(args.family.clone()),
+        family: args.family.clone(),
         firth: args.firth.then_some(true),
         frailty_kind,
         frailty_sd: args.frailty_sd,
@@ -45,7 +50,7 @@ fn fit_request_document_from_fit_args(
         // canonical default; `Some(mode)` is the explicit request (#2301).
         survival_likelihood: args.survival_likelihood.clone(),
         threshold_time_k: args.threshold_time_k,
-        time_basis: Some(args.time_basis.clone()),
+        time_basis: args.time_basis.clone(),
         weights: args.weights_column.clone(),
         z_column: args.z_column.clone(),
         residual_columns: (!args.residual_columns.is_empty())
@@ -58,14 +63,7 @@ fn fit_request_document_from_fit_args(
 pub(crate) fn resolve_fit_invocation(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::ResolvedFitRequest, String> {
-    if let Some(path) = args.request.as_ref() {
-        let raw = read_fit_request_json_file(path, "--request document")?;
-        crate::config_resolve::parse_fit_request_json(&raw)
-    } else {
-        crate::config_resolve::resolve_fit_request_document(fit_request_document_from_fit_args(
-            args,
-        )?)
-    }
+    crate::config_resolve::resolve_fit_request_document(fit_request_document(args)?)
 }
 
 /// Load the columns a fit reads, with grouping columns forced to factors: an
@@ -94,7 +92,10 @@ pub(crate) fn load_fit_dataset(
 }
 
 /// Mistakes that would otherwise show as a syntax error, or only after the fit.
-fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) -> Result<(), String> {
+pub(crate) fn refuse_swapped_arguments_and_missing_folder(
+    args: &FitArgs,
+    formula: &str,
+) -> Result<(), String> {
     if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
         return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
     }
@@ -110,6 +111,9 @@ fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) ->
 /// Fit a formula and save the model. The library resolves, checks and fits the
 /// request; this command reads the data, prints and writes the file.
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
+    if let Some(geometry) = args.response_geometry.as_deref() {
+        return run_fit_response_geometry(&args, geometry);
+    }
     let crate::config_resolve::ResolvedFitRequest {
         formula,
         fit_config,

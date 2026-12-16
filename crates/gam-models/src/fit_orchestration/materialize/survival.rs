@@ -782,7 +782,6 @@ impl<'a> SurvivalModel<'a, '_> {
                 slope_offset,
                 score_warp: routing.score_warp,
                 link_dev: routing.link_dev,
-                score_influence_jacobian: None,
                 latent_z_policy: config.marginal_slope_latent_policy(),
                 declared_latent_law: config.declared_latent_law_grid()?,
             },
@@ -1040,7 +1039,7 @@ mod survival_only_setting_routing_tests {
             (
                 "time_basis is read only",
                 FitConfig {
-                    time_basis: "bspline".to_string(),
+                    time_basis: "linear".to_string(),
                     ..FitConfig::default()
                 },
             ),

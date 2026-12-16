@@ -272,9 +272,9 @@ fn slopes(fit: &StandardFitResult, rows: &Array2<f64>) -> Array2<f64> {
     let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability else {
         panic!("the transform is not frozen");
     };
-    let coefficients = transform.dot(&coefficients);
-    let (kernels, plane) = coefficients.view().split_at(Axis(0), centers.nrows());
     let masses = spec.frozen_quadrature.as_ref().expect("the frozen masses").masses.view();
+    let weights = transform.dot(&coefficients);
+    let (kernels, plane) = weights.view().split_at(Axis(0), centers.nrows());
     let lift = (!plane.is_empty()).then(|| measure_jet_affine_head_lift(centers.view(), masses));
     let step = 1e-5;
     let mut slopes = Array2::zeros((rows.nrows(), 8));

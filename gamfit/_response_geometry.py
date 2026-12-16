@@ -60,6 +60,7 @@ class ResponseGeometryModel:
         ``sigma2`` is the variance of the residuals per direction of the tangent space, in
         squared distance on the manifold. ``penalties`` lists each penalty's ``term``,
         ``lambda`` and ``edf``, its effective degrees of freedom over all directions.
+        ``notes`` says where the model differs from the request and which defaults it took.
         """
         return dict(self._native.summary())
 

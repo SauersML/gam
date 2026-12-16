@@ -43,7 +43,6 @@ fn the_jacobian_of_each_block_is_the_derivative_of_the_predictor_367() {
         let state = FamilyLinearizationState {
             beta: beta.as_slice().expect("coefficients in a row"),
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: SCALE,
         };
         let jacobians = blocks.each_ref().map(|block| {

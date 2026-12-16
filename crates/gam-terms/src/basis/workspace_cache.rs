@@ -426,7 +426,7 @@ pub fn matern_operator_penalty_triplet_from_metadata(
 ///
 /// `effective_length_scale` is in the frame of the centers. The builder and the search over
 /// the length scale both come here. Which energies there are follows from the smoothness of
-/// the kernel and not from its length scale, and `charted_operator` keeps that true in f64.
+/// the kernel and not from its length scale, and `operator_chart_scale` keeps that true in f64.
 pub fn matern_operator_penalty_triplet_at_length_scale(
     centers: ArrayView2<'_, f64>,
     periodic: Option<&[Option<f64>]>,
@@ -437,89 +437,50 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
     effective_length_scale: f64,
 ) -> Result<FilteredPenalties, BasisError> {
     let centers = expand_periodic_centers(&centers.to_owned(), periodic)?;
-    let ops = build_matern_collocation_operator_matrices(
+    filter_penalty_candidates(build_matern_operator_penalty_candidates(
         centers.view(),
-        None,
         effective_length_scale,
+        nu,
+        include_intercept,
+        identifiability_transform,
+        aniso_log_scales,
+    )?)
+}
+
+/// The penalties of [`matern_operator_penalty_triplet_at_length_scale`] before the empty ones
+/// are taken out. `tension` and the third order leave out the decay to the nearest center,
+/// which `f64` cannot hold at a short length scale.
+pub(crate) fn build_matern_operator_penalty_candidates(
+    centers: ArrayView2<'_, f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    include_intercept: bool,
+    identifiability_transform: Option<&Array2<f64>>,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Vec<PenaltyCandidate>, BasisError> {
+    let ops = build_matern_collocation_operator_matrices(
+        centers,
+        None,
+        length_scale,
         nu,
         include_intercept,
         identifiability_transform.map(|z| z.view()),
         aniso_log_scales,
     )?;
     let gate = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, centers.ncols());
-    let mut candidates = Vec::with_capacity(4);
-    for (operator, source, gate) in [
-        (&ops.d0, PenaltySource::OperatorMass, &gate.mass),
-        (&ops.d1, PenaltySource::OperatorTension, &gate.tension),
-        (&ops.d2, PenaltySource::OperatorStiffness, &gate.stiffness),
-    ] {
-        if !matches!(gate, OperatorPenaltySpec::Active { .. }) {
-            continue;
-        }
-        // The Gram gives the scale only. The penalty is built from its energy factor, whose
-        // rank does not move with the length scale (#3236).
-        let charted = charted_operator(operator);
-        let (_, normalization_scale) = normalize_penalty(&fast_ata(&charted));
-        candidates.push(collocation_operator_penalty_candidate(
-            &charted,
-            normalization_scale,
-            source,
-            "Matérn operator penalty",
-        )?);
-    }
-    if let Some(gram) = ops.third_order_gram.as_ref() {
-        // This energy has a closed-form Gram and no operator to build a factor from. Its
-        // cutoff is the rounding band of its spectrum (#1561, #2901).
-        let context = "Matérn third-order operator penalty";
-        let (matrix, normalization_scale) =
-            normalize_penalty(&project_penalty_to_psd_cone(gram, context)?);
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(matrix, context)?,
-            source: PenaltySource::OperatorThirdOrder,
-            normalization_scale,
-        });
-    }
-    filter_penalty_candidates(candidates)
-}
-
-/// `D` times a power of two that makes its Gram representable (#3430).
-///
-/// Tension and stiffness decay like `exp(−√(2ν)·r/ℓ)`. At the short length scales a search
-/// visits their entries can be 1e-167, every product in `DᵀD` is then zero in f64, and the
-/// block would be dropped as a zero matrix. The normalized penalty is the same for `sD` as for
-/// `D`, and a power of two multiplies exactly. An operator whose Gram is representable is
-/// returned as it is.
-fn charted_operator(operator: &Array2<f64>) -> Array2<f64> {
-    let scale = operator_chart_scale(operator);
-    if scale == 1.0 {
-        operator.to_owned()
-    } else {
-        operator.mapv(|value| value * scale)
-    }
-}
-
-/// `1` when the square of the largest entry is a normal f64, and otherwise the power of two
-/// that lifts the largest entry into `[1, 2)`, at most `2¹⁰²³` so that it is finite.
-fn operator_chart_scale(operator: &Array2<f64>) -> f64 {
-    let max_abs = operator
-        .iter()
-        .fold(0.0_f64, |held, value| held.max(value.abs()));
-    // A zero operator has a zero Gram at every scale, and a non-finite one is for the caller's
-    // check to report.
-    if !(max_abs > 0.0) || !max_abs.is_finite() || max_abs >= f64::MIN_POSITIVE.sqrt() {
-        return 1.0;
-    }
-    let bits = max_abs.to_bits();
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    let exponent = if biased == 0 {
-        // Subnormal: `mantissa · 2⁻¹⁰⁷⁴`, so the leading bit of the mantissa gives the exponent.
-        let mantissa = bits & ((1u64 << 52) - 1);
-        63 - mantissa.leading_zeros() as i32 - 1074
-    } else {
-        biased - 1023
-    };
-    let shift = (-exponent).min(1023);
-    f64::from_bits(((1023 + shift) as u64) << 52)
+    let on = |dial: &OperatorPenaltySpec| matches!(dial, OperatorPenaltySpec::Active { .. });
+    [
+        (on(&gate.mass).then_some(&ops.d0), PenaltySource::OperatorMass, 0.0),
+        (on(&gate.tension).then_some(&ops.d1), PenaltySource::OperatorTension, ops.decay),
+        (on(&gate.stiffness).then_some(&ops.d2), PenaltySource::OperatorStiffness, 0.0),
+        (ops.d3.as_ref(), PenaltySource::OperatorThirdOrder, ops.decay),
+    ]
+    .into_iter()
+    .filter_map(|(operator, source, decay)| Some((operator?, source, decay)))
+    .map(|(operator, source, decay)| {
+        collocation_operator_penalty_candidate(operator, source, decay, "Matérn operator penalty")
+    })
+    .collect()
 }
 
 /// The dense Matérn design `K_ij = k(‖x_i − c_j‖)`, with a constant column behind it when
@@ -1521,78 +1482,6 @@ mod spherical_farthest_point_symmetry_tests {
                     ),
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod operator_chart_tests {
-    use super::{charted_operator, operator_chart_scale};
-    use ndarray::Array2;
-
-    /// A well-scaled operator is not charted at all, and its Gram is the same
-    /// arithmetic it was before #3430 — bit for bit, not to a tolerance. The
-    /// chart is a branch, so this is a property of the code and not of the data
-    /// it happened to be given: `scale == 1.0` selects the unscaled Gram.
-    #[test]
-    fn a_representable_operator_is_left_uncharted_and_its_gram_is_bit_identical() {
-        let operator = Array2::from_shape_fn((5, 3), |(row, col)| {
-            ((row + 1) as f64).sqrt() - 0.25 * col as f64
-        });
-        assert_eq!(operator_chart_scale(&operator), 1.0);
-        let factor = charted_operator(&operator);
-        let charted = factor.t().dot(&factor);
-        let plain = operator.t().dot(&operator);
-        for (a, b) in charted.iter().zip(plain.iter()) {
-            assert_eq!(a.to_bits(), b.to_bits(), "charted {a} vs unscaled {b}");
-        }
-        // The floor is exactly where the square stops being a normal f64, so an
-        // operator sitting on it is still uncharted and one just below it is not.
-        let floor = f64::MIN_POSITIVE.sqrt();
-        assert_eq!(operator_chart_scale(&Array2::from_elem((2, 2), floor)), 1.0);
-        assert!(operator_chart_scale(&Array2::from_elem((2, 2), floor / 2.0)) > 1.0);
-        // An exactly zero operator has an exactly zero Gram at every scale.
-        assert_eq!(operator_chart_scale(&Array2::<f64>::zeros((2, 2))), 1.0);
-    }
-
-    /// Below the floor the plain Gram is EXACTLY zero — the state that made the
-    /// penalty a dropped zero matrix and refused the trial (#3430) — while the
-    /// charted Gram carries the same normalized penalty. The reference is the
-    /// SAME operator written at a magnitude f64 can square, so the assertion is
-    /// against the exact answer and not against the charted path's own output.
-    #[test]
-    fn an_underflowing_operator_keeps_its_normalized_penalty_3430() {
-        let shape = |(row, col): (usize, usize)| ((row + 1) as f64).sqrt() - 0.25 * col as f64;
-        let tiny = Array2::from_shape_fn((5, 3), shape).mapv(|value| value * 1.0e-170);
-        let plain = tiny.t().dot(&tiny);
-        assert!(
-            plain.iter().all(|value| *value == 0.0),
-            "the fixture must reproduce the underflow it exists for: {plain:?}"
-        );
-        let factor = charted_operator(&tiny);
-        let charted = factor.t().dot(&factor);
-        let norm = charted.iter().map(|v| v * v).sum::<f64>().sqrt();
-        assert!(
-            norm.is_finite() && norm > 0.0,
-            "the charted Gram must be representable, got norm {norm}"
-        );
-        let reference = Array2::from_shape_fn((5, 3), shape);
-        let reference_gram = reference.t().dot(&reference);
-        let reference_norm = reference_gram.iter().map(|v| v * v).sum::<f64>().sqrt();
-        // Every fixture entry is positive, so the Gram sums nothing that
-        // cancels: each entry carries the two roundings of `value * 1.0e-170`,
-        // the product's own, and the five-term summation's, and the norm adds
-        // the same again. Thirty-two units of the last place is that budget with
-        // room, and is a rounding allowance rather than a slackened bar — the
-        // charted and exact normalized penalties are the SAME matrix.
-        for (charted_entry, reference_entry) in charted.iter().zip(reference_gram.iter()) {
-            let left = charted_entry / norm;
-            let right = reference_entry / reference_norm;
-            assert!(right > 0.0, "fixture entry must be positive, got {right}");
-            assert!(
-                (left - right).abs() <= 32.0 * f64::EPSILON * right,
-                "normalized penalty entry {left} does not match the exact {right}"
-            );
         }
     }
 }

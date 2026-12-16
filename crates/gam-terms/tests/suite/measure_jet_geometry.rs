@@ -156,7 +156,8 @@ fn a_centered_term_keeps_every_slope_free_2751() {
 }
 
 /// Smoothing only shrinks what the basis can follow, so it cannot stand in for the range. The
-/// data lie on a curve in space, and the longer range does not need more columns.
+/// data lie on a curve in space. The long range may have fewer columns, where rounding leaves
+/// a direction unresolved, but not more.
 #[test]
 fn a_longer_range_follows_what_a_short_one_misses_2761() {
     let along = points(1200, 1).column(0).to_owned();

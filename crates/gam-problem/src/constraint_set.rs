@@ -663,34 +663,6 @@ impl KhatriRaoConeConstraints {
     }
 }
 
-/// A row index in a [`ConstraintSet`]'s OWN constraint-row space — the space
-/// addressed by [`ConstraintSet::values`], [`ConstraintSet::bound`] and
-/// [`ConstraintSet::row_norm`], i.e. `0..nrows()`.
-///
-/// This is NOT a coefficient (β) index. The two spaces have different sizes
-/// (`nrows()` vs `ncols()`) and different meanings, and they coincide only in
-/// the special case of a square carrier whose row `r` is exactly the box
-/// `β_r ≥ 0`. A block-diagonal composition breaks that coincidence: its row ids
-/// are the CONCATENATION of the member row counts while its columns are the
-/// concatenation of the member column ranges, so as soon as one member has
-/// `nrows() < ncols()` (a monotone sub-basis alongside unconstrained intercept /
-/// covariate columns) row id `r` of a later block names a β coordinate owned by
-/// an EARLIER block. The newtype exists so that mistake cannot be made silently.
-/// `ConstraintSet` exposes no row-to-coefficient map; a Khatri-Rao cone row's
-/// coefficients come from `KhatriRaoConeConstraints::row_column_support`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConstraintRowId(pub usize);
-
-impl ConstraintRowId {
-    /// The raw index, for addressing a `values()` / `bound()` / `row_norm()`
-    /// result. Deliberately explicit: reach for this only when indexing
-    /// something that really is in constraint-row space.
-    #[inline]
-    pub fn index(self) -> usize {
-        self.0
-    }
-}
-
 /// One block of a [`ConstraintSet::BlockDiagonal`] composition: an inner set
 /// acting on the coefficient columns `[col_start, col_start + set.ncols())` of
 /// the joint vector.

@@ -14,11 +14,13 @@ fn gauss(state: &mut u64) -> f64 {
     (-2.0 * radius.ln()).sqrt() * (std::f64::consts::TAU * angle).cos()
 }
 
+/// Rows whose score takes five values.
 fn table(rows: usize) -> EncodedDataset {
     let mut state = 11u64;
     let records = (0..rows)
         .map(|_| {
-            let (x, z) = (2.0 * unit(&mut state) - 1.0, gauss(&mut state));
+            let x = 2.0 * unit(&mut state) - 1.0;
+            let z = (splitmix64(&mut state) % 5) as f64 - 2.0;
             let event = gauss(&mut state) < 0.6 * x - 0.3 + 0.7 * z;
             StringRecord::from(vec![u8::from(event).to_string(), x.to_string(), z.to_string()])
         })
@@ -54,8 +56,9 @@ fn dropped(formula: &str, slope: &str) -> Vec<String> {
     library
 }
 
-/// Constant surfaces make the link argument affine in the score, so a spline in the one is
-/// a spline in the other. A surface that moves with `x` tells the two apart.
+/// With constant surfaces the link's argument takes one value for each of the five scores, and
+/// the intercept, the slope and the score warp already reach every function of five scores. A
+/// surface that moves with `x` tells the two deviations apart.
 #[test]
 fn a_fit_names_the_link_deviation_that_its_score_warp_already_covers() {
     let notes = dropped("y ~ 1 + linkwiggle()", "1 + linkwiggle()");
