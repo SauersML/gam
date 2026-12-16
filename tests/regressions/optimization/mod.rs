@@ -4,3 +4,4 @@ mod ebm_prostate_binomial_outer_certifies;
 mod fits_certify;
 mod nonnegative_constraint_kkt_989;
 mod objective_finite_at_the_start_only;
+mod slope_kept_where_the_criterion_is_level_4572;

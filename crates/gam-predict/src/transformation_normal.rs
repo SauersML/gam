@@ -195,10 +195,9 @@ impl PredictableModel for TransformationNormalPredictor {
             ));
         }
         Err(EstimationError::InvalidInput(format!(
-            "a transformation-normal model has no uncertainty interval for its mean (level {} \
-             requested for {} rows). Predict without an interval to get the mean. For \
-             quantiles of the response, draw from the model with sample_replicates() or \
-             `gam generate`.",
+            "a transformation-normal model has no interval for its mean (level {} requested for \
+             {} rows). For an interval for a new observation, add observation_interval=True \
+             (--observation-interval on the command line).",
             options.confidence_level,
             input.offset.len(),
         )))

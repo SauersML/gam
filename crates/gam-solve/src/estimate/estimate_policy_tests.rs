@@ -137,6 +137,7 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             None,
             None,
             false,
+            false,
             &opts,
         )
         .unwrap_or_else(|error| panic!("{name}: fit failed: {error:?}"));
@@ -1164,7 +1165,6 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
         reml_score: Some(0.7),
         stable_penalty_term: 0.3,
         penalized_objective: Some(2.2),
-        used_device: false,
         outer_iterations: 3,
         outer_converged: true,
         outer_gradient_norm: Some(0.05),

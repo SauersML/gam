@@ -3,26 +3,27 @@
 //! data (mark kinds, categorical levels, follow-up) lives in the Rust cohort
 //! validation; this layer only moves arrays.
 
-use crate::errors::{detach_py_result, py_value_error};
+use crate::errors::{
+    detach_py_result, detach_typed_py_result, py_value_error, saved_document_error_to_pyerr,
+};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, CovariateValue, Event, EventHistoryCohort, EventHistoryFit,
-    EventHistoryPredictor, ForecastRequest, FutureSegment, HistoryForecastRequest, MarkKind,
-    PopulationForecastRequest, ReferenceStrata, SubjectHistory, code_covariate_value,
-    fit_event_history_formulas, forecast, forecast_history, latent_state, mark_index_of,
-    pit_uniform_distance, population_forecast, predictor_forecast_history,
-    predictor_population_forecast, predictive_pit, resolve_mark_vocabulary,
+    CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryFit,
+    EventHistoryPredictor, ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest,
+    ReferenceStrata, SubjectHistory, code_covariate_value, fit_event_history_formulas,
+    mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
 };
 use ndarray::{Array2, Array3};
 use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::types::{PyBytes, PyDict, PyList, PyModule};
 use std::sync::Arc;
 
 /// A fitted event-history model held in memory.
 #[pyclass(module = "gamfit._rust", name = "_EventHistoryModel", frozen)]
 pub(crate) struct PyEventHistoryModel {
     fit: Arc<EventHistoryFit>,
+    predictor: Arc<EventHistoryPredictor>,
     cohort: Arc<EventHistoryCohort>,
     /// Each training subject's reference stratum, so prediction divides by
     /// the normaliser of the population that subject belongs to.
@@ -32,11 +33,8 @@ pub(crate) struct PyEventHistoryModel {
 /// Code one Python covariate record against the fitted schema: a continuous
 /// covariate takes a number, a categorical one the `str` of its value, and the
 /// cohort's levels decide the code.
-fn coded_record(
-    names: &[String],
-    levels_of: &[Vec<String>],
-    values: &[Bound<'_, PyAny>],
-) -> PyResult<Vec<f64>> {
+fn coded_record(predictor: &EventHistoryPredictor, values: &[Bound<'_, PyAny>]) -> PyResult<Vec<f64>> {
+    let names = predictor.covariate_names();
     if values.len() != names.len() {
         return Err(py_value_error(format!(
             "a covariate record has {} values for {} covariates",
@@ -46,7 +44,7 @@ fn coded_record(
     }
     names
         .iter()
-        .zip(levels_of)
+        .zip(predictor.covariate_levels())
         .zip(values)
         .map(|((name, levels), value)| {
             let value = if levels.is_empty() {
@@ -60,8 +58,7 @@ fn coded_record(
 }
 
 fn future_segments(
-    names: &[String],
-    levels_of: &[Vec<String>],
+    predictor: &EventHistoryPredictor,
     future: Vec<(f64, Vec<Bound<'_, PyAny>>)>,
 ) -> PyResult<Vec<FutureSegment>> {
     future
@@ -69,7 +66,7 @@ fn future_segments(
         .map(|(start, record)| {
             Ok(FutureSegment {
                 start,
-                covariates: coded_record(names, levels_of, &record)?,
+                covariates: coded_record(predictor, &record)?,
             })
         })
         .collect()
@@ -82,33 +79,28 @@ fn forecast_dict<'py>(
     let out = PyDict::new(py);
     out.set_item("horizons", result.horizons)?;
     out.set_item("survival", result.survival)?;
-    out.set_item(
-        "expected_counts",
-        PyArray2::from_owned_array(py, result.expected_counts),
-    )?;
+    out.set_item("survival_sd", result.survival_sd)?;
+    out.set_item("expected_counts", PyArray2::from_owned_array(py, result.expected_counts))?;
+    out.set_item("expected_count_sd", PyArray2::from_owned_array(py, result.expected_count_sds))?;
     Ok(out)
+}
+
+impl PyEventHistoryModel {
+    /// The reference stratum of one training subject, refusing an index
+    /// outside the cohort.
+    fn stratum_of(&self, subject: usize) -> PyResult<usize> {
+        self.strata
+            .get(subject)
+            .copied()
+            .ok_or_else(|| py_value_error(format!("subject index {subject} is out of range")))
+    }
 }
 
 #[pymethods]
 impl PyEventHistoryModel {
-    fn mark_names(&self) -> Vec<String> {
-        self.cohort.mark_names.clone()
-    }
-
-    fn mark_kinds(&self) -> Vec<String> {
-        self.cohort
-            .mark_kinds
-            .iter()
-            .map(|k| k.name().to_string())
-            .collect()
-    }
-
-    fn covariate_names(&self) -> Vec<String> {
-        self.cohort.covariate_names.clone()
-    }
-
-    fn covariate_levels(&self) -> Vec<Vec<String>> {
-        self.cohort.covariate_levels.clone()
+    /// What the fit predicts with, and all of it a file keeps.
+    fn predictor(&self) -> PyEventHistoryPredictor {
+        PyEventHistoryPredictor { predictor: Arc::clone(&self.predictor) }
     }
 
     fn subject_ids(&self) -> Vec<String> {
@@ -131,10 +123,6 @@ impl PyEventHistoryModel {
         self.fit.inference_notes.informational.clone()
     }
 
-    fn rank(&self) -> usize {
-        self.fit.rank()
-    }
-
     /// Per reference grid the fit ran on, the move the next grid makes at the
     /// fitted coefficients, in posterior standard deviations; empty for
     /// stationary-prior centring.
@@ -154,7 +142,7 @@ impl PyEventHistoryModel {
     }
 
     fn atom_evidence(&self) -> Vec<f64> {
-        self.fit.atom_evidence.clone()
+        self.fit.atom_evidence()
     }
 
     fn rank_path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -170,9 +158,8 @@ impl PyEventHistoryModel {
             item.set_item("ridge_log_lambda", step.ridge_log_lambda)?;
             item.set_item("evidence_gain", step.evidence_gain)?;
             item.set_item("log_likelihood_gain", step.log_likelihood_gain)?;
-            item.set_item("accepted", step.accepted)?;
-            item.set_item("converged", step.converged)?;
-            let growth_unresolved = match &step.growth_unresolved {
+            item.set_item("accepted", step.accepted())?;
+            let growth_unresolved = match step.unresolved() {
                 Some(growth) => {
                     let entry = PyDict::new(py);
                     entry.set_item("gauss_hermite_order", growth.gauss_hermite_order)?;
@@ -220,17 +207,13 @@ impl PyEventHistoryModel {
     /// posterior mean (`nodes × atoms`) and the posterior covariance
     /// (`nodes × atoms × atoms`) of the atoms given the whole history.
     fn latent_state<'py>(&self, py: Python<'py>, subject: usize) -> PyResult<Bound<'py, PyDict>> {
-        let stratum = self.strata.get(subject).copied().unwrap_or(0);
-        let history = self
-            .cohort
-            .subjects
-            .get(subject)
-            .ok_or_else(|| py_value_error(format!("subject index {subject} is out of range")))?
-            .clone();
-        let fit = Arc::clone(&self.fit);
+        let stratum = self.stratum_of(subject)?;
+        let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
         let state = detach_py_result(py, "event-history latent state", move || {
-            latent_state(&fit, &cohort, &history, stratum).map_err(|e| e.to_string())
+            predictor
+                .latent_state(cohort.covariates.view(), &cohort.subjects[subject], stratum)
+                .map_err(|e| e.to_string())
         })?;
         let atoms = self.fit.rank();
         let mut covariance = Array3::<f64>::zeros((state.times.len(), atoms, atoms));
@@ -266,6 +249,13 @@ impl PyEventHistoryModel {
         self.fit.fit.log_likelihood
     }
 
+    /// Every measured mark's name and the standard deviation of a reading about its
+    /// predictor and the latent state, in the mark's own unit.
+    fn measurement_noise(&self) -> Vec<(String, f64)> {
+        let names = self.predictor.mark_names();
+        self.fit.measurement_noise().into_iter().map(|(mark, sd)| (names[mark].clone(), sd)).collect()
+    }
+
     fn reml_score(&self) -> Option<f64> {
         self.fit.fit.reml_score()
     }
@@ -282,22 +272,6 @@ impl PyEventHistoryModel {
             )));
         }
         Ok(self.fit.mark_coefficients(mark).to_vec())
-    }
-
-    fn baseline_rates<'py>(&self, py: Python<'py>, values: Vec<Bound<'py, PyAny>>, times: Vec<f64>, stratum: usize) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let values = coded_record(&self.cohort.covariate_names, &self.cohort.covariate_levels, &values)?;
-        let mut rows = Array2::zeros((times.len(), values.len() + 1));
-        for (n, &time) in times.iter().enumerate() {
-            self.fit.risk_set_normaliser_at(stratum, time).map_err(|e| py_value_error(e.to_string()))?;
-            for (j, &value) in values.iter().enumerate() { rows[[n, j]] = value; }
-            rows[[n, values.len()]] = time;
-        }
-        let rates = gam::event_history::baseline_log_rates(&self.fit, &self.cohort, rows.view())
-            .map_err(|e| py_value_error(e.to_string()))?.mapv(f64::exp);
-        if rates.iter().any(|x| !x.is_finite()) {
-            return Err(py_value_error("baseline rate exceeds floating-point range".to_string()));
-        }
-        Ok(PyArray2::from_owned_array(py, rates))
     }
 
     fn quadrature<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -328,57 +302,20 @@ impl PyEventHistoryModel {
         horizons: Vec<f64>,
         future: Vec<(f64, Vec<Bound<'py, PyAny>>)>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let stratum = self.strata.get(subject).copied().unwrap_or(0);
-        let history = self
-            .cohort
-            .subjects
-            .get(subject)
-            .ok_or_else(|| py_value_error(format!("subject index {subject} is out of range")))?
-            .clone();
-        let fit = Arc::clone(&self.fit);
+        let stratum = self.stratum_of(subject)?;
+        let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
-        let future = future_segments(&self.cohort.covariate_names, &self.cohort.covariate_levels, future)?;
+        let future = future_segments(&self.predictor, future)?;
         let result = detach_py_result(py, "event-history forecast", move || {
-            forecast(
-                &fit,
-                &cohort,
-                &ForecastRequest {
-                    history: &history,
+            predictor
+                .forecast(&ForecastRequest {
+                    history: &cohort.subjects[subject],
+                    covariates: cohort.covariates.view(),
+                    stratum,
                     horizons: &horizons,
                     future: &future,
-                    stratum,
-                },
-            )
-            .map_err(|e| e.to_string())
-        })?;
-        forecast_dict(py, result)
-    }
-
-    /// Forecast a subject with no history from a covariate path alone.
-    #[pyo3(signature = (start, horizons, future, stratum))]
-    fn population_forecast<'py>(
-        &self,
-        py: Python<'py>,
-        start: f64,
-        horizons: Vec<f64>,
-        future: Vec<(f64, Vec<Bound<'py, PyAny>>)>,
-        stratum: usize,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let fit = Arc::clone(&self.fit);
-        let cohort = Arc::clone(&self.cohort);
-        let future = future_segments(&self.cohort.covariate_names, &self.cohort.covariate_levels, future)?;
-        let result = detach_py_result(py, "event-history population forecast", move || {
-            population_forecast(
-                &fit,
-                &cohort,
-                &PopulationForecastRequest {
-                    start,
-                    horizons: &horizons,
-                    future: &future,
-                    stratum,
-                },
-            )
-            .map_err(|e| e.to_string())
+                })
+                .map_err(|e| e.to_string())
         })?;
         forecast_dict(py, result)
     }
@@ -388,17 +325,13 @@ impl PyEventHistoryModel {
     /// marks that fired (one list per spell, empty for the censored tail)
     /// and the predictive mark probabilities at each spell's end.
     fn pit<'py>(&self, py: Python<'py>, subject: usize) -> PyResult<Bound<'py, PyDict>> {
-        let stratum = self.strata.get(subject).copied().unwrap_or(0);
-        let history = self
-            .cohort
-            .subjects
-            .get(subject)
-            .ok_or_else(|| py_value_error(format!("subject index {subject} is out of range")))?
-            .clone();
-        let fit = Arc::clone(&self.fit);
+        let stratum = self.stratum_of(subject)?;
+        let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
         let pits = detach_py_result(py, "event-history pit", move || {
-            predictive_pit(&fit, &cohort, &history, stratum).map_err(|e| e.to_string())
+            predictor
+                .predictive_pit(cohort.covariates.view(), &cohort.subjects[subject], stratum)
+                .map_err(|e| e.to_string())
         })?;
         let marks = self.fit.marks();
         let mut probabilities = Array2::<f64>::zeros((pits.len(), marks));
@@ -429,14 +362,15 @@ impl PyEventHistoryModel {
     /// uniform law over event and censored spells, with the spell and event
     /// counts it was read from; the distance is `None` for no spells.
     fn pit_distance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let fit = Arc::clone(&self.fit);
+        let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
         let strata = self.strata.clone();
         let (distance, spells, events) = detach_py_result(py, "event-history pit", move || {
             let mut pits = Vec::new();
-            for (index, subject) in cohort.subjects.iter().enumerate() {
+            for (subject, &stratum) in cohort.subjects.iter().zip(&strata) {
                 pits.extend(
-                    predictive_pit(&fit, &cohort, subject, strata[index])
+                    predictor
+                        .predictive_pit(cohort.covariates.view(), subject, stratum)
                         .map_err(|e| e.to_string())?,
                 );
             }
@@ -449,134 +383,42 @@ impl PyEventHistoryModel {
         out.set_item("events", events)?;
         Ok(out)
     }
-
-    /// Forecast a history that is not a training subject's — or a training
-    /// subject's prefix — from its own records: entry and exit, events as
-    /// parallel time and mark-label vectors, covariate segments as parallel
-    /// start times and `covariates` records (one per segment, in the cohort's
-    /// columns, coded here against its levels). With `cutoff`, the history is cut
-    /// to what was known at the cutoff before forecasting.
-    #[pyo3(signature = (entry, exit, event_time, event_marks, segment_start, covariates, cutoff, horizons, future, stratum))]
-    fn forecast_history<'py>(
-        &self,
-        py: Python<'py>,
-        entry: f64,
-        exit: f64,
-        event_time: Vec<f64>,
-        event_marks: Vec<String>,
-        segment_start: Vec<f64>,
-        covariates: Vec<Vec<Bound<'py, PyAny>>>,
-        cutoff: Option<f64>,
-        horizons: Vec<f64>,
-        future: Vec<(f64, Vec<Bound<'py, PyAny>>)>,
-        stratum: usize,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        if event_time.len() != event_marks.len() {
-            return Err(py_value_error(
-                "event_time and event_marks must have equal length".to_string(),
-            ));
-        }
-        let event_mark = event_marks
-            .iter()
-            .map(|label| {
-                mark_index_of(&self.cohort.mark_names, label).map_err(|e| py_value_error(e.to_string()))
-            })
-            .collect::<PyResult<Vec<usize>>>()?;
-        let mut table = Array2::<f64>::zeros((covariates.len(), self.cohort.covariate_names.len()));
-        for (row, record) in covariates.iter().enumerate() {
-            for (j, code) in coded_record(&self.cohort.covariate_names, &self.cohort.covariate_levels, record)?.into_iter().enumerate() {
-                table[[row, j]] = code;
-            }
-        }
-        if segment_start.len() != table.nrows() {
-            return Err(py_value_error(format!(
-                "{} segment starts for {} covariate rows",
-                segment_start.len(),
-                table.nrows()
-            )));
-        }
-        let history = SubjectHistory {
-            id: "history".to_string(),
-            entry,
-            exit,
-            events: event_time
-                .iter()
-                .zip(event_mark.iter())
-                .map(|(&time, &mark)| Event { time, mark })
-                .collect(),
-            segments: segment_start
-                .iter()
-                .enumerate()
-                .map(|(row, &start)| CovariateSegment { start, row })
-                .collect(),
-        };
-        let fit = Arc::clone(&self.fit);
-        let cohort = Arc::clone(&self.cohort);
-        let future = future_segments(&self.cohort.covariate_names, &self.cohort.covariate_levels, future)?;
-        let result = detach_py_result(py, "event-history forecast", move || {
-            let history = match cutoff {
-                Some(cutoff) => history
-                    .prefix(cutoff, &cohort.mark_kinds)
-                    .map_err(|e| e.to_string())?,
-                None => history,
-            };
-            forecast_history(
-                &fit,
-                &cohort,
-                &HistoryForecastRequest {
-                    history: &history,
-                    covariates: table.view(),
-                    horizons: &horizons,
-                    future: &future,
-                    stratum,
-                },
-            )
-            .map_err(|e| e.to_string())
-        })?;
-        forecast_dict(py, result)
-    }
-
-    /// Write this model's predictor to `path`: the frozen schema, the fitted
-    /// functions, the reference law and the coefficient posterior, and none of
-    /// the training participants' records (gam#2966).
-    fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
-        let fit = Arc::clone(&self.fit);
-        let cohort = Arc::clone(&self.cohort);
-        detach_py_result(py, "event-history save", move || {
-            let predictor =
-                EventHistoryPredictor::of(&fit, &cohort).map_err(|e| e.to_string())?;
-            predictor
-                .save(std::path::Path::new(&path))
-                .map_err(|e| e.to_string())
-        })
-    }
 }
 
-/// A saved event-history predictor, loaded from a file: the frozen schema, the
-/// probability law, the reference population and the coefficient posterior.
+/// What an event-history fit predicts with: the frozen schema, the probability
+/// law, the reference population and the coefficient posterior.
 ///
 /// It holds no cohort. The training subjects' histories and covariate rows are
-/// not part of a predictor, so the per-subject diagnostics of
-/// `_EventHistoryModel` — `forecast` by index, `pit`, `latent_state` — have no
-/// counterpart here; a served history brings its own rows through
+/// not part of a predictor, so what `_EventHistoryModel` answers by subject
+/// index has no counterpart here; a history brings its own rows through
 /// `forecast_history` (gam#2966).
 #[pyclass(module = "gamfit._rust", name = "_EventHistoryPredictor", frozen)]
 pub(crate) struct PyEventHistoryPredictor {
     predictor: Arc<EventHistoryPredictor>,
 }
 
-#[pymethods]
 impl PyEventHistoryPredictor {
-    /// Load a saved predictor, refusing another kind of model or another
-    /// payload version with a typed error.
-    #[staticmethod]
-    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
-        let predictor = detach_py_result(py, "event-history load", move || {
-            EventHistoryPredictor::load(std::path::Path::new(&path)).map_err(|e| e.to_string())
-        })?;
+    /// The predictor in a saved document.
+    pub(crate) fn open(saved: Bound<'_, PyBytes>) -> PyResult<Self> {
+        let predictor = EventHistoryPredictor::from_saved_bytes(saved.as_bytes())
+            .map_err(saved_document_error_to_pyerr)?;
         Ok(Self {
             predictor: Arc::new(predictor),
         })
+    }
+}
+
+#[pymethods]
+impl PyEventHistoryPredictor {
+    /// Write the predictor to `path`.
+    fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
+        let predictor = Arc::clone(&self.predictor);
+        detach_typed_py_result(
+            py,
+            "event-history save",
+            move || predictor.save(std::path::Path::new(&path)),
+            saved_document_error_to_pyerr,
+        )
     }
 
     fn mark_names(&self) -> Vec<String> {
@@ -587,14 +429,7 @@ impl PyEventHistoryPredictor {
         self.predictor
             .mark_kinds()
             .iter()
-            .map(|kind| {
-                match kind {
-                    MarkKind::Recurrent => "recurrent",
-                    MarkKind::Once => "once",
-                    MarkKind::Terminal => "terminal",
-                }
-                .to_string()
-            })
+            .map(|kind| kind.name().to_string())
             .collect()
     }
 
@@ -610,6 +445,27 @@ impl PyEventHistoryPredictor {
         self.predictor.rank()
     }
 
+    /// The posterior mean of `exp(η⁰)` at one covariate record and several
+    /// times, `times × marks`.
+    fn baseline_rates<'py>(
+        &self,
+        py: Python<'py>,
+        values: Vec<Bound<'py, PyAny>>,
+        times: Vec<f64>,
+        stratum: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let values = coded_record(&self.predictor, &values)?;
+        let mut rows = Array2::zeros((times.len(), values.len() + 1));
+        for (mut row, &time) in rows.rows_mut().into_iter().zip(&times) {
+            for (cell, &value) in row.iter_mut().zip(values.iter().chain([&time])) {
+                *cell = value;
+            }
+        }
+        let rates = self.predictor.baseline_rates(rows.view(), stratum).map_err(|e| py_value_error(e.to_string()))?;
+        Ok(PyArray2::from_owned_array(py, rates))
+    }
+
+    /// Forecast a subject with no history from a covariate path alone.
     #[pyo3(signature = (start, horizons, future, stratum))]
     fn population_forecast<'py>(
         &self,
@@ -619,28 +475,29 @@ impl PyEventHistoryPredictor {
         future: Vec<(f64, Vec<Bound<'py, PyAny>>)>,
         stratum: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let future = future_segments(
-            self.predictor.covariate_names(),
-            self.predictor.covariate_levels(),
-            future,
-        )?;
+        let future = future_segments(&self.predictor, future)?;
         let predictor = Arc::clone(&self.predictor);
         let result = detach_py_result(py, "event-history population forecast", move || {
-            predictor_population_forecast(
-                &predictor,
-                &PopulationForecastRequest {
+            predictor
+                .population_forecast(&PopulationForecastRequest {
                     start,
                     horizons: &horizons,
                     future: &future,
                     stratum,
-                },
-            )
-            .map_err(|e| e.to_string())
+                })
+                .map_err(|e| e.to_string())
         })?;
         forecast_dict(py, result)
     }
 
-    #[pyo3(signature = (entry, exit, event_time, event_marks, segment_start, covariates, cutoff, horizons, future, stratum))]
+    /// Forecast a history that is not a training subject's — or a training
+    /// subject's prefix — from its own records: entry and exit, events as
+    /// parallel time, mark-label and value vectors (a value for a measured mark
+    /// alone), covariate segments as parallel
+    /// start times and `covariates` records (one per segment, in the cohort's
+    /// columns, coded here against its levels). With `cutoff`, the history is cut
+    /// to what was known at the cutoff before forecasting.
+    #[pyo3(signature = (entry, exit, event_time, event_marks, event_values, segment_start, covariates, cutoff, horizons, future, stratum))]
     fn forecast_history<'py>(
         &self,
         py: Python<'py>,
@@ -648,6 +505,7 @@ impl PyEventHistoryPredictor {
         exit: f64,
         event_time: Vec<f64>,
         event_marks: Vec<String>,
+        event_values: Vec<Option<f64>>,
         segment_start: Vec<f64>,
         covariates: Vec<Vec<Bound<'py, PyAny>>>,
         cutoff: Option<f64>,
@@ -655,23 +513,14 @@ impl PyEventHistoryPredictor {
         future: Vec<(f64, Vec<Bound<'py, PyAny>>)>,
         stratum: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let names = self.predictor.covariate_names();
-        let levels_of = self.predictor.covariate_levels();
-        if event_time.len() != event_marks.len() {
+        if event_time.len() != event_marks.len() || event_time.len() != event_values.len() {
             return Err(py_value_error(
-                "event_time and event_marks must have equal length".to_string(),
+                "event_time, event_marks and event_values must have equal length".to_string(),
             ));
         }
-        let event_mark = event_marks
-            .iter()
-            .map(|label| {
-                mark_index_of(self.predictor.mark_names(), label)
-                    .map_err(|e| py_value_error(e.to_string()))
-            })
-            .collect::<PyResult<Vec<usize>>>()?;
-        let mut table = Array2::<f64>::zeros((covariates.len(), names.len()));
+        let mut table = Array2::<f64>::zeros((covariates.len(), self.predictor.covariate_names().len()));
         for (row, record) in covariates.iter().enumerate() {
-            for (j, code) in coded_record(names, levels_of, record)?.into_iter().enumerate() {
+            for (j, code) in coded_record(&self.predictor, record)?.into_iter().enumerate() {
                 table[[row, j]] = code;
             }
         }
@@ -682,22 +531,24 @@ impl PyEventHistoryPredictor {
                 table.nrows()
             )));
         }
-        let history = SubjectHistory {
+        let mut history = SubjectHistory {
             id: "history".to_string(),
             entry,
             exit,
-            events: event_time
-                .iter()
-                .zip(event_mark.iter())
-                .map(|(&time, &mark)| Event { time, mark })
-                .collect(),
+            events: Vec::new(),
             segments: segment_start
                 .iter()
                 .enumerate()
                 .map(|(row, &start)| CovariateSegment { start, row })
                 .collect(),
+            readings: Vec::new(),
         };
-        let future = future_segments(names, levels_of, future)?;
+        for ((&time, label), &value) in event_time.iter().zip(&event_marks).zip(&event_values) {
+            mark_index_of(self.predictor.mark_names(), label)
+                .and_then(|mark| history.record(self.predictor.mark_kinds(), time, mark, value))
+                .map_err(|e| py_value_error(e.to_string()))?;
+        }
+        let future = future_segments(&self.predictor, future)?;
         let predictor = Arc::clone(&self.predictor);
         let result = detach_py_result(py, "event-history forecast", move || {
             let history = match cutoff {
@@ -706,17 +557,15 @@ impl PyEventHistoryPredictor {
                     .map_err(|e| e.to_string())?,
                 None => history,
             };
-            predictor_forecast_history(
-                &predictor,
-                &HistoryForecastRequest {
+            predictor
+                .forecast(&ForecastRequest {
                     history: &history,
                     covariates: table.view(),
+                    stratum,
                     horizons: &horizons,
                     future: &future,
-                    stratum,
-                },
-            )
-            .map_err(|e| e.to_string())
+                })
+                .map_err(|e| e.to_string())
         })?;
         forecast_dict(py, result)
     }
@@ -724,7 +573,7 @@ impl PyEventHistoryPredictor {
 
 /// Fit an event-history model from flat arrays.
 #[pyfunction]
-#[pyo3(signature = (declared_marks, covariate_names, covariate_columns, subject_ids, entry, exit, event_subject, event_time, event_marks, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
+#[pyo3(signature = (declared_marks, covariate_names, covariate_columns, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
 fn fit_event_history(
     py: Python<'_>,
     declared_marks: Option<Vec<(String, String)>>,
@@ -736,6 +585,7 @@ fn fit_event_history(
     event_subject: Vec<usize>,
     event_time: Vec<f64>,
     event_marks: Vec<String>,
+    event_values: Vec<Option<f64>>,
     segment_subject: Vec<usize>,
     segment_start: Vec<f64>,
     segment_row: Vec<usize>,
@@ -749,9 +599,9 @@ fn fit_event_history(
             "subject_ids, entry and exit must have one entry per subject ({n})"
         )));
     }
-    if event_subject.len() != event_time.len() || event_subject.len() != event_marks.len() {
+    if [event_time.len(), event_marks.len(), event_values.len()] != [event_subject.len(); 3] {
         return Err(py_value_error(
-            "event_subject, event_time and event_marks must have equal length".to_string(),
+            "event_subject, event_time, event_marks and event_values must have equal length".to_string(),
         ));
     }
     if segment_subject.len() != segment_start.len() || segment_subject.len() != segment_row.len() {
@@ -817,17 +667,16 @@ fn fit_event_history(
             exit,
             events: Vec::new(),
             segments: Vec::new(),
+            readings: Vec::new(),
         })
         .collect();
-    for ((&s, &t), &m) in event_subject
-        .iter()
-        .zip(event_time.iter())
-        .zip(event_mark.iter())
+    for (((&s, &time), &mark), &value) in
+        event_subject.iter().zip(&event_time).zip(&event_mark).zip(&event_values)
     {
         let subject = subjects
             .get_mut(s)
             .ok_or_else(|| py_value_error(format!("event subject index {s} is out of range")))?;
-        subject.events.push(Event { time: t, mark: m });
+        subject.record(&mark_kinds, time, mark, value).map_err(|e| py_value_error(e.to_string()))?;
     }
     for ((&s, &start), &row) in segment_subject
         .iter()
@@ -864,7 +713,7 @@ fn fit_event_history(
             subject: reference_stratum,
         })
     };
-    let (fit, cohort) = detach_py_result(py, "event-history fit", move || {
+    let (fit, predictor, cohort) = detach_py_result(py, "event-history fit", move || {
         let fit = fit_event_history_formulas(
             &mut cohort,
             &formulas,
@@ -872,7 +721,8 @@ fn fit_event_history(
             reference,
         )
         .map_err(|e| e.to_string())?;
-        Ok((fit, cohort))
+        let predictor = EventHistoryPredictor::of(&fit, &cohort).map_err(|e| e.to_string())?;
+        Ok((fit, predictor, cohort))
     })?;
     let strata = if fit.centring.is_none() {
         vec![0usize; cohort.subjects.len()]
@@ -881,6 +731,7 @@ fn fit_event_history(
     };
     Ok(PyEventHistoryModel {
         fit: Arc::new(fit),
+        predictor: Arc::new(predictor),
         cohort: Arc::new(cohort),
         strata,
     })

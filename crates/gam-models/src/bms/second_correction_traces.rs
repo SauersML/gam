@@ -10,34 +10,25 @@
 //! `d_i = J_i·d`. Per row, `t_i = T3_i[G_i, ·]` is the third-order trace
 //! gradient, and `N_i = T4_i[G_i, ·, ·] = Σ_c T4_i[f_c, f_c, ·, ·]` over the
 //! projected factor columns `f_c = J_i·F·e_c`; every pair is then
-//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. That is one fourth contraction per row and
-//! factor column, each at a repeated direction and so needing no symmetrizing
-//! second orientation. `N_i` depends on `F` only through `G_i`, so a factor
-//! wider than the row's `r` primaries is replaced by the `r` columns
+//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. `N_i` depends on `F` only through `G_i`, so a
+//! factor wider than the row's `r` primaries is replaced by the `r` columns
 //! `√λ_k·v_k` of `G_i`'s eigenpairs. Forming the drifts instead takes two fourth
 //! contractions and one third per row and pair.
-//!
-//! Both latent laws form `N_i` from the row's calibration cells (gam#3290):
-//! each fourth contraction costs the cells' active columns and one `r²`
-//! finalizer, not a pass of the row program's dense jets.
 
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::gradient_paths::*;
-use crate::custom_family::BlockwiseFitOptions;
+use super::flex_row::FOURTH_DEGREE;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
 
 impl BernoulliMarginalSlopeFamily {
     /// `tr(Fᵀ·(D_β H[u_i] + D²_β H[d_a, d_b])·F)` for each `i`, with `u_i` the
     /// `i`-th column of `second_modes`, `(a, b) = pairs[i]` and `d_a` the `a`-th
-    /// column of `directions`, over the rows (and Horvitz-Thompson weights) the
-    /// joint-Hessian derivative operators visit under `options`.
+    /// column of `directions`.
     pub(super) fn batched_second_correction_logdet_traces(
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
         factor: &Array2<f64>,
         second_modes: &Array2<f64>,
         directions: &Array2<f64>,
@@ -80,19 +71,8 @@ impl BernoulliMarginalSlopeFamily {
         if pairs.is_empty() || n == 0 || rank == 0 {
             return Ok(Array1::zeros(pairs.len()));
         }
-        // Warm the lazily built caches serially, before the row fan-out, exactly
-        // as the per-pair operator builder does (a lazy cache first filled under
-        // Rayon can deadlock).
         let flex = self.effective_flex_active(block_states)?;
-        if flex {
-            self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        } else {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "bernoulli marginal-slope second correction traces rigid fourth-cache warm-up",
-            )?;
-        }
+        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let mode_columns: Vec<Array1<f64>> = second_modes
             .columns()
             .into_iter()
@@ -103,9 +83,7 @@ impl BernoulliMarginalSlopeFamily {
             .into_iter()
             .map(|column| column.to_owned())
             .collect();
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
         let m = directions.ncols();
-        let started = std::time::Instant::now();
         // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
         // columns of any root of `G_i`. Past `r` factor columns they are the
         // gram's own eigendirections, `r` of them (gam#2922).
@@ -114,9 +92,9 @@ impl BernoulliMarginalSlopeFamily {
         // work and its leaves fan across the pool even at a few hundred rows.
         // The tree is a function of the row count and seed count alone.
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-            weighted_rows.len(),
+            n,
             seed_rank,
-            |index_range| -> Result<Vec<f64>, String> {
+            |rows| -> Result<Vec<f64>, String> {
                 // Each block runs on a Rayon worker: keep the row kernels' own
                 // parallelism sequential so they do not re-fan the pool.
                 gam_problem::with_nested_parallel(|| -> Result<Vec<f64>, String> {
@@ -124,10 +102,7 @@ impl BernoulliMarginalSlopeFamily {
                     let mut acc = vec![0.0; pairs.len()];
                     let mut projection = vec![0.0; r * rank];
                     let mut gram_root = vec![0.0; r * r];
-                    let mut seed = Array1::<f64>::zeros(r);
-                    for weighted_row in &weighted_rows[index_range] {
-                        let row = weighted_row.index;
-                        let row_ctx = Self::row_ctx(cache, row);
+                    for row in rows {
                         self.row_factor_primary_projection(
                             row,
                             slices,
@@ -142,13 +117,7 @@ impl BernoulliMarginalSlopeFamily {
                         } else {
                             &projection
                         };
-                        let trace_gradient = self.row_primary_third_trace_gradient_with_moments(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &gram,
-                        )?;
+                        let trace_gradient = self.row_third_trace_gradient(row, block_states, cache, &gram)?;
                         let row_directions = direction_columns
                             .iter()
                             .map(|direction| {
@@ -157,34 +126,20 @@ impl BernoulliMarginalSlopeFamily {
                                 )
                             })
                             .collect::<Result<Vec<_>, String>>()?;
-                        let traced = if flex {
-                            self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+                        let contracted = if flex {
+                            self.with_flex_row(row, block_states, cache, FOURTH_DEGREE, |lowered| {
                                 lowered.fourth_trace(seeds, seed_rank)
                             })?
                         } else {
-                            None
-                        };
-                        let contracted = if let Some(traced) = traced {
-                            traced
-                        } else {
-                            let mut contracted = Array2::<f64>::zeros((r, r));
-                            for column in 0..seed_rank {
-                                for (axis, value) in seed.iter_mut().enumerate() {
-                                    *value = seeds[axis * seed_rank + column];
-                                }
-                                if seed.iter().all(|value| *value == 0.0) {
-                                    continue;
-                                }
-                                contracted += &self.row_primary_fourth_contracted_ordered(
-                                    row,
-                                    block_states,
-                                    cache,
-                                    row_ctx,
-                                    &seed,
-                                    &seed,
-                                )?;
-                            }
-                            contracted
+                            let seeds = (0..seed_rank)
+                                .map(|column| {
+                                    Array1::from_shape_fn(r, |axis| seeds[axis * seed_rank + column])
+                                })
+                                .collect::<Vec<_>>();
+                            let pairs = seeds.iter().map(|seed| (seed, seed)).collect::<Vec<_>>();
+                            self.row_fourths(row, block_states, cache, &pairs)?
+                                .iter()
+                                .fold(Array2::zeros((r, r)), |sum, fourth| sum + fourth)
                         };
                         let applied: Vec<Array1<f64>> = row_directions
                             .iter()
@@ -197,8 +152,7 @@ impl BernoulliMarginalSlopeFamily {
                         {
                             let row_mode =
                                 self.row_primary_direction_from_flat(row, slices, primary, mode)?;
-                            *value += weighted_row.weight
-                                * (trace_gradient.dot(&row_mode) + fourth[[a, b]]);
+                            *value += trace_gradient.dot(&row_mode) + fourth[[a, b]];
                         }
                     }
                     Ok(acc)
@@ -212,16 +166,6 @@ impl BernoulliMarginalSlopeFamily {
             },
         )?
         .unwrap_or_else(|| vec![0.0; pairs.len()]);
-        log::debug!(
-            "[BMS second-correction traces] rows={} p={} rank={} directions={} pairs={} \
-             elapsed={:.3}s",
-            weighted_rows.len(),
-            slices.total,
-            rank,
-            directions.ncols(),
-            pairs.len(),
-            started.elapsed().as_secs_f64(),
-        );
         Ok(Array1::from_vec(traces))
     }
 
@@ -353,7 +297,6 @@ mod tests {
             .batched_second_correction_logdet_traces(
                 states,
                 &cache,
-                &BlockwiseFitOptions::default(),
                 &factor,
                 &second_modes,
                 &directions,

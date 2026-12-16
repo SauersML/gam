@@ -134,7 +134,6 @@ mod error;
 mod exact_gaussian;
 mod expectile;
 mod fast_paths;
-mod falling_link;
 mod fit;
 mod fit_config;
 mod materialize;

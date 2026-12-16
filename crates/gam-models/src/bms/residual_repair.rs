@@ -1120,42 +1120,6 @@ impl BernoulliMarginalSlopeFamily {
     pub(super) fn residual_block_index(&self) -> Option<usize> {
         self.residual.as_ref().map(|_| 2)
     }
-
-    /// Block-diagonal working sets for the inner block-coordinate solver,
-    /// from the residual kernel's generic joint assembly.
-    pub(super) fn evaluate_residual_block_diagonals(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<FamilyEvaluation, String> {
-        let kern = super::residual_repair_kernel::ResidualDriveKernel::new(
-            self.clone(),
-            block_states.to_vec(),
-        )?;
-        let rows = crate::row_kernel::RowSet::All;
-        let cache = crate::row_kernel::build_row_kernel_cache(&kern, &rows)?;
-        let log_likelihood = crate::row_kernel::row_kernel_log_likelihood(&cache, &rows);
-        let gradient = crate::row_kernel::row_kernel_gradient(&kern, &cache, &rows);
-        let hessian = super::residual_repair_kernel::residual_hessian_dense(&kern, &cache)?;
-        let slices = super::hessian_paths::block_slices(self);
-        let residual = slices
-            .residual
-            .clone()
-            .ok_or("residual block diagonals requested without a residual range")?;
-        let block = |range: std::ops::Range<usize>| BlockWorkingSet::ExactNewton {
-            gradient: Self::exact_newton_score_from_objective_gradient(
-                gradient.slice(s![range.clone()]).to_owned(),
-            ),
-            hessian: SymmetricMatrix::Dense(hessian.slice(s![range.clone(), range]).to_owned()),
-        };
-        Ok(FamilyEvaluation {
-            log_likelihood,
-            blockworking_sets: vec![
-                block(slices.marginal.clone()),
-                block(slices.slope.clone()),
-                block(residual),
-            ],
-        })
-    }
 }
 
 #[cfg(test)]

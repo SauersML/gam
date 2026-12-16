@@ -32,36 +32,6 @@ pub(crate) enum CachedPartitionCells {
     },
 }
 
-/// Direction-independent per-row state for the flex third-order contraction.
-///
-/// Built once per row by `build_row_flex_third_base_with_states` and reused
-/// across every coefficient axis of a Jeffreys all-axes sweep so the intercept
-/// solves, cached partitions, and exact base timepoints are paid once instead
-/// of `p` times. See `row_flex_third_contract_from_base`.
-pub(crate) struct FlexThirdRowBase {
-    pub(crate) row: usize,
-    pub(crate) p: usize,
-    pub(crate) qd1: f64,
-    pub(crate) q0: f64,
-    pub(crate) q1: f64,
-    pub(crate) q0_index: usize,
-    pub(crate) q1_index: usize,
-    pub(crate) a0: f64,
-    pub(crate) a1: f64,
-    pub(crate) g: f64,
-    /// The absorbed-influence index offset `o_infl[row]` that the directional
-    /// timepoints read, exactly as the single-direction contraction reads it.
-    pub(crate) o_infl: f64,
-    pub(crate) beta_h: Option<Array1<f64>>,
-    pub(crate) beta_w: Option<Array1<f64>>,
-    pub(crate) entry_cached: CachedPartitionCells,
-    pub(crate) exit_cached: CachedPartitionCells,
-    pub(crate) entry_base:
-        crate::survival::marginal_slope::timepoint_exact::flex_jet::FlexTimepointBasePack,
-    pub(crate) exit_base:
-        crate::survival::marginal_slope::timepoint_exact::flex_jet::FlexTimepointBasePack,
-}
-
 pub(crate) struct CachedCellEntry {
     pub(crate) partition_cell: exact_kernel::DenestedPartitionCell,
     pub(crate) state: exact_kernel::CellMomentState,
@@ -85,27 +55,6 @@ pub(crate) struct CachedLawNode {
     /// `(primary axis, [W_j, W_j′, W_j″, W_j‴])` at `U` for each link basis function
     /// not identically zero there.
     pub(crate) link_basis: Vec<(usize, [f64; 4])>,
-}
-
-pub(crate) struct SurvivalFlexTimepointExact {
-    pub(crate) eta: f64,
-    pub(crate) chi: f64,
-    pub(crate) d: f64,
-    pub(crate) eta_u: Array1<f64>,
-    pub(crate) eta_uv: Array2<f64>,
-    pub(crate) chi_u: Array1<f64>,
-    pub(crate) chi_uv: Array2<f64>,
-    pub(crate) d_u: Array1<f64>,
-    pub(crate) d_uv: Array2<f64>,
-}
-
-pub(crate) struct SurvivalFlexTimepointFirstOrderExact {
-    pub(crate) eta: f64,
-    pub(crate) chi: f64,
-    pub(crate) d: f64,
-    pub(crate) eta_u: Array1<f64>,
-    pub(crate) chi_u: Array1<f64>,
-    pub(crate) d_u: Array1<f64>,
 }
 
 #[derive(Clone)]

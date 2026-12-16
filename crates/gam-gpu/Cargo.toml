@@ -22,5 +22,4 @@ cudarc.workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
-serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 tempfile = "3.27.0"

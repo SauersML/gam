@@ -55,6 +55,7 @@ pub fn canonical_standard_fit_options(
         rho_prior: Default::default(),
         evidence_only: false,
         start_log_strengths: config.start_log_strengths.clone(),
+        preliminary: false,
     }
 }
 

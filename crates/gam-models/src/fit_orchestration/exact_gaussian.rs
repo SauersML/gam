@@ -562,7 +562,6 @@ fn deterministic_gaussian_standard_fit(
             reml_score: None,
             stable_penalty_term: 0.0,
             penalized_objective: None,
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -603,7 +602,6 @@ fn deterministic_gaussian_standard_fit(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        wiggle_saved_index_shift: None,
     }))
 }
 
@@ -789,6 +787,59 @@ fn exact_gaussian_coefficients(
     Some(beta)
 }
 
+/// Whether some row lies so far from the least-squares fit that no exact fit
+/// exists. It reads the design in chunks of rows, and noise shows in the first.
+///
+/// `false` decides nothing: [`exact_gaussian_coefficients`] does. So a row counts
+/// only when the rounding of the solve cannot explain it. The certified solve
+/// needs `κ(X)² ≲ 1/ε`, and the error it leaves in a fitted value is at most about
+/// `ε·κ(X)·‖W^{1/2}X‖·‖β‖/√w ≤ √ε·‖W^{1/2}X‖·‖β‖/√w`.
+fn a_row_refutes_an_exact_fit(
+    design: &gam_linalg::matrix::DesignMatrix,
+    adjusted_response: &Array1<f64>,
+    weights: &Array1<f64>,
+) -> bool {
+    let Ok(gram) = design.diag_xtw_x(weights) else {
+        return false;
+    };
+    let Ok(rhs) = design.compute_xtwy(weights, adjusted_response) else {
+        return false;
+    };
+    let Ok(solution) = gam_linalg::utils::certified_symmetric_solve(
+        &gram,
+        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+        &rhs,
+        "Gaussian normal equations before the exact-fit test",
+    ) else {
+        return false;
+    };
+    let beta = solution.into_solution();
+    let (n, p) = (design.nrows(), design.ncols());
+    let gamma = gam_linalg::roundoff::accumulation_growth(p + 1);
+    let solve_error = (f64::EPSILON * gram.diag().sum() * beta.dot(&beta)).sqrt();
+    let chunk = gam_linalg::utils::row_chunk_for_byte_budget(n, p);
+    for start in (0..n).step_by(chunk) {
+        let Ok(rows) = design.try_row_chunk(start..(start + chunk).min(n)) else {
+            return false;
+        };
+        for (row, x) in (start..).zip(rows.rows()) {
+            let (y, weight) = (adjusted_response[row], weights[row]);
+            if weight == 0.0 {
+                continue;
+            }
+            let (mut fitted, mut operands) = (0.0, y.abs());
+            for (&value, &coefficient) in x.iter().zip(&beta) {
+                fitted += value * coefficient;
+                operands += (value * coefficient).abs();
+            }
+            if (y - fitted).abs() > gamma * operands + solve_error / weight.sqrt() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod exact_gaussian_boundary_tests {
     use super::exact_gaussian_coefficients;
@@ -844,16 +895,42 @@ mod exact_gaussian_boundary_design_reuse_tests {
     }
 
     fn standard_request<'a>(data: &'a Dataset) -> StandardFitRequest<'a> {
+        request_for("y ~ te(x0, x1)", data)
+    }
+
+    fn request_for<'a>(formula: &str, data: &'a Dataset) -> StandardFitRequest<'a> {
         let config = FitConfig {
             family: Some("gaussian".to_string()),
             ..FitConfig::default()
         };
-        match materialize("y ~ te(x0, x1)", data, &config)
+        match materialize(formula, data, &config)
             .expect("materialize")
             .request
         {
             FitRequest::Standard(request) => request,
-            _ => panic!("a Gaussian te() formula materializes a standard request"),
+            _ => panic!("a Gaussian formula materializes a standard request"),
+        }
+    }
+
+    /// Noise is seen in the rows, so the design of two smooths stays in blocks. A
+    /// line in the same covariates passes the row test and still reaches the
+    /// boundary.
+    #[test]
+    fn only_an_exact_response_makes_a_dense_copy_of_the_design() {
+        let mut data = noisy_surface();
+        let formula = "y ~ s(x0) + s(x1)";
+        match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
+            ExactGaussianVerdict::Interior(design) => assert!(design.design.as_dense().is_none()),
+            _ => panic!("a noisy response has no exact fit"),
+        }
+        for mut row in data.values.rows_mut() {
+            row[2] = 1.5 - 2.0 * row[0] + 0.25 * row[1];
+        }
+        match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
+            ExactGaussianVerdict::Boundary(boundary) => {
+                assert!(boundary.design.design.as_dense().is_some());
+            }
+            _ => panic!("a line is an exact fit of two smooths"),
         }
     }
 
@@ -1073,6 +1150,12 @@ fn exact_gaussian_boundary(
             .weights
             .iter()
             .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        return Ok(ExactGaussianVerdict::Interior(design));
+    }
+    // The design keeps a dense copy once it has one, as long as the fit itself.
+    if design.design.as_dense().is_none()
+        && a_row_refutes_an_exact_fit(&design.design, &adjusted_response, request.weights.as_ref())
     {
         return Ok(ExactGaussianVerdict::Interior(design));
     }

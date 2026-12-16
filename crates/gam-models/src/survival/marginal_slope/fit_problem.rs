@@ -3,7 +3,11 @@
 //! every solve of it is built from.
 
 use super::*;
-use crate::bms::{DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration, LatentMeasureKind};
+use crate::bms::pilot_total_jacobian::BmsCalibratedPilot;
+use crate::bms::{
+    CrossBlockIdentifiabilityWarning, DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration,
+    LatentMeasureKind,
+};
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
     joint_rho_resolvability_domain, penalized_block_rho_domain,
@@ -164,16 +168,22 @@ impl FitLatentLaw {
         &self,
         spec: &SurvivalMarginalSlopeTermSpec,
     ) -> Result<(SurvivalJointLatentLaw, JointLatentLawRuntime), FitFailure> {
-        build_joint_latent_law(
+        let span = self.calibration.conditioning.as_ref().map(|span| span.view());
+        let law = build_joint_latent_law(
             spec.z.view(),
             spec.weights.view(),
-            &self.covariance,
-            self.calibration.conditioning.as_ref().map(|span| span.view()),
+            self.covariance.pooled_covariance(),
+            self.covariance.model(),
+            span,
             &self.score_maps,
             &self.calibration.per_score,
             DEFAULT_JOINT_LATENT_NODES,
         )
-        .map_err(FitFailure::unclassified)
+        .map_err(FitFailure::unclassified)?;
+        let runtime = law
+            .runtime(span, spec.z.nrows())
+            .map_err(FitFailure::unclassified)?;
+        Ok((law, runtime))
     }
 }
 
@@ -184,29 +194,15 @@ fn chosen_calibration(
     marginal_design: &TermCollectionDesign,
     chosen: LatentLawChoice,
 ) -> Result<SurvivalLatentScoreCalibration, FitFailure> {
-    let absorber_active = spec
-        .score_influence_jacobian
-        .as_ref()
-        .is_some_and(|jacobian| jacobian.ncols() > 0);
-    let conditioning = (!absorber_active)
-        .then(|| {
-            marginal_design
-                .design
-                .try_to_dense_arc("survival marginal-slope re-solve conditioning span")
-        })
-        .transpose()
+    let conditioning = marginal_design
+        .design
+        .try_to_dense_arc("survival marginal-slope re-solve conditioning span")
         .map_err(FitFailure::input)?;
     let raw_scores = spec.z.clone();
     for (col, calibration) in chosen.calibrations.iter().enumerate() {
         if let LatentMeasureCalibration::ConditionalLocationScale(calibration) = calibration {
-            let span = conditioning.as_ref().ok_or_else(|| {
-                FitFailure::invariant(
-                    "survival marginal-slope re-solve on a location-scale law requires the \
-                     marginal conditioning block",
-                )
-            })?;
             let calibrated = FittedLatentScoreMap::conditional_only(calibration)
-                .calibrate(raw_scores.column(col), Some(span.view()))
+                .calibrate(raw_scores.column(col), Some(conditioning.view()))
                 .map_err(FitFailure::invariant)?;
             spec.z.column_mut(col).assign(&calibrated);
         }
@@ -219,7 +215,7 @@ fn chosen_calibration(
         moving_law: None,
         primary_build: chosen.primary_build,
         raw_scores,
-        conditioning,
+        conditioning: Some(conditioning),
     })
 }
 
@@ -228,113 +224,148 @@ fn chosen_calibration(
 pub(super) struct ExtraBlocks {
     pub(super) score_warp: Option<PerZScoreWarpPrepared>,
     pub(super) link_dev: Option<DeviationPrepared>,
-    /// The Stage-1 influence columns `Z̃ = residualize(diag(s_f·β̂₀)·J, marginal, W)`,
-    /// whose coefficient shifts `η₁` by `Z̃·γ` (gam#461).
-    pub(super) influence: Option<Array2<f64>>,
+    /// The blocks the other terms already reproduce.
+    pub(super) dropped: Vec<CrossBlockIdentifiabilityWarning>,
 }
 
-/// The one-step pilot's reading of the training rows, which the extra blocks are
-/// orthogonalised at.
-struct PilotGeometry<'a> {
-    /// `[time_exit | marginal]`.
-    location_anchor: &'a DesignMatrix,
-    slope_design: &'a DesignMatrix,
+/// The rows the extra blocks are judged at: the rigid model calibrated at the
+/// one-step pilot. A flex coefficient moves `η₁` directly and through the row's
+/// intercept, which averages the basis over the latent law, so every block enters
+/// with its total `∂η₁/∂β` (gam#3320). On raw basis values a straight-line part of a
+/// deviation counts as new, though it is a change of the slope.
+pub(super) struct FlexPilot<'a> {
+    calibrated: BmsCalibratedPilot<'a>,
     z_primary: &'a Array1<f64>,
-    eta: &'a Array1<f64>,
-    /// The row curvature in `η₁` at `eta`. Orthogonality has to hold in the metric
-    /// the joint Hessian has; in the plain sample-weight metric the blocks keep a
-    /// near-null alias direction that a small λ lets run away.
+    /// `∂η₁/∂β` of `[time_exit | marginal]`, of the slope block and then of the
+    /// score warp.
+    anchors: Vec<Array2<f64>>,
+    /// The row curvature in `η₁`. Orthogonality has to hold in the metric the joint
+    /// Hessian has; in the plain sample-weight metric the blocks keep a near-null
+    /// alias direction that a small λ lets run away.
     row_metric: Array1<f64>,
 }
 
-impl ExtraBlocks {
-    fn prepare(
+impl<'a> FlexPilot<'a> {
+    pub(super) fn new(
         spec: &SurvivalMarginalSlopeTermSpec,
-        marginal_design: &TermCollectionDesign,
-        pilot: &PilotGeometry<'_>,
-        baseline_slope: f64,
+        latent_measure: &'a LatentMeasureKind,
+        z_primary: &'a Array1<f64>,
+        rigid: &NonRigidPilot,
+        [location, slope]: [&DesignMatrix; 2],
         probit_scale: f64,
-    ) -> Result<Self, FitFailure> {
-        let influence = spec
-            .score_influence_jacobian
-            .as_ref()
-            .filter(|jacobian| jacobian.ncols() > 0)
-            .map(|jacobian| -> Result<Array2<f64>, FitFailure> {
-                let marginal = marginal_design
-                    .design
-                    .try_to_dense_by_chunks("survival marginal-slope influence-absorber marginal span")
-                    .map_err(FitFailure::input)?;
-                crate::marginal_slope_orthogonal::residualized_influence_block(
-                    jacobian,
-                    &(&spec.slope_offset + baseline_slope),
-                    probit_scale,
-                    marginal.view(),
-                    &pilot.row_metric,
-                )
-                .map_err(|reason| SurvivalMarginalSlopeError::NumericalFailure { reason }.into())
-            })
-            .transpose()?;
-        // The scalar warp is orthogonalised before it is striped over the scores, so
-        // every stripe carries the same residual basis.
-        let score_warp = spec
-            .score_warp
-            .as_ref()
-            .map(|config| -> Result<PerZScoreWarpPrepared, FitFailure> {
-                let mut base = build_score_warp_deviation_block_from_seed(pilot.z_primary, config)
-                    .map_err(crate::gamlss::wiggle_basis_failure)?;
-                pilot.orthogonalize("score warp", &mut base, pilot.z_primary, config, &[])?;
-                stripe_score_warp_across_z_coords(base.block, base.runtime, &spec.z)
-                    .map_err(FitFailure::invariant)
-            })
-            .transpose()?;
-        let link_dev = spec
-            .link_dev
-            .as_ref()
-            .map(|config| -> Result<DeviationPrepared, FitFailure> {
-                let mut prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-                    &padded_deviation_seed(pilot.eta, 1.0, 0.5),
-                    pilot.eta,
-                    config,
-                )
-                .map_err(crate::gamlss::wiggle_basis_failure)?;
-                let warp_basis = score_warp
-                    .as_ref()
-                    .map(|warp| warp.runtime.design(pilot.z_primary))
-                    .transpose()
-                    .map_err(FitFailure::invariant)?;
-                pilot.orthogonalize(
-                    "link deviation",
-                    &mut prepared,
-                    pilot.eta,
-                    config,
-                    warp_basis.as_slice(),
-                )?;
-                Ok(prepared)
-            })
-            .transpose()?;
+    ) -> Result<Self, String> {
+        let calibrated = BmsCalibratedPilot::calibrated(
+            latent_measure,
+            &spec.base_link,
+            probit_scale,
+            z_primary,
+            &rigid.marginal_index,
+            &rigid.slope * probit_scale,
+        )?;
         Ok(Self {
-            score_warp,
-            link_dev,
-            influence,
+            anchors: vec![
+                calibrated.marginal_jacobian(location)?,
+                calibrated.slope_jacobian(slope)?,
+            ],
+            row_metric: survival_pilot_irls_row_metric_at_eta(
+                &calibrated.eta,
+                &spec.weights,
+                &spec.event_target,
+            )?,
+            calibrated,
+            z_primary,
         })
+    }
+}
+
+impl ExtraBlocks {
+    pub(super) fn prepare(
+        spec: &SurvivalMarginalSlopeTermSpec,
+        mut pilot: FlexPilot<'_>,
+    ) -> Result<Self, FitFailure> {
+        let mut extra = Self::default();
+        // The scalar warp is reparameterised before it is striped over the scores, so
+        // every stripe carries the same basis.
+        if let Some(config) = &spec.score_warp {
+            let mut warp = build_score_warp_deviation_block_from_seed(pilot.z_primary, config)
+                .map_err(crate::gamlss::wiggle_basis_failure)?;
+            let jacobian = pilot
+                .calibrated
+                .score_warp_jacobian(&warp.runtime)
+                .map_err(FitFailure::numerical)?;
+            extra.install("score_warp", &mut warp, config, &jacobian, pilot.z_primary, &pilot)?;
+            pilot.anchors.push(
+                pilot
+                    .calibrated
+                    .score_warp_jacobian(&warp.runtime)
+                    .map_err(FitFailure::numerical)?,
+            );
+            extra.score_warp = Some(
+                stripe_score_warp_across_z_coords(warp.block, warp.runtime, &spec.z)
+                    .map_err(FitFailure::invariant)?,
+            );
+        }
+        if let Some(config) = &spec.link_dev {
+            let argument = pilot.calibrated.link_argument();
+            let mut deviation = build_link_deviation_block_from_knots_design_seed_and_weights(
+                &padded_deviation_seed(argument, 1.0, 0.5),
+                argument,
+                config,
+            )
+            .map_err(crate::gamlss::wiggle_basis_failure)?;
+            let jacobian = pilot
+                .calibrated
+                .link_deviation_jacobian(&deviation.runtime)
+                .map_err(FitFailure::numerical)?;
+            extra.install("link_deviation", &mut deviation, config, &jacobian, argument, &pilot)?;
+            extra.link_dev = Some(deviation);
+        }
+        Ok(extra)
+    }
+
+    /// Reparameterises a flex block onto the directions its anchors do not span. A
+    /// fully aliased block keeps its columns: the identifiability audit of the
+    /// joint design attributes and drops them.
+    fn install(
+        &mut self,
+        candidate_label: &'static str,
+        block: &mut DeviationPrepared,
+        config: &DeviationBlockConfig,
+        jacobian: &Array2<f64>,
+        argument: &Array1<f64>,
+        pilot: &FlexPilot<'_>,
+    ) -> Result<(), FitFailure> {
+        let outcome = install_bms_flex_block_on_total_jacobian(
+            block,
+            config,
+            jacobian,
+            &pilot.anchors,
+            &pilot.row_metric,
+            argument,
+        )
+        .map_err(FitFailure::unclassified)?;
+        if let FlexCompileOutcome::FullyAliased { reason } = outcome {
+            let warp = if pilot.anchors.len() > 2 { "+score_warp" } else { "" };
+            self.dropped.push(CrossBlockIdentifiabilityWarning {
+                candidate_label,
+                anchor_summary: format!("time+marginal+slope{warp}"),
+                reason,
+            });
+        }
+        Ok(())
     }
 
     /// Each block's design and dense penalties, in block order.
     fn penalized_designs(&self) -> Vec<(DesignMatrix, Vec<Array2<f64>>)> {
-        let flex = self
-            .score_warp
+        self.score_warp
             .iter()
             .map(|warp| &warp.block)
             .chain(self.link_dev.iter().map(|deviation| &deviation.block))
             .map(|block| {
                 let penalties = block.penalties.iter().map(|penalty| penalty.to_dense());
                 (block.design.clone(), penalties.collect::<Vec<_>>())
-            });
-        let influence = self.influence.iter().map(|columns| {
-            let ridge = Array2::<f64>::eye(columns.ncols());
-            (DesignMatrix::from(columns.clone()), vec![ridge])
-        });
-        flex.chain(influence).collect()
+            })
+            .collect()
     }
 
     /// The coefficients of a converged solve, read off its block states in the
@@ -349,43 +380,6 @@ impl ExtraBlocks {
             score_warp_beta: self.score_warp.as_ref().and_then(|_| beta(3)),
             link_dev_beta: self.link_dev.as_ref().and_then(|_| beta(link_dev_block)),
         }
-    }
-}
-
-impl PilotGeometry<'_> {
-    /// Reparameterises a flex block onto the directions its anchors do not span. A
-    /// fully aliased block keeps its columns: the identifiability audit of the
-    /// joint design attributes and drops them.
-    fn orthogonalize(
-        &self,
-        label: &str,
-        block: &mut DeviationPrepared,
-        argument: &Array1<f64>,
-        config: &DeviationBlockConfig,
-        flex_anchors: &[Array2<f64>],
-    ) -> Result<(), FitFailure> {
-        let mut anchors = Vec::with_capacity(2 + flex_anchors.len());
-        for design in [self.location_anchor, self.slope_design] {
-            let dense = design
-                .try_to_dense_arc("survival marginal-slope flex anchor")
-                .map_err(FitFailure::input)?;
-            anchors.push(dense.as_ref().clone());
-        }
-        anchors.extend_from_slice(flex_anchors);
-        let basis = block.runtime.design(argument).map_err(FitFailure::unclassified)?;
-        let outcome = install_bms_flex_block_on_total_jacobian(
-            block,
-            config,
-            &basis,
-            &anchors,
-            &self.row_metric,
-            argument,
-        )
-        .map_err(FitFailure::unclassified)?;
-        if let FlexCompileOutcome::FullyAliased { reason } = outcome {
-            log::debug!("[survival-marginal-slope] the {label} block is fully aliased: {reason}");
-        }
-        Ok(())
     }
 }
 
@@ -427,7 +421,7 @@ pub(super) struct SurvivalFitProblem {
     offset_exit: Arc<Array1<f64>>,
     derivative_offset_exit: Arc<Array1<f64>>,
     intercept_warm_starts: Arc<SurvivalInterceptWarmStartCache>,
-    flex_jet_arenas: Arc<FlexJetArenaPool>,
+    taylor_layout: SharedTaylorLayout,
 }
 
 impl SurvivalFitProblem {
@@ -636,27 +630,20 @@ impl SurvivalFitProblem {
             probit_scale,
         )
         .map_err(FitFailure::numerical)?;
-        let row_metric = survival_pilot_irls_row_metric_at_eta(
-            &pilot.eta1,
-            &spec.weights,
-            &spec.event_target,
-        )
-        .map_err(|e| {
-            FitFailure::numerical(format!("survival cross-block W metric construction: {e}"))
-        })?;
-        let extra = ExtraBlocks::prepare(
-            &spec,
-            &marginal_design,
-            &PilotGeometry {
-                location_anchor: &location_anchor,
-                slope_design: &tensored_slope.design,
-                z_primary: &z_primary,
-                eta: &pilot.eta1,
-                row_metric,
-            },
-            baseline_slope,
-            probit_scale,
-        )?;
+        let extra = if spec.score_warp.is_some() || spec.link_dev.is_some() {
+            let flex_pilot = FlexPilot::new(
+                &spec,
+                latent.calibration.primary_measure(),
+                &z_primary,
+                &pilot,
+                [&location_anchor, &tensored_slope.design],
+                probit_scale,
+            )
+            .map_err(FitFailure::numerical)?;
+            ExtraBlocks::prepare(&spec, flex_pilot)?
+        } else {
+            ExtraBlocks::default()
+        };
         let time_width = spec.time_block.design_exit.ncols();
         let pilot_coefficients = [
             pilot.location_beta.slice(s![..time_width]).to_owned(),
@@ -717,7 +704,7 @@ impl SurvivalFitProblem {
             offset_exit: Arc::new(spec.time_block.offset_exit.clone()),
             derivative_offset_exit: Arc::new(spec.time_block.derivative_offset_exit.clone()),
             intercept_warm_starts: new_intercept_warm_start_cache(n),
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
             sigma_is_learned: log_sigma_coordinate.is_some(),
             spec,
             marginal_spec,
@@ -836,14 +823,17 @@ impl SurvivalFitProblem {
             link_dev: extra
                 .and_then(|extra| extra.link_dev.as_ref())
                 .map(|deviation| deviation.runtime.clone()),
-            influence_absorber: extra.and_then(|extra| extra.influence.clone()),
             time_linear_constraints: self.time_linear_constraints.clone(),
             time_wiggle_knots: timewiggle.map(|wiggle| wiggle.knots.clone()),
             time_wiggle_degree: timewiggle.map(|wiggle| wiggle.degree),
             time_wiggle_ncols: self.time_wiggle_ncols,
             intercept_warm_starts: Some(Arc::clone(&self.intercept_warm_starts)),
-            flex_jet_arenas: Arc::clone(&self.flex_jet_arenas),
+            taylor_layout: Arc::clone(&self.taylor_layout),
         };
+        if family.flex_active() {
+            // The outer Hessian reads the fourth order, so rows it does not fit in are refused here.
+            family.taylor_layout.through(4, flex_primary_slices(&family).total)?;
+        }
         family.memoize_operator_backed_designs();
         Ok(family)
     }
@@ -922,24 +912,6 @@ impl SurvivalFitProblem {
                 None,
                 hints.link_dev_beta.clone(),
             )?;
-            if let Some(columns) = self.extra.influence.as_ref() {
-                let width = columns.ncols();
-                blocks.push(ParameterBlockSpec {
-                    name: "influence_absorber".to_string(),
-                    design: DesignMatrix::from(columns.clone()),
-                    offset: Array1::zeros(columns.nrows()),
-                    penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(width))],
-                    nullspace_dims: vec![0],
-                    initial_log_lambdas: take(rho, &mut cursor, 1),
-                    initial_beta: Some(Array1::zeros(width)),
-                    // Between marginal (150) and slope (120): on a shared leakage axis
-                    // the canonical gauge demotes the slope direction (gam#461).
-                    gauge_priority: 130,
-                    jacobian_callback: None,
-                    stacked_design: None,
-                    stacked_offset: None,
-                });
-            }
         }
         if let Some(wiggle) = self.spec.timewiggle_block.as_ref()
             && self.time_wiggle_ncols > 0
@@ -1058,12 +1030,6 @@ fn follow_up_slope_refusal(spec: &SurvivalMarginalSlopeTermSpec) -> Option<&'sta
              link-deviation flex block: those surfaces add their own primaries on top of the \
              time-constant frame",
         )
-    } else if spec.score_influence_jacobian.is_some() {
-        Some(
-            "a follow-up-varying slope is not yet supported together with a CTN Stage-1 influence \
-             absorber: the absorber adds a trailing primary that the time-constant frame's \
-             cross-block assembly indexes by position",
-        )
     } else if spec.timewiggle_block.is_some()
         && matches!(
             spec.baseline_hyper,
@@ -1156,14 +1122,6 @@ fn rho_seed_and_domain(
         lower.extend(lo);
         upper.extend(hi);
         seed.extend(penalties.iter().map(|_| 0.0));
-    }
-    // The absorber's ridge, the trailing coordinate, starts at the leakage scale.
-    if extra.influence.is_some()
-        && let Some(absorber) = seed.last_mut()
-    {
-        *absorber = crate::marginal_slope_orthogonal::influence_absorber_log_lambda(
-            spec.age_entry.len(),
-        );
     }
     Ok([seed, lower, upper].map(Array1::from_vec))
 }

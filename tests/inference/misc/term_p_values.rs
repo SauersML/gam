@@ -20,7 +20,6 @@ use gam_math::special::logistic;
 use gam_solve::estimate::{
     ParametricTest, SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
 };
-use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
 use ndarray::{Array1, Array2, Axis};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -497,19 +496,13 @@ fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
         let mut ranges = fit.design.linear_ranges.iter();
         let (_, range) = ranges.find(|(name, _)| name == "x2").expect("x2 columns");
         let (t, df) = partial_t(&fit.design.design.to_dense(), &y, range.start);
-        let mut records = fit.fit.artifacts.linear_term_tests.iter();
-        let record = records.find(|record| record.term == "x2").expect("score test of x2");
-        let RandomEffectTestOutcome::Tested(test) = &record.outcome else {
-            panic!("{rep}: {:?}", record.outcome);
-        };
-        assert_eq!(test.residual_df, Some(df), "{rep}");
         assert!(
             (statistic - t).abs() <= TOLERANCE * t.abs().max(1.0),
             "{rep}, slope {slope}: score {statistic}, partial t {t}"
         );
         let exact = student_t_two_sided_probability(t, df);
         // An error of δ in t moves the tail by at most a factor (1 + t²)δ.
-        let tolerance = test.p_value_relative_error + (1.0 + t * t) * TOLERANCE;
+        let tolerance = (1.0 + t * t) * TOLERANCE;
         assert!(
             (p - exact).abs() <= tolerance * exact,
             "{rep}, slope {slope}: p-value {p:e}, exact {exact:e}"
