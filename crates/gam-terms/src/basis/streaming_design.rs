@@ -20,11 +20,10 @@ pub enum RadialScalarKind {
         dim: usize,
         coeffs: DuchonPartialFractionCoeffs,
     },
-    /// Pure Duchon kernel: a single intrinsic polyharmonic block.
+    /// Pure Duchon kernel: a single intrinsic polyharmonic block, held as the
+    /// coefficients the design evaluates, whose order may be fractional.
     PureDuchon {
-        block_order: usize,
-        p_order: usize,
-        s_order: usize,
+        block: PolyharmonicBlockCoeff,
         dim: usize,
     },
     /// Thin-Plate Spline kernel: isotropic with a scalar length-scale, used
@@ -90,16 +89,14 @@ impl RadialScalarKind {
     }
 
     /// The raw polyharmonic block's own exponent `α = 2m − d` and whether it is
-    /// the logarithmic case (`d` even and `α` a non-negative even integer), as
+    /// the logarithmic case (`α` a non-negative even integer), as
     /// `PolyharmonicBlockCoeff` evaluates `φ(r) = c·r^α (log r)`. It is not the
     /// ψ-scaling exponent `d − 2(p + s)` of `duchon_scaling_exponent`, which has
     /// the opposite sign and describes how the kernel moves with `κ`, not how it
     /// behaves at `r = 0`.
     fn polyharmonic_exponent_and_log(&self) -> (f64, bool) {
         let (order, dim) = match self {
-            RadialScalarKind::PureDuchon {
-                block_order, dim, ..
-            } => (*block_order as f64, *dim),
+            RadialScalarKind::PureDuchon { block, .. } => return (block.power, block.is_log_case),
             RadialScalarKind::ThinPlate { dim, .. } => (thin_plate_penalty_order(*dim) as f64, *dim),
             RadialScalarKind::Matern { .. } | RadialScalarKind::Duchon { .. } => return (f64::NAN, false),
         };
@@ -128,10 +125,12 @@ impl RadialScalarKind {
                 let jets = duchon_radial_jets(r, *length_scale, *p_order, *s_order, *dim, coeffs)?;
                 Ok((jets.phi, jets.q, jets.t))
             }
-            RadialScalarKind::PureDuchon {
-                block_order, dim, ..
-            } => {
-                let phi = polyharmonic_kernel(r, (*block_order) as f64, *dim);
+            RadialScalarKind::PureDuchon { block, dim } => {
+                if !r.is_finite() || r < 0.0 {
+                    crate::bail_invalid_basis!(
+                        "polyharmonic distance must be finite and non-negative"
+                    );
+                }
                 if r == 0.0 {
                     // Collision: q = φ'/r and t = (φ'' − q)/r² generally
                     // diverge here. Only the non-log, α = 2m − d ≥ 4 case
@@ -142,16 +141,15 @@ impl RadialScalarKind {
                         return Err(BasisError::DegenerateAtCollision {
                             kernel: "PureDuchon (polyharmonic)",
                             dim: *dim,
-                            m: *block_order as f64,
+                            m: 0.5 * (block.power + *dim as f64),
                             message: "raw polyharmonic block φ(r) = c r^α (log r) is \
                                       not C² at r = 0 for α = 2m − d < 4 or for log \
                                       cases; first/second radial derivatives diverge",
                         });
                     }
-                    return Ok((phi, 0.0, 0.0));
+                    return Ok((block.origin_limit(), 0.0, 0.0));
                 }
-                let (q, t, _, _) = duchon_polyharmonic_operator_block_jets(r, *block_order, *dim)?;
-                Ok((phi, q, t))
+                Ok(block.operator_scalars(r))
             }
             RadialScalarKind::ThinPlate { length_scale, dim } => {
                 // (q, t) individually diverge at r = 0 for ThinPlate
@@ -368,12 +366,8 @@ impl RadialScalarKind {
                 dim,
                 ..
             } => duchon_scaling_exponent(*p_order, *s_order, *dim) / *dim as f64,
-            RadialScalarKind::PureDuchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } => duchon_scaling_exponent(*p_order, *s_order, *dim) / *dim as f64,
+            // `d − 2(p + s)`, which is minus the block's own exponent.
+            RadialScalarKind::PureDuchon { block, dim } => -block.power / *dim as f64,
             // ThinPlate is a pure radial kernel φ(z) with no κ^δ prefactor;
             // the chain rule has no isotropic share term.
             RadialScalarKind::ThinPlate { .. } => 0.0,
