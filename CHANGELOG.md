@@ -11,6 +11,9 @@
   another slope. 95% intervals covered 90.5% to 95.2%, before 84.8% to 94.7%.
   In `x*g` the slopes are measured from the mean of `x`. The effects of `g` are the differences
   there, and the fit no longer changes when `x` is shifted, as a year is when it is counted from 2000.
+  With the slopes measured from zero, such a shift raised the error of the fitted mean by 21% to 121%
+  where the slopes differ, and hid real effects of `g` where they don't (simulated outside gam, 6
+  settings, 200 data sets each).
   `s(x, by=g) + x` leaves the slopes of its curves to the same `g:x`, formerly `level_slopes(x,g)`.
   An interaction is now one row of `summary().smooth_terms`. Its p-value asks whether the levels
   differ, and that of `x` whether their average slope is zero.
