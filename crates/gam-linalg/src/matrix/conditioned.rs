@@ -1,7 +1,8 @@
 //! A design with columns replaced by conditioned ones.
 
+use crate::faer_ndarray::fast_xt_diag_x;
 use super::design::DesignMatrix;
-use super::gram::certify_signed_weights;
+use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::operator::{DenseDesignOperator, LinearOperator, certified_quadratic_form_diag};
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayViewMut2};
@@ -24,6 +25,15 @@ pub struct ConditionedDesign {
 impl ConditionedDesign {
     pub fn new(inner: DesignMatrix, columns: Vec<(usize, f64, f64)>) -> Self {
         Self { inner, columns }
+    }
+
+    /// The conditioned columns' own values, in the order of `self.columns`.
+    ///
+    /// A raw column's `Σwx²` is about `mean²/scale²` times its centred one, so
+    /// correcting the raw Gram afterwards would cancel that many digits. The
+    /// Gram entries of these columns come from the centred values instead.
+    fn conditioned_columns(&self) -> Array2<f64> {
+        self.apply_columns(&self.columns.iter().map(|column| column.0).collect::<Vec<_>>())
     }
 }
 
@@ -61,35 +71,23 @@ impl LinearOperator for ConditionedDesign {
         result
     }
 
-    /// X_c'WX_c = D_a(X'WX)D_a - D_a(X'w)d' - d(X'w)'D_a + Σw·dd'
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         certify_signed_weights("ConditionedDesign::diag_xtw_x", weights, self.nrows())?;
-        let mut base = self.inner.diag_xtw_x(weights)?;
+        let mut gram = self.inner.diag_xtw_x(weights)?;
         if self.columns.is_empty() {
-            return Ok(base);
+            return Ok(gram);
         }
-        let p = base.ncols();
-        let sum_w: f64 = weights.sum();
-        let cw = self.inner.apply_transpose(weights);
-
-        // Precompute a[j] and d[j] for all columns.
-        let mut a = vec![1.0_f64; p];
-        let mut d = vec![0.0_f64; p];
-        for &(j, mean, scale) in &self.columns {
-            a[j] = 1.0 / scale;
-            d[j] = mean / scale;
-        }
-
-        // Apply the full transformation in one pass (symmetric).
-        for i in 0..p {
-            for j in i..p {
-                let val = a[i] * base[[i, j]] * a[j] - a[i] * cw[i] * d[j] - d[i] * cw[j] * a[j]
-                    + sum_w * d[i] * d[j];
-                base[[i, j]] = val;
-                base[[j, i]] = val;
+        let centred = self.conditioned_columns();
+        let corner = fast_xt_diag_x(&centred, weights);
+        for (k, &(j, _, _)) in self.columns.iter().enumerate() {
+            let mut row = self.inner.apply_transpose(&(&centred.column(k) * weights));
+            for (l, &(i, _, _)) in self.columns.iter().enumerate() {
+                row[i] = corner[[k, l]];
             }
+            gram.row_mut(j).assign(&row);
+            gram.column_mut(j).assign(&row);
         }
-        Ok(base)
+        Ok(gram)
     }
 
     /// Diagonal of X_c'WX_c — only conditioned columns change.
@@ -99,12 +97,9 @@ impl LinearOperator for ConditionedDesign {
         if self.columns.is_empty() {
             return Ok(result);
         }
-        let sum_w: f64 = weights.sum();
-        let cw = self.inner.apply_transpose(weights);
-        for &(j, mean, scale) in &self.columns {
-            let a_j = 1.0 / scale;
-            let d_j = mean / scale;
-            result[j] = a_j * a_j * result[j] - 2.0 * a_j * cw[j] * d_j + sum_w * d_j * d_j;
+        let conditioned = dense_diag_gram(&self.conditioned_columns(), weights.view());
+        for (&(j, _, _), &value) in self.columns.iter().zip(&conditioned) {
+            result[j] = value;
         }
         Ok(result)
     }
@@ -113,6 +108,16 @@ impl LinearOperator for ConditionedDesign {
 impl DenseDesignOperator for ConditionedDesign {
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.inner.materialization_policy()
+    }
+
+    fn apply_columns(&self, cols: &[usize]) -> Array2<f64> {
+        let mut out = self.inner.extract_columns(cols);
+        for (k, &j) in cols.iter().enumerate() {
+            if let Some(&(_, mean, scale)) = self.columns.iter().find(|column| column.0 == j) {
+                out.column_mut(k).mapv_inplace(|v| (v - mean) / scale);
+            }
+        }
+        out
     }
 
     /// X_c'(w⊙y) = a⊙(X'(w⊙y)) - d·Σ(w⊙y)

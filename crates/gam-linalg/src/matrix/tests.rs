@@ -135,6 +135,37 @@ fn array2_bits_fingerprint_is_a_value_identity_not_an_address() {
     );
 }
 
+/// A timestamp-like column, whose mean is about a million times its spread, has
+/// a conditioned Gram as accurate as the Gram of the centred column.
+#[test]
+fn conditioned_gram_keeps_its_digits_when_a_mean_dwarfs_the_spread() {
+    let n = 400usize;
+    let mut centred = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+        0 => 1.0,
+        1 => 1.7e12 + 1e6 * (0.37 * i as f64).sin(),
+        _ => (0.11 * i as f64).cos(),
+    });
+    let raw = DesignMatrix::from(centred.clone());
+    let (mean, scale) = (centred.column(1).sum() / n as f64, 7e5);
+    centred.column_mut(1).mapv_inplace(|v| (v - mean) / scale);
+    let conditioned = ConditionedDesign::new(raw, vec![(1, mean, scale)]);
+    let weights = Array1::from_shape_fn(n, |i| 1.0 + 0.5 * (0.29 * i as f64).sin());
+    let expected = centred.t().dot(&(&centred * &weights.view().insert_axis(Axis(1))));
+
+    let gram = conditioned.diag_xtw_x(&weights).expect("gram");
+    let diagonal = conditioned.diag_gram(&weights).expect("diagonal");
+    let tolerance = 1e-12 * n as f64;
+    for i in 0..3 {
+        assert!((diagonal[i] - expected[[i, i]]).abs() <= tolerance, "diagonal {i}");
+        for j in 0..3 {
+            let (got, want) = (gram[[i, j]], expected[[i, j]]);
+            assert!((got - want).abs() <= tolerance, "({i}, {j}): {got} against {want}");
+            assert_eq!(got.to_bits(), gram[[j, i]].to_bits(), "({i}, {j}) is not symmetric");
+        }
+    }
+    assert_eq!(conditioned.apply_columns(&[2, 1]), centred.select(Axis(1), &[2, 1]));
+}
+
 use crate::faer_ndarray::{fast_atv, fast_av};
 use super::{
     BlockDesignOperator, CoefficientTransformOperator, ConditionedDesign, DenseDesignMatrix,
