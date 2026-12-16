@@ -4,7 +4,7 @@ use std::borrow::Cow;
 /// Standard (single-block) GAM predictor.
 pub(crate) struct StandardPredictor {
     pub beta: Array1<f64>,
-    pub family: gam_spec::LikelihoodSpec,
+    pub family: gam_problem::LikelihoodSpec,
     pub link_kind: Option<InverseLink>,
     pub covariance: Option<Array2<f64>>,
     pub link_wiggle: Option<SavedLinkWiggleRuntime>,
@@ -15,7 +15,7 @@ impl StandardPredictor {
     /// from the first block and covariance from the unified result.
     pub(crate) fn from_unified(
         unified: &UnifiedFitResult,
-        family: gam_spec::LikelihoodSpec,
+        family: gam_problem::LikelihoodSpec,
         link_kind: Option<InverseLink>,
         link_wiggle: Option<SavedLinkWiggleRuntime>,
     ) -> Result<Self, String> {
@@ -400,7 +400,7 @@ impl PredictableModel for StandardPredictor {
 mod tests {
     use super::*;
     use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
-    use gam_spec::StandardLink;
+    use gam_problem::StandardLink;
     use ndarray::{Array2, array, s};
 
     fn make_std(beta: Array1<f64>, family: LikelihoodSpec) -> StandardPredictor {

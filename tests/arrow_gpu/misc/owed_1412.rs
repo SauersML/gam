@@ -4,10 +4,8 @@
 //! misses.
 //!
 //! These are pure-logic regressions (no device needed): they certify the gate
-//! *contract*. The actual measured throughput is produced by
-//! `examples/throughput_1412.rs` on a real A100 and reported in the issue; this
-//! file pins the invariant that the verdict is a function of whatever that
-//! measurement turns out to be.
+//! *contract*: the verdict is a function of the measured throughput, whatever
+//! that turns out to be.
 
 use gam::gpu::linalg_dispatch::ResidentDesignGram;
 use gam::gpu::policy::GpuDispatchPolicy;

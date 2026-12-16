@@ -187,7 +187,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
     let FitRequest::GaussianLocationScale(mut request) = materialized.request else {
         panic!("expected a Gaussian location-scale request");
     };
-    let wiggle = gam_spec::WigglePenaltyConfig::cubic_triple_operator_default();
+    let wiggle = gam_problem::WigglePenaltyConfig::cubic_triple_operator_default();
     request.wiggle = Some(LinkWiggleConfig {
         degree: wiggle.degree,
         num_internal_knots: wiggle.num_internal_knots,
@@ -210,7 +210,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
     let fitted_mean = &states[0].eta + &states[2].eta;
     let fitted_sigma = states[1]
         .eta
-        .mapv(|eta| gam_model_kernels::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta));
+        .mapv(|eta| gam_models::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta));
     let zero = Array1::<f64>::zeros(ROWS);
     // The fit's own designs, the ones its block states were published from.
     let fit_input = PredictInput {
