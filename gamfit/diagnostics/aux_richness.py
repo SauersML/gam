@@ -23,16 +23,10 @@ from ._report import IdentifiabilityReport
 __all__ = ["check_aux_richness"]
 
 
-def _as_2d(arr: Any, name: str) -> np.ndarray:
-    """Coerce array-like to a contiguous f64 2-D array. 1-D becomes (N, 1)."""
-    a = np.ascontiguousarray(np.asarray(arr, dtype=float))
-    if a.ndim == 1:
-        a = a.reshape(-1, 1)
-    if a.ndim != 2:
-        raise ValueError(
-            f"{name} must be shape (N,) or (N, dim); got shape {a.shape}"
-        )
-    return np.ascontiguousarray(a)
+def _as_matrix(values: Any) -> np.ndarray:
+    """``values`` as floats; one axis becomes one column."""
+    array = np.ascontiguousarray(values, dtype=float)
+    return array[:, None] if array.ndim == 1 else array
 
 
 def check_aux_richness(
@@ -64,8 +58,8 @@ def check_aux_richness(
     violations: list[str] = []
     recommendations: list[str] = []
 
-    aux_arr = _as_2d(aux, "aux")
-    z_arr = _as_2d(latents, "latents")
+    aux_arr = _as_matrix(aux)
+    z_arr = _as_matrix(latents)
 
     if aux_arr.shape[0] != z_arr.shape[0]:
         preconditions["row_count_matches"] = False

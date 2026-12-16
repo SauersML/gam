@@ -28,6 +28,7 @@ CASES: dict[str, tuple[Smooth, np.ndarray, int]] = {
     "bspline": (BSpline(knots=CLAMPED), LINE[:, None], 7),
     "bspline_open_ends": (BSpline(knots=np.linspace(-0.6, 1.6, 12), degree=2), LINE[:, None], 9),
     "bspline_closed": (BSpline(knots=10, period=1.0), LINE[:, None], 10),
+    "bspline_closed_quadratic": (BSpline(knots=8, degree=2, period=1.0), LINE[:, None], 8),
     "bspline_closed_from": (
         BSpline(knots=6, degree=4, period=0.7, origin=0.2), LINE[:, None], 6,
     ),

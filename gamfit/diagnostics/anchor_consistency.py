@@ -33,13 +33,7 @@ def _extract_assignments(model: Any) -> np.ndarray:
             f"{type(model).__name__}; expected a `.assignments` attribute "
             f"with shape (N, K)."
         )
-    assignments = np.asarray(model.assignments, dtype=float)
-    if assignments.ndim != 2:
-        raise ValueError(
-            "assignments must be a 2-D (N, K) matrix; "
-            f"got shape {assignments.shape}."
-        )
-    return np.ascontiguousarray(assignments)
+    return np.ascontiguousarray(model.assignments, dtype=float)
 
 
 def check_anchor_consistency(

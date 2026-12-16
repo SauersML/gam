@@ -1247,7 +1247,7 @@ fn push_factor_level_slope_terms(
     Ok(())
 }
 
-fn split_list_option(raw: &str) -> Vec<String> {
+pub(crate) fn split_list_option(raw: &str) -> Vec<String> {
     let t = raw.trim();
     // Accept the Python/JSON list form `[a, b]` AND mgcv's R-vector forms
     // `c(a, b)` / `(a, b)` as bracketed wrappers around a comma-separated body.

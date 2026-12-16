@@ -107,12 +107,14 @@ def select_topology(
         just a response column name: one smooth over every column that the
         response and the options (``weights=``, ``offset=``, ...) do not use.
         In that term, ``period`` and ``origin`` are for the named topologies that
-        close, and ``radians`` is for the sphere.
+        close, and ``radians`` is for the sphere. Without a period, a closed
+        column ends where its data end.
     candidates:
         Topology names: ``"euclidean"``, ``"circle"``, ``"sphere"``,
         ``"torus"``, ``"cylinder"``. Or a mapping from names of your own to
         those or to smooths from :mod:`gamfit.smooth`. The default is every
-        named topology that takes the term's number of columns.
+        named topology that takes the term's number of columns. A cylinder
+        closes the only column with a period, or else the first.
     score:
         ``"tk"`` adds the Tierney-Kadane null-space normalizer to the raw REML
         score, which matters when the candidates' null spaces differ in size.

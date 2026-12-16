@@ -79,11 +79,7 @@ def lawley_bartlett_factor(
     from ._binding import rust_module
 
     design_arr = np.ascontiguousarray(design, dtype=np.float64)
-    if design_arr.ndim != 2:
-        raise ValueError(f"design must be 2-D, got shape {design_arr.shape}")
     eta_arr = np.ascontiguousarray(eta, dtype=np.float64)
-    if eta_arr.ndim != 1:
-        raise ValueError(f"eta must be 1-D, got shape {eta_arr.shape}")
     penalty_arr = (
         None if penalty is None else np.ascontiguousarray(penalty, dtype=np.float64)
     )
@@ -131,25 +127,12 @@ def lawley_bartlett_factor_estimated_lambda(
     from ._binding import rust_module
 
     design_arr = np.ascontiguousarray(design, dtype=np.float64)
-    if design_arr.ndim != 2:
-        raise ValueError(f"design must be 2-D, got shape {design_arr.shape}")
     eta_arr = np.ascontiguousarray(eta, dtype=np.float64)
-    if eta_arr.ndim != 1:
-        raise ValueError(f"eta must be 1-D, got shape {eta_arr.shape}")
     penalty_arr = np.ascontiguousarray(penalty, dtype=np.float64)
-    if penalty_arr.ndim != 2:
-        raise ValueError(f"penalty must be 2-D, got shape {penalty_arr.shape}")
     component_arrs = [
         np.ascontiguousarray(component, dtype=np.float64) for component in components
     ]
-    for idx, component in enumerate(component_arrs):
-        if component.ndim != 2:
-            raise ValueError(
-                f"components[{idx}] must be 2-D, got shape {component.shape}"
-            )
     rho_cov_arr = np.ascontiguousarray(rho_cov, dtype=np.float64)
-    if rho_cov_arr.ndim != 2:
-        raise ValueError(f"rho_cov must be 2-D, got shape {rho_cov_arr.shape}")
     weights_arr = (
         None
         if prior_weights is None

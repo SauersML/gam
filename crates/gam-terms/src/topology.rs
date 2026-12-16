@@ -10,6 +10,7 @@ use crate::inference::formula_dsl::{
     CallArgSpec, SmoothKind, formula_rhs_terms, parse_function_call, strip_quotes,
 };
 use crate::smooth_descriptor::SmoothDescriptor;
+use crate::term_builder::split_list_option;
 
 /// A topology with a name; its smooth has the formula's defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -151,7 +152,7 @@ impl AutoSmooth {
                     Circle => "cyclic",
                     Sphere => "sphere",
                     Torus => "[cyclic, cyclic]",
-                    Cylinder => "[cyclic, ps]",
+                    Cylinder => close_one_column(&mut options),
                 };
                 options.insert("bs".to_string(), basis.to_string());
             }
@@ -171,6 +172,27 @@ impl AutoSmooth {
     }
 }
 
+/// The `bs` of a cylinder. It closes the only column with a period, or else the
+/// first; the other column loses its period and origin, which would close it too.
+fn close_one_column(options: &mut BTreeMap<String, String>) -> &'static str {
+    let is_open = |entry: &String| entry.eq_ignore_ascii_case("none");
+    let periods = options.get("period").map_or_else(Vec::new, |raw| split_list_option(raw));
+    let closed = match periods.as_slice() {
+        [first, second] if is_open(first) && !is_open(second) => 1,
+        _ => 0,
+    };
+    for key in ["period", "origin"] {
+        if let Some(raw) = options.get_mut(key) {
+            let mut entries = split_list_option(raw);
+            if entries.len() == 2 {
+                entries[1 - closed] = "none".to_string();
+                *raw = format!("[{}]", entries.join(", "));
+            }
+        }
+    }
+    if closed == 0 { "[cyclic, ps]" } else { "[ps, cyclic]" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +208,8 @@ mod tests {
     fn each_candidate_writes_its_own_term() {
         let line = "y ~ x + s(`day of year`, k=12, bs='AUTO', period=365.25) + s(z, bs=tps)";
         let plane = "y ~ s(a, b, bs=auto, radians=true, period=[7, none], by=g)";
+        let second = "y ~ s(a, b, bs=auto, period=[none, 7], origin=[none, 1])";
+        let both = "y ~ s(a, b, bs=auto, period=c(2*pi, 7), origin=[0, 1])";
         for (formula, candidate, expected) in [
             (line, json!("euclidean"), "y ~ x + s(`day of year`, bs=duchon, k=12) + s(z, bs=tps)"),
             (
@@ -201,6 +225,16 @@ mod tests {
             (plane, json!("sphere"), "y ~ s(a, b, bs=sphere, by=g, radians=true)"),
             (plane, json!("torus"), "y ~ te(a, b, bs=[cyclic, cyclic], by=g, period=[7, none])"),
             (plane, json!("cylinder"), "y ~ te(a, b, bs=[cyclic, ps], by=g, period=[7, none])"),
+            (
+                second,
+                json!("cylinder"),
+                "y ~ te(a, b, bs=[ps, cyclic], origin=[none, 1], period=[none, 7])",
+            ),
+            (
+                both,
+                json!("cylinder"),
+                "y ~ te(a, b, bs=[cyclic, ps], origin=[0, none], period=[2*pi, none])",
+            ),
             (
                 plane,
                 json!({"TensorBSpline": {"marginals": [{"period": 2, "knots": 9}, {"knots": 4}]}}),
