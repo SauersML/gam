@@ -127,8 +127,10 @@ impl DataRootCache {
 /// `R_G` for `inputs`, served from `inputs.data_root` when it holds the root
 /// for these exact weights. The lock is never held while the root is formed.
 ///
-/// `R_G` is the triangular factor of a Householder QR of `√W·X`, taken over the design's rows
-/// in blocks (`R ← qr([R; √W·X_block])`), so the design is streamed and never densified. It is
+/// `R_G` is the triangular factor of a Householder QR of `√W·X`. Each block of the design's
+/// rows is factored on its own and the factors are combined in pairs (`R ← qr([R_a; R_b])`) on
+/// a tree that depends on the row count alone, so the design is streamed and never densified,
+/// the blocks run in parallel and the root does not depend on the thread count. It is
 /// NOT a root of the formed Gram `XᵀWX`: forming the Gram costs `γ_n·‖x_i‖‖x_j‖` of absolute
 /// error in every entry, and a design whose columns are nearly collinear (a Matérn basis at a
 /// length scale beyond the data's range) has data curvature far below that. On the cycle-68
@@ -140,7 +142,6 @@ impl DataRootCache {
 /// stable on the rows, `R = Q̃ᵀ(√W·X + ΔB)` with `‖Δb_j‖ ≤ γ·‖b_j‖`, so each singular value of
 /// the stacked root carries `O(ε·σ_max)` absolute error instead of the Gram's `O(ε·σ_max²)`.
 fn data_root_rows(inputs: &HessianRootInputs<'_>) -> Result<std::sync::Arc<DataRoot>, String> {
-    use gam_linalg::faer_ndarray::FaerQr;
     if let Some(cached) = inputs.data_root.and_then(|cache| cache.lookup(inputs.weights)) {
         return Ok(cached);
     }
@@ -152,33 +153,44 @@ fn data_root_rows(inputs: &HessianRootInputs<'_>) -> Result<std::sync::Arc<DataR
     if inputs.weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) {
         return Err("the weights are not all finite and non-negative, so √W·X does not exist".to_string());
     }
-    // A block of rows at a time: the block's size is a memory choice, not a numerical one; every
-    // block is folded into `R` by the same backward-stable QR.
+    let triangular = |rows: &Array2<f64>| {
+        let view = gam_linalg::faer_ndarray::FaerArrayView::new(rows);
+        crate::gaussian_reml::householder_upper(&gam_linalg::faer_ndarray::HouseholderQr::new(
+            view.as_ref(),
+        ))
+    };
+    // The block's size is a memory choice, not a numerical one: every step of the tree is the
+    // same backward-stable QR.
     let block_rows = (4 * p).max(1024);
-    let mut r = Array2::<f64>::zeros((0, p));
-    let mut column_sq = Array1::<f64>::zeros(p);
-    let mut start = 0usize;
-    while start < n {
-        let end = (start + block_rows).min(n);
-        let mut block = inputs
-            .design
-            .try_row_chunk(start..end)
-            .map_err(|e| format!("reading design rows {start}..{end} for the data root failed: {e}"))?;
-        for (mut row, &w) in block.rows_mut().into_iter().zip(inputs.weights.slice(ndarray::s![start..end])) {
-            row *= w.sqrt();
-            for (j, v) in row.iter().enumerate() {
-                column_sq[j] += v * v;
+    let folded = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+        n.div_ceil(block_rows),
+        block_rows,
+        |blocks| -> Result<_, String> {
+            let rows = blocks.start * block_rows..(blocks.end * block_rows).min(n);
+            let mut block = inputs.design.try_row_chunk(rows.clone()).map_err(|e| {
+                format!("reading design rows {rows:?} for the data root failed: {e}")
+            })?;
+            let mut column_sq = Array1::<f64>::zeros(p);
+            for (mut row, &w) in block
+                .rows_mut()
+                .into_iter()
+                .zip(inputs.weights.slice(ndarray::s![rows]))
+            {
+                row *= w.sqrt();
+                for (total, v) in column_sq.iter_mut().zip(&row) {
+                    *total += v * v;
+                }
             }
-        }
-        let stacked = ndarray::concatenate(ndarray::Axis(0), &[r.view(), block.view()])
-            .map_err(|e| format!("stacking the data root failed: {e}"))?;
-        let (_, factor) = stacked
-            .qr()
-            .map_err(|e| format!("the data root's QR failed: {e}"))?;
-        let kept = factor.nrows().min(p);
-        r = factor.slice(ndarray::s![..kept, ..]).to_owned();
-        start = end;
-    }
+            Ok((triangular(&block), column_sq))
+        },
+        |(upper, upper_sq), (lower, lower_sq)| -> Result<_, String> {
+            let stacked = ndarray::concatenate(ndarray::Axis(0), &[upper.view(), lower.view()])
+                .map_err(|e| format!("stacking the data root failed: {e}"))?;
+            Ok((triangular(&stacked), upper_sq + lower_sq))
+        },
+    )?;
+    let (r, column_sq) =
+        folded.unwrap_or_else(|| (Array2::zeros((0, p)), Array1::zeros(p)));
     let root = std::sync::Arc::new(DataRoot {
         weights: inputs.weights.to_owned(),
         rows: r.rows().into_iter().map(|row| row.to_owned()).collect(),
@@ -1000,6 +1012,59 @@ mod tests {
 
         cache.clear();
         assert!(cache.lookup(moved.view()).is_none());
+    }
+
+    /// A design of many row blocks gets the same bits on one thread as on four, and
+    /// its root carries every singular value to `ε·σ_max`: the data curvature of the
+    /// weak modes, 14 decades below the largest, is under the formation error of the
+    /// Gram, so only a QR of the rows can show it.
+    #[test]
+    fn the_data_root_of_many_blocks_keeps_the_weak_modes_on_any_thread_count() {
+        let (n, singular) = (9_000usize, [4.0_f64, 1.0, 3e-3, 2e-6, 4e-7]);
+        let p = singular.len();
+        let q = dense_orthogonal(p);
+        // Cosines of distinct frequencies are orthogonal over the row midpoints.
+        let left = Array2::from_shape_fn((n, p), |(i, j)| {
+            let angle = std::f64::consts::PI * (j + 1) as f64 * (i as f64 + 0.5) / n as f64;
+            angle.cos() * (2.0 / n as f64).sqrt()
+        });
+        let weights = Array1::from_shape_fn(n, |i| 0.25 + (i % 7) as f64);
+        let rows = Array2::from_shape_fn((n, p), |(i, j)| {
+            (0..p).map(|m| left[[i, m]] * singular[m] * q[[j, m]]).sum::<f64>()
+                / weights[i].sqrt()
+        });
+        let design = gam_linalg::matrix::DesignMatrix::from(rows);
+        let root_on = |threads: usize| {
+            let inputs = HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: &[],
+                lambdas: &[],
+                data_root: None,
+            };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("a thread pool")
+                .install(|| data_root_rows(&inputs))
+                .expect("the data root")
+        };
+        let root = root_on(1);
+        assert_eq!(root.rows.len(), p);
+        assert_eq!(root.rows, root_on(4).rows);
+
+        let stacked = Array2::from_shape_fn((p, p), |(i, j)| root.rows[i][j]);
+        let (_, got, _) = stacked.svd(false, false).expect("the root's SVD");
+        for (got, expected) in got.iter().zip(singular) {
+            assert!(
+                (got - expected).abs() <= 64.0 * f64::EPSILON * singular[0],
+                "singular value {got:e} against {expected:e}"
+            );
+        }
+        for (j, norm) in root.column_norms.iter().enumerate() {
+            let expected = (0..p).map(|m| (singular[m] * q[[j, m]]).powi(2)).sum::<f64>().sqrt();
+            assert!((norm - expected).abs() <= 1e-13 * expected, "column {j}: {norm:e}");
+        }
     }
 
     /// gam#2735. A root whose smallest singular value is inside its own rounding
