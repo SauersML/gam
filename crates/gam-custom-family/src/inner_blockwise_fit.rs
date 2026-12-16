@@ -1094,54 +1094,6 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
         JointHessianWork::row_pullback(total_joint_n as u64, total_joint_p as u64)
             .pcg_attempt(total_joint_p);
     let has_workspace_source = family.inner_coefficient_hessian_hvp_available(specs);
-    // Probe the *spec-aware* joint Hessian: it is the canonical source of the
-    // coupled joint curvature. A family may override only
-    // `exact_newton_joint_hessian_with_specs` (the variant that has access to
-    // the realized block designs needed to assemble the cross-block
-    // `X_aᵀ diag(w_ab) X_b` blocks — e.g. the Dirichlet common-parameterization
-    // family, whose `evaluate` emits diagonal working sets so the spec-less
-    // default block assembler returns `None`). Routing the inner joint-Newton
-    // availability gate through the spec-less `exact_newton_joint_hessian`
-    // would then mis-classify such a family as "no joint Hessian" and drop it
-    // onto pure block-diagonal backfitting, which fails to reach KKT on small,
-    // concentrated coupled likelihoods. The `_with_specs` path subsumes the
-    // spec-less one for every family (single-block / uncoupled delegate
-    // identically), so it is the correct probe here.
-    // The DECLARED dense joint curvature is examined where it is consumed (gam#1088).
-    //
-    // gam#1088's loud arm is a statement about the family's analytic second
-    // derivative before the solve begins: a non-finite entry is a contract
-    // violation and a typed failure, never a fit. Which state each examination
-    // reads:
-    //
-    // - A family with no HVP workspace consumes the dense curvature it declares,
-    //   so this solve examines it here, at the spec seed state `buildblock_states`
-    //   built above from each spec's `initial_beta`. A warm-started solve starts
-    //   from another β, which this probe does not read.
-    // - A workspace-source family does not consume its declared dense matrix in
-    //   this solve. A joint-Newton solve consumes the workspace's source, which
-    //   the prevalidation below forms through
-    //   `exact_newton_joint_hessian_source_from_workspace`, refusing a non-finite
-    //   dense build or operator diagonal; a block-separable solve consumes, and
-    //   that prevalidation checks, the block Hessians. An entry present only in
-    //   the declaration is examined once per fit, at the spec seed of the fit's
-    //   specs, by [`refuse_non_finite_declared_joint_curvature`], which every fit
-    //   entry calls. Materializing the declaration here built one dense p×p per inner
-    //   solve at one unchanging state, on every solve of a BMS flex search (#979).
-    //
-    // A non-finite entry that only emerges after the coupled loop has driven β to
-    // an overflowing operating point is a genuine ρ-degeneracy and still exits
-    // gracefully through the in-loop guard.
-    let has_joint_exacthessian = has_workspace_source
-        || match family.exact_newton_joint_hessian_with_specs(&states, specs)? {
-            Some(joint_hessian) => {
-                crate::joint_newton::joint_hessian_source_finite_check(
-                    &crate::joint_newton::JointHessianSource::Dense(joint_hessian),
-                )?;
-                true
-            }
-            None => false,
-        };
     // When the family declares its likelihood blocks UNCOUPLED
     // (`∂²L/∂β_a∂β_b = 0` for every a ≠ b) the joint penalized objective is
     // fully separable across blocks: the joint Hessian is exactly
@@ -1184,10 +1136,9 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
     // joint path owns the solve, single-block and separable alike.
     let blocks_separable = specs.len() >= 2 && family.likelihood_blocks_uncoupled();
     let jeffreys_armed = family.joint_jeffreys_term_required();
-    let use_joint_newton = has_joint_exacthessian
-        && (jeffreys_armed
-            || ((specs.len() >= 2 || has_workspace_source) && !blocks_separable));
-    let joint_workspace_requested = use_joint_newton && has_workspace_source;
+    let joint_engine_owns_the_solve = jeffreys_armed
+        || ((specs.len() >= 2 || has_workspace_source) && !blocks_separable);
+    let joint_workspace_requested = joint_engine_owns_the_solve && has_workspace_source;
     // Row-measure consistency for the outer-score subsample (gam#1135 HT path).
     //
     // `BlockwiseFitOptions::outer_score_subsample` carries a per-row
@@ -1353,7 +1304,9 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
             };
             let mut cached_mode_acceptable = true;
             let mut certified_workspace = None;
-            if has_joint_exacthessian {
+            if has_workspace_source
+                || family.exact_newton_joint_hessian_with_specs(&states, specs)?.is_some()
+            {
                 match exact_joint_mode_curvature_certificate(
                     family,
                     &states,
@@ -1444,6 +1397,29 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
         refresh_all_block_etas(family, specs, &mut states)?;
     }
     seat_inner_start_inside_block_constraints(family, specs, &mut states)?;
+    // The spec-aware form is the one every coupled family implements: a family whose
+    // cross-block curvature needs the realized designs declares nothing else. A
+    // non-finite entry at the start is a fault of the declared derivative (gam#1088);
+    // one that emerges as the solve moves is a property of this rho and ends the solve
+    // by name.
+    let declared_joint_source = if has_workspace_source {
+        None
+    } else {
+        family
+            .exact_newton_joint_hessian_with_specs(&states, specs)?
+            .map(|hessian| {
+                let source = JointHessianSource::Dense(symmetrized_square_matrix(
+                    hessian,
+                    total_joint_p,
+                    "joint Newton declared Hessian shape mismatch",
+                )?);
+                joint_hessian_source_finite_check(&source)?;
+                Ok::<_, CustomFamilyError>(source)
+            })
+            .transpose()?
+    };
+    let has_joint_exacthessian = has_workspace_source || declared_joint_source.is_some();
+    let use_joint_newton = has_joint_exacthessian && joint_engine_owns_the_solve;
     let load_joint_started = std::time::Instant::now();
     if prelude_log {
         log::debug!(
@@ -1512,7 +1488,7 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
         if let Some(eval) = cached_eval.as_ref() {
             validate_block_hessians_finite(eval)?;
         }
-        None
+        declared_joint_source.filter(|_| use_joint_newton)
     };
     if prelude_log {
         log::debug!(
