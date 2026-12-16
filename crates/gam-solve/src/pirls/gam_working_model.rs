@@ -396,14 +396,17 @@ impl<'a> GamWorkingModel<'a> {
         let penalty_end = n + self.penalty.rank();
         let total_rows = penalty_end + p;
         let block_rows = ReducedRoot::block_rows(total_rows, p);
-        let blocks = total_rows.div_ceil(block_rows);
+        let blocks = total_rows.div_ceil(block_rows).max(1);
         // A block and the design rows it is filled from for every worker, and a
-        // triangle, half a block at most, for every open level of the tree.
+        // triangle, half a block at most, for every open level of the tree: each
+        // worker descends its own share of the blocks.
         let reserve = |workers: usize| {
             gam_runtime::resource::MemoryGovernor::global().try_reserve_dense_f64_copies(
                 block_rows,
                 p + 1,
-                2 * workers + blocks.max(1).ilog2() as usize,
+                2 * workers
+                    + (workers * (blocks / workers).ilog2() as usize + blocks.ilog2() as usize)
+                        .div_ceil(2),
                 "PIRLS square-root solve",
             )
         };

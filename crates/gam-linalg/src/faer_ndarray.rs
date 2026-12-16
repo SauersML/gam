@@ -459,7 +459,7 @@ fn zero_strict_upper(mut a: MatMut<'_, f64>) {
 /// read faer's PROCESS-GLOBAL parallelism, whose default under the `rayon` feature
 /// is `Par::rayon(0)`: the width of whatever pool the call runs in. This type calls
 /// faer's low-level entry points with the degree passed per call —
-/// [`pool_parallelism`] for the factorization, whose bits are degree-invariant, and
+/// [`matmul_parallelism`] for the factorization, whose bits are degree-invariant, and
 /// [`decomposition_parallelism`] for the triangular solves — so gam never reads or
 /// sets faer's global policy, and never leaks one into another faer user.
 #[derive(Clone)]
@@ -471,8 +471,8 @@ impl FaerLlt<f64> {
     /// Factor the symmetric matrix `a` from the triangle `side` names.
     pub fn new(a: MatRef<'_, f64>, side: Side) -> Result<Self, solvers::LltError> {
         let mut l = lower_triangle(a, side);
-        let par = pool_parallelism();
         let n = l.nrows();
+        let par = matmul_parallelism(n, n, n / 3);
         let mut mem = MemBuffer::new(
             faer::linalg::cholesky::llt::factor::cholesky_in_place_scratch::<f64>(
                 n,
@@ -1750,7 +1750,7 @@ fn general_eigenpair_backward_errors(
     let (frobenius_sq, _, _) = frobenius_trace_and_diagonal_mass(a);
     let frobenius = frobenius_sq.sqrt();
     let mut av = Mat::<f64>::zeros(n, n);
-    faer::linalg::matmul::matmul(av.as_mut(), faer::Accum::Replace, a, vectors, 1.0, pool_parallelism());
+    faer::linalg::matmul::matmul(av.as_mut(), faer::Accum::Replace, a, vectors, 1.0, matmul_parallelism(n, n, n));
     let column_sq = |j: usize| (0..n).map(|k| vectors[(k, j)] * vectors[(k, j)]).sum::<f64>();
     let relative = |residual: f64, scale: f64| if residual == 0.0 { 0.0 } else { residual / scale };
     let mut errors = Array1::<f64>::zeros(n);

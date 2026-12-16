@@ -177,7 +177,10 @@ mod tests {
         assert!(stiff.requires_root_solve());
         assert!(!ordinary.requires_root_solve());
 
-        // One stiff direction assembles without loss, however large it is.
+        // One stiff direction has no second penalty scale to lose. Off the
+        // coordinate axes the assembled sum still rounds the data's curvature
+        // beside it, which slows the last steps but not the fixed point: the
+        // gradient goes through the root.
         let rank_one = PirlsPenalty::Dense {
             s_transformed: array![[1.0e10, 1.0e10], [1.0e10, 1.0e10]],
             e_transformed: array![[1.0e5, 1.0e5]],
