@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A yes/no fit no longer stops at a row whose fitted probability is nearly zero.** With `link=log`
+  a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
+  through the cube of its inverse variance, which overflows. They are now divided without that cube.
+
 - **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
   Where few rows make the posterior skewed, the smoothing search used to be repeated under a
   corrected criterion. That second search now runs only if the correction moves the curve by more
