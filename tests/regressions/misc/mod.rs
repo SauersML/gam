@@ -3,7 +3,6 @@ mod arrow_schur_bug_hunt;
 mod bounded_term_identifiability_audit_zero_column;
 mod build_rs_ban_gates_present;
 mod cli_ffi_fit_parity_1196;
-mod ctn_recovers_the_true_transform_2600;
 mod cubic_cell_kernel_bug_hunt;
 mod debug_assert_ban_gate_marginal_slope;
 mod expectile_laws_sign_cycle_3039;

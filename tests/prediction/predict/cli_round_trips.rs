@@ -189,16 +189,21 @@ fn diagnose_runs_on_the_training_data() {
     }
     let [x, y, time, event] = &columns;
     write_csv(&train, &[("x", x), ("y", y), ("time", time), ("event", event)]);
-    let cases: [(&str, [&str; 2], &str); 2] = [
-        ("y ~ s(x)", ["--family", "gaussian"], "ALO diagnostics"),
+    let cases: [(&str, &[&str], &str); 3] = [
+        ("y ~ s(x)", &["--family", "gaussian"], "ALO diagnostics"),
+        (
+            "y ~ x",
+            &["--family", "gaussian", "--predict-noise", "x"],
+            "ALO coordinates (gaussian location-scale): mean-base, log-sigma",
+        ),
         (
             "Surv(time, event) ~ x",
-            ["--survival-likelihood", "weibull"],
+            &["--survival-likelihood", "weibull"],
             "ALO coordinates (survival)",
         ),
     ];
     for (formula, options, wanted) in cases {
-        cli_fit(&train, formula, &options, &model);
+        cli_fit(&train, formula, options, &model);
         let mut command = Command::new(gam::gam_binary!());
         command.arg("diagnose").arg(&model).arg(&train);
         let printed = run_capture_or_panic(command, &format!("gam diagnose `{formula}`"));

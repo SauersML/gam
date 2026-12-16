@@ -13,4 +13,5 @@ mod uncertainty_integration;
 mod interval_coverage;
 mod term_p_values;
 mod corrected_covariance;
+mod leave_one_out;
 mod row_metric;
