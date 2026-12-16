@@ -3258,9 +3258,24 @@ pub struct JeffreysHphiDriftBase {
     /// Capped-inverse divided differences on `evals`, tabulated on first use by the
     /// Fréchet rows of the drift derivatives.
     divided_differences: std::sync::OnceLock<mixed::InverseDividedDifferences>,
+    /// Accounts for `a_rows`, `aw_rows` and the divided-difference triples.
+    _reservation: gam_runtime::resource::MemoryReservation,
     /// `aw_rows · a_rowsᵀ`, formed on first use: every drift whose conditioning gate
     /// moves reads it, and an outer Hessian closes `k(k+1)/2` pairs from one base.
     weighted_gram: std::sync::OnceLock<Array2<f64>>,
+}
+
+/// Reserve a drift base's two `p × m²` axis tables and its `m³` divided-difference triples, of
+/// which a floor that moves with the spectrum needs a second table.
+fn reserve_drift_base(
+    p: usize,
+    m: usize,
+    floor_moves: bool,
+) -> Result<gam_runtime::resource::MemoryReservation, String> {
+    let rows = 2 * p + m * (1 + usize::from(floor_moves));
+    gam_runtime::resource::MemoryGovernor::global()
+        .try_reserve_dense_f64_copies(rows, m * m, 1, "Jeffreys curvature drift base")
+        .map_err(|refusal| refusal.to_string())
 }
 
 /// Coefficient-axis information derivatives `{H²[d, e_a]}` rotated once into a
@@ -3891,6 +3906,7 @@ impl JeffreysHphiDriftBase {
                 m * m
             ));
         }
+        let reservation = reserve_drift_base(p, m, plan.floor_in_relative_regime)?;
         let ambient_eigenbasis = plan.ambient_eigenbasis();
         let psi = floored_inverse_divided_differences(&plan.evals, plan.floor);
         let psi_values = psi.as_slice().expect("Jeffreys kernel is contiguous");
@@ -3915,6 +3931,7 @@ impl JeffreysHphiDriftBase {
             a_rows: rows,
             aw_rows,
             divided_differences: std::sync::OnceLock::new(),
+            _reservation: reservation,
             weighted_gram: std::sync::OnceLock::new(),
         }))
     }
@@ -3949,6 +3966,7 @@ impl JeffreysHphiDriftBase {
         let idx_max = plan.idx_max;
         let information_rounding_band = plan.information_rounding_band;
         let assembly_band = plan.assembly_band;
+        let reservation = reserve_drift_base(p, m, floor_in_relative_regime)?;
         let psi = floored_inverse_divided_differences(&evals, floor);
         let ambient_eigenbasis = z_owned.dot(&evecs);
         // The β-FIXED per-axis base: `Ṽ_a = Vᵀ D_a V` and `Ψ ∘ Ṽ_a`, formed from
@@ -4004,6 +4022,7 @@ impl JeffreysHphiDriftBase {
             a_rows,
             aw_rows,
             divided_differences: std::sync::OnceLock::new(),
+            _reservation: reservation,
             weighted_gram: std::sync::OnceLock::new(),
         }))
     }
