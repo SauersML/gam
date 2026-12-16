@@ -6,6 +6,10 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+- **There is no wheel for free-threaded Python any more.** Each free-threaded version needed a
+  wheel of its own on every platform, which doubled what a release takes up on PyPI. `pip` builds
+  gamfit from the source distribution there, which needs a Rust toolchain. Ordinary Python 3.10
+  and later installs the same wheel as before.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
