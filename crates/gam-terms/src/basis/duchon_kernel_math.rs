@@ -1046,8 +1046,8 @@ fn positive_base_power_integral_or_half(base: f64, exponent: f64) -> f64 {
 /// Precomputed coefficient for `polyharmonic_kernel` that depends only on
 /// `m` and `k_dim`, not on `r`.  Avoids repeated gamma_lanczos calls in the
 /// hot kernel evaluation loop (called n × k times per basis build).
-#[derive(Clone, Copy)]
-pub(crate) struct PolyharmonicBlockCoeff {
+#[derive(Clone, Copy, Debug)]
+pub struct PolyharmonicBlockCoeff {
     pub(crate) c: f64,
     pub(crate) power: f64,
     power_i32: Option<i32>,
@@ -1112,6 +1112,30 @@ impl PolyharmonicBlockCoeff {
         } else {
             self.c * radial_power
         }
+    }
+
+    /// `(φ, q, t)` at `r > 0`, with `q = φ'/r` and `t = q'/r`.
+    ///
+    /// Every derivative of `φ = c·r^α·(a·ln r + b)` stays in that family: `d/dr`
+    /// then `1/r` takes `(α, a, b)` to `(α − 2, α·a, α·b + a)`.
+    #[inline]
+    pub(crate) fn operator_scalars(&self, r: f64) -> (f64, f64, f64) {
+        let (a, b) = if self.is_log_case { (1.0, 0.0) } else { (0.0, 1.0) };
+        let (q_a, q_b) = (self.power * a, self.power * b + a);
+        let q_power = self.power - 2.0;
+        let (t_a, t_b) = (q_power * q_a, q_power * q_b + q_a);
+        let log_r = if self.is_log_case { r.ln() } else { 0.0 };
+        let power = |drop: i32| {
+            self.power_i32.map_or_else(
+                || r.powf(self.power - f64::from(drop)),
+                |power| r.powi(power - drop),
+            )
+        };
+        (
+            self.c * power(0) * (a * log_r + b),
+            self.c * power(2) * (q_a * log_r + q_b),
+            self.c * power(4) * (t_a * log_r + t_b),
+        )
     }
 
     #[inline(always)]

@@ -139,16 +139,6 @@ path = "bench/cargo_benches/cell_moment_lru_large_scale_shape.rs"
 harness = false
 
 [[bench]]
-name = "trust_region_line_search"
-path = "bench/cargo_benches/trust_region_line_search.rs"
-harness = false
-
-[[bench]]
-name = "line_search_subsample_screen"
-path = "bench/cargo_benches/line_search_subsample_screen.rs"
-harness = false
-
-[[bench]]
 name = "joint_line_search_speculative"
 path = "bench/cargo_benches/joint_line_search_speculative.rs"
 harness = false
@@ -265,7 +255,7 @@ codegen-units = 16
 [profile.test.package.gam-terms]
 codegen-units = 16
 
-# The solver's test target also needs parallel code generation. On MSI acn112,
+# The solver's test target also needs parallel code generation. On one cluster node,
 # with four build workers and warm dependencies, its single-unit compilation
 # was still running after 6m02s; the identical source compiled with 16 units in
 # 2m49s. The focused solver population (10 tests, 48.61s) and spline callers
