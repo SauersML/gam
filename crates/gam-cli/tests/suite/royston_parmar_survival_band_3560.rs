@@ -119,7 +119,7 @@ fn cli_royston_parmar_survival_band_is_the_transformed_eta_interval_3560() {
                     .unwrap_or_else(|e| panic!("parse {c}: {e:?}"))
             })
             .collect();
-        let (eta, plugin, eta_se, response_sd, lo, hi) = (v[0], v[1], v[5], v[6], v[7], v[8]);
+        let (eta, plugin, eta_se, response_sd, lo, hi) = (v[0], v[1], v[4], v[5], v[6], v[7]);
         assert!(
             eta_se > 0.0,
             "a fitted row must carry a positive eta SE, got {eta_se}"
