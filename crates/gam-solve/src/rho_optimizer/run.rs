@@ -6758,15 +6758,33 @@ pub(crate) fn run_outer_uncertified(
     // derived start certified a lower interior optimum at 77.2273. Such a stop
     // stays this ladder's comparator (`best_checkpoint`), and the next plan
     // searches from the start the caller derived.
+    //
+    // The refused trial speaks for its own direction only. When the search from the
+    // derived start certifies nothing either, the last plan therefore runs once more,
+    // from the walled stop. On a binomial location-scale fit with a link wiggle, BFGS
+    // stopped at 22.0543 and rounding decided whether its last trial was refused. ARC
+    // certified 21.5395 from there and nothing from the derived start.
     let mut ladder_incumbent: Option<OuterResult> = None;
+    let mut walled_incumbent: Option<OuterResult> = None;
     // Iterations spent by attempts whose results this function discards: a plan
     // the degraded ladder replaces, a fixed-point walk handed to BFGS.
     // `OuterResult.iterations` is the total across solver restarts and these are
     // the restarts, so the returned result carries them (#2817).
     let mut spent_iterations: usize = 0;
 
-    'plan_attempts: for (attempt_idx, attempt_cap) in attempts.iter().enumerate() {
+    'plan_attempts: for (attempt_idx, attempt_cap) in
+        attempts.iter().chain(attempts.last()).enumerate()
+    {
         let the_plan = plan(attempt_cap);
+        if attempt_idx == attempts.len() {
+            // The solver that stopped at the wall would only stop there again.
+            match walled_incumbent.take() {
+                Some(walled) if walled.plan_used.solver != the_plan.solver => {
+                    ladder_incumbent = Some(walled);
+                }
+                _ => break,
+            }
+        }
         if attempt_idx > 0 {
             log::trace!("[OUTER] {context}: primary plan failed; falling back to {the_plan}");
         }
@@ -6991,13 +7009,17 @@ pub(crate) fn run_outer_uncertified(
                         !checkpoint.final_value.is_finite()
                             || result.final_value < checkpoint.final_value
                     });
-                let improves_incumbent = result.final_value.is_finite()
-                    && result.domain_wall_refusals == 0
-                    && ladder_incumbent
+                let incumbent = if result.domain_wall_refusals == 0 {
+                    &mut ladder_incumbent
+                } else {
+                    &mut walled_incumbent
+                };
+                if result.final_value.is_finite()
+                    && incumbent
                         .as_ref()
-                        .is_none_or(|incumbent| result.final_value < incumbent.final_value);
-                if improves_incumbent {
-                    ladder_incumbent = Some(result.clone());
+                        .is_none_or(|kept| result.final_value < kept.final_value)
+                {
+                    *incumbent = Some(result.clone());
                 }
                 if improves_checkpoint {
                     best_checkpoint = Some(result);
