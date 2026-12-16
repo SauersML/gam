@@ -1596,7 +1596,9 @@
 
     /// #2714: the one-pass Jeffreys completion hook is the object the pairwise
     /// fallback assembles, `C[a, b] = Σ_cd W_cd H''[e_a, e_b]_cd`.
-    fn assert_contracted_trace_hessian_is_the_pairwise_contraction<F: LatentWindowFamily>(
+    fn assert_contracted_trace_hessian_is_the_pairwise_contraction<
+        F: LatentWindowFamily + CustomFamily,
+    >(
         family: &F,
         states: &[ParameterBlockState],
     ) {
