@@ -2796,6 +2796,7 @@ impl MultinomialSavedModel {
                 // The saved model does not record which spans are random effects,
                 // so a term one of them spans is refused, not misjudged.
                 random_effects: &[],
+                prior_uncertainty: None,
                 scale: ScoreTestScale::Known { covariance_scale: 1.0 },
             })
             .map_err(PValueUnavailable::from)

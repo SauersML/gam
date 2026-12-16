@@ -155,6 +155,56 @@ fn linear_row(family: Family, fitted: &gam::StandardFitResult, rep: u64) -> (f64
     (statistic, p_value)
 }
 
+/// A slope whose covariate is constant within ten groups is judged by the variance between the
+/// groups, which ten group means leave eight degrees of freedom for. On the 90 of the rows within
+/// groups the same slope would look more than ten times as unlikely.
+#[test]
+fn a_slope_between_ten_groups_is_judged_on_eight_degrees_of_freedom() {
+    init_parallelism();
+    let (groups, per_group) = (10, 10);
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let normal = Normal::new(0.0, 1.0).expect("normal");
+    let wanted = [0.9, -1.1, 0.4, 1.3, -0.6, -1.2, 0.8, -0.3, 1.0, -1.2];
+    let rows: Vec<(f64, usize, f64)> = (0..groups * per_group)
+        .map(|i| {
+            let g = i % groups;
+            let x = g as f64 - 4.5;
+            (x, g, 0.55 * x + wanted[g] + 0.5 * normal.sample(&mut rng))
+        })
+        .collect();
+    let records = rows
+        .iter()
+        .map(|(x, g, y)| StringRecord::from(vec![format!("{x:e}"), format!("site{g}"), format!("{y:e}")]))
+        .collect();
+    let names = ["x2", "g", "y"].into_iter().map(String::from).collect();
+    let data = encode_recordswith_inferred_schema(names, records).expect("encode dataset");
+    let fitted = match fit_from_formula("y ~ x2 + group(g)", &data, &FitConfig::default()) {
+        Ok(FitResult::Standard(fit)) => fit,
+        Ok(_) => panic!("expected a standard fit"),
+        Err(error) => panic!("the fit failed: {error:?}"),
+    };
+    let (_, p_value) = linear_row(Family::Gaussian, &fitted, 0);
+
+    let mean = |g: usize| rows.iter().filter(|row| row.1 == g).map(|row| row.2).sum::<f64>() / per_group as f64;
+    let means: Vec<f64> = (0..groups).map(mean).collect();
+    let place = |g: usize| g as f64 - 4.5;
+    let spread: f64 = (0..groups).map(|g| place(g).powi(2)).sum();
+    let level = means.iter().sum::<f64>() / groups as f64;
+    let slope = (0..groups).map(|g| place(g) * means[g]).sum::<f64>() / spread;
+    let df = (groups - 2) as f64;
+    let between = (0..groups).map(|g| (means[g] - level - slope * place(g)).powi(2)).sum::<f64>() / df;
+    let t = slope / (between / spread).sqrt();
+    let of_the_means = student_t_two_sided_probability(t, df);
+    let of_the_rows = student_t_two_sided_probability(t, (groups * per_group - groups) as f64);
+    assert!(of_the_rows < 0.1 * of_the_means, "t = {t}: {of_the_rows:e} and {of_the_means:e}");
+    // The slope's own ridge moves the variance between groups a little, so the two agree closely
+    // but not to rounding.
+    assert!(
+        (0.5..2.0).contains(&(p_value / of_the_means)),
+        "t = {t}: the fit reports {p_value:e}, the group means {of_the_means:e}"
+    );
+}
+
 /// Orthonormalize `column` against the orthonormal columns of `basis` by
 /// modified Gram–Schmidt with one reorthogonalization pass ("twice is
 /// enough", Giraud et al. 2005), which keeps the result orthogonal to

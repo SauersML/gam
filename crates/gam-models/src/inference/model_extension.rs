@@ -542,6 +542,9 @@ fn insert_coefficient_into_saved_fit(
         if let Some(gram) = working.score_gram.as_mut() {
             *gram = insert_symmetric_array2(gram, index, 0.0)?;
         }
+        if let Some(prior) = working.prior_uncertainty.as_mut() {
+            prior.insert_coefficient(index);
+        }
     }
     if let Some(cov) = fit.covariance_corrected.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;

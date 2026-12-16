@@ -98,6 +98,13 @@
   likelihood-ratio refit answered the same question a second time, with four p-values per term, and
   took minutes on a model with a tensor smooth (gam#4563).
 
+- **A covariate that is constant within few groups is tested on the groups, not on the rows.** Beside
+  `group(g)`, the slope or curve of such a covariate took the fitted variance between the groups as
+  known. In simulated balanced data with ten groups that rejects 8% of true nulls at the 5% level.
+  The test now counts how precisely the fit knows that variance; for a slope in a balanced design it
+  is the `t` test of the group means. Where the variance between groups is fitted at zero nothing is
+  corrected.
+
 - **A smooth without its second penalty has a p-value.** `s(x, double_penalty=false)` and a thin plate
   smooth with one penalty had none in the summary (`unpenalized_direction`, which is gone). The
   straight line that no penalty shrinks is now tested with the rest of the curve.

@@ -1,5 +1,8 @@
 use super::*;
+use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
+use gam_terms::inference::smooth_score_test::{PriorPrecision, PriorStrength, PriorUncertainty};
+use gam_terms::smooth::PenaltyStructureHint;
 
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
 /// smoothing-coordinate eval closures. The baseline geometry is mildly
@@ -448,14 +451,74 @@ fn record_working_model(
         }
         let scores = pirls.likelihood_score();
         let eta = &pirls.final_eta - &offset - &design.affine_offset;
-        gam_terms::inference::smooth_score_test::WorkingModel::new(
+        let mut working = gam_terms::inference::smooth_score_test::WorkingModel::new(
             &design.design,
             eta.view(),
             pirls.finalweights.view(),
             pirls.solveweights.view(),
             scores.view(),
-        )
+        )?;
+        working.prior_uncertainty = prior_uncertainty(fit, design, working.weighted_norm);
+        Some(working)
     });
+}
+
+/// How precisely the fit knows the priors of its random effects, which the score tests of the
+/// other terms keep. `residual` is the weighted residual sum of squares at the fit.
+fn prior_uncertainty(
+    fit: &UnifiedFitResult,
+    design: &TermCollectionDesign,
+    residual: f64,
+) -> Option<PriorUncertainty> {
+    let covariance = fit.artifacts.rho_covariance.as_ref()?;
+    let count = design.penalties.len();
+    if covariance.dim() != (count, count) || fit.lambdas.len() != count {
+        return None;
+    }
+    let drawn: Vec<usize> = (0..count)
+        .filter(|&k| {
+            let columns = &design.penalties[k].col_range;
+            design
+                .exchangeable_ranges
+                .iter()
+                .any(|range| range.start <= columns.start && columns.end <= range.end)
+        })
+        .collect();
+    if drawn.is_empty() {
+        return None;
+    }
+    let with_scale = if fit.likelihood_scale == LikelihoodScaleMetadata::ProfiledGaussian {
+        // `φ̂` is the penalized residual over a fixed count, so `∂ log φ̂/∂ρ_k` is the share of
+        // penalty `k` in it.
+        let charges: Array1<f64> = design
+            .penalties
+            .iter()
+            .zip(&fit.lambdas)
+            .map(|(penalty, lambda)| {
+                let beta = fit.beta.slice(s![penalty.col_range.clone()]);
+                lambda * beta.dot(&penalty.local.dot(&beta))
+            })
+            .collect();
+        let penalized = residual + charges.sum();
+        covariance.dot(&charges) / penalized
+    } else {
+        Array1::zeros(count)
+    };
+    let strengths = drawn.iter().map(|&k| {
+        let (penalty, lambda) = (&design.penalties[k], fit.lambdas[k]);
+        PriorStrength {
+            columns: penalty.col_range.clone().collect(),
+            precision: match penalty.structure_hint {
+                Some(PenaltyStructureHint::Ridge(ridge)) => PriorPrecision::Ridge(lambda * ridge),
+                _ => PriorPrecision::Dense(&penalty.local * lambda),
+            },
+        }
+    });
+    Some(PriorUncertainty {
+        strengths: strengths.collect(),
+        covariance: covariance.select(Axis(0), &drawn).select(Axis(1), &drawn),
+        with_scale: with_scale.select(Axis(0), &drawn),
+    })
 }
 
 pub(crate) fn fit_standard_model(

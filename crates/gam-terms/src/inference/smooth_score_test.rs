@@ -27,6 +27,24 @@
 //! `P` on them and `C` below carries their variance. Projecting them out would
 //! leave no score for any covariate that is constant within a group.
 //!
+//! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
+//! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
+//! variance between groups, however many rows a group has. Taken as known, that variance rejects
+//! 8% of true nulls at the 5% level. So the reference law has the degrees of freedom of the
+//! variance `v = φ/tr(K C)` that the fit judges the score by (Satterthwaite), with `ρ_k` the log
+//! strengths of the random effects' priors and `P_k` their shares of `P`:
+//!
+//! ```text
+//! 2/df = Var(log v̂) = 2/ν + 2 gᵀ Cov(ρ̂, log φ̂) + gᵀ Var(ρ̂) g,
+//! g_k = −tr(K Aᵀ P_k A) / tr(K C),
+//! ```
+//!
+//! and `2/ν` is absent for a known `φ`. `v` grows as `C` falls because the score is the
+//! generalized least-squares one: `s` carries `C` twice, its variance once. A term that lies
+//! within groups has `g = 0` and keeps `ν`. In a balanced design a slope between groups gets the
+//! `t` test of the group means. A strength at its limit is a variance fitted at zero. Its `g`
+//! is zero as well, and nothing is corrected.
+//!
 //! With `G = XᵀWX`, `b = XᵀWz` and `A = (G_oo + P)⁻ G_oj`,
 //!
 //! ```text
@@ -170,7 +188,83 @@ pub struct SmoothScoreTestInput<'a> {
     pub coeff_range: Range<usize>,
     pub prior: EffectPrior<'a>,
     pub random_effects: &'a [Range<usize>],
+    /// How precisely the fit knows those priors; `None` takes them as known.
+    pub prior_uncertainty: Option<&'a PriorUncertainty>,
     pub scale: ScoreTestScale,
+}
+
+/// How precisely a fit knows the priors of its random effects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriorUncertainty {
+    pub strengths: Vec<PriorStrength>,
+    /// The covariance of the strengths' logarithms.
+    pub covariance: Array2<f64>,
+    /// Their covariance with `log φ̂`; zero for a known `φ`.
+    pub with_scale: Array1<f64>,
+}
+
+/// One estimated strength: the coefficients whose prior it scales, and its share `P_k = λ_k S_k` of
+/// their precision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriorStrength {
+    pub columns: Vec<usize>,
+    pub precision: PriorPrecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PriorPrecision {
+    Ridge(f64),
+    Dense(Array2<f64>),
+}
+
+impl PriorUncertainty {
+    /// Makes room for a coefficient at `index` that no row of the fit has: its row of `A` is zero.
+    pub fn insert_coefficient(&mut self, index: usize) {
+        for column in self.strengths.iter_mut().flat_map(|strength| &mut strength.columns) {
+            *column += usize::from(*column >= index);
+        }
+    }
+
+    /// `Var(log v̂)/2 − 1/ν` for the kernel root `K^½` and `A` on the coefficients outside `term`;
+    /// see the module docs. A strength of the tested term itself is part of the question.
+    fn added_inverse_df(
+        &self,
+        term: &Range<usize>,
+        a: &Array2<f64>,
+        root: &Array2<f64>,
+        score_cov: &Array2<f64>,
+    ) -> Option<f64> {
+        let count = self.strengths.len();
+        if self.covariance.dim() != (count, count) || self.with_scale.len() != count {
+            return None;
+        }
+        let judged = (root * &score_cov.dot(root)).sum();
+        let slopes = self
+            .strengths
+            .iter()
+            .map(|strength| {
+                if strength.columns.iter().any(|column| term.contains(column)) {
+                    return Some(0.0);
+                }
+                let outside = |&c: &usize| if c < term.start { c } else { c - term.len() };
+                let rows: Vec<usize> = strength.columns.iter().map(outside).collect();
+                if rows.iter().any(|&row| row >= a.nrows()) {
+                    return None;
+                }
+                let reach = a.select(ndarray::Axis(0), &rows).dot(root);
+                let charge = match &strength.precision {
+                    PriorPrecision::Ridge(ridge) => ridge * (&reach * &reach).sum(),
+                    PriorPrecision::Dense(matrix) if matrix.dim() == (rows.len(), rows.len()) => {
+                        (&reach * &matrix.dot(&reach)).sum()
+                    }
+                    PriorPrecision::Dense(_) => return None,
+                };
+                Some(-charge / judged)
+            })
+            .collect::<Option<Array1<f64>>>()?;
+        let added = slopes.dot(&self.with_scale) + 0.5 * slopes.dot(&self.covariance.dot(&slopes));
+        added.is_finite().then_some(added)
+    }
 }
 
 /// The covariance direction `K` of the tested coefficients.
@@ -210,6 +304,9 @@ pub struct WorkingModel {
     /// under a likelihood, where it is `G`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_gram: Option<Array2<f64>>,
+    /// `None` without a random effect, or where the fit has no covariance of its strengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_uncertainty: Option<PriorUncertainty>,
 }
 
 impl WorkingModel {
@@ -257,7 +354,7 @@ impl WorkingModel {
             .iter()
             .chain(&moment)
             .all(|v| v.is_finite())
-            .then_some(Self { moment, gradient, weighted_norm, rows, score_gram: None })
+            .then_some(Self { moment, gradient, weighted_norm, rows, score_gram: None, prior_uncertainty: None })
     }
 
     /// The full model's unpenalized residual `D′` and its degrees of freedom
@@ -345,13 +442,13 @@ pub fn smooth_score_test(
     }
 
     let other: Vec<usize> = (0..p).filter(|i| !range.contains(i)).collect();
-    let term: Vec<usize> = range.collect();
+    let term: Vec<usize> = range.clone().collect();
     let b = input.working_moment.to_owned();
     let b_j = select_vector(&b, &term);
     let g_jj = select(g, &term, &term);
     let v_jj = select(v, &term, &term);
-    let (score, score_cov) = if other.is_empty() {
-        (b_j, v_jj.clone())
+    let (score, score_cov, a) = if other.is_empty() {
+        (b_j, v_jj.clone(), Array2::zeros((0, m)))
     } else {
         let random = |i: usize| input.random_effects.iter().position(|range| range.contains(&i));
         let nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
@@ -371,7 +468,7 @@ pub fn smooth_score_test(
         let spread = nuisance - select(g, &other, &other) + select(v, &other, &other);
         let cross = select(v, &other, &term).t().dot(&a);
         let cov = &v_jj - &cross - &cross.t() + &a.t().dot(&spread.dot(&a));
-        (score, symmetrized(&cov))
+        (score, symmetrized(&cov), a)
     };
     // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
     // observed information away from a likelihood maximum) gives the score no
@@ -407,9 +504,21 @@ pub fn smooth_score_test(
         EffectPrior::Independent => directions,
         EffectPrior::Penalties(penalties) => kernel_root(penalties, &g_jj, &score_cov)?,
     };
-    let (dispersion, law) = match input.scale {
-        ScoreTestScale::Known { covariance_scale } => (covariance_scale, Dispersion::Known),
-        ScoreTestScale::Estimated { deviance, df } => (deviance / df, Dispersion::Estimated { df }),
+    let (dispersion, scale_inverse_df) = match input.scale {
+        ScoreTestScale::Known { covariance_scale } => (covariance_scale, 0.0),
+        ScoreTestScale::Estimated { deviance, df } => (deviance / df, 1.0 / df),
+    };
+    let inverse_df = scale_inverse_df
+        + match input.prior_uncertainty {
+            Some(prior) => prior
+                .added_inverse_df(&range, &a, &root, &score_cov)
+                .ok_or(SmoothScoreTestRefusal::InconsistentFit)?,
+            None => 0.0,
+        };
+    let law = if inverse_df > 0.0 {
+        Dispersion::Estimated { df: 1.0 / inverse_df }
+    } else {
+        Dispersion::Known
     };
     let (kappa, axes) = symmetrized(&root.t().dot(&score_cov.dot(&root)))
         .eigh(faer::Side::Lower)
@@ -797,6 +906,7 @@ mod tests {
             coeff_range: design.term.clone(),
             prior: EffectPrior::Penalties(structural_penalties),
             random_effects: &design.random_effects,
+            prior_uncertainty: None,
             scale,
         })
     }
@@ -1238,6 +1348,7 @@ mod tests {
             coeff_range: term,
             prior: EffectPrior::Independent,
             random_effects: &[],
+            prior_uncertainty: None,
             scale: working.unpenalized_residual(&gram).expect("the residual is resolved"),
         })
         .expect("the test is defined")
@@ -1289,6 +1400,95 @@ mod tests {
         let root = test.signed_root.expect("one column has a sign");
         assert!((root / t - 1.0).abs() <= 1e-8, "{test:?} vs t {t}");
         assert!((test.p_value / expected - 1.0).abs() <= 1e-7, "{test:?} vs {expected}");
+    }
+
+    /// A slope between ten balanced groups has the `t` test of the ten group means, on eight
+    /// degrees of freedom, when the test counts how well REML knows both variances. With the
+    /// variance between groups taken as known it has the 90 of the rows within groups.
+    #[test]
+    fn a_slope_between_balanced_groups_has_the_t_test_of_the_group_means() {
+        let (groups, per_group) = (10, 10);
+        let n = groups * per_group;
+        let mut rng = StdRng::seed_from_u64(5);
+        let effects: Vec<f64> = (0..groups).map(|_| 0.8 * standard_normal(&mut rng)).collect();
+        let place = |g: usize| ((g * 7) % groups) as f64;
+        let y = Array1::from_shape_fn(n, |i| {
+            let g = i % groups;
+            effects[g] + 0.3 * place(g) + standard_normal(&mut rng)
+        });
+        let means = Array1::from_shape_fn(groups, |g| {
+            (0..per_group).map(|k| y[g + k * groups]).sum::<f64>() / per_group as f64
+        });
+        let centre = (groups - 1) as f64 / 2.0;
+        let spread: f64 = (0..groups).map(|g| (place(g) - centre).powi(2)).sum();
+        let slope = (0..groups).map(|g| (place(g) - centre) * means[g]).sum::<f64>() / spread;
+        let level = means.sum() / groups as f64;
+        let df = (groups - 2) as f64;
+        let between: f64 =
+            (0..groups).map(|g| (means[g] - level - slope * (place(g) - centre)).powi(2)).sum::<f64>() / df;
+        let t = slope / (between / spread).sqrt();
+        let within = (0..n).map(|i| (y[i] - means[i % groups]).powi(2)).sum::<f64>() / (n - groups) as f64;
+
+        // REML for a balanced design: the variance of a row's group mean, times the group's size,
+        // over the variance within groups.
+        let ratio = per_group as f64 * between / within;
+        assert!(ratio > 1.0, "the variance between groups is positive");
+        let ridge = per_group as f64 / (ratio - 1.0);
+        let share = (ratio - 1.0) / ratio;
+        let contrasts = (n - 2) as f64;
+        let variance = 2.0 / (df * share.powi(2) * (1.0 - df / contrasts));
+        let prior = PriorUncertainty {
+            strengths: vec![PriorStrength {
+                columns: (1..=groups).collect(),
+                precision: PriorPrecision::Ridge(ridge),
+            }],
+            covariance: Array2::from_elem((1, 1), variance),
+            with_scale: Array1::from_elem(1, variance * df * share / contrasts),
+        };
+
+        let x = Array2::from_shape_fn((n, groups + 2), |(i, j)| match j {
+            0 => 1.0,
+            j if j <= groups => f64::from(j == 1 + i % groups),
+            _ => place(i % groups),
+        });
+        let (ones, zero) = (Array1::ones(n), Array1::zeros(n));
+        let design = DesignMatrix::Dense(DenseDesignMatrix::from(x.clone()));
+        let working = WorkingModel::new(&design, zero.view(), ones.view(), ones.view(), y.view())
+            .expect("the model is finite");
+        let gram = x.t().dot(&x);
+        let mut hessian = gram.clone();
+        for level in 1..=groups {
+            hessian[[level, level]] += ridge;
+        }
+        let test = |prior_uncertainty: Option<&PriorUncertainty>| {
+            smooth_score_test(SmoothScoreTestInput {
+                working_moment: working.moment.view(),
+                penalized_hessian: &hessian,
+                weighted_gram: &gram,
+                score_gram: &gram,
+                coeff_range: groups + 1..groups + 2,
+                prior: EffectPrior::Independent,
+                random_effects: &[1..groups + 1],
+                prior_uncertainty,
+                scale: working.unpenalized_residual(&gram).expect("the residual is resolved"),
+            })
+            .expect("the test is defined")
+        };
+        let counted = test(Some(&prior));
+        let root = counted.signed_root.expect("one column has a sign");
+        assert!((root / t - 1.0).abs() <= 1e-8, "{counted:?} vs t {t}");
+        let two_sided = gam_math::probability::student_t_two_sided_probability;
+        for (test, df) in [(counted, df), (test(None), (n - groups) as f64)] {
+            let expected = two_sided(t, df);
+            assert!((test.p_value / expected - 1.0).abs() <= 1e-7, "{test:?} vs {expected} on {df}");
+        }
+
+        // A level without rows, added to the fit, changes nothing.
+        let mut grown = prior;
+        grown.insert_coefficient(groups + 1);
+        assert_eq!(grown.strengths[0].columns, (1..=groups).collect::<Vec<_>>());
+        grown.insert_coefficient(1);
+        assert_eq!(grown.strengths[0].columns, (2..=groups + 1).collect::<Vec<_>>());
     }
 
     /// A model with as many columns as rows leaves no residual to estimate a

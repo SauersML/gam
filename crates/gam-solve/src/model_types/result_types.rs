@@ -5062,6 +5062,7 @@ mod assembly_inner_status_gate_tests {
                 coeff_range: 0..2,
                 prior: gam_terms::inference::smooth_score_test::EffectPrior::Independent,
                 random_effects: &[],
+                prior_uncertainty: None,
                 scale: gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
                     covariance_scale: 1.0,
                 },

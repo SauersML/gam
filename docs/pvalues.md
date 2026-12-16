@@ -39,10 +39,9 @@ s = b_j − G_jo G_oo⁻ b_o,        b = XᵀWz,
 with `z` the working response, `G = XᵀWX` and `o` every other coefficient. `K` is
 built from a smooth's structural penalties, each on its own null scale. Directions
 that no penalty shrinks, such as the straight line of `s(x, double_penalty=false)`,
-enter it on the scale of the data. For the
-levels of a factor and for one slope it is the identity, which makes the test the
-analysis-of-variance `F` test of a balanced factor and the partial `t` test of the
-slope. Whitened, the score
+enter it on the scale of the data. For the levels of a factor and for one slope it
+is the identity, which makes the test the analysis-of-variance `F` test of a
+balanced factor and the partial `t` test of the slope. Whitened, the score
 is `u ~ N(0, φI)` under the null and `u ~ N(0, φ(I + τ·diag(κ)))` otherwise. The
 test statistic is the likelihood ratio of these two laws averaged over `τ`, with
 the average shrinkage `1/(1 + τκ̄)` uniform on `(0, 1)`. The p-value is its exact
@@ -59,7 +58,10 @@ nor their fitted smoothing parameters can move `s`, however strongly the
 covariates are correlated. A true random effect is the exception: `group(g)`,
 the curves of `fs(x, g)` and the slopes of `s(x, g, bs="re")`. It keeps its
 fitted prior, which adds its variance to `C`, so a covariate that is constant
-within groups is judged against the variation between groups. A multinomial
+within groups is judged against the variation between groups. The test also counts
+how precisely the fit knows that variation: a slope between ten balanced groups has
+the `t` test of the ten group means, on eight degrees of freedom. Where the
+variation is fitted at zero, nothing is corrected. A multinomial
 model does not record which terms are random, so there such a covariate has no
 p-value.
 

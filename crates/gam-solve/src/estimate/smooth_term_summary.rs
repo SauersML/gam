@@ -20,7 +20,8 @@ use crate::estimate::summary::{
 use crate::model_types::result_types::UnifiedFitResult;
 use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::inference::smooth_score_test::{
-    EffectPrior, ScoreTestScale, SmoothScoreTestInput, SmoothTestResult, smooth_score_test,
+    EffectPrior, PriorUncertainty, ScoreTestScale, SmoothScoreTestInput, SmoothTestResult,
+    smooth_score_test,
 };
 use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, PenaltyStructureHint, ShapeSpec, SmoothTerm,
@@ -187,6 +188,7 @@ pub(super) struct ScoreTestFit<'a> {
     weighted_gram: Cow<'a, Array2<f64>>,
     score_gram: Option<&'a Array2<f64>>,
     random_effects: Vec<Range<usize>>,
+    prior_uncertainty: Option<&'a PriorUncertainty>,
     scale: ScoreTestScale,
 }
 
@@ -253,6 +255,11 @@ impl<'a> ScoreTestFit<'a> {
             weighted_gram,
             score_gram,
             random_effects,
+            prior_uncertainty: fit
+                .artifacts
+                .working_model
+                .as_ref()
+                .and_then(|working| working.prior_uncertainty.as_ref()),
             scale,
         })
     }
@@ -271,6 +278,7 @@ impl<'a> ScoreTestFit<'a> {
             coeff_range,
             prior,
             random_effects: &self.random_effects,
+            prior_uncertainty: self.prior_uncertainty,
             scale: self.scale,
         })?)
     }
