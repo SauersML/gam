@@ -5,7 +5,6 @@
 mod adaptive_basis_resolution_3078;
 mod adaptive_growth_certificate_3331;
 mod binomial_outer_certificate_3305;
-mod bms_finite_law_score_units_3231;
 mod bms_generated_regressor_covariance_2943;
 mod bms_latent_conditional_residual_3016;
 mod bms_learned_sigma_finite_law_3059;
