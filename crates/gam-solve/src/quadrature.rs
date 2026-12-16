@@ -3173,18 +3173,18 @@ where
     (first, second)
 }
 
+/// Nodes per axis of a tensor rule, by the widest axis. Past an SD of one, a
+/// location-scale mean needs all 51: at SDs of 3 and 1, 21 nodes leave `1e-2` in
+/// a probit mean and 51 leave `1e-3`.
 fn adaptive_point_count_from_sd(max_sd: f64) -> usize {
-    // Nodes per axis of a tensor rule, by the widest axis.
-    if max_sd.is_finite() && max_sd > 2.5 {
-        51
-    } else if max_sd.is_finite() && max_sd > 0.5 {
-        31
-    } else if max_sd.is_finite() && max_sd > 0.35 {
-        21
-    } else if max_sd.is_finite() && max_sd > 0.1 {
-        15
-    } else {
+    if max_sd <= 0.1 {
         7
+    } else if max_sd <= 0.35 {
+        15
+    } else if max_sd <= 1.0 {
+        21
+    } else {
+        51
     }
 }
 
@@ -3364,7 +3364,7 @@ pub fn normal_expectation_2d_adaptive_result<F, E>(
 where
     F: Fn(f64, f64) -> Result<f64, E>,
 {
-    normal_expectation_nd_adaptive_result::<2, _, _, E>(ctx, mu, cov, 21, |x| f(x[0], x[1]))
+    normal_expectation_nd_adaptive_result::<2, _, _, E>(ctx, mu, cov, 51, |x| f(x[0], x[1]))
 }
 
 /// Where a bivariate normal `N(mu, cov)` puts its mass when `cov` may be
@@ -3438,10 +3438,10 @@ where
 {
     match BivariateNormalSupport::of(cov) {
         BivariateNormalSupport::Plane => {
-            normal_expectation_nd_adaptive_result::<2, _, R, E>(ctx, mu, cov, 21, |x| f(x[0], x[1]))
+            normal_expectation_nd_adaptive_result::<2, _, R, E>(ctx, mu, cov, 51, |x| f(x[0], x[1]))
         }
         BivariateNormalSupport::Axis { axis, variance } => {
-            normal_expectation_nd_adaptive_result::<1, _, R, E>(ctx, [0.0], [[variance]], 21, |t| {
+            normal_expectation_nd_adaptive_result::<1, _, R, E>(ctx, [0.0], [[variance]], 51, |t| {
                 f(mu[0] + axis[0] * t[0], mu[1] + axis[1] * t[0])
             })
         }
@@ -5516,6 +5516,47 @@ mod tests {
         // [[0, 1], [1, 0]] has a zero pivot above a unit Schur entry, which no
         // positive semidefinite matrix has.
         assert!(cholesky_static::<2>(&[[0.0, 1.0], [1.0, 0.0]]).is_none());
+    }
+
+    /// A probit mean `Φ(a·e^{−b})` with a wide location `a` and scale `b`: the tensor
+    /// rule was capped at 21 nodes an axis, which left `1e-2`.
+    #[test]
+    fn a_wide_location_scale_mean_uses_enough_nodes() {
+        let ctx = QuadratureContext::new();
+        let mean = |a: f64, b: f64| gam_math::probability::normal_cdf(a * (-b).exp());
+        let (sd_a, sd_b, rho) = (3.0, 1.0, 0.4_f64);
+        let covariance = [
+            [sd_a * sd_a, rho * sd_a * sd_b],
+            [rho * sd_a * sd_b, sd_b * sd_b],
+        ];
+        for location in [-2.0, 0.7] {
+            let rule: Result<f64, String> = normal_expectation_2d_projected_result(
+                &ctx,
+                [location, location],
+                covariance,
+                |a, b| Ok(mean(a, b)),
+            );
+            let step = 0.05;
+            let grid = || (-160..=160).map(|i| f64::from(i) * step);
+            let density = |z: f64| step * gam_math::probability::normal_pdf(z);
+            let reference: f64 = grid()
+                .map(|x| {
+                    let inner: f64 = grid()
+                        .map(|y| {
+                            let b = location
+                                + sd_b * (rho * x + (1.0 - rho * rho).sqrt() * y);
+                            density(y) * mean(location + sd_a * x, b)
+                        })
+                        .sum();
+                    density(x) * inner
+                })
+                .sum();
+            let rule = rule.expect("finite covariance");
+            assert!(
+                (rule - reference).abs() <= 3e-3,
+                "location {location}: rule {rule}, reference {reference}"
+            );
+        }
     }
 
     /// `normal_expectation_2d_projected_result` reproduces the closed-form
