@@ -440,38 +440,17 @@ fn record_binomial_trial_counts(
             && y.iter().any(|&value| value > 0.0 && value < 1.0);
 }
 
+/// `realized_design` is the design an earlier stage already realized from this
+/// request, when one did (the exact Gaussian boundary certificate does).
 pub(crate) fn fit_standard_model(
-    request: StandardFitRequest<'_>,
-) -> Result<StandardFitResult, FitFailure> {
-    fit_standard_model_on_design(request, None)
-}
-
-/// [`fit_standard_model`] handed the design an earlier stage realized from
-/// this request's `spec`, `data` and `options.resource_policy` (the exact
-/// Gaussian boundary certificate realizes it before refusing the request).
-pub(crate) fn fit_standard_model_on_design(
     mut request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardFitResult, FitFailure> {
     // #2750: resolve every AUTO measure-jet representer range against the
     // response, once, before anything reads the spec.
     //
-    // `length_scale == 0.0` is an unresolved request, and it had TWO resolvers:
-    // a pure-geometry rule inside the basis builder (the median nearest-node
-    // spacing) and the response screen. Which one a model got depended on which
-    // branch of the dispatch below it happened to take — the screen ran inside
-    // `fit_term_collectionwith_spatial_length_scale_optimization`, so a
-    // collection carrying a latent coordinate or coefficient groups was resolved
-    // by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
-    // cannot move a span, so that is not a tuning difference between branches;
-    // it is a different model. One sentinel gets one resolver, and it runs where
-    // every branch passes.
-    //
-    // Idempotent by construction: the screen only fires on the `0.0` sentinel, so
-    // the call still inside the spatial driver (reached directly by other
-    // drivers and by tests) is a no-op after this one. Failure to screen is never an error — every
-    // refusal path leaves the term at the geometry heuristic, which is the
-    // pre-#2750 behaviour.
+    // λ cannot move the span a range chooses, so every branch of the dispatch must
+    // start from the same one. A term the screen declines keeps the geometry rule.
     let seeded = crate::fit_orchestration::drivers::seed_measure_jet_auto_ranges(
         request.data.view(),
         request.y.view(),
@@ -504,14 +483,13 @@ pub(crate) fn fit_standard_model_on_design(
         request.offset.view(),
     );
     record_binomial_trial_counts(&mut fitted.fit, &request.family, request.y.view());
-    let adaptive_bases = adaptive_bases(&request.spec);
-    let result = StandardFitResult {
+    let mut result = StandardFitResult {
         saved_link_state: fitted.fit.fitted_link.clone(),
         fit: fitted.fit,
         design: fitted.design,
         resolvedspec: fitted.resolvedspec,
         basis_adequacy: Vec::new(),
-        adaptive_bases: adaptive_bases.clone(),
+        adaptive_bases: adaptive_bases(&request.spec),
         kappa_timing: fitted.kappa_timing,
         wiggle_knots: None,
         wiggle_degree: None,
@@ -522,15 +500,9 @@ pub(crate) fn fit_standard_model_on_design(
     let Some(wiggle) = request.wiggle else {
         return Ok(result);
     };
-    // `StandardBinomialWiggleConfig` now carries `refit_options` directly, so
-    // the previous "pilot config present, blockwise options missing" failure
-    // state (#320) is unrepresentable at the type level.
     let mut wiggle_options = wiggle.refit_options.clone();
-    // A link-wiggle makes the response map curved, so the fitted mode is not a
-    // complete model: default prediction needs the joint [Mean, LinkWiggle]
-    // posterior to integrate E[g⁻¹(η)]. This is a model invariant, not an
-    // optional inference request. Force covariance assembly even for low-level
-    // callers that supplied custom refit options with the generic default.
+    // The wiggle curves the response map, so prediction integrates over the joint
+    // [Mean, LinkWiggle] posterior and the model needs its covariance (#2299).
     wiggle_options.compute_covariance = true;
     let wiggle_link_kind =
         resolved_wiggle_inverse_link(&request.family, &result.fit, &wiggle.link_kind)?;
@@ -550,30 +522,10 @@ pub(crate) fn fit_standard_model_on_design(
     )?;
     let wiggle_penalty_metadata = selected_wiggle_basis.penalty_metadata.clone();
 
-    // A penalized, monotone-constrained link-offset spline shrinks to zero at
-    // large smoothing, so the no-wiggle pilot fit (`result`) is the *exact*
-    // large-`λ` limit of the wiggle model — the wiggle model contains the
-    // baseline as a limiting case. The wiggle refit is a coupled joint
-    // Newton solve (`BinomialMeanWiggleFamily`) on top of that pilot; on the
-    // hardest binomial regimes it can still fail to certify KKT convergence:
-    // the I-spline warp `q = η + B(η)·β_w` can drive the linear predictor
-    // toward link saturation, where the per-cycle data curvature collapses
-    // and the joint trust region shrinks faster than the active-set QP can
-    // pin the binding monotonicity rows (gam#872).
-    //
-    // #1596: when that solve does not converge we now surface the failure
-    // LOUDLY (see the `Err` arm below) instead of silently returning the
-    // no-wiggle baseline. The baseline IS the large-`λ` limit, so falling back
-    // to it produces a finite, valid fit — but a `link(type=flexible(...))`
-    // request answered with a model bit-identical to the fixed base link, with
-    // no signal that the warp never engaged, is a silent contract violation:
-    // the caller cannot tell a genuinely-flat learned link from a non-converged
-    // one. The divergence failure mode (the unconditional Jeffreys/Firth
-    // augmentation blowing the augmented objective up to ~1e9 on this path) is
-    // fixed at the root by `BinomialMeanWiggleFamily::joint_jeffreys_term_required
-    // = false`; the loud `Err` below catches the residual trust-region/active-set
-    // non-convergence that the root fix cannot.
-    let mut solved = match fit_binomial_mean_wiggle_terms_with_selected_basis(
+    // The pilot is the wiggle model's large-`λ` limit. A refit that does not converge
+    // is an error and never the pilot, which would answer a flexible link with the
+    // fixed one (#1596).
+    let mut solved = fit_binomial_mean_wiggle_terms_with_selected_basis(
         request.data.view(),
         &result.resolvedspec,
         &result.design,
@@ -583,31 +535,19 @@ pub(crate) fn fit_standard_model_on_design(
         wiggle_link_kind,
         selected_wiggle_basis,
         &wiggle_options,
-    ) {
-        Ok(solved) => solved,
-        Err(e) => {
-            // The flexible/learnable link the formula asked for could not be
-            // fitted: the coupled link-wiggle joint Newton solve failed to
-            // certify convergence. Previously this arm silently `return
-            // Ok(result)` with the *no-wiggle baseline* (the large-smoothing
-            // limit), so a `link(type=flexible(...))` request returned a model
-            // bit-identical to the fixed base link, with no signal to the
-            // caller — the warp never engaged but the fit looked successful
-            // (#1596). Returning the baseline as if the request were honored is
-            // a silent contract violation. Surface the non-convergence LOUDLY
-            // (a real `Err` the caller sees), matching how the SAS / mixture
-            // adaptive-link paths now report startup-validation failures
-            // (#1571/#1572). The fit is NOT silently downgraded.
-            log::debug!("[linkwiggle] binomial mean link-wiggle joint solve did not converge ({e})");
-            return Err(FitFailure::raised(gam_problem::FailureCategory::Convergence, format!(
+    )
+    .map_err(|error| {
+        FitFailure::raised(
+            gam_problem::FailureCategory::Convergence,
+            format!(
                 "flexible/learnable link requested via link(type=flexible(...)) / \
                  linkwiggle(...), but the binomial mean link-wiggle joint solve did not \
-                 converge ({e}). The fit was NOT silently downgraded to the fixed base \
+                 converge ({error}). The fit was NOT silently downgraded to the fixed base \
                  link. Refit with a fixed link (e.g. logit/probit/cloglog) or adjust the \
                  wiggle spec (linkwiggle(internal_knots=...)). See gam#1596."
-            )));
-        }
-    };
+            ),
+        )
+    })?;
     if solved.fit.beta_covariance().is_none() {
         return Err(FitFailure::raised(
             gam_problem::FailureCategory::Invariant,
@@ -629,19 +569,14 @@ pub(crate) fn fit_standard_model_on_design(
     );
     record_binomial_trial_counts(&mut solved.fit, &request.family, request.y.view());
 
-    Ok(StandardFitResult {
-        saved_link_state: result.saved_link_state,
-        fit: solved.fit,
-        design: solved.design,
-        resolvedspec: solved.resolvedspec,
-        basis_adequacy: Vec::new(),
-        adaptive_bases,
-        kappa_timing: result.kappa_timing,
-        wiggle_knots: Some(solved.wiggle_knots),
-        wiggle_degree: Some(solved.wiggle_degree),
-        wiggle_penalty_metadata: Some(wiggle_penalty_metadata),
-        wiggle_saved_index_shift: solved.saved_index_shift,
-    })
+    result.fit = solved.fit;
+    result.design = solved.design;
+    result.resolvedspec = solved.resolvedspec;
+    result.wiggle_knots = Some(solved.wiggle_knots);
+    result.wiggle_degree = Some(solved.wiggle_degree);
+    result.wiggle_penalty_metadata = Some(wiggle_penalty_metadata);
+    result.wiggle_saved_index_shift = solved.saved_index_shift;
+    Ok(result)
 }
 
 /// Broken-out pieces of a location-scale fit request, family-agnostic.

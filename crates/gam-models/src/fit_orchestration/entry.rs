@@ -4,20 +4,9 @@ use std::collections::BTreeSet;
 
 /// Request-specific inputs to the canonical standard-fit `FitOptions`.
 ///
-/// Everything in here varies per call (the link state extracted from the
-/// formula/config, the linear constraints synthesized from `bounded()` /
-/// shape-constrained terms, the Firth toggle read
-/// off the `FitConfig`). Every *policy* field of `FitOptions` — the ones that
-/// decide HOW the outer REML optimization behaves (`compute_inference`,
-/// `skip_rho_posterior_inference`, `tol`, and the `max_iter` default) — is
-/// filled in by [`canonical_standard_fit_options`] and is
-/// NOT settable here, so the CLI binary and the Python/PyO3 path cannot resolve
-/// a different optimization policy for the same model (#1196). Before this seam
-/// existed the CLI hand-built `FitOptions` with `tol: 1e-6` /
-/// `skip_rho_posterior_inference: false` while the formula path used
-/// `tol: 1e-10` / `skip_rho_posterior_inference: true`, so the identical model
-/// fit *differently* depending on which entry point you called it from — the
-/// exact class of divergence #1191 surfaced.
+/// These vary per call. The settings that decide how the outer optimization behaves
+/// belong to [`canonical_standard_fit_options`] alone, so every front end fits the
+/// same model the same way (#1196).
 #[derive(Default)]
 pub struct StandardFitOptionsInputs {
     pub latent_cloglog: Option<LatentCLogLogState>,
@@ -31,14 +20,8 @@ pub struct StandardFitOptionsInputs {
 
 /// The single source of truth for standard-fit `FitOptions` *policy*.
 ///
-/// Both standard-fit entry points — `materialize_standard` (the formula /
-/// Python / PyO3 path) and the `gam` CLI's `run_fit` — construct their
-/// `StandardFitRequest` options through this function, so the outer REML
-/// optimization policy (`compute_inference`, `skip_rho_posterior_inference`,
-/// `tol` and `max_iter` default) is identical by
-/// construction. New policy fields must be set HERE, never re-derived at a call
-/// site, which is what makes Python/CLI behavioral divergence structurally
-/// impossible rather than enforced by parallel-but-equal code (#1196).
+/// Every standard request is built through it, so a policy field is set here and
+/// nowhere else (#1196).
 pub fn canonical_standard_fit_options(
     config: &FitConfig,
     inputs: StandardFitOptionsInputs,
@@ -74,8 +57,7 @@ pub fn canonical_standard_fit_options(
         // Outer REML/LAML smoothing-selection tolerance. `1e-10` (effective
         // projected-gradient threshold ≈ 1e-7) resolves λ̂ to optimiser
         // precision and restores the `w=c ⇔ c-fold replication` invariance in
-        // smoothing selection (gam#893). The CLI previously used the stale
-        // `1e-6`, which over-smoothed relative to the formula path.
+        // smoothing selection (gam#893).
         tol: 1e-10,
         nullspace_dims: vec![],
         linear_constraints: inputs.linear_constraints,
@@ -106,7 +88,7 @@ pub(super) fn fit_standard_past_exact_gaussian_boundary(
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardFitResult, WorkflowError> {
     gam_runtime::parallel::install(move || {
-        fit_standard_model_on_design(request, realized_design)
+        fit_standard_model(request, realized_design)
             .map_err(|failure| WorkflowError::from(failure.ending_the_fit()))
     })
 }
@@ -119,11 +101,9 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
-    // Every arm hands back the helper's `FitFailure` whole. This boundary used
-    // to wrap each helper's text as `IntegrationFailed`, so every solver
-    // failure reached Python as `IntegrationError` whatever had failed (#2937).
-    // A fit that ended holding an uncertified inner solve is named here, where
-    // no outer search is left to step away from it (#2943).
+    // The solver's `FitFailure` keeps its category (#2937). One that ended holding an
+    // uncertified inner solve is named here, where no outer search is left to step
+    // away from it (#2943).
     let wrap_solver_err =
         |failure: FitFailure| -> WorkflowError { WorkflowError::from(failure.ending_the_fit()) };
     match request {
@@ -171,13 +151,8 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
 /// Resolve the [`gam_runtime::resource::ResourcePolicy`] backing term construction
 /// for a given [`FitConfig`] + dataset.
 ///
-/// If the caller hasn't supplied an explicit policy override, delegate to
-/// [`gam_runtime::resource::ResourcePolicy::for_problem`]. Non-structural paths
-/// no longer switch mode at row/column thresholds: each planned allocation is
-/// admitted from its checked live-byte footprint against the process-wide
-/// memory governor. Consequently there is no speculative pre-spec coefficient
-/// estimate to compute here (and no small-n/large-p classification cliff);
-/// `ProblemHints` remains the structural signal for operator-only estimators.
+/// The caller's policy when there is one, else
+/// [`gam_runtime::resource::ResourcePolicy::for_problem`].
 pub(crate) fn resolved_resource_policy(
     config: &FitConfig,
     hints: gam_runtime::resource::ProblemHints,

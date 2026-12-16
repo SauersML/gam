@@ -883,7 +883,7 @@ mod exact_gaussian_boundary_design_reuse_tests {
         }
 
         let on_design = fit_standard_model_on_design(request, Some(design)).expect("reused fit");
-        let fresh = fit_standard_model(standard_request(&data)).expect("fresh fit");
+        let fresh = fit_standard_model(standard_request(&data), None).expect("fresh fit");
         assert_eq!(on_design.fit.log_lambdas, fresh.fit.log_lambdas);
         assert_eq!(on_design.fit.beta, fresh.fit.beta);
         assert_eq!(

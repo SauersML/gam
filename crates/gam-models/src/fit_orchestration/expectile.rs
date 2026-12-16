@@ -827,7 +827,7 @@ pub(super) fn fit_expectile_laws(
             penalty_block_gamma_priors: penalty_block_gamma_priors.clone(),
             latent_coord: None,
         };
-        let result = fit_standard_model(request).map_err(WorkflowError::from)?;
+        let result = fit_standard_model(request, None).map_err(WorkflowError::from)?;
         // Training-scale fitted mean μ = X·β (identity link, zero-checked
         // offset folded by the design path). The design columns match the
         // combined coefficient vector exactly (the same contract `predict`

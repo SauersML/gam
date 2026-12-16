@@ -148,29 +148,8 @@ pub(crate) fn materialize_standard<'a>(
         }
         None
     };
-    // Standard-fit `FitOptions` are built through the single shared policy
-    // source (#1196) so the formula/Python path and the `gam` CLI cannot
-    // resolve a different outer-REML optimization policy for the same model.
-    // The SAS link state is folded into the `family`/`link` by `resolve_family`
-    // and rebuilt from `FitOptions.sas_link` by the standard path, so the
-    // formula path leaves `sas_link` empty.
-    //
-    // The blended/mixture link, however, is NOT self-sufficient on the family
-    // alone: the binomial-mixture solver guard (`fit_gamwith_penalty_specs...`
-    // in gam-solve) requires `FitOptions.mixture_link` to be `Some` for any
-    // `is_binomial_mixture()` family, and the joint mixing-weight solve reads
-    // its component set + initial ρ from that field. The `gam` CLI populates it
-    // (run_fit.rs `mixture_linkspec`); the formula/Python path used to leave it
-    // `None`, so a `link(type=blended(...))` formula fit aborted immediately
-    // with `BinomialMixture requires mixture_link specification` before reaching
-    // the solver (#1598, the Python-side analogue of #1128/#1160). Thread the
-    // parsed `blended(...)`/`mixture(...)` component spec into `mixture_link`
-    // here so the formula/Python path reaches the same solver the CLI does.
-    //
-    // The formula path rejects `link(rho=...)`
-    // (`effective_link_choice_for_materialize`), so the initial ρ is always the
-    // canonical zero seed of length `n_components - 1`, exactly mirroring what
-    // `resolve_family` embeds into the mixture link state.
+    // The solver reads a mixture's components and starting ρ from `FitOptions`, not
+    // from the family. The formula refuses `link(rho=...)`, so ρ starts at zero (#1598).
     let mixture_link = link_choice.as_ref().and_then(|choice| {
         choice.mixture_components.as_ref().map(|components| {
             let free = components.len().saturating_sub(1);
@@ -180,33 +159,13 @@ pub(crate) fn materialize_standard<'a>(
             }
         })
     });
-    // A blended/mixture link is only an actual mixture when its mixing weights
-    // are jointly optimized; with `optimize_mixture=false` the solver freezes ρ
-    // at the zero seed and the fit collapses to the first component's pure link.
-    // The CLI sets `optimize_mixture: true` whenever it builds a mixture spec
-    // (run_fit.rs); mirror that so the formula/Python path actually fits the
-    // mixture rather than silently degrading to plain logit (#1598).
     let optimize_mixture = mixture_link.is_some();
-    // The learnable `sas` (sinh-arcsinh) and `beta-logistic` links carry a
-    // shape pair `(epsilon, log_delta)` that is only fit when `optimize_sas` is
-    // set: that flag tells the outer optimizer to append the SAS coords. With
-    // `optimize_sas=false` the solver sets `sas_dim=0` and freezes the shape at
-    // its init, where `sas` == probit and `beta-logistic` == logit, so the
-    // learnable link silently degrades to its plain base link. `resolve_family`
-    // embeds only the canonical zero-seed placeholder into the family; the
-    // effective link is rebuilt from `FitOptions.sas_link`, so the
-    // formula/Python path MUST populate that field and enable optimization,
-    // exactly as the `gam` CLI does (run_fit.rs `sas_linkspec` / `optimize_sas`).
-    // Leaving them at their defaults made the fit a no-op (#2094, the SAS
-    // analogue of the mixture-link freeze fixed in #1598).
+    // Likewise the SAS and beta-logistic shape pair. Without it and `optimize_sas`
+    // the link would stay at its base link (#2094).
     let sas_link = link_choice.as_ref().and_then(|choice| {
         if choice.mixture_components.is_none()
             && matches!(choice.link, LinkFunction::Sas | LinkFunction::BetaLogistic)
         {
-            // The formula DSL carries no `sas_init`/`beta_logistic_init`
-            // override, so the canonical zero seed is used — identical to what
-            // `resolve_family` embeds and to the CLI's default when no explicit
-            // init is supplied.
             Some(SasLinkSpec {
                 initial_epsilon: 0.0,
                 initial_log_delta: 0.0,
@@ -261,26 +220,7 @@ pub(crate) fn materialize_standard<'a>(
             Some(StandardBinomialWiggleConfig {
                 link_kind,
                 wiggle,
-                // The second-stage refit options live inside the wiggle config so
-                // the pilot can't be configured without them (see
-                // `StandardBinomialWiggleConfig` doc + #320). Magic-by-default:
-                // no caller-supplied options are required for the Python /
-                // formula-DSL path.
                 refit_options: BlockwiseFitOptions {
-                    // The link-wiggle refit is a custom-family solve, and
-                    // `BlockwiseFitOptions::default()` leaves `compute_covariance`
-                    // OFF -- which makes `compute_joint_covariance_required` return
-                    // `Ok(None)` and strands the saved model with no joint
-                    // covariance at all. Every other custom-family consumer whose
-                    // saved model has to serve inference (marginal-slope,
-                    // multinomial, location-scale) turns it on explicitly. A fitted
-                    // link-wiggle model owes external callers its
-                    // `[Mean, LinkWiggle]` variance and mean--wiggle cross terms, so
-                    // it must too (#2299). The posterior mean is the default
-                    // estimand for this curved link, so covariance factorization is
-                    // part of fit assembly: an improper or unfactorizable posterior
-                    // refuses the fit instead of minting a mode-only artifact.
-                    compute_covariance: true,
                     persistent_warm_start_store: config.persistent_warm_start_store.clone(),
                     ..BlockwiseFitOptions::default()
                 },
