@@ -5,40 +5,11 @@ use faer::linalg::svd::{self, ComputeSvdVectors};
 use faer::perm::{Perm, PermRef};
 use faer::prelude::ReborrowMut;
 use faer::{Conj, Mat, MatMut, MatRef, Par, Side, get_global_parallelism, unzip, zip};
-use ndarray::{Array1, Array2, ArrayBase, ArrayView1, ArrayViewMut1, Data, Ix1, Ix2};
+use ndarray::{Array1, Array2, ArrayBase, ArrayViewMut1, Data, Ix1, Ix2};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
-
-/// Apply a symmetric matrix through the crate-owned SIMD/FMA GEMV kernel.
-///
-/// Lanczos certifies the resulting Ritz residuals, so this uses the ordinary
-/// FMA kernel rather than the substantially more expensive Dot2 reduction.
-/// Keeping the implementation inside `gam-linalg` makes the library complete:
-/// callers do not acquire an undeclared process-global BLAS dependency merely
-/// by linking a Duchon basis.
-pub fn symmetric_matvec_into(
-    matrix: &Array2<f64>,
-    vector: &[f64],
-    output: &mut [f64],
-) -> Result<(), String> {
-    let n = matrix.nrows();
-    if matrix.ncols() != n || vector.len() != n || output.len() != n {
-        return Err(format!(
-            "symmetric matvec shape mismatch: matrix={:?}, vector={}, output={}",
-            matrix.dim(),
-            vector.len(),
-            output.len()
-        ));
-    }
-    fast_av_standard_view_into(
-        matrix,
-        &ArrayView1::from(vector),
-        ArrayViewMut1::from(output),
-    );
-    Ok(())
-}
 
 thread_local! {
     static NESTED_PARALLEL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1878,87 +1849,6 @@ fn fast_av_rowmajor_into(x_all: &[f64], v: &[f64], n: usize, p: usize, out: &mut
     }
 }
 
-/// Ordinary fused-multiply-add dot product with independent accumulator lanes.
-///
-/// This is the IEEE-754 workhorse for iterative operators whose caller owns an
-/// explicit residual certificate. It intentionally omits Dot2's error-free
-/// product/sum transforms: for a 2,000-term row the standard `O(p·ε)` error is
-/// still roughly four orders of magnitude below a `1e-8` Ritz contract, while
-/// the saved arithmetic matters when the same cache-resident matrix is applied
-/// hundreds of times.
-#[inline(always)]
-fn standard_fma_dot_body(a: &[f64], b: &[f64]) -> f64 {
-    assert_eq!(
-        a.len(),
-        b.len(),
-        "standard_fma_dot: operand length mismatch"
-    );
-    let mut sum = [0.0_f64; FMA_LANES];
-    let mut ca = a.chunks_exact(FMA_LANES);
-    let mut cb = b.chunks_exact(FMA_LANES);
-    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
-        for lane in 0..FMA_LANES {
-            sum[lane] = xa[lane].mul_add(xb[lane], sum[lane]);
-        }
-    }
-    let mut remainder = 0.0;
-    for (&x, &y) in ca.remainder().iter().zip(cb.remainder().iter()) {
-        remainder = x.mul_add(y, remainder);
-    }
-    let pair01 = sum[0] + sum[1];
-    let pair23 = sum[2] + sum[3];
-    let pair45 = sum[4] + sum[5];
-    let pair67 = sum[6] + sum[7];
-    remainder + (pair01 + pair23) + (pair45 + pair67)
-}
-
-/// [`standard_fma_dot_body`] compiled with the `fma,avx2` target features.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma,avx2")]
-fn standard_fma_dot_fma_avx2(a: &[f64], b: &[f64]) -> f64 {
-    standard_fma_dot_body(a, b)
-}
-
-/// Ordinary FMA dot product on the CPU-feature variant the running machine
-/// supports (bit-identical across variants, as for [`fma_dot`]).
-#[inline]
-fn standard_fma_dot(a: &[f64], b: &[f64]) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if fma_avx2_available() {
-        // SAFETY: `fma_avx2_available` is the cached CPU probe for exactly the
-        // `fma` and `avx2` features this variant enables.
-        return unsafe { standard_fma_dot_fma_avx2(a, b) };
-    }
-    standard_fma_dot_body(a, b)
-}
-
-fn standard_av_rowmajor_into(x_all: &[f64], v: &[f64], n: usize, p: usize, out: &mut [f64]) {
-    assert_eq!(
-        x_all.len(),
-        n * p,
-        "standard_av_rowmajor_into: matrix length"
-    );
-    assert_eq!(v.len(), p, "standard_av_rowmajor_into: vector length");
-    assert_eq!(out.len(), n, "standard_av_rowmajor_into: output length");
-    if kernel_should_parallelize(n, p) {
-        use rayon::prelude::*;
-        let chunk_rows = av_parallel_chunk_rows(p);
-        out.par_chunks_mut(chunk_rows)
-            .enumerate()
-            .for_each(|(chunk_index, chunk)| {
-                let base = chunk_index * chunk_rows;
-                for (offset, output) in chunk.iter_mut().enumerate() {
-                    let row = base + offset;
-                    *output = standard_fma_dot(&x_all[row * p..row * p + p], v);
-                }
-            });
-    } else {
-        for (row, output) in out.iter_mut().enumerate() {
-            *output = standard_fma_dot(&x_all[row * p..row * p + p], v);
-        }
-    }
-}
-
 /// Pairwise (tree) sum of equal-length partial vectors into `out`.
 fn pairwise_sum_into(parts: &[Vec<f64>], out: &mut [f64]) {
     match parts.len() {
@@ -2200,54 +2090,6 @@ pub fn fast_av_view_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     out: ArrayViewMut1<'_, f64>,
 ) {
     fast_av_view_into_impl(a, v, out);
-}
-
-/// Compute `A·v` with the standard-FMA row kernel.
-///
-/// Prefer this over [`fast_av_view_into`] only when the surrounding iterative
-/// algorithm certifies its final residual explicitly. The ordinary kernel is
-/// materially faster for repeated cache-resident dense applications; callers
-/// that need Dot2's near-double-precision reduction should keep using
-/// [`fast_av_view_into`].
-pub(crate) fn fast_av_standard_view_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
-    a: &ArrayBase<S1, Ix2>,
-    v: &ArrayBase<S2, Ix1>,
-    mut out: ArrayViewMut1<'_, f64>,
-) {
-    use faer::Accum;
-    use faer::linalg::matmul::matmul;
-
-    let (n, p) = a.dim();
-    assert_eq!(v.len(), p, "vector length must match A cols");
-    assert_eq!(out.len(), n, "output length must match A rows");
-    if let (Some(x_all), Some(vs), Some(out_slice)) =
-        (a.as_slice(), v.as_slice(), out.as_slice_mut())
-        && n != 0
-        && p != 0
-    {
-        standard_av_rowmajor_into(x_all, vs, n, p, out_slice);
-        return;
-    }
-    if !should_use_faer_matmul(n, 1, p) {
-        out.assign(&a.dot(v));
-        return;
-    }
-
-    let len = out.len();
-    let stride = out.strides()[0];
-    // SAFETY: `out` is uniquely borrowed and `len` plus its signed stride
-    // describe every initialized element of the one-column destination.
-    let outview = unsafe { MatMut::from_raw_parts_mut(out.as_mut_ptr(), len, 1, stride, 0) };
-    let aview = FaerArrayView::new(a);
-    let vview = FaerColView::new(v);
-    matmul(
-        outview,
-        Accum::Replace,
-        aview.as_ref(),
-        vview.as_ref(),
-        1.0,
-        matmul_parallelism(n, 1, p),
-    );
 }
 
 #[inline]
@@ -5381,23 +5223,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn standard_fma_av_matches_ndarray_dot() {
-        let n = 73usize;
-        let p = 257usize;
-        let a = Array2::from_shape_fn((n, p), |(i, j)| {
-            ((i + 3 * j + 1) as f64).sin() / (j + 1) as f64
-        });
-        let v = Array1::from_shape_fn(p, |j| ((2 * j + 1) as f64).cos());
-        let want = a.dot(&v);
-        let mut got = Array1::<f64>::zeros(n);
-        fast_av_standard_view_into(&a, &v, got.view_mut());
-        assert!(
-            max_abs_diff_1d(&got, &want) < 1e-12,
-            "standard-FMA matrix-vector product mismatch"
-        );
-    }
-
     /// `fast_atv(A, v)` = A^T * v for small matrices (ndarray path).
     #[test]
     fn fast_atv_small_matches_ndarray_dot() {
@@ -5580,18 +5405,8 @@ mod tests {
             let (a, b) = ill_conditioned_pair(len, 0x9E37_79B9 ^ seed.wrapping_mul(2654435761));
             // SAFETY: the assertion above established the CPU features these
             // variants enable.
-            let (dot_v, std_v) = unsafe {
-                (
-                    super::fma_dot_fma_avx2(&a, &b),
-                    super::standard_fma_dot_fma_avx2(&a, &b),
-                )
-            };
+            let dot_v = unsafe { super::fma_dot_fma_avx2(&a, &b) };
             assert_eq!(dot_v.to_bits(), super::fma_dot_body(&a, &b).to_bits(), "fma_dot seed={seed}");
-            assert_eq!(
-                std_v.to_bits(),
-                super::standard_fma_dot_body(&a, &b).to_bits(),
-                "standard_fma_dot seed={seed}"
-            );
             // Xᵀv block partial: `len` rows of width 7 (a remainder-bearing
             // width), and the axpy over the same data.
             let p = 7;
