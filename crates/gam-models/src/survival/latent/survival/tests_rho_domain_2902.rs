@@ -78,9 +78,6 @@ fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902(
     drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
         gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
     )));
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(Box::new(
-        gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator,
-    )));
     let data = loaded_vs_unloaded_rows();
     let cfg = FitConfig {
         survival_likelihood: Some("latent".to_string()),
