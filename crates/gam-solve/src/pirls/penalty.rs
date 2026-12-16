@@ -160,7 +160,7 @@ impl PirlsPenalty {
 #[cfg(test)]
 mod tests {
     use super::PirlsPenalty;
-    use ndarray::{Array1, array};
+    use ndarray::array;
 
     #[test]
     fn dense_penalty_value_and_gradient_use_the_psd_root() {
