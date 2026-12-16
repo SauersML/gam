@@ -1951,9 +1951,9 @@ impl BernoulliMarginalSlopePredictor {
 
         // ── Flexible path: per-row intercept solve, chunked Jacobians ──
         // A row's solve is far dearer than its Jacobian, so the chunks are also small
-        // enough to keep every worker busy. No row reads another, so the chunk size
+        // enough to give every worker several. No row reads another, so the chunk size
         // changes no value.
-        let chunk_size = chunk_size.min(crate::bms::bms_row_chunk_size(n));
+        let chunk_size = chunk_size.min(n.div_ceil(4 * rayon::current_num_threads()).max(1));
         let num_chunks = n.div_ceil(chunk_size);
         let score_warp_obs_design = self
             .score_warp_runtime
