@@ -244,17 +244,6 @@
   Each covariate is now refined alone first, and all of them together only when none helps alone
   and the residuals still show structure.
 
-- **A default smooth keeps growing when its first basis is far too small** (gam#3993). The best
-  smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a
-  larger basis was then skipped. One row with a covariate value far from all others could leave
-  the whole curve nearly straight.
-
-- **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
-  default smooth grows while the criterion certifies that a larger one is better. A fit whose
-  penalty was best at infinity recorded no error bound for its criterion, so it was never compared
-  and stayed at its first, coarse basis: `te(x, z)` on data of `x * sin(z)` could miss most of the
-  surface, without a warning.
-
 - **A population effect beside random curves has the right standard error.** In
   `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
   was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors
