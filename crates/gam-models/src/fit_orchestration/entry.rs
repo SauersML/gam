@@ -453,7 +453,9 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
             ("a survival fit", specs)
         }
         FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
-        FitRequest::LatentBinary(request) => ("a survival fit", vec![&request.spec.meanspec]),
+        FitRequest::LatentBinary(request) => {
+            ("a latent-binary fit", vec![&request.spec.meanspec])
+        }
     };
     refuse_constrained_terms(model, specs)
 }

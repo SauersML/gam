@@ -6,22 +6,27 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
-- **`timewiggle(...)` changes the fit of transformation and Weibull survival models.** The
-  likelihood read zero columns for the wiggle while prediction read the real ones, so the term
-  never moved the fit. The wiggle now warps the fitted parametric baseline, with nonnegative
-  coefficients.
+- **A constrained term is refused where the fit does not enforce it.** `shape=`,
+  `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
+  fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle
+  and multinomial fits accepted the term and fitted it as if it were free. They now name it.
+
+- **More settings a fit would ignore are refused.** Each of these fitted a different model than
+  asked: coefficient groups or precision priors beside `bounded()` or a link wiggle; a family
+  beside a `Surv(...)` response other than `royston-parmar` and `survival`; another family, or
+  `firth`, beside `slope_formula` or `z_column`; survival settings or `timewiggle(...)` beside
+  `family="multinomial"`; and a warm start on a route that reads none.
+
+- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
+  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
+  it out. A transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
+  A saved model of these kinds that carries one is refused when it is loaded.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
   moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
-
-- **Settings a fit would ignore are refused.** Each of these fitted a different model than asked:
-  `shape=`, `linear(min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` outside the
-  standard fit (multinomial included) or beside a link wiggle; coefficient groups or precision
-  priors beside `bounded()` or a link wiggle; a family beside a `Surv(...)` response other than
-  `royston-parmar` and `survival`; another family, or `firth`, beside `slope_formula` or `z_column`;
-  survival settings or `timewiggle(...)` beside `family="multinomial"`; and a warm start on a route
-  that reads none.
 
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so

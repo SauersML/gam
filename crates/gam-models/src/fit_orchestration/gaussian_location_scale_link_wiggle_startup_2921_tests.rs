@@ -17,7 +17,7 @@ use super::request::{FitRequest, FitResult, GaussianLocationScaleFitRequest};
 use crate::custom_family::BlockwiseFitOptions;
 use crate::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
 use gam_solve::model_types::CurvatureAdmissibility;
-use gam_spec::WigglePenaltyConfig;
+use gam_problem::WigglePenaltyConfig;
 use gam_terms::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
     OneDimensionalBoundary, SpatialIdentifiability,

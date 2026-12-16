@@ -8,7 +8,7 @@
 //! (`CustomFamilyBlockPsiDerivative`, `CustomFamilyPsiDerivativeOperator`,
 //! `MaterializablePsiDerivativeOperator`, the joint-Hessian source-preference /
 //! materialization-intent enums) live in `gam-problem`; the
-//! `ExactNewtonJointHessianWorkspace` workspace trait lives in `gam-model-api`.
+//! `ExactNewtonJointHessianWorkspace` workspace trait lives in `gam-problem`.
 //! Both arrive here through the `custom_family` prelude glob (`use super::*`).
 
 use super::*;

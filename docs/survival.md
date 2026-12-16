@@ -111,7 +111,7 @@ For modes that support a scalar parametric baseline (`"transformation"`,
 
 | `baseline_target` | Fit-time parameter defaults | Notes |
 | --- | --- | --- |
-| `"linear"` | none | Linear-in-log-time baseline `[1, log(age)]`. Pair with `timewiggle(...)` for flexible departures. |
+| `"linear"` | none | Linear-in-log-time baseline `[1, log(age)]`. |
 | `"weibull"` | `baseline_scale` defaults to the mean positive exit time; `baseline_shape` defaults to `1.0` | Monotone hazard. |
 | `"gompertz"` | `baseline_rate` defaults to `1 / mean_positive_exit`; `baseline_shape` defaults to `0.01` | Exponentially-rising hazard. |
 | `"gompertz-makeham"` | `baseline_rate` and `baseline_makeham` default to `0.5 / mean_positive_exit`; `baseline_shape` defaults to `0.01` | Gompertz hazard plus a constant additive floor. |
@@ -138,19 +138,20 @@ gamfit.fit(df,
 
 ## `timewiggle` for flexible baseline departures
 
-`timewiggle(...)` adds a spline offset to a non-linear scalar baseline:
+In location-scale and marginal-slope fits, `timewiggle(...)` adds a monotone
+spline offset to a non-linear scalar baseline:
 
 ```
 Surv(entry, exit, event) ~ s(bmi) + timewiggle(internal_knots=8)
 ```
 
 It accepts the same options as `linkwiggle(...)`: `internal_knots`,
-`degree`, `penalty_order`, and `double_penalty`. With
-`survival_likelihood="transformation"`, set `baseline_target` to
-`"weibull"`, `"gompertz"`, or `"gompertz-makeham"` when using
-`timewiggle(...)`. `timewiggle(...)` is also available for
-`"location-scale"`, `"marginal-slope"`, and `"weibull"` fits, but is
-rejected for `"latent"` and `"latent-binary"`.
+`degree`, `penalty_order`, and `double_penalty`. Set `baseline_target` to
+`"weibull"`, `"gompertz"`, or `"gompertz-makeham"` with it.
+
+The other likelihoods refuse it. A `"transformation"` fit already carries a
+penalized monotone spline in log time beside its `baseline_target`, and is
+also the fit to use when a `"weibull"` baseline is too stiff.
 
 ## Left truncation and the baseline time anchor
 
@@ -446,7 +447,7 @@ df = pd.DataFrame({
 })
 
 model = gamfit.fit(df,
-    "Surv(entry, exit, event) ~ s(age) + s(bmi) + timewiggle(internal_knots=6)",
+    "Surv(entry, exit, event) ~ s(age) + s(bmi)",
     survival_likelihood="transformation",
     baseline_target="weibull",
 )

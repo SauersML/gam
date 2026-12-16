@@ -7,7 +7,7 @@ unavailable case remains an `ImportError`.
 ## Hierarchy
 
 The engine classifies every failure into one `ErrorCategory`
-(`crates/gam-spec/src/error_category.rs`): formula, data, convergence,
+(`crates/gam-problem/src/error_category.rs`): formula, data, convergence,
 not-fitted or internal. The classes are defined in Rust
 (`crates/gam-pyffi/src/ffi/ffi_errors.rs`) and re-exported by
 `gamfit.errors`. The FFI boundary raises a class under the base of the

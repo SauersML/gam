@@ -210,7 +210,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
     let fitted_mean = &states[0].eta + &states[2].eta;
     let fitted_sigma = states[1]
         .eta
-        .mapv(|eta| gam_model_kernels::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta));
+        .mapv(|eta| gam_models::sigma_link::logb_sigma_from_eta_scalar(scaled_floor, eta));
     let zero = Array1::<f64>::zeros(ROWS);
     // The fit's own designs, the ones its block states were published from.
     let fit_input = PredictInput {

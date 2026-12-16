@@ -4015,7 +4015,7 @@ pub fn smooth_term_lr_inference_forspec(
 ///
 /// The inversion is exact rather than approximate, and the reason is a
 /// type-level one: `ProfiledGaussian` implies the IDENTITY link, because
-/// `gam_spec`'s `legal_cell_kind` admits no other Gaussian cell — a
+/// `gam_problem::model_spec`'s `legal_cell_kind` admits no other Gaussian cell — a
 /// `(Gaussian, log)` model is not constructible rather than merely unusual. The
 /// optimizer's weighted-RSS channel is wired for the identity link, so on every
 /// fit that reaches this function `D` IS `Σ w_i(y_i − μ_i)²` and `σ̂² = D/ν`
@@ -4060,7 +4060,7 @@ fn profiled_residual_degrees_of_freedom(fit: &UnifiedFitResult, n: usize) -> Opt
 /// which is what the alternative — dropping the channel — would silently
 /// restore.
 fn profiled_scale_residual_shares(
-    likelihood: &gam_spec::GlmLikelihoodSpec,
+    likelihood: &gam_problem::GlmLikelihoodSpec,
     hessian_inverse: Option<&Array2<f64>>,
     penalty: &Array2<f64>,
     p_total: usize,
@@ -4069,7 +4069,7 @@ fn profiled_scale_residual_shares(
     let resolved = likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if !matches!(resolved, gam_spec::ResolvedLikelihoodScale::ProfiledGaussian) {
+    if !matches!(resolved, gam_problem::ResolvedLikelihoodScale::ProfiledGaussian) {
         return Ok(None);
     }
     Ok(Some(
@@ -4091,13 +4091,13 @@ fn residual_share_weights(ascending_shares: &[f64], observations: usize) -> Vec<
 
 fn resolved_likelihood_for_fit(
     fit: &UnifiedFitResult,
-) -> Result<gam_spec::GlmLikelihoodSpec, EstimationError> {
+) -> Result<gam_problem::GlmLikelihoodSpec, EstimationError> {
     let spec = fit.likelihood_family.as_ref().ok_or_else(|| {
         EstimationError::InvalidInput(
             "smooth-term LR inference requires an engine-level GLM likelihood".to_string(),
         )
     })?;
-    gam_spec::GlmLikelihoodSpec::try_new(spec.clone(), fit.likelihood_scale.clone())
+    gam_problem::GlmLikelihoodSpec::try_new(spec.clone(), fit.likelihood_scale.clone())
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))
 }
 
@@ -4106,14 +4106,14 @@ fn resolved_likelihood_for_fit(
 /// the WPS trace below: Gamma Lawley uses `1 / shape`, while its PIRLS Hessian
 /// already carries `shape` and therefore has covariance multiplier one.
 fn lawley_dispersion_for_family(
-    likelihood: &gam_spec::GlmLikelihoodSpec,
+    likelihood: &gam_problem::GlmLikelihoodSpec,
     fit: &UnifiedFitResult,
 ) -> Result<f64, EstimationError> {
     let profiled_standard_deviation = matches!(
         likelihood
             .resolved_scale()
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-        gam_spec::ResolvedLikelihoodScale::ProfiledGaussian
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
     )
     .then_some(fit.standard_deviation);
     gam_solve::estimate::dispersion_from_likelihood(likelihood, profiled_standard_deviation)

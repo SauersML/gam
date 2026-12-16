@@ -8,7 +8,7 @@
 //!
 //! The block-diagonal trait-default assemblers (`exact_newton_joint_hessian_*`
 //! from exact blocks / working sets and the cross-block coupling probe) are
-//! single-sourced in `gam_model_api::families::custom_family::joint_newton_defaults`,
+//! single-sourced in `gam_problem::custom_family::joint_newton_defaults`,
 //! where the `CustomFamily` trait that consumes them lives.
 
 use super::*;
@@ -1480,54 +1480,22 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
     refresh_all_block_etas(family, specs, states)?;
     let ranges = block_param_ranges(specs);
     let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    // Universal full-span robustness: the outer REML logdet of the
-    // penalized Hessian must use the SAME Jeffreys-augmented Hessian
-    // `H + S_λ + H_Φ` the inner Newton converged on, or the LAML score and its
-    // analytic derivatives describe a different objective. Compute `H_Φ` once
-    // over the full-span basis `Z_J` and add it into whichever
-    // logdet path runs below. `None` ⇒ no logdet-H contribution (logdet-S only).
-    // Cheap matrix-free conditioning pre-check for the OUTER logdet H_Φ. When a
-    // matrix-free workspace exposes the Hessian-vector product, bound the joint
-    // information's spectrum from a few matvecs (no dense H, no O(p³) eigh): if it
-    // certifies well-conditioned the exact gate is certain to return H_Φ = 0, so
-    // we skip the whole dense formation and use `None` (no logdet-H Jeffreys
-    // contribution), byte-identical to the gated-off path. This keeps the outer
-    // LAML logdet consistent with the inner solve (which also gated the term off
-    // on the same well-conditioned geometry) while preserving the matrix-free path
-    // at outer-eval scale. Returns `false`/unsure ⇒ exact formation below.
-    //
-    // EXPECTED-INFORMATION GUARD (gam#1020): the matvec certifies the
-    // OBSERVED Hessian's conditioning; when the family overrides the Jeffreys
-    // information with the expected Fisher information the certificate does
-    // not transfer (observed grows on saturated rows where expected decays),
-    // so the pre-check is bypassed and the exact gate always runs.
-    let outer_precheck_eligible = cached_jeffreys_hphi.is_none()
+    // The outer logdet carries the curvature `H + S_λ + H_Φ` the inner solve converged on, so the
+    // LAML score and its derivatives describe one objective. As in the inner cycle, a proof that the
+    // Jeffreys term is zero skips its formation. The proof reads the OBSERVED Hessian and does not
+    // transfer to a family whose Jeffreys information is the expected one (gam#1020).
+    let outer_precheck_eligible = family.joint_jeffreys_term_required()
+        && cached_jeffreys_hphi.is_none()
         && include_logdet_h
         && total > 0
         && family.joint_jeffreys_information_matches_observed_hessian();
     let outer_jeffreys_precheck_skips = match preferred_workspace.as_ref() {
         Some(ws) if outer_precheck_eligible && ws.hessian_matvec_available() => {
-            // Display boundary (gam#2689): the gam-solve Jeffreys pre-check
-            // entry points are declared over `Result<_, String>`.
-            let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-                match ws.hessian_matvec(v)? {
-                    Some(out) if out.len() == total => Ok(out),
-                    // Workspace declined this matvec ⇒ cannot certify ⇒ do not skip.
-                    // Return a non-finite sentinel so the cheap estimator bails to
-                    // the conservative `false` (never skip on an unresolved apply).
-                    _ => Ok(Array1::from_elem(total, f64::NAN)),
-                }
-            };
-            // When the bounds cannot certify, form H once and run the EXACT
-            // conditioning gate — the same #1389 fix as the inner-Newton skip,
-            // applied to the OUTER LAML logdet H_Φ so the per-outer-eval Jeffreys
-            // all-axes sweep is also skipped on a well-conditioned fit (the
-            // constant-scale survival location-scale non-termination paid this term
-            // on every outer eval as well as every inner cycle). H comes from the
-            // workspace's structural dense build, else from one batched multi-RHS
-            // sweep `H · I`, never `total` single products that each re-walk every
-            // row. A declined, misshapen or non-finite formation cannot certify, so
-            // the exact term runs: the conservative never-skip-on-unresolved contract.
+            // A well-conditioned fit skips the per-outer-eval Jeffreys all-axes sweep, as the inner
+            // Newton cycle does (#1389). H comes from the workspace's structural dense build, else
+            // from one batched multi-RHS sweep `H · I`, never `total` single products that each
+            // re-walk every row. A declined, misshapen or non-finite formation proves nothing, so
+            // the exact term runs.
             let dense = || -> Result<Option<Array2<f64>>, String> {
                 let h = match ws.hessian_dense_forced()? {
                     Some(h) => h,
@@ -1543,7 +1511,7 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
                     h.dim() == (total, total) && h.iter().all(|value| value.is_finite());
                 Ok(certifiable.then_some(h))
             };
-            gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(hv, total, dense)
+            gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(total, dense)
                 .unwrap_or(false)
         }
         _ => false,
