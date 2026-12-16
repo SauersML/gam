@@ -3953,9 +3953,21 @@ fn publish_expectile_sandwich_covariance(
         )));
     }
     if let Some(mut working) = working_model {
-        let row_score = (&weights * &residual).mapv(|score| hc1 * score * score / phi);
-        working.score_gram = Some(row_gram(&row_score)?);
-        fit.artifacts.working_model = Some(working);
+        // HC3. A row of leverage `h = w·xᵀH⁻¹x` pulls the fit towards itself, and in
+        // the tail a few heavy rows do most of the fitting, so each squared score is
+        // divided by `(1 − h)²`. A row the fit reproduces exactly says nothing about
+        // its own variance, and then the score tests have none to use.
+        let spread = design.quadratic_form_diag(&vb).map_err(invariant)?;
+        let slack = Array1::from_shape_fn(n, |i| 1.0 - weights[i] * spread[i] / phi);
+        let rounding = f64::EPSILON * vb.nrows() as f64;
+        if slack.iter().all(|&slack| slack > rounding) {
+            let row_score = Array1::from_shape_fn(n, |i| {
+                let score = weights[i] * residual[i] / slack[i];
+                score * score / phi
+            });
+            working.score_gram = Some(row_gram(&row_score)?);
+            fit.artifacts.working_model = Some(working);
+        }
     }
     let mut correction = vb.dot(&middle).dot(&vb);
     gam_linalg::matrix::symmetrize_in_place(&mut correction);

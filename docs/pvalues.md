@@ -60,7 +60,11 @@ is constant within groups is judged against the variation between groups.
 
 Expectile regression has no likelihood, and its weights are not inverse
 variances. There the variance of `s` is taken from the rows' own squared scores,
-as in the published coefficient covariance.
+each divided by `(1 − leverage)²` (HC3). Those p-values are approximate for a
+smooth away from `tau = 0.5`, where few rows carry the fit. In simulations of the
+method with a true null smooth, a nominal 5% test rejected 3–6% of the time at
+`tau = 0.5`, but 15–17% at `tau = 0.9` with 200 rows, 10% with 500, and 28% and
+18% at `tau = 0.95`. Do not read a tail smooth's p-value near 0.05 as evidence.
 
 A Wald statistic on `β̂_j` is a function of the term's own fitted smoothing
 parameter, which under the null runs to its boundary in a large share of

@@ -24,11 +24,12 @@
   `H·β̂`, which is not `XᵀWz` when a constraint moves `β̂`, and could refuse with
   `residual_df_unavailable`. The fit now records `XᵀWz` itself.
 
-- **p-values of expectile fits are calibrated.** The weights of an expectile fit are its loss's
+- **p-values of expectile fits use the right variance.** The weights of an expectile fit are its loss's
   asymmetry, and the smooth test took them for inverse variances. At `tau = 0.9` that understates
   the score's variance by a third, so a true null was rejected about twice as often as it should be.
-  The test now uses the variance the published coefficient covariance uses, and ridged slopes and
-  `group(g)` rows, which had no p-value there, get one.
+  The test now takes the variance from the rows' squared scores, and ridged slopes and `group(g)`
+  rows, which had no p-value there, get one. A smooth's p-value in the tails is still too small:
+  `docs/pvalues.md` gives the sizes.
 
 - **A three-way interaction no longer depends on the names of the factor levels.** In
   `x + g + h + x:g:h` each factor dropped its first level because the main effects were present, so
