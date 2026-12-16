@@ -157,17 +157,16 @@ pub(crate) fn build_truncated_coefficient_draws(
         .map(Some)
 }
 
-/// [`TruncatedCoefficientDraws`] of one node of a fit's smoothing mixture
-/// ([`gam_solve::constrained_posterior::SmoothingMixture::node_laws`]): the node's
-/// ambient covariance and constrained posterior, both in the active frame, carried
-/// into the raw one. `None` when the node retains no constraint row, so that its
-/// ambient Gaussian is its law.
-pub(crate) fn build_node_coefficient_draws(
+/// [`TruncatedCoefficientDraws`] of a law of `fit` that is given by its ambient covariance and its
+/// constrained posterior, both in the active frame
+/// ([`UnifiedFitResult::constrained_law`]). `None` when it retains no constraint row, so that the
+/// ambient Gaussian is the law.
+pub(crate) fn build_law_coefficient_draws(
     fit: &UnifiedFitResult,
     ambient: &Array2<f64>,
-    node: &ConstrainedPosteriorGeometry,
+    law: &ConstrainedPosteriorGeometry,
 ) -> Result<Option<TruncatedCoefficientDraws>, String> {
-    let Some(correction) = node.correction()? else {
+    let Some(correction) = law.correction()? else {
         return Ok(None);
     };
     let geometry = fit
@@ -175,11 +174,11 @@ pub(crate) fn build_node_coefficient_draws(
         .as_ref()
         .ok_or_else(|| "truncated coefficient law: the fit carries no geometry".to_string())?;
     let transform = &geometry.coefficient_gauge.t_full;
-    let frame = ConeFrame::new(geometry, node, transform.nrows())?;
+    let frame = ConeFrame::new(geometry, law, transform.nrows())?;
     let lift = frame.lift(correction)?;
     let raw_ambient = transform.dot(ambient).dot(&transform.t());
     frame
-        .pieces(node, correction, lift, raw_ambient)?
+        .pieces(law, correction, lift, raw_ambient)?
         .into_draws(fit)
         .map(Some)
 }

@@ -2,7 +2,7 @@
 //! gradient of that in the coefficients, and its response law; [`Posterior`] turns them into the
 //! posterior-mean point, its credible band and the band of a fresh response.
 
-use crate::covariance::{constrained_law, conditional_covariance, reported_covariance};
+use crate::covariance::{conditional_covariance, reported_covariance};
 use crate::eta_interval::{EtaDomain, transform_eta_interval};
 use crate::linalg::{PredictionCovarianceBackend, rowwise_covariances};
 use crate::observation::{MeanMoments, ObservationBand, fresh_response_variance, observation_band};
@@ -13,7 +13,7 @@ use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy};
 use gam_problem::gauge::Gauge;
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
-use gam_solve::constrained_posterior::{ConstrainedMixtureProjectionLaw, ConstrainedProjectionLaw};
+use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
 use gam_solve::model_types::UnifiedFitResult;
 use gam_solve::quadrature::{GhqValue, QuadratureContext, normal_expectation_2d_projected_result};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -242,7 +242,7 @@ struct Bands<'a> {
     domain: EtaDomain,
     /// The inequality-truncated law of a constrained fit's active coefficients, and the section that
     /// lifts them to all.
-    truncated: Option<(ConstrainedMixtureProjectionLaw<'a>, &'a Gauge)>,
+    truncated: Option<(ConstrainedProjectionLaw<'a>, &'a Gauge)>,
 }
 
 /// Prepares the posterior of `fit` for its `predictor` and hands it to `read`.
@@ -264,24 +264,14 @@ pub fn with_posterior<T>(
     let mut truncated = None;
     if let Some(bands) = bands {
         covariances.push(reported_covariance(fit, width, bands.covariance, &label)?);
-        truncated = fit
-            .geometry
-            .as_ref()
-            .filter(|geometry| geometry.constrained_posterior.is_some())
-            .map(|geometry| {
-                constrained_law(fit, geometry, bands.covariance)
-                    .map(|components| (components, &geometry.coefficient_gauge))
-            })
-            .transpose()?;
+        let geometry = fit.geometry.as_ref();
+        if let Some(geometry) = geometry.filter(|held| held.constrained_posterior.is_some()) {
+            truncated = Some((fit.constrained_law(bands.covariance)?, &geometry.coefficient_gauge));
+        }
     }
     let truncated = match &truncated {
-        Some((components, gauge)) => {
-            let components = components
-                .iter()
-                .map(|law| ConstrainedProjectionLaw::new(&law.ambient, &law.geometry))
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(EstimationError::InvalidInput)?;
-            let law = ConstrainedMixtureProjectionLaw::new(components)
+        Some(((ambient, posterior), gauge)) => {
+            let law = ConstrainedProjectionLaw::new(ambient, posterior)
                 .map_err(EstimationError::InvalidInput)?;
             Some((law, *gauge))
         }
@@ -456,7 +446,7 @@ impl Posterior<'_> {
     /// Equal-tailed intervals of `η̂ + g·(β − β̂)` with `β = T·θ + a` and `θ` inequality-truncated.
     fn truncated_interval(
         &self,
-        law: &ConstrainedMixtureProjectionLaw<'_>,
+        law: &ConstrainedProjectionLaw<'_>,
         gauge: &Gauge,
         input: &PredictInput,
         eta: &Array1<f64>,
@@ -524,9 +514,11 @@ fn design_input(design: impl Into<DesignMatrix>, offset: ArrayView1<'_, f64>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{half_normal_fit, half_normal_mixture_fit, mean_fit, profiled_fit};
+    use crate::test_support::{
+        corrected_half_normal_fit, half_normal_fit, mean_fit, profiled_fit,
+    };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
-    use gam_math::probability::{normal_cdf_and_pdf, standard_normal_quantile};
+    use gam_math::probability::standard_normal_quantile;
     use gam_problem::{InverseLink, LikelihoodScaleMetadata, StandardLink};
     use gam_solve::model_types::{CovarianceDeclined, FittedLinkState};
     use ndarray::array;
@@ -730,35 +722,22 @@ mod tests {
         assert_eq!((band.lower, band.upper), (band.eta_lower, band.eta_upper));
     }
 
-    /// gam#3229: under the smoothing-corrected definition the standard error is the root of the
-    /// published mixture variance and the band is the mixture's own equal-tailed interval, here
-    /// against the closed-form CDF of the two half-normals.
+    /// gam#3229: with the correction `C = 3` on the wall the law is the half-normal `|N(0, 4)|`, and
+    /// the standard error and the band are both its own.
     #[test]
-    fn a_constrained_smoothing_corrected_band_is_the_mixtures_3229() {
-        let fit = half_normal_mixture_fit(0.5);
+    fn a_constrained_smoothing_corrected_band_is_the_wider_half_normals_3229() {
+        let fit = corrected_half_normal_fit(3.0);
         assert_eq!(fit.published_covariance_mode(), SmoothingCorrected);
         let request = BandRequest {
             covariance: SmoothingCorrected,
             ..BAND
         };
         let band = credible(&fit, &request);
-        let spread = fit.beta_covariance_corrected().expect("published")[[0, 0]].sqrt();
-        assert_eq!(band.eta_standard_error[0], spread);
-        for (end, probability) in [(band.eta_lower[0], 0.025), (band.eta_upper[0], 0.975)] {
-            let (mut cdf, mut density) = (0.0, 0.0);
-            for delta in [0.5_f64.sqrt(), -0.5_f64.sqrt()] {
-                let sd = (0.5 + 0.5 * delta.exp()).recip().sqrt();
-                let (below, height) = normal_cdf_and_pdf(end / sd);
-                cdf += 0.5 * (2.0 * below - 1.0);
-                density += height / sd;
-            }
-            // A quantile is settled to `√ε·spread`.
-            let tolerance = density * f64::EPSILON.sqrt() * spread
-                + gam_linalg::roundoff::accumulation_band(8, 1.0);
-            assert!(
-                (cdf - probability).abs() <= tolerance,
-                "the mixture's CDF at {end} is {cdf}, not {probability}"
-            );
+        let spread = 2.0 * (1.0 - std::f64::consts::FRAC_2_PI).sqrt();
+        assert!((band.eta_standard_error[0] - spread).abs() < 1e-12);
+        for (found, probability) in [(band.eta_lower[0], 0.5125), (band.eta_upper[0], 0.9875)] {
+            let expected = 2.0 * standard_normal_quantile(probability).expect("a quantile");
+            assert!((found - expected).abs() < 1e-12);
         }
         let conditional = credible(&fit, &BAND);
         assert!((band.eta_upper[0] - conditional.eta_upper[0]).abs() > 1e-3);

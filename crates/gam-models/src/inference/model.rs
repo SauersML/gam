@@ -56,7 +56,7 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-pub const MODEL_PAYLOAD_VERSION: u32 = 42;
+pub const MODEL_PAYLOAD_VERSION: u32 = 43;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

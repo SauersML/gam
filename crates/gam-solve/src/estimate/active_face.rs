@@ -1,0 +1,207 @@
+//! Degrees of freedom of a mode that inequality constraints hold on a face.
+//!
+//! While its active rows stay active, such a mode answers the right-hand side of its
+//! normal equations through `Z(ZᵀHZ)⁻¹Zᵀ`, where `Z` spans the directions those rows
+//! leave free, and not through `H⁻¹`. Its influence matrix and its effective degrees
+//! of freedom are those of the fit on the face. The unconstrained trace also counts
+//! the directions the constraints took away, so `σ̂² = RSS/(n − edf)` read from it is
+//! biased upward (Meyer and Woodroofe 2000).
+
+use super::optimizer::InferenceHessianFactor;
+use super::*;
+use gam_linalg::faer_ndarray::FaerSvd;
+use gam_linalg::matrix::SymmetricMatrix;
+use gam_linalg::roundoff::{accumulation_growth, resolved_singular_count};
+use ndarray::ArrayView2;
+
+pub(crate) struct ActiveFace {
+    /// `Z`: orthonormal columns in the transformed basis.
+    free: Array2<f64>,
+    /// `ZᵀHZ`.
+    hessian: SymmetricMatrix,
+    /// `None` where the active rows leave no direction free.
+    factor: Option<InferenceHessianFactor>,
+}
+
+impl ActiveFace {
+    /// `None` where no row binds at the mode.
+    pub(crate) fn at_mode(
+        mode: &pirls::PirlsResult,
+        observations: usize,
+    ) -> Result<Option<Self>, EstimationError> {
+        let Some(rows) = mode.linear_constraints_transformed.as_ref() else {
+            return Ok(None);
+        };
+        let Some(free) =
+            crate::active_set::free_basis_of_active_rows(mode.beta_transformed.as_ref(), rows)?
+        else {
+            return Ok(None);
+        };
+        let mut hessian = free
+            .t()
+            .dot(&mode.stabilizedhessian_transformed.dot_matrix(&free));
+        gam_linalg::matrix::symmetrize_in_place(&mut hessian);
+        let hessian = SymmetricMatrix::Dense(hessian);
+        let factor = if free.ncols() == 0 {
+            None
+        } else {
+            let penalty_rank = mode.reparam_result.e_transformed.nrows();
+            Some(InferenceHessianFactor::new(&hessian, observations, penalty_rank)?)
+        };
+        Ok(Some(Self {
+            free,
+            hessian,
+            factor,
+        }))
+    }
+
+    /// `Z(ZᵀHZ)⁻¹Zᵀ·B`.
+    pub(crate) fn solve(
+        &self,
+        rhs: &Array2<f64>,
+        label: &str,
+    ) -> Result<Array2<f64>, EstimationError> {
+        let Some(factor) = &self.factor else {
+            return Ok(Array2::zeros((self.free.nrows(), rhs.ncols())));
+        };
+        let solution = factor.certified_solve(&self.hessian, &self.free.t().dot(rhs), label)?;
+        Ok(self.free.dot(&solution))
+    }
+
+    /// A root of `ZᵀSZ` for a penalty `S = rootᵀ·root` on the coefficients `range`: one
+    /// row for each singular direction of `root·Z` above the rounding of that product.
+    /// A penalty the active rows hold at zero has none.
+    fn restrict(
+        &self,
+        root: ArrayView2<'_, f64>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Array2<f64>, EstimationError> {
+        let free = self.free.slice(s![range, ..]);
+        let restricted = root.dot(&free);
+        let (rows, cols) = restricted.dim();
+        if restricted.is_empty() {
+            return Ok(Array2::zeros((0, cols)));
+        }
+        let norm = |matrix: ArrayView2<'_, f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let formation = accumulation_growth(root.ncols()) * norm(root) * norm(free);
+        let (_, singular, directions) = restricted
+            .svd(false, true)
+            .map_err(EstimationError::LinearSystemSolveFailed)?;
+        let rank = resolved_singular_count(&singular, rows, cols, formation);
+        let directions = directions.expect("the SVD was asked for its right factor");
+        Ok(Array2::from_shape_fn((rank, cols), |(i, j)| singular[i] * directions[[i, j]]))
+    }
+
+    /// The EDF bundle of the fit on the face, for the penalties `H` carries and
+    /// their stacked root `joint_root`.
+    pub(crate) fn edf_bundle(
+        &self,
+        penalties: &[CanonicalPenalty],
+        joint_root: &Array2<f64>,
+        lambdas: &Array1<f64>,
+        data_curvature_is_nonnegative: bool,
+    ) -> Result<EdfBundle, EstimationError> {
+        let roots = penalties
+            .iter()
+            .map(|penalty| self.restrict(penalty.root.view(), penalty.col_range.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranks: Vec<usize> = roots.iter().map(Array2::nrows).collect();
+        let structural = EdfRankBound::Certified(EdfRankCertificate::Structural);
+        let (Some(factor), SymmetricMatrix::Dense(hessian)) = (&self.factor, &self.hessian) else {
+            let zeros = vec![0.0; penalties.len()];
+            let bounds = vec![structural; penalties.len()];
+            return penalized_edf_bundle_within_bands(&zeros, &zeros, &bounds, &ranks, 0, 0.0);
+        };
+        let (traces, bands) = factor.penalty_block_traces(
+            &self.hessian,
+            roots.iter().map(|root| root.t().to_owned()),
+            lambdas,
+        )?;
+        let bounds = roots
+            .iter()
+            .zip(lambdas)
+            .map(|(root, &lambda)| {
+                if data_curvature_is_nonnegative {
+                    return Ok(structural.clone());
+                }
+                numerical_rank_bound(
+                    hessian.view(),
+                    (root.t().dot(root) * lambda).view(),
+                    0,
+                    gam_runtime::resource::MemoryGovernor::global(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let directions = self.free.ncols();
+        let joint_rank = self.restrict(joint_root.view(), 0..self.free.nrows())?.nrows();
+        let (coefficients, nullity) =
+            factor.edf_dimensions(directions, directions.saturating_sub(joint_rank) as f64);
+        penalized_edf_bundle_within_bands(&traces, &bands, &bounds, &ranks, coefficients, nullity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+    use gam_terms::smooth::BlockwisePenalty;
+    use ndarray::array;
+
+    /// `β₂ ≥ 0` binds, so the mode is the ridge fit on the other two columns, and the
+    /// degrees of freedom and `σ̂²` are that fit's.
+    #[test]
+    fn a_binding_bound_spends_no_degree_of_freedom() {
+        let n = 40;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            1 => 2.0 * i as f64 / (n - 1) as f64 - 1.0,
+            _ => (3.0 * i as f64).sin(),
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            1.0 + 1.5 * x[[i, 1]] - 0.6 * x[[i, 2]] + 0.3 * (1.7 * (i * i) as f64).sin()
+        });
+        let options = FitOptions {
+            compute_inference: true,
+            max_iter: 200,
+            tol: 1e-10,
+            nullspace_dims: vec![0],
+            linear_constraints: Some(
+                gam_problem::LinearInequalityConstraints::new(array![[0.0, 0.0, 1.0]], array![0.0])
+                    .expect("one bound on one coefficient"),
+            ),
+            ..FitOptions::default()
+        };
+        let fit = fit_gamwith_heuristic_log_lambdas(
+            x.clone(),
+            y.view(),
+            Array1::ones(n).view(),
+            Array1::zeros(n).view(),
+            &[BlockwisePenalty::new(1..2, array![[1.0]])],
+            None,
+            LikelihoodSpec::new(
+                ResponseFamily::Gaussian,
+                InverseLink::Standard(StandardLink::Identity),
+            ),
+            &options,
+        )
+        .expect("a bounded Gaussian fit");
+
+        let free = x.slice(s![.., 0..2]);
+        let gram = free.t().dot(&free);
+        let (a, b, d) = (gram[[0, 0]], gram[[0, 1]], gram[[1, 1]] + fit.lambdas[0]);
+        let inverse = array![[d, -b], [-b, a]] / (a * d - b * b);
+        let expected_edf = inverse.dot(&gram).diag().sum();
+        let residual = &y - &free.dot(&inverse.dot(&free.t().dot(&y)));
+        let expected_variance = residual.dot(&residual) / (n as f64 - expected_edf);
+
+        let close = |got: f64, want: f64, what: &str| {
+            assert!((got - want).abs() <= 1e-8 * want.abs(), "{what}: {got} against {want}");
+        };
+        let edf = fit.edf_total().expect("the fit publishes its EDF");
+        close(edf, expected_edf, "total EDF");
+        close(fit.standard_deviation.powi(2), expected_variance, "residual variance");
+        let influence = fit.coefficient_influence().expect("the fit publishes F");
+        close(influence.diag().sum(), expected_edf, "trace of F");
+        assert!(influence[[2, 2]].abs() <= 1e-12, "the bound coefficient moves with nothing");
+    }
+}

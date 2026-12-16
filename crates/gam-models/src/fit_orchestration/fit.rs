@@ -2660,23 +2660,6 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
-/// The covariance of `N(β_unc, Σ)` restricted to the fit's cone, assembled in the sum-of-Grams form
-/// whose diagonal cannot cancel below zero (#2705).
-fn survival_truncated_covariance(
-    geometry: &gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
-    ambient: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let center = geometry.unconstrained_center()?;
-    match gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
-        ambient,
-        center,
-        &geometry.constraints,
-    )? {
-        Some(correction) => correction.truncated_covariance_psd(ambient, &geometry.constraints),
-        None => Ok(ambient.clone()),
-    }
-}
-
 fn survival_unified_fit_result(
     beta: Array1<f64>,
     lambdas: Array1<f64>,
@@ -2812,7 +2795,7 @@ fn survival_unified_fit_result(
     // itself. Its mean — not the mode — is what the fit publishes, and its
     // covariance is the truncated one. With no cone row within reach of the
     // ambient law the truncation is invisible and nothing changes.
-    let mut constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
+    let constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
         (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
             ambient,
             &beta,
@@ -2824,7 +2807,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
     {
-        (Some(geometry), Some(ambient)) => Some(survival_truncated_covariance(geometry, ambient)?),
+        (Some(geometry), Some(ambient)) => Some(geometry.covariance(ambient)?),
         _ => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
@@ -2875,7 +2858,7 @@ fn survival_unified_fit_result(
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (mut smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
+    let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
     } else {
         // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
@@ -2907,10 +2890,6 @@ fn survival_unified_fit_result(
                     outer_hessian,
                     outer_gradient.as_ref().unwrap_or(&no_gradient),
                     &excluded,
-                    // gam#3229: this mint assembles `U` from `lambdas[coordinate] * S_beta`
-                    // per block range and never forms the drift MATRICES `D_k = lambda_k S_k`
-                    // the curvature half contracts, so it carries the first-order term only.
-                    &[],
                 )
                 .map_err(|reason| {
                     format!("survival transformation smoothing correction: {reason}")
@@ -2944,70 +2923,32 @@ fn survival_unified_fit_result(
             _ => (None, None),
         }
     };
-    // A constrained posterior's smoothing-corrected law is the θ-mixture of its
-    // node truncations (gam#3229), the object the custom-family routes publish
-    // through `attach_smoothing_mixture`: its covariance is the corrected
-    // covariance and a predictor reads its law, so the interval and the standard
-    // error describe one posterior. The drift of `H` along `ρ_k` is `λ_k S_k`
-    // over block k's range, in the identity gauge `H` lives in. Without
-    // a mixture there is no corrected law, so no corrected covariance either.
-    let mut mixture_covariance = None;
-    if let (true, Some(geometry), Some(outer_hessian), Some(certificate)) = (
-        smoothing_corrected.is_some(),
-        constrained_posterior.as_mut(),
-        outer_hessian.as_ref(),
-        criterion_certificate.as_ref(),
-    ) {
-        let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-        for rail in certificate.stationarity.rails() {
-            if !excluded.contains(&rail.index) {
-                excluded.push(rail.index);
-            }
-        }
-        let p = beta.len();
-        let drifts: Vec<Array2<f64>> = penalty_blocks
-            .iter()
-            .enumerate()
-            .map(|(coordinate, block)| {
-                let mut drift = Array2::<f64>::zeros((p, p));
-                drift
-                    .slice_mut(s![block.range.clone(), block.range.clone()])
-                    .scaled_add(lambdas[coordinate], &block.matrix);
-                drift
-            })
-            .collect();
-        let no_gradient = Array1::<f64>::zeros(0);
-        match gam_custom_family::attach_smoothing_mixture(
-            geometry,
-            penalized_hessian.as_array(),
-            &drifts,
-            outer_hessian,
-            outer_gradient.as_ref().unwrap_or(&no_gradient),
-            &excluded,
-            0,
-        )
-        .map_err(|reason| format!("survival transformation smoothing mixture: {reason}"))?
-        {
-            None => {
-                mixture_covariance = geometry
-                    .smoothing_mixture()
-                    .and_then(|mixture| mixture.covariance().cloned());
-            }
-            Some(absence) => {
-                smoothing_corrected = None;
-                smoothing_correction_absence = Some(absence);
-            }
-        }
-    }
+    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
+    // same slope at the mode, truncated once.
     let covariance_corrected = if lambda_is_fixed {
         covariance_conditional.clone()
-    } else if mixture_covariance.is_some() {
-        mixture_covariance
     } else {
-        smoothing_corrected
-            .as_ref()
-            .zip(ambient_conditional.as_ref())
-            .map(|((correction, _), v_cond)| v_cond + correction)
+        let terms = smoothing_corrected.as_ref().zip(ambient_conditional.as_ref());
+        match (terms, constrained_posterior.as_ref()) {
+            (Some(((correction, _), conditional)), Some(geometry)) => {
+                let truncated = geometry
+                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
+                    .and_then(|slope| geometry.smoothing_corrected(conditional, correction, &slope))
+                    .and_then(|(ambient, law)| law.covariance(&ambient));
+                match truncated {
+                    Ok(truncated) => Some(truncated),
+                    Err(detail) => {
+                        smoothing_correction_absence = Some(
+                            gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
+                                detail,
+                            },
+                        );
+                        None
+                    }
+                }
+            }
+            (terms, _) => terms.map(|((correction, _), conditional)| conditional + correction),
+        }
     };
     covariance_corrected
         .as_ref()

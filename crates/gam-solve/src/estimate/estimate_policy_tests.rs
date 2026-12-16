@@ -8,10 +8,11 @@
 use super::external_options::{resolve_external_family, resolved_external_config};
 use super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor;
 use super::prefit::{
-    PrefitRegularityDiagnostic, arm_jeffreys_on_prefit_binomial_separation,
+    arm_jeffreys_on_prefit_binomial_separation,
     detect_prefit_binomial_single_column_separation_in_design,
-    detect_prefit_unpenalized_rank_deficiency_in_design, reject_prefit_binomial_separation,
+    reject_prefit_binomial_separation,
     reject_prefit_unidentifiable_unpenalized_space, reject_prefit_unpenalized_rank_deficiency,
+    reject_rank_deficient_columns,
 };
 use super::reml::hyper::link_binomial_aux;
 use super::*;
@@ -130,13 +131,12 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             rho_prior: Default::default(),
             persistent_warm_start_store: None,
         };
-        let fit = optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
+        let fit = super::optimizer::optimize_external_design_with_specs(
             y.view(),
             w.view(),
-            x.clone(),
+            x.clone().into(),
             offset.view(),
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
-            None,
             None,
             &opts,
         )
@@ -972,99 +972,65 @@ fn prefit_binomial_separation_reads_a_smooth_null_space_but_not_its_range() {
     .expect("classes that cross the threshold are not quasi-separated");
 }
 
-#[test]
-fn prefit_rank_check_detects_unpenalized_duplicate_column() {
-    let x = array![
-        [1.0, -2.0, -2.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, 1.0],
-        [1.0, 2.0, 2.0]
-    ];
-    let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{} failed: {:?}",
-                    "rank check should stream dense design", e
-                )
-            })
-            .expect("duplicate unpenalized columns are rank deficient");
+fn design_of(x: Array2<f64>) -> DesignMatrix {
+    DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x))
+}
 
-    match diagnostic {
-        PrefitRegularityDiagnostic::RankDeficient {
-            rank,
-            num_unpenalized_columns,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        } => {
-            assert_eq!(rank, 2);
-            assert_eq!(num_unpenalized_columns, 3);
-            assert_eq!(column_indices, vec![0, 1, 2]);
-            assert!(
-                min_eigenvalue.abs() <= tolerance,
-                "duplicate-column min eigenvalue should be at the rank tolerance"
-            );
+/// The three-column design's unpenalized columns lose exactly one rank, whether the
+/// check reads the rows or a `XᵀWX` the fit holds.
+fn assert_loses_one_of_three_ranks(x: Array2<f64>) {
+    let w = Array1::ones(x.nrows());
+    let gram = x.t().dot(&x);
+    let design = design_of(x);
+    for xtwx in [None, Some(&gram)] {
+        match reject_prefit_unpenalized_rank_deficiency(w.view(), &design, xtwx, &[]) {
+            Err(EstimationError::PrefitRankDeficientDesignDetected {
+                rank: 2,
+                num_unpenalized_columns: 3,
+                min_eigenvalue,
+                tolerance,
+                column_indices,
+            }) => {
+                assert_eq!(column_indices, vec![0, 1, 2]);
+                assert!(
+                    min_eigenvalue <= tolerance,
+                    "min eigenvalue {min_eigenvalue:.3e} should be at or below the noise floor {tolerance:.3e}"
+                );
+            }
+            other => panic!("expected a rank-2 refusal, got {other:?}"),
         }
     }
 }
 
-#[test]
-fn prefit_rank_check_ignores_alias_carried_only_by_penalized_column() {
-    let x = array![
-        [1.0, -2.0, -2.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, 1.0],
-        [1.0, 2.0, 2.0]
-    ];
+fn assert_keeps_every_rank(x: Array2<f64>) {
     let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let diagnostic = detect_prefit_unpenalized_rank_deficiency_in_design(
-        w.view(),
-        &design,
-        &[true, true, false],
-    )
-    .expect("rank check should stream dense design");
-
-    assert_eq!(
-        diagnostic, None,
-        "aliasing that is removed from the unpenalized subspace by a penalty should not be pre-fit rejected"
-    );
+    let gram = x.t().dot(&x);
+    let design = design_of(x);
+    for xtwx in [None, Some(&gram)] {
+        reject_prefit_unpenalized_rank_deficiency(w.view(), &design, xtwx, &[])
+            .expect("a resolved unpenalized design must reach the solver");
+    }
 }
 
-#[test]
-fn prefit_rank_check_rejects_before_reml_state_construction() {
-    let x = array![
-        [1.0, -2.0, -2.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, 1.0],
-        [1.0, 2.0, 2.0]
-    ];
-    let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let err = reject_prefit_unpenalized_rank_deficiency(w.view(), &design, &[])
-        .expect_err("rank-deficient unpenalized design should fail before REML/PIRLS");
-
-    assert!(matches!(
-        err,
-        EstimationError::PrefitRankDeficientDesignDetected {
-            rank: 2,
-            num_unpenalized_columns: 3,
-            ..
-        }
-    ));
-}
-
-fn near_collinear_unpenalized_design(perturbation: f64) -> DesignMatrix {
-    let x = array![
+fn near_collinear_unpenalized_design(perturbation: f64) -> Array2<f64> {
+    array![
         [1.0, -2.0, -2.0 + perturbation],
         [1.0, -1.0, -1.0 - perturbation],
         [1.0, 1.0, 1.0 + perturbation],
         [1.0, 2.0, 2.0 - perturbation]
-    ];
-    DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x))
+    ]
+}
+
+#[test]
+fn prefit_rank_check_detects_unpenalized_duplicate_column() {
+    assert_loses_one_of_three_ranks(near_collinear_unpenalized_design(0.0));
+}
+
+#[test]
+fn prefit_rank_check_ignores_alias_carried_only_by_penalized_column() {
+    let design = design_of(near_collinear_unpenalized_design(0.0));
+    reject_rank_deficient_columns(Array1::ones(4).view(), &design, &[true, true, false])
+        .expect("an alias a penalty removes from the unpenalized space is not refused");
 }
 
 #[test]
@@ -1075,17 +1041,7 @@ fn prefit_rank_check_accepts_resolvable_ill_conditioned_unpenalized_design() {
     // Every unpenalized direction is resolved, so the model is fittable: the
     // weak direction is poorly identified, but that shows up as wide
     // intervals. It is not grounds for a pre-fit refusal.
-    let design = near_collinear_unpenalized_design(1e-6);
-    let w = Array1::ones(4);
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .expect("rank check should stream dense design");
-    assert_eq!(
-        diagnostic, None,
-        "a resolvable ill-conditioned unpenalized design must not be pre-fit rejected"
-    );
-    reject_prefit_unpenalized_rank_deficiency(w.view(), &design, &[])
-        .expect("a resolvable ill-conditioned unpenalized design must reach the solver");
+    assert_keeps_every_rank(near_collinear_unpenalized_design(1e-6));
 }
 
 #[test]
@@ -1093,48 +1049,17 @@ fn prefit_rank_check_rejects_near_collinear_design_below_the_noise_floor() {
     // A 1e-9 alias puts the exact λ_min(Gram) ≈ 1.8e-18 below the 4·ε·λ_max
     // noise floor. Float64 cannot tell this direction apart from exact
     // aliasing, so it is refused as rank loss.
-    let design = near_collinear_unpenalized_design(1e-9);
-    let w = Array1::ones(4);
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .expect("rank check should stream dense design")
-            .expect("an alias below the noise floor is rank deficient");
-    match diagnostic {
-        PrefitRegularityDiagnostic::RankDeficient {
-            rank,
-            num_unpenalized_columns,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        } => {
-            assert_eq!(rank, 2);
-            assert_eq!(num_unpenalized_columns, 3);
-            assert_eq!(column_indices, vec![0, 1, 2]);
-            assert!(
-                min_eigenvalue <= tolerance,
-                "min eigenvalue {min_eigenvalue:.3e} should be at or below the noise floor {tolerance:.3e}"
-            );
-        }
-    }
+    assert_loses_one_of_three_ranks(near_collinear_unpenalized_design(1e-9));
 }
 
 #[test]
 fn prefit_rank_check_accepts_well_conditioned_unpenalized_design() {
-    let x = array![
+    assert_keeps_every_rank(array![
         [1.0, -2.0, 4.0],
         [1.0, -1.0, 1.0],
         [1.0, 1.0, 1.0],
         [1.0, 2.0, 4.0]
-    ];
-    let w = Array1::ones(x.nrows());
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
-    let diagnostic =
-        detect_prefit_unpenalized_rank_deficiency_in_design(w.view(), &design, &[true, true, true])
-            .expect("rank check should stream dense design");
-    assert_eq!(
-        diagnostic, None,
-        "a well-conditioned full-rank unpenalized design must not be pre-fit rejected"
-    );
+    ]);
 }
 
 fn decode_invariant_test_parts() -> UnifiedFitResultParts {
@@ -2428,7 +2353,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
     );
 
     let pristine = beta_precision_anchor_state(&y, &w, &x, &cfg);
-    freeze_lambda_search_nuisance_at_canonical_anchor(&pristine, &resolved, 1, None)
+    freeze_lambda_search_nuisance_at_canonical_anchor(&pristine, &resolved, 1, None, 0)
         .expect("the anchor must succeed on a pristine state");
     let anchored_bits = pristine.frozen_beta_phi.load(Ordering::Relaxed);
     assert_ne!(
@@ -2456,6 +2381,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         &resolved,
         1,
         Some(&[3.0]),
+        0,
     )
     .expect("the anchor must succeed regardless of what a caller donated");
     assert_eq!(
@@ -2500,6 +2426,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         &resolved,
         1,
         None,
+        0,
     );
     assert!(
         matches!(refusal, Err(EstimationError::InvalidInput(_))),
@@ -2545,13 +2472,12 @@ fn cache_invariance_arm(
         rho_prior: Default::default(),
         persistent_warm_start_store: persistent_warm_start_store.clone(),
     };
-    optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
+    super::optimizer::optimize_external_design_with_specs(
         y.view(),
         w.view(),
-        x.clone(),
+        x.clone().into(),
         offset.view(),
         s_list,
-        None,
         None,
         &opts,
     )

@@ -196,7 +196,6 @@ fn missing_state(spec: &LikelihoodSpec, what: &str) -> EstimationError {
 /// this exact shape — only the probability kernel differs.
 #[inline]
 fn posterior_mv_from_prob_kernel<F>(
-    quadctx: &QuadratureContext,
     eta: f64,
     se_eta: f64,
     prob: F,
@@ -204,7 +203,7 @@ fn posterior_mv_from_prob_kernel<F>(
 where
     F: Fn(f64) -> f64,
 {
-    let (m1, m2) = normal_expectation_1d_adaptive_pair(quadctx, eta, se_eta, |x| {
+    let (m1, m2) = normal_expectation_1d_adaptive_pair(eta, se_eta, |x| {
         let p = prob(x);
         (p, p * p)
     });
@@ -411,7 +410,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
                 // response moments were computed for the wrong link (at
                 // se_eta = 0, η = 1: exact Cauchit mean 0.75, exact LogLog mean
                 // exp(-exp(-1)) ≈ 0.6922, logistic 0.7311).
-                Ok(posterior_mv_from_prob_kernel(quadctx, eta, se_eta, |x| {
+                Ok(posterior_mv_from_prob_kernel(eta, se_eta, |x| {
                     inverse_link_jet_for_family_public(&self.spec, x)
                         .map(|jet| jet.mu)
                         .unwrap_or(f64::NAN)
@@ -421,7 +420,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
                 let state = self.require_latent_cloglog_state()?;
                 let total_sigma = se_eta.hypot(state.latent_sd);
                 let m1 = latent_cloglog_inverse_link_jet(quadctx, eta, total_sigma)?.mean;
-                let m2 = normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
+                let m2 = normal_expectation_1d_adaptive(eta, se_eta, |x| {
                     latent_cloglog_inverse_link_jet(quadctx, x, state.latent_sd)
                         .map(|jet| {
                             let p = jet.mean;
@@ -433,7 +432,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
             }
             (ResponseFamily::Binomial, InverseLink::Sas(_)) => {
                 let state = self.require_sas_state()?;
-                Ok(posterior_mv_from_prob_kernel(quadctx, eta, se_eta, |x| {
+                Ok(posterior_mv_from_prob_kernel(eta, se_eta, |x| {
                     gam_solve::mixture_link::sas_inverse_link_jet(x, state.epsilon, state.log_delta)
                         .expect("normal quadrature nodes must be finite")
                         .mu
@@ -441,7 +440,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
             }
             (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => {
                 let state = self.require_sas_state()?;
-                Ok(posterior_mv_from_prob_kernel(quadctx, eta, se_eta, |x| {
+                Ok(posterior_mv_from_prob_kernel(eta, se_eta, |x| {
                     gam_solve::mixture_link::beta_logistic_inverse_link_jet(
                         x,
                         state.log_delta,
@@ -462,7 +461,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
                     se_eta,
                 )?
                 .mean;
-                let m2 = normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
+                let m2 = normal_expectation_1d_adaptive(eta, se_eta, |x| {
                     let p = mixture_inverse_link_jet(state, x).mu;
                     p * p
                 });
@@ -521,7 +520,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
             }
             (ResponseFamily::Binomial, link) => {
                 let spec = &self.spec;
-                Ok(normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
+                Ok(normal_expectation_1d_adaptive(eta, se_eta, |x| {
                     inverse_link_jet_for_family_public(spec, x)
                         .map(|jet| {
                             gam_solve::mixture_link::inverse_link_complement_for_inverse_link(
@@ -534,7 +533,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
             // S = exp(−exp η), so 1 − S = −expm1(−exp η), whose digits survive where
             // S rounds to one.
             (ResponseFamily::RoystonParmar, _) => {
-                Ok(normal_expectation_1d_adaptive(quadctx, eta, se_eta, |x| {
+                Ok(normal_expectation_1d_adaptive(eta, se_eta, |x| {
                     -(-x.exp()).exp_m1()
                 }))
             }
@@ -706,7 +705,7 @@ mod log_link_public_jet_tests {
             );
 
             let sqrt = standard_strategy(response.clone(), StandardLink::Sqrt);
-            let (m1, m2) = normal_expectation_1d_adaptive_pair(&quadctx, eta, se, |x| {
+            let (m1, m2) = normal_expectation_1d_adaptive_pair(eta, se, |x| {
                 let mu = x * x;
                 (mu, mu * mu)
             });

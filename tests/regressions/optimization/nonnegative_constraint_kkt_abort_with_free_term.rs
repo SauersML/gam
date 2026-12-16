@@ -28,28 +28,7 @@
 //! Primal feasibility, dual feasibility and complementarity are all exactly
 //! zero — only the *stationarity* channel fails, by ~one order of magnitude
 //! (5.8e-5 vs the 5e-6 gate; the residual grows with the data, ~2e-4 on other
-//! datasets), and the active face is full rank (`active=1/1`), so the
-//! rank-deficient-face relaxation does not apply. The free-coordinate gradient
-//! the diagnostic reports is non-zero even though the boundary MAP is feasible,
-//! which points at a scaling mismatch
-//! between the gradient/constraint coordinate systems the active-set QP solves
-//! in and the KKT diagnostic measures in — not genuine non-stationarity.
-//!
-//! Best read of the cause (files/lines):
-//!  * `src/solver/reml/runtime.rs` `enforce_constraint_kkt` (~line 5510) hard-
-//!    errors when `kkt.stationarity > KKT_TOL_STAT` (`= 5e-6`, line 89). The
-//!    degenerate-face relaxation (`ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL`)
-//!    is gated on `working_set_rank_deficient`, which is false for a single
-//!    full-rank active row, so the strict 5e-6 bound applies.
-//!  * `src/solver/active_set.rs` `compute_constraint_kkt_diagnostics` (line 238)
-//!    forms `stationarity = ‖gradient − Aᵀλ‖∞` with `λ` from
-//!    `project_stationarity_residual_on_constraint_cone` (line 344). The
-//!    active-set QP itself terminates on a tiny Newton step (`tol_step = 1e-12`,
-//!    line 1294; short-circuit at line 1362) — i.e. it believes it converged —
-//!    yet the post-hoc diagnostic measures a 5.8e-5 free-coordinate gradient.
-//!    Same family as #791 (a wrong scale power in the parametric-constraint
-//!    coordinate transform), here surfacing as a spurious KKT abort instead of a
-//!    silently-wrong coefficient.
+//! datasets), although the boundary MAP is feasible and stationary.
 //!
 //! The fit persists the boundary MAP separately from its reported coefficient:
 //! `constrained_posterior.mode` is zero, while `fit.beta` and default prediction

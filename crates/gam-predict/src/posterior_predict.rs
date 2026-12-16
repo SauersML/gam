@@ -272,7 +272,10 @@ fn require_feasible(fit: &UnifiedFitResult, draws: ArrayView2<'_, f64>) -> Resul
     for block in &fit.blocks {
         let end = start + block.beta.len();
         if block.role == BlockRole::LinkWiggle {
-            require_nonnegative(draws.slice(s![.., start..end]))?;
+            require_nonnegative(
+                draws.slice(s![.., start..end]),
+                ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
+            )?;
         }
         start = end;
     }
@@ -290,18 +293,19 @@ fn require_inside_fitted_cone(
     };
     let constraints = posterior.constraints.canonicalized()?;
     let active = active_coordinates(&geometry.coefficient_gauge, draws)?;
-    require_nonnegative((active.dot(&constraints.a.t()) - &constraints.b).view())
+    let slack = active.dot(&constraints.a.t()) - &constraints.b;
+    require_nonnegative(slack.view(), posterior.feasibility_tolerance())
 }
 
 /// Refuses a constraint slack below the fit's own feasibility tolerance.
-fn require_nonnegative(slack: ArrayView2<'_, f64>) -> Result<(), String> {
+fn require_nonnegative(slack: ArrayView2<'_, f64>, tolerance: f64) -> Result<(), String> {
     match slack
         .indexed_iter()
-        .find(|(_, slack)| **slack < -ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)
+        .find(|(_, slack)| **slack < -tolerance)
     {
         Some(((draw, constraint), slack)) => Err(format!(
             "posterior draw {draw} violates fitted inequality row {constraint} by {:.3e}, more \
-             than the fit's tolerance {ACTIVE_SET_PRIMAL_FEASIBILITY_TOL:.3e}",
+             than the fit's tolerance {tolerance:.3e}",
             -slack
         )),
         None => Ok(()),
@@ -508,9 +512,9 @@ mod tests {
     /// coordinate, and one beyond it is a warp that is not monotone.
     #[test]
     fn a_negative_monotone_coefficient_is_refused_beyond_the_fits_tolerance() {
-        let wall = -0.5 * ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-        require_nonnegative(array![[0.0, 2.0], [0.75, wall]].view()).expect("feasible draws");
-        let error = require_nonnegative(array![[0.0, 2.0], [0.75, -0.25]].view())
+        let check = |last: f64| require_nonnegative(array![[0.0, 2.0], [0.75, last]].view(), 1e-8);
+        check(-0.5e-8).expect("feasible draws");
+        let error = check(-0.25)
             .expect_err("a negative warp coefficient");
         assert!(error.contains("draw 1") && error.contains("row 1"), "{error}");
     }

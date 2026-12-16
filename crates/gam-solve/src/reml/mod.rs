@@ -1547,22 +1547,9 @@ mod tests {
 
     #[test]
     pub(crate) fn reset_outer_seed_state_preserves_frozen_negbin_theta_1448() {
-        // #1448 regression: the NB outer θ↔λ alternation loop
-        // (solver/estimate/optimizer.rs) re-runs the ρ search after each θ
-        // refresh by (a) re-freezing the λ-search θ at θ_final into
-        // `frozen_negbin_theta`, then (b) calling `reset_outer_seed_state()` to
-        // drop the caches keyed to the old θ. Step (b) MUST NOT clear the freeze
-        // set in step (a): the capture in `solve_for_unified_rho` only writes the
-        // frozen slot when it is 0, so if the reset zeroed it the next round would
-        // re-derive θ from the seed η and the loop would never reach the (ρ, θ)
-        // joint fixed point — silently regressing #1448 back to a single
-        // freeze→refresh pass.
-        //
-        // This pins the load-bearing distinction between `reset_outer_seed_state`
-        // (alternation-round reset, freeze SURVIVES) and the surface-refresh reset
-        // (new design, freeze re-zeroed). The end-to-end convergence on a real NB
-        // fit is exercised by the public-API path; here we lock the invariant the
-        // loop depends on, next to `reset_outer_seed_state_clears_pirls_cache`.
+        // The search over (ρ, ln θ) pins every inner solve at its θ and resets the
+        // seed state between searches. A reset that dropped the pin would let the
+        // next inner solve put its own θ in place of the searched one (#1448).
         use std::sync::atomic::Ordering;
 
         let y = array![0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
@@ -1579,28 +1566,10 @@ mod tests {
         let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
         let state = build_logit_state(&y, &w, &x, &s0, &cfg);
 
-        // Simulate the alternation loop's re-freeze step: pin θ_final.
-        let theta_final_bits = 2.5_f64.to_bits();
-        state
-            .frozen_negbin_theta
-            .store(theta_final_bits, Ordering::Relaxed);
-        assert_eq!(
-            state.frozen_negbin_theta.load(Ordering::Relaxed),
-            theta_final_bits,
-            "precondition: the re-freeze stores θ_final into the frozen slot"
-        );
-
-        // The alternation loop's per-round reset.
+        let theta = 2.5_f64.to_bits();
+        state.frozen_negbin_theta.store(theta, Ordering::Relaxed);
         state.reset_outer_seed_state();
-
-        assert_eq!(
-            state.frozen_negbin_theta.load(Ordering::Relaxed),
-            theta_final_bits,
-            "reset_outer_seed_state (alternation-round reset) must PRESERVE the \
-             re-frozen NB θ; clearing it would defeat the #1448 θ↔λ alternation \
-             (the next ρ search would re-derive θ from the seed and never reach \
-             the joint fixed point)"
-        );
+        assert_eq!(state.frozen_negbin_theta.load(Ordering::Relaxed), theta);
     }
 
     #[test]
@@ -6618,17 +6587,12 @@ pub(crate) struct RemlState<'a> {
     /// on failed solves.
     pub(crate) last_pirls_lm_lambda: Arc<AtomicU64>,
 
-    /// Negative-Binomial overdispersion `theta` frozen for the smoothing-
-    /// parameter (λ) search (#1082), bit-packed `f64` (`f64::to_bits`). `0`
-    /// (the default) signals "not yet frozen". On the first
-    /// λ-search inner solve of an estimated-θ NB fit, the maximum-likelihood θ
-    /// at the solve's converged η is computed once and stored here; every subsequent
-    /// λ-search evaluation pins the inner solve to this value via
-    /// `GlmLikelihoodSpec::with_negbin_theta_frozen_for_search`, so the REML
-    /// criterion `F(ρ) = REML(ρ, θ_frozen)` is a stationary function of ρ and
-    /// the outer optimizer converges instead of chasing the per-eval θ drift
-    /// that the estimated path injects. The single final reported fit still
-    /// ML-refreshes θ at the converged η. Reset on `reset_surface`.
+    /// The negative-binomial `θ` every inner solve holds, bit-packed `f64`
+    /// (`f64::to_bits`), `0` before it is set: the inner solve must not move a `θ`
+    /// the criterion is a function of (#1082). The standard fit's search over
+    /// `(ρ, ln θ)` sets it at each trial point; a caller that searches ρ alone
+    /// gets the maximum-likelihood `θ` at its first converged solve. Reset on
+    /// `reset_surface`.
     pub(crate) frozen_negbin_theta: Arc<AtomicU64>,
 
     /// Tweedie exponential-dispersion `phi` frozen for the smoothing-parameter

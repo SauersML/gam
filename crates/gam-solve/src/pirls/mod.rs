@@ -23,6 +23,7 @@ mod log_link_working_state;
 pub(crate) mod loop_driver;
 mod low_rank;
 mod newton_solve;
+mod parameter_jet;
 mod penalty;
 mod pls_solver;
 mod residuals;
@@ -78,6 +79,7 @@ pub(crate) use row_pass::*;
 pub use glm_update::*;
 pub use low_rank::*;
 pub use newton_solve::*;
+pub(crate) use parameter_jet::*;
 pub use residuals::*;
 pub(crate) use sparse_system::*;
 pub(crate) use student_t::*;
@@ -130,7 +132,9 @@ pub use state::{
 // merge_linear_constraints, sparse_from_denseview.
 use loop_driver::assert_symmetric_tol;
 
-pub(crate) use loop_driver::{fit_model_for_fixed_rho_configured, start_working_weights};
+pub(crate) use loop_driver::{
+    fisher_working_weights, fit_model_for_fixed_rho_configured, start_working_weights,
+};
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,

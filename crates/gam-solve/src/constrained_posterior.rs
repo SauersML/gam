@@ -135,6 +135,7 @@ use gam_math::probability::{
     normal_cdf_and_pdf, normal_logsf, signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
     standard_normal_quantile_from_log_cdf,
 };
+use crate::estimate::ParametricColumnConditioning;
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -156,16 +157,6 @@ use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
-mod cone_normalizer;
-pub use cone_normalizer::{
-    ConeCoordinateMotion, ConeDriftWeight, ConeFirstOrder, ConeNormalizer, ConeNormalizerRefusal,
-    ConePairMotion, OrthantLogMass,
-};
-mod smoothing_mixture;
-pub use smoothing_mixture::{
-    ConstrainedMixtureProjectionLaw, DenseNodePrecision, NodePrecision, NodeSolve,
-    NodeTruncation, SmoothingMixture, SmoothingMixtureInputs, drift_root,
-};
 mod cone_laplace;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
@@ -460,27 +451,6 @@ impl ConstrainedPosteriorCorrection {
         diagonal
     }
 
-    /// The absolute per-coefficient uncertainty this correction contributes to
-    /// `diag(Σ − GΔGᵀ)`.
-    ///
-    /// `Δ` is a cubature result, not an exact quantity: it is certified to
-    /// `ORTHANT_MOMENT_RELATIVE_TOLERANCE` relative (`certify_removed_variance`),
-    /// and `(GΔGᵀ)_ii = g_iᵀ Δ g_i` is monotone in `Δ` in the PSD order, so a
-    /// relative error `ε` in `Δ` moves the removed variance by at most
-    /// `ε · (GΔGᵀ)_ii`. That product — and NOT the floating-point backward error
-    /// of the subtraction — is the resolution at which `diag(Σ − GΔGᵀ)` can be
-    /// read.
-    ///
-    /// This accessor exists so that `ORTHANT_MOMENT_RELATIVE_TOLERANCE` is
-    /// declared once and converted into a consumer-facing allowance once. #2705
-    /// group A is fits refused because the consumer (`se_from_covariance`,
-    /// budget `16·n·eps` ≈ 1e-14 relative) and the producer (this cubature,
-    /// budget 1e-3 relative) hold two independent budgets for one number, ~11
-    /// orders apart, with nothing carrying the producer's across the boundary.
-    pub(crate) fn diagonal_uncertainty(&self) -> Array1<f64> {
-        self.removed_variance_diagonal() * ORTHANT_MOMENT_RELATIVE_TOLERANCE
-    }
-
     /// `E_π[β] = β_unc + G·(E[u] − E_untrunc[u])`.
     pub fn posterior_mean(&self, unconstrained_center: &Array1<f64>) -> Array1<f64> {
         unconstrained_center + &self.lift.dot(&self.normal_mean_shift)
@@ -549,29 +519,13 @@ impl ConePropernessEvidence {
                 let total = |inertia: crate::cone_reduction::Inertia| {
                     inertia.positive + inertia.zero + inertia.negative
                 };
-                if total(certificate.ambient_inertia) != ambient_dimension
-                    || total(certificate.reduced_inertia) != constraint_count
+                if total(certificate.reduced_inertia) != constraint_count
                     || total(certificate.lineality_inertia)
                         != ambient_dimension.saturating_sub(constraint_count)
                 {
                     return Err(format!(
                         "cone properness inertia dimensions disagree with ambient p={ambient_dimension} and face q={constraint_count}"
                     ));
-                }
-                if certificate.ambient_inertia.positive
-                    != certificate.reduced_inertia.positive
-                        + certificate.lineality_inertia.positive
-                    || certificate.ambient_inertia.zero
-                        != certificate.reduced_inertia.zero
-                            + certificate.lineality_inertia.zero
-                    || certificate.ambient_inertia.negative
-                        != certificate.reduced_inertia.negative
-                            + certificate.lineality_inertia.negative
-                {
-                    return Err(
-                        "cone properness certificate violates Haynsworth inertia additivity"
-                            .to_string(),
-                    );
                 }
                 if certificate
                     .copositive_minimizer
@@ -636,7 +590,6 @@ impl ConePosteriorMomentDecline {
         let properness = match crate::cone_reduction::cone_properness_certificate(
             precision,
             constraints.a.view(),
-            f64::EPSILON.sqrt(),
         ) {
             Ok(certificate) => ConePropernessEvidence::Certificate(certificate),
             Err(reason) => ConePropernessEvidence::CertificationFailed { reason },
@@ -745,40 +698,25 @@ pub struct ConstrainedPosteriorGeometry {
     /// `None` when no mean was published and on geometry saved before it existed.
     #[serde(default)]
     pub mode_log_likelihood: Option<f64>,
-    /// The smoothing-corrected posterior of this constrained fit: the θ-mixture
-    /// of its node laws (gam#3229, payload v41). The fit's smoothing-corrected
-    /// covariance is this mixture's covariance and a predictor's
-    /// smoothing-corrected law is this mixture, so the two are one object.
-    /// `None` when the fit selected no smoothing coordinate, when its moments
-    /// are not the ambient truncation this mixture is built on, or when the
-    /// correction is absent for a typed reason.
-    #[serde(default)]
-    smoothing_mixture: Option<SmoothingMixture>,
+    /// One coefficient unit of the solve, in the units of `mode`.
+    #[serde(default = "unscaled")]
+    coefficient_unit: f64,
+}
+
+fn unscaled() -> f64 {
+    1.0
 }
 
 impl ConstrainedPosteriorGeometry {
-    /// The smoothing-corrected θ-mixture this fit publishes, if any (gam#3229).
-    pub fn smoothing_mixture(&self) -> Option<&SmoothingMixture> {
-        self.smoothing_mixture.as_ref()
+    /// One coefficient unit of the solve this posterior comes from. The solver's
+    /// tolerances are absolute in it.
+    pub fn coefficient_unit(&self) -> f64 {
+        self.coefficient_unit
     }
 
-    /// Attach the smoothing-corrected θ-mixture. Only a law with ambient moments
-    /// has one: a declined or boundary-mode posterior is not a truncation of an
-    /// ambient Gaussian, so it cannot carry a mixture of such truncations.
-    pub fn set_smoothing_mixture(&mut self, mixture: SmoothingMixture) -> Result<(), String> {
-        if !matches!(
-            self.moment_status,
-            ConstrainedPosteriorMomentStatus::Available
-        ) {
-            return Err(
-                "a smoothing mixture is a mixture of ambient truncations, and this constrained \
-                 posterior has no ambient moments"
-                    .to_string(),
-            );
-        }
-        mixture.validate_for_dimension(self.mode.len())?;
-        self.smoothing_mixture = Some(mixture);
-        Ok(())
+    /// The violation of a unit-norm constraint row the solver accepts as feasible.
+    pub fn feasibility_tolerance(&self) -> f64 {
+        crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * self.coefficient_unit
     }
 
     pub fn with_moments(
@@ -794,7 +732,7 @@ impl ConstrainedPosteriorGeometry {
             correction,
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
+            coefficient_unit: 1.0,
         }
     }
 
@@ -810,7 +748,7 @@ impl ConstrainedPosteriorGeometry {
             correction: None,
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
-            smoothing_mixture: None,
+            coefficient_unit: 1.0,
         }
     }
 
@@ -833,7 +771,7 @@ impl ConstrainedPosteriorGeometry {
                 approximation,
             },
             mode_log_likelihood: None,
-            smoothing_mixture: None,
+            coefficient_unit: 1.0,
         }
     }
 
@@ -886,16 +824,34 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
-    pub(crate) fn available_parts_mut(
-        &mut self,
-    ) -> Option<(&mut Array1<f64>, Option<&mut ConstrainedPosteriorCorrection>)> {
-        match &self.moment_status {
-            ConstrainedPosteriorMomentStatus::Available => Some((
-                self.unconstrained_center.as_mut()?,
-                self.correction.as_mut(),
-            )),
-            ConstrainedPosteriorMomentStatus::Declined(_)
-            | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
+    /// The same posterior in units `scale` times smaller. `locate` maps a coefficient
+    /// vector, by `scale` and by a shift that no constraint row reads.
+    pub(crate) fn rescale(&mut self, scale: f64, locate: impl Fn(&mut Array1<f64>)) {
+        self.coefficient_unit *= scale;
+        self.constraints.b *= scale;
+        locate(&mut self.mode);
+        if let Some(center) = self.unconstrained_center.as_mut() {
+            locate(center);
+        }
+        if let Some(correction) = self.correction.as_mut() {
+            correction.removed_normal_variance *= scale * scale;
+            correction.normal_mean_shift *= scale;
+            for limit in &mut correction.normal_upper_limits {
+                *limit *= scale;
+            }
+        }
+    }
+
+    /// The same posterior for the coefficients of the original columns, from the one
+    /// for the conditioned columns a standard fit solves in.
+    pub(crate) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
+        self.constraints.a = conditioning.right_multiply_by_m_inv(&self.constraints.a);
+        self.mode = conditioning.backtransform_beta(&self.mode);
+        if let Some(center) = self.unconstrained_center.as_mut() {
+            *center = conditioning.backtransform_beta(center);
+        }
+        if let Some(correction) = self.correction.as_mut() {
+            correction.lift = conditioning.left_multiply_by_m(&correction.lift);
         }
     }
 
@@ -910,6 +866,74 @@ impl ConstrainedPosteriorGeometry {
             .correction()?
             .map(|correction| correction.posterior_mean(center))
             .unwrap_or_else(|| center.clone()))
+    }
+
+    /// The slope `Σ⁻¹(ĉ − β̂)` of the log density at the mode, for `Σ = scale·precision⁻¹`. It is
+    /// zero unless the constraints hold the mode away from the centre.
+    pub fn slope_at_mode(
+        &self,
+        precision: &Array2<f64>,
+        scale: f64,
+    ) -> Result<Array1<f64>, String> {
+        let displacement = self.unconstrained_center()? - &self.mode;
+        // A posterior of zero dispersion is a point, which has no slope to keep.
+        Ok(if scale == 0.0 {
+            Array1::zeros(displacement.len())
+        } else {
+            precision.dot(&displacement) / scale
+        })
+    }
+
+    /// This posterior with the uncertainty `C = J·V_ρ·Jᵀ` of the smoothing parameters added to the
+    /// covariance `Σ` of its Gaussian. `self` is the conditional law, the one without `C`.
+    /// `normals` is `(Σ + C)·Aᵀ`, and `shift` is `C·g` with `g` the
+    /// slope of the log density at the mode ([`Self::slope_at_mode`]). A constraint too far away to
+    /// matter leaves the correction of an unconstrained fit.
+    ///
+    /// To first order the joint log density at the mode is
+    /// `gᵀb − ½·bᵀΣ⁻¹b + bᵀΣ⁻¹J·δ − ½·δᵀ(V_ρ⁻¹ + JᵀΣ⁻¹J)·δ` in `b = β − β̂` and `δ = ρ − ρ̂`.
+    /// Integrating `δ` out keeps the slope and widens the Gaussian, so its centre moves with it, to
+    /// `ĉ + C·g`. Keeping `ĉ` would flatten the density at the mode and leave the law too wide
+    /// beside an active constraint.
+    ///
+    /// The truncation is taken again, because a lift derived from another covariance is not a
+    /// projector for this one (#2705).
+    pub fn under(
+        &self,
+        normals: ArrayView2<'_, f64>,
+        shift: &Array1<f64>,
+    ) -> Result<Self, String> {
+        let center = self.unconstrained_center()? + shift;
+        let correction = constrained_posterior_correction(normals, &center, &self.constraints)?;
+        Ok(Self {
+            unconstrained_center: Some(center),
+            correction,
+            ..self.clone()
+        })
+    }
+
+    /// [`Self::under`] for covariances held as matrices, and the covariance `Σ + C` it is under.
+    pub fn smoothing_corrected(
+        &self,
+        conditional: &Array2<f64>,
+        correction: &Array2<f64>,
+        slope: &Array1<f64>,
+    ) -> Result<(Array2<f64>, Self), String> {
+        let mut ambient = conditional + correction;
+        gam_linalg::matrix::symmetrize_in_place(&mut ambient);
+        let normals = ambient.dot(&self.constraints.a.t());
+        let law = self.under(normals.view(), &correction.dot(slope))?;
+        Ok((ambient, law))
+    }
+
+    /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
+    /// Grams, so the variance of a coordinate the constraints pin is a sum of squares and not a
+    /// cancellation (#2705).
+    pub fn covariance(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+        match self.correction()? {
+            Some(correction) => correction.truncated_covariance_psd(ambient, &self.constraints),
+            None => Ok(ambient.clone()),
+        }
     }
 
     pub fn validate_for_dimension(&self, dimension: usize) -> Result<(), String> {
@@ -1048,18 +1072,6 @@ impl ConstrainedPosteriorGeometry {
                     correction.normal_upper_limits
                 ));
             }
-        }
-        if let Some(mixture) = self.smoothing_mixture.as_ref() {
-            if !matches!(
-                self.moment_status,
-                ConstrainedPosteriorMomentStatus::Available
-            ) {
-                return Err(
-                    "a constrained posterior without ambient moments carries a smoothing mixture"
-                        .to_string(),
-                );
-            }
-            mixture.validate_for_dimension(dimension)?;
         }
         Ok(())
     }
@@ -4434,7 +4446,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
+            coefficient_unit: 1.0,
         };
         let (lower, upper) = constrained_projection_equal_tailed_interval(
             &covariance,
@@ -4491,7 +4503,7 @@ mod tests {
                 correction: Some(correction),
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
-                smoothing_mixture: None,
+                coefficient_unit: 1.0,
             };
             let (lower, upper) = constrained_projection_equal_tailed_interval(
                 &covariance,
@@ -4576,7 +4588,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
+            coefficient_unit: 1.0,
         };
         let contrasts = array![
             [1.0, 0.0, 0.0],
@@ -6049,7 +6061,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
+            coefficient_unit: 1.0,
         };
         let (low, high) = constrained_projection_equal_tailed_interval(
             &covariance,

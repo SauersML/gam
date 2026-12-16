@@ -101,6 +101,22 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+- **The standard fit was reviewed for wrong answers.** These results change:
+  - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
+    constraints bind. Smoothing-corrected predictions beside a parametric covariate used the
+    solver's internal columns, and an improper posterior could be certified as proper when the
+    curvature was above about 1e6. A Gaussian response of size 1e-7 lost its shape, and one of
+    size 1e9 was refused: the fit now runs in the response's own units.
+  - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
+    smooths each was 25% too small, with 20 smooths 38%.
+  - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit
+    slope was off by 8% to 68%. A link mixture with a logit part keeps its upper tail, and the
+    beta-logistic mean is right when the link is close to probit.
+  - *`reml_score`* is in the units of the response for every Gaussian fit, and the score that
+    compares models charges the unpenalized directions once, so a difference between two models
+    no longer changes with the units of the response or of a covariate.
+  - *Stacking weights* no longer end in `NumericalFailure` next to their optimum.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -180,12 +196,6 @@
   kept its five pilot knots in the data-free span and fitted the bulk with a line (RMSE 0.75
   against 0.03). That withdrawal now records the bound it measured: the Newton decrease on the
   resolved directions plus the most the unresolvable direction can give inside the box.
-- **A smoothing-parameter drift is judged by the rule its penalties were admitted by** (gam#2155).
-  The smoothing-mixture drift `Σ λ_k S_k` was refused as not positive semidefinite against the
-  eigensolver band `p·ε·‖D‖`, a hundred times tighter than the `100·p·ε·‖S‖` every penalty is
-  admitted with. A binomial `flexible(loglog)` link-wiggle fit was refused for a drift eigenvalue
-  of `−9.35e−13` against `8.94e−13`, curvature its own penalties carried. The drift now reads the
-  same admission band, published as `psd_admission_band`.
 - **The log-determinant's root is taken from the design's rows, not from its Gram** (gam#2644,
   gam#3201). When the assembled Hessian cannot resolve `log|H|`, REML prices it from a root of
   `H = XᵀWX + S_λ`. The data half of that root was rooted from the formed Gram `XᵀWX` and truncated
@@ -300,22 +310,22 @@
   re-derives it on the training rows, and a later freeze keeps the re-derived one. Prediction
   replays the fit's `R` bit for bit.
 
-- **A constrained fit's smoothing-corrected posterior is the θ-mixture of its cone-truncated
-  laws, and the fit and the predictor read that one object** (gam#3229). Before this, a
-  custom-family fit published `V_cond + C` against the truncated covariance, while the predictor
-  read the same `C` as an inflation of the ambient Gaussian and truncated `Σ + C`. That gave two
-  posteriors for one fit, and neither carried the `½ tr(V″ V_θ)` term, which is the same order
-  as `J V_θ Jᵀ`. On the one-row witness the terms are `2.77e-5` and `−1.99e-5`, and their sum is
-  the exact mixture's `7.84e-6`. The mixture is the symmetric `2r`-node rule over `Var(θ̂)`
-  (exact for every cubic in `δ`). Each node is the quadratic model's truncated Gaussian at
-  `M̂ + Σ_k expm1(δ_k) D_k`. The fit publishes the mixture's covariance, or on a factorized route
-  its standard errors through one factored node precision per node. The predictor's
-  smoothing-corrected interval is the equal-tailed interval of the same mixture law. Lanes that
-  cannot form it report why: `ConstrainedMixtureOverDesignAxes` and
-  `ConstrainedMixtureWithoutAmbientMoments`. The payload version is now v41; a v40 document of a
-  constrained fit carries a `C` under one of the two old readings. Separately, a projection's
-  residual variance is now floored at the rounding band of its two quadratic forms, not at
-  `p·ε·max`. That floor had sent an exact half-normal node, whose lift rounded to `1 − ulp`,
+- **One smoothing-corrected covariance for every fit: `V + J·V_ρ·Jᵀ`, truncated once to the
+  constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
+  smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
+  unconstrained custom-family fit added the matching term `½ tr(V″ V_ρ)`. Both leave out the shift
+  of the mean of `log λ` from its estimate, which is of the same order. The standard errors were
+  too wide: by 22 % for thirty random intercepts beside a bound that was not active, and without
+  limit where `log λ` is poorly determined. A fit with a bound that is not active now gives the
+  standard errors of the fit without it. Beside an active bound the wider law keeps the slope its
+  density has at the mode, so the centre moves with the width. The predictor, the summary and the
+  survival location-scale response moments read the same law. Constrained custom-family fits with a design
+  hyperparameter get a corrected covariance too. Their correction also reads the covariance before
+  the truncation now; it read the truncated one. Saved models have to be fitted again (payload
+  v42).
+
+  A projection's residual variance is floored at the rounding band of its two quadratic forms, not
+  at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
   through the orthant cubature.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
@@ -932,26 +942,6 @@
   materialized grid, because the cone is already the largest object the term reads and the
   pair grid would square it. The standard route is unchanged: there `A` and `b` are the fit's
   own `linear_constraints_transformed`, fixed for the fit, so `None` is exact.
-- **The smoothing-corrected covariance carries the curvature half of the theta-mixture
-  variance, where the identity it rests on holds** (gam#3229).
-  A smoothing-corrected covariance reports `Var(β | y) = E_θ[V(θ)] + Var_θ(m(θ))`, which to
-  first order in `V_θ` is `V(θ̂) + J_m V_θ J_mᵀ + ½ Σ_jk V_θ[j,k] ∂²V/∂θ_j∂θ_k`. Only the
-  middle term was ever assembled, and the third is the SAME ORDER, not a remainder: on the
-  issue's Gauss-Hermite witness they are `2.77e-5` and `−1.99e-5` at `V_θ = 0.005`, and their
-  sum `7.8e-6` is the exact mixture's `7.84e-6` while the carried term alone is off by a
-  factor of three and a half. `gam_solve::estimate::smoothing_curvature` derives the missing
-  term in closed form wherever the reported conditional covariance is the penalized
-  precision's inverse: the penalties carry no ρ, so `Ṁ_k = λ_k S̃_k` and `M̈_jk = δ_jk λ_k S̃_k`
-  exactly, and `½ tr(V''V_ρ)` is `V[Σ_m E_m V E_m]V − ½ V[Σ_k V_ρ[k,k] D_k]V` with
-  `E_m = Σ_j L[j,m] D_j` over any factorization `V_ρ = L Lᵀ` — `k` products, the same order as
-  the first-order term's own chain, rather than the `k²` a double sum would cost. The term is
-  symmetric and INDEFINITE, which is why it is added as a matrix and not folded into the
-  correction's PSD factor. Two regimes are named rather than priced with the ambient
-  identity, because either would be a third convention on top of the two this issue reports:
-  a constrained mode, where the reported `V` is the truncated-Gaussian covariance on the cone
-  and its second derivative is a cumulant object, and a design (ψ) axis, whose `M̈` is the
-  family's own second design derivative and is published by no family.
-
 - **A survival location-scale joint Hessian's two triangles accumulated the same summands in a
   different order, so the eigendecomposition refused the matrix it was handed** (gam#1561,
   gam#4350). The packed coefficient lowering added a within-block cross-channel group's `product`
@@ -1223,22 +1213,16 @@
   gone. The ring rung is unchanged: it keeps its EM, its fixed-point certificate and its
   Schwarz price, and the shared `bic_half` column now carries a Laplace `−ln Z` for the
   free rung beside a Schwarz value for the ring one, which its doc states.
-- **The negative-binomial joint certificate names the component of its theta bound it
-  could not derive, instead of pricing it at zero** (#4560). The `(theta, rho, beta)`
-  certificate judges the theta-score Newton residual against the score's own rounding band
-  plus the displacement the rho and beta certificates still leave the theta root in. Every
-  piece of that displacement that could not be formed silently became `0.0`: a missing
-  eta-gradient, a mode that does not move by the assumed law, an unrecorded inner KKT
-  tolerance, an unavailable rho curvature, an indefinite judged curvature, and a non-finite
-  sum all collapsed to the same value, and so did a log-theta curvature that is not finite
-  and positive. A zero there is not conservative. It shrinks the resolution the certificate
-  demands, so a round refuses a point it has no evidence against, and the refusal
-  `NegativeBinomialAlternationDidNotConverge` could not tell a stalled alternation from an
-  allowance that was never formed. The displacement is now derived or named:
-  `negbin_theta_joint_bound` returns the missing `NegbinRootDisplacementGap`, a round whose
-  resolution has an underived component neither certifies nor competes for the best
-  checkpoint, and the refusal reports the rounding band and the displacement separately, the
-  latter as a value or as the component that is absent.
+- **A negative-binomial fit estimates `theta` with the smoothing parameters, as one optimum of
+  the LAML criterion** (#1448, #3349, #4560). `theta` was the maximum-likelihood value at the
+  fitted mean, found in turns with the smoothing parameters, and the certificate for the pair
+  could not be formed where the counts hardly inform a smoothing direction or a shape
+  constraint binds. Of 30 `te(x, z, k=7)` fits on 300 simulated rows, 19 were refused after 200
+  rounds. `ln theta` is now a coordinate of the outer search with exact first and second
+  derivatives, under the same certificate as the smoothing parameters. **Behavior change:**
+  `theta` is the LAML estimate, which charges for the degrees of freedom the mean uses, as
+  mgcv's `nb()` does under REML. The likelihood-ratio test of a smooth scores the model without
+  it at the same `theta`. The error `NegativeBinomialAlternationDidNotConverge` is gone.
 
 - **A pure-Duchon closed-form penalty refuses a centre set with no separation, where the cause
   is visible** (gam#2469). Outside the regimes `closed_form_penalty::self_pair_bundle` covers,

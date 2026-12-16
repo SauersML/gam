@@ -59,6 +59,7 @@ pub mod reml;
 
 pub use reml::reml_outer_engine::PenaltyCoordinate;
 
+pub(crate) mod active_face;
 mod edf_accounting;
 mod evaluation;
 mod external_options;
@@ -73,9 +74,9 @@ mod parametric_term_summary;
 mod penalty;
 mod prefit;
 pub mod rho_domain;
+mod search_start;
 mod smooth_term_summary;
 pub(crate) mod smoothing_correction;
-pub mod smoothing_curvature;
 mod summary;
 
 pub use crate::model_types::result_types::dispersion_from_likelihood;
@@ -106,7 +107,6 @@ pub use gam_problem::{ensure_finite_scalar, validate_all_finite};
 pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_response_conditioning};
 pub use null_space_normalizer::null_space_normalizer_metadata;
 pub use optimizer::optimize_external_designwith_heuristic_log_lambdas;
-pub(crate) use optimizer::optimize_external_designwith_heuristic_log_lambdas_andwarm_start;
 pub(crate) use penalty::{
     ParametricColumnConditioning, faer_frob_inner, kahan_sum, map_hessian_to_original_basis,
 };
@@ -126,7 +126,6 @@ pub use smoothing_correction::{
     EigenClassification, InvertedRhoHessian, invert_identified_rho_hessian,
     invert_identified_rho_hessian_off_railed,
 };
-pub use smoothing_curvature::{CovarianceCurvatureAbsence, laplace_covariance_curvature_term};
 pub use summary::{
     ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus,
     ParametricPValueUnavailable, ParametricTermSummary, ParametricTest,
@@ -160,6 +159,6 @@ mod score_test_working_residual_3832_tests;
 #[cfg(test)]
 mod smoothing_correction_refusal_1561_tests;
 #[cfg(test)]
-mod student_t_laml_tests;
+mod likelihood_parameter_laml_tests;
 #[cfg(test)]
 mod wide_design_reml_derivatives_tests;

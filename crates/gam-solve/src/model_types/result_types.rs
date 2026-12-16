@@ -3195,13 +3195,6 @@ pub enum SmoothingCorrectionAbsence {
     /// that owns the coefficient mode assembled no ψ scores `∂_ψ∇_β F`, so the mode response
     /// `∂β̂/∂ψ` that carries their uncertainty into the coefficients is unknown (#2677).
     FamilyHyperScoresUnrecorded { psi_dimension: usize },
-    /// A constrained fit's outer coordinates include `psi_dimension` design (ψ) axes. The
-    /// θ-mixture moves each node's precision by the penalties' exact `λ` dependence, and a ψ
-    /// axis's is the family's own second design derivative, which no family publishes (#3229).
-    ConstrainedMixtureOverDesignAxes { psi_dimension: usize },
-    /// A constrained fit whose posterior is not a truncation of an ambient Gaussian (a certified
-    /// boundary-mode law) has no node laws for the θ-mixture to be built from (#3229).
-    ConstrainedMixtureWithoutAmbientMoments,
 }
 
 /// Why a custom-family outer search declares no analytic ρ-Hessian.
@@ -3261,16 +3254,6 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
                 "the evaluation that owns the coefficient mode recorded no scores for its \
                  {psi_dimension} family hyperparameter(s), so their mode response is unknown"
             ),
-            Self::ConstrainedMixtureOverDesignAxes { psi_dimension } => write!(
-                f,
-                "the constrained smoothing-corrected mixture moves the precision along its \
-                 smoothing axes only, and this fit has {psi_dimension} design axis/axes"
-            ),
-            Self::ConstrainedMixtureWithoutAmbientMoments => write!(
-                f,
-                "the constrained posterior is a boundary-mode law, not a truncation of an \
-                 ambient Gaussian, so it has no node laws to mix"
-            ),
         }
     }
 }
@@ -3281,10 +3264,8 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
 /// publishes standard errors without a covariance (#2960). The correction `C = J·V_ρ·Jᵀ` is then
 /// kept as the square-root factor it is assembled from, `C = B·Bᵀ` with `B` of shape `p × r`
 /// (`r` the identified rank of `V_ρ`), so no `p × p` matrix is formed. A consumer applies
-/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor. A constrained fit's corrected law is
-/// instead the θ-mixture of its truncated node laws its geometry carries (#3229): there
-/// `standard_errors` are the mixture's, published through one factored node precision per node,
-/// and `B` is only the first-order factor the corrected-EDF reads, never an ambient inflation.
+/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law is the
+/// truncation at `Vp`'s own lift, `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the dense branch builds it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactorizedSmoothingCorrection {
     /// `B` in the frame of the published coefficients, `C = B·Bᵀ`.
@@ -3389,6 +3370,8 @@ pub struct FitInference {
     #[serde(default)]
     pub beta_covariance_frequentist: Option<Array2<f64>>,
     /// Coefficient-space influence matrix F = H⁻¹ X'WX. Its trace is the total EDF.
+    /// Where inequality constraints bind, it is the mode's influence on its active
+    /// face, `Z(ZᵀHZ)⁻¹Zᵀ·X'WX`.
     #[serde(default)]
     pub coefficient_influence: Option<Array2<f64>>,
     /// Weighted Gram `X'WX = H − S(λ)`, in the penalized Hessian's frame (the
@@ -3570,40 +3553,6 @@ pub enum RankConstancyNotEvaluated {
     /// The criterion's builder published no rank decision at the fitted
     /// smoothing parameters: the sparse route prices a strict factorization.
     NoPublishedRankDecision,
-}
-
-impl RankConstancyNotEvaluated {
-    /// The reason, in words.
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::NoSmoothingParameters => {
-                "the fit has no smoothing parameters, so there is no step to certify over"
-            }
-            Self::LinkCoordinates => {
-                "the outer search also moved link coordinates, whose Hessian drift this bound \
-                 does not model"
-            }
-            Self::ActiveConstraintFace => {
-                "the criterion priced the Hessian on an active linear-constraint face"
-            }
-            Self::NoRowCurvatureDerivative => {
-                "the fit carries no row curvature derivative to bound the weight motion by"
-            }
-            Self::NoOuterHessian => {
-                "the outer search tracked no Hessian over the certified coordinates, so its \
-                 certificate has no Newton step"
-            }
-            Self::RootScalePricedRank => {
-                "the criterion priced every mode from the Hessian's root, which resolves modes \
-                 below the assembled Hessian's rounding band that step bounds taken on the \
-                 assembled matrix cannot"
-            }
-            Self::NoPublishedRankDecision => {
-                "the criterion's builder published no rank decision at the fitted smoothing \
-                 parameters"
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3889,7 +3838,7 @@ impl FitConvergenceEvidence {
             evidence.push_str(&format!(
                 "; constrained residual={residual:.6e} decided by {deciding} \
                  (primal={:.6e} dual={:.6e} complementarity={:.6e} stationarity={:.6e}) \
-                 active={}/{} rank_deficient={} gradient_scale={:.6e} \
+                 active={}/{} gradient_scale={:.6e} \
                  relative={:.6e} vs tol={tolerance_text}",
                 kkt.primal_feasibility,
                 kkt.dual_feasibility,
@@ -3897,7 +3846,6 @@ impl FitConvergenceEvidence {
                 kkt.stationarity,
                 kkt.n_active,
                 kkt.n_constraints,
-                kkt.working_set_rank_deficient,
                 kkt.gradient_scale,
                 residual / relative_bound_scale,
             ));
@@ -5883,23 +5831,52 @@ impl UnifiedFitResult {
             .filter(|_| !self.at_zero_dispersion_boundary())
     }
 
-    /// [`Self::reml_score`] made comparable across models by the Tierney-Kadane
-    /// normalizer over this fit's penalty null space
-    /// ([`crate::topology_selector::comparable_reml_score`]).
+    /// [`Self::reml_score`] made comparable across models by a unit-information
+    /// prior on this fit's penalty null space in place of the flat one.
+    ///
+    /// A raw criterion integrates the `q` null directions against `dβ`, so two
+    /// models whose null spaces differ in dimension differ by an amount that
+    /// depends on the units of the data. The prior `N(β̂₀, (H₀/(nφ))⁻¹)` holds
+    /// the information of one row. Minus its log density at the mode is
+    /// `½·q·log 2π − ½·log|H₀/(nφ)|`, which cancels those units and leaves the
+    /// `½·q·log n` of BIC.
     ///
     /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
     /// correction to a criterion and a fit without one has no comparable score,
     /// and when the fit carries no null-space metadata
     /// ([`NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE`]).
     pub fn comparable_reml_score(&self) -> Result<Option<f64>, String> {
+        match (self.artifacts.null_space_dim, self.artifacts.null_space_logdet) {
+            (Some(null_dim), Some(hessian_logdet)) => {
+                self.comparable_reml_score_over(null_dim, hessian_logdet)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::comparable_reml_score`] for a null space of dimension `null_dim`
+    /// on which the penalized Hessian has log-determinant `hessian_logdet`.
+    pub fn comparable_reml_score_over(
+        &self,
+        null_dim: usize,
+        hessian_logdet: f64,
+    ) -> Result<Option<f64>, String> {
         let Some(raw) = self.reml_score() else {
             return Ok(None);
         };
-        crate::topology_selector::comparable_reml_score(
-            raw,
-            self.artifacts.null_space_dim.map(|dim| dim as f64),
-            self.artifacts.null_space_logdet,
-        )
+        let q = null_dim as f64;
+        let phi = self
+            .coefficient_covariance_scale()
+            .map_err(|error| error.to_string())?;
+        let unit_information_logdet =
+            hessian_logdet - q * (self.training_sample_size() as f64 * phi).ln();
+        // The integral over the null space gives `−½·q·log 2π`, which cancels the
+        // prior's. Only the profiled Gaussian criterion holds that term.
+        let log_two_pi = match self.likelihood_scale {
+            LikelihoodScaleMetadata::ProfiledGaussian => (2.0 * std::f64::consts::PI).ln(),
+            _ => 0.0,
+        };
+        Ok(Some(raw + 0.5 * (q * log_two_pi - unit_information_logdet)))
     }
 
     /// `true` at the exact-fit Gaussian boundary: a profiled Gaussian scale
@@ -6612,6 +6589,28 @@ impl UnifiedFitResult {
             }
             _ => Ok(std::borrow::Cow::Borrowed(&self.beta)),
         }
+    }
+
+    /// The optimizer's mode, where the curvature and the working residual were
+    /// taken, and the solution `c` of `H·c = XᵀWz`, both measured from the
+    /// gauge's shift as [`Self::beta_from_gauge_shift`] is.
+    ///
+    /// Both are that vector on a free fit. Under inequality constraints `beta` is
+    /// the truncated posterior's mean, `H` times the mode misses `XᵀWz` by the
+    /// multipliers, and `c` is the posterior's ambient centre.
+    pub fn mode_and_working_solution(
+        &self,
+    ) -> Result<[std::borrow::Cow<'_, Array1<f64>>; 2], String> {
+        if let Some(geometry) = self.geometry.as_ref()
+            && let Some(constrained) = geometry.constrained_posterior.as_ref()
+        {
+            let lift = |theta: &Array1<f64>| {
+                std::borrow::Cow::Owned(geometry.coefficient_gauge.t_full.dot(theta))
+            };
+            return Ok([lift(&constrained.mode), lift(constrained.unconstrained_center()?)]);
+        }
+        let beta = self.beta_from_gauge_shift()?;
+        Ok([beta.clone(), beta])
     }
 
     fn active_quadratic_form_in_saved_frame<'a>(

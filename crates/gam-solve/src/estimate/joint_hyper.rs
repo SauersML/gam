@@ -96,39 +96,21 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
     Ok(())
 }
 
-/// The outer-λ-search conditioned response `(y − c)/s` for a caller that drives
-/// [`ExternalJointHyperEvaluator`] directly, or `None` when this fit is off the
-/// identity-link Gaussian conditioning path (borrow `y` verbatim).
+/// The response in the units a Gaussian identity fit is solved in
+/// ([`super::optimizer::ResponseUnits`]), with `offset` and the bounds of `opts` put in
+/// the same units, for a caller that drives [`ExternalJointHyperEvaluator`] directly.
+/// `None` where the fit reads all three as given.
 ///
-/// # Why this is public (#2671)
-///
-/// `optimize_external_designwith_heuristic_log_lambdas_andwarm_start` — the
-/// scalar-ρ route — conditions its response before building its `RemlState`
-/// (#1000 centering, #1127 scaling) and reports `reml_score` as the outer value
-/// OF THE CONDITIONED PROBLEM. The joint `[ρ, ψ]` spatial route builds its
-/// `RemlState` here, from `y` verbatim, and its criterion is graded against the
-/// scalar route's, so the two criteria agree only when both are formed on the
-/// SAME conditioned response. While PIRLS charged a fixed stabilization ridge
-/// `delta*||beta||^2` against a target of zero (removed in #2901 V22), the two
-/// problems differed by `delta*(2*c*beta0 + c^2)` on the intercept axis and the
-/// criteria disagreed by `(n/2)/D_p * delta*((beta0+c)^2 − beta0^2)` — MEASURED
-/// `3.674e-8` at `c = mean(y) = 0.213` and `5.047e-5` after adding 10 to the
-/// same response, against an agreement tolerance of `2.787e-8`. The joint route
-/// must therefore condition through the SAME gate and the SAME arithmetic, which
-/// is what this function exposes; re-deriving either at the call site is how
-/// the two routes drifted apart in the first place.
-///
-/// The conditioning is exactly invertible and is applied for the hyperparameter
-/// SEARCH only: the accept-fit re-fits the original response at the selected
-/// `(λ̂, ψ̂)`, so every reported coefficient, fitted value and dispersion stays
-/// on the user's scale.
+/// The joint `[ρ, ψ]` route's criterion starts from the scalar route's optimum, so
+/// both have to form it on one response (#2671). It is for the search only: the
+/// accept fit takes `y` itself at the selected point.
 pub fn gaussian_identity_outer_response_conditioning(
     x: &DesignMatrix,
     s_list: &[BlockwisePenalty],
-    opts: &ExternalOptimOptions,
+    opts: &mut ExternalOptimOptions,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
+    offset: &mut Array1<f64>,
 ) -> Result<Option<Array1<f64>>, EstimationError> {
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
         crate::bail_invalid_estim!("{}", message);
@@ -136,27 +118,22 @@ pub fn gaussian_identity_outer_response_conditioning(
     let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
     let (cfg, _) = resolved_external_config(opts)?;
-    let has_linear_constraints = opts.linear_constraints.is_some();
-    let center = crate::estimate::optimizer::gaussian_identity_response_center(
+    let constraints =
+        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
+    let units = super::optimizer::ResponseUnits::of(
         &cfg,
         &conditioning,
-        has_linear_constraints,
+        constraints.as_ref(),
         y,
         w,
-        offset,
+        offset.view(),
     );
-    let scale = crate::estimate::optimizer::gaussian_identity_response_scale(
-        &cfg,
-        &conditioning,
-        has_linear_constraints,
-        center.unwrap_or(0.0),
-        y,
-        w,
-        offset,
-    );
-    Ok(crate::estimate::optimizer::conditioned_outer_response(
-        center, scale, y,
-    ))
+    Ok(units.map(|units| {
+        let (y, conditioned) =
+            units.condition(y, offset.view(), opts.linear_constraints.as_mut());
+        *offset = conditioned;
+        y
+    }))
 }
 
 pub struct ExternalJointHyperEvaluator<'a> {
@@ -441,7 +418,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let k = self.reml_state.canonical_penalties.len();
 
         self.reml_state.without_persistent_warm_start_store(|| {
-            super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
+            super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
                 &self.reml_state,
                 &resolved_likelihood_scale,
                 k,

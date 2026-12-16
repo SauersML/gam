@@ -78,7 +78,7 @@ const LOWER: [Reference; 2] = [
 ];
 
 /// Every value is a sum of log terms no larger than `|b·ln(1 − u)| ≈ 836`, each
-/// carrying a few ulps (statrs `ln_beta`, the ascending series, `softplus`, the
+/// carrying a few ulps (the Stirling gaps, the ascending series, `softplus`, the
 /// polygamma stack behind `E Z` and `s`), so the relative error stays below
 /// `836 · 64 · ε ≈ 1.2e-11` of the largest term and far below that of these
 /// results; `1e-12` leaves the measured agreement room while failing any wrong

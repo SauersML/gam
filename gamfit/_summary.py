@@ -152,10 +152,11 @@ class Summary:
         model carries a finite value; ``None`` is reserved for the exact
         zero-dispersion boundary where no normalized Gaussian density exists.
     reml_score : float or None
-        Comparable REML / LAML cost at convergence, including the
-        rank-aware Tierney-Kadane null-space normalizer. ``None`` in two cases,
-        each named by :attr:`reml_score_unavailable`, and never replaced by a
-        stand-in value:
+        Comparable REML / LAML cost at convergence: :attr:`raw_reml_score`
+        with a unit-information prior on the penalty null space in place of a
+        flat one, so that a difference between two models does not depend on
+        the units of the data. ``None`` in two cases, each named by
+        :attr:`reml_score_unavailable`, and never replaced by a stand-in value:
 
         - the fit has **no** criterion at all (:attr:`raw_reml_score` is
           ``None`` too), which is not the same as one that was not recorded: an
@@ -172,9 +173,6 @@ class Summary:
         Why :attr:`reml_score` is ``None``. Present exactly when
         :attr:`reml_score` is ``None``, so an absence is never reported without
         its reason.
-    null_space_logdet : float or None
-        Log-determinant of the null-space penalty Gram block; used by the
-        evidence calculation.
     null_dim : float or None
         Dimension of the penalty null space.
     edf_total : float or None
@@ -368,7 +366,6 @@ class Summary:
     reml_score: float | None = None
     raw_reml_score: float | None = None
     reml_score_unavailable: str | None = None
-    null_space_logdet: float | None = None
     null_dim: float | None = None
     edf_total: float | None = None
     #: Per-block rank-bound status beside the EDF fields (#2901).

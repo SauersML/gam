@@ -3706,7 +3706,13 @@ fn enforce_term_constraint_feasibility(
     // 1e-6 is 2.6e-8 in geometric units. Auditing a completed fit against a
     // different number than the one it was accepted at is the inconsistency that
     // made well-conditioned clamped fits get rejected after they completed cleanly.
-    let tol = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+    let tol = fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .map_or(gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, |posterior| {
+            posterior.feasibility_tolerance()
+        });
     let smooth_start = design
         .design
         .ncols()

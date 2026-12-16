@@ -415,16 +415,16 @@ fn glm_conformal_penalty(
 }
 
 /// The comparable REML/LAML criterion of a standard fit: its raw criterion
-/// plus the Tierney-Kadane normalizer over its realized penalty null space,
+/// plus the normalizer over its realized penalty null space,
 /// formed exactly as the saved payload forms it, so two fits of the same data
 /// at different basis resolutions are ranked on one scale (lower is better).
 /// `Ok(None)` when the fit has no finite criterion.
 pub(crate) fn standard_fit_comparable_reml_score(
     result: &StandardFitResult,
 ) -> Result<Option<f64>, String> {
-    let Some(raw_reml_score) = result.fit.reml_score() else {
+    if result.fit.reml_score().is_none() {
         return Ok(None);
-    };
+    }
     let topology = RealizedRawPenaltyTopology::from_standard_fit(
         &result.design,
         result.wiggle_knots.as_ref(),
@@ -436,11 +436,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::topology_selector::comparable_reml_score(
-        raw_reml_score,
-        Some(null_space_dim as f64),
-        Some(null_space_logdet),
-    )
+    result
+        .fit
+        .comparable_reml_score_over(null_space_dim, null_space_logdet)
 }
 
 /// Assemble the one canonical saved payload for a standard formula fit.

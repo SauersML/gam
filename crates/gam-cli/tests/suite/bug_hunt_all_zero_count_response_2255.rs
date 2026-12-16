@@ -15,11 +15,7 @@ fn cli_refuses_all_zero_poisson_and_negative_binomial_before_optimization() {
         ] {
             assert!(error.contains(part), "{family} does not say {part:?}: {error}");
         }
-        for inner in [
-            "StalledAtValidMinimum",
-            "IntegrationError",
-            "NegativeBinomialAlternationDidNotConverge",
-        ] {
+        for inner in ["StalledAtValidMinimum", "IntegrationError"] {
             assert!(!error.contains(inner), "{family} reached the optimizer: {error}");
         }
     }

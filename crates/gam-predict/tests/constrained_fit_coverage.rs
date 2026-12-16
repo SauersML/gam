@@ -1,0 +1,193 @@
+//! The smoothing-corrected law of a constrained fit is `N(ĉ, Σ + J·V_ρ·Jᵀ)` truncated once to
+//! the constraints (gam#3229). Two consequences are checked here on whole fits.
+//!
+//! A bound far outside the data's reach is no information, so it may not move a standard error.
+//! When the corrected law was an average of truncated laws over a normal law for `log λ`, such a
+//! bound widened the standard errors of thirty shrunken groups by about a fifth, because the
+//! average leaves out the shift of the mean of `log λ`, a term of the order it adds.
+//!
+//! The 95 % intervals cover the truth 95 % of the time, averaged over the curve or the groups
+//! and over datasets whose truth is drawn anew (Nychka 1988), for a smooth whose constraint
+//! binds along part of the curve and for the shrunken groups.
+
+use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_test_support::calibration::{CalibrationRng, audit_replicate_coverage};
+use ndarray::Array1;
+
+const DATASETS: usize = 200;
+const LEVEL: f64 = 0.95;
+const GROUPS: usize = 30;
+const ROWS_PER_GROUP: usize = 5;
+
+/// One dataset and the true mean at its rows.
+struct Simulated {
+    data: EncodedDataset,
+    truth: Vec<f64>,
+}
+
+fn simulated(rows: Vec<[String; 2]>, truth: Vec<f64>, noise: Vec<f64>) -> Simulated {
+    let records = rows
+        .into_iter()
+        .zip(truth.iter().zip(&noise))
+        .map(|([x, g], (mean, noise))| vec![(mean + noise).to_string(), x, g].into())
+        .collect();
+    let data = encode_recordswith_inferred_schema(["y", "x", "g"].map(String::from).to_vec(), records)
+        .expect("encode a simulated dataset");
+    Simulated { data, truth }
+}
+
+/// Thirty group effects of standard deviation 1/4 under unit noise, five rows each: the groups
+/// keep about a quarter of their raw means.
+fn shrunken_groups(rng: &mut CalibrationRng) -> Simulated {
+    let effects: Vec<f64> = (0..GROUPS).map(|_| 0.25 * rng.standard_normal()).collect();
+    let mut rows = Vec::new();
+    let mut truth = Vec::new();
+    for row in 0..GROUPS * ROWS_PER_GROUP {
+        let group = row % GROUPS;
+        let x = rng.standard_normal();
+        rows.push([x.to_string(), format!("g{group:02}")]);
+        truth.push(0.5 * x + effects[group]);
+    }
+    let noise = truth.iter().map(|_| rng.standard_normal()).collect();
+    simulated(rows, truth, noise)
+}
+
+/// A rise of height one to three somewhere on the unit interval, flat on both sides of it.
+fn monotone_curve(rng: &mut CalibrationRng) -> Simulated {
+    let height = 1.0 + 2.0 * rng.uniform_open01();
+    let middle = 0.25 + 0.5 * rng.uniform_open01();
+    let width = 0.05 + 0.10 * rng.uniform_open01();
+    let mut rows = Vec::new();
+    let mut truth = Vec::new();
+    for _ in 0..200 {
+        let x = rng.uniform_open01();
+        rows.push([x.to_string(), "all".to_string()]);
+        truth.push(height / (1.0 + (-(x - middle) / width).exp()));
+    }
+    let noise = truth.iter().map(|_| 0.5 * rng.standard_normal()).collect();
+    simulated(rows, truth, noise)
+}
+
+fn fitted(formula: &str, data: &EncodedDataset) -> StandardFitResult {
+    let config = FitConfig {
+        family: Some("gaussian".to_string()),
+        ..FitConfig::default()
+    };
+    match fit_from_formula(formula, data, &config) {
+        Ok(FitResult::Standard(fit)) => fit,
+        Ok(_) => panic!("`{formula}` is a standard Gaussian fit"),
+        Err(error) => panic!("`{formula}`: {error}"),
+    }
+}
+
+/// The interval of the mean at every row the model was fitted to.
+fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> (Array1<f64>, Array1<f64>) {
+    let design = fit.design.design.clone();
+    let offset = Array1::zeros(design.nrows());
+    let request = BandRequest {
+        level: LEVEL,
+        covariance: mode,
+        observation: false,
+    };
+    let fit = &fit.fit;
+    let family = fit.likelihood_family.clone().expect("the fit names its family");
+    let terms = RowTerms::default();
+    let band = predict_gam_posterior(design, offset.view(), &family, fit, Some(&request), terms)
+        .expect("a prediction at the fitted rows")
+        .credible
+        .expect("its band");
+    (band.lower, band.upper)
+}
+
+/// Audit the share of the first `points` rows whose interval holds the truth, dataset by dataset.
+fn assert_covers(
+    label: &str,
+    formula: &str,
+    points: usize,
+    seed: u64,
+    simulate: fn(&mut CalibrationRng) -> Simulated,
+) {
+    let mut rng = CalibrationRng::new(seed);
+    let modes = [
+        InferenceCovarianceMode::Conditional,
+        InferenceCovarianceMode::SmoothingCorrected,
+    ];
+    let mut covered = [Vec::new(), Vec::new()];
+    let mut width = [0.0, 0.0];
+    for _ in 0..DATASETS {
+        let simulated = simulate(&mut rng);
+        let fit = fitted(formula, &simulated.data);
+        for (mode, (covered, width)) in modes.into_iter().zip(covered.iter_mut().zip(&mut width)) {
+            let (lower, upper) = interval(&fit, mode);
+            let hits = (0..points)
+                .filter(|&row| (lower[row]..=upper[row]).contains(&simulated.truth[row]))
+                .count();
+            covered.push(hits as f64 / points as f64);
+            *width += (0..points).map(|row| upper[row] - lower[row]).sum::<f64>()
+                / (points * DATASETS) as f64;
+        }
+    }
+    let [conditional, corrected] = covered.map(|shares| audit_replicate_coverage(&shares, LEVEL));
+    eprintln!(
+        "[coverage] {label}, {DATASETS} datasets, nominal {LEVEL}: conditional {:.4} (se {:.4}, \
+         width {:.4}), smoothing-corrected {:.4} (se {:.4}, width {:.4})",
+        conditional.mean, conditional.se_mc, width[0], corrected.mean, corrected.se_mc, width[1],
+    );
+    assert!(
+        corrected.passed,
+        "{label}: the smoothing-corrected intervals miss their level: {corrected:?}"
+    );
+}
+
+#[test]
+fn a_bound_out_of_reach_moves_no_standard_error() {
+    let simulated = shrunken_groups(&mut CalibrationRng::new(0x3229_0001));
+    let free = fitted("y ~ linear(x, double_penalty=false) + group(g)", &simulated.data);
+    let bounded = fitted(
+        "y ~ linear(x, min=-100, max=100, double_penalty=false) + group(g)",
+        &simulated.data,
+    );
+    for mode in [
+        InferenceCovarianceMode::Conditional,
+        InferenceCovarianceMode::SmoothingCorrected,
+    ] {
+        let widths = [&free, &bounded].map(|fit| {
+            let (lower, upper) = interval(fit, mode);
+            upper - lower
+        });
+        let ratio = &widths[1] / &widths[0];
+        let furthest = ratio.iter().fold(0.0_f64, |most, ratio| most.max((ratio - 1.0).abs()));
+        eprintln!(
+            "[slack bound] {mode:?}: mean width ratio {:.6}, furthest from one {furthest:.3e}",
+            ratio.mean().expect("rows")
+        );
+        assert!(
+            furthest <= 1.0e-3,
+            "{mode:?}: a bound a hundred units away changed an interval's width by {furthest:.3e}"
+        );
+    }
+}
+
+#[test]
+fn a_monotone_smooth_covers_at_its_level() {
+    assert_covers(
+        "one increasing smooth",
+        "y ~ s(x, shape=increasing)",
+        200,
+        0x3229_0002,
+        monotone_curve,
+    );
+}
+
+#[test]
+fn shrunken_groups_beside_a_slack_bound_cover_at_their_level() {
+    assert_covers(
+        "thirty groups beside a slack bound",
+        "y ~ linear(x, min=-100, max=100, double_penalty=false) + group(g)",
+        GROUPS,
+        0x3229_0003,
+        shrunken_groups,
+    );
+}

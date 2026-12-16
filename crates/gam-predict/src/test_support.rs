@@ -8,8 +8,7 @@ use gam_problem::{
     LogLikelihoodNormalization,
 };
 use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorGeometry, DenseNodePrecision, SmoothingMixture, SmoothingMixtureInputs,
-    constrained_posterior_correction_from_covariance, drift_root,
+    ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
 };
 use gam_solve::model_types::{
     FitArtifacts, FitGeometry, FitInference, FittedBlock, FittedLinkState,
@@ -190,39 +189,23 @@ pub(crate) fn half_normal_fit() -> UnifiedFitResult {
     fit
 }
 
-/// [`half_normal_fit`] with its smoothing-corrected θ-mixture (gam#3229): the precision `1` is a data
-/// curvature `½` and a penalty drift `½`, the centre is on the wall and `V_ρ = rho_variance`, so its
-/// two nodes are the half-normals `|N(0, 1/(½ + ½e^δ))|` at `δ = ±√V_ρ`.
-pub(crate) fn half_normal_mixture_fit(rho_variance: f64) -> UnifiedFitResult {
+/// [`half_normal_fit`] with the smoothing correction `C = correction` (gam#3229). Its mode is on the
+/// wall with no slope to keep, so the corrected law is the half-normal `|N(0, 1 + C)|`.
+pub(crate) fn corrected_half_normal_fit(correction: f64) -> UnifiedFitResult {
     let mut fit = half_normal_fit();
-    let precision = array![[1.0]];
-    let roots = [drift_root(&array![[0.5]]).expect("a positive drift")];
-    let posterior = fit
+    let correction = array![[correction]];
+    let (ambient, law) = fit
         .geometry
-        .as_mut()
-        .and_then(|geometry| geometry.constrained_posterior.as_mut())
-        .expect("a constrained posterior");
-    let mixture = SmoothingMixture::build(
-        SmoothingMixtureInputs {
-            center: array![0.0].view(),
-            precision_center: array![0.0].view(),
-            covariance_scale: 1.0,
-            drift_roots: &roots,
-            rho_covariance: array![[rho_variance]].view(),
-            constraints: &posterior.constraints,
-        },
-        |weights| DenseNodePrecision::factor(precision.view(), &roots, weights),
-    )
-    .expect("the half-normal mixture");
-    let covariance = mixture.covariance().expect("its covariance").clone();
-    posterior
-        .set_smoothing_mixture(mixture)
-        .expect("the mixture fits its geometry");
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .expect("a constrained posterior")
+        .smoothing_corrected(&array![[1.0]], &correction, &array![0.0])
+        .expect("the corrected law");
+    let covariance = law.covariance(&ambient).expect("its covariance");
     fit.log_lambdas = array![0.0];
     fit.lambdas = array![1.0];
     fit.blocks[0].lambdas = array![1.0];
     fit.covariance_corrected = Some(covariance);
-    // The first-order ambient correction the route carries beside the mixture, never read as a law.
     let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
         active_rank: 1,
         rho_dimension: 1,
@@ -231,9 +214,9 @@ pub(crate) fn half_normal_mixture_fit(rho_variance: f64) -> UnifiedFitResult {
         edf_by_block: vec![0.0],
         penalty_block_trace: vec![0.0],
         edf_total: 0.0,
-        smoothing_correction: Some(array![[0.0]]),
+        smoothing_correction: Some(correction.clone()),
         smoothing_correction_method: Some(method.clone()),
-        smoothing_correction_first_order: Some(array![[0.0]]),
+        smoothing_correction_first_order: Some(correction),
         smoothing_correction_method_first_order: Some(method),
         ..inference(1)
     });

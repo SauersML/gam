@@ -115,6 +115,13 @@ impl ParametricColumnConditioning {
         Self::from_column_indices(x, &unpenalized)
     }
 
+    /// What the criterion of the design as given has over the one on
+    /// [`Self::apply_to_design`]'s. A criterion is minus the log of an integral
+    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`.
+    pub(crate) fn criterion_shift(&self) -> f64 {
+        self.columns.iter().map(|&(_, _, scale)| scale.ln()).sum()
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         !self.columns.is_empty()
     }
@@ -426,14 +433,7 @@ impl ParametricColumnConditioning {
                 .backtransform_penalized_hessian(geometry.penalized_hessian.as_array())
                 .into();
             if let Some(posterior) = geometry.constrained_posterior.as_mut() {
-                posterior.constraints.a = self.right_multiply_by_m_inv(&posterior.constraints.a);
-                posterior.mode = self.backtransform_beta(&posterior.mode);
-                if let Some((unconstrained_center, correction)) = posterior.available_parts_mut() {
-                    *unconstrained_center = self.backtransform_beta(unconstrained_center);
-                    if let Some(correction) = correction {
-                        correction.lift = self.left_multiply_by_m(&correction.lift);
-                    }
-                }
+                posterior.rebase(self);
             }
         }
         if let Some(inf) = result.inference.as_mut() {

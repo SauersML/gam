@@ -6,8 +6,7 @@
 //! | Law | When |
 //! |---|---|
 //! | `N(β̂, V)` | no inequality constraint is active |
-//! | `N(β_unc, Σ)` truncated to the fit's cone | an active cone (gam#3575, gam#3038) |
-//! | the equally weighted mixture of truncated node laws | the smoothing-corrected law of a cone fit (gam#3229) |
+//! | `N(β_unc, Σ)` truncated to the fit's cone | an active cone (gam#3575, gam#3038); the smoothing-corrected law widens `Σ` and keeps the slope at the mode (gam#3229) |
 //! | exponential constraint normals beside a Gaussian face | the certified boundary-mode law (gam#979) |
 //!
 //! [`CoefficientLaw::of_fit`] selects it, and [`CoefficientLaw::integrate`] sums functionals over
@@ -30,7 +29,7 @@ use rayon::iter::{
 };
 
 use crate::survival::location_scale::{
-    TruncatedCoefficientDraws, build_node_coefficient_draws, build_truncated_coefficient_draws,
+    TruncatedCoefficientDraws, build_law_coefficient_draws, build_truncated_coefficient_draws,
     factorize_psd_covariance, leading_first, replicate_standard_error,
 };
 use crate::survival::predict::PosteriorMoment;
@@ -43,8 +42,8 @@ use crate::survival::predict::PosteriorMoment;
 /// of the reported uncertainty is below what the uncertainty itself resolves.
 const RELATIVE_ACCURACY: f64 = 1e-2;
 
-/// Nodes per replicate lattice of the first pass, over all components: a starting point that the
-/// certificate doubles from.
+/// Nodes per replicate lattice of the first pass: a starting point that the certificate doubles
+/// from.
 const INITIAL_NODES: usize = 1 << 8;
 
 /// Nodes over all replicates past which a functional is refused rather than doubled again.
@@ -64,8 +63,8 @@ const NODE_BLOCK: usize = 128;
 /// value per node until its band certifies, so this bounds the memory of a band.
 pub(crate) const NODE_CHUNK_FUNCTIONALS: usize = 256;
 
-/// One equally weighted component of a [`CoefficientLaw`].
-enum Component {
+/// The shape of a [`CoefficientLaw`].
+enum Shape {
     /// `center + factor·z`.
     Normal {
         center: Array1<f64>,
@@ -88,7 +87,7 @@ fn gaussian_rule(dimension: usize) -> Result<ConstrainedPosteriorJointRule, Stri
     ConstrainedPosteriorJointRule::new(&Array1::zeros(0), &Array2::zeros((0, 0)), &[], dimension)
 }
 
-impl Component {
+impl Shape {
     fn normal(center: Array1<f64>, covariance: &Array2<f64>) -> Result<Self, String> {
         let factor = leading_first(factorize_psd_covariance(covariance, "coefficient covariance")?);
         let rule = gaussian_rule(factor.ncols())?;
@@ -137,7 +136,7 @@ impl Component {
     }
 }
 
-/// The nodes one pass adds to one replicate lattice of one component.
+/// The nodes one pass adds to one replicate lattice.
 struct NodeSet {
     log_weight: Vec<f64>,
     /// Nodes × coefficients.
@@ -148,8 +147,8 @@ struct NodeSet {
 pub struct CoefficientLaw {
     mean: Array1<f64>,
     covariance: Array2<f64>,
-    components: Vec<Component>,
-    /// The first [`CACHED_PASSES`] passes, each `component · replicates + replicate`.
+    shape: Shape,
+    /// The first [`CACHED_PASSES`] passes, one node set per replicate.
     passes: [OnceLock<Result<Vec<NodeSet>, String>>; CACHED_PASSES],
 }
 
@@ -189,35 +188,25 @@ impl CoefficientLaw {
             .geometry
             .as_ref()
             .and_then(|geometry| Some((geometry, geometry.constrained_posterior.as_ref()?)));
-        let components = match constrained {
-            None => vec![Component::normal(mean.clone(), &covariance).map_err(invalid)?],
+        let shape = match constrained {
+            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
             Some((geometry, posterior)) => {
                 let gauge = &geometry.coefficient_gauge;
-                match (&posterior.moment_status, mode, posterior.smoothing_mixture()) {
-                    (_, InferenceCovarianceMode::SmoothingCorrected, Some(mixture)) => {
-                        mean = gauge.t_full.dot(mixture.mean()) + &gauge.affine_shift;
-                        mixture
-                            .node_laws(geometry.penalized_hessian.as_array().view(), posterior)
-                            .map_err(invalid)?
-                            .iter()
-                            .map(|(ambient, node)| {
-                                if let Some(draws) = build_node_coefficient_draws(fit, ambient, node)? {
-                                    return Ok(Component::Truncated(draws));
-                                }
-                                let center = gauge.t_full.dot(node.unconstrained_center()?)
-                                    + &gauge.affine_shift;
-                                let raw = gauge.t_full.dot(ambient).dot(&gauge.t_full.t());
-                                Component::normal(center, &raw)
-                            })
-                            .collect::<Result<Vec<_>, String>>()
-                            .map_err(invalid)?
+                match (&posterior.moment_status, mode) {
+                    (_, InferenceCovarianceMode::SmoothingCorrected) => {
+                        let (ambient, law) = fit.constrained_law(mode)?;
+                        let active = law.posterior_mean().map_err(invalid)?;
+                        mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
+                        match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
+                            Some(draws) => Shape::Truncated(draws),
+                            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
+                        }
                     }
                     (
                         ConstrainedPosteriorMomentStatus::BoundaryApproximation {
                             approximation, ..
                         },
                         InferenceCovarianceMode::Conditional,
-                        _,
                     ) => {
                         let face = gauge
                             .t_full
@@ -229,42 +218,18 @@ impl CoefficientLaw {
                         );
                         let rates = approximation.certificate.rates.clone();
                         let rule = gaussian_rule(rates.len() + factor.ncols()).map_err(invalid)?;
-                        vec![Component::Boundary {
+                        Shape::Boundary {
                             mean: mean.clone(),
                             lift: gauge.t_full.dot(&approximation.lift),
                             rates,
                             factor,
                             rule,
-                        }]
+                        }
                     }
-                    (_, _, _) => {
-                        let truncated = posterior.correction().map_err(invalid)?.is_some();
-                        match (truncated, mode) {
-                            (false, _) => {
-                                vec![Component::normal(mean.clone(), &covariance).map_err(invalid)?]
-                            }
-                            (true, InferenceCovarianceMode::Conditional) => {
-                                let draws = build_truncated_coefficient_draws(fit, &covariance)
-                                    .map_err(invalid)?
-                                    .ok_or_else(|| {
-                                        invalid(
-                                            "the fit's truncation retains no constraint row"
-                                                .to_string(),
-                                        )
-                                    })?;
-                                vec![Component::Truncated(draws)]
-                            }
-                            (true, InferenceCovarianceMode::SmoothingCorrected) => {
-                                return Err(invalid(match fit.smoothing_correction_absence() {
-                                    Some(absence) => format!(
-                                        "fit result does not contain a smoothing-corrected \
-                                         constrained law: {absence}"
-                                    ),
-                                    None => "fit result does not contain a smoothing-corrected \
-                                             constrained law"
-                                        .to_string(),
-                                }));
-                            }
+                    (_, InferenceCovarianceMode::Conditional) => {
+                        match build_truncated_coefficient_draws(fit, &covariance).map_err(invalid)? {
+                            Some(draws) => Shape::Truncated(draws),
+                            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
                         }
                     }
                 }
@@ -273,7 +238,7 @@ impl CoefficientLaw {
         Ok(Self {
             mean,
             covariance,
-            components,
+            shape,
             passes: std::array::from_fn(|_| OnceLock::new()),
         })
     }
@@ -291,32 +256,30 @@ impl CoefficientLaw {
     /// Whether the law is `N(mean, covariance)`, so that a functional of a few linear projections
     /// has its exact low-dimensional Gaussian law.
     pub fn is_normal(&self) -> bool {
-        matches!(self.components.as_slice(), [Component::Normal { .. }])
+        matches!(self.shape, Shape::Normal { .. })
     }
 
     fn replicates(&self) -> usize {
-        self.components[0].rule().replicates()
+        self.shape.rule().replicates()
     }
 
-    /// Nodes per component and replicate after pass `pass`.
+    /// Nodes per replicate after pass `pass`.
     fn nodes_after(&self, pass: usize) -> usize {
-        INITIAL_NODES.div_ceil(self.components.len()).next_power_of_two() << pass
+        INITIAL_NODES << pass
     }
 
-    /// The nodes pass `pass` adds to `stratum`, one replicate lattice of one component.
-    fn node_set(&self, pass: usize, stratum: usize) -> Result<NodeSet, String> {
+    /// The nodes pass `pass` adds to one replicate lattice.
+    fn node_set(&self, pass: usize, replicate: usize) -> Result<NodeSet, String> {
         let first = if pass == 0 { 0 } else { self.nodes_after(pass - 1) };
         let last = self.nodes_after(pass);
-        let replicates = self.replicates();
-        let component = &self.components[stratum / replicates];
         let mut log_weight = Vec::with_capacity(last - first);
         let mut flat = Vec::with_capacity((last - first) * self.mean.len());
-        component.rule().visit_nodes(
-            stratum % replicates,
+        self.shape.rule().visit_nodes(
+            replicate,
             first,
             last,
             |node_log_weight, normal_coordinates, tangent| {
-                if let Some(beta) = component.coefficients(normal_coordinates, tangent)? {
+                if let Some(beta) = self.shape.coefficients(normal_coordinates, tangent)? {
                     log_weight.push(node_log_weight);
                     flat.extend(beta.iter().copied());
                 }
@@ -380,11 +343,10 @@ impl CoefficientLaw {
     ) -> Result<Vec<IntegratedRow>, String> {
         let width = functionals.scales.len();
         let replicates = self.replicates();
-        let strata = self.components.len() * replicates;
         let pending_moments: Vec<usize> = if with_moments { (0..width).collect() } else { Vec::new() };
         let mut states: Vec<RowState> = (0..rows)
             .map(|_| RowState {
-                sums: vec![PosteriorMoment::EMPTY; strata * width],
+                sums: vec![PosteriorMoment::EMPTY; replicates * width],
                 values: vec![Vec::new(); banded.len()],
                 pending_moments: pending_moments.clone(),
                 pending_bands: (0..banded.len()).collect(),
@@ -396,7 +358,7 @@ impl CoefficientLaw {
             .collect();
         // Every row reads the same nodes, so the weights are kept once.
         let mut weights = NodeWeights {
-            log_scale: vec![f64::NEG_INFINITY; strata],
+            log_scale: vec![f64::NEG_INFINITY; replicates],
             nodes: Vec::new(),
         };
         let mut pass = 0usize;
@@ -407,11 +369,11 @@ impl CoefficientLaw {
                 // worker that stole another of its iterations while it held this cell would wait
                 // on itself.
                 Some(cache) => cache
-                    .get_or_init(|| (0..strata).map(|s| self.node_set(pass, s)).collect())
+                    .get_or_init(|| (0..replicates).map(|s| self.node_set(pass, s)).collect())
                     .as_ref()
                     .map_err(Clone::clone)?,
                 None => {
-                    generated = (0..strata)
+                    generated = (0..replicates)
                         .into_par_iter()
                         .map(|s| self.node_set(pass, s))
                         .collect::<Result<Vec<_>, String>>()?;
@@ -421,19 +383,19 @@ impl CoefficientLaw {
             let blocks: Vec<(usize, std::ops::Range<usize>)> = sets
                 .iter()
                 .enumerate()
-                .flat_map(|(stratum, set)| {
+                .flat_map(|(replicate, set)| {
                     let count = set.log_weight.len();
                     (0..count)
                         .step_by(NODE_BLOCK)
-                        .map(move |start| (stratum, start..(start + NODE_BLOCK).min(count)))
+                        .map(move |start| (replicate, start..(start + NODE_BLOCK).min(count)))
                 })
                 .collect();
             for wave in blocks.chunks(rayon::current_num_threads()) {
                 let prepared = wave
                     .into_par_iter()
-                    .map(|(stratum, range)| {
+                    .map(|(replicate, range)| {
                         tables(
-                            sets[*stratum]
+                            sets[*replicate]
                                 .coefficients
                                 .slice(ndarray::s![range.clone(), ..]),
                         )
@@ -441,10 +403,10 @@ impl CoefficientLaw {
                     .collect::<Result<Vec<T>, String>>()?;
                 let weighted: Vec<(usize, f64, Vec<f64>)> = wave
                     .iter()
-                    .map(|(stratum, range)| {
-                        let block = &sets[*stratum].log_weight[range.clone()];
-                        let (rescale, weight) = weights.admit(*stratum, block);
-                        (*stratum, rescale, weight)
+                    .map(|(replicate, range)| {
+                        let block = &sets[*replicate].log_weight[range.clone()];
+                        let (rescale, weight) = weights.admit(*replicate, block);
+                        (*replicate, rescale, weight)
                     })
                     .collect();
                 states
@@ -462,10 +424,10 @@ impl CoefficientLaw {
                                 })
                             })
                             .collect();
-                        for (sums, (stratum, rescale, _)) in sums.into_iter().zip(&weighted) {
+                        for (sums, (replicate, rescale, _)) in sums.into_iter().zip(&weighted) {
                             for (&functional, block) in state.pending_moments.iter().zip(sums.moments)
                             {
-                                let kept = &mut state.sums[stratum * width + functional];
+                                let kept = &mut state.sums[replicate * width + functional];
                                 if *rescale != 1.0 {
                                     *kept = kept.scaled(*rescale);
                                 }
@@ -479,16 +441,13 @@ impl CoefficientLaw {
             }
             if let Some(empty) = weights.log_scale.iter().position(|scale| !scale.is_finite()) {
                 return Err(format!(
-                    "coefficient law: replicate lattice {} of component {} accumulated no node \
-                     inside the fit's cone",
-                    empty % replicates,
-                    empty / replicates
+                    "coefficient law: replicate lattice {empty} accumulated no node inside the \
+                     fit's cone"
                 ));
             }
-            let node_weights =
-                (!banded.is_empty()).then(|| weights.normalized(self.components.len()));
+            let node_weights = (!banded.is_empty()).then(|| weights.normalized());
             let rounding = accumulation_growth(self.mean.len() + 2);
-            let last_pass = strata * self.nodes_after(pass) >= MAXIMUM_NODES;
+            let last_pass = replicates * self.nodes_after(pass) >= MAXIMUM_NODES;
             states
                 .par_iter_mut()
                 .enumerate()
@@ -502,7 +461,7 @@ impl CoefficientLaw {
                             "coefficient law: functional {functional} of row {row} did not \
                              certify: after {} nodes its replicate standard error is {error:.3e} \
                              of its posterior standard deviation, above {RELATIVE_ACCURACY:.1e}",
-                            strata * self.nodes_after(pass),
+                            replicates * self.nodes_after(pass),
                         ));
                     }
                     Ok(())
@@ -589,7 +548,7 @@ impl BlockSums {
 /// Each result is taken at the first pass that certifies it, so it does not depend on which others
 /// are integrated beside it: asking for a band or a further surface never moves a reported mean.
 struct RowState {
-    /// `stratum · width + functional`, each stratum on its own weight scale.
+    /// `replicate · width + functional`, each replicate on its own weight scale.
     sums: Vec<PosteriorMoment>,
     /// Each band's functional at every admitted node, until the band certifies.
     values: Vec<Vec<f64>>,
@@ -600,11 +559,11 @@ struct RowState {
     out: IntegratedRow,
 }
 
-/// The weights of the nodes admitted so far. A stratum is one replicate lattice of one component.
+/// The weights of the nodes admitted so far.
 struct NodeWeights {
-    /// The largest log weight of each stratum, the scale its moments are kept on.
+    /// The largest log weight of each replicate, the scale its moments are kept on.
     log_scale: Vec<f64>,
-    /// `(stratum, log weight)` in the order rows see the nodes.
+    /// `(replicate, log weight)` in the order rows see the nodes.
     nodes: Vec<(usize, f64)>,
 }
 
@@ -615,33 +574,30 @@ struct NormalizedWeights {
 }
 
 impl NodeWeights {
-    /// Admit a block of one stratum: the factor its kept sums are rescaled by, and the block's
+    /// Admit a block of one replicate: the factor its kept sums are rescaled by, and the block's
     /// weights on the new scale.
-    fn admit(&mut self, stratum: usize, block: &[f64]) -> (f64, Vec<f64>) {
-        let before = self.log_scale[stratum];
+    fn admit(&mut self, replicate: usize, block: &[f64]) -> (f64, Vec<f64>) {
+        let before = self.log_scale[replicate];
         let scale = block.iter().copied().fold(before, f64::max);
-        self.log_scale[stratum] = scale;
-        self.nodes.extend(block.iter().map(|&log_weight| (stratum, log_weight)));
+        self.log_scale[replicate] = scale;
+        self.nodes.extend(block.iter().map(|&log_weight| (replicate, log_weight)));
         let rescale = if before == scale { 1.0 } else { (before - scale).exp() };
         (rescale, block.iter().map(|log_weight| (log_weight - scale).exp()).collect())
     }
 
-    /// Every component carries equal mass in every replicate, and each replicate sums to one.
-    fn normalized(&self, components: usize) -> NormalizedWeights {
-        let strata = self.log_scale.len();
-        let replicates = strata / components;
-        let mut mass = vec![0.0_f64; strata];
-        for &(stratum, log_weight) in &self.nodes {
-            mass[stratum] += (log_weight - self.log_scale[stratum]).exp();
+    /// Each replicate sums to one.
+    fn normalized(&self) -> NormalizedWeights {
+        let mut mass = vec![0.0_f64; self.log_scale.len()];
+        for &(replicate, log_weight) in &self.nodes {
+            mass[replicate] += (log_weight - self.log_scale[replicate]).exp();
         }
         NormalizedWeights {
-            replicate: self.nodes.iter().map(|(stratum, _)| stratum % replicates).collect(),
+            replicate: self.nodes.iter().map(|&(replicate, _)| replicate).collect(),
             weight: self
                 .nodes
                 .iter()
-                .map(|&(stratum, log_weight)| {
-                    (log_weight - self.log_scale[stratum]).exp()
-                        / (mass[stratum] * components as f64)
+                .map(|&(replicate, log_weight)| {
+                    (log_weight - self.log_scale[replicate]).exp() / mass[replicate]
                 })
                 .collect(),
         }
@@ -729,17 +685,11 @@ impl RowState {
         rounding: f64,
     ) -> (PosteriorMoment, f64) {
         let width = self.out.moments.len();
-        let components = self.sums.len() / (width * replicates);
         let mut pooled = PosteriorMoment::EMPTY;
         let mut means = Vec::with_capacity(replicates);
         let mut deviations = Vec::with_capacity(replicates);
         for replicate in 0..replicates {
-            let mut law = PosteriorMoment::EMPTY;
-            for component in 0..components {
-                let stratum = component * replicates + replicate;
-                law.merge(1.0, self.sums[stratum * width + functional].normalized());
-            }
-            let law = law.normalized();
+            let law = self.sums[replicate * width + functional].normalized();
             means.push(law.mean());
             deviations.push(law.variance().sqrt());
             pooled.merge(1.0, law);
@@ -812,11 +762,11 @@ mod tests {
     use ndarray::array;
 
     fn normal_law(mean: Array1<f64>, covariance: Array2<f64>) -> CoefficientLaw {
-        let component = Component::normal(mean.clone(), &covariance).expect("normal component");
+        let shape = Shape::normal(mean.clone(), &covariance).expect("a normal law");
         CoefficientLaw {
             mean,
             covariance,
-            components: vec![component],
+            shape,
             passes: std::array::from_fn(|_| OnceLock::new()),
         }
     }
