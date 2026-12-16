@@ -326,12 +326,12 @@ pub enum FitResult {
 impl FitResult {
     /// What the fit itself found to differ from the request, for the reader of its notes.
     pub(crate) fn advisories(&self) -> Vec<String> {
-        match self {
-            Self::BernoulliMarginalSlope(result) => {
-                result.cross_block_warnings.iter().map(|warning| warning.advisory()).collect()
-            }
-            _ => Vec::new(),
-        }
+        let dropped = match self {
+            Self::BernoulliMarginalSlope(result) => &result.cross_block_warnings,
+            Self::SurvivalMarginalSlope(result) => &result.cross_block_warnings,
+            _ => return Vec::new(),
+        };
+        dropped.iter().map(|warning| warning.advisory()).collect()
     }
 }
 

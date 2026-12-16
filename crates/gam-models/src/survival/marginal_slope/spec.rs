@@ -236,6 +236,8 @@ pub struct SurvivalMarginalSlopeFitResult {
     pub time_wiggle_ncols: usize,
     pub score_warp_runtime: Option<DeviationRuntime>,
     pub link_dev_runtime: Option<DeviationRuntime>,
+    /// The requested flex blocks the other terms already reproduce.
+    pub cross_block_warnings: Vec<crate::bms::CrossBlockIdentifiabilityWarning>,
 }
 
 impl SurvivalMarginalSlopeFitResult {

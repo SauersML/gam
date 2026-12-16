@@ -1779,6 +1779,7 @@ fn fit_expanded_formula_to_payload(
         FitRequest::SurvivalMarginalSlope(ms_request) => {
             let frailty = ms_request.spec.frailty.clone();
             let fit_result = fit_model(FitRequest::SurvivalMarginalSlope(ms_request))?;
+            inference_notes.advisories.extend(fit_result.advisories());
             let ms_result = match fit_result {
                 FitResult::SurvivalMarginalSlope(result) => result,
                 _ => {

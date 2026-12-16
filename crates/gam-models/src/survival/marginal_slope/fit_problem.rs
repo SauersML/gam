@@ -3,7 +3,7 @@
 //! every solve of it is built from.
 
 use super::*;
-use crate::bms::{DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration, LatentMeasureKind};
+use crate::bms::{CrossBlockIdentifiabilityWarning, DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration, LatentMeasureKind};
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
     joint_rho_resolvability_domain, penalized_block_rho_domain,
@@ -214,6 +214,8 @@ fn chosen_calibration(
 pub(super) struct ExtraBlocks {
     pub(super) score_warp: Option<PerZScoreWarpPrepared>,
     pub(super) link_dev: Option<DeviationPrepared>,
+    /// The blocks the other terms already reproduce.
+    pub(super) dropped: Vec<CrossBlockIdentifiabilityWarning>,
 }
 
 /// The one-step pilot's reading of the training rows, which the extra blocks are
@@ -235,6 +237,7 @@ impl ExtraBlocks {
         spec: &SurvivalMarginalSlopeTermSpec,
         pilot: &PilotGeometry<'_>,
     ) -> Result<Self, FitFailure> {
+        let mut dropped = Vec::new();
         // The scalar warp is orthogonalised before it is striped over the scores, so
         // every stripe carries the same residual basis.
         let score_warp = spec
@@ -243,7 +246,13 @@ impl ExtraBlocks {
             .map(|config| -> Result<PerZScoreWarpPrepared, FitFailure> {
                 let mut base = build_score_warp_deviation_block_from_seed(pilot.z_primary, config)
                     .map_err(crate::gamlss::wiggle_basis_failure)?;
-                pilot.orthogonalize("score warp", &mut base, pilot.z_primary, config, &[])?;
+                dropped.extend(pilot.orthogonalize(
+                    "score_warp",
+                    &mut base,
+                    pilot.z_primary,
+                    config,
+                    &[],
+                )?);
                 stripe_score_warp_across_z_coords(base.block, base.runtime, &spec.z)
                     .map_err(FitFailure::invariant)
             })
@@ -263,17 +272,17 @@ impl ExtraBlocks {
                     .map(|warp| warp.runtime.design(pilot.z_primary))
                     .transpose()
                     .map_err(FitFailure::invariant)?;
-                pilot.orthogonalize(
-                    "link deviation",
+                dropped.extend(pilot.orthogonalize(
+                    "link_deviation",
                     &mut prepared,
                     pilot.eta,
                     config,
                     warp_basis.as_slice(),
-                )?;
+                )?);
                 Ok(prepared)
             })
             .transpose()?;
-        Ok(Self { score_warp, link_dev })
+        Ok(Self { score_warp, link_dev, dropped })
     }
 
     /// Each block's design and dense penalties, in block order.
@@ -307,15 +316,15 @@ impl ExtraBlocks {
 impl PilotGeometry<'_> {
     /// Reparameterises a flex block onto the directions its anchors do not span. A
     /// fully aliased block keeps its columns: the identifiability audit of the
-    /// joint design attributes and drops them.
+    /// joint design attributes and drops them. That block is returned.
     fn orthogonalize(
         &self,
-        label: &str,
+        candidate_label: &'static str,
         block: &mut DeviationPrepared,
         argument: &Array1<f64>,
         config: &DeviationBlockConfig,
         flex_anchors: &[Array2<f64>],
-    ) -> Result<(), FitFailure> {
+    ) -> Result<Option<CrossBlockIdentifiabilityWarning>, FitFailure> {
         let mut anchors = Vec::with_capacity(2 + flex_anchors.len());
         for design in [self.location_anchor, self.slope_design] {
             let dense = design
@@ -334,10 +343,15 @@ impl PilotGeometry<'_> {
             argument,
         )
         .map_err(FitFailure::unclassified)?;
-        if let FlexCompileOutcome::FullyAliased { reason } = outcome {
-            log::debug!("[survival-marginal-slope] the {label} block is fully aliased: {reason}");
-        }
-        Ok(())
+        Ok(match outcome {
+            FlexCompileOutcome::Reparameterised => None,
+            FlexCompileOutcome::FullyAliased { reason } => Some(CrossBlockIdentifiabilityWarning {
+                candidate_label,
+                anchor_summary: "time+marginal+slope".to_string()
+                    + if flex_anchors.is_empty() { "" } else { "+score_warp" },
+                reason,
+            }),
+        })
     }
 }
 

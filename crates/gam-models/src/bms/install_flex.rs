@@ -25,7 +25,7 @@ pub enum FlexCompileOutcome {
     FullyAliased { reason: String },
 }
 
-/// Structured warning surfaced by the BMS family when a candidate flex
+/// Structured warning surfaced by a marginal-slope fit when a candidate flex
 /// block is fully aliased by its anchor union and gets dropped.
 #[derive(Clone, Debug)]
 pub struct CrossBlockIdentifiabilityWarning {
