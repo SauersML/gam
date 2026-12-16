@@ -13,6 +13,7 @@
 //! so every call site is untouched.
 
 use super::*;
+use ndarray::ShapeBuilder;
 
 impl<'a> RemlState<'a> {
     /// Adaptive, block-local Laplace-to-sampling fallback for the inner
@@ -94,23 +95,19 @@ impl<'a> RemlState<'a> {
     /// because a latch on the first engaged evaluation made the fitted criterion
     /// a function of where the search started.
     ///
-    /// Per-bundle-cached wrapper around [`Self::block_local_quadrature_correction_compute`].
+    /// The correction at `rho`, integrated once per ρ of the fit.
     ///
-    /// The block-local correction is a deterministic function of this bundle's
-    /// converged inner state and ρ alone, but the outer loop evaluates the
-    /// objective at one ρ up to three times (value, value+gradient,
-    /// value+gradient+Hessian) sharing the SAME `bundle`. Hoist it onto
-    /// `bundle.block_local_correction` so the eigendecomposition and the
-    /// quadrature run once per inner solution and every consumer at that ρ
-    /// reads the identical value+gradient (exact hoist — #784, #1082).
+    /// A fit evaluates its criterion at one ρ many times: for the value, the
+    /// gradient and the Hessian, and again in the certificate, the
+    /// finalization and the inference, each from an inner solve of its own.
+    /// [`BlockCorrectionStore`] hands them one correction (#784, #1082).
     ///
     /// `want_hessian` says whether the evaluation asks for the ρ-Hessian. Its
     /// second-order pass over the nodes is paid only then: a value or
     /// value+gradient evaluation (a line search, the ρ-posterior sampler's
     /// leapfrog steps) never reads it.
     ///
-    /// `own_value_band` is the value band the Laplace evaluation this correction
-    /// splices into carries by itself (see [`laplace_value_band`]). It is the
+    /// `laplace` is the evaluation this correction splices into. Its band is the
     /// order target wherever the admission certified none (#3004).
     pub(crate) fn block_local_quadrature_correction(
         &self,
@@ -118,14 +115,11 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         n_ext: usize,
         want_hessian: bool,
-        own_value_band: f64,
+        laplace: LaplaceValue,
     ) -> Result<TkCorrectionTerms, EstimationError> {
-        // This is the ONE seam every spliced evaluation passes through, fresh or
-        // cached, so it is where the quadrature's certified error is published to
-        // the certificate (#3004). Publishing at the computing site instead would
-        // leave the second and third assembles at one ρ — which share the bundle
-        // and hit the cache — with no quadrature term in their `band_f`, exactly
-        // the way the audit record went missing before #2623.
+        // The ONE seam every spliced evaluation passes through, integrated or
+        // stored, so it is where the quadrature's certified error is published to
+        // the certificate (#3004).
         let publish = |quadrature_error: f64| {
             crate::estimate::outer_eval_capture::record_certificate_quadrature(
                 crate::estimate::outer_eval_capture::QuadratureCharge {
@@ -133,21 +127,19 @@ impl<'a> RemlState<'a> {
                 },
             );
         };
-        // A deferred search prices the Laplace criterion, which is not this
-        // bundle's correction once the admission is decided, so it is not cached.
-        if self.block_correction_admission_deferred() {
-            let (terms, quadrature_error) = self.block_local_quadrature_correction_compute(
-                rho,
-                bundle,
-                n_ext,
-                want_hessian,
-                own_value_band,
-            )?;
-            publish(quadrature_error);
-            return Ok(terms);
-        }
-        if let Some(entry) = bundle.block_local_correction.get(n_ext, want_hessian) {
-            // Re-publish the audit record the computing call wrote: the window
+        // A deferred search prices the Laplace criterion, which is not the
+        // correction once the admission is decided, so it is not stored.
+        let key = if self.block_correction_admission_deferred() {
+            None
+        } else {
+            super::rho_key::sanitized_rhokey(rho)
+        };
+        let stored = key.as_ref().and_then(|key| {
+            self.block_corrections
+                .find(&self.inner_problem_identity(), key, n_ext, want_hessian, laplace)
+        });
+        if let Some(entry) = stored {
+            // Re-publish the audit record the integrating call wrote: the window
             // was cleared at the start of THIS assemble call, so without this a
             // ρ whose splice engaged reads back as declined on every assemble
             // after the first (#2623).
@@ -162,18 +154,24 @@ impl<'a> RemlState<'a> {
             bundle,
             n_ext,
             want_hessian,
-            own_value_band,
+            laplace.band,
         )?;
         publish(quadrature_error);
-        bundle
-            .block_local_correction
-            .store(super::BlockLocalCorrectionCache {
-                n_ext,
-                terms: std::sync::Arc::new(terms.clone()),
-                carries_hessian: want_hessian,
-                audit: crate::estimate::outer_eval_capture::last_quadrature_marginal_record(),
-                quadrature_error,
-            });
+        if let Some(key) = key {
+            // The identity is read again: this call may have latched the block.
+            self.block_corrections.insert(
+                self.inner_problem_identity(),
+                key,
+                BlockCorrectionEntry {
+                    n_ext,
+                    laplace,
+                    terms: Arc::new(terms.clone()),
+                    carries_hessian: want_hessian,
+                    audit: crate::estimate::outer_eval_capture::last_quadrature_marginal_record(),
+                    quadrature_error,
+                },
+            );
+        }
         Ok(terms)
     }
 
@@ -707,6 +705,14 @@ impl<'a> RemlState<'a> {
             }
         });
 
+        let canonical_rows = super::canonical_rows::CanonicalRows::new(
+            likelihood,
+            &inverse_link,
+            eta_hat.view(),
+            self.weights.view(),
+            phi,
+        )
+        .map(Arc::new);
         let target = Gam784BlockTarget {
             x_transformed: x_dense.as_ref(),
             block_design: Gam784BlockDesign::new(x_dense.as_ref(), &block_vecs),
@@ -718,6 +724,7 @@ impl<'a> RemlState<'a> {
             y: self.y.to_owned(),
             prior_weights: self.weights.to_owned(),
             row_measures: crate::pirls::DevianceRowMeasure::rows(self.weights.view(), -phi.ln()),
+            canonical_rows,
             likelihood: likelihood.clone(),
             inverse_link,
             phi,
@@ -764,7 +771,7 @@ impl<'a> RemlState<'a> {
         // the criterion at a ρ of its own choosing, with no certified optimum
         // behind it — the target is the band the evaluated Laplace value carries
         // at THIS ρ, formed from the channels it was summed from and its inner
-        // mode's residual ([`laplace_value_band`]). That is the same quantity the
+        // mode's residual ([`LaplaceValue`]). That is the same quantity the
         // certificate charges, read at the evaluation instead of at an optimum;
         // it omits the inner factor's forward error, so it is never looser than
         // the certificate's band. Declining there made every such route price
@@ -833,16 +840,7 @@ impl<'a> RemlState<'a> {
             && (matches!(
                 pirls_result.exported_laplace_curvature,
                 crate::pirls::ExportedLaplaceCurvature::ObservedExact
-            ) || matches!(
-                (&reml_spec(likelihood).response, &target.inverse_link),
-                (
-                    ResponseFamily::Poisson,
-                    InverseLink::Standard(StandardLink::Log)
-                ) | (
-                    ResponseFamily::Binomial,
-                    InverseLink::Standard(StandardLink::Logit)
-                )
-            ));
+            ) || target.canonical_rows.is_some());
         let axis_split = match &latched_quadrature {
             Some(latch) => latch.axis_split,
             None => m >= 2 && exact_curvature,
@@ -854,13 +852,12 @@ impl<'a> RemlState<'a> {
                 },
             });
         }
-        // Whether `Δ_b` has a closed-form ρ-Hessian on this fit, and how its row
-        // curvature is read off the mode. It reads only the family, the link,
-        // the inner solve's curvature contract and the latched block shape, so
-        // it is one answer for the whole fit.
-        let hessian_support = super::block_correction_hessian::block_correction_row_curvature(
+        // Whether `Δ_b` has a closed-form ρ-Hessian on this fit. It reads only
+        // the family, the link, the inner solve's curvature contract and the
+        // latched block shape, so it is one answer for the whole fit.
+        let hessian_support = super::block_correction_hessian::block_correction_hessian_support(
             pirls_result,
-            &target.inverse_link,
+            &target,
             axis_split,
             m,
         );
@@ -1281,7 +1278,7 @@ impl<'a> RemlState<'a> {
         // smoothing-corrected covariance refuses with that reason. An
         // evaluation that does not ask for the Hessian does not pay for it.
         let cost_hessian = match &hessian_support {
-            Ok(curvature) if want_hessian => {
+            Ok(()) if want_hessian => {
                 let piece_rules: Vec<super::block_correction_hessian::PieceRule<'_>> = pieces
                     .iter()
                     .map(|piece| match &piece.composite_nodes {
@@ -1296,7 +1293,6 @@ impl<'a> RemlState<'a> {
                 let second_order = super::block_correction_hessian::block_correction_cost_hessian(
                     &target,
                     &super::block_correction_hessian::BlockCorrectionHessianInputs {
-                        curvature: *curvature,
                         axis_split,
                         piece_rules: &piece_rules,
                         evals: &evals,
@@ -1608,6 +1604,7 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
         weights_obs_log_abs: target.weights_obs_log_abs.clone(),
         y: target.y.clone(),
         row_measures: target.row_measures.clone(),
+        canonical_rows: target.canonical_rows.clone(),
         prior_weights: target.prior_weights.clone(),
         likelihood: target.likelihood.clone(),
         inverse_link: target.inverse_link.clone(),
@@ -1999,7 +1996,7 @@ fn mixed_axis_term(
     let mut e_t = Array1::<f64>::zeros(m);
     let mut e_tt = Array2::<f64>::zeros((m, m));
     let mut e_neg_score = Array1::<f64>::zeros(n);
-    let mut e_t_neg_score = Array2::<f64>::zeros((n, m));
+    let mut e_t_neg_score = Array2::<f64>::zeros((n, m).f());
     let fixed_bytes = n
         .saturating_mul(m + 1)
         .saturating_mul(std::mem::size_of::<f64>());
@@ -2023,10 +2020,10 @@ fn mixed_axis_term(
                 }
             }
             e_neg_score.scaled_add(weight, &score);
-            for r in 0..m {
-                e_t_neg_score
-                    .column_mut(r)
-                    .scaled_add(weight * t[r], &score);
+            for (mut column, &t_r) in e_t_neg_score.columns_mut().into_iter().zip(&t) {
+                if t_r != 0.0 {
+                    column.scaled_add(weight * t_r, &score);
+                }
             }
         }
         Ok(())
@@ -2360,24 +2357,171 @@ mod block_axis_order_tests {
     }
 }
 
-/// The value band a Laplace evaluation carries by itself (#3004): the rounding of
-/// the channels `V` is summed from, `γ_{n+p²}·(|fixed_β| + |log|H_β|| + |log|S|₊| +
-/// |kkt|)`, plus the error `|½·rᵀH_β⁻¹r|` its inner mode's residual leaves in `V`,
-/// the `channels` and `inner_residual` terms of the certificate's
-/// `ObjectiveBand`. The inner factor's forward error is not in hand here and is
-/// left out, which only tightens the band.
-pub(crate) fn laplace_value_band(
-    components: &super::reml_outer_engine::RemlCriterionComponents,
-    inner_residual_energy: Option<f64>,
-    n_obs: usize,
-    p_coefficients: usize,
-) -> f64 {
-    gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients)
-        * (components.fixed_beta.abs()
-            + components.logdet_h.abs()
-            + components.logdet_s.abs()
-            + components.kkt.abs())
-        + inner_residual_energy
+/// The Laplace criterion of one evaluation, before any block correction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaplaceValue {
+    value: f64,
+    /// The rounding of the channels `V` is summed from, `γ_{n+p²}·(|fixed_β| +
+    /// |log|H_β|| + |log|S|₊| + |kkt|)`, plus the error `|½·rᵀH_β⁻¹r|` its inner
+    /// mode's residual leaves in `V`: the `channels` and `inner_residual` terms of
+    /// the certificate's `ObjectiveBand` (#3004). The inner factor's forward error
+    /// is not in hand here and is left out, which only tightens the band.
+    band: f64,
+}
+
+impl LaplaceValue {
+    pub(crate) fn of(
+        result: &super::reml_outer_engine::RemlLamlResult,
+        n_obs: usize,
+        p_coefficients: usize,
+    ) -> Self {
+        let components = &result.criterion_components;
+        let rounding = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients)
+            * (components.fixed_beta.abs()
+                + components.logdet_h.abs()
+                + components.logdet_s.abs()
+                + components.kkt.abs());
+        let inner_residual = result
+            .ift_residual_energy
             .filter(|energy| energy.is_finite())
-            .map_or(0.0, f64::abs)
+            .map_or(0.0, f64::abs);
+        Self {
+            value: result.cost,
+            band: rounding + inner_residual,
+        }
+    }
+
+    /// Whether the two were evaluated at one inner mode, as far as either
+    /// resolves: a likelihood with several modes at one ρ has a correction at
+    /// each.
+    fn agrees_with(self, other: Self) -> bool {
+        (self.value - other.value).abs() <= self.band + other.band
+    }
+}
+
+/// The corrections integrated so far for one problem, by ρ.
+#[derive(Default)]
+pub(crate) struct BlockCorrectionStore(
+    std::sync::Mutex<Option<(InnerProblemIdentity, HashMap<Vec<u64>, BlockCorrectionEntry>)>>,
+);
+
+#[derive(Clone)]
+struct BlockCorrectionEntry {
+    /// The external-coordinate count the terms were laid out for.
+    n_ext: usize,
+    laplace: LaplaceValue,
+    terms: Arc<TkCorrectionTerms>,
+    /// Whether `terms` was integrated for an evaluation that asked for the
+    /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
+    /// `None` because the correction declined or has none on this fit.
+    carries_hessian: bool,
+    /// The #2623 ρ-block audit record of the integration. `None` when the splice
+    /// declined or the audit was disarmed.
+    audit: Option<crate::estimate::outer_eval_capture::QuadratureMarginalAudit>,
+    /// The certified paired-rule error of the quadrature in `V`'s own units
+    /// (#3004), `0.0` when the splice declined.
+    quadrature_error: f64,
+}
+
+impl BlockCorrectionStore {
+    fn find(
+        &self,
+        problem: &InnerProblemIdentity,
+        rho: &[u64],
+        n_ext: usize,
+        want_hessian: bool,
+        laplace: LaplaceValue,
+    ) -> Option<BlockCorrectionEntry> {
+        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, entries) = held.as_ref().filter(|(held, _)| held == problem)?;
+        entries
+            .get(rho)
+            .filter(|entry| {
+                entry.n_ext == n_ext
+                    && (entry.carries_hessian || !want_hessian)
+                    && entry.laplace.agrees_with(laplace)
+            })
+            .cloned()
+    }
+
+    fn insert(&self, problem: InnerProblemIdentity, rho: Vec<u64>, entry: BlockCorrectionEntry) {
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match held.as_mut().filter(|(held, _)| *held == problem) {
+            Some((_, entries)) => {
+                entries.insert(rho, entry);
+            }
+            None => *held = Some((problem, HashMap::from([(rho, entry)]))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod block_correction_store_tests {
+    use super::super::super::tests::{binomial_logit_glm_spec, build_logit_state, logit_reset_fixture};
+    use super::*;
+
+    fn entry(carries_hessian: bool, laplace: LaplaceValue) -> BlockCorrectionEntry {
+        BlockCorrectionEntry {
+            n_ext: 0,
+            laplace,
+            terms: Arc::new(TkCorrectionTerms { value: 0.25, gradient: None, hessian: None }),
+            carries_hessian,
+            audit: None,
+            quadrature_error: 0.0,
+        }
+    }
+
+    #[test]
+    fn an_entry_serves_its_own_problem_mode_and_order_only() {
+        let (y, w, x, s0) = logit_reset_fixture();
+        let config = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
+        let state = build_logit_state(&y, &w, &x, &s0, &config);
+        let store = BlockCorrectionStore::default();
+        let (problem, rho) = (state.inner_problem_identity(), vec![7_u64]);
+        let at = LaplaceValue { value: 10.0, band: 1e-9 };
+        let serves = |problem: &InnerProblemIdentity, rho: &[u64], n_ext, want_hessian, laplace| {
+            store.find(problem, rho, n_ext, want_hessian, laplace).is_some()
+        };
+        assert!(!serves(&problem, &rho, 0, false, at));
+        store.insert(problem.clone(), rho.clone(), entry(false, at));
+        assert!(serves(&problem, &rho, 0, false, at));
+        assert!(serves(&problem, &rho, 0, false, LaplaceValue { value: 10.0 + 1.5e-9, ..at }));
+        assert!(!serves(&problem, &rho, 0, false, LaplaceValue { value: 10.1, ..at }), "another mode");
+        assert!(!serves(&problem, &rho, 0, true, at), "integrated without the Hessian");
+        assert!(!serves(&problem, &rho, 1, false, at), "another layout");
+        assert!(!serves(&problem, &[8], 0, false, at), "another ρ");
+        store.insert(problem.clone(), rho.clone(), entry(true, at));
+        assert!(serves(&problem, &rho, 0, true, at) && serves(&problem, &rho, 0, false, at));
+
+        // A block latched since is another criterion, and drops what was held.
+        state.block_correction_admission.store(1, Ordering::Relaxed);
+        let latched = state.inner_problem_identity();
+        assert!(!serves(&latched, &rho, 0, false, at));
+        store.insert(latched.clone(), vec![9], entry(true, at));
+        assert!(serves(&latched, &[9], 0, true, at) && !serves(&problem, &rho, 0, false, at));
+    }
+
+    /// The reset between a search and its certificate drops the inner solve,
+    /// not the correction integrated at that ρ.
+    #[test]
+    fn a_reset_does_not_integrate_the_same_rho_again() {
+        let (y, w, x, s0) = logit_reset_fixture();
+        let config = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
+        let state = build_logit_state(&y, &w, &x, &s0, &config);
+        let rho = ndarray::array![0.4];
+        let key = super::super::super::rho_key::sanitized_rhokey(&rho).expect("a finite ρ");
+        let stored = || {
+            let held = state.block_corrections.0.lock().expect("the store's lock");
+            let (_, entries) = held.as_ref().expect("a problem");
+            Arc::clone(&entries[&key].terms)
+        };
+        state.compute_cost_and_gradient(&rho).expect("evaluation");
+        let first = stored();
+        // The second solve at `rho` starts from the mode at another ρ, so it
+        // takes another path to the same one.
+        state.reset_outer_seed_state();
+        state.compute_cost_and_gradient(&ndarray::array![1.3]).expect("evaluation elsewhere");
+        state.compute_cost_and_gradient(&rho).expect("evaluation after the reset");
+        assert!(Arc::ptr_eq(&first, &stored()));
+    }
 }

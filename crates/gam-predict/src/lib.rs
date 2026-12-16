@@ -58,7 +58,7 @@ use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::utils::predict_gam_dimension_mismatch_message;
 use gam_math::probability::{is_binomial_trial_count, normal_cdf};
 use gam_models::family_runtime::{
-    FamilyStrategy, ResolvedFamilyStrategy, strategy_for_family, strategy_for_spec,
+    ResolvedFamilyStrategy, strategy_for_family, strategy_for_spec,
     strategy_from_fit,
 };
 use gam_models::inference::model::{
@@ -1421,7 +1421,7 @@ fn eta_standard_errors_from_backend(
 /// the cached `d1` array instead of re-evaluating the (often nonlinear)
 /// inverse-link jet a second time.
 fn inverse_link_mean_and_d1(
-    strategy: &(dyn FamilyStrategy + Sync),
+    strategy: &ResolvedFamilyStrategy,
     eta: ndarray::ArrayView1<'_, f64>,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -1739,7 +1739,7 @@ fn predict_gam_posterior_mean_from_backend(
     beta: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     backend: &PredictionCovarianceBackend<'_>,
-    strategy: &(dyn FamilyStrategy + Sync),
+    strategy: &ResolvedFamilyStrategy,
     extrapolation_variance: Option<&Array1<f64>>,
     label: &str,
 ) -> Result<PredictPosteriorMeanResult, EstimationError> {
@@ -2913,7 +2913,10 @@ where
     let z_lower_per_row = Array1::<f64>::from_elem(n_rows, z_central);
     let z_upper_per_row = Array1::<f64>::from_elem(n_rows, z_central);
     let (eta_lower, eta_upper) = if let Some(fit) = constrained_fit {
-        constrained_linear_predictor_intervals(fit, &x, offset, level, requested_mode)?
+        // The truncated law is normal. It gets the tails that `z_central` cuts off the normal, so a
+        // bound out of reach leaves the interval of the free fit.
+        let normal_level = 1.0 - 2.0 * gam_math::probability::normal_cdf(-z_central);
+        constrained_linear_predictor_intervals(fit, &x, offset, normal_level, requested_mode)?
     } else {
         (
             Array1::from_iter(
@@ -4860,6 +4863,55 @@ mod tests {
             pred.eta_upper[0],
             expected_upper
         );
+    }
+
+    /// A bound out of reach is no information. Such a fit took the normal quantile where the free
+    /// one takes Student's: 12 % too narrow on the ten residual degrees of freedom here.
+    #[test]
+    fn a_bound_out_of_reach_keeps_the_interval_of_the_free_fit() {
+        use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+        let noise = [0.3, -0.2, 0.1, 0.4, -0.5, 0.2, -0.1, -0.3, 0.5, 0.0, -0.4, 0.1];
+        let records = (0..12)
+            .map(|row| {
+                let x = row as f64 / 11.0;
+                vec![(x + noise[row]).to_string(), x.to_string()].into()
+            })
+            .collect();
+        let columns = ["y", "x"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(columns, records)
+            .expect("encode twelve rows");
+        let config = FitConfig { family: Some("gaussian".to_string()), ..FitConfig::default() };
+        let options = PredictUncertaintyOptions {
+            confidence_level: 0.95,
+            covariance_mode: InferenceCovarianceMode::Conditional,
+            includeobservation_interval: false,
+            ..PredictUncertaintyOptions::default()
+        };
+        let [free, bounded] = ["", "min=-100, max=100, "].map(|bounds| {
+            let formula = format!("y ~ linear(x, {bounds}double_penalty=false)");
+            let Ok(FitResult::Standard(fitted)) = fit_from_formula(&formula, &data, &config) else {
+                panic!("`{formula}` is a standard Gaussian fit");
+            };
+            let fit = &fitted.fit;
+            let geometry = fit.geometry.as_ref();
+            assert_eq!(
+                geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some()),
+                !bounds.is_empty(),
+            );
+            let family = fit.likelihood_family.clone().expect("the fit names its family");
+            let offset = Array1::zeros(12);
+            let design = fitted.design.design.clone();
+            predict_gamwith_uncertainty(design, fit.beta.view(), offset.view(), family, fit, &options)
+                .expect("an interval at the fitted rows")
+        });
+        for (free, bounded) in [
+            (&free.mean_lower, &bounded.mean_lower),
+            (&free.mean_upper, &bounded.mean_upper),
+        ] {
+            for (free, bounded) in free.iter().zip(bounded) {
+                assert!((free - bounded).abs() < 1e-8, "free {free}, bounded {bounded}");
+            }
+        }
     }
 
     #[test]

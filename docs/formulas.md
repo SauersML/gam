@@ -230,7 +230,13 @@ y ~ group(subject) + s(subject, time, bs="re")  # random intercept + slope
 `group(g)` and `s(g, bs="re")` add a random intercept per level of the
 grouping column. The column may be string- or integer-valued. Random slopes are
 supported with `s(x, group, bs="re")`, usually paired with `group(group)` for
-random intercepts.
+random intercepts. Where both columns are numbers, `group(group)` also says which
+one is the group; without it the term is refused.
+
+A population effect beside random curves, as in `y ~ x + s(x, g, bs="re")` or
+`y ~ s(x) + fs(x, g)`, has the standard error for the population that the groups were drawn
+from: it includes how much the groups differ. For the groups in the data alone, use
+`sz(g, x)`.
 
 ### How categorical terms are estimated {#factor-terms}
 
@@ -430,9 +436,13 @@ The basis dimension is `k = internal_knots + degree + 1`. Setting `k=` or
 `k = degree + 1` (zero interior knots), and never grows. Passing both `k`
 and `knots` is an error. A declared `domain=` also fixes the size. The cyclic default
 (`b` functions become `2b` on the same period), the factor-smooth marginal
-(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, each
-knot interval split once, unless a `domain=` or `knot_placement=` is given)
-and the harmonic `sphere` degree grow by the same loop. Thin-plate, Duchon,
+(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, unless a
+`domain=` or `knot_placement=` is given) and the harmonic `sphere` degree grow
+by the same loop. A tensor product splits the knot intervals of one margin at
+a time, so a surface that is rough along `z` only gets a fine basis along `z`
+only. It tries all margins together when no margin helps alone and the
+[basis check](diagnostics.md#basis_check-is-the-basis-big-enough) still finds
+structure in the residuals, as it does for a ridge across both covariates. Thin-plate, Duchon,
 `curv`, `mjs` and Wahba `sphere` smooths with automatic centers in at most
 three dimensions (farthest-point placement) grow their center count, also
 inside `by=`. These do not grow: an explicit `k`/`knots`, a `by=` smooth of

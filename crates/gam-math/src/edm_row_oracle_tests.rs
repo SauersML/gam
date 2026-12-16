@@ -270,11 +270,9 @@ fn generic_kernel_matches_closed_forms_on_noncanonical_cells() {
             check_cell(EdmVariance::Gaussian, Link::Log, 2.2, s, eta, ROUNDING);
         }
     }
-    // The log link keeps a Bernoulli mean in (0, 1) only for η < 0. Near the
-    // boundary the k-th channel carries terms of size (1 − μ)^{−k} that cancel
-    // at y = 1 (where ℓ′ ≡ 1), so the points stay where that conditioning is
-    // O(10³) and the rounding tolerance is meaningful.
-    for &eta in &[-3.0, -0.9, -0.3] {
+    // The log link keeps a Bernoulli mean in (0, 1) only for η < 0. At y = 1
+    // the score is constant, and no channel may grow as μ nears one.
+    for &eta in &[-3.0, -0.9, -0.3, -0.01] {
         for &y in &[0.0, 1.0] {
             check_cell(EdmVariance::Bernoulli, Link::Log, y, 1.0, eta, ROUNDING);
         }
