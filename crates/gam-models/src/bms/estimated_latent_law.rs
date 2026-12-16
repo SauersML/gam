@@ -1238,6 +1238,72 @@ mod tests {
         }
     }
 
+    /// Passes that skip rows end on the contexts and centres of passes that compare every
+    /// row with every centre, to the last bit. Few distinct values and repeated starting
+    /// centres put rows exactly as far from two centres; the first of them has the row.
+    #[test]
+    fn skipping_rows_changes_no_context_and_no_centre() {
+        let rows = 3000;
+        // Covariates, distinct values of each (none: continuous), and centres.
+        for (dim, levels, contexts) in
+            [(1, Some(5), 7), (2, Some(3), 6), (6, Some(4), 24), (1, None, 12), (5, None, 40)]
+        {
+            let mut state = 0x7135_u64;
+            let mut unit =
+                || (gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+            let points = Array2::from_shape_simple_fn((rows, dim), || match levels {
+                Some(levels) => (unit() * f64::from(levels)).floor(),
+                None => unit(),
+            });
+            let weights =
+                Array1::from_shape_simple_fn(rows, || if unit() < 0.1 { 0.0 } else { 0.5 + unit() });
+            let active: Vec<usize> = (0..rows).filter(|&row| weights[row] > 0.0).collect();
+            let start: Vec<Vec<f64>> =
+                active[..contexts].iter().map(|&row| points.row(row).to_vec()).collect();
+
+            let mut every = start.clone();
+            let mut expected = vec![usize::MAX; active.len()];
+            let (mut ties, mut passes) = (0, 0);
+            for _ in 0..LOCAL_LAW_MAX_LLOYD_PASSES {
+                passes += 1;
+                let next: Vec<usize> = active
+                    .iter()
+                    .map(|&row| {
+                        let d2: Vec<f64> = every
+                            .iter()
+                            .map(|center| squared_distance(points.row(row), center))
+                            .collect();
+                        let least = d2.iter().copied().fold(f64::INFINITY, f64::min);
+                        ties += usize::from(d2.iter().filter(|&&d2| d2 == least).count() > 1);
+                        d2.iter().position(|&d2| d2 == least).expect("a nearest centre")
+                    })
+                    .collect();
+                let moved = next != expected;
+                expected = next;
+                recompute_centers(
+                    &points,
+                    &weights,
+                    &active,
+                    expected.iter().copied(),
+                    &mut every,
+                );
+                if !moved {
+                    break;
+                }
+            }
+            assert!(passes > 2, "fixture precondition: rows move in {dim} covariates");
+            assert!(levels.is_none() || ties > 0, "fixture precondition: ties in {dim} covariates");
+
+            let mut centers = start;
+            let found = lloyd(&points, &weights, &active, &mut centers);
+            assert_eq!(found, expected, "contexts, {dim} covariates, levels {levels:?}");
+            let bits = |centers: &[Vec<f64>]| -> Vec<u64> {
+                centers.iter().flatten().map(|x| x.to_bits()).collect()
+            };
+            assert_eq!(bits(&centers), bits(&every), "centres, {dim} covariates, levels {levels:?}");
+        }
+    }
+
     /// gam#2926: a row's combined law carries every node once, strictly
     /// ascending, with the weights of the grids that share it summed, and a
     /// centre whose kernel weight underflowed to zero contributes nothing.
