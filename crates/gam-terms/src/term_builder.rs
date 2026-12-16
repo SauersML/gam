@@ -2275,12 +2275,14 @@ fn parse_tensor_k_list(
             cols.len()
         ));
     }
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let k: usize = entry
-            .parse()
-            .map_err(|err| format!("invalid tensor k '{entry}': {err}"))?;
-        out.push(k);
+    // `none` leaves the size of its margin to the default.
+    let mut out = heuristic_tensor_margin_knots(cols, ds, sizing_rows);
+    for (k, entry) in out.iter_mut().zip(entries) {
+        if !entry.eq_ignore_ascii_case("none") {
+            *k = entry
+                .parse()
+                .map_err(|err| format!("invalid tensor k '{entry}': {err}"))?;
+        }
     }
     Ok((out, false))
 }
@@ -4670,24 +4672,46 @@ pub(crate) fn build_smooth_basis(
                 .or_else(|| options.get("pca_basis_path"))
                 .or_else(|| options.get("path"))
                 .map(|raw| PathBuf::from(strip_quotes(raw)));
-            let Some(path) = path else {
-                return Err(TermBuilderError::incompatible_config(
-                    "pca smooth requires lazy_path=... on the formula path",
-                )
-                .to_string());
+            let k = option_usize(options, "k")?;
+            let basis_matrix = match (options.get("basis"), &path) {
+                (Some(raw), None) => {
+                    let basis = parse_number_rows("basis", raw)?;
+                    if basis.nrows() != cols.len() || k.is_some_and(|k| k != basis.ncols()) {
+                        return Err(TermBuilderError::incompatible_config(format!(
+                            "pca smooth: basis= has {} rows and {} columns; it needs one row for \
+                             each of the {} variables, and a k= can only repeat its columns",
+                            basis.nrows(),
+                            basis.ncols(),
+                            cols.len()
+                        ))
+                        .to_string());
+                    }
+                    basis
+                }
+                (None, Some(_)) => Array2::<f64>::zeros((cols.len(), k.unwrap_or(0))),
+                _ => {
+                    return Err(TermBuilderError::incompatible_config(
+                        "pca smooth needs its projection as basis=[[...], ...], one row per \
+                         variable, or the scores as lazy_path=, and not both",
+                    )
+                    .to_string());
+                }
             };
-            let k = option_usize_any(options, &["k"])?
-                .unwrap_or(0);
             let chunk_size = option_usize(options, "chunk_size")?.unwrap_or(DEFAULT_PCA_CHUNK_SIZE);
             Ok(SmoothBasisSpec::Pca {
                 feature_cols: cols.to_vec(),
-                basis_matrix: Array2::<f64>::zeros((cols.len(), k)),
+                basis_matrix,
                 centered: option_bool(options, "centered")?.unwrap_or(true),
                 center_mean: None,
-                pca_basis_path: Some(path),
+                pca_basis_path: path,
                 chunk_size,
             })
         }
+        "auto" => Err(TermBuilderError::incompatible_config(
+            "bs=auto is the term that select_topology fills with each candidate; a fit needs a \
+             smooth type",
+        )
+        .to_string()),
         other => Err(
             match crate::removed_spellings::canonical_for(
                 crate::removed_spellings::SMOOTH_TYPES,
@@ -6041,6 +6065,7 @@ pub(crate) const PCA_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
     "by",
     "k",
+    "basis",
     "lazy_path",
     "path",
     "pca_basis_path",

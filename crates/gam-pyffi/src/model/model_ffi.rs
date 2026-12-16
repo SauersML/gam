@@ -1962,35 +1962,26 @@ fn select_topology_table(
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     candidates_json: &str,
-    defaults: bool,
     score_kind: &str,
     score_scale: &str,
     config_json: String,
     latent: Option<String>,
 ) -> PyResult<Py<PyDict>> {
-    use gam_predict::topology_selection::{
-        TopologyCandidateSource, TopologySelectionRequest, select_topology,
-    };
+    use gam_predict::topology_selection::{TopologySelectionRequest, select_topology};
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let candidates = serde_json::from_str(candidates_json)
-        .map_err(|err| py_value_error(format!("select_topology: invalid candidates: {err}")))?;
+        .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
     let score_kind =
         gam::solver::TopologySelectionScoreKind::from_name(score_kind).map_err(py_value_error)?;
     let score_scale =
         gam::solver::TopologySelectionScoreScale::from_name(score_scale).map_err(py_value_error)?;
-    let source = if defaults {
-        TopologyCandidateSource::Defaults
-    } else {
-        TopologyCandidateSource::Explicit
-    };
     let (result, models, errors) = detach_py_result(py, "select_topology_table", move || {
         let selection = select_topology(
             &dataset,
             TopologySelectionRequest {
                 formula: &formula,
                 candidates,
-                source,
                 latent: latent.as_deref(),
                 score_kind,
                 score_scale,
@@ -2027,7 +2018,6 @@ fn select_topology_table(
         entry.set_item("error", error)?;
         entry.set_item("name", failure.name)?;
         entry.set_item("stage", failure.stage.as_str())?;
-        entry.set_item("error_type", failure.error_type)?;
         entry.set_item("message", failure.message)?;
         entry.set_item("evidence_at_failure", failure.evidence_at_failure)?;
         failures.append(entry)?;

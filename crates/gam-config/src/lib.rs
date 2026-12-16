@@ -10,7 +10,7 @@ mod fit_request_document;
 pub use fit_request_document::{
     AnalyticPenaltiesDocument, CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument,
     FitRequestDocument, LatentCoordinateDocument, LatentCoordinatesDocument,
-    PrecisionHyperpriorDocument, SmoothDescriptorsDocument,
+    PrecisionHyperpriorDocument,
 };
 
 pub use gam_models::survival::{
@@ -139,11 +139,7 @@ pub(crate) fn resolve_fit_request_config(
     )?;
     fit_config.latents = latent_coordinates;
     fit_config.analytic_penalties = analytic_penalties;
-    fit_config.smooth_overrides = json_config
-        .smooth_descriptors
-        .as_ref()
-        .map(|descriptors| descriptors.to_json_value())
-        .transpose()?;
+    fit_config.smooths = json_config.smooths.unwrap_or_default();
     fit_config.family = json_config.family;
     fit_config.negative_binomial_theta = json_config.negative_binomial_theta;
     fit_config.expectile_tau = json_config.expectile_tau;

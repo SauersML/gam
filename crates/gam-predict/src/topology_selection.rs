@@ -1,54 +1,32 @@
 //! Select a topology by fitting every candidate and ranking their evidence (#2899 P10).
 //!
-//! Each candidate replaces the formula's `s(..., type=AUTO)` term. When the fit has a
+//! Each candidate fills the formula's `s(..., bs=auto)` term. When the fit has a
 //! latent block, that block is refitted on each candidate manifold as well.
 //!
 //! The candidate loop, the per-candidate formula and request, the fits, the evidence each
-//! fitted model publishes and the ranking all happen here. A front door describes the
-//! candidates ([`CandidateTopology`]) and the scalar fit request document and marshals the
-//! result.
+//! fitted model publishes and the ranking all happen here.
 
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, fit_required_columns};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::saved_model_summary;
-use gam_solve::topology_formula::{
-    CandidateTopology, assemble_candidate_formula, has_auto_smooth_term,
-};
 use gam_solve::{
     TopologyCandidateEvidence, TopologyCandidateFailure, TopologyCandidateFailureStage,
     TopologyCandidateOutcome, TopologyCandidateSelectionResult, TopologySelectionScoreKind,
     TopologySelectionScoreScale, select_topology_candidate_lifecycle,
 };
-
-/// One named topology candidate.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TopologyCandidate {
-    pub name: String,
-    pub topology: CandidateTopology,
-}
-
-/// Where the candidate list came from, which decides what a dimension mismatch means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopologyCandidateSource {
-    /// The caller named every candidate: one that cannot take the smooth's dimension is a
-    /// failed candidate, reported with the rest.
-    Explicit,
-    /// A default portfolio: a topology that cannot take the smooth's dimension is not a
-    /// candidate for this data.
-    Defaults,
-}
+use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
 
 /// What a selection fits.
 pub struct TopologySelectionRequest<'a> {
-    /// The formula; its `s(..., type=AUTO)` term, if any, is each candidate's to fill. A
-    /// response column name alone stands for `response ~ s(<columns>, type=AUTO)` over
+    /// The formula; its `s(..., bs=auto)` term, if any, is each candidate's to fill. A
+    /// response column name alone stands for `response ~ s(<columns>, bs=auto)` over
     /// every column that the fit does not already use.
     pub formula: &'a str,
-    pub candidates: Vec<TopologyCandidate>,
-    pub source: TopologyCandidateSource,
+    /// The candidates by name. `None` is every named topology that takes the number of
+    /// columns of the `bs=auto` term.
+    pub candidates: Option<Vec<(String, TopologyCandidate)>>,
     /// The latent block each candidate retopologizes: its `manifold` becomes the
     /// candidate's name. `None` means the document's only latent, if it has one.
     pub latent: Option<&'a str>,
@@ -68,7 +46,7 @@ pub struct TopologySelection {
     pub fit_errors: Vec<(String, WorkflowError)>,
 }
 
-/// `response ~ s(<columns>, type=AUTO)` over the columns of `dataset` that neither the
+/// `response ~ s(<columns>, bs=auto)` over the columns of `dataset` that neither the
 /// response nor `config` (weights, offset, ...) reads.
 pub(crate) fn auto_topology_formula(
     dataset: &EncodedDataset,
@@ -92,20 +70,18 @@ pub(crate) fn auto_topology_formula(
     if features.is_empty() {
         return Err("topology selection needs at least one column to smooth".to_string());
     }
-    Ok(format!("{response} ~ s({}, type=AUTO)", features.join(", ")))
+    Ok(format!("{response} ~ s({}, bs=auto)", features.join(", ")))
 }
 
 fn failure(
     name: &str,
     stage: TopologyCandidateFailureStage,
-    error_type: &str,
     message: String,
     evidence_at_failure: Option<f64>,
 ) -> TopologyCandidateOutcome {
     TopologyCandidateOutcome::Failed(TopologyCandidateFailure {
         name: name.to_string(),
         stage,
-        error_type: error_type.to_string(),
         message,
         evidence_at_failure,
     })
@@ -169,12 +145,6 @@ pub fn select_topology(
     dataset: &EncodedDataset,
     request: TopologySelectionRequest<'_>,
 ) -> Result<TopologySelection, String> {
-    let mut names = std::collections::BTreeSet::new();
-    for candidate in &request.candidates {
-        if !names.insert(candidate.name.as_str()) {
-            return Err(format!("duplicate topology candidate name {:?}", candidate.name));
-        }
-    }
     let document: serde_json::Map<String, serde_json::Value> = match request.config_json {
         Some(raw) if !raw.trim().is_empty() => {
             serde_json::from_str(raw).map_err(|err| format!("invalid fit config object: {err}"))?
@@ -209,41 +179,39 @@ pub fn select_topology(
             ));
         }
     }
-    let auto = has_auto_smooth_term(&formula)?;
-    let assembled: Vec<(String, Result<String, String>)> = request
-        .candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            if !auto {
-                return Some((candidate.name, Ok(formula.clone())));
-            }
-            match assemble_candidate_formula(
-                &formula,
-                &candidate.topology,
-                request.source == TopologyCandidateSource::Explicit,
-            ) {
-                Ok(Some(formula)) => Some((candidate.name, Ok(formula))),
-                Ok(None) => None,
-                Err(message) => Some((candidate.name, Err(message))),
-            }
-        })
-        .collect();
-    let minimum = if latent.is_some() { 1 } else { 2 };
-    if assembled.len() < minimum {
-        return Err(match (request.source, minimum) {
-            (TopologyCandidateSource::Defaults, 2) => {
-                "select_topology requires at least two default candidates for these predictors"
-                    .to_string()
-            }
-            (_, 2) => "select_topology requires at least two candidates".to_string(),
-            _ => "topology selection requires at least one candidate".to_string(),
-        });
+    let auto = AutoSmooth::find(&formula)?;
+    if auto.is_none() && latent.is_none() {
+        return Err("a topology race needs an s(..., bs=auto) term in the formula".to_string());
     }
-    let mut outcomes = Vec::with_capacity(assembled.len());
-    let mut fits = Vec::with_capacity(assembled.len());
+    let candidates = request.candidates.unwrap_or_else(|| {
+        Topology::ALL
+            .into_iter()
+            .filter(|topology| auto.as_ref().is_none_or(|term| topology.takes(term.columns())))
+            .map(|topology| (topology.name().to_string(), TopologyCandidate::Named(topology)))
+            .collect()
+    });
+    let mut names = std::collections::BTreeSet::new();
+    for (name, _) in &candidates {
+        if !names.insert(name.as_str()) {
+            return Err(format!("two topology candidates have the name {name:?}"));
+        }
+    }
+    let minimum = if latent.is_some() { 1 } else { 2 };
+    if candidates.len() < minimum {
+        return Err(format!(
+            "a topology race needs at least {minimum} candidate(s), and it has {}",
+            candidates.len()
+        ));
+    }
+    let mut outcomes = Vec::with_capacity(candidates.len());
+    let mut fits = Vec::with_capacity(candidates.len());
     let mut fit_errors = Vec::new();
-    for (name, formula) in assembled {
-        let prepared = formula.and_then(|formula| {
+    for (name, candidate) in candidates {
+        let filled = match &auto {
+            Some(term) => term.fill(&candidate),
+            None => Ok(formula.clone()),
+        };
+        let prepared = filled.and_then(|formula| {
             let config_json = match latent {
                 Some(latent) => Some(retopologized_document(&document, latent, &name)?),
                 None => request.config_json.map(str::to_string),
@@ -257,7 +225,6 @@ pub fn select_topology(
                 outcomes.push(failure(
                     &name,
                     TopologyCandidateFailureStage::Assembly,
-                    "gam_solve::topology_formula::AssemblyError",
                     message,
                     None,
                 ));
@@ -275,7 +242,6 @@ pub fn select_topology(
                     Err((message, evidence_at_failure)) => outcomes.push(failure(
                         &name,
                         TopologyCandidateFailureStage::Evidence,
-                        "gam_predict::topology_selection::EvidenceError",
                         message,
                         evidence_at_failure,
                     )),
@@ -285,7 +251,6 @@ pub fn select_topology(
                 outcomes.push(failure(
                     &name,
                     TopologyCandidateFailureStage::Fit,
-                    "gam_models::fit_orchestration::WorkflowError",
                     error.to_string(),
                     None,
                 ));

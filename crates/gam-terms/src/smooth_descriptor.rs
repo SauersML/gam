@@ -224,6 +224,9 @@ fn per_axis<T: ToString>(entries: impl IntoIterator<Item = Option<T>>) -> Option
     })
 }
 
+/// The options that give a term its size; a term has at most one of them.
+const SIZES: [&str; 3] = ["k", "knots", "centers"];
+
 impl SmoothDescriptor {
     /// Sets this smooth in the options of a formula term of the given kind.
     pub fn write_options(
@@ -253,9 +256,13 @@ impl SmoothDescriptor {
             }
         }
         for (key, value) in own.0 {
-            if options.insert(key.to_string(), value).is_some() {
-                return Err(format!("`{key}` is set both in the formula and in smooths"));
+            let rivals = if SIZES.contains(&key) { &SIZES[..] } else { &[key] };
+            if let Some(given) = rivals.iter().find(|rival| options.contains_key(**rival)) {
+                return Err(format!(
+                    "the formula already sets `{given}`, so the smooth cannot set `{key}`"
+                ));
             }
+            options.insert(key.to_string(), value);
         }
         Ok(())
     }
@@ -536,4 +543,251 @@ pub(crate) fn matrix(rows: &[Vec<f64>]) -> Result<Array2<f64>, String> {
         return Err("expected an array with rows of one length".to_string());
     }
     Ok(Array2::from_shape_fn((rows.len(), columns), |(i, j)| rows[i][j]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::formula_dsl::parse_formula;
+    use crate::smooth::SmoothBasisSpec;
+    use crate::term_builder::build_termspec;
+    use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
+    use serde_json::{Value, json};
+
+    fn smooth(columns: &[&str], smooth: Value) -> SmoothOverride {
+        serde_json::from_value(json!({"columns": columns, "smooth": smooth})).expect("a smooth")
+    }
+
+    fn terms(formula: &str) -> Vec<ParsedTerm> {
+        parse_formula(formula).expect("a formula").terms
+    }
+
+    fn options(terms: &[ParsedTerm]) -> Vec<BTreeMap<String, String>> {
+        let options = terms.iter().filter_map(|term| match term {
+            ParsedTerm::Smooth { options, .. } => Some(options.clone()),
+            _ => None,
+        });
+        options.collect()
+    }
+
+    #[test]
+    fn a_smooth_is_the_term_with_its_options_written_out() {
+        let cases = [
+            ("s(x)", json!({"BSpline": {}}), "s(x, bs=ps)"),
+            (
+                "s(x, bs=ps, shape=convex)",
+                json!({"BSpline": {"knots": 7, "degree": 4, "penalty_order": 3}}),
+                "s(x, bs=ps, shape=convex, knots=7, degree=4, penalty_order=3)",
+            ),
+            (
+                "s(x)",
+                json!({"BSpline": {"knots": [0, 0, 0, 0.25, 0.5, 2, 2, 2], "degree": 2}}),
+                "s(x, bs=ps, degree=2, knots=[0.25, 0.5], domain=[0, 2])",
+            ),
+            (
+                "cyclic(x)",
+                json!({"BSpline": {"knots": 9, "period": 6.5, "origin": -1.0}}),
+                "s(x, bs=cyclic, k=9, period=6.5, origin=-1)",
+            ),
+            (
+                "te(z, x, double_penalty=false)",
+                json!({"TensorBSpline": {"marginals": [
+                    {"knots": 3, "degree": 2},
+                    {"knots": 8, "period": 1.0, "penalty_order": 1}
+                ]}}),
+                "te(z, x, double_penalty=false, bs=[ps, cyclic], k=[6, 8], degree=[2, none], \
+                 penalty_order=[none, 1], period=[none, 1])",
+            ),
+            (
+                "te(z, x)",
+                json!({"TensorBSpline": {"marginals": [{}, {"knots": 5}]}}),
+                "te(z, x, bs=[ps, ps], k=[none, 9])",
+            ),
+            (
+                "duchon(x, z)",
+                json!({"Duchon": {"centers": 12, "m": 3, "power": 0.5, "periods": [6.5, null]}}),
+                "duchon(x, z, centers=12, order=2, power=0.5, period=[6.5, none])",
+            ),
+            (
+                "s(x)",
+                json!({"Duchon": {"centers": [0.0, 0.5, 1.5]}}),
+                "s(x, bs=duchon, centers=[[0], [0.5], [1.5]])",
+            ),
+            (
+                "s(x, z)",
+                json!({"Matern": {"centers": [[0, 1], [2, 3]], "nu": 1.5, "length_scale": 0.25}}),
+                "s(x, z, bs=matern, centers=[[0, 1], [2, 3]], nu=1.5, length_scale=0.25)",
+            ),
+            (
+                "mjs(x, z)",
+                json!({"MeasureJet": {"s": 1.25, "alpha": 0, "learn_length_scale": false}}),
+                "mjs(x, z, s=1.25, alpha=0, learn_length_scale=false)",
+            ),
+            (
+                "pca(x, z)",
+                json!({"Pca": {"basis": [[1], [-1]], "centered": false}}),
+                "pca(x, z, basis=[[1], [-1]], centered=false)",
+            ),
+            (
+                "sphere(x, z)",
+                json!({"Sphere": {"degree": 4, "radians": true}}),
+                "sphere(x, z, degree=4, radians=true)",
+            ),
+        ];
+        for (term, settings, written) in cases {
+            let term = terms(&format!("y ~ {term}"));
+            let ParsedTerm::Smooth { vars, .. } = &term[0] else {
+                panic!("{written} is a smooth");
+            };
+            let columns: Vec<&str> = vars.iter().map(String::as_str).collect();
+            let smooths = [smooth(&columns, settings)];
+            check_columns(&smooths, &[&term]).expect("the term has these columns");
+            let applied = apply(&term, &smooths).expect(written);
+            assert_eq!(options(&applied), options(&terms(&format!("y ~ {written}"))));
+        }
+    }
+
+    #[test]
+    fn a_smooth_that_does_not_fit_its_term_is_refused() {
+        let cases = [
+            ("te(x, z)", json!({"Duchon": {}}), "does not fit this term"),
+            ("s(x, z)", json!({"TensorBSpline": {"marginals": [{}, {}]}}), "te(), ti() and t2()"),
+            ("matern(x, z)", json!({"Duchon": {}}), "asks for bs=matern"),
+            ("s(x, z, k=5)", json!({"BSpline": {"knots": 4, "period": 1}}), "sets `k`"),
+            ("s(x, z, k=5)", json!({"Matern": {"centers": [[0, 1]]}}), "cannot set `centers`"),
+            ("s(x, z)", json!({"BSpline": {"knots": [0, 0, 1, 1]}}), "the whole knot vector"),
+            ("s(x, z)", json!({"BSpline": {"knots": [0, 1], "period": 1}}), "a number of knots"),
+            ("s(x, z)", json!({"Duchon": {"m": 0}}), "starts at 1"),
+            ("s(x, z)", json!({"Sphere": {"degree": 3, "centers": 9}}), "have no centers"),
+        ];
+        for (term, settings, reason) in cases {
+            let error = apply(&terms(&format!("y ~ {term}")), &[smooth(&["x", "z"], settings)])
+                .expect_err(reason);
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_smooth_goes_to_every_term_on_its_columns_and_to_one_at_least() {
+        let formula = terms("y ~ s(x, by=g) + s(z) + s(x)");
+        let spline = [smooth(&["x"], json!({"BSpline": {"degree": 2}}))];
+        let degrees: Vec<Option<String>> = options(&apply(&formula, &spline).expect("two terms"))
+            .iter()
+            .map(|options| options.get("degree").cloned())
+            .collect();
+        assert_eq!(degrees, [Some("2".to_string()), None, Some("2".to_string())]);
+
+        let other = terms("y ~ matern(z, x)");
+        let matern = |columns: &[&str]| [smooth(columns, json!({"Matern": {}}))];
+        check_columns(&matern(&["z", "x"]), &[&formula, &other]).expect("in the second formula");
+        let error = check_columns(&matern(&["x", "z"]), &[&formula, &other]).expect_err("swapped");
+        assert!(error.contains("(x, z)") && error.contains("(z, x)"), "{error}");
+        let twice = [spline[0].clone(), spline[0].clone()];
+        assert!(check_columns(&twice, &[&formula]).is_err());
+    }
+
+    fn table() -> EncodedDataset {
+        let headers = ["y", "x", "z"].map(String::from).to_vec();
+        let values = Array2::from_shape_fn((60, 3), |(i, j)| {
+            ((i * (j + 1)) as f64 * 0.7).sin() * 0.5 + 0.5 + j as f64
+        });
+        let columns = headers.iter().map(|name| SchemaColumn {
+            name: name.clone(),
+            kind: ColumnKindTag::Continuous,
+            levels: vec![],
+        });
+        EncodedDataset {
+            schema: DataSchema { columns: columns.collect() },
+            column_kinds: vec![ColumnKindTag::Continuous; headers.len()],
+            headers,
+            values,
+        }
+    }
+
+    fn built(term: &str, settings: Value) -> Result<SmoothBasisSpec, String> {
+        let data = table();
+        let columns: &[&str] = if term.contains(',') { &["x", "z"] } else { &["x"] };
+        let terms = apply(&terms(&format!("y ~ {term}")), &[smooth(columns, settings)])?;
+        let mut spec = build_termspec(&terms, &data, &data.column_map(), &mut Vec::new())
+            .map_err(|error| error.to_string())?;
+        Ok(spec.smooth_terms.remove(0).basis)
+    }
+
+    #[test]
+    fn given_centers_are_the_centers_of_the_fit() {
+        let centers = json!([[1.0, 2.5], [1.25, 2.0], [1.5, 3.0], [1.75, 2.75], [2.0, 2.25]]);
+        let expected = Array2::from_shape_fn((5, 2), |(i, j)| {
+            centers[i][j].as_f64().expect("a number")
+        });
+        let cases = [
+            ("s(x, z)", "Duchon", json!({})),
+            ("duchon(x, z, order=0)", "Duchon", json!({})),
+            ("s(x, z)", "Matern", json!({"nu": 2.5})),
+            ("mjs(x, z)", "MeasureJet", json!({})),
+            ("sphere(x, z)", "Sphere", json!({"penalty_order": 3})),
+        ];
+        for (term, name, mut settings) in cases {
+            settings["centers"] = centers.clone();
+            let basis = built(term, json!({name: settings})).expect(name);
+            let strategy = match &basis {
+                SmoothBasisSpec::Duchon { spec, .. } => &spec.center_strategy,
+                SmoothBasisSpec::Matern { spec, .. } => &spec.center_strategy,
+                SmoothBasisSpec::MeasureJet { spec, .. } => &spec.center_strategy,
+                SmoothBasisSpec::Sphere { spec, .. } => &spec.center_strategy,
+                other => panic!("{name} became {other:?}"),
+            };
+            let CenterStrategy::UserProvided(given) = strategy else {
+                panic!("{name} has its centers from {strategy:?}");
+            };
+            assert_eq!(given, &expected, "{name}");
+        }
+        let short = built("s(x, z)", json!({"Matern": {"centers": [[1.0], [2.0]]}}));
+        assert!(short.expect_err("one coordinate").contains("coordinates per center"));
+    }
+
+    #[test]
+    fn a_projection_needs_one_row_for_each_column() {
+        let basis = built("pca(x, z)", json!({"Pca": {"basis": [[1, 0, 2], [0, 1, 3]]}}));
+        let SmoothBasisSpec::Pca { basis_matrix, pca_basis_path: None, .. } =
+            basis.expect("a projection")
+        else {
+            panic!("a projection in memory");
+        };
+        assert_eq!(basis_matrix, ndarray::array![[1.0, 0.0, 2.0], [0.0, 1.0, 3.0]]);
+        assert!(built("pca(x, z)", json!({"Pca": {"basis": [[1, 0]]}})).is_err());
+    }
+
+    fn fixed(settings: Value) -> Result<FixedBasis, BasisError> {
+        smooth(&["x"], settings).smooth.fixed()
+    }
+
+    #[test]
+    fn outside_a_fit_a_basis_needs_what_the_data_would_decide() {
+        let refused = [
+            (json!({"BSpline": {"knots": 5}}), "whole knot vector"),
+            (json!({"BSpline": {"period": 1.0}}), "needs their number"),
+            (json!({"TensorBSpline": {"marginals": [{"knots": 5}]}}), "whole knot vector"),
+            (json!({"Duchon": {"centers": 5}}), "one row per center"),
+            (json!({"Matern": {"centers": [0.0, 1.0]}}), "length_scale"),
+            (json!({"Sphere": {}}), "one row per center"),
+            (json!({"MeasureJet": {"centers": [[0.0, 1.0]]}}), "only in a fit"),
+        ];
+        for (settings, reason) in refused {
+            let error = fixed(settings).err().expect(reason).to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+        let accepted = [
+            (json!({"BSpline": {"knots": [0, 0, 0, 0, 0.5, 1, 1, 1, 1]}}), 5),
+            (json!({"BSpline": {"knots": 7, "period": 1.0}}), 7),
+            (json!({"TensorBSpline": {"marginals": [
+                {"knots": 7, "period": 1.0}, {"knots": [0, 0, 1, 1], "degree": 1}
+            ]}}), 14),
+            (json!({"Duchon": {"centers": [0.0, 0.5, 1.0, 2.0]}}), 4),
+            (json!({"Matern": {"centers": [[0, 1], [1, 0]], "length_scale": 1}}), 2),
+            (json!({"Sphere": {"degree": 3}}), 15),
+        ];
+        for (settings, columns) in accepted {
+            assert_eq!(fixed(settings).expect("a basis").columns(), columns);
+        }
+    }
 }

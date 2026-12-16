@@ -14,8 +14,8 @@ attribute access:
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
 - ``gamfit.plot`` -- matplotlib plotting (optional ``gamfit[plot]`` extra)
-- ``gamfit.smooth`` / ``gamfit.basis`` / ``gamfit.penalties`` -- term
-  specifications, raw basis builders, and analytic penalties
+- ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
+  analytic penalties
 - ``gamfit.reml`` -- array-level REML / ridge primitives
 - ``gamfit.topology`` / ``gamfit.manifolds`` / ``gamfit.geometry`` -- latent
   topologies, topology selection, and manifold descriptors
@@ -86,7 +86,6 @@ __all__ = [
 # import scikit-learn or matplotlib.
 _SUBMODULES = frozenset(
     {
-        "basis",
         "cuda",
         "diagnostics",
         "errors",
@@ -109,7 +108,6 @@ _SUBMODULES = frozenset(
 if _TYPE_CHECKING:
     __version__: str
     from . import (
-        basis,
         cuda,
         diagnostics,
         errors,

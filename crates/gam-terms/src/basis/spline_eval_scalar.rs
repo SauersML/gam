@@ -81,40 +81,6 @@ impl PeriodicBSplineBasisSpec {
     }
 }
 
-/// Fitted vector-valued periodic spline curve.
-///
-/// `coefficients` has shape `(num_basis, ambient_dim)`. Evaluation multiplies
-/// the periodic scalar basis row by every output column, preserving any
-/// anisotropic stretching, skew, or non-circular shape present in the training
-/// coordinates.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeriodicSplineCurve {
-    pub spec: PeriodicBSplineBasisSpec,
-    pub coefficients: Array2<f64>,
-}
-
-impl PeriodicSplineCurve {
-    /// Number of coordinates in the ambient output space.
-    pub fn ambient_dim(&self) -> usize {
-        self.coefficients.ncols()
-    }
-
-    /// Evaluate the fitted curve at arbitrary parameter values. Values outside
-    /// the base interval are wrapped modulo `period`.
-    pub fn evaluate(&self, u: ArrayView1<'_, f64>) -> Result<Array2<f64>, BasisError> {
-        if self.coefficients.nrows() != self.spec.num_basis {
-            crate::bail_dim_basis!(
-                "curve coefficient rows ({}) must equal periodic basis size ({})",
-                self.coefficients.nrows(),
-                self.spec.num_basis
-            );
-        }
-        let basis = build_periodic_bspline_basis_1d(u, &self.spec)?;
-        Ok(basis.dot(&self.coefficients))
-    }
-
-}
-
 pub(crate) fn validate_periodic_bspline_spec(
     spec: &PeriodicBSplineBasisSpec,
 ) -> Result<(), BasisError> {

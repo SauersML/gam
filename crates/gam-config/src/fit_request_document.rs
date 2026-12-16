@@ -1,3 +1,4 @@
+use gam_models::fit_orchestration::SmoothOverride;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
@@ -150,7 +151,7 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma_time_k: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub smooth_descriptors: Option<SmoothDescriptorsDocument>,
+    pub smooths: Option<Vec<SmoothOverride>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub survival_distribution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,25 +302,6 @@ impl AnalyticPenaltiesDocument {
         }
         serde_json::to_value(self)
             .map_err(|error| format!("failed to serialize analytic penalties: {error}"))
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct SmoothDescriptorsDocument(pub BTreeMap<String, JsonValue>);
-
-impl SmoothDescriptorsDocument {
-    pub(crate) fn to_json_value(&self) -> Result<JsonValue, String> {
-        for (symbol, descriptor) in &self.0 {
-            if symbol.trim().is_empty() {
-                return Err("smooth_descriptors keys must be non-empty symbols".to_string());
-            }
-            if !descriptor.is_object() {
-                return Err(format!("smooth_descriptors['{symbol}'] must be an object"));
-            }
-        }
-        serde_json::to_value(self)
-            .map_err(|error| format!("failed to serialize smooth descriptors: {error}"))
     }
 }
 

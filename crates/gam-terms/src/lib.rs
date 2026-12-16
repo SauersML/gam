@@ -54,7 +54,7 @@ pub mod smooth;
 pub mod smooth_descriptor;
 pub mod structure;
 pub mod term_builder;
-
+pub mod topology;
 
 pub mod terms {
     pub use crate::*;

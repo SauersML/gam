@@ -1520,7 +1520,7 @@ impl TermCollectionSpec {
     ///
     /// The persistent warm-start `cache_key` hashes only family + raw input
     /// dimensions, so two fits on the same data that differ *only* in their
-    /// smooth topology (the `s(..., type=AUTO)` candidate enumeration: sphere
+    /// smooth topology (the `s(..., bs=auto)` candidate enumeration: sphere
     /// vs torus vs euclidean vs duchon) collide on one key and seed each other
     /// with geometrically incompatible β/ρ. Folding the per-term structural
     /// kind + feature columns + linear/random-effect counts into the shape hash

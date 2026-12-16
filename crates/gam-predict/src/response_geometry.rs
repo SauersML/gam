@@ -343,7 +343,7 @@ const UNSUPPORTED_REQUEST_FIELDS: &[(&str, &str)] = &[
     ("firth", "firth"),
     ("latent_coordinates", "latents"),
     ("analytic_penalties", "penalties"),
-    ("smooth_descriptors", "smooths"),
+    ("smooths", "smooths"),
     ("precision_hyperpriors", "precision_hyperpriors"),
 ];
 
@@ -786,7 +786,10 @@ mod tests {
         for (document, name) in [
             (r#"{"offset": "x"}"#, "offset"),
             (r#"{"family": "poisson"}"#, "family"),
-            (r#"{"smooth_descriptors": {"x": {}}}"#, "smooths"),
+            (
+                r#"{"smooths": [{"columns": ["x"], "smooth": {"BSpline": {}}}]}"#,
+                "smooths",
+            ),
             (r#"{"firth": true}"#, "firth"),
         ] {
             let refusal =

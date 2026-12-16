@@ -68,7 +68,6 @@ class FitOptions(ScalarFitOptions, total=False):
 _DOCUMENT_NAMES = {
     "latents": "latent_coordinates",
     "penalties": "analytic_penalties",
-    "smooths": "smooth_descriptors",
 }
 # The :func:`gamfit.fit` arguments that act outside the document.
 OUTSIDE_THE_REQUEST = (
@@ -172,42 +171,23 @@ def _latent_documents(latents: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def smooth_documents(smooths: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
-    """``smooths={symbol: descriptor}`` as the engine reads it.
+def smooth_documents(smooths: Mapping[Any, Any]) -> list[dict[str, Any]]:
+    """``smooths={columns: smooth}`` as the engine reads it.
 
-    A key is one column name (``"x"``) or a tuple of them (``("lat", "lon")``),
-    sent as one comma-joined string.
+    A key is one column name or a tuple of them.
     """
     from .smooth import Smooth
 
     if not isinstance(smooths, Mapping):
-        raise TypeError("smooths must be a mapping of formula symbol -> Smooth descriptor")
-    out: dict[str, dict[str, Any]] = {}
-    for raw_key, descriptor in smooths.items():
-        if isinstance(raw_key, (tuple, list)):
-            key = ",".join(str(v).strip() for v in raw_key)
-        else:
-            key = str(raw_key).strip()
-        if not key:
-            raise ValueError("smooths keys must be non-empty symbols")
-        if not isinstance(descriptor, Smooth):
+        raise TypeError("smooths must map the columns of a term to a smooth from gamfit.smooth")
+    out = []
+    for key, smooth in smooths.items():
+        if not isinstance(smooth, Smooth):
             raise TypeError(
-                f"smooths[{key!r}] must be a gamfit.smooth.Smooth descriptor "
-                "(Duchon, Matern, MeasureJet, Sphere, BSpline, TensorBSpline, Pca, "
-                f"PeriodicSplineCurve or Categorical), got {type(descriptor).__name__}"
+                f"smooths[{key!r}] is a {type(smooth).__name__}, not a smooth from gamfit.smooth"
             )
-        by = getattr(descriptor, "by", None)
-        if by is not None and not isinstance(by, str):
-            # A fit names its gating variable by column. Per-row arrays belong to
-            # the array functions in gamfit.basis, which have no table to name.
-            raise ValueError(
-                f"smooths[{key!r}]: by= must be the name of a table column, e.g. "
-                f"Duchon(..., by='g'); got {type(by).__name__}. Per-row by arrays are "
-                "supported only by the array functions in gamfit.basis."
-            )
-        document = dict(descriptor.to_rust_descriptor())
-        document.setdefault("vars", [v.strip() for v in key.split(",")])
-        out[key] = document
+        columns = [key] if isinstance(key, str) else list(key)
+        out.append({"columns": columns, "smooth": jsonable(smooth)})
     return out
 
 

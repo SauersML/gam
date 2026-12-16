@@ -89,7 +89,7 @@ pub(crate) fn materialize_standard<'a>(
         &term_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         config
             .adaptive_resolution
             .as_deref()
