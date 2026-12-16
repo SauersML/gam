@@ -665,8 +665,26 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
                     psi_j,
                     &self.options,
                 ),
+            (Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)), None) => self
+                .family
+                .baseline_design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
+                    &self.block_states,
+                    self.hyper_layout.design_derivative_blocks(),
+                    axis,
+                    psi_j,
+                    &self.options,
+                ),
+            (None, Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis))) => self
+                .family
+                .baseline_design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
+                    &self.block_states,
+                    self.hyper_layout.design_derivative_blocks(),
+                    axis,
+                    psi_i,
+                    &self.options,
+                ),
             _ => Err(format!(
-                "survival marginal-slope psi pair ({psi_i}, {psi_j}) has an exact third information derivative only when both axes are baseline-chart coordinates or both are design axes"
+                "survival marginal-slope psi pair ({psi_i}, {psi_j}) touches log sigma, which has no exact third information derivative"
             )),
         }
     }

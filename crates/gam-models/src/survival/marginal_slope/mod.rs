@@ -185,6 +185,7 @@ pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
+pub(crate) use timewiggle_third::ZetaCoordinate;
 
 #[cfg(test)]
 mod test_support;

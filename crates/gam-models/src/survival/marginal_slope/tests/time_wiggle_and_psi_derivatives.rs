@@ -747,9 +747,10 @@ fn timewiggle_joint_third_information_matches_differenced_second_directional_289
         // that sweep against the single-direction routine.
         assert_all_match_ridders_2893(&format!("{frame:?} D3H[u, v, e_a]"), &axes, &|t| {
             family
-                .exact_newton_joint_hessian_second_directional_derivative_timewiggle_all_axes(
+                .timewiggle_hessian_all_beta_axes(
                     &timewiggle_marginal_slope_states(&family, &(&beta + &(&u * t))),
-                    &v,
+                    &ZetaCoordinate::Coefficient(&v),
+                    &vec![1.0; family.n],
                 )
                 .expect("displaced D2_beta H[v, e_a] sweep")
         });
@@ -766,8 +767,10 @@ fn timewiggle_all_axes_second_directional_derivative_matches_single_axis_2893() 
         let states = timewiggle_marginal_slope_states(&family, &beta);
         let u = Array1::from_shape_fn(beta.len(), |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
         let swept = family
-            .exact_newton_joint_hessian_second_directional_derivative_timewiggle_all_axes(
-                &states, &u,
+            .timewiggle_hessian_all_beta_axes(
+                &states,
+                &ZetaCoordinate::Coefficient(&u),
+                &vec![1.0; family.n],
             )
             .expect("build-once all-axes second sweep");
         assert_eq!(swept.len(), beta.len());
@@ -1268,10 +1271,12 @@ fn timewiggle_baseline_psi_terms_match_finite_difference_3061() {
 /// gam#3061: on every ζ frame, the time-wiggle baseline-chart third information derivatives an
 /// armed Jeffreys outer Hessian reads, `{D_β_a D_β ∂_θ H[v]}` and `{D_β_a ∂²_θθ' H}`, served
 /// through the ζ composition, match Ridders differences of the ζ `D²_β H[v, e_a]` sweep and the
-/// `{D_β_a ∂_θ H}` sweep along every coordinate of a Gompertz–Makeham chart.
+/// `{D_β_a ∂_θ H}` sweep along every coordinate of a Gompertz–Makeham chart, and the chart-by-design
+/// `{D_β_a ∂²_θψ H}` matches those of the design sweep `{D_β_a ∂_ψ H}`.
 #[test]
 fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
     let options = BlockwiseFitOptions::default();
+    let blocks = timewiggle_design_psi_blocks();
     for frame in TimewiggleDesignPsiFrame::ALL {
         let base = timewiggle_baseline_family_at(frame, 0, 0.0);
         assert!(base.timewiggle_zeta_available());
@@ -1293,9 +1298,10 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
             assert_all_match_ridders_2893(&format!("{frame:?} θ {axis} by β"), &by_beta, &|t| {
                 let family = timewiggle_baseline_family_at(frame, axis, t);
                 family
-                    .exact_newton_joint_hessian_second_directional_derivative_timewiggle_all_axes(
+                    .timewiggle_hessian_all_beta_axes(
                         &timewiggle_marginal_slope_states(&family, &beta),
-                        &v,
+                        &ZetaCoordinate::Coefficient(&v),
+                        &vec![1.0; family.n],
                     )
                     .expect("displaced D²_β H[v, e_a] sweep")
             });
@@ -1319,6 +1325,30 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
                             )
                             .expect("displaced baseline Hessian sweep")
                             .expect("a time wiggle publishes the baseline Hessian sweep")
+                    },
+                );
+            }
+            for psi in frame.psi_axes() {
+                let mixed = base
+                    .baseline_design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
+                        &states, &blocks, axis, psi, &options,
+                    )
+                    .expect("baseline-by-design third information derivative")
+                    .expect("a baseline-by-design pair publishes its third information derivative");
+                assert_all_match_ridders_2893(
+                    &format!("{frame:?} θ {axis} × ψ {psi}"),
+                    &mixed,
+                    &|t| {
+                        let family = timewiggle_baseline_family_at(frame, axis, t);
+                        family
+                            .psi_hessian_directional_derivatives_all_beta_axes_with_options(
+                                &timewiggle_marginal_slope_states(&family, &beta),
+                                &blocks,
+                                psi,
+                                &options,
+                            )
+                            .expect("displaced design Hessian sweep")
+                            .expect("a time wiggle publishes the design Hessian sweep")
                     },
                 );
             }
@@ -2737,9 +2767,10 @@ fn timewiggle_design_psi_by_beta_third_matches_design_difference_2893() {
                     moved_t[psi] = t;
                     let (moved, moved_states) = timewiggle_design_psi_displaced(frame, moved_t, &beta);
                     moved
-                        .exact_newton_joint_hessian_second_directional_derivative_timewiggle_all_axes(
+                        .timewiggle_hessian_all_beta_axes(
                             &moved_states,
-                            &v,
+                            &ZetaCoordinate::Coefficient(&v),
+                            &vec![1.0; moved.n],
                         )
                         .expect("displaced D²_β H[v, e_a] sweep")
                         .swap_remove(axis_idx)

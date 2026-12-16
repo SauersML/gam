@@ -69,8 +69,11 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
         // from the FLEX base or the rigid closed-form fifth derivatives (gam#2893).
         if self.flex_timewiggle_active() {
             return if self.timewiggle_zeta_fifth_available() {
-                self.exact_newton_joint_hessian_third_directional_derivative_timewiggle_all_axes(
-                    states, u, v,
+                self.timewiggle_pair_hessian_all_beta_axes(
+                    states,
+                    &ZetaCoordinate::Coefficient(u),
+                    &ZetaCoordinate::Coefficient(v),
+                    &vec![1.0; self.n],
                 )
                 .map(Some)
             } else {
@@ -794,12 +797,13 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         // on every frame it serves, where the per-axis loop below rebuilds each row's program once
         // per axis (gam#2893).
         if self.flex_timewiggle_active() && self.timewiggle_zeta_available() {
-            let axes = self
-                .exact_newton_joint_hessian_second_directional_derivative_timewiggle_all_axes(
+            return self
+                .timewiggle_hessian_all_beta_axes(
                     block_states,
-                    d_beta_u_flat,
-                )?;
-            return Ok(Some(axes));
+                    &ZetaCoordinate::Coefficient(d_beta_u_flat),
+                    &vec![1.0; self.n],
+                )
+                .map(Some);
         }
 
         // Flex without a time wiggle: the build-once sweep contracts each row's base once per
