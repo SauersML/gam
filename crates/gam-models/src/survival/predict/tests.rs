@@ -1360,54 +1360,69 @@ impl Lcg3038 {
     }
 }
 
-/// Proposals for `z ~ N(0, I)` inside the cone `rows·z + slack ≥ 0`, to be rejected outside it.
-///
-/// For any `λ ≥ 0` the cone lies in the half-space `(rowsᵀλ)·z ≥ −λ·slack`, so normal draws from that
-/// half-space, rejected outside the cone, have the same law. Draws from the whole space hardly
-/// ever reach a cone out in its tail, and a fit with several coefficients on their bounds has one.
-struct ConeProposals {
-    /// The half-space's normal, of any length.
-    normal: Array1<f64>,
-    /// Its distance from the origin, not positive when the cone holds the origin.
-    depth: f64,
+/// Draws of `z ~ N(0, I)` inside the cone `rows·z + slack ≥ 0`, each `TURNS` exact Hamiltonian quarter
+/// turns after the last, bouncing off the walls. Rejection hardly ends when several coefficients
+/// rest on their bounds and the cone lies out in the normal's tail.
+#[derive(Clone)]
+struct ConeDraws {
+    rows: Array2<f64>,
+    slack: Array1<f64>,
+    z: Array1<f64>,
 }
 
-impl ConeProposals {
-    /// The deepest such half-space, by Hildreth's iteration.
-    fn new(rows: &Array2<f64>, slack: &Array1<f64>) -> Self {
-        let mut multipliers = Array1::<f64>::zeros(rows.nrows());
-        let mut normal = Array1::<f64>::zeros(rows.ncols());
-        for i in (0..rows.nrows()).cycle().take(1000 * rows.nrows()) {
-            let row = rows.row(i);
-            let square = row.dot(&row);
-            if square > 0.0 {
-                let step = (-(row.dot(&normal) + slack[i]) / square).max(-multipliers[i]);
-                multipliers[i] += step;
-                normal.scaled_add(step, &row);
-            }
-        }
-        let length = normal.dot(&normal).sqrt();
-        let depth = if length > 0.0 { -multipliers.dot(slack) / length } else { 0.0 };
-        Self { normal, depth }
+impl ConeDraws {
+    const TURNS: usize = 16;
+
+    /// Starts at `displacement = factor·z`, a point of the cone. The columns of `factor` are
+    /// orthogonal.
+    fn new(
+        rows: Array2<f64>,
+        slack: Array1<f64>,
+        factor: &Array2<f64>,
+        displacement: &Array1<f64>,
+    ) -> Self {
+        let z = Array1::from_shape_fn(factor.ncols(), |j| {
+            let column = factor.column(j);
+            column.dot(displacement) / column.dot(&column)
+        });
+        Self { rows, slack, z }
     }
 
-    /// The `count`-th proposal. A cone that four million of them do not fill fails its test.
-    fn draw(&self, rng: &mut Lcg3038, count: usize) -> Array1<f64> {
-        assert!(count < 4_000_000, "the cone's half-space is {} deep and still too wide", self.depth);
-        let mut z = Array1::from_shape_fn(self.normal.len(), |_| rng.normal());
-        if self.depth > 0.0 {
-            // Marsaglia's exact draw of a normal beyond `depth`.
-            let beyond = loop {
-                let value = (self.depth * self.depth - 2.0 * rng.unit().ln()).sqrt();
-                if rng.unit() * value <= self.depth {
-                    break value;
+    fn draw(&mut self, rng: &mut Lcg3038) -> Array1<f64> {
+        for _ in 0..Self::TURNS {
+            let mut velocity = Array1::from_shape_fn(self.z.len(), |_| rng.normal());
+            let mut left = std::f64::consts::FRAC_PI_2;
+            while left > 0.0 {
+                let (position, speed) = (self.rows.dot(&self.z), self.rows.dot(&velocity));
+                // `s + r cos(t − φ)` first falls to zero at `φ + arccos(−s/r)`.
+                let reached = |wall: usize| {
+                    let (slack, radius) = (self.slack[wall], position[wall].hypot(speed[wall]));
+                    if slack + position[wall] <= 0.0 && speed[wall] < 0.0 {
+                        0.0
+                    } else if radius <= slack {
+                        f64::INFINITY
+                    } else {
+                        (speed[wall].atan2(position[wall]) + (-slack / radius).min(1.0).acos())
+                            .rem_euclid(2.0 * std::f64::consts::PI)
+                    }
+                };
+                let (time, wall) = (0..self.rows.nrows())
+                    .map(|wall| (reached(wall), wall))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .expect("a cone has walls");
+                let (sin, cos) = time.min(left).sin_cos();
+                let moved = &self.z * cos + &velocity * sin;
+                velocity = &velocity * cos - &self.z * sin;
+                self.z = moved;
+                if time < left {
+                    let row = self.rows.row(wall);
+                    let reflection = -2.0 * row.dot(&velocity) / row.dot(&row);
+                    velocity.scaled_add(reflection, &row);
                 }
-            };
-            let length = self.normal.dot(&self.normal).sqrt();
-            let along = z.dot(&self.normal) / length;
-            z.scaled_add((beyond - along) / length, &self.normal);
+                left -= time;
+            }
         }
-        z
+        self.z.clone()
     }
 }
 
@@ -1417,9 +1432,9 @@ impl ConeProposals {
 /// moment-matched normal `N(E_π[β], Σ_π)`, whose sigma points leave `C`
 /// where the model has no hazard.
 ///
-/// The reference is independent of the rule: rejection draws from the
-/// ambient `N(β_unc, Σ)` kept only inside `C`, every draw replayed through
-/// the per-coefficient survival law. The published survival must match the
+/// The reference is independent of the rule: [`ConeDraws`] of the ambient
+/// `N(β_unc, Σ)` inside `C`, every draw replayed through the
+/// per-coefficient survival law. The published survival must match the
 /// Monte Carlo `E_π[S]` and the published density `h·S` its `E_π[f]`, each
 /// within four Monte Carlo standard errors plus the rule's certified
 /// relative accuracy.
@@ -1536,10 +1551,11 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
         scaled.dot(&scaled.t())
     };
 
-    let proposed = {
+    let chain = {
         let active = normal_inverse.dot(&gauge.t_full.t()).dot(&factor);
         let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
-        ConeProposals::new(&constrained.constraints.a.dot(&active), &slack)
+        let rows = constrained.constraints.a.dot(&active);
+        ConeDraws::new(rows, slack, &factor, &(&fit.beta - &center))
     };
     let chunks = 16usize;
     let per_chunk = 250usize;
@@ -1548,6 +1564,9 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
         .into_par_iter()
         .map(|chunk| {
             let mut rng = Lcg3038(0x5eed_3038 ^ ((chunk as u64 + 1) << 32));
+            // The first draws only leave the common start.
+            let mut chain = chain.clone();
+            (0..5).for_each(|_| drop(chain.draw(&mut rng)));
             let mut s1 = Array2::<f64>::zeros((n_rows, n_times));
             let mut s2 = Array2::<f64>::zeros((n_rows, n_times));
             let mut f1 = Array2::<f64>::zeros((n_rows, n_times));
@@ -1556,7 +1575,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
             let mut accepted = 0usize;
             while accepted < per_chunk {
                 proposals += 1;
-                let displacement = factor.dot(&proposed.draw(&mut rng, proposals));
+                let displacement = factor.dot(&chain.draw(&mut rng));
                 let active = unconstrained
                     + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
                 let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
@@ -1598,7 +1617,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
         );
     let draws = (chunks * per_chunk) as f64;
     eprintln!(
-        "[3038] Monte Carlo: {} feasible draws of {} ambient proposals",
+        "[3038] Monte Carlo: {} feasible draws of {}",
         chunks * per_chunk,
         sums.4
     );
@@ -1654,13 +1673,12 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
 /// flat segment pins baseline coefficients on their bound `β_j = 0`. Its
 /// posterior is `N(β̂ − H⁻¹g, H⁻¹)` restricted to the cone, and the
 /// posterior-mean surfaces must integrate THAT law: a strictly positive
-/// survival SE and moments matching a rejection Monte Carlo of the same
-/// law. The fraction-to-boundary sigma-point rule this replaces collapsed
+/// survival SE and moments matching a Monte Carlo of the same law. The fraction-to-boundary sigma-point rule this replaces collapsed
 /// every node onto the mode, publishing the plug-in with SE ≈ 0.
 ///
-/// The reference is independent of the rule: rejection draws from the
-/// ambient `N(β_unc, Σ)` kept only inside the cone, every draw replayed
-/// through the per-coefficient survival law. The published `E[S]` must
+/// The reference is independent of the rule: [`ConeDraws`] of the ambient
+/// `N(β_unc, Σ)` inside the cone, every draw replayed through the
+/// per-coefficient survival law. The published `E[S]` must
 /// match the Monte Carlo mean within four Monte Carlo standard errors plus
 /// the rule's certified relative accuracy, and the published variance
 /// `SE²` the Monte Carlo variance within four standard errors of the
@@ -1831,10 +1849,11 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         }
         log_hazard.mapv(|value| (-value.exp()).exp())
     };
-    let proposed = {
+    let chain = {
         let active = normal_inverse.dot(&gauge.t_full.t()).dot(&factor);
         let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
-        ConeProposals::new(&constrained.constraints.a.dot(&active), &slack)
+        let rows = constrained.constraints.a.dot(&active);
+        ConeDraws::new(rows, slack, &factor, &(&fit.beta - &center))
     };
     let chunks = 16usize;
     let per_chunk = 250usize;
@@ -1842,11 +1861,14 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         .into_par_iter()
         .map(|chunk| {
             let mut rng = Lcg3038(0x5eed_3575 ^ ((chunk as u64 + 1) << 32));
+            // The first draws only leave the common start.
+            let mut chain = chain.clone();
+            (0..5).for_each(|_| drop(chain.draw(&mut rng)));
             let mut samples = Vec::with_capacity(per_chunk);
             let mut proposals = 0usize;
             while samples.len() < per_chunk {
                 proposals += 1;
-                let displacement = factor.dot(&proposed.draw(&mut rng, proposals));
+                let displacement = factor.dot(&chain.draw(&mut rng));
                 let active = unconstrained
                     + &normal_inverse.dot(&gauge.t_full.t().dot(&displacement));
                 let slack = constrained.constraints.a.dot(&active) - &constrained.constraints.b;
@@ -1878,7 +1900,7 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         );
     let draws = samples.len() as f64;
     eprintln!(
-        "[3575] Monte Carlo: {} feasible draws of {proposals} ambient proposals",
+        "[3575] Monte Carlo: {} feasible draws of {proposals}",
         samples.len()
     );
     let plugin = published
