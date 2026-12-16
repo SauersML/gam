@@ -14,7 +14,9 @@
 //! Each is read from the sum over every second point. The error of `T` also covers a jump in the
 //! slope of `V`, which that comparison misses when the jump lies midway between two points.
 //!
-//! A valley of `V` much narrower than the step and between two points is not seen.
+//! Two things are not seen: a valley of `V` much narrower than the step and between two points, and
+//! a part of the density behind a ridge so high that two points in a row on it add nothing. The
+//! caller names the places it knows of, and the sum covers them.
 
 use ndarray::{Array1, Array2};
 use std::collections::BTreeMap;
@@ -23,8 +25,12 @@ use std::collections::BTreeMap;
 /// many points are needed, not what the average is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Line {
-    /// All of ℝ, as `x = centre + scale·t`.
-    Whole { centre: f64, scale: f64 },
+    /// All of ℝ, as `x = centre + scale·t`. The sum covers `reach` whatever the density does there.
+    Whole {
+        centre: f64,
+        scale: f64,
+        reach: [f64; 2],
+    },
     /// `[0, ∞)`, as `x = scale·exp(t − e^{−t})`. The density may have any slope at 0.
     Half { scale: f64 },
 }
@@ -33,11 +39,18 @@ impl Line {
     /// The place at `t`, and `ln dx/dt` there.
     fn place(self, t: f64) -> (f64, f64) {
         match self {
-            Self::Whole { centre, scale } => (centre + scale * t, scale.ln()),
+            Self::Whole { centre, scale, .. } => (centre + scale * t, scale.ln()),
             Self::Half { scale } => {
                 let decay = (-t).exp();
                 (scale * (t - decay).exp(), scale.ln() + t - decay + decay.ln_1p())
             }
+        }
+    }
+
+    fn must_cover(self, place: f64) -> bool {
+        match self {
+            Self::Whole { reach, .. } => (reach[0]..=reach[1]).contains(&place),
+            Self::Half { .. } => false,
         }
     }
 }
@@ -163,6 +176,16 @@ impl Sums {
     }
 }
 
+/// What each point adds to the integral or to a variance, relative to it, whichever is more.
+fn shares<P>(points: &BTreeMap<i64, Priced<P>>, step: f64) -> Vec<f64> {
+    let sums = Sums::over(points.values(), step);
+    points
+        .values()
+        .zip(&sums.weights)
+        .map(|(priced, weight)| weight * sums.largest_share(&second_moment(&priced.point, &sums.mean)).max(1.0))
+        .collect()
+}
+
 /// The second moment of a point's coefficients about `mean`.
 fn second_moment<P>(point: &LinePoint<P>, mean: &Array1<f64>) -> Array1<f64> {
     let away = &point.mean - mean;
@@ -189,18 +212,25 @@ pub fn average_over_line<P, E>(
     resolution: f64,
     mut price: impl FnMut(f64, Option<&LinePoint<P>>) -> Result<LinePoint<P>, E>,
 ) -> Result<LineAverage<P>, LineError<E>> {
+    let negligible = resolution * resolution;
     let mut points: BTreeMap<i64, Priced<P>> = BTreeMap::new();
     let mut step = 1.0;
     let mut earlier = [f64::INFINITY; 2];
     loop {
-        // Out from the middle to both sides, until two points in a row add nothing to the integral
-        // or to any variance at the square of the resolution.
-        let mut ends = [0_i64; 2];
+        // Out from the middle to both sides, until two points in a row add nothing at the square of
+        // the resolution, but past every place to cover and every earlier point that counts.
+        let counting: Vec<i64> = points
+            .keys()
+            .zip(shares(&points, step))
+            .filter(|&(_, share)| share >= negligible)
+            .map(|(&at, _)| at)
+            .collect();
+        let mut ends = [counting.last(), counting.first()].map(|end| end.copied().unwrap_or(0));
         for (end, side) in ends.iter_mut().zip([1_i64, -1]) {
             let (mut at, mut light) = (side.min(0), 0);
-            while light < 2 {
+            while light < 2 || at * side <= *end * side {
+                let (place, stretch) = line.place(at as f64 * step);
                 if !points.contains_key(&at) {
-                    let (place, stretch) = line.place(at as f64 * step);
                     if !place.is_finite() {
                         return Err(LineError::Unusable { at: place });
                     }
@@ -220,21 +250,19 @@ pub fn average_over_line<P, E>(
                     let height = stretch - point.cost;
                     points.insert(at, Priced { place, height, point });
                 }
-                let sums = Sums::over(points.values(), step);
-                let weight = sums.weights[points.range(..at).count()];
-                let spread = second_moment(&points[&at].point, &sums.mean);
-                let share = weight * sums.largest_share(&spread).max(1.0);
-                light = if share < resolution * resolution { light + 1 } else { 0 };
+                let share = shares(&points, step)[points.range(..at).count()];
+                light = if share < negligible && !line.must_cover(place) { light + 1 } else { 0 };
                 at += side;
             }
             *end = at - side;
         }
-        points.retain(|at, _| (ends[1]..=ends[0]).contains(at));
 
-        let sums = Sums::over(points.values(), step);
-        let every_second = points.iter().filter(|(at, _)| **at % 2 == 0).map(|(_, priced)| priced);
+        let range = ends[1]..=ends[0];
+        let summed = points.range(range.clone());
+        let sums = Sums::over(summed.clone().map(|(_, priced)| priced), step);
+        let every_second = summed.clone().filter(|(at, _)| **at % 2 == 0).map(|(_, priced)| priced);
         let coarse = Sums::over(every_second, 2.0 * step);
-        let heights: Vec<f64> = points.values().map(|priced| priced.height).collect();
+        let heights: Vec<f64> = summed.map(|(_, priced)| priced.height).collect();
         let cost_error = (sums.log_integral - coarse.log_integral)
             .abs()
             .max(kink_error(&heights, &sums.weights));
@@ -251,9 +279,10 @@ pub fn average_over_line<P, E>(
                 mean_error,
                 variance_error,
                 nodes: points
-                    .into_values()
+                    .into_iter()
+                    .filter(|(at, _)| range.contains(at))
                     .zip(sums.weights)
-                    .map(|(priced, weight)| LineNode {
+                    .map(|((_, priced), weight)| LineNode {
                         place: priced.place,
                         weight,
                         point: priced.point,
