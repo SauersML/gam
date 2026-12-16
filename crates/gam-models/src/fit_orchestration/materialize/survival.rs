@@ -1,8 +1,9 @@
 use super::*;
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalTimeBuildOutput,
-    survival_baseline_targetname, survival_likelihood_modename,
+    parse_survival_distribution, survival_baseline_targetname, survival_likelihood_modename,
 };
+use crate::survival::location_scale::ResidualDistribution;
 use crate::survival::lognormal_kernel::HazardLoading;
 
 /// The times, events and weights of a survival response.
@@ -132,6 +133,18 @@ fn resolve_survival_mode(
     Ok(parse_survival_likelihood_mode(config.resolved_survival_likelihood())?)
 }
 
+/// The residual law a request names: the formula's `survmodel(distribution=...)`,
+/// or a `survival_distribution` other than the default.
+fn named_residual_law<'r>(parsed: &'r ParsedFormula, config: &'r FitConfig) -> Option<&'r str> {
+    let argument = config.survival_distribution.trim();
+    parsed
+        .survivalspec
+        .as_ref()
+        .and_then(|spec| spec.survival_distribution.as_deref())
+        .or((!argument.eq_ignore_ascii_case(&FitConfig::default().survival_distribution))
+            .then_some(argument))
+}
+
 /// Refuse every part of the request that the chosen likelihood does not read. It
 /// would be dropped, and another model fitted than the one asked for.
 fn refuse_what_the_likelihood_does_not_read(
@@ -171,8 +184,13 @@ fn refuse_what_the_likelihood_does_not_read(
         }
         _ => "",
     };
+    let residual_law = named_residual_law(parsed, config);
+    // The marginal-slope kernel is probit, so naming the Gaussian law there is true.
+    let names_probit_law = mode == MarginalSlope
+        && residual_law.map(parse_survival_distribution).transpose()?
+            == Some(ResidualDistribution::Gaussian);
     // What the request carries, the likelihoods that read it, and the refusal.
-    let parts: [(bool, &[SurvivalLikelihoodMode], String); 10] = [
+    let parts: [(bool, &[SurvivalLikelihoodMode], String); 11] = [
         (
             config.noise_formula.is_some(),
             &[LocationScale],
@@ -214,6 +232,13 @@ fn refuse_what_the_likelihood_does_not_read(
             format!("timewiggle(...) is not defined for {chosen}{instead_of_timewiggle}"),
         ),
         (
+            residual_law.is_some() && !names_probit_law,
+            &[LocationScale],
+            format!(
+                "a residual distribution (survival_distribution or survmodel(distribution=...)) is read only by the survival location-scale likelihood; {chosen} does not use the one named"
+            ),
+        ),
+        (
             config.threshold_time_k.is_some(),
             &[LocationScale],
             time_margin("threshold_time_k", LocationScale, "threshold"),
@@ -243,6 +268,46 @@ fn refuse_what_the_likelihood_does_not_read(
     reject_unrealized_precision_priors(config, &chosen, one_hazard)?;
     if !matches!(mode, LocationScale | MarginalSlope) {
         refuse_link_spellings(parsed.linkspec.as_ref(), config, &chosen)?;
+    }
+    Ok(())
+}
+
+/// Refuse a baseline parameter its target does not have, and a time basis chosen
+/// for a fit that builds none.
+fn refuse_unread_baseline_settings(
+    parsed: &ParsedFormula,
+    config: &FitConfig,
+    mode: SurvivalLikelihoodMode,
+    baseline: &SurvivalBaselineConfig,
+) -> Result<(), WorkflowError> {
+    let refuse = |reason: String| Err(WorkflowError::InvalidConfig { reason });
+    let target = config.baseline_target.trim().to_ascii_lowercase();
+    let weibull = mode == SurvivalLikelihoodMode::Weibull;
+    if weibull && !matches!(target.as_str(), "linear" | "weibull") {
+        return refuse(format!(
+            "survival_likelihood='weibull' has a Weibull baseline, so baseline_target='{target}' would be ignored"
+        ));
+    }
+    for (name, given, read) in [
+        ("baseline_scale", config.baseline_scale, weibull || baseline.scale.is_some()),
+        ("baseline_shape", config.baseline_shape, weibull || baseline.shape.is_some()),
+        ("baseline_rate", config.baseline_rate, baseline.rate.is_some()),
+        ("baseline_makeham", config.baseline_makeham, baseline.makeham.is_some()),
+    ] {
+        if given.is_some() && !read {
+            let target = if weibull { "weibull" } else { target.as_str() };
+            return refuse(format!(
+                "{name} is not a parameter of a '{target}' baseline and would be ignored"
+            ));
+        }
+    }
+    let changed = changed_time_basis_settings(config);
+    if !changed.is_empty() && (weibull || parsed.timewiggle.is_some()) {
+        let fit = if weibull { "survival_likelihood='weibull'" } else { "timewiggle(...)" };
+        return refuse(format!(
+            "{} would be ignored: with {fit} the parametric baseline is the whole time structure and there is no time basis to choose",
+            changed.join(", ")
+        ));
     }
     Ok(())
 }
@@ -442,6 +507,14 @@ impl<'a> SurvivalModel<'a, '_> {
         let formula_link = self.parsed.linkspec.as_ref();
         let argument = self.config.link.as_deref();
         let choice = resolve_link_spellings(formula_link, argument, self.config.flexible_link)?;
+        if let Some(law) = named_residual_law(self.parsed, self.config).filter(|_| choice.is_some())
+        {
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "a link already fixes the residual law, so the distribution '{law}' would be ignored; name one of the two"
+                ),
+            });
+        }
         let inverse_link = crate::survival::construction::parse_survival_inverse_link(
             crate::survival::construction::SurvivalInverseLinkInput {
                 link: formula_link.map(|spec| spec.link.as_str()).or(argument),
@@ -884,6 +957,7 @@ pub(crate) fn materialize_survival<'a>(
         config.baseline_makeham,
         &rows.exit,
     )?;
+    refuse_unread_baseline_settings(parsed, config, mode, &baseline)?;
     if baseline.target == SurvivalBaselineTarget::Linear {
         let latent =
             matches!(mode, SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary);

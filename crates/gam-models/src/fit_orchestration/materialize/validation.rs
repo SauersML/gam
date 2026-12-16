@@ -51,6 +51,25 @@ pub(crate) fn reject_survival_only_terms_for_nonsurvival(
     Ok(())
 }
 
+/// The time-basis settings that differ from their defaults.
+pub(super) fn changed_time_basis_settings(config: &FitConfig) -> Vec<&'static str> {
+    let defaults = FitConfig::default();
+    [
+        (
+            "time_basis",
+            !config.time_basis.trim().eq_ignore_ascii_case(&defaults.time_basis),
+        ),
+        ("time_degree", config.time_degree != defaults.time_degree),
+        (
+            "time_num_internal_knots",
+            config.time_num_internal_knots != defaults.time_num_internal_knots,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
+    .collect()
+}
+
 /// Reject a survival-only setting when the response is not `Surv(...)`: only
 /// `materialize_survival` reads it, so an ordinary GAM would be fitted (#1767, #2631).
 pub(crate) fn reject_survival_only_config_for_nonsurvival(
@@ -81,15 +100,6 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
                 .eq_ignore_ascii_case(&defaults.baseline_target),
         ),
         (
-            "time_basis",
-            !config.time_basis.trim().eq_ignore_ascii_case(&defaults.time_basis),
-        ),
-        ("time_degree", config.time_degree != defaults.time_degree),
-        (
-            "time_num_internal_knots",
-            config.time_num_internal_knots != defaults.time_num_internal_knots,
-        ),
-        (
             "survival_distribution",
             !config
                 .survival_distribution
@@ -102,6 +112,7 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
+    .chain(changed_time_basis_settings(config))
     .collect();
     if !survival_only_settings.is_empty() {
         return Err(WorkflowError::InvalidConfig {

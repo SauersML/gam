@@ -973,7 +973,7 @@ Surv(entry, exit, event) ~ age + survmodel(distribution=gaussian)
 | Option | Meaning |
 | --- | --- |
 | `spec` | Survival estimand. Default and only supported value is `net`; `crude` is rejected by the one-hazard fitter. |
-| `distribution` | Residual distribution. Case-insensitive. Accepted: `gaussian`/`probit`, `gumbel`/`cloglog`, `logistic`/`logit`. |
+| `distribution` | Residual distribution of a `"location-scale"` fit, the one likelihood that reads it; the others refuse it. Case-insensitive. Accepted: `gaussian`/`probit`, `gumbel`/`cloglog`, `logistic`/`logit`. |
 
 Survival likelihood and baseline target are selected via CLI flags
 (`--survival-likelihood`, `--baseline-target`) or Python fit options,

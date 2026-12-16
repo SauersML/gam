@@ -105,9 +105,9 @@ gamfit.fit(df,
 
 ## Parametric baselines
 
-For modes that support a scalar parametric baseline (`"transformation"`,
-`"weibull"`, `"location-scale"`, `"marginal-slope"`, `"latent"`, and
-`"latent-binary"`), select it with `baseline_target=`:
+Every mode but `"weibull"`, whose baseline is a Weibull, selects a scalar
+parametric baseline with `baseline_target=`. A parameter the chosen baseline
+does not have is refused:
 
 | `baseline_target` | Fit-time parameter defaults | Notes |
 | --- | --- | --- |

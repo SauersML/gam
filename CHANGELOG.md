@@ -17,6 +17,12 @@
   `firth`, beside `slope_formula` or `z_column`; survival settings or `timewiggle(...)` beside
   `family="multinomial"`; and a warm start on a route that reads none.
 
+- **A survival setting the fit does not read is refused.** These were accepted and ignored: a
+  residual distribution (`survival_distribution` or `survmodel(distribution=...)`) outside a
+  location-scale fit, or beside a link; a baseline parameter its `baseline_target` does not have; a
+  `baseline_target` other than a Weibull in a Weibull fit; and a time basis in a Weibull fit or
+  beside `timewiggle(...)`.
+
 - **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
   these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
   it out. A transformation fit already has a penalized monotone spline in log time beside its

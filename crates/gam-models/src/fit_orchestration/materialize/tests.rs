@@ -2821,6 +2821,116 @@ fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
     );
 }
 
+/// Each of these fitted the same model with and without the setting.
+#[test]
+fn a_survival_setting_the_fit_does_not_read_is_refused() {
+    let rows = (0..40)
+        .map(|row| {
+            let exit = 0.5 + 0.25 * f64::from(row);
+            let fields = [0.0, exit, f64::from(row % 3 != 0), (f64::from(row) * 0.7).sin()];
+            csv::StringRecord::from(fields.map(|value| value.to_string()).to_vec())
+        })
+        .collect();
+    let headers = ["entry", "exit", "event", "x"].map(str::to_string).to_vec();
+    let data = gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode the rows");
+    let survival = |likelihood: &str| FitConfig {
+        survival_likelihood: Some(likelihood.to_string()),
+        ..FitConfig::default()
+    };
+    let law = |config: FitConfig| FitConfig {
+        survival_distribution: "gumbel".to_string(),
+        ..config
+    };
+    let plain = "Surv(entry, exit, event) ~ x";
+    let gompertz = |config: FitConfig| FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..config
+    };
+    let cases = [
+        (plain, law(survival("transformation")), "a residual distribution"),
+        (plain, law(survival("weibull")), "a residual distribution"),
+        (
+            "Surv(entry, exit, event) ~ x + survmodel(distribution=gaussian)",
+            survival("transformation"),
+            "a residual distribution",
+        ),
+        (
+            plain,
+            FitConfig {
+                link: Some("logit".to_string()),
+                ..law(survival("location-scale"))
+            },
+            "a link already fixes the residual law",
+        ),
+        (plain, gompertz(survival("weibull")), "has a Weibull baseline"),
+        (
+            plain,
+            FitConfig {
+                baseline_rate: Some(0.1),
+                ..survival("weibull")
+            },
+            "baseline_rate is not a parameter of a 'weibull' baseline",
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_scale: Some(2.0),
+                ..survival("transformation")
+            },
+            "baseline_scale is not a parameter of a 'linear' baseline",
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_makeham: Some(0.1),
+                ..gompertz(survival("transformation"))
+            },
+            "baseline_makeham is not a parameter of a 'gompertz' baseline",
+        ),
+        (
+            plain,
+            FitConfig {
+                time_num_internal_knots: 4,
+                ..survival("weibull")
+            },
+            "time_num_internal_knots would be ignored",
+        ),
+        (
+            "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
+            FitConfig {
+                time_degree: 2,
+                ..gompertz(survival("location-scale"))
+            },
+            "time_degree would be ignored",
+        ),
+    ];
+    for (formula, config, expected) in cases {
+        let message = match materialize(formula, &data, &config) {
+            Ok(_) => panic!("`{formula}` was accepted; expected `{expected}`"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains(expected), "expected `{expected}`, got: {message}");
+    }
+    let read = [
+        law(survival("location-scale")),
+        FitConfig {
+            baseline_scale: Some(2.0),
+            baseline_shape: Some(1.2),
+            baseline_target: "weibull".to_string(),
+            ..survival("weibull")
+        },
+        FitConfig {
+            baseline_rate: Some(0.1),
+            time_num_internal_knots: 4,
+            ..gompertz(survival("transformation"))
+        },
+    ];
+    for config in read {
+        materialize(plain, &data, &config)
+            .unwrap_or_else(|error| panic!("a setting this fit reads was refused: {error}"));
+    }
+}
+
 #[test]
 fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     let data = load_survival_dataset();
