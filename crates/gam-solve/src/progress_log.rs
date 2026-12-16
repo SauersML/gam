@@ -8,10 +8,6 @@
 //!
 //! Library code logs only at `debug` and `trace`: a solver diagnostic is never
 //! something the caller must act on, so no default filter shows it.
-//!
-//! (Extracted from the former TUI `visualizer` module, which has been removed
-//! along with its `crossterm`/`ratatui` dependencies; only the stderr logging
-//! survives — the live chart / progress lanes were non-essential opt-in cruft.)
 
 use log::{LevelFilter, Log, Metadata, Record};
 use std::io::{self, Write};
@@ -122,25 +118,10 @@ fn human_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// Default verbosity when the user has not requested an explicit level.
+/// Install the stderr logger and set the active verbosity.
 ///
-/// Library diagnostics are `debug`/`trace` records, so `Warn` shows none of
-/// them. Keeping the filter below `debug` also keeps them free: a single fit
-/// emits thousands of per-iteration records, and some sites guard real work on
-/// `log_enabled!` (#1688, #1689). Callers opt in by passing the level they want
-/// to [`init_logging_at`].
-const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Warn;
-
-pub fn init_logging() {
-    init_logging_at(DEFAULT_LOG_LEVEL);
-}
-
-/// Install the stderr logger at an explicit verbosity. Idempotent in the sense
-/// that the first caller wins the global `log` backend registration; **every**
-/// call (re-)applies the requested max level, so an embedding can call
-/// `init_logging()` early and later raise the level via `init_logging_at`
-/// without losing the override. This is how a caller opts into the
-/// `debug`/`trace` solver trace that the `Warn` default suppresses (#1688).
+/// The first caller wins the global `log` backend registration; every call
+/// applies the level it asks for, so a later call can raise it.
 pub fn init_logging_at(level: LevelFilter) {
     LOG_START.get_or_init(Instant::now);
     // First caller wins the backend registration; an already-installed logger
@@ -162,14 +143,3 @@ pub fn init_logging_at(level: LevelFilter) {
     gam_gpu::log_backend_inventory_once();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_level_is_warn_when_no_explicit_level() {
-        assert_eq!(DEFAULT_LOG_LEVEL, LevelFilter::Warn);
-        init_logging();
-        assert_eq!(log::max_level(), DEFAULT_LOG_LEVEL);
-    }
-}

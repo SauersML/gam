@@ -59,11 +59,12 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// Since 42 a file states each fact once, and an unknown field is refused. 43
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
-/// stores `rho_posterior`. 45 stores no mixture of truncated laws: a constrained
-/// fit's smoothing-corrected law is one Gaussian of covariance `Σ + C`, truncated
-/// once. 46 stores every constraint row that a truncated law reaches: the rows beside
-/// the retained ones are walls `c·u ≥ t` on their coordinates.
-pub const MODEL_PAYLOAD_VERSION: u32 = 46;
+/// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
+/// coefficients and the sparse posterior precision. 46 stores no mixture of truncated
+/// laws: a constrained fit's smoothing-corrected law is one Gaussian of covariance
+/// `Σ + C`, truncated once. 47 stores every constraint row that a truncated law
+/// reaches: the rows beside the retained ones are walls `c·u ≥ t` on their coordinates.
+pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

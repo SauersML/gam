@@ -50,7 +50,6 @@ pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
-pub mod row_metric;
 pub mod saved_model;
 pub mod schedule;
 // JSON has no non-finite float: `serde_finite` refuses each one structurally,
@@ -65,7 +64,6 @@ pub mod solver_contract;
 // downstream crates' test builds reach them through a leaf dependency instead of
 // the model-layer `gam-test-support` crate.
 pub mod test_support;
-pub mod topology_certificates;
 pub mod types;
 
 pub use row_measure::RowSubsampleMask;
@@ -196,12 +194,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiSecondOrderTerms,
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
-};
-pub use row_metric::{
-    FisherFactorKind,
-    MetricProvenance,
-    RowMetric,
-    WeightField,
 };
 pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;

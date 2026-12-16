@@ -6,103 +6,10 @@ use faer::{Accum, Mat, MatRef, Par, Side};
 use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd, householder_r};
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_math::sparse_grid::CompensatedSum;
-use ndarray::{ArcArray2, Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, s};
+use ndarray::{ArcArray2, Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
-
-#[derive(Clone)]
-pub enum PenaltyRepresentation {
-    Dense(Array2<f64>),
-    Banded {
-        bands: Vec<Array1<f64>>,
-        offsets: Vec<i32>,
-    },
-    Kronecker {
-        /// Full penalty-block Kronecker product `left ⊗ right`: each entry of
-        /// `left` scales an entire copy of `right` in the dense expansion.
-        ///
-        /// This is distinct from chunked kernel design assembly, where center
-        /// rows are kernel-evaluation arguments rather than matrix factors.
-        left: Array2<f64>,
-        right: Array2<f64>,
-    },
-}
-
-impl PenaltyRepresentation {}
-
-#[derive(Clone)]
-pub struct PenaltyMatrix {
-    pub col_range: Range<usize>,
-    pub representation: PenaltyRepresentation,
-}
-
-impl PenaltyMatrix {
-    fn accumulate_into(&self, mut dest: ArrayViewMut2<'_, f64>, weight: f64) {
-        if weight == 0.0 {
-            return;
-        }
-        match &self.representation {
-            PenaltyRepresentation::Dense(block) => {
-                dest.scaled_add(weight, block);
-            }
-            PenaltyRepresentation::Banded { bands, offsets } => {
-                let positive_offsets: HashSet<usize> = offsets
-                    .iter()
-                    .filter_map(|&off| (off >= 0).then_some(off as usize))
-                    .collect();
-                for (band, &offset) in bands.iter().zip(offsets.iter()) {
-                    let off = offset.unsigned_abs() as usize;
-                    if offset < 0 && positive_offsets.contains(&off) {
-                        continue;
-                    }
-                    for (idx, &value) in band.iter().enumerate() {
-                        let (i, j) = if offset >= 0 {
-                            (idx, idx + off)
-                        } else {
-                            (idx + off, idx)
-                        };
-                        let Some(entry_ij) = dest.get_mut((i, j)) else {
-                            continue;
-                        };
-                        *entry_ij += weight * value;
-                        if i != j
-                            && let Some(entry_ji) = dest.get_mut((j, i))
-                        {
-                            *entry_ji += weight * value;
-                        }
-                    }
-                }
-            }
-            PenaltyRepresentation::Kronecker { left, right } => {
-                let (lrows, l_cols) = left.dim();
-                let (rrows, r_cols) = right.dim();
-                for i in 0..lrows {
-                    for j in 0..l_cols {
-                        let scale = left[(i, j)] * weight;
-                        if scale == 0.0 {
-                            continue;
-                        }
-                        let mut block = dest.slice_mut(s![
-                            i * rrows..(i + 1) * rrows,
-                            j * r_cols..(j + 1) * r_cols
-                        ]);
-                        block.scaled_add(scale, right);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn to_dense(&self, total_dim: usize) -> Array2<f64> {
-        let mut dense = Array2::<f64>::zeros((total_dim, total_dim));
-        self.accumulate_into(
-            dense.slice_mut(s![self.col_range.clone(), self.col_range.clone()]),
-            1.0,
-        );
-        dense
-    }
-}
 
 pub(crate) fn array_to_faer<S: ndarray::Data<Elem = f64>>(
     array: &ndarray::ArrayBase<S, ndarray::Ix2>,
