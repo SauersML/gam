@@ -1,5 +1,5 @@
-//! One start of the search for the smoothing parameters stopped at once on a face of their box, where
-//! all effects are gone. Its criterion was 315, and another start had come down to 231 without a
+//! One start of the search for the smoothing parameters stopped at once on a face of their box,
+//! where all effects are gone. Its criterion was 315, and another start had come down to 231 without a
 //! certificate. The face was published (#561, #2627).
 
 use csv::StringRecord;
@@ -13,7 +13,7 @@ use rand_distr::{Distribution, Uniform};
 /// Three classes that depend on a cubic of x1, a sigmoid of x2 and a line in x3.
 fn rows(seed: u64) -> EncodedDataset {
     let mut rng = StdRng::seed_from_u64(seed);
-    let laws = [(-1.0, 1.0), (0.0, 1.0), (-1.5, 1.5), (0.0, 1.0)]
+    let laws = [(-1.0_f64, 1.0), (0.0, 1.0), (-1.5, 1.5), (0.0, 1.0)]
         .map(|(low, high)| Uniform::new(low, high).expect("an interval"));
     let records = (0..300)
         .map(|_| {
@@ -24,7 +24,8 @@ fn rows(seed: u64) -> EncodedDataset {
             let second = (-0.4 - 0.5 * cubic + sigmoid - 0.8 * c).exp();
             let place = u * (first + second + 1.0);
             let class = usize::from(place > first) + usize::from(place > first + second);
-            StringRecord::from(vec![a.to_string(), b.to_string(), c.to_string(), format!("c{class}")])
+            let [a, b, c] = [a, b, c].map(|value| value.to_string());
+            StringRecord::from(vec![a, b, c, format!("c{class}")])
         })
         .collect();
     let headers = ["x1", "x2", "x3", "y"].map(String::from).to_vec();
