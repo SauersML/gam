@@ -26,6 +26,9 @@ use gam_terms::smooth::AdaptiveResolution;
 ///   decrement verdict of its own to win (its unfinished decrease only helps
 ///   it), but it needs one to be compared against in turn, so growth stops at
 ///   an accepted candidate that has none;
+/// * a larger basis that is certified better and leaves the curve where it was
+///   ([`NEGLIGIBLE_MOVE`]) is the same fit at a higher cost, so growth ends at
+///   the smaller one;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
@@ -202,18 +205,84 @@ fn certified_refinement(
             }
             continue;
         }
-        let improves = match criterion_ceiling(candidate_standard)? {
-            Some(ceiling) => certified_evidence_gain(current_evidence, ceiling),
-            None => false,
-        };
-        if improves {
-            return Ok(Some((candidate_config, candidate)));
+        let ceiling = criterion_ceiling(candidate_standard)?;
+        let improves =
+            ceiling.is_some_and(|ceiling| certified_evidence_gain(current_evidence, ceiling));
+        let moves = attempt
+            .iter()
+            .map(|refinement| {
+                term_move(current_standard, candidate_standard, refinement.term_index)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let grows = |moved: &Option<f64>| moved.is_none_or(|moved| moved > NEGLIGIBLE_MOVE);
+        // One term that moved is enough to keep the larger basis. A term that
+        // stayed where it was grows no further.
+        let kept = improves && moves.iter().any(grows);
+        for (refinement, moved) in attempt.iter().zip(&moves) {
+            if (improves && !grows(moved)) || (!improves && attempt.len() == 1) {
+                open[refinement.term_index] = false;
+            }
+            log::debug!(
+                "[growth] '{}' {} -> {}: {} coefficients in the model, gain {:.6}, certified {improves}, \
+                 moved {:.6} of its posterior variance, {}",
+                refinement.term_name,
+                refinement.current,
+                refinement.proposed,
+                candidate_standard.design.design.ncols(),
+                ceiling.map_or(f64::NAN, |ceiling| current_evidence.score - ceiling),
+                moved.unwrap_or(f64::NAN),
+                if kept { "kept" } else { "rejected" },
+            );
         }
-        if let [single] = attempt.as_slice() {
-            open[single.term_index] = false;
+        if kept {
+            return Ok(Some((candidate_config, candidate)));
         }
     }
     Ok(None)
+}
+
+/// The move of a term at which a larger basis is the same fit, as a share of
+/// the mean posterior variance the larger fit gives the term. The larger fit's
+/// error averages to zero given the data, and the move is a function of the
+/// data, so keeping the smaller basis adds the move to the mean squared error:
+/// `√1.02 − 1 = 1 %` in root mean square, and `1.96·φ(1.96)·0.02 = 0.23` points
+/// of a 95 % interval's coverage.
+const NEGLIGIBLE_MOVE: f64 = 0.02;
+
+/// How far smooth term `term` moves from `current` to `candidate`, as a share of
+/// its mean posterior variance: `Σᵢ wᵢ (f_candidate,i − f_current,i)² / (φ̂·edf)`,
+/// with the weights, the scale and the term's degrees of freedom of the
+/// candidate. `None` for a fit without row weights.
+fn term_move(
+    current: &StandardFitResult,
+    candidate: &StandardFitResult,
+    term: usize,
+) -> Result<Option<f64>, WorkflowError> {
+    let invariant = |error: String| raised_fit_failure(FailureCategory::Invariant, error);
+    let geometry = candidate.fit.geometry.as_ref();
+    let Some(working) = geometry.and_then(|geometry| geometry.working.as_ref()) else {
+        return Ok(None);
+    };
+    let columns = |result: &StandardFitResult| {
+        result.design.column_layout().smooth_ranges[term].1.clone()
+    };
+    let values = |result: &StandardFitResult| {
+        let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+        own.slice_mut(s![columns(result)]).assign(&result.fit.beta.slice(s![columns(result)]));
+        result.design.design.apply(&own)
+    };
+    let penalties = candidate.design.smooth_term_penalty_range(term).map_err(invariant)?.unwrap_or(0..0);
+    let edf = candidate.fit.per_term_edf(columns(candidate), penalties.start, penalties.len());
+    let scale = candidate
+        .fit
+        .coefficient_covariance_scale()
+        .map_err(|error| invariant(error.to_string()))?;
+    let moved: f64 = (values(candidate) - values(current))
+        .iter()
+        .zip(&working.weights)
+        .map(|(step, weight)| weight * step * step)
+        .sum();
+    Ok(Some(moved / (scale * edf)))
 }
 
 /// A fit's comparable REML/LAML criterion (lower is better) together with the
