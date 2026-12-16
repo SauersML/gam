@@ -4794,7 +4794,7 @@ mod moment_engine_tests {
                 &template,
                 &template,
                 0,
-                &[],
+                std::slice::from_ref(&template),
                 &q_jet,
                 &scale_ratio,
                 &CalibrationJetInputs::Cells(Vec::new()),
