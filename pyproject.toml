@@ -147,8 +147,7 @@ locked = true
 # the unpacked sdist and refuses any file that compilation did not read, so a
 # glob here can neither drop a source the build needs nor miss a test module
 # (it runs on every PR touching the crates or the packaging, and before every
-# PyPI upload). PyPI
-# holds every file of every release against one project size limit (RELEASING.md).
+# PyPI upload). PyPI holds every file of every release against one size limit.
 exclude = [
   { path = "crates/**/tests/**", format = "sdist" },
   { path = "crates/**/tests.rs", format = "sdist" },
