@@ -1290,10 +1290,9 @@ pub(crate) fn run_predict_spline_scan(
 /// Predict for a residual-cascade saved model (#1032): replay the exact
 /// multilevel Wendland posterior at each query point. The cascade lives over
 /// `d ∈ {2,3}` scattered coordinates with a Gaussian-identity likelihood, so
-/// η == mean; the mean reads `basis_row_scaled · coeff` (the nested ε-net bump
-/// hierarchy, O(log m) lookups per level), and the posterior variance of the
-/// mean replays through the persisted factored precision `predict_chol` — no
-/// training design matrix is retained or rebuilt.
+/// η == mean; the mean is the basis row times the coefficients, and its posterior
+/// variance comes from the saved sparse precision, factorized again on loading.
+/// The training rows are not needed.
 pub(crate) fn run_predict_residual_cascade(
     args: &PredictArgs,
     model: &SavedModel,

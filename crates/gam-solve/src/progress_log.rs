@@ -8,10 +8,6 @@
 //!
 //! Library code logs only at `debug` and `trace`: a solver diagnostic is never
 //! something the caller must act on, so no default filter shows it.
-//!
-//! (Extracted from the former TUI `visualizer` module, which has been removed
-//! along with its `crossterm`/`ratatui` dependencies; only the stderr logging
-//! survives — the live chart / progress lanes were non-essential opt-in cruft.)
 
 use log::{LevelFilter, Log, Metadata, Record};
 use std::io::{self, Write};
@@ -122,61 +118,10 @@ fn human_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// Default verbosity when the user has not requested an explicit level.
+/// Install the stderr logger and set the active verbosity.
 ///
-/// Library diagnostics are `debug`/`trace` records, so `Warn` shows none of
-/// them. Keeping the filter below `debug` also keeps them free: a single fit
-/// emits thousands of per-iteration records, and some sites guard real work on
-/// `log_enabled!` (#1688, #1689). Callers opt in by passing the level they want
-/// to [`set_log_level`] or [`init_logging_at`] — verbosity is set through an
-/// explicit API, not a process-global env var.
-const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Warn;
-
-/// Parse one verbosity spelling into a [`LevelFilter`]. Case-insensitive,
-/// surrounding whitespace ignored. Returns `None` for anything unrecognized so
-/// the caller can fall through to the next source rather than guessing.
-fn parse_log_level(value: &str) -> Option<LevelFilter> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" | "silent" => Some(LevelFilter::Off),
-        "error" => Some(LevelFilter::Error),
-        "warn" | "warning" => Some(LevelFilter::Warn),
-        "info" => Some(LevelFilter::Info),
-        "debug" => Some(LevelFilter::Debug),
-        "trace" | "all" => Some(LevelFilter::Trace),
-        _ => None,
-    }
-}
-
-/// Map a caller-supplied verbosity spelling onto a [`LevelFilter`]. Wraps the
-/// internal `parse_log_level` for out-of-crate callers (example binaries that
-/// take a level argument). Returns `None` for blank/unrecognized
-/// input so the caller decides the fallback rather than guessing here.
-pub fn parse_level_directive(raw: &str) -> Option<LevelFilter> {
-    parse_log_level(raw)
-}
-
-/// Explicitly set the active log verbosity from a level spelling
-/// (`off|error|warn|info|debug|trace`, case-insensitive). This is the supported
-/// way to raise verbosity above the default — callers pass the level they want
-/// rather than relying on a process-global env var. Returns the [`LevelFilter`]
-/// actually installed (the default when `spelling` is unrecognized, so a typo never
-/// silently disables logging). A no-op-safe wrapper over [`log::set_max_level`].
-pub fn set_log_level(spelling: &str) -> LevelFilter {
-    let level = parse_log_level(spelling).unwrap_or(DEFAULT_LOG_LEVEL);
-    log::set_max_level(level);
-    level
-}
-
-pub fn init_logging() {
-    init_logging_at(DEFAULT_LOG_LEVEL);
-}
-
-/// Install the stderr logger at an explicit verbosity. Idempotent in the sense
-/// that the first caller wins the global `log` backend registration; **every**
-/// call (re-)applies the requested max level, so an embedding can call
-/// `init_logging()` early and later raise the level via `init_logging_at`
-/// without losing the override. This is how a caller opts into the
-/// `debug`/`trace` solver trace that the `Warn` default suppresses (#1688).
+/// The first caller wins the global `log` backend registration; every call
+/// applies the level it asks for, so a later call can raise it.
 pub fn init_logging_at(level: LevelFilter) {
     LOG_START.get_or_init(Instant::now);
     // First caller wins the backend registration; an already-installed logger
@@ -198,57 +143,3 @@ pub fn init_logging_at(level: LevelFilter) {
     gam_gpu::log_backend_inventory_once();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_level_is_warn_when_no_explicit_level() {
-        assert_eq!(DEFAULT_LOG_LEVEL, LevelFilter::Warn);
-        init_logging();
-        assert_eq!(log::max_level(), DEFAULT_LOG_LEVEL);
-    }
-
-    #[test]
-    fn set_log_level_installs_explicit_level_and_defaults_on_typo() {
-        // Explicit spelling installs that level and reports it back.
-        assert_eq!(set_log_level("debug"), LevelFilter::Debug);
-        assert_eq!(log::max_level(), LevelFilter::Debug);
-        // A typo never silently disables logging — it falls back to the default.
-        assert_eq!(set_log_level("verbose"), DEFAULT_LOG_LEVEL);
-        assert_eq!(log::max_level(), DEFAULT_LOG_LEVEL);
-        // Restore a quiet default so this process-global write cannot perturb
-        // sibling tests that observe the level.
-        log::set_max_level(DEFAULT_LOG_LEVEL);
-    }
-
-    #[test]
-    fn unrecognized_values_fall_back_to_default_not_off() {
-        // A typo must never silently disable logging or crank it to trace.
-        assert_eq!(set_log_level("verbose"), DEFAULT_LOG_LEVEL);
-        assert_eq!(set_log_level("yes"), DEFAULT_LOG_LEVEL);
-        log::set_max_level(DEFAULT_LOG_LEVEL);
-    }
-
-    #[test]
-    fn parse_level_directive_matches_internal_parser() {
-        // The public out-of-crate entry point must behave exactly like the
-        // internal parser the env-precedence helper uses.
-        for spelling in [
-            "off", "error", "warn", "info", "debug", "trace", "", "garbage",
-        ] {
-            assert_eq!(parse_level_directive(spelling), parse_log_level(spelling));
-        }
-    }
-
-    #[test]
-    fn parsing_is_case_and_whitespace_insensitive() {
-        assert_eq!(parse_log_level("  INFO "), Some(LevelFilter::Info));
-        assert_eq!(parse_log_level("Warn"), Some(LevelFilter::Warn));
-        assert_eq!(parse_log_level("TRACE"), Some(LevelFilter::Trace));
-        assert_eq!(parse_log_level("off"), Some(LevelFilter::Off));
-        assert_eq!(parse_log_level("warning"), Some(LevelFilter::Warn));
-        assert_eq!(parse_log_level("silent"), Some(LevelFilter::Off));
-        assert_eq!(parse_log_level(""), None);
-    }
-}
