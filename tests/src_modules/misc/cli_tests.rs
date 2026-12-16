@@ -902,7 +902,7 @@ mod saved_survival_marginal_slope_test_support {
         };
         let scale = probit_frailty_scale(gaussian_frailty_sd);
         let a_init = q * (1.0 + (scale * slope) * (scale * slope)).sqrt();
-        let (root, _, residual) = gam::families::monotone_root::solve_monotone_root(
+        let solution = gam::families::monotone_root::solve_monotone_root(
             eval,
             a_init,
             "saved survival intercept",
@@ -913,6 +913,7 @@ mod saved_survival_marginal_slope_test_support {
         // Top-level CLI entry returns Result<_, String>; stringify the typed
         // monotone-root error here to keep the surrounding pipeline uniform.
         .map_err(|e| e.to_string())?;
+        let (root, residual) = (solution.root, solution.residual);
         let target_survival = gam::probability::normal_cdf(-q);
         let tail_mass = target_survival.min(1.0 - target_survival).max(0.0);
         let probability_tol = 1e-12_f64.max(1e-8 * tail_mass);
@@ -1337,7 +1338,7 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
 
     let err = err.to_string();
     assert!(
-        err.contains("NUTS n_samples"),
+        err.contains("n_samples must be"),
         "bounded sample dispatch should reach sampler validation, got {err}"
     );
     assert!(
@@ -3742,7 +3743,7 @@ fn cli_error_carries_the_typed_advice_of_a_conditioning_refusal_and_none_for_bar
         },
     );
     let advice = err.advice().expect("a rank-deficiency refusal carries advice");
-    assert!(advice.contains("conditioning"), "{advice}");
+    assert!(advice.contains("constant"), "{advice}");
     assert!(advice.contains("[2]"), "{advice}");
     // A message with no typed identity is printed as it is, with no guessed
     // remediation — even when it happens to contain "dimension".
@@ -7403,22 +7404,20 @@ fn structural_survival_fit_is_time_unit_invariant() {
         let eta_offset_entry = Array1::zeros(age_entry.len());
         let eta_offset_exit = Array1::zeros(age_entry.len());
         let derivative_offset_exit = Array1::zeros(age_entry.len());
-        let tb_entry_d = time_build.x_entry_time.to_dense();
-        let tb_exit_d = time_build.x_exit_time.to_dense();
-        let tb_deriv_d = time_build.x_derivative_time.to_dense();
-        let mut model = gam::families::survival::royston_parmar::working_model_from_flattened(
+        let mut model = gam::families::survival::royston_parmar::working_model_from_time_covariateshared(
             penalties,
             gam::families::survival::SurvivalMonotonicityPenalty { tolerance: 0.0 },
             gam::families::survival::SurvivalSpec::Net,
-            gam::families::survival::royston_parmar::RoystonParmarInputs {
+            gam::families::survival::royston_parmar::RoystonParmarSharedTimeCovariateInputs {
                 age_entry: age_entry.view(),
                 age_exit: age_exit.view(),
                 event_target: event_target.view(),
                 event_competing: event_competing.view(),
                 weights: weights.view(),
-                x_entry: tb_entry_d.view(),
-                x_exit: tb_exit_d.view(),
-                x_derivative: tb_deriv_d.view(),
+                time_entry: time_build.x_entry_time.to_dense(),
+                time_exit: time_build.x_exit_time.to_dense(),
+                time_derivative: time_build.x_derivative_time.to_dense(),
+                covariates: Arc::new(Array2::zeros((age_entry.len(), 0))),
                 monotonicity_constraint_rows: None,
                 monotonicity_constraint_offsets: None,
                 eta_offset_entry: Some(eta_offset_entry.view()),

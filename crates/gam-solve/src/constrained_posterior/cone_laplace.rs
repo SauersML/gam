@@ -211,7 +211,7 @@ impl std::fmt::Display for ConeLaplaceRefusal {
             Self::Singular { reason } => write!(f, "constrained Laplace term: {reason} (gam#2765)"),
             Self::RowMotion { reason } => write!(
                 f,
-                "constrained Laplace term: the constraint rows' psi motion is unavailable:                  {reason} (gam#3171)"
+                "constrained Laplace term: the constraint rows' psi motion is unavailable: {reason} (gam#3171)"
             ),
         }
     }

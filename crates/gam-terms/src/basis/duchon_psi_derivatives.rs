@@ -1520,7 +1520,7 @@ pub(crate) fn duchon_frozen_radial_chart(
             return Ok(z_kernel);
         }
         crate::bail_invalid_basis!(
-            "Duchon {site} ψ-derivative requires the frozen data-metric radial reparam V, but              the spec carries none while the constrained kernel block has {} columns. The              forward build adopts a fresh V(ψ) for this spec, so a derivative taken in the raw              Z chart is the exact derivative of a different penalty (#2638). Replay              BasisMetadata::Duchon::radial_reparam onto the spec first, as the κ-optimizer does.",
+            "Duchon {site} ψ-derivative requires the frozen data-metric radial reparam V, but the spec carries none while the constrained kernel block has {} columns. The forward build adopts a fresh V(ψ) for this spec, so a derivative taken in the raw Z chart is the exact derivative of a different penalty (#2638). Replay BasisMetadata::Duchon::radial_reparam onto the spec first, as the κ-optimizer does.",
             z_kernel.ncols()
         );
     };
@@ -2309,17 +2309,7 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
     // `duchon_resolve_radial_chart` rotates its raw basis, so a replay reproduces the
     // cold build's design bit for bit.
     if let Some(v) = radial_reparam {
-        let rotated_kernel = fast_ab(&basis.slice(s![.., 0..kernel_cols]), v);
-        let mut rotated = Array2::<f64>::zeros((n, rotated_kernel.ncols() + poly_cols));
-        rotated
-            .slice_mut(s![.., 0..rotated_kernel.ncols()])
-            .assign(&rotated_kernel);
-        if poly_cols > 0 {
-            rotated
-                .slice_mut(s![.., rotated_kernel.ncols()..])
-                .assign(&basis.slice(s![.., kernel_cols..]));
-        }
-        basis = rotated;
+        basis = transform_leading_columns(basis, v)?;
     }
 
     Ok(DuchonBasisDesign { basis })

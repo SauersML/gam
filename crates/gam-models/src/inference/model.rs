@@ -56,7 +56,11 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-pub const MODEL_PAYLOAD_VERSION: u32 = 42;
+/// Since 42 a file states each fact once, and an unknown field is refused. 43
+/// has no exact spline scan any more. 44 records where the posterior of a
+/// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
+/// stores `rho_posterior`.
+pub const MODEL_PAYLOAD_VERSION: u32 = 44;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -75,15 +79,6 @@ pub type GroupMetadata = BTreeMap<String, GroupMetadataValue>;
 
 /// One group's metadata entry in [`GroupMetadata`].
 pub type GroupMetadataValue = JsonValue;
-
-/// Saved exact spline-scan fit (#1030/#1034): the predict-time feature column
-/// plus the lossless smoother state the Gaussian-bridge `predict` replays.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SavedSplineScan {
-    /// Training column name feeding the single 1-D smooth at predict time.
-    pub feature_column: String,
-    pub state: gam_solve::spline_scan::SplineScanState,
-}
 
 /// Saved multiresolution residual-cascade fit (#1032): the predict-time feature
 /// columns (d ∈ {2, 3}) plus the serializable cascade state that `from_state`
@@ -310,17 +305,10 @@ pub struct FittedModelPayload {
     /// all, which is the difference between a user seeing the warning and not.
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
     pub fit_result: Option<UnifiedFitResult>,
-    /// Exact O(n) spline-scan fit representation (#1030/#1034): the
-    /// state-space smoothing-spline posterior of a single 1-D Gaussian
-    /// smooth. When `Some`, this standard Gaussian model's predictions
-    /// replay the Gaussian bridge from this state and the model carries no
-    /// dense `fit_result` (the representations are mutually exclusive —
-    /// enforced by `validate_for_persistence`).
-    pub spline_scan: Option<SavedSplineScan>,
     /// O(n log n) multiresolution residual-cascade fit (#1032): the persisted
     /// multilevel Wendland-frame state for a single scattered 2–3D Gaussian
     /// smooth past the dense-kernel cliff. When `Some`, predictions replay the
-    /// cascade posterior; mutually exclusive with `spline_scan`/`fit_result`.
+    /// cascade posterior; mutually exclusive with `fit_result`.
     pub residual_cascade: Option<SavedResidualCascade>,
     pub data_schema: Option<DataSchema>,
     pub link: Option<InverseLink>,
@@ -622,7 +610,6 @@ impl FittedModelPayload {
             unidentified_scalar_terms: Vec::new(),
             basis_adequacy: Vec::new(),
             fit_result: None,
-            spline_scan: None,
             residual_cascade: None,
             data_schema: None,
             link: None,
@@ -3694,8 +3681,11 @@ impl FittedModel {
     ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
     ///   * Royston–Parmar (curved survival-probability inverse link).
     /// The integral collapses to the plug-in (so the cheaper plug-in path is
-    /// exact and taken instead) only for the linear identity-link Gaussian. Any model carrying a link wiggle or baseline-time wiggle is
-    /// curved regardless of family. This curvature partition mirrors
+    /// exact and taken instead) only for the linear identity-link Gaussian. Any
+    /// model carrying a link wiggle or baseline-time wiggle is curved regardless
+    /// of family, and so is a transformation-normal one: its mean `E[h⁻¹(Z)]` is
+    /// curved in the coefficients of `h`, though its saved likelihood is the
+    /// Gaussian of the latent `Z`. This curvature partition mirrors
     /// `families::family_runtime::posterior_mean`, the compute path that produces the
     /// corrected mean for each of these families.
     ///
@@ -3736,7 +3726,10 @@ impl FittedModel {
                     | InverseLink::LatentCLogLog(_)
             ),
         };
-        curved_family || self.has_link_wiggle() || self.has_baseline_time_wiggle()
+        curved_family
+            || self.has_link_wiggle()
+            || self.has_baseline_time_wiggle()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
     }
 
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
@@ -4013,20 +4006,14 @@ impl FittedModel {
     /// η-variance scale. Terms not yet frozen (no `frozen_quadrature` or
     /// non-`UserProvided` centers) are skipped with a warning. Returns
     /// `Ok(None)` when no measure-jet term contributes, so the request's
-    /// `extrapolation_variance` stays `None`. A model whose predictor cannot add
-    /// the term to its band (any class but `Standard`, or a link wiggle: their
-    /// generic interval drivers refuse it) also returns `Ok(None)`, with a
-    /// warning that its band omits the term.
+    /// `extrapolation_variance` stays `None`.
     ///
     /// `data` must be the RAW (unclipped) prediction matrix in prediction
     /// column order — clipping to the training ranges would freeze the
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
-    /// the design builder). `gam predict` and the Python `predict` call this
-    /// when an interval is requested and hand the result to
-    /// `gam_predict::interval_policy::PredictionRequest`; the fusion in
-    /// `predict_gamwith_uncertainty` adds the array AFTER its multiplicative
-    /// inflations: `Var_total = Var_Vp·inflation + Var_extrap`.
+    /// the design builder). [`FittedModel::extrapolation_variance`] is what predictions read; they
+    /// add it to that of the coefficients: `Var_total = Var_Vp + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -4046,17 +4033,6 @@ impl FittedModel {
                 .iter()
                 .any(|t| matches!(t.basis, SmoothBasisSpec::MeasureJet { .. }))
         {
-            return Ok(None);
-        }
-        // Only `predict_gamwith_uncertainty` adds this term to a band. Every other
-        // predictor goes through the generic interval drivers, which refuse it, so
-        // pricing it here would turn such a model's interval into an error.
-        if self.predict_model_class() != PredictModelClass::Standard || self.has_link_wiggle() {
-            log::debug!(
-                "measure-jet extrapolation variance is fused only by the standard, \
-                 link-wiggle-free predictor; the {:?} model's interval omits it",
-                self.predict_model_class()
-            );
             return Ok(None);
         }
         let fit = self
@@ -4500,20 +4476,6 @@ impl FittedModel {
             })
     }
 
-    /// Restore the exact in-memory spline-scan fit from a scan-bearing
-    /// payload (#1030/#1034). `Ok(None)` for dense models; the returned
-    /// `predict` replays the training Gaussian bridge bit-for-bit.
-    pub fn saved_spline_scan(
-        &self,
-    ) -> Result<Option<(&str, gam_solve::spline_scan::SplineScanFit)>, FittedModelError> {
-        let Some(saved) = self.spline_scan.as_ref() else {
-            return Ok(None);
-        };
-        let fit = gam_solve::spline_scan::SplineScanFit::from_state(&saved.state)
-            .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-        Ok(Some((saved.feature_column.as_str(), fit)))
-    }
-
     /// Restore the in-memory residual-cascade fit from a cascade-bearing
     /// payload (#1032). `Ok(None)` for non-cascade models; the returned fit
     /// replays the multilevel Wendland-frame posterior for the d ∈ {2, 3}
@@ -4720,63 +4682,14 @@ impl FittedModel {
                 reason: "saved model training_table_kind must be non-empty".to_string(),
             });
         }
-        if let Some(scan) = self.spline_scan.as_ref() {
-            // Spline-scan representation (#1030/#1034): the smoother state IS
-            // the fit. It is exclusive with the dense representation, only
-            // standard Gaussian-identity models can carry it, and the state
-            // must restore cleanly so predict never sees a corrupt snapshot.
-            if self.fit_result.is_some() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "spline-scan model must not also carry a dense fit_result \
-                             payload; the representations are mutually exclusive"
-                        .to_string(),
-                });
-            }
-            if !matches!(self.family_state, FittedFamily::Standard { .. })
-                || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "spline-scan representation requires a standard Gaussian-identity model; \
-                         got a {:?} model, likelihood={:?}",
-                        self.predict_model_class(),
-                        self.family_state.likelihood()
-                    ),
-                });
-            }
-            if scan.feature_column.is_empty() {
-                return Err(FittedModelError::MissingField {
-                    reason: "spline-scan model is missing its feature column name; refit"
-                        .to_string(),
-                });
-            }
-            gam_solve::spline_scan::SplineScanFit::from_state(&scan.state)
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-            // A scan model carries NO dense design, so the dense-path
-            // requirements below (resolved_termspec, fit_result finiteness,
-            // family-specific blocks) do not apply. Enforce only the metadata
-            // predict actually consumes — the feature column resolves against
-            // training_headers / data_schema — then accept.
-            if self.data_schema.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "spline-scan model is missing data_schema; refit".to_string(),
-                });
-            }
-            if self.training_headers.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "spline-scan model is missing training_headers; refit".to_string(),
-                });
-            }
-            return Ok(());
-        } else if let Some(cascade) = self.residual_cascade.as_ref() {
+        if let Some(cascade) = self.residual_cascade.as_ref() {
             // Residual-cascade representation (#1032): a multilevel
             // Wendland-frame model for a scattered d ∈ {2,3} Gaussian smooth.
-            // Exclusive with the dense representation and with the scan.
-            if self.spline_scan.is_some() || self.fit_result.is_some() {
+            // Exclusive with the dense representation.
+            if self.fit_result.is_some() {
                 return Err(FittedModelError::SchemaMismatch {
-                    reason: "residual-cascade model must not also carry spline_scan / \
-                             fit_result payloads; the representations are \
-                             mutually exclusive"
+                    reason: "residual-cascade model must not also carry a dense fit_result \
+                             payload; the representations are mutually exclusive"
                         .to_string(),
                 });
             }
@@ -5150,7 +5063,11 @@ impl FittedModel {
     /// else is rejected at save/load time rather than failing on the first
     /// prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        if !self.prediction_uses_posterior_mean() {
+        // A transformation-normal model without a covariance still serves scores and draws; its
+        // prediction refuses by name.
+        if !self.prediction_uses_posterior_mean()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
+        {
             return Ok(());
         }
         let fit = self
@@ -5556,97 +5473,6 @@ mod tests {
         assert!(error.to_string().contains("null"), "{error}");
     }
 
-    /// #1030/#1034: a scan-bearing payload must round-trip through JSON +
-    /// `validate_for_persistence` and replay the training Gaussian bridge
-    /// bit-for-bit; structural corruption must fail loudly at validation.
-    #[test]
-    fn spline_scan_payload_round_trips_and_validates() {
-        let x: Vec<f64> = (0..40).map(|i| i as f64 / 39.0).collect();
-        let y: Vec<f64> = x.iter().map(|&v| (4.0 * v).sin() + 0.1 * v).collect();
-        let w = vec![1.0_f64; x.len()];
-        let fit = gam_solve::spline_scan::fit_spline_scan(&x, &y, &w, 2).expect("scan fit");
-        let make_payload = || {
-            crate::inference::model_payload_builders::assemble_spline_scan_payload(
-                "y ~ s(x)".to_string(),
-                "x".to_string(),
-                &fit,
-                DataSchema {
-                    columns: vec![
-                        SchemaColumn {
-                            name: "y".to_string(),
-                            kind: ColumnKindTag::Continuous,
-                            levels: vec![],
-                        },
-                        SchemaColumn {
-                            name: "x".to_string(),
-                            kind: ColumnKindTag::Continuous,
-                            levels: vec![],
-                        },
-                    ],
-                },
-                vec!["x".to_string()],
-                vec![(0.0, 1.0)],
-            )
-        };
-        // The on-disk form is the FittedModel tagged enum; validation and the
-        // scan accessor live on FittedModel (Deref only goes Model -> Payload).
-        let model = FittedModel::from_payload(make_payload());
-        model
-            .validate_for_persistence()
-            .expect("scan model validates");
-        model
-            .validate_numeric_finiteness()
-            .expect("scan model is finite");
-
-        let json = serde_json::to_string(&model).expect("serialize model");
-        let restored: FittedModel = serde_json::from_str(&json).expect("parse model");
-        restored
-            .validate_for_persistence()
-            .expect("restored scan model validates");
-        let (column, replay) = restored
-            .saved_spline_scan()
-            .expect("restore scan fit")
-            .expect("payload carries the scan representation");
-        assert_eq!(column, "x");
-        for &xq in &[-0.1, 0.0, 0.31, 0.5, 0.77, 1.0, 1.4] {
-            let (m0, v0) = fit.predict(xq).expect("predict original");
-            let (m1, v1) = replay.predict(xq).expect("predict replayed");
-            assert_eq!(m0.to_bits(), m1.to_bits(), "mean drift at x={xq}");
-            assert_eq!(v0.to_bits(), v1.to_bits(), "variance drift at x={xq}");
-        }
-
-        // A dense model without the scan channel still requires fit_result.
-        let mut dense = make_payload();
-        dense.spline_scan = None;
-        let err = FittedModel::from_payload(dense)
-            .validate_for_persistence()
-            .expect_err("dense payload without fit_result must be rejected");
-        assert!(err.to_string().contains("fit_result"));
-
-        // Structural corruption fails at validation, not inside predict.
-        let mut corrupt = make_payload();
-        corrupt
-            .spline_scan
-            .as_mut()
-            .expect("scan channel present")
-            .state
-            .knots
-            .truncate(2);
-        FittedModel::from_payload(corrupt)
-            .validate_for_persistence()
-            .expect_err("corrupt scan state must be rejected");
-        let mut unnamed = make_payload();
-        unnamed
-            .spline_scan
-            .as_mut()
-            .expect("scan channel present")
-            .feature_column
-            .clear();
-        FittedModel::from_payload(unnamed)
-            .validate_for_persistence()
-            .expect_err("missing feature column must be rejected");
-    }
-
     fn standard_gaussian_payload() -> FittedModelPayload {
         FittedModelPayload::new(
             "y ~ 1".to_string(),
@@ -5733,30 +5559,7 @@ mod tests {
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
             constraint_kkt: None,
-            artifacts: FitArtifacts {
-                pirls: None,
-                null_space_logdet: None,
-                null_space_dim: None,
-                survival_link_wiggle_knots: None,
-                survival_link_wiggle_degree: None,
-                criterion_certificate: None,
-                lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
-                rho_covariance: None,
-                joint_log_lambdas: None,
-                firth_bias_reduction: false,
-                covariance_declined: None,
-                jeffreys_arming_evidence: None,
-                improper_penalty_null_posterior: None,
-                outer_warm_start: None,
-                null_deviance: None,
-                binomial_trial_counts: false,
-                coefficient_mode_selection:
-                    gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                random_effect_tests: Vec::new(),
-                linear_term_tests: Vec::new(),
-            },
+            artifacts: FitArtifacts::default(),
             inner_cycles: 0,
         })
         .expect("test fixture fit must assemble")
