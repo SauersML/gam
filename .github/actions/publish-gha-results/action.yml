@@ -156,20 +156,17 @@ runs:
         # builds on whatever main is NOW, which is the semantics wanted here -
         # latest results win, within this subdirectory only.
         publish_attempt() {
-          local repo="$WORKDIR/repo"
-          rm -rf "$repo"
-          git clone --quiet --depth 1 --branch main "$REMOTE" "$repo" || return 2
+          local repo
+          repo="$(mktemp -d "$WORKDIR/repo.XXXXXX")" || return 2
+          git clone --quiet --no-checkout --depth 1 --branch main "$REMOTE" "$repo" || return 2
           cd "$repo" || return 2
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Replace wholesale so files a run stops producing disappear rather
-          # than lingering as stale numbers next to fresh ones.
-          rm -rf "${DEST_REL:?}"
-          mkdir -p "$DEST_REL"
-          cp -R "$STAGE/." "$DEST_REL/"
-
-          git add -A -- "$DEST_REL"
+          # Nothing but the ignore rules is checked out, so the `git add` below
+          # also drops the files this run stopped producing.
+          git read-tree HEAD && git checkout --quiet HEAD -- '*.gitignore' || return 2
+          mkdir -p "$DEST_REL" && cp -R "$STAGE/." "$DEST_REL/" && git add -A -- "$DEST_REL" || return 2
           if git diff --cached --quiet; then
             echo "results identical to what is already on main - nothing to commit"
             return 0
@@ -197,19 +194,20 @@ runs:
           # the jobs API reported (run 35301501610: steps 8 and 9).
           subject="results(${RESULTS_NAME}): run ${GITHUB_RUN_ID:-} published (${status_label}; run verdict NOT measured here) [skip ci]"
           if [ -n "$failed_detail" ]; then
-            git commit --quiet -m "$subject" -m "Failed before publishing, per the jobs API: ${failed_detail}"
+            git commit --quiet -m "$subject" -m "Failed before publishing, per the jobs API: ${failed_detail}" || return 2
           else
-            git commit --quiet -m "$subject"
+            git commit --quiet -m "$subject" || return 2
           fi
           git push --quiet origin HEAD:main 2>/dev/null || return 1
           return 0
         }
 
         for attempt in 1 2 3 4 5; do
-          publish_attempt
-          case "$?" in
+          # The step runs under `bash -e`: a bare call would end it on a lost race.
+          outcome=0; publish_attempt || outcome=$?
+          case "$outcome" in
             0) echo "published ${DEST_REL} (attempt ${attempt})"; exit 0 ;;
-            2) echo "::warning::could not clone main to publish results; skipping (the run's own verdict is unaffected)"; exit 0 ;;
+            2) echo "::warning::could not clone main or commit the results; skipping (the run's own verdict is unaffected)"; exit 0 ;;
           esac
           echo "lost a push race on attempt ${attempt}; re-cloning current main and retrying"
           sleep $(( (RANDOM % 5) + 2 ))
