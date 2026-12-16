@@ -28,7 +28,6 @@ pub mod jeffreys_subspace;
 pub(crate) mod laml_logdet;
 pub mod outer_eval;
 pub mod penalty_logdet;
-pub mod per_atom_efs;
 pub mod reml_outer_engine;
 pub mod reparameterized_inner;
 mod rho_key;
