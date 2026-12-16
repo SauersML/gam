@@ -40,7 +40,7 @@ pub(crate) use crate::custom_family::{
     upgrade_custom_family_joint_hyper_mode_shared,
 };
 pub(crate) use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };

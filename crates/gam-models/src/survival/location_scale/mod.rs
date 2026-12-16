@@ -29,9 +29,7 @@
 //! - `predict`          — the predict entry points and prediction helpers.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
-use gam_terms::basis::BasisOptions;
-
-use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, CustomFamilyHyperLayout, CustomFamilyPsiDesignAction, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_efs_owned, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, shared_dense_arc};
+use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, CustomFamilyHyperLayout, CustomFamilyPsiDesignAction, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, shared_dense_arc};
 
 use gam_problem::{
     DenseMatrixHyperOperator, ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms,
@@ -78,7 +76,7 @@ use gam_solve::mixture_link::{
 use gam_solve::pirls::LinearInequalityConstraints;
 
 use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
