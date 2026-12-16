@@ -17,11 +17,11 @@ libm = "0.2.16"
 log = "0.4.29"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc.workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
+serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 tempfile = "3.27.0"

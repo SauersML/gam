@@ -1,14 +1,11 @@
 use super::super::device::GpuDeviceInfo;
-use super::super::policy::GpuDispatchPolicy;
 
-pub(super) fn log_cuda_enabled(device: &GpuDeviceInfo, policy: &GpuDispatchPolicy) {
+pub(super) fn log_cuda_enabled(device: &GpuDeviceInfo) {
     log::debug!(
-        "[GPU] CUDA acceleration enabled\n  device: {} '{}' | memory={}\n  libraries: CUDA driver ready; cuBLAS/cuSOLVER/cuSPARSE load on first use\n  dispatch: xtwx>={}flop gemm>={}flop",
+        "[GPU] CUDA acceleration enabled\n  device: {} '{}' | memory={}\n  libraries: CUDA driver ready; cuBLAS/cuSOLVER/cuSPARSE load on first use",
         device.ordinal,
         device.name,
         format_bytes(device.total_mem_bytes),
-        format_count(policy.xtwx_flops_min.min(policy.gemm_min_flops) as u64),
-        format_count(policy.gemm_min_flops as u64),
     );
 }
 
@@ -37,23 +34,6 @@ pub(super) fn log_cuda_pool(devices: &[GpuDeviceInfo]) {
         devices[0].ordinal,
         summary,
     );
-}
-
-fn format_count(value: u64) -> String {
-    if value == u64::MAX {
-        return "never".to_string();
-    }
-    if value >= 1_000_000_000_000 {
-        format!("{:.2}T", value as f64 / 1_000_000_000_000.0)
-    } else if value >= 1_000_000_000 {
-        format!("{:.2}B", value as f64 / 1_000_000_000.0)
-    } else if value >= 1_000_000 {
-        format!("{:.2}M", value as f64 / 1_000_000.0)
-    } else if value >= 1_000 {
-        format!("{:.2}K", value as f64 / 1_000.0)
-    } else {
-        value.to_string()
-    }
 }
 
 fn format_bytes(bytes: usize) -> String {

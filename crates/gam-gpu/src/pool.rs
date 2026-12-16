@@ -246,7 +246,6 @@ pub fn scatter_batched<T: Send>(
 mod tests {
     use super::*;
     use crate::device::{GpuCapability, GpuDeviceInfo};
-    use crate::policy::GpuDispatchPolicy;
 
     fn device_with(ordinal: usize, sm_count: i32, free_gib: f64) -> GpuDeviceInfo {
         GpuDeviceInfo {
@@ -273,7 +272,6 @@ mod tests {
         GpuRuntime {
             device,
             devices,
-            policy: GpuDispatchPolicy::default(),
             memory_budget_bytes,
         }
     }

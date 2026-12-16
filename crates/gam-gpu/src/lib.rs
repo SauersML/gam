@@ -8,8 +8,6 @@
 pub mod gpu_error;
 pub mod backend_probe;
 pub mod blas;
-#[cfg(target_os = "linux")]
-pub mod calibration;
 pub mod device;
 pub mod device_cache;
 pub mod device_runtime;
@@ -17,7 +15,6 @@ pub mod driver;
 pub mod linalg_dispatch;
 pub mod numerics_device;
 pub mod numerics_host;
-pub mod policy;
 pub mod pool;
 pub mod row_kernel_race;
 pub mod solver;
@@ -25,7 +22,6 @@ pub mod solver;
 pub use device::GpuDeviceInfo;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};
 pub use gpu_error::GpuError;
-pub use policy::GpuDispatchPolicy;
 pub use pool::{balanced_partition, scatter_batched};
 pub use row_kernel_race::{ReusedStateRace, RowKernelShape, race_row_kernel};
 
@@ -316,21 +312,21 @@ fn decide_under(
     }
 }
 
-/// What a decision asks of the device: the dispatch policy of the device this
-/// process runs on under `policy`, or `None` for a genuine absence. Production
+/// What a decision asks of the device: whether this process has one under
+/// `policy`. A genuine absence is `false`, a failed probe an error. Production
 /// passes [`RuntimeDeviceProbe`]; a decision asks only when its answer still
 /// depends on the device, so a counting probe can pin that nothing smaller or
 /// less capable ever asks.
 pub trait DeviceProbe {
-    fn resolve(&mut self, policy: GpuPolicy) -> Result<Option<GpuDispatchPolicy>, GpuError>;
+    fn resolve(&mut self, policy: GpuPolicy) -> Result<bool, GpuError>;
 }
 
 /// The process's CUDA runtime, probed at most once per process.
 pub struct RuntimeDeviceProbe;
 
 impl DeviceProbe for RuntimeDeviceProbe {
-    fn resolve(&mut self, policy: GpuPolicy) -> Result<Option<GpuDispatchPolicy>, GpuError> {
-        Ok(device_runtime::GpuRuntime::resolve(policy)?.map(|runtime| runtime.policy().clone()))
+    fn resolve(&mut self, policy: GpuPolicy) -> Result<bool, GpuError> {
+        Ok(device_runtime::GpuRuntime::resolve(policy)?.is_some())
     }
 }
 
@@ -373,32 +369,26 @@ pub fn decide_row_kernel(
         match policy {
             // `off` selects the CPU whatever the workload; no stage is read.
             GpuPolicy::Off => (GpuEligibility::Eligible, false),
-            GpuPolicy::Auto => match probe.resolve(policy)? {
-                None => (GpuEligibility::Eligible, false),
-                Some(_) => match row_kernel_race::measured_executor(&shape) {
-                    Some(row_kernel_race::MeasuredExecutor::Device) => {
-                        (GpuEligibility::Eligible, true)
-                    }
-                    Some(row_kernel_race::MeasuredExecutor::Cpu) => {
-                        (GpuEligibility::DeviceMeasuredSlower, true)
-                    }
-                    None => {
-                        race = Some(shape);
-                        (GpuEligibility::Unmeasured, true)
-                    }
-                },
-            },
-            GpuPolicy::Required => match probe.resolve(policy)? {
-                Some(_) => (GpuEligibility::Eligible, true),
+            GpuPolicy::Auto if !probe.resolve(policy)? => (GpuEligibility::Eligible, false),
+            GpuPolicy::Auto => match row_kernel_race::measured_executor(&shape) {
+                Some(row_kernel_race::MeasuredExecutor::Device) => (GpuEligibility::Eligible, true),
+                Some(row_kernel_race::MeasuredExecutor::Cpu) => {
+                    (GpuEligibility::DeviceMeasuredSlower, true)
+                }
                 None => {
-                    return Err(GpuError::RequiredDeviceUnavailable {
-                        reason: format!(
-                            "gpu=required requested kernel '{}' and no CUDA device resolved",
-                            kernel.as_str()
-                        ),
-                    });
+                    race = Some(shape);
+                    (GpuEligibility::Unmeasured, true)
                 }
             },
+            GpuPolicy::Required if !probe.resolve(policy)? => {
+                return Err(GpuError::RequiredDeviceUnavailable {
+                    reason: format!(
+                        "gpu=required requested kernel '{}' and no CUDA device resolved",
+                        kernel.as_str()
+                    ),
+                });
+            }
+            GpuPolicy::Required => (GpuEligibility::Eligible, true),
         }
     };
     Ok(GpuDecision {
@@ -543,16 +533,6 @@ mod policy_tests {
     }
 
     #[test]
-    fn a_device_hessian_needs_enough_dense_work_and_enough_columns() {
-        let policy = GpuDispatchPolicy::default();
-        assert!(policy.dense_hessian_work_target_is_gpu(80_000, 44));
-        assert!(!policy.dense_hessian_work_target_is_gpu(1_000, 44));
-        // The work is `2np²`, so few rows with many columns qualify.
-        assert!(policy.dense_hessian_work_target_is_gpu(2_000, 2_048));
-        assert!(!policy.dense_hessian_work_target_is_gpu(80_000, 8));
-    }
-
-    #[test]
     fn required_policy_reports_unsupported_kernel() {
         let decision = GpuDecision {
             policy: GpuPolicy::Required,
@@ -651,16 +631,16 @@ mod policy_tests {
     }
 
     /// A device stub that records the policy of every request a decision makes
-    /// of it, and answers with a fixed device policy (or none).
+    /// of it, and answers whether there is a device.
     struct CountingProbe {
-        device: Option<GpuDispatchPolicy>,
+        device: bool,
         asked: Vec<GpuPolicy>,
     }
 
     impl DeviceProbe for CountingProbe {
-        fn resolve(&mut self, policy: GpuPolicy) -> Result<Option<GpuDispatchPolicy>, GpuError> {
+        fn resolve(&mut self, policy: GpuPolicy) -> Result<bool, GpuError> {
             self.asked.push(policy);
-            Ok(self.device.clone())
+            Ok(self.device)
         }
     }
 
@@ -682,7 +662,7 @@ mod policy_tests {
             compiled: true,
             shape,
         };
-        let decide = |policy, admission, device: Option<GpuDispatchPolicy>| {
+        let decide = |policy, admission, device: bool| {
             let mut probe = CountingProbe {
                 device,
                 asked: Vec::new(),
@@ -691,39 +671,37 @@ mod policy_tests {
                 .expect("the stub device never faults");
             (decision, probe.asked)
         };
-        let device = Some(GpuDispatchPolicy::default());
-
-        let (untimed, asked) = decide(GpuPolicy::Auto, measured(shape, None), device.clone());
+        let (untimed, asked) = decide(GpuPolicy::Auto, measured(shape, None), true);
         assert_eq!(asked, [GpuPolicy::Auto]);
         assert!(!untimed.use_gpu, "the racing call runs on the CPU");
         assert_eq!(untimed.reason, "cpu-racing-unmeasured-shape");
         assert_eq!(untimed.race, Some(shape));
 
-        let (absent, asked) = decide(GpuPolicy::Auto, measured(shape, None), None);
+        let (absent, asked) = decide(GpuPolicy::Auto, measured(shape, None), false);
         assert_eq!(asked, [GpuPolicy::Auto]);
         assert_eq!((absent.use_gpu, absent.race), (false, None));
         assert_eq!(absent.reason, "cpu-gpu-runtime-unavailable");
 
         let missing = "the anchored lowering of a declared latent law";
         for policy in [GpuPolicy::Auto, GpuPolicy::Required, GpuPolicy::Off] {
-            let (outside, asked) = decide(policy, measured(shape, Some(missing)), device.clone());
+            let (outside, asked) = decide(policy, measured(shape, Some(missing)), true);
             assert!(
                 asked.is_empty(),
                 "{policy}: a model outside the declaration probed"
             );
             assert_eq!((outside.use_gpu, outside.race), (false, None));
         }
-        let (off, asked) = decide(GpuPolicy::Off, measured(shape, None), device.clone());
+        let (off, asked) = decide(GpuPolicy::Off, measured(shape, None), true);
         assert!(asked.is_empty());
         assert_eq!((off.use_gpu, off.race), (false, None));
-        let (required, asked) = decide(GpuPolicy::Required, measured(shape, None), device.clone());
+        let (required, asked) = decide(GpuPolicy::Required, measured(shape, None), true);
         assert_eq!(asked, [GpuPolicy::Required]);
         assert_eq!((required.use_gpu, required.race), (true, None));
 
         // A shape whose device executor timed slower selects the CPU without
         // racing again; a shape whose device timed faster selects the device.
         row_kernel_race::record(&shape, 0.001, 0.02);
-        let (slower, _) = decide(GpuPolicy::Auto, measured(shape, None), device.clone());
+        let (slower, _) = decide(GpuPolicy::Auto, measured(shape, None), true);
         assert_eq!((slower.use_gpu, slower.race), (false, None));
         assert_eq!(slower.reason, "cpu-device-measured-slower");
 
@@ -732,7 +710,7 @@ mod policy_tests {
             ..shape
         };
         row_kernel_race::record(&faster_shape, 0.02, 0.001);
-        let (faster, _) = decide(GpuPolicy::Auto, measured(faster_shape, None), device);
+        let (faster, _) = decide(GpuPolicy::Auto, measured(faster_shape, None), true);
         assert_eq!((faster.use_gpu, faster.race), (true, None));
         assert_eq!(faster.reason, "gpu-auto-supported");
     }
@@ -758,7 +736,7 @@ mod policy_tests {
         };
         let probe_calls = |policy: GpuPolicy, admission: RowKernelAdmission| {
             let mut probe = CountingProbe {
-                device: Some(GpuDispatchPolicy::default()),
+                device: true,
                 asked: Vec::new(),
             };
             let decision = decide_row_kernel(policy, admission, &mut probe)
@@ -802,7 +780,7 @@ mod policy_tests {
         }
 
         let mut absent = CountingProbe {
-            device: None,
+            device: false,
             asked: Vec::new(),
         };
         let no_device = decide_row_kernel(GpuPolicy::Auto, admission(None, 2_048), &mut absent)
@@ -813,7 +791,7 @@ mod policy_tests {
         );
         assert_eq!(no_device.reason, "cpu-gpu-runtime-unavailable");
         let mut absent = CountingProbe {
-            device: None,
+            device: false,
             asked: Vec::new(),
         };
         assert!(matches!(

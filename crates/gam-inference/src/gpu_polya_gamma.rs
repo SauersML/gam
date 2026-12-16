@@ -1611,8 +1611,8 @@ mod tests {
 
     // ────────────────────────────────────────────────────────────────────
     // Charter §7 dispatch-worthiness gates (Linux-only, executed whenever the
-    // test host has a CUDA runtime). Each asserts that the calibrated policy
-    // would route its fixture's shape to the device, and that the draws it
+    // test host has a CUDA runtime). Each asserts that the dispatch would
+    // route its fixture's shape to the device, and that the draws it
     // timed satisfy the PG(b, c) moment contract. The measured CPU/GPU times
     // are printed as a perf record and are not asserted on: a ratio of two
     // wall-clock readings measures the box's other tenants (#2487, SPEC 19).
@@ -1620,8 +1620,8 @@ mod tests {
 
     /// Dispatch-worthiness gate: pure Bernoulli (b = 1) at n = 200 000, the
     /// dominant large-scale PG draw shape (one PG variate per data row per
-    /// Gibbs iteration). The gate is the calibrated policy's decision that this
-    /// shape belongs on the device, plus the PG(1, c) moment contract on the
+    /// Gibbs iteration). The gate is the dispatch decision that this shape
+    /// belongs on the device, plus the PG(1, c) moment contract on the
     /// draws that were actually timed; the medians are a printed perf record.
     /// It asserted a wall-clock ratio until #2487.
     #[test]
@@ -1698,8 +1698,8 @@ mod tests {
     /// at b ≥ 200 (normal-approx regime), 20 % at b = 1 (pg1 regime), 0 % at
     /// the placeholder saddlepoint band so the throughput claim is not
     /// dependent on the unfinished sp_kernel. 200 000 rows total. Same contract
-    /// as the PG(1) gate: the calibrated policy's dispatch decision plus the
-    /// mixed-regime moment contract, with the medians as a printed record. It
+    /// as the PG(1) gate: the dispatch decision plus the mixed-regime moment
+    /// contract, with the medians as a printed record. It
     /// asserted a wall-clock ratio until #2487.
     #[test]
     #[cfg(target_os = "linux")]

@@ -10,7 +10,6 @@ use super::device::GpuDeviceInfo;
 #[cfg(target_os = "linux")]
 use super::driver::{CudarcLibrary, require_cudarc_library};
 use super::gpu_error::GpuError;
-use super::policy::GpuDispatchPolicy;
 #[cfg(target_os = "linux")]
 use cudarc::driver::{CudaContext, result, sys};
 
@@ -26,7 +25,6 @@ pub struct GpuRuntime {
     pub device: GpuDeviceInfo,
     /// All usable CUDA devices discovered at probe time, ordered by score.
     pub devices: Vec<GpuDeviceInfo>,
-    pub policy: GpuDispatchPolicy,
     pub memory_budget_bytes: usize,
 }
 
@@ -236,15 +234,13 @@ impl GpuRuntime {
             }));
         };
 
-        let policy = crate::calibration::calibrated_policy_for_device(&device);
         let memory_budget_bytes = device.memory_budget_bytes();
-        diagnostics::log_cuda_enabled(&device, &policy);
+        diagnostics::log_cuda_enabled(&device);
         diagnostics::log_cuda_pool(&devices);
 
         Ok(GpuAvailability::Available(Self {
             device,
             devices,
-            policy,
             memory_budget_bytes,
         }))
     }
@@ -316,11 +312,6 @@ impl GpuRuntime {
                 reason: "required CUDA runtime resolved to an absent state".to_string(),
             }
         })
-    }
-
-    #[must_use]
-    pub fn policy(&self) -> &GpuDispatchPolicy {
-        &self.policy
     }
 
     #[must_use]
@@ -722,7 +713,6 @@ mod policy_resolution_contract_tests {
             memory_budget_bytes: device.memory_budget_bytes(),
             devices: vec![device.clone()],
             device,
-            policy: GpuDispatchPolicy::default(),
         };
         assert_eq!(runtime.memory_budget_bytes, 0);
         for policy in [GpuPolicy::Auto, GpuPolicy::Required] {

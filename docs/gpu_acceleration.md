@@ -76,10 +76,13 @@ under `gpu=auto` and is refused at fit entry under `gpu=required`. Both
 decisions probe the device only when the answer depends on it; a model
 outside the declaration or `gpu=off` never creates a CUDA context.
 
+Under `gpu=auto`, a dense product or a triangular solve goes to the device from
+10^8 floating-point operations on, a fixed number that is the same on every
+machine (`DEVICE_MIN_FLOPS` in `crates/gam-gpu/src/linalg_dispatch.rs`).
+
 Under `gpu=auto`, the survival row jet and the Pólya-Gamma batch weigh
 their own two executors, measured on the workload in front of them
-(`crates/gam-gpu/src/row_kernel_race.rs`, gam#3024). They no longer borrow
-twice the `X'WX` Gram's measured crossover. The first `auto` call for a
+(`crates/gam-gpu/src/row_kernel_race.rs`, gam#3024). The first `auto` call for a
 shape the process has not timed runs the CPU executor once and the device
 executor twice, timing the warm second call. The faster executor is
 recorded, and that call returns the CPU result. Later calls read the record:

@@ -7,7 +7,7 @@
 //!
 //!   1. Lossless runtime resolution returning an available device.
 //!   2. The kernel being large enough to amortize launch/PCIe overhead, per
-//!      the thresholds in `policy::GpuDispatchPolicy`.
+//!      [`DispatchOp::is_worth_a_device`].
 //!   3. cudarc successfully dynamically loading `libcuda` at process startup
 //!      via its `fallback-dynamic-loading` feature. When the loader fails
 //!      (no driver, no toolkit installed), Auto receives typed absence and
@@ -22,7 +22,6 @@
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 
 use super::device_runtime::GpuRuntime;
-use super::policy::GpuDispatchPolicy;
 use super::GpuPolicy;
 
 pub struct CudaGemmDispatch;
@@ -77,8 +76,13 @@ impl gam_linalg::gpu_hook::GpuGemmDispatch for CudaGemmDispatch {
     }
 }
 
-/// Discriminator used by [`route_through_gpu`] to apply the right
-/// size threshold from [`super::policy::GpuDispatchPolicy`].
+/// Work from which `auto` sends a dense operation to the device, in
+/// floating-point operations. Nothing measured speaks for another value. It
+/// decides where an operation runs, so a wrong value costs time and the last
+/// digits, never correctness.
+const DEVICE_MIN_FLOPS: u128 = 100_000_000;
+
+/// A dense operation and its shape, as [`route_through_gpu`] weighs it.
 #[derive(Clone, Copy, Debug)]
 pub enum DispatchOp {
     /// Generic matrix-matrix product with the given output dims and reduction depth.
@@ -185,7 +189,7 @@ fn complete_gpu_attempt<T>(operation: &'static str, result: Option<T>) -> T {
 }
 
 impl DispatchOp {
-    /// Conservative flop estimate used for the generic `gemm_min_flops` gate.
+    /// Floating-point operations of the dense algorithm.
     #[inline]
     pub(crate) const fn flops(self) -> u128 {
         match self {
@@ -236,42 +240,18 @@ impl DispatchOp {
         doubles * size_of::<f64>() as u128
     }
 
-    /// True when SOME reachable Auto dispatch policy could admit this op.
-    ///
-    /// Pre-probe Auto size gate (the CUDA startup-tax ordering fix): evaluated with
-    /// the MOST PERMISSIVE floor any production policy can carry, the calibration
-    /// crossover floor [`GpuDispatchPolicy::MIN_CALIBRATABLE_GEMM_FLOPS`]. A `false` here means EVERY reachable policy's
-    /// [`route_through_gpu`] admission would also refuse, so the caller may
-    /// return to the CPU path WITHOUT resolving GPU availability — i.e.
-    /// without triggering the device probe and its per-GPU
-    /// `cuDevicePrimaryCtxRetain` context creation. A `true` decides nothing:
-    /// the probed runtime's real policy still gates the op exactly as before.
+    /// Whether `auto` sends this operation to a device it has. Asked before the
+    /// probe, which creates a CUDA context on every GPU, so a CPU-sized problem
+    /// never pays for one. A batch of one is left to the single-matrix entries.
     #[must_use]
-    pub fn admissible_under_any_policy(self) -> bool {
-        let min_gemm = GpuDispatchPolicy::MIN_CALIBRATABLE_GEMM_FLOPS;
-        match self {
-            Self::Gemm { m, n, k } => self.flops() >= min_gemm && m.min(n).min(k) > 0,
-            Self::BatchedGemm { batch, m, n, k } => {
-                self.flops() >= min_gemm && batch > 1 && m.min(n).min(k) > 0
-            }
-            Self::Trsm { m, n } => self.flops() >= min_gemm && m > 0 && n > 0,
-            // XtDiagX/XtDiagY admit on `dense_reduction_flops_min` =
-            // min(xtwx_flops_min, gemm_min_flops); the smallest reachable value
-            // of that min is MIN_CALIBRATABLE_GEMM_FLOPS (the xtwx crossover
-            // cannot calibrate below its smallest measurement, which exceeds it).
-            Self::XtDiagX { n, p } => n > 0 && p > 0 && self.flops() >= min_gemm,
-            Self::XtDiagY { n, px, q } => n > 0 && px > 0 && q > 0 && self.flops() >= min_gemm,
-            Self::JointHessian2x2 { n, pa, pb } => {
-                n > 0 && (pa > 0 || pb > 0) && self.flops() >= min_gemm
-            }
-        }
+    pub const fn is_worth_a_device(self) -> bool {
+        !matches!(self, Self::BatchedGemm { batch: 0 | 1, .. }) && self.flops() >= DEVICE_MIN_FLOPS
     }
 }
 
 /// Returns `Some(runtime)` when a device is available and policy admits the
-/// operation. Auto applies calibrated profitability thresholds; Required
-/// deliberately bypasses those thresholds because a CPU continuation would
-/// violate the requested execution policy.
+/// operation. Auto asks [`DispatchOp::is_worth_a_device`]; Required bypasses it,
+/// because a CPU continuation would violate the requested execution policy.
 #[inline]
 #[must_use]
 pub fn route_through_gpu(op: DispatchOp) -> Option<&'static GpuRuntime> {
@@ -287,37 +267,10 @@ pub fn route_through_gpu_with_policy(
     op: DispatchOp,
     selected_policy: GpuPolicy,
 ) -> Option<&'static GpuRuntime> {
-    // Size gate BEFORE the device probe (startup-tax ordering fix): an op no
-    // reachable Auto policy could admit must not resolve availability — the first
-    // call creates a CUDA primary context on every GPU. Ops that
-    // clear this most-permissive bound fall through to the probed runtime's
-    // real policy admission below, bit-for-bit as before. Required bypasses
-    // this profitability-only gate and resolves the mandatory runtime.
-    if selected_policy != GpuPolicy::Required && !op.admissible_under_any_policy() {
+    if selected_policy != GpuPolicy::Required && !op.is_worth_a_device() {
         return None;
     }
-    let runtime = runtime_for_dispatch(selected_policy)?;
-    if selected_policy == GpuPolicy::Required {
-        return Some(runtime);
-    }
-    let policy = &runtime.policy;
-    let admit = match op {
-        DispatchOp::Gemm { m, n, k } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && m.min(n).min(k) > 0
-        }
-        DispatchOp::BatchedGemm { batch, m, n, k } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && batch > 1 && m.min(n).min(k) > 0
-        }
-        DispatchOp::Trsm { m, n } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && m > 0 && n > 0
-        }
-        DispatchOp::XtDiagX { n, p } => policy.xtwx_target_is_gpu(n, p, true),
-        DispatchOp::XtDiagY { n, px, q } => policy.xtwy_target_is_gpu(n, px, q, true),
-        DispatchOp::JointHessian2x2 { n, pa, pb } => {
-            n > 0 && (pa > 0 || pb > 0) && op.flops() >= policy.gemm_min_flops as u128
-        }
-    };
-    if admit { Some(runtime) } else { None }
+    runtime_for_dispatch(selected_policy)
 }
 
 /// [`route_through_gpu_with_policy`] for an operation one device holds whole.
@@ -932,101 +885,32 @@ pub fn try_solve_upper_triangular_matrix(
 }
 
 #[cfg(test)]
-mod pre_probe_gate_tests {
-    //! Pins the CUDA startup-tax ordering fix at the dispatch chokepoint: an op
-    //! no reachable policy could admit must be refused by `route_through_gpu`
-    //! WITHOUT resolving GPU availability — i.e. without triggering the
-    //! device probe and its per-GPU `cuDevicePrimaryCtxRetain` context
-    //! creation. The process-wide probe counter that observed this ordering on
-    //! any host was deleted in 5d498d0e9; the tests below check that the
-    //! pre-probe bound never tightens the real admission, and the dispatch
-    //! outcomes with and without a CUDA runtime.
-    use super::{DispatchOp, GpuDispatchPolicy};
+mod device_threshold_tests {
+    use super::DispatchOp;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_weighted_gram_counts_the_design_and_its_scaled_copy() {
         // Profitable by its flops, and too large for a card of 16 GB.
         let gram = DispatchOp::XtDiagX { n: 3_000_000, p: 500 };
-        assert!(gram.admissible_under_any_policy());
+        assert!(gram.is_worth_a_device());
         assert_eq!(gram.device_bytes(), 8 * (3_000_000 * (2 * 500 + 1) + 500 * 500));
     }
 
     #[test]
-    fn admissibility_bound_never_tightens_the_real_admission() {
-        // For every op the pre-probe bound admits AT LEAST what the seed policy
-        // and the most permissive calibrated policy admit: check against both
-        // the default seed and a synthetic policy floored at the calibration
-        // minima. (If the real admission passed, the pre-gate must have too —
-        // otherwise the ordering fix would change GPU-sized behaviour.)
-        let floor_policy = GpuDispatchPolicy {
-            gemm_min_flops: usize::try_from(GpuDispatchPolicy::MIN_CALIBRATABLE_GEMM_FLOPS)
-                .expect("fits usize"),
-            xtwx_flops_min: 4_194_304, // smallest xtwx calibration measurement
-        };
-        let policies = [GpuDispatchPolicy::default(), floor_policy];
-        let ops = [
-            DispatchOp::Gemm {
-                m: 64,
-                n: 64,
-                k: 64,
-            },
-            DispatchOp::Gemm {
-                m: 63,
-                n: 64,
-                k: 64,
-            },
-            DispatchOp::BatchedGemm {
-                batch: 8,
-                m: 64,
-                n: 64,
-                k: 8,
-            },
-            DispatchOp::Trsm { m: 128, n: 64 },
-            DispatchOp::XtDiagX { n: 50_000, p: 96 },
-            DispatchOp::XtDiagX { n: 700, p: 24 },
-            DispatchOp::XtDiagY {
-                n: 50_000,
-                px: 96,
-                q: 8,
-            },
-            DispatchOp::JointHessian2x2 {
-                n: 50_000,
-                pa: 64,
-                pb: 64,
-            },
-        ];
-        for policy in &policies {
-            for op in ops {
-                let admitted = match op {
-                    DispatchOp::Gemm { m, n, k } => {
-                        op.flops() >= policy.gemm_min_flops as u128 && m.min(n).min(k) > 0
-                    }
-                    DispatchOp::BatchedGemm { batch, m, n, k } => {
-                        op.flops() >= policy.gemm_min_flops as u128
-                            && batch > 1
-                            && m.min(n).min(k) > 0
-                    }
-                    DispatchOp::Trsm { m, n } => {
-                        op.flops() >= policy.gemm_min_flops as u128 && m > 0 && n > 0
-                    }
-                    DispatchOp::XtDiagX { n, p } => policy.xtwx_target_is_gpu(n, p, true),
-                    DispatchOp::XtDiagY { n, px, q } => policy.xtwy_target_is_gpu(n, px, q, true),
-                    DispatchOp::JointHessian2x2 { n, pa, pb } => {
-                        n > 0
-                            && (pa > 0 || pb > 0)
-                            && op.flops() >= policy.gemm_min_flops as u128
-                    }
-                };
-                if admitted {
-                    assert!(
-                        op.admissible_under_any_policy(),
-                        "pre-probe bound must not refuse an op the real admission accepts: \
-                         {op:?} under {policy:?}"
-                    );
-                }
-            }
-        }
+    fn auto_wants_a_device_from_a_hundred_million_operations_on() {
+        // 2·368³ = 99_672_064 and 2·369³ = 100_486_818.
+        let square = |side| DispatchOp::Gemm { m: side, n: side, k: side };
+        assert!(!square(368).is_worth_a_device());
+        assert!(square(369).is_worth_a_device());
+        // The row count alone does not decide.
+        assert!(!DispatchOp::XtDiagX { n: 700_000, p: 8 }.is_worth_a_device());
+        assert!(DispatchOp::XtDiagX { n: 2_000, p: 2_048 }.is_worth_a_device());
+        // An empty operation and a batch of one never qualify.
+        assert!(!DispatchOp::Trsm { m: 0, n: 1 << 40 }.is_worth_a_device());
+        let batch = |batch| DispatchOp::BatchedGemm { batch, m: 512, n: 512, k: 512 };
+        assert!(!batch(1).is_worth_a_device());
+        assert!(batch(2).is_worth_a_device());
     }
 }
 
@@ -1063,7 +947,7 @@ mod tests {
                 k: n * m,
             },
         ];
-        let Some(runtime) = available_runtime("sae dispatch gate") else {
+        if available_runtime("sae dispatch gate").is_none() {
             for op in dense_reduction_ops {
                 assert!(
                     route_through_gpu(op).is_none(),
@@ -1071,15 +955,10 @@ mod tests {
                 );
             }
             return;
-        };
+        }
 
         for op in dense_reduction_ops {
-            assert!(
-                op.flops() >= runtime.policy.gemm_min_flops as u128,
-                "SAE dispatch fixture must clear the runtime GEMM work floor: op={op:?}, flops={}, floor={}",
-                op.flops(),
-                runtime.policy.gemm_min_flops
-            );
+            assert!(op.is_worth_a_device(), "the fixture is too small for a device: {op:?}");
             assert!(
                 route_through_gpu(op).is_some(),
                 "SAE dispatch fixture should route to GPU when CUDA is present: {op:?}"

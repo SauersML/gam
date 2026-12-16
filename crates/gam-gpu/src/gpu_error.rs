@@ -50,9 +50,6 @@ pub enum GpuError {
     /// status code, or a `cudarc` safe wrapper (context bind, stream
     /// create, cuBLAS init, alloc, memcpy, gemm, synchronize) failed.
     DriverCallFailed { reason: String },
-    /// Runtime throughput calibration produced an unusable measurement
-    /// (non-positive elapsed time, non-finite GB/s or GFLOPS).
-    CalibrationFailed { reason: String },
     /// No device kernel exists for the requested GPU code path on this build.
     /// Device kernels are added opportunistically as accelerations; the absence
     /// of one is a permanently-possible, correctly-handled condition — not a
@@ -76,7 +73,6 @@ impl std::fmt::Display for GpuError {
             | Self::DriverLibraryLoadFailed { reason }
             | Self::RuntimeDependencyUnavailable { reason }
             | Self::DriverCallFailed { reason }
-            | Self::CalibrationFailed { reason }
             | Self::NoDeviceKernel { reason }
             | Self::RequiredDeviceUnavailable { reason } => f.write_str(reason),
         }
