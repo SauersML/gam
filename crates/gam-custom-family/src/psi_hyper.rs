@@ -93,39 +93,16 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     )
 }
 
-/// Certify a solved coefficient mode as a mode of the trial point's posterior, and refresh its
-/// block predictors: the solve converged, and the family does not prove the converged point is no
-/// mode of this posterior (gam#3003). Every published mode passes this one certificate, whichever
-/// start it was solved from (gam#3173).
-pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
+/// Certify that a coefficient mode's solve converged. Every mode a trial point is priced at passes
+/// this one certificate, whichever start it was solved from (gam#3173).
+pub(crate) fn certify_inner_mode(
     options: &BlockwiseFitOptions,
-    inner: &mut BlockwiseInnerResult,
+    inner: &BlockwiseInnerResult,
     rho_dim: usize,
     psi_dim: usize,
 ) -> Result<(), CustomFamilyError> {
     if !inner.converged {
         return Err(inner_solve_not_converged_error(inner, options, rho_dim, psi_dim));
-    }
-
-    // gam#3003: a converged mode the family proves is not a mode of this trial
-    // point's posterior refuses the trial point, as an unconverged one does.
-    if let Some(refusal) = family
-        .coefficient_mode_refusal(
-            specs,
-            &inner.block_states,
-            inner.log_likelihood,
-            inner.penalty_value,
-            inner.penalties.s_lambdas(),
-        )
-        .map_err(CustomFamilyError::from)?
-    {
-        return Err(match refusal {
-            CoefficientModeRefusal::NotIdentified { reason } => {
-                CustomFamilyError::ModeNotIdentified { reason }
-            }
-        });
     }
     Ok(())
 }
@@ -189,7 +166,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             warm_start,
         )?,
     };
-    certify_inner_mode(family, specs, options, &mut inner, rho_dim, psi_dim)?;
+    certify_inner_mode(options, &inner, rho_dim, psi_dim)?;
     // gam#2765: the constrained Laplace normalizer's inputs at this mode.
     inner.cone_normalizer = custom_family_cone_normalizer_input(
         family,
@@ -374,21 +351,14 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     let criterion_options = criterion_inner_solve_options(family, &eval_options, psi_dim);
     let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
     let certify = |start: Option<&ConstrainedWarmStart>| {
-        let mut inner = inner_blockwise_fit(
+        let inner = inner_blockwise_fit(
             family,
             specs,
             &per_block,
             solve_options,
             start,
         )?;
-        certify_inner_mode(
-            family,
-            specs,
-            &eval_options,
-            &mut inner,
-            rho_current.len(),
-            psi_dim,
-        )?;
+        certify_inner_mode(&eval_options, &inner, rho_current.len(), psi_dim)?;
         Ok(inner)
     };
     let price = |inner: BlockwiseInnerResult| {

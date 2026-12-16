@@ -156,6 +156,19 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         context: route,
         reason: format!("{stage}: {reason}; rho_checkpoint={log_lambdas:?}; no fit was assembled"),
     };
+    // The penalized objective may fall below the mode on the way to infinity (gam#3003). Only the
+    // published mode is asked: under heavy smoothing a search passes modes above such a limit on
+    // its way to an optimum well below it.
+    let not_identified = family.coefficient_mode_refusal(
+        specs,
+        &inner.block_states,
+        inner.log_likelihood,
+        inner.penalty_value,
+        inner.penalties.s_lambdas(),
+    )?;
+    if let Some(CoefficientModeRefusal::NotIdentified { reason }) = not_identified {
+        return Err(CustomFamilyError::ModeNotIdentified { reason });
+    }
     let joint_penalties = options.joint_penalties.as_deref().filter(|joint| !joint.is_empty());
     audit_converged_identifiability(family, raw_specs, canonical, &inner.block_states)?;
     let likelihood_curvature = inner.certified_curvature()?.likelihood.clone();

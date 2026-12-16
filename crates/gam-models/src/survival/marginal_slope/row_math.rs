@@ -24,50 +24,11 @@ use gam_row_macros::row_program;
 /// probit index with, given the block's linear predictor `g` and the frailty
 /// probit scale `s_f`.
 ///
-/// # The block is called "slope" and this map is the IDENTITY (gam#2764)
-///
-/// It is the identity on purpose, and it has to be.
-///
-/// **The slope is signed, and the sign is an estimand.** `b < 0` is a score that
-/// is protective where it is negative; with `K > 1` the per-score slopes carry
-/// independent signs. `survival_multi_z_fit_hard::
-/// survival_multi_z_fit_truth_neglog_minimised_at_true_slopes_30_seeds` plants
-/// `(0.32, −0.21)` and pins that the population negative log-likelihood is
-/// minimised there over 30 seeds. A genuine log link `b = exp(g)` cannot
-/// represent that fit at all, so it is not a naming repair — it is a strictly
-/// smaller model. The zero crossing the name's absence permits is not a
-/// pathology either: it is the covariate value at which the score stops
-/// predicting, and the row program is analytic through it — `c = √(1 + s²g²Σ)`,
-/// `c′ = s²Σg/c` and `c″ = s²Σ/c³` are all smooth at `g = 0`, so nothing in the
-/// derivative tower has anything to notice about a crossing. (A log link, by
-/// contrast, pushes `g → −∞` there.)
-///
-/// **The scale-invariance argument for penalising `log b` does not bite here.**
-/// Rescaling the latent score `z → z/κ` sends `g → κg` and `Σ → Σ/κ²`, and both
-/// `b·z` and `c = √(1 + s²gᵀΣg)` are pointwise invariant under that — the row
-/// index does not move. What moves is the penalty: `λβᵀSβ` needs `λ → λ/κ²` to
-/// stay equal. REML supplies exactly that. Under `β̃ = κβ` the Laplace criterion
-/// satisfies `Ṽ(λ/κ²) = V(λ) − ½·nullity·log κ²`, a shift CONSTANT in `λ`, so
-/// `λ̂ → λ̂/κ²` and the fitted surface is unchanged. A penalty on `log b` would
-/// make the numeric VALUE of `λ̂` invariant too; that is a statement about units,
-/// and it costs the sign.
-///
-/// Two honest caveats on that equivariance, since it is an argument and not a
-/// theorem about this implementation: the `ρ = log λ` search box is absolute, so
-/// a rescaling large enough to push `λ̂` outside it breaks the correspondence
-/// (a property of the box, not of the parameterisation); and any absolute — as
-/// opposed to relative — tolerance inside the solver would too. The row
-/// The row program's own half of the invariance is not argued, it is measured:
-/// `survival_multi_z_slope_scale_equivariance_2764` holds `(z, g, Σ)` against
-/// `(z/κ, κg, Σ/κ²)` at `κ ∈ {2, ¼, 10, 0.3}` and finds the row negative
-/// log-likelihood, the preserving scale `c` and the index `η` all unchanged to
-/// round-off.
-///
-/// The name was fixed here first, at the point where the mathematics is
-/// STATED (`rigid_observed_logslope` → `rigid_observed_slope`, 169627a45). The
-/// block, the `slope_formula=` keyword, the CLI flag and the on-disk fields
-/// followed in the deliberately breaking rename (c88fc0a62, fcd01e90b); no
-/// `logslope` alias or persisted fallback is retained.
+/// The slope block's link is the identity (gam#2764), because the slope is
+/// signed: `b < 0` is a protective score, and with several scores the slopes
+/// carry independent signs, which a log link cannot represent. The row program
+/// is smooth through `g = 0`. Rescaling the score, `(z, g, Σ) → (z/κ, κg,
+/// Σ/κ²)`, leaves the row unchanged and moves the REML-selected `λ` by `κ⁻²`.
 #[inline]
 pub(crate) fn rigid_observed_slope(g: f64, probit_scale: f64) -> f64 {
     probit_scale * g
@@ -84,16 +45,18 @@ pub(crate) fn rigid_observed_eta(q: f64, g: f64, z: f64, probit_scale: f64) -> f
     q * rigid_observed_scale(g, probit_scale) + rigid_observed_slope(g, probit_scale) * z
 }
 
-/// Row curvature of the survival negative log-likelihood in `η₁` at a pilot `η`:
+/// The row metric `W` of the cross-block orthogonalization that builds the
+/// score-warp and link-deviation bases: the curvature of the row negative
+/// log-likelihood in the exit index `η₁` at a β-independent pilot,
 ///
-/// ```text
-/// w · [(1 − d) · d²/dη²(−log Φ(−η)) + d]
-/// ```
+///   W_i = (1 − d_i)·w_i·d²/dη²[−log Φ(−η_i)] + d_i·w_i.
 ///
-/// The score-warp and link-deviation bases are made orthogonal to their anchor
-/// blocks in this metric before the fit. It is exact along `η₁`, the channel both
-/// event and censored rows feed. Blocks that chain through the other channels are
-/// orthogonal only approximately, which costs conditioning and not correctness.
+/// It is this likelihood's own curvature, not the Bernoulli probit weight, so a
+/// basis with `Aᵀ W C̃ = 0` stays orthogonal in the inner product the inner
+/// solve uses at the pilot. The full row Hessian also has entry and rate
+/// channels and block-specific chain factors, which this scalar leaves out: it
+/// removes aliases that are linear dependences of the design columns, which do
+/// not depend on the chain factors.
 pub(crate) fn survival_pilot_irls_row_metric_at_eta(
     eta_pilot: &Array1<f64>,
     sample_weights: &Array1<f64>,
@@ -127,7 +90,7 @@ pub(crate) fn survival_pilot_irls_row_metric_at_eta(
 /// is intentionally β-independent so the resulting W metric depends only on
 /// data + spec offsets and the cross-block orthogonalisation remains a one-
 /// shot construction-time step. Used to weight the W-metric inner product
-/// in `install_compiled_flex_block_into_runtime` (both flex paths).
+/// of the flex blocks' identifiability install.
 pub(crate) fn survival_rigid_pilot_eta(
     n: usize,
     z_primary: &Array1<f64>,
@@ -144,51 +107,22 @@ pub(crate) fn survival_rigid_pilot_eta(
     }))
 }
 
-/// One-step IRLS refinement of the rigid pilot η along the dominant η₁ row
-/// channel. Starts from `survival_rigid_pilot_eta` (offset+baseline), runs
-/// a single weighted Newton step over the joint location-anchor + slope
-/// design `X = [T_exit | M | G]`, shortened by an Armijo line search on the
-/// pilot's own row objective, and returns the refined per-row η₁ pilot
-/// that the cross-block W metric uses. Prevents the flex-anchor bases
-/// (`link_dev`, `score_warp`) from collapsing onto the same constant scalar
-/// path that the offset-only seed would produce when training offsets are
-/// uniform — the failure mode the original large-scale audit pinned to a
-/// 13-dimensional unidentified quotient. The η₁ direction matches the doc
-/// scope of `survival_pilot_irls_row_metric_at_eta` (see its long block);
-/// the chain factor `dη₁/dq = c(g)` is absorbed into a per-row scaling of
-/// the location anchor before the solve.
+/// The pilot of the rigid model: one weighted Newton step in the exit index
+/// `η₁` from `survival_rigid_pilot_eta` over the joint design `[T_exit | M | G]`,
+/// shortened by an Armijo search on the pilot's own row objective.
 ///
-/// Returns a [`NonRigidPilot`]: the per-row observed index `eta1` (used by
-/// the cross-block W metric) AND the accepted coefficient step `t·δ` that
-/// produced it, split back into the `[T_exit | M]` location half and the `G`
-/// slope half. `eta1` is `rigid_observed_eta` evaluated at exactly those
-/// coefficients on every row (#3790), so the W metric and the warm start are
-/// one point of the rigid model.
+/// `eta1` is `rigid_observed_eta` at exactly the returned coefficients on every
+/// row (gam#3790), so the metric [`survival_pilot_irls_row_metric_at_eta`]
+/// builds from it and the warm start are one point of the rigid model. At the
+/// offset-only point a uniform offset would make the deviation bases collapse
+/// onto a constant.
 ///
-/// `slope_beta` is the #808 operating-point WARM START for the slope
-/// block's `initial_beta`: on clustered-PC designs the slope block is
-/// EXACTLY W-null at the `g = 0` seed (the slope-channel IRLS weight vanishes
-/// at the null slope), so the inner joint-Newton cannot take its first step
-/// and freezes; seeding the block at the pilot's `g ≈ 0.3` operating point
-/// (where the slope channel carries information and the block is full-rank)
-/// breaks the chicken-and-egg and lets the inner converge to the true data
-/// optimum — preserving the slope estimand rather than dropping/pinning
-/// it. Self-correcting: it is just a warm start, so the converged fit is the
-/// data optimum (zero bias).
-///
-/// `location_beta` is the `[T_exit | M]` half of the SAME joint Newton step
-/// (#2627). It used to be computed, folded into `q_delta` for the η₁ return,
-/// and then dropped on the floor — leaving the time and marginal blocks to
-/// cold-start at β = 0 (the guard-linear baseline `q'(t) ≡ derivative_guard`)
-/// on an objective that is not concave in the joint β, because the effective
-/// row weight `c(g) = √(1 + s(g)²)` couples the slope coefficients
-/// multiplicatively with the location ones. Every ρ-seed's validation fit then
-/// started from the same out-of-basin point and refused, which surfaces as
-/// `solver_started = 0` — the outer ρ-search never begins and the fit measures
-/// none of its own subject. Returning this half costs nothing (it is already
-/// solved for) and is the exact analogue of the #1108 latent-survival repair:
-/// only the STARTING POINT moves. The exact objective, gradient and Hessian
-/// are untouched, so the reported MLE is unchanged.
+/// The coefficients are warm starts, so they move no optimum. The slope half
+/// takes the slope block off `g = 0`, where its curvature vanishes on clustered
+/// designs and the inner solve cannot take a first step (gam#808). The location
+/// half comes from the same step: started at zero instead, the time and
+/// marginal blocks sit outside the basin of an objective that is not jointly
+/// concave (gam#2627).
 pub(crate) fn survival_nonrigid_pilot_eta(
     n: usize,
     location_anchor_design: &DesignMatrix,
@@ -252,18 +186,8 @@ pub(crate) fn survival_nonrigid_pilot_eta(
         slope[i] = baseline_slope + slope_offset[i];
         eta1[i] = rigid_observed_eta(q_exit[i], slope[i], z_primary[i], probit_scale);
     }
-    // Per-row chain factors and IRLS gradient/Hessian along η₁.
-    //
-    //   η₁ = q·c(g) + s(g)·z   with c(g) = √(1 + s(g)²), s(g) = observed_slope(g)
-    //   ∂η₁/∂q = c(g)
-    //   ∂η₁/∂g = q·c'(g) + s'(g)·z
-    //
-    // The chain factors are the EXACT closed forms from `c_derivatives`
-    // (which returns `(c, c', c'', …)`) and `rigid_observed_slope`
-    // (`s(g) = probit_scale·g`, so `s'(g) = probit_scale`). They weight the
-    // W metric for the pilot IRLS step and are not propagated into a final
-    // coefficient, but the analytic chain is bit-stable and avoids the
-    // step-size/round-off error of a finite difference.
+    // Per-row chain factors and IRLS gradient/Hessian along
+    // `η₁ = q·c(g) + s(g)·z`: `∂η₁/∂q = c(g)`, `∂η₁/∂g = q·c′(g) + s′(g)·z`.
     let mut chain_q = Array1::<f64>::zeros(n);
     let mut chain_g = Array1::<f64>::zeros(n);
     let mut grad_eta1 = Array1::<f64>::zeros(n);
@@ -2167,18 +2091,6 @@ mod test_support {
     }
 }
 
-// ── Eval cache ────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-pub(crate) struct RowPrimaryBase {
-    pub(crate) gradient: Array1<f64>,
-    pub(crate) hessian: Array2<f64>,
-}
-
-pub(crate) struct EvalCache {
-    pub(crate) row_bases: Vec<RowPrimaryBase>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2304,65 +2216,9 @@ mod tests {
         assert!(f_pilot < f_start, "start {f_start}, pilot {f_pilot}");
     }
 
-    /// #1440 cutover oracle: the pilot W-metric chain factors are now the EXACT
-    /// closed forms `∂η₁/∂q = c(g)` and `∂η₁/∂g = q·c'(g) + s'(g)·z`
-    /// (`s'(g) = probit_scale`). They used to be a central finite difference of
-    /// `rigid_observed_eta`; this oracle pins that the analytic substitution agrees
-    /// with that retired FD to ~1e-7 across a grid of (q, g, z, probit_scale), so
-    /// the production FD removal is behaviour-preserving.
-    #[test]
-    fn pilot_chain_factors_match_retired_central_difference() {
-        // The retired finite-difference step (was `h_fd = 1e-7`).
-        let h: f64 = 1.0e-7;
-        let grid_q = [-2.5_f64, -0.4, 0.0, 0.7, 3.1];
-        let grid_g = [-1.8_f64, -0.3, 0.0, 0.9, 2.4];
-        let grid_z = [-1.2_f64, 0.0, 0.5, 2.0];
-        let grid_scale = [0.25_f64, 0.6, 1.0, 1.7];
-
-        let mut max_err_q = 0.0_f64;
-        let mut max_err_g = 0.0_f64;
-        for &probit_scale in &grid_scale {
-            for &q in &grid_q {
-                for &g in &grid_g {
-                    for &z in &grid_z {
-                        // Analytic chain (production path).
-                        let (c, c1, ..) = c_derivatives(g, probit_scale);
-                        let chain_q = c;
-                        let chain_g = q * c1 + probit_scale * z;
-
-                        // Retired central difference of `rigid_observed_eta`.
-                        let fd_q = (rigid_observed_eta(q + h, g, z, probit_scale)
-                            - rigid_observed_eta(q - h, g, z, probit_scale))
-                            / (2.0 * h);
-                        let fd_g = (rigid_observed_eta(q, g + h, z, probit_scale)
-                            - rigid_observed_eta(q, g - h, z, probit_scale))
-                            / (2.0 * h);
-
-                        // Relative comparison (the FD truncation/round-off floor at
-                        // h = 1e-7 is ~1e-7 of the magnitude of the derivative).
-                        let scale_q = chain_q.abs().max(1.0);
-                        let scale_g = chain_g.abs().max(1.0);
-                        max_err_q = max_err_q.max((chain_q - fd_q).abs() / scale_q);
-                        max_err_g = max_err_g.max((chain_g - fd_g).abs() / scale_g);
-                    }
-                }
-            }
-        }
-        assert!(
-            max_err_q < 1.0e-6,
-            "∂η₁/∂q analytic vs retired FD mismatch: max rel err {max_err_q:.3e}"
-        );
-        assert!(
-            max_err_g < 1.0e-6,
-            "∂η₁/∂g analytic vs retired FD mismatch: max rel err {max_err_g:.3e}"
-        );
-    }
-
-    /// Sanity: `c_derivatives` itself is the analytic derivative of
-    /// `rigid_observed_scale` (the `c(g)` the chain reuses), and
-    /// `rigid_observed_slope` is linear in g with slope `probit_scale`. This
-    /// guards the two ingredients the chain depends on, independent of the chain
-    /// assembly above.
+    /// The two ingredients of the pilot's chain factors: `c_derivatives` is the
+    /// derivative of `rigid_observed_scale`, and `rigid_observed_slope` is
+    /// linear with slope `probit_scale`.
     #[test]
     fn c_and_slope_derivatives_match_central_difference() {
         let h: f64 = 1.0e-7;

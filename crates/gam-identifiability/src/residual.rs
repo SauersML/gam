@@ -1,4 +1,4 @@
-//! Reparameterise a candidate block onto the directions its anchors miss.
+//! The directions of a candidate block that its anchors miss.
 
 use faer::Side;
 use gam_linalg::decision::equilibrate_gram;
@@ -8,23 +8,13 @@ use gam_linalg::roundoff::{
 };
 use ndarray::{Array1, Array2, Axis};
 
-/// The part `candidate·directions − anchors·anchor_correction` of a candidate
-/// that is orthogonal to its anchors in the row metric.
-#[derive(Clone, Debug)]
-pub struct ResidualBlock {
-    /// Orthonormal coefficient directions the anchors do not reproduce.
-    pub directions: Array2<f64>,
-    /// What each kept direction subtracts, per anchor column.
-    pub anchor_correction: Array2<f64>,
-}
-
-/// Residualise `candidate` against the span of `anchors` in the metric
-/// `diag(row_metric)`, keeping the directions whose curvature is resolved.
-pub fn residualize_against_anchors(
+/// Orthonormal coefficient directions of `candidate` that the span of `anchors` does not
+/// reproduce: those whose residual in the metric `diag(row_metric)` has resolved curvature.
+pub fn directions_beyond_anchors(
     anchors: &Array2<f64>,
     candidate: &Array2<f64>,
     row_metric: &Array1<f64>,
-) -> Result<ResidualBlock, String> {
+) -> Result<Array2<f64>, String> {
     let rows = candidate.nrows();
     if row_metric.len() != rows || anchors.nrows() != rows {
         return Err(format!(
@@ -33,7 +23,8 @@ pub fn residualize_against_anchors(
             anchors.nrows()
         ));
     }
-    if let Some(row) = row_metric.iter().position(|weight| !(weight.is_finite() && *weight >= 0.0)) {
+    let counts = |weight: &f64| weight.is_finite() && *weight >= 0.0;
+    if let Some(row) = row_metric.iter().position(|weight| !counts(weight)) {
         return Err(format!(
             "residual block: row metric [{row}] = {} is not finite and nonnegative",
             row_metric[row]
@@ -43,12 +34,8 @@ pub fn residualize_against_anchors(
     let root = row_metric.mapv(f64::sqrt).insert_axis(Axis(1));
     let anchors = anchors * &root;
     let candidate = candidate * &root;
-    let mut correction = Array2::<f64>::zeros((anchors.ncols(), width));
     if width == 0 {
-        return Ok(ResidualBlock {
-            directions: Array2::zeros((0, 0)),
-            anchor_correction: correction,
-        });
+        return Ok(Array2::zeros((0, 0)));
     }
 
     let mut residual = candidate.clone();
@@ -67,7 +54,6 @@ pub fn residualize_against_anchors(
         for _ in 0..2 {
             let step = fast_ab(&basis, &fast_atb(&basis, &fast_atb(&anchors, &residual)));
             residual -= &fast_ab(&anchors, &step);
-            correction += &step;
         }
     }
 
@@ -83,11 +69,7 @@ pub fn residualize_against_anchors(
     let (values, vectors) = eigensystem(&gram)?;
     let mut order: Vec<usize> = (0..width).collect();
     order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
-    let directions = vectors.select(Axis(1), &order[..rank]);
-    Ok(ResidualBlock {
-        anchor_correction: correction.dot(&directions),
-        directions,
-    })
+    Ok(vectors.select(Axis(1), &order[..rank]))
 }
 
 /// Each summand of an equilibrated Gram rounds in one product and two scalings.
@@ -113,37 +95,22 @@ mod tests {
         ndarray::stack(Axis(1), &views).expect("equal lengths")
     }
 
-    /// The correction is in raw anchor columns even when the anchors are rank
-    /// deficient, so a caller can subtract `anchors(x)·correction` at new rows (#372).
+    /// The second candidate column is a combination of dependent anchors wherever a row counts, so
+    /// the kept direction is the first one. Once every row counts, both are kept.
     #[test]
-    fn residual_is_orthogonal_to_every_raw_anchor_column() {
+    fn the_row_metric_decides_what_the_anchors_reproduce() {
         let (a, b) = (wave(64, 0.07), wave(64, 0.13));
         let anchors = stack(&[a.clone(), b.clone(), 2.0 * &a - 0.5 * &b]);
-        let candidate = stack(&[0.4 * &a + wave(64, 0.31), 0.7 * &b + wave(64, 0.53)]);
-        let metric = wave(64, 0.17).mapv(|value| 0.3 + value.abs());
-        let block = residualize_against_anchors(&anchors, &candidate, &metric).expect("residual");
-        assert_eq!(block.directions.dim(), (2, 2));
-        assert_eq!(block.anchor_correction.dim(), (3, 2));
-        let residual = candidate.dot(&block.directions) - anchors.dot(&block.anchor_correction);
-        let cross = anchors.t().dot(&(residual * &metric.insert_axis(Axis(1))));
-        assert!(cross.iter().all(|value| value.abs() < 1e-10), "{cross:?}");
-    }
-
-    #[test]
-    fn one_column_correction_is_the_weighted_projection() {
-        let anchor = wave(32, 0.4);
-        let candidate = 0.7 * &anchor + wave(32, 0.05);
-        let metric = wave(32, 0.2).mapv(|value| 0.5 + value.abs());
-        let block = residualize_against_anchors(
-            &stack(&[anchor.clone()]),
-            &stack(&[candidate.clone()]),
-            &metric,
-        )
-        .expect("residual");
-        let projection =
-            (&metric * &anchor * &candidate).sum() / (&metric * &anchor * &anchor).sum();
-        let coefficient = block.anchor_correction[[0, 0]] / block.directions[[0, 0]];
-        assert!((coefficient - projection).abs() < 1e-12, "{coefficient} vs {projection}");
+        let mut nearly = 0.4 * &a - 0.7 * &b;
+        nearly[5] += 1.0;
+        let candidate = stack(&[wave(64, 0.31), nearly]);
+        let mut metric = wave(64, 0.17).mapv(|value| 0.3 + value.abs());
+        let kept = directions_beyond_anchors(&anchors, &candidate, &metric).expect("every row");
+        assert_eq!(kept.dim(), (2, 2));
+        metric[5] = 0.0;
+        let kept = directions_beyond_anchors(&anchors, &candidate, &metric).expect("without row 5");
+        assert_eq!(kept.dim(), (2, 1));
+        assert!((kept[[0, 0]].abs() - 1.0).abs() < 1e-12 && kept[[1, 0]].abs() < 1e-6, "{kept}");
     }
 
     #[test]
@@ -151,10 +118,7 @@ mod tests {
         let anchors = stack(&[wave(40, 0.11), wave(40, 0.23)]);
         let metric = Array1::ones(40);
         let kept = |candidate: &Array2<f64>, anchors: &Array2<f64>| {
-            residualize_against_anchors(anchors, candidate, &metric)
-                .expect("residual")
-                .directions
-                .ncols()
+            directions_beyond_anchors(anchors, candidate, &metric).expect("residual").ncols()
         };
         assert_eq!(kept(&anchors, &anchors), 0);
         assert_eq!(kept(&stack(&[wave(40, 0.11), wave(40, 0.71)]), &anchors), 1);
@@ -167,7 +131,7 @@ mod tests {
         let column = stack(&[wave(4, 0.5)]);
         for invalid in [-1.0, f64::NAN, f64::INFINITY] {
             let metric = ndarray::array![1.0, invalid, 1.0, 1.0];
-            let error = residualize_against_anchors(&column, &column, &metric).expect_err("metric");
+            let error = directions_beyond_anchors(&column, &column, &metric).expect_err("metric");
             assert!(error.contains("[1]"), "{error}");
         }
     }

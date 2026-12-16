@@ -116,9 +116,9 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
         starts,
         incumbent,
         |start| {
-            let (mut inner, _) =
+            let (inner, _) =
                 correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
-            certify_inner_mode(family, specs, &labeled_options, &mut inner, rho_dim, 0)?;
+            certify_inner_mode(&labeled_options, &inner, rho_dim, 0)?;
             Ok(inner)
         },
         |inner| {

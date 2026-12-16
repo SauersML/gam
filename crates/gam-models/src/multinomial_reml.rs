@@ -1381,6 +1381,29 @@ impl MultinomialFamily {
             .collect()
     }
 
+    /// The number of smoothing coordinates the OUTER search actually has.
+    ///
+    /// This is the length of the joint penalty spec list, and it is NOT
+    /// `(K − 1) · n_penalties`. Under the equivariant carrier (#1587) each
+    /// penalty component emits ONE spec PER CLASS (`s = t·K + c`), so a `K = 3`
+    /// model carries `3·n_penalties` coordinates, not `2·n_penalties`; the
+    /// `K ≤ 2` arm emits one shared centered spec per component. Any policy
+    /// keyed on "how many ρ are there" — a cost estimate, a box — and any
+    /// caller that sizes a ρ vector must read THIS and not the per-block
+    /// count the pre-#1587 layout had, which is a different number for every
+    /// `K > 2` model.
+    ///
+    /// Computed from the shapes alone, so a caller deciding a policy does not
+    /// have to materialize `n_penalties · K` dense `(m·p)²` matrices to find out
+    /// how many there will be.
+    pub fn joint_smoothing_dimension(&self) -> usize {
+        if self.total_classes <= 2 {
+            self.penalties.len()
+        } else {
+            self.penalties.len().saturating_mul(self.total_classes)
+        }
+    }
+
     /// Build the permutation-EQUIVARIANT heterogeneous smoothing penalties:
     /// for each smooth term `t`, `K` per-class penalties
     /// `λ_{t,c} · γ_cᵀ S_t γ_c` on the CENTERED class functions
@@ -1411,29 +1434,6 @@ impl MultinomialFamily {
     /// have identical wiggliness, and the two per-class metrics are
     /// proportional (only `λ_0 + λ_1` would be identified). The shared
     /// centered spec is the correct model there, so this builder returns it.
-    /// The number of smoothing coordinates the OUTER search actually has.
-    ///
-    /// This is the length of the joint penalty spec list, and it is NOT
-    /// `(K − 1) · n_penalties`. Under the equivariant carrier (#1587) each
-    /// penalty component emits ONE spec PER CLASS (`s = t·K + c`), so a `K = 3`
-    /// model carries `3·n_penalties` coordinates, not `2·n_penalties`; the
-    /// `K ≤ 2` arm emits one shared centered spec per component. Any policy
-    /// keyed on "how many ρ are there" — a cost estimate, a box — and any
-    /// caller that sizes a ρ vector must read THIS and not the per-block
-    /// count the pre-#1587 layout had, which is a different number for every
-    /// `K > 2` model.
-    ///
-    /// Computed from the shapes alone, so a caller deciding a policy does not
-    /// have to materialize `n_penalties · K` dense `(m·p)²` matrices to find out
-    /// how many there will be.
-    pub fn joint_smoothing_dimension(&self) -> usize {
-        if self.total_classes <= 2 {
-            self.penalties.len()
-        } else {
-            self.penalties.len().saturating_mul(self.total_classes)
-        }
-    }
-
     pub fn equivariant_class_penalty_specs(
         &self,
     ) -> Result<Vec<gam_problem::JointPenaltySpec>, String> {

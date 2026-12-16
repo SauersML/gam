@@ -1400,6 +1400,22 @@ fn formula_right_hand_side_resolves_against_the_node_columns() {
     assert!(error.to_string().contains("nope"), "{error}");
 }
 
+/// The log-intensity's solver reads no inequality, so such a term was fitted free.
+#[test]
+fn a_constrained_term_is_refused() {
+    let mut cohort = simulate_cohort(4, 3.0, -0.5, 0.4, 0.0, 0.5, 5);
+    cohort.validate().expect("valid");
+    let rows = design_rows(&cohort, 3).expect("rows");
+    for term in ["nonnegative(x)", "bounded(x, min=0, max=1)", "s(time, shape=convex)"] {
+        let mut notes = FitNotes::default();
+        let error =
+            super::formula::covariate_spec_from_formula(term, rows.view(), &cohort, &mut notes)
+                .err()
+                .unwrap_or_else(|| panic!("{term} was accepted without its constraint"));
+        assert!(error.to_string().contains("does not support constrained terms"), "{error}");
+    }
+}
+
 /// A formula the term builder cannot build as written — here a cubic
 /// regression smooth asking for k=10 on a covariate with five distinct values,
 /// which caps it to k=5 — reaches the fit's notes (#4002), and with one
