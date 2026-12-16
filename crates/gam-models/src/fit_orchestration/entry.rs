@@ -3220,7 +3220,7 @@ fn fit_materialized_once_with_notes(
     let mut inference_notes = mat.inference_notes;
     let unidentified_scalar_terms = mat.unidentified_scalar_terms;
     // The materialized numeric covariate frame, kept across the `fit_model`
-    // move. `SmoothBasisSpec::structural_feature_cols` indexes THIS matrix, so
+    // move. The feature columns of a `SmoothBasisSpec` index THIS matrix, so
     // it is the only frame in which a smooth's covariates can be identified;
     // `fit_model` consumes the request and the fitted result does not carry it.
     // Cloning the handle is `O(1)` by construction — a `Copy` view or an `Arc`

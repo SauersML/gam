@@ -4012,7 +4012,7 @@ pub(crate) fn fit_survival_transformation_model(
         .unified_lamlobjective_and_rhogradient(
             &beta,
             &state,
-            &Array1::from_vec(rho_for_cache.clone()),
+            &Array1::from_vec(selected_rho.clone()),
             gam_problem::EvalMode::ValueOnly,
         )
         .map_err(|error| {

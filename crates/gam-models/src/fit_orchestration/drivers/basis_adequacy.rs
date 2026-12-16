@@ -415,12 +415,18 @@ fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<
 /// cannot represent" is the radial enrichment in the continuous covariates,
 /// gated by each level's indicator. A pooled enrichment would only test the
 /// groups' shared curve and miss group curves that cancel on average.
+///
+/// The column of a `by=` variable scales a curve and is not a covariate of it.
 fn enrichment_frame(basis: &gam_terms::smooth::SmoothBasisSpec) -> (Vec<usize>, Option<usize>) {
+    use gam_terms::smooth::SmoothBasisSpec;
     match basis {
-        gam_terms::smooth::SmoothBasisSpec::FactorSmooth { spec } => {
+        SmoothBasisSpec::FactorSmooth { spec } => {
             (spec.continuous_cols.clone(), Some(spec.group_col))
         }
-        other => (other.structural_feature_cols(), None),
+        SmoothBasisSpec::ByVariable { inner, .. }
+        | SmoothBasisSpec::FactorSumToZero { inner, .. }
+        | SmoothBasisSpec::BySmooth { smooth: inner, .. } => enrichment_frame(inner),
+        plain => (gam_terms::smooth::smooth_basis_feature_cols(plain), None),
     }
 }
 
@@ -550,7 +556,7 @@ pub fn basis_adequacy_canonical_family(
 /// able to refuse a fit, evict memory, or raise.
 ///
 /// `data` is the materialized numeric feature matrix the design was built from
-/// — the frame `SmoothBasisSpec::structural_feature_cols` indexes. Nothing in
+/// — the frame that the feature columns of a `SmoothBasisSpec` index. Nothing in
 /// this computation touches the coefficient frame: `X`, the weights and the
 /// score are all row-space objects and the Gram is formed from `X` itself, so
 /// there is no frame to get wrong.
