@@ -105,9 +105,8 @@ fn poisson_fit_certifies_its_criterion_error() {
     certified_error("poisson", &dataset(&x, &y));
 }
 
-/// #4595: growth ends where the next size is the same curve, long before its
-/// evidence stops rising, and returns there what a request for that size
-/// returns.
+/// #4595: growth ends where the next size is the same curve, and returns there
+/// what a request for that size returns.
 #[test]
 fn growth_ends_where_the_next_size_is_the_same_curve() {
     let mut rng = StdRng::seed_from_u64(4595);

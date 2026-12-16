@@ -1,10 +1,9 @@
 ## Unreleased
 
-- **A default `s(x)` stops growing sooner and gets there in fewer fits** (gam#4595). It used to
-  double its knots for as long as the criterion improved at all, up to hundreds of coefficients
-  that changed nothing. Now every size is compared on the working data of the fit at hand, and the
-  smooth stops growing where every larger basis moves the curve by at most 2 % of its posterior
-  variance.
+- **A default `s(x)` goes straight to the size its data ask for** (gam#4595). It used to double its
+  knots level by level with a refit each time, and gave up at the first level that brought nothing,
+  which could miss a fast wave altogether. Now every size is compared on the working data of the
+  fit at hand, and the smooth is refitted at the smallest one with the best evidence.
 
 - **A default tensor smooth grows only along the covariates that need it.** `te(x, z)` used to
   double the knots of all covariates at once, which multiplies its coefficients by four each time.

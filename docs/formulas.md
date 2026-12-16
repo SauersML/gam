@@ -395,10 +395,9 @@ smoothed fit of the roughest admissible (order-1 Sobolev) truth keeps, plus
 the penalty's polynomial null space. After the fit converges, the engine
 compares every size of a nested refinement (`K` interior knots become
 `2K + 1`, keeping every old knot) on the working data of that fit, which
-costs far less than a refit. It takes the smallest size from which every
-larger basis moves the curve by at most 2 % of its posterior variance, and
-refits there. The larger basis is kept only when its REML/LAML criterion
-improves by more than both fits' certified error. Neither an edf pressed
+costs far less than a refit. It takes the smallest size whose evidence no
+other size betters, and refits there. The larger basis is kept only when its
+REML/LAML criterion improves by more than both fits' certified error. Neither an edf pressed
 against the basis dimension nor a lack-of-fit test decides whether to try.
 Growth ends when no term needs a larger size, or when the refit is not
 certified better, does not converge, or is not nested; the certified smaller

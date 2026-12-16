@@ -30,9 +30,8 @@ pub struct WorkingData<'a> {
 }
 
 /// The internal knots `basis` needs for `data`, at least those it has: the
-/// smallest size of its nested chain, up to `limit`, from which every step up
-/// to the size of best evidence moves the curve by at most `negligible` of its
-/// posterior variance.
+/// smallest size of its nested chain, up to `limit`, whose evidence no other
+/// size betters by more than its criterion resolves.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
 /// sized open B-spline of one column with free ends under `∫(f″)²`. It knows
@@ -42,7 +41,6 @@ pub fn needed_internal_knots(
     values: ArrayView2<'_, f64>,
     limit: usize,
     data: &WorkingData<'_>,
-    negligible: f64,
 ) -> Result<Option<usize>, BasisError> {
     let SmoothBasisSpec::BSpline1D { feature_col, spec } = basis else {
         return Ok(None);
@@ -69,27 +67,13 @@ pub fn needed_internal_knots(
         .map(|&size| {
             let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
             let model = SizeModel::new(&x, &data, knots, spec.degree);
-            Ok(model.best_evidence().map(|point| (model.curve(&x, &point.beta), point)))
+            Ok(model.best_evidence().map(|value| (value, model.resolution())))
         })
         .collect::<Result<Vec<_>, BasisError>>()?;
-    let (mut needed, mut run_start) = (sizes[0], sizes[0]);
-    let mut best = f64::INFINITY;
-    let mut previous: Option<&Array1<f64>> = None;
     // The first size without a finite evidence ends the chain.
-    for (&size, (curve, point)) in sizes.iter().zip(optima.iter().map_while(Option::as_ref)) {
-        let step = previous.map_or(f64::INFINITY, |previous| {
-            let moved = curve - previous;
-            (&moved * &moved * data.weights).sum()
-        });
-        if step > negligible * point.scale * (point.beta.len() as f64 - point.penalized) {
-            run_start = size;
-        }
-        if point.value < best {
-            best = point.value;
-            needed = run_start;
-        }
-        previous = Some(curve);
-    }
+    let scored = || optima.iter().map_while(|&optimum| optimum);
+    let bar = scored().map(|(value, resolution)| value + resolution).fold(f64::INFINITY, f64::min);
+    let needed = scored().position(|(value, _)| value <= bar).map_or(sizes[0], |at| sizes[at]);
     Ok(Some(needed))
 }
 
@@ -197,8 +181,6 @@ impl Triangle {
 
 /// One size of a chain against the working data.
 struct SizeModel {
-    knots: Array1<f64>,
-    degree: usize,
     /// The weighted rows with their responses, and `G = BᵀWB`.
     seen: Triangle,
     gram: Vec<f64>,
@@ -230,7 +212,6 @@ struct Evidence {
     roughness: f64,
     /// `φ`: fixed, or profiled and then increasing in `ρ`.
     scale: f64,
-    beta: Vec<f64>,
 }
 
 impl SizeModel {
@@ -289,21 +270,7 @@ impl SizeModel {
             ),
             normalizer: 2.0 * last_step.ln() - bending.log_det(size - 2),
             bending,
-            knots,
-            degree,
         }
-    }
-
-    fn curve(&self, x: &Array1<f64>, beta: &[f64]) -> Array1<f64> {
-        let mut scratch = BasisEvalScratch::new(self.degree);
-        let mut row = vec![0.0; self.degree + 1];
-        let (degree, knots, kind) = (self.degree, self.knots.view(), BasisEvalKind::Basis);
-        let mut at = |x: f64| {
-            let first =
-                evaluate_splines_sparsewith_kind(x, degree, knots, kind, &mut row, &mut scratch);
-            row.iter().zip(&beta[first..]).map(|(value, beta)| value * beta).sum::<f64>()
-        };
-        x.iter().map(|&x| at(x)).collect()
     }
 
     /// `None` where the working response leaves no scale to profile, or the rows
@@ -351,18 +318,20 @@ impl SizeModel {
                 })
                 .sum(),
             scale,
-            beta,
         })
     }
 
-    /// The global optimum over `ρ`, to within the resolution `1/2n` of a
-    /// criterion of `n` rows. The monotone parts of the slope
-    /// `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound it on a cell from the
-    /// cell's two ends, so a cell is dropped once it provably holds nothing
+    /// What a criterion of `n` rows resolves, `1/2n`.
+    fn resolution(&self) -> f64 {
+        0.5 / self.observations
+    }
+
+    /// The least value over `ρ`, to within the resolution. The monotone parts of
+    /// the slope `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound it on a cell from
+    /// the cell's two ends, so a cell is dropped once it provably holds nothing
     /// better and halved otherwise.
-    fn best_evidence(&self) -> Option<Evidence> {
+    fn best_evidence(&self) -> Option<f64> {
         let penalty_rank = self.seen.rhs.len() as f64 - 2.0;
-        let resolution = 0.5 / self.observations;
         let slope = |lambda_at: &Evidence, curve_at: &Evidence, trace_at: &Evidence| {
             0.5 * (lambda_at.rho.exp() * curve_at.roughness / curve_at.scale + trace_at.penalized
                 - penalty_rank)
@@ -371,7 +340,7 @@ impl SizeModel {
         let mut best = if points[1].value < points[0].value { 1 } else { 0 };
         let mut cells = vec![(0, 1)];
         while !cells.is_empty() {
-            let bar = points[best].value - resolution;
+            let bar = points[best].value - self.resolution();
             cells.retain(|&(left, right)| {
                 let (a, b) = (&points[left], &points[right]);
                 let width = b.rho - a.rho;
@@ -394,7 +363,7 @@ impl SizeModel {
             }
             cells = halves;
         }
-        Some(points.swap_remove(best))
+        Some(points[best].value)
     }
 }
 
@@ -500,7 +469,6 @@ mod tests {
             ("penalized", found.penalized, penalized),
             ("roughness", found.roughness, roughness),
             ("scale", found.scale, scale),
-            ("curve", (model.curve(&x, &found.beta) - design.dot(&beta)).mapv(f64::abs).sum(), 0.0),
         ] {
             let near = 1e-8 * (1.0 + defined.abs());
             assert!((found - defined).abs() < near, "{name}: {found} against {defined}");
@@ -520,7 +488,7 @@ mod tests {
             let scanned = (0..=4000)
                 .filter_map(|i| model.evidence(low + (high - low) * f64::from(i) / 4000.0))
                 .fold(f64::INFINITY, |least, point| least.min(point.value));
-            let found = model.best_evidence().expect("a scale").value;
+            let found = model.best_evidence().expect("a scale");
             assert!(found <= scanned + 0.5 / 400.0, "frequency {frequency}: {found} above {scanned}");
         }
     }
@@ -559,8 +527,7 @@ mod tests {
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
             let values = x.view().insert_axis(Axis(1));
-            let needed =
-                needed_internal_knots(&basis, values, 700, &data, 0.02).expect("a valid basis");
+            let needed = needed_internal_knots(&basis, values, 700, &data).expect("a valid basis");
             assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
         }
     }
