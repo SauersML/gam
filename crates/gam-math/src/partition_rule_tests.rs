@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! The product rule summed over subsets and the chain rule summed over set
 //! partitions, and the towers' written-out formulas checked against both sums.
 
