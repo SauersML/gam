@@ -530,22 +530,20 @@ pub fn predict_latent_window_survival(
         let q_exit = prepared.time_design_exit.dot(&time_block.beta) + &prepared.eta_offset_exit;
         let mut survival = Array1::<f64>::zeros(entry.len());
         for row in 0..entry.len() {
-            let latent_row = crate::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-                q_entry[row].exp(),
-                q_exit[row].exp(),
-                prepared.unloaded_mass_entry[row],
-                prepared.unloaded_mass_exit[row],
-            );
-            let jet = crate::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
+            let value = crate::survival::latent::latent_window_log_survival(
                 &quadrature,
-                &latent_row,
+                (q_entry[row], q_exit[row]),
+                (
+                    prepared.unloaded_mass_entry[row],
+                    prepared.unloaded_mass_exit[row],
+                ),
                 eta[row],
                 sigma,
             )
             .map_err(|error| SurvivalPredictError::NumericalFailure {
                 reason: format!("latent-window row {row} evaluation failed: {error}"),
-            })?;
-            let value = jet.log_lik.exp();
+            })?
+            .exp();
             if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
                 return Err(SurvivalPredictError::NumericalFailure {
                     reason: format!(
