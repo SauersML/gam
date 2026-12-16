@@ -6339,7 +6339,9 @@ pub(crate) fn run_outer(
             Ok(certificate) => match fall_from_certified_point(obj, config, context, &mut result)? {
                 None => break Ok(certificate),
                 Some((refusal, reseed)) => {
-                    stands = Some(result.clone());
+                    if stands.as_ref().is_none_or(|one| result.final_value < one.final_value) {
+                        stands = Some(result.clone());
+                    }
                     (refusal, Some(reseed))
                 }
             },
@@ -6474,12 +6476,11 @@ pub(crate) fn run_outer(
         Some(stands) => {
             log::warn!(
                 "[OUTER] {context}: the criterion is lower at other smoothing parameters than at \
-                 the published ones, but no lower optimum could be certified ({})",
-                outcome.map_or_else(
-                    |refusal| refusal.to_string(),
-                    |_| "the next one was not lower".into()
-                ),
+                 the published ones, but no lower optimum could be certified"
             );
+            if let Err(refusal) = outcome {
+                log::debug!("[OUTER] {context}: the search from the lower state ended: {refusal}");
+            }
             result = stands;
             certify_and_install(obj, &mut result)?
         }
