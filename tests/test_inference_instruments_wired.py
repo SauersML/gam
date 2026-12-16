@@ -12,6 +12,9 @@ pytest.importorskip("gamfit._rust")
 def test_glm_full_conformal_reaches_python_with_the_route_engine() -> None:
     # #942: the public instrument is the certified engine of the predict route.
     rng = np.random.default_rng(7)
+    n = 60
+    x = np.column_stack([np.ones(n), rng.normal(size=n)])
+    y = rng.binomial(1, 1.0 / (1.0 + np.exp(-x[:, 1]))).astype(float)
     out = gamfit.inference.glm_full_conformal(
         x, y, np.eye(2), np.array([1.0, 0.6]), "bernoulli", 0.2
     )
