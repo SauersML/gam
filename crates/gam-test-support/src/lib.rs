@@ -9,10 +9,13 @@
 pub mod calibration;
 pub mod cli_harness;
 pub mod fd_derivative;
+pub mod log_capture;
 pub mod reference;
+pub mod rng;
 pub mod synthetic;
 
 pub use fd_derivative::FdDerivativeJudgement;
+pub use log_capture::{LogCapture, capture_logs};
 
 // `no_densify_design` (and the operator-backed fixture behind it) is a
 // linear-algebra fixture; it lives in `gam-linalg-test-support`, the dev-only

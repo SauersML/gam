@@ -7,6 +7,6 @@ pub use gam_custom_family::*;
 pub use gam_problem::custom_family::*;
 pub use gam_problem::{
     AdditiveBlockJacobian, BlockEffectiveJacobian, BlockWorkingSet, CustomFamilyError, EvalMode,
-    FamilyChannelHessian, FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState,
+    FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState,
     PenaltyMatrix, PseudoLogdetMode,
 };

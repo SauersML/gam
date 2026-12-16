@@ -2,7 +2,8 @@ use crate::bms::{
     LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
 };
 use crate::survival::construction::{
-    SurvivalBaselineConfig, SurvivalTimeBasisConfig, parse_survival_baseline_config,
+    SurvivalBaselineConfig, SurvivalLikelihoodMode, SurvivalTimeBasisConfig,
+    parse_survival_baseline_config, parse_survival_likelihood_mode,
 };
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalCovariateTimeBasis, SurvivalLocationScaleTimeParameterization,
@@ -771,21 +772,21 @@ impl FittedModelPayload {
 
 /// A refusal of the shared saved-model reader or writer, as the model's own
 /// error. A document of another kind or version names the remedy: refit.
-fn saved_model_error(error: SavedModelError) -> FittedModelError {
-    match error {
-        SavedModelError::Kind { .. } | SavedModelError::Version { .. } => {
-            FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{error}. This build reads only saved GAM models of kind \"{SAVED_MODEL_KIND}\" \
-                     at version {MODEL_PAYLOAD_VERSION}; refit the model with this build"
-                ),
-            }
+impl From<SavedModelError> for FittedModelError {
+    fn from(error: SavedModelError) -> Self {
+        match error {
+            SavedModelError::Kind { .. } => Self::SchemaMismatch {
+                reason: format!("{error}; refit the model with this build"),
+            },
+            SavedModelError::Version { .. } => Self::SchemaMismatch {
+                reason: error.to_string(),
+            },
+            SavedModelError::Malformed { .. }
+            | SavedModelError::Inconsistent { .. }
+            | SavedModelError::Io { .. } => Self::PayloadCorrupt {
+                reason: error.to_string(),
+            },
         }
-        SavedModelError::Malformed { .. }
-        | SavedModelError::Inconsistent { .. }
-        | SavedModelError::Io { .. } => FittedModelError::PayloadCorrupt {
-            reason: error.to_string(),
-        },
     }
 }
 
@@ -933,6 +934,28 @@ impl PredictModelClass {
             Self::Survival => "survival",
             Self::TransformationNormal => "transformation-normal",
         }
+    }
+}
+
+/// The family and the class that a survival model goes by, before its fit and after it.
+pub(crate) const fn survival_names(
+    mode: SurvivalLikelihoodMode,
+    causes: usize,
+) -> (&'static str, &'static str) {
+    if causes > 1 {
+        return ("Cause-specific survival", "competing risks survival");
+    }
+    match mode {
+        SurvivalLikelihoodMode::Transformation => ("Royston Parmar", "survival"),
+        SurvivalLikelihoodMode::Weibull => ("Weibull survival", "survival"),
+        SurvivalLikelihoodMode::LocationScale => {
+            ("Survival location-scale", "survival location-scale")
+        }
+        SurvivalLikelihoodMode::MarginalSlope => {
+            ("Survival marginal-slope", "survival marginal-slope")
+        }
+        SurvivalLikelihoodMode::Latent => ("Latent survival", "latent survival"),
+        SurvivalLikelihoodMode::LatentBinary => ("Latent binary", "latent binary"),
     }
 }
 
@@ -3129,24 +3152,35 @@ impl FittedModel {
         self.payload().family_state.likelihood()
     }
 
-    /// The family label every summary and fit line reports (#913): the
-    /// likelihood's pretty name, such as `"Gaussian Identity"`.
-    ///
-    /// A location-scale model reports its saved tag instead, such as
-    /// `"gamma-location-scale"`: its likelihood is the mean channel's law alone,
-    /// so the pretty name would not tell it from a mean-only fit. An expectile
-    /// fit reports its estimator.
+    /// The family and the class of a survival model, `None` for any other.
+    pub(crate) fn survival_names(&self) -> Option<(&'static str, &'static str)> {
+        let payload = self.payload();
+        let mode = match (payload.survival_likelihood(), &payload.family_state) {
+            (Some(label), _) => parse_survival_likelihood_mode(label).ok(),
+            (None, FittedFamily::Survival { .. }) => None,
+            (None, _) => return None,
+        }
+        .unwrap_or(SurvivalLikelihoodMode::Transformation);
+        Some(survival_names(mode, payload.survival_cause_count.unwrap_or(1)))
+    }
+
+    /// The family that summaries, reports and `validate_formula` name: the likelihood, unless the
+    /// likelihood of the solver says less than the model. An expectile fit works with a Gaussian
+    /// one, a location-scale model keeps the one of its mean, and every survival model has the
+    /// same one.
     pub fn display_family_name(&self) -> String {
         let payload = self.payload();
-        // An expectile fit's persisted likelihood is its Gaussian-identity
-        // working model; the estimator tag names what was actually fitted.
         if let FittedEstimator::Expectile { tau } = payload.estimator {
             return expectile_display_name(tau);
+        }
+        if let Some((family, _)) = self.survival_names() {
+            return family.to_string();
         }
         match &payload.family_state {
             FittedFamily::LocationScale { .. } if !payload.family.is_empty() => {
                 payload.family.clone()
             }
+            FittedFamily::TransformationNormal { .. } => "Transformation-normal".to_string(),
             _ => self.likelihood().pretty_name().to_string(),
         }
     }
@@ -3380,7 +3414,7 @@ impl FittedModel {
         let formula = if trimmed.contains('~') {
             trimmed.to_string()
         } else {
-            format!("{response} ~ {trimmed}")
+            gam_terms::inference::formula_dsl::formula_text(response, trimmed)?
         };
         let parsed = parse_formula(formula.as_str()).map_err(|e| e.to_string())?;
         parsed_term_column_names(&parsed.terms, required);
@@ -4345,7 +4379,7 @@ impl FittedModel {
         // model known to be finite; before them a NaN would surface as whatever check
         // it breaks first (`beta` no longer matching its blocks, since NaN != NaN).
         let text = saved_model_text(SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION), &normalized)
-            .map_err(saved_model_error)?;
+            .map_err(FittedModelError::from)?;
         normalized.validate_for_persistence()?;
         normalized.validate_numeric_finiteness()?;
         Ok(text.into_bytes())
@@ -4360,7 +4394,7 @@ impl FittedModel {
     pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, FittedModelError> {
         let model: Self =
             read_saved_model_bytes(bytes, SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION))
-                .map_err(saved_model_error)?;
+                .map_err(FittedModelError::from)?;
         let model = model.with_synchronized_stateful_link_metadata();
         model.validate_for_persistence()?;
         model.validate_numeric_finiteness()?;
@@ -4379,7 +4413,7 @@ impl FittedModel {
     /// corrupts the file already there.
     pub fn save_to_path(&self, path: &Path) -> Result<(), FittedModelError> {
         let bytes = self.to_saved_bytes()?;
-        write_saved_model(path, &bytes).map_err(saved_model_error)
+        write_saved_model(path, &bytes).map_err(FittedModelError::from)
     }
 
     pub fn require_data_schema(&self) -> Result<&DataSchema, FittedModelError> {
@@ -6493,19 +6527,19 @@ mod tests {
                 (
                     format!("version {version}"),
                     document("gam", version, &payload),
-                    format!("version Some({version})"),
+                    format!("has version {version};"),
                 )
             })
             .collect();
         documents.push((
             "other kind".to_string(),
             document("joint", MODEL_PAYLOAD_VERSION, &payload),
-            "kind Some(\"joint\")".to_string(),
+            "is of kind \"joint\"".to_string(),
         ));
         documents.push((
             "pre-envelope".to_string(),
             serde_json::json!({"model_type": "standard", "payload": payload}).to_string(),
-            "kind None".to_string(),
+            "names no kind".to_string(),
         ));
         for (name, document, named) in documents {
             let error = refused(&document);

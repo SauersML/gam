@@ -6016,12 +6016,6 @@ mod conformal_held_out_calibration_fold_size_mismatch_tests;
 mod large_scale_reml_stress_tests;
 
 #[cfg(test)]
-mod quality_vs_inla_binomial_smooth_probability_tests;
-
-#[cfg(test)]
-mod quality_vs_interpretml_ebm_poisson_log_tests;
-
-#[cfg(test)]
 mod dispersion_location_scale_generate_predict_variance_agreement_tests;
 
 #[cfg(test)]

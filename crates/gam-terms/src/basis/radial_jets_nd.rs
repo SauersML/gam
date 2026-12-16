@@ -1,4 +1,5 @@
 use super::*;
+use ndarray::Array5;
 
 /// Effective length scale used by [`duchon_radial_jets`]'s near-origin guards
 /// (`r_floor`, collision-Taylor radius) when the caller selects the scale-free
@@ -33,16 +34,40 @@ pub(crate) fn duchon_effective_length_scale(
     })
 }
 
-/// First radial derivative `φ'(r)` of the Duchon kernel for every
-/// `(row, center)` pair, with `r_{nk} = ‖t_n − c_k‖_2`.
-///
-/// A design is differentiated with respect to its latent row coordinates by
-/// `∂Φ_{n,k}/∂t_n = φ'(r_{nk}) · (t_n − c_k) / r_{nk}`.
+/// The Duchon kernel and its radial derivatives as a function of the distance
+/// from a center.
 ///
 /// The kernel is the one `build_duchon_basis` evaluates (issue #440). With a
 /// length scale its spectrum is `‖w‖^{2p}(κ²+‖w‖²)^s`, where `κ` is the inverse
 /// length scale and `s = power`. Without one it is the polyharmonic kernel of
 /// order `p + s`, so `s` is folded into the polyharmonic order.
+fn duchon_kernel_jets(
+    centers: ArrayView2<'_, f64>,
+    length_scale: Option<f64>,
+    nullspace_order: DuchonNullspaceOrder,
+    power: usize,
+) -> Result<impl Fn(f64) -> Result<DuchonRadialJets, BasisError>, BasisError> {
+    let dim = centers.ncols();
+    let p_order =
+        duchon_p_from_nullspace_order(duchon_effective_nullspace_order(centers, nullspace_order));
+    let (p_order, s_order, kappa) = match length_scale {
+        Some(scale) => (
+            p_order,
+            power,
+            duchon_inverse_length_scale(scale, "Duchon derivative")?,
+        ),
+        None => (p_order + power, 0, 0.0),
+    };
+    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+    let guard_scale = duchon_effective_length_scale(length_scale, centers);
+    Ok(move |r: f64| duchon_radial_jets(r, guard_scale, p_order, s_order, dim, &coeffs))
+}
+
+/// First radial derivative `φ'(r)` of the Duchon kernel for every
+/// `(row, center)` pair, with `r_{nk} = ‖t_n − c_k‖_2`.
+///
+/// A design is differentiated with respect to its latent row coordinates by
+/// `∂Φ_{n,k}/∂t_n = φ'(r_{nk}) · (t_n − c_k) / r_{nk}`.
 pub fn duchon_radial_first_derivative_nd(
     t: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -60,25 +85,10 @@ pub fn duchon_radial_first_derivative_nd(
             t.ncols()
         );
     }
-    let p_order =
-        duchon_p_from_nullspace_order(duchon_effective_nullspace_order(centers, nullspace_order));
-    let (p_order, s_order, kappa) = match length_scale {
-        Some(scale) => (
-            p_order,
-            power,
-            duchon_inverse_length_scale(scale, "Duchon derivative")?,
-        ),
-        None => (p_order + power, 0, 0.0),
-    };
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
-    let guard_scale = duchon_effective_length_scale(length_scale, centers);
-
+    let jets = duchon_kernel_jets(centers, length_scale, nullspace_order, power)?;
     let mut phi_r = Array2::<f64>::zeros((t.nrows(), centers.nrows()));
     for ((n, k), out) in phi_r.indexed_iter_mut() {
-        let r2: f64 = (0..dim)
-            .map(|axis| (t[[n, axis]] - centers[[k, axis]]).powi(2))
-            .sum();
-        *out = duchon_radial_jets(r2.sqrt(), guard_scale, p_order, s_order, dim, &coeffs)?.phi_r;
+        *out = jets(euclidean_distance_rows(t, n, centers, k))?.phi_r;
     }
     Ok(phi_r)
 }
@@ -189,6 +199,97 @@ pub(crate) fn radial_input_location_jet_nd(
     Ok(out)
 }
 
+/// What the value, the jets and the penalty of one scale-free Duchon atom
+/// (`length_scale = None`, `power = 0`) share. Its columns are the kernel block
+/// `α·Φ_radial·Z` followed by the polynomial block `P`.
+struct DuchonAtom<'a> {
+    centers: ArrayView2<'a, f64>,
+    /// The order the centers support, at most the one asked for.
+    order: DuchonNullspaceOrder,
+    /// `Z = null(P_centersᵀ)`, the null space of the polynomial constraints.
+    z: Array2<f64>,
+    kernel: PolyharmonicBlockCoeff,
+    /// The amplification `α` that [`build_duchon_basis`] applies.
+    amplification: f64,
+}
+
+impl<'a> DuchonAtom<'a> {
+    fn new(
+        centers: ArrayView2<'a, f64>,
+        nullspace_order: DuchonNullspaceOrder,
+    ) -> Result<Self, BasisError> {
+        let dim = centers.ncols();
+        if dim == 0 {
+            crate::bail_invalid_basis!("Duchon atom: centers must have at least one column");
+        }
+        let order = duchon_effective_nullspace_order(centers, nullspace_order);
+        let p_order = duchon_p_from_nullspace_order(order);
+        let z = kernel_constraint_nullspace_from_matrix(
+            polynomial_block_from_order(centers, order).view(),
+        )?;
+        let kernel = PolyharmonicBlockCoeff::new(pure_duchon_block_order(p_order, 0.0), dim);
+        let amplification =
+            duchon_kernel_amplification(centers, None, p_order, 0, dim, None, None, Some(&kernel));
+        Ok(Self {
+            centers,
+            order,
+            z,
+            kernel,
+            amplification,
+        })
+    }
+
+    fn check_points(&self, t: ArrayView2<'_, f64>) -> Result<(), BasisError> {
+        if t.ncols() != self.centers.ncols() {
+            crate::bail_dim_basis!(
+                "Duchon atom: t has {} columns but centers have {}",
+                t.ncols(),
+                self.centers.ncols()
+            );
+        }
+        Ok(())
+    }
+
+    /// Exponents of the polynomial columns, in their order in the design.
+    fn monomials(&self) -> Vec<Vec<usize>> {
+        monomial_exponents(
+            self.centers.ncols(),
+            duchon_p_from_nullspace_order(self.order) - 1,
+        )
+    }
+
+    /// Distance of `t[row]` from a center and the unit vector towards it from
+    /// the center, which is zero when the two coincide.
+    fn direction(&self, t: ArrayView2<'_, f64>, row: usize, center: usize) -> (f64, Vec<f64>) {
+        let r = euclidean_distance_rows(t, row, self.centers, center);
+        let inverse = if r > 0.0 { 1.0 / r } else { 0.0 };
+        let unit = (0..t.ncols())
+            .map(|axis| (t[[row, axis]] - self.centers[[center, axis]]) * inverse)
+            .collect();
+        (r, unit)
+    }
+}
+
+/// The factor and the exponents of the monomial `t^powers` after one derivative
+/// by each of `axes`, or `None` when that derivative is zero.
+fn differentiated_monomial(powers: &[usize], axes: &[usize]) -> Option<(f64, Vec<usize>)> {
+    let mut factor = 1.0;
+    let mut left = powers.to_vec();
+    for &axis in axes {
+        factor *= left[axis] as f64;
+        left[axis] = left[axis].checked_sub(1)?;
+    }
+    Some((factor, left))
+}
+
+fn monomial_value(point: ArrayView1<'_, f64>, powers: &[usize]) -> f64 {
+    point
+        .iter()
+        .zip(powers)
+        .map(|(x, &power)| x.powi(power as i32))
+        .product()
+}
+
 /// Forward design and input-location first jet of the scale-free Duchon atom
 /// used by the SAE-manifold path, recomputed self-consistently at arbitrary
 /// latent coordinates `t`.
@@ -213,41 +314,10 @@ pub fn duchon_sae_atom_basis_with_jet(
     centers: ArrayView2<'_, f64>,
     nullspace_order: DuchonNullspaceOrder,
 ) -> Result<(Array2<f64>, Array3<f64>), BasisError> {
+    let atom = DuchonAtom::new(centers, nullspace_order)?;
+    atom.check_points(t)?;
     let dim = centers.ncols();
-    if dim == 0 {
-        crate::bail_invalid_basis!(
-            "duchon_sae_atom_basis_with_jet: centers must have at least one column"
-        );
-    }
-    if t.ncols() != dim {
-        crate::bail_dim_basis!(
-            "duchon_sae_atom_basis_with_jet: t has {} cols but centers have {dim}",
-            t.ncols()
-        );
-    }
-    let effective_order = duchon_effective_nullspace_order(centers, nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_order);
-    let s_order: f64 = 0.0;
-
-    // Polynomial-constraint null space `Z` (same construction as the design).
-    let poly_block_centers = polynomial_block_from_order(centers, effective_order);
-    let z = kernel_constraint_nullspace_from_matrix(poly_block_centers.view())?;
-    let n_kernel = z.ncols();
-
-    // Scalar kernel amplification `α`, identical to the value the design path
-    // applies (pure scale-free polyharmonic block).
-    let pure_poly_coeff =
-        PolyharmonicBlockCoeff::new(pure_duchon_block_order(p_order, s_order), dim);
-    let kernel_amp = duchon_kernel_amplification(
-        centers,
-        None,
-        p_order,
-        duchon_power_to_usize(s_order),
-        dim,
-        None,
-        None,
-        Some(&pure_poly_coeff),
-    );
+    let n_kernel = atom.z.ncols();
 
     // Forward radial kernel block `(Φ_radial · α) · Z`.
     let n_rows = t.nrows();
@@ -256,13 +326,13 @@ pub fn duchon_sae_atom_basis_with_jet(
     for n in 0..n_rows {
         for k in 0..n_centers {
             let r = euclidean_distance_rows(t, n, centers, k);
-            radial_value[[n, k]] = pure_poly_coeff.eval(r) * kernel_amp;
+            radial_value[[n, k]] = atom.kernel.eval(r) * atom.amplification;
         }
     }
-    let kernel_design = fast_ab(&radial_value, &z);
+    let kernel_design = fast_ab(&radial_value, &atom.z);
 
     // Polynomial forward block `P(t)`.
-    let poly_design = polynomial_block_from_order(t, effective_order);
+    let poly_design = polynomial_block_from_order(t, atom.order);
     let n_poly = poly_design.ncols();
 
     let mut phi = Array2::<f64>::zeros((n_rows, n_kernel + n_poly));
@@ -272,9 +342,9 @@ pub fn duchon_sae_atom_basis_with_jet(
     }
 
     // Input-location first jet, scaled by the *same* `α` on the kernel block.
-    let radial_first = duchon_radial_first_derivative_nd(t, centers, None, effective_order, 0)?;
+    let radial_first = duchon_radial_first_derivative_nd(t, centers, None, atom.order, 0)?;
     let radial_jet = radial_input_location_jet_nd(t, centers, radial_first.view())?;
-    let poly_jet = duchon_polynomial_first_derivative_nd(t, effective_order);
+    let poly_jet = duchon_polynomial_first_derivative_nd(t, atom.order);
     if poly_jet.shape()[1] != n_poly {
         crate::bail_dim_basis!(
             "duchon_sae_atom_basis_with_jet: polynomial jet has {} columns but design has {n_poly}",
@@ -283,16 +353,143 @@ pub fn duchon_sae_atom_basis_with_jet(
     }
     let mut jet = Array3::<f64>::zeros((n_rows, n_kernel + n_poly, dim));
     for axis in 0..dim {
-        let projected = radial_jet.index_axis(Axis(2), axis).dot(&z);
+        let projected = radial_jet.index_axis(Axis(2), axis).dot(&atom.z);
         let mut block = jet.slice_mut(s![.., ..n_kernel, axis]);
         block.assign(&projected);
-        block *= kernel_amp;
+        block *= atom.amplification;
     }
     jet.slice_mut(s![.., n_kernel.., ..]).assign(&poly_jet);
 
     Ok((phi, jet))
 }
 
+/// Penalty of the scale-free Duchon atom: the native (bending-energy) norm
+/// `α²·Zᵀ K_CC Z` on the kernel columns and zero on the polynomial ones.
+///
+/// Unlike [`build_duchon_basis`] it keeps every column of
+/// [`duchon_sae_atom_basis_with_jet`]: coincident centers give directions
+/// without a penalty, not a narrower basis.
+pub fn duchon_sae_atom_penalty(
+    centers: ArrayView2<'_, f64>,
+    nullspace_order: DuchonNullspaceOrder,
+) -> Result<Array2<f64>, BasisError> {
+    let atom = DuchonAtom::new(centers, nullspace_order)?;
+    let n_kernel = atom.z.ncols();
+    let gram = Array2::from_shape_fn((centers.nrows(), centers.nrows()), |(i, j)| {
+        atom.kernel
+            .eval(euclidean_distance_rows(centers, i, centers, j))
+    });
+    let energy = fast_atb(&atom.z, &fast_ab(&gram, &atom.z));
+    let width = n_kernel + atom.monomials().len();
+    let mut penalty = Array2::<f64>::zeros((width, width));
+    penalty
+        .slice_mut(s![..n_kernel, ..n_kernel])
+        .assign(&(symmetrize_penalty(&energy) * atom.amplification.powi(2)));
+    Ok(penalty)
+}
+
+/// Second input-location jet `∂²Φ/∂t_a∂t_c` of the scale-free Duchon atom, with
+/// the columns and the amplification of [`duchon_sae_atom_basis_with_jet`].
+///
+/// With `u = (t − c)/r` and `q = φ'(r)/r` the kernel's part is
+/// `q δ_ac + (φ''(r) − q) u_a u_c`, and `φ''(0) δ_ac` at a center. The shape is
+/// `(n_rows, n_kernel + n_poly, dim, dim)`.
+pub fn duchon_sae_atom_second_jet(
+    t: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    nullspace_order: DuchonNullspaceOrder,
+) -> Result<Array4<f64>, BasisError> {
+    let atom = DuchonAtom::new(centers, nullspace_order)?;
+    atom.check_points(t)?;
+    let dim = centers.ncols();
+    let n_kernel = atom.z.ncols();
+    let monomials = atom.monomials();
+    let jets = duchon_kernel_jets(centers, None, atom.order, 0)?;
+    let mut out = Array4::<f64>::zeros((t.nrows(), n_kernel + monomials.len(), dim, dim));
+    for n in 0..t.nrows() {
+        for k in 0..centers.nrows() {
+            let (r, u) = atom.direction(t, n, k);
+            let jet = jets(r)?;
+            let q = if r > 0.0 { jet.phi_r / r } else { jet.phi_rr };
+            for a in 0..dim {
+                for c in 0..dim {
+                    let value = q * f64::from(a == c) + (jet.phi_rr - q) * u[a] * u[c];
+                    for i in 0..n_kernel {
+                        out[[n, i, a, c]] += atom.amplification * atom.z[[k, i]] * value;
+                    }
+                }
+            }
+        }
+    }
+    for (column, powers) in monomials.iter().enumerate() {
+        for a in 0..dim {
+            for c in 0..dim {
+                if let Some((factor, left)) = differentiated_monomial(powers, &[a, c]) {
+                    for n in 0..t.nrows() {
+                        out[[n, n_kernel + column, a, c]] =
+                            factor * monomial_value(t.row(n), &left);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Third input-location jet `∂³Φ/∂t_a∂t_c∂t_e` of the scale-free Duchon atom,
+/// with the columns and the amplification of [`duchon_sae_atom_basis_with_jet`].
+///
+/// With `u = (t − c)/r` and `b = (φ''(r) − φ'(r)/r)/r` the kernel's part is
+/// `(φ'''(r) − 3b) u_a u_c u_e + b (δ_ac u_e + δ_ae u_c + δ_ce u_a)`, and zero at
+/// a center. The shape is `(n_rows, n_kernel + n_poly, dim, dim, dim)`.
+pub fn duchon_sae_atom_third_jet(
+    t: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    nullspace_order: DuchonNullspaceOrder,
+) -> Result<Array5<f64>, BasisError> {
+    let atom = DuchonAtom::new(centers, nullspace_order)?;
+    atom.check_points(t)?;
+    let dim = centers.ncols();
+    let n_kernel = atom.z.ncols();
+    let monomials = atom.monomials();
+    let jets = duchon_kernel_jets(centers, None, atom.order, 0)?;
+    let mut out = Array5::<f64>::zeros((t.nrows(), n_kernel + monomials.len(), dim, dim, dim));
+    let axes = || {
+        (0..dim).flat_map(move |a| {
+            (0..dim).flat_map(move |c| (0..dim).map(move |e| [a, c, e]))
+        })
+    };
+    for n in 0..t.nrows() {
+        for k in 0..centers.nrows() {
+            let (r, u) = atom.direction(t, n, k);
+            if r == 0.0 {
+                continue;
+            }
+            let jet = jets(r)?;
+            let b = (jet.phi_rr - jet.phi_r / r) / r;
+            for [a, c, e] in axes() {
+                let value = (jet.phi_rrr - 3.0 * b) * u[a] * u[c] * u[e]
+                    + b * (f64::from(a == c) * u[e]
+                        + f64::from(a == e) * u[c]
+                        + f64::from(c == e) * u[a]);
+                for i in 0..n_kernel {
+                    out[[n, i, a, c, e]] += atom.amplification * atom.z[[k, i]] * value;
+                }
+            }
+        }
+    }
+    for (column, powers) in monomials.iter().enumerate() {
+        for [a, c, e] in axes() {
+            if let Some((factor, left)) = differentiated_monomial(powers, &[a, c, e]) {
+                for n in 0..t.nrows() {
+                    out[[n, n_kernel + column, a, c, e]] =
+                        factor * monomial_value(t.row(n), &left);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Resolve the per-axis metric weights `w_a = exp(2·ψ_a)` that the Matérn
 /// forward design (`build_matern_basis` → `StreamingMaternEvaluator` /

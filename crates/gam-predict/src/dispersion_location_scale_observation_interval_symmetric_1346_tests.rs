@@ -16,9 +16,7 @@
 //! band — never calling the skew-aware construction. The fix routes the two-block
 //! path through `DispersionLocationScalePredictor::observation_band`, the per-row
 //! sibling of `family_observation_band`, folding the per-row `σ(x)` into the total
-//! predictive variance. This test is the Rust gate for that contract: it mirrors
-//! the committed Python acceptance test
-//! `tests/test_bug_hunt_dispersion_location_scale_observation_interval_symmetric.py`.
+//! predictive variance.
 //!
 //! THE GATE: a Gamma dispersion-LS fit whose mean AND shape (hence σ(x)) both
 //! vary across x must produce a *right-skewed* observation band

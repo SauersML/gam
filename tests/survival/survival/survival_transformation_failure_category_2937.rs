@@ -17,10 +17,7 @@
 //! the typed variant and the route's own words, not one verdict's text.
 
 use csv::StringRecord;
-use gam::{
-    FailureCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{FailureCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula};
 
 /// Events at short times and censoring at long times: the time effect separates
 /// the outcome, and the smoothing search cannot certify an optimum.
@@ -43,7 +40,6 @@ fn separable_survival_rows(n: usize) -> gam::data::EncodedDataset {
 
 #[test]
 fn survival_transformation_search_failure_raises_its_category_2937() {
-    init_parallelism();
     let data = separable_survival_rows(80);
     let config = FitConfig {
         survival_likelihood: Some("transformation".to_string()),

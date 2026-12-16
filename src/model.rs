@@ -7,9 +7,10 @@ use gam_models::fit_orchestration::{FitConfig, WorkflowError, is_multinomial_fam
 use gam_models::inference::model::{FittedModel, FittedModelError};
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::multinomial::{
-    MultinomialFitRequest, MultinomialModelEnvelope, MultinomialSavedModel,
-    fit_penalized_multinomial_formula, is_saved_multinomial,
+    MultinomialFitRequest, MultinomialSavedModel, SAVED_MULTINOMIAL_KIND,
+    fit_penalized_multinomial_formula,
 };
+use gam_problem::saved_model::{saved_model_header, write_saved_model};
 
 /// A fitted model. The command line, the Python package and Rust callers all
 /// fit, save and load through this type, so one request gives one model.
@@ -81,40 +82,30 @@ impl Model {
     pub fn to_bytes(&self) -> Result<Vec<u8>, FittedModelError> {
         match self {
             Self::Formula(model) => model.to_saved_bytes(),
-            Self::Multinomial(model) => MultinomialModelEnvelope::new(model.clone())
-                .and_then(|envelope| envelope.to_json_bytes())
-                .map_err(corrupt),
+            Self::Multinomial(model) => Ok(model.to_saved_bytes()?),
         }
     }
 
     /// Read a saved document of either kind.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FittedModelError> {
-        if is_saved_multinomial(bytes) {
-            return MultinomialModelEnvelope::from_json_bytes(bytes)
-                .map(|envelope| Self::Multinomial(envelope.saved))
-                .map_err(corrupt);
+        if saved_model_header(bytes)?.kind.as_deref() == Some(SAVED_MULTINOMIAL_KIND) {
+            return Ok(Self::Multinomial(MultinomialSavedModel::from_saved_bytes(bytes)?));
         }
         FittedModel::from_saved_bytes(bytes).map(Self::Formula)
     }
 
     /// Write the model to `path`. A failed write leaves an existing file whole.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), FittedModelError> {
-        gam_problem::saved_model::write_saved_model(path.as_ref(), &self.to_bytes()?)
-            .map_err(corrupt)
+        Ok(write_saved_model(path.as_ref(), &self.to_bytes()?)?)
     }
 
     /// Read the model saved at `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, FittedModelError> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path)
-            .map_err(|error| corrupt(format!("failed to read model '{}': {error}", path.display())))?;
+        let bytes = std::fs::read(path).map_err(|error| FittedModelError::PayloadCorrupt {
+            reason: format!("failed to read model '{}': {error}", path.display()),
+        })?;
         Self::from_bytes(&bytes)
             .map_err(|error| error.with_context(&format!("failed to parse model '{}'", path.display())))
-    }
-}
-
-fn corrupt(reason: impl ToString) -> FittedModelError {
-    FittedModelError::PayloadCorrupt {
-        reason: reason.to_string(),
     }
 }

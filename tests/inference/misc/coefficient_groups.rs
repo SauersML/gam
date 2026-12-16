@@ -1,14 +1,104 @@
+//! A coefficient group puts one ridge, with a precision of its own, on the coefficients of
+//! several terms.
+
+use crate::common::{dataset, term_spec};
+use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, PenaltySpec, fit_gam_with_penalty_specs};
 use gam::smooth::{
-    CoefficientGroupSpec, CoefficientSelector, LinearTermSpec, TermCollectionSpec,
-    build_term_collection_design, fit_term_collection_with_priors,
+    CoefficientGroupSpec, CoefficientSelector, build_term_collection_design,
+    fit_term_collection_with_priors,
 };
 use gam::types::{
     CoefficientGroupPrior, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink,
 };
-use ndarray::{Array1, Array2, array};
+use gam_models::fit_orchestration::drivers::FittedTermCollection;
+use ndarray::{Array1, Array2};
 
-fn fit_options(rho_prior: RhoPrior) -> FitOptions {
+const TWO_LINES: &str = "y ~ linear(a, double_penalty=false) + linear(b, double_penalty=false)";
+
+/// `a` runs from -2 to 2, `b` alternates and `g` has four levels.
+fn data() -> EncodedDataset {
+    let a: Vec<f64> = (0..40).map(|i| (f64::from(i) - 19.5) / 10.0).collect();
+    let b: Vec<f64> = (0..40).map(|i| if i % 2 == 0 { -0.75 } else { 0.75 }).collect();
+    let g: Vec<f64> = (0..40).map(|i| f64::from(i / 2 % 4)).collect();
+    let noise = (0..40).map(|i| 0.02 * f64::from(i % 5 - 2));
+    let y: Vec<f64> =
+        a.iter().zip(&b).zip(noise).map(|((a, b), e)| 1.0 + 0.45 * a - 0.3 * b + e).collect();
+    dataset(&[("a", &a), ("b", &b), ("g", &g), ("y", &y)])
+}
+
+/// A group of the terms named by single letters, of which `g` is a random effect.
+fn group(name: &str, terms: &str, parent: Option<&str>) -> CoefficientGroupSpec {
+    let selector = |term: char| match term {
+        'g' => CoefficientSelector::RandomEffectTerm(term.to_string()),
+        _ => CoefficientSelector::LinearTerm(term.to_string()),
+    };
+    CoefficientGroupSpec {
+        name: name.to_string(),
+        selectors: terms.chars().map(selector).collect(),
+        parent: parent.map(str::to_string),
+        prior: None,
+    }
+}
+
+/// A parent holds the ridges of all below it, so each of its coefficients has one. Groups
+/// without a common line may overlap; each has its own precision.
+#[test]
+fn a_group_has_a_ridge_on_its_coefficients() {
+    let data = data();
+    let spec = term_spec(&format!("{TWO_LINES} + group(g)"), &data).expect("three terms");
+    let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
+    let p = design.design.ncols();
+    assert_eq!(p, 1 + 2 + 4);
+    let groups = [
+        (group("all", "abg", None), vec![1, 2, 3, 4, 5, 6]),
+        (group("lines", "ab", Some("all")), vec![1, 2]),
+        (group("levels", "g", Some("all")), vec![3, 4, 5, 6]),
+        (group("line a", "a", Some("lines")), vec![1]),
+        (group("line b", "b", Some("lines")), vec![2]),
+        (group("line b again", "b", None), vec![2]),
+        (group("b before a", "ba", None), vec![1, 2]),
+        (group("a and levels", "ag", None), vec![1, 3, 4, 5, 6]),
+    ];
+    let specs = groups.clone().map(|(group, _)| group);
+    let realized = design.realize_coefficient_groups(&specs, &RhoPrior::Flat).expect("the groups");
+    let first = realized.penalty_specs.len() - groups.len();
+    assert_eq!(first, design.penalties.len());
+    for (i, (group, columns)) in groups.iter().enumerate() {
+        let PenaltySpec::Dense(penalty) = &realized.penalty_specs[first + i] else {
+            panic!("{}: {:?}", group.name, realized.penalty_specs[first + i]);
+        };
+        let ridge = Array1::from_shape_fn(p, |j| f64::from(columns.contains(&j)));
+        assert_eq!(penalty, Array2::from_diag(&ridge), "{}", group.name);
+        assert_eq!(realized.nullspace_dims[first + i], p - columns.len(), "{}", group.name);
+        assert_eq!(realized.group_column_indices[i], (group.name.clone(), columns.clone()));
+    }
+}
+
+#[test]
+fn groups_that_make_no_sense_are_refused() {
+    let data = data();
+    let spec = term_spec(TWO_LINES, &data).expect("two lines");
+    let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
+    for (groups, reason) in [
+        (vec![group("typo", "z", None)], "z"),
+        (vec![group("empty", "", None)], "no selectors"),
+        (vec![group("one", "a", Some("two")), group("two", "a", Some("one"))], "cycle"),
+        // `b` would have a precision from the parent alone.
+        (vec![group("up", "ab", None), group("down", "a", Some("up"))], "union of its child"),
+    ] {
+        let error = design.realize_coefficient_groups(&groups, &RhoPrior::Flat).err();
+        let error = error.expect(reason).to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+const NORMAL: LikelihoodSpec = LikelihoodSpec {
+    response: ResponseFamily::Gaussian,
+    link: InverseLink::Standard(StandardLink::Identity),
+};
+
+fn options(rho_prior: RhoPrior) -> FitOptions {
     FitOptions {
         compute_inference: false,
         max_iter: 80,
@@ -18,335 +108,71 @@ fn fit_options(rho_prior: RhoPrior) -> FitOptions {
     }
 }
 
-fn gaussian_identity_spec() -> LikelihoodSpec {
-    LikelihoodSpec::new(
-        ResponseFamily::Gaussian,
-        InverseLink::Standard(StandardLink::Identity),
-    )
-}
-
-fn two_linear_term_spec() -> TermCollectionSpec {
-    TermCollectionSpec {
-        linear_terms: vec![
-            LinearTermSpec {
-                name: "score_a".to_string(),
-                feature_col: 0,
-                feature_cols: vec![0],
-                categorical_levels: vec![],
-                double_penalty: false,
-                coefficient_geometry: Default::default(),
-                coefficient_min: None,
-                coefficient_max: None,
-                frozen_function_mass: None,
-            },
-            LinearTermSpec {
-                name: "score_b".to_string(),
-                feature_col: 1,
-                feature_cols: vec![1],
-                categorical_levels: vec![],
-                double_penalty: false,
-                coefficient_geometry: Default::default(),
-                coefficient_min: None,
-                coefficient_max: None,
-                frozen_function_mass: None,
-            },
-        ],
-        random_effect_terms: Vec::new(),
-        smooth_terms: Vec::new(),
-        level: Default::default(),
-    }
-}
-
-fn synthetic_two_score_data() -> (Array2<f64>, Array1<f64>, Array1<f64>, Array1<f64>) {
-    let n = 40;
-    let mut x = Array2::<f64>::zeros((n, 2));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let a = (i as f64 - 19.5) / 10.0;
-        let b = if i % 2 == 0 { -0.75 } else { 0.75 };
-        x[[i, 0]] = a;
-        x[[i, 1]] = b;
-        y[i] = 1.0 + 0.45 * a - 0.30 * b + 0.02 * ((i % 5) as f64 - 2.0);
-    }
-    (x, y, Array1::ones(n), Array1::zeros(n))
-}
-
-#[test]
-fn overlapping_coefficient_groups_are_distinct_precision_coordinates() {
-    let (x, _, _, _) = synthetic_two_score_data();
-    let design = build_term_collection_design(x.view(), &two_linear_term_spec()).expect("design");
-    let realized = design
-        .realize_coefficient_groups(
-            &[
-                CoefficientGroupSpec {
-                    name: "both_scores".to_string(),
-                    selectors: vec![
-                        CoefficientSelector::LinearTerm("score_a".to_string()),
-                        CoefficientSelector::LinearTerm("score_b".to_string()),
-                    ],
-                    parent: None,
-                    prior: Some(CoefficientGroupPrior::GammaPrecision {
-                        shape: 2.0,
-                        rate: 1.0,
-                    }),
-                },
-                CoefficientGroupSpec {
-                    name: "score_b_only".to_string(),
-                    selectors: vec![CoefficientSelector::LinearTerm("score_b".to_string())],
-                    parent: None,
-                    prior: Some(CoefficientGroupPrior::GammaPrecision {
-                        shape: 4.0,
-                        rate: 1.0,
-                    }),
-                },
-            ],
-            &RhoPrior::Flat,
-        )
-        .expect("overlapping groups");
-
-    assert_eq!(realized.penalty_specs.len(), 2);
-    assert_eq!(realized.nullspace_dims, vec![1, 2]);
-    assert_eq!(
-        realized.group_column_indices,
-        vec![
-            ("both_scores".to_string(), vec![1, 2]),
-            ("score_b_only".to_string(), vec![2]),
-        ]
-    );
-}
-
-#[test]
-fn cyclic_coefficient_group_hierarchy_is_rejected() {
-    let (x, _, _, _) = synthetic_two_score_data();
-    let design = build_term_collection_design(x.view(), &two_linear_term_spec()).expect("design");
-    let err = design
-        .realize_coefficient_groups(
-            &[
-                CoefficientGroupSpec {
-                    name: "outer".to_string(),
-                    selectors: vec![CoefficientSelector::LinearTerm("score_a".to_string())],
-                    parent: Some("inner".to_string()),
-                    prior: None,
-                },
-                CoefficientGroupSpec {
-                    name: "inner".to_string(),
-                    selectors: vec![CoefficientSelector::LinearTerm("score_a".to_string())],
-                    parent: Some("outer".to_string()),
-                    prior: None,
-                },
-            ],
-            &RhoPrior::Flat,
-        )
-        .expect_err("cyclic hierarchy must fail");
-
-    assert!(err.to_string().contains("cycle"));
-}
-
-#[test]
-fn standard_parent_group_penalty_concatenates_child_penalties() {
-    let (x, _, _, _) = synthetic_two_score_data();
-    let design = build_term_collection_design(x.view(), &two_linear_term_spec()).expect("design");
-    let realized = design
-        .realize_coefficient_groups(
-            &[
-                CoefficientGroupSpec {
-                    name: "publication_level".to_string(),
-                    selectors: vec![
-                        CoefficientSelector::LinearTerm("score_a".to_string()),
-                        CoefficientSelector::LinearTerm("score_b".to_string()),
-                    ],
-                    parent: None,
-                    prior: None,
-                },
-                CoefficientGroupSpec {
-                    name: "score_a_leaf".to_string(),
-                    selectors: vec![CoefficientSelector::LinearTerm("score_a".to_string())],
-                    parent: Some("publication_level".to_string()),
-                    prior: None,
-                },
-                CoefficientGroupSpec {
-                    name: "score_b_leaf".to_string(),
-                    selectors: vec![CoefficientSelector::LinearTerm("score_b".to_string())],
-                    parent: Some("publication_level".to_string()),
-                    prior: None,
-                },
-            ],
-            &RhoPrior::Flat,
-        )
-        .expect("nested standard coefficient group");
-
-    match &realized.penalty_specs[0] {
-        PenaltySpec::Dense(matrix) => {
-            assert_eq!(matrix[[1, 1]], 1.0);
-            assert_eq!(matrix[[2, 2]], 1.0);
-        }
-        other => panic!("expected dense parent penalty, got {other:?}"),
-    }
-    assert_eq!(realized.nullspace_dims[0], 1);
-}
-
-#[test]
-fn nested_group_rejects_parent_coefficients_not_covered_by_children() {
-    let (x, _, _, _) = synthetic_two_score_data();
-    let design = build_term_collection_design(x.view(), &two_linear_term_spec()).expect("design");
-    let err = design
-        .realize_coefficient_groups(
-            &[
-                CoefficientGroupSpec {
-                    name: "publication_level".to_string(),
-                    selectors: vec![
-                        CoefficientSelector::LinearTerm("score_a".to_string()),
-                        CoefficientSelector::LinearTerm("score_b".to_string()),
-                    ],
-                    parent: None,
-                    prior: None,
-                },
-                CoefficientGroupSpec {
-                    name: "score_a_leaf".to_string(),
-                    selectors: vec![CoefficientSelector::LinearTerm("score_a".to_string())],
-                    parent: Some("publication_level".to_string()),
-                    prior: None,
-                },
-            ],
-            &RhoPrior::Flat,
-        )
-        .expect_err("parent coefficients outside child concatenation must fail");
-
-    assert!(err.to_string().contains("union of its child groups"));
-}
-
-#[test]
-fn coefficient_group_spanning_two_terms_matches_manual_merged_penalty() {
-    let (x, y, weights, offset) = synthetic_two_score_data();
-    let spec = two_linear_term_spec();
-    let prior = CoefficientGroupPrior::GammaPrecision {
-        shape: 2.0,
-        rate: 1.0,
-    };
-    let groups = vec![CoefficientGroupSpec {
-        name: "two_score_group".to_string(),
-        selectors: vec![
-            CoefficientSelector::LinearTerm("score_a".to_string()),
-            CoefficientSelector::LinearTerm("score_b".to_string()),
-        ],
-        parent: None,
-        prior: Some(prior),
-    }];
-
-    let grouped = fit_term_collection_with_priors(
-        x.view(),
-        y.view(),
-        weights.view(),
-        offset.view(),
+/// Fit the two lines with a prior of rate 1 on the precision of each group.
+fn fit(data: &EncodedDataset, groups: &[(CoefficientGroupSpec, f64)]) -> FittedTermCollection {
+    let spec = term_spec(TWO_LINES, data).expect("two lines");
+    let y = data.values.column(data.column_map()["y"]);
+    let groups: Vec<CoefficientGroupSpec> = groups
+        .iter()
+        .cloned()
+        .map(|(group, shape)| {
+            let prior = Some(CoefficientGroupPrior::GammaPrecision { shape, rate: 1.0 });
+            CoefficientGroupSpec { prior, ..group }
+        })
+        .collect();
+    fit_term_collection_with_priors(
+        data.values.view(),
+        y,
+        Array1::ones(y.len()).view(),
+        Array1::zeros(y.len()).view(),
         &spec,
         &groups,
-        &[],
-        gaussian_identity_spec(),
-        &fit_options(RhoPrior::Flat),
+        NORMAL,
+        &options(RhoPrior::Flat),
     )
-    .expect("grouped fit");
+    .expect("a fit with groups")
+}
 
-    let design = build_term_collection_design(x.view(), &spec).expect("manual design");
-    let p = design.design.ncols();
-    let mut merged = Array2::<f64>::zeros((p, p));
-    merged[[1, 1]] = 1.0;
-    merged[[2, 2]] = 1.0;
-    let manual = fit_gam_with_penalty_specs(
+#[test]
+fn a_fit_with_a_group_is_the_fit_with_its_ridge() {
+    let data = data();
+    let grouped = fit(&data, &[(group("lines", "ab", None), 2.0)]).fit;
+    let spec = term_spec(TWO_LINES, &data).expect("two lines");
+    let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
+    let y = data.values.column(data.column_map()["y"]);
+    let ridge = Array2::from_diag(&Array1::from(vec![0.0, 1.0, 1.0]));
+    let direct = fit_gam_with_penalty_specs(
         design.design,
-        y.view(),
-        weights.view(),
-        offset.view(),
-        vec![PenaltySpec::Dense(merged)],
-        vec![p - 2],
-        gaussian_identity_spec(),
-        &fit_options(RhoPrior::GammaPrecision {
-            shape: 2.0,
-            rate: 1.0,
-        }),
+        y,
+        Array1::ones(y.len()).view(),
+        Array1::zeros(y.len()).view(),
+        vec![PenaltySpec::Dense(ridge)],
+        vec![1],
+        NORMAL,
+        &options(RhoPrior::GammaPrecision { shape: 2.0, rate: 1.0 }),
     )
-    .expect("manual merged fit");
-
-    assert_eq!(grouped.fit.lambdas.len(), 1);
-    assert!((grouped.fit.lambdas[0] - manual.lambdas[0]).abs() < 1e-8);
-    for (a, b) in grouped.fit.beta.iter().zip(manual.beta.iter()) {
-        assert!(
-            (a - b).abs() < 1e-8,
-            "beta mismatch: grouped={a} manual={b}"
-        );
-    }
+    .expect("a fit with a ridge");
+    assert_eq!((grouped.lambdas.len(), direct.lambdas.len()), (1, 1));
+    assert!((grouped.lambdas[0] - direct.lambdas[0]).abs() < 1e-8);
+    let same = grouped.beta.iter().zip(&direct.beta).all(|(a, b)| (a - b).abs() < 1e-8);
+    assert!(same, "{} is not {}", grouped.beta, direct.beta);
 }
 
+/// The priors expect a precision of 15 for each line and of 3 for both together.
 #[test]
-fn nested_groups_with_gamma_priors_apply_per_level_shrinkage() {
-    let n = 64;
-    let mut x = Array2::<f64>::zeros((n, 2));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let a = if i % 2 == 0 { -1.0 } else { 1.0 };
-        let b = if (i / 2) % 2 == 0 { -1.0 } else { 1.0 };
-        x[[i, 0]] = a;
-        x[[i, 1]] = b;
-        y[i] = 0.15 * a + 1.25 * b;
-    }
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
-    let spec = two_linear_term_spec();
-    let groups = vec![
-        CoefficientGroupSpec {
-            name: "publication_level".to_string(),
-            selectors: vec![
-                CoefficientSelector::LinearTerm("score_a".to_string()),
-                CoefficientSelector::LinearTerm("score_b".to_string()),
-            ],
-            parent: None,
-            prior: Some(CoefficientGroupPrior::GammaPrecision {
-                shape: 3.0,
-                rate: 1.0,
-            }),
-        },
-        CoefficientGroupSpec {
-            name: "per_score_a_level".to_string(),
-            selectors: vec![CoefficientSelector::LinearTerm("score_a".to_string())],
-            parent: Some("publication_level".to_string()),
-            prior: Some(CoefficientGroupPrior::GammaPrecision {
-                shape: 15.0,
-                rate: 1.0,
-            }),
-        },
-        CoefficientGroupSpec {
-            name: "per_score_b_level".to_string(),
-            selectors: vec![CoefficientSelector::LinearTerm("score_b".to_string())],
-            parent: Some("publication_level".to_string()),
-            prior: Some(CoefficientGroupPrior::GammaPrecision {
-                shape: 15.0,
-                rate: 1.0,
-            }),
-        },
+fn each_level_of_a_hierarchy_has_its_own_precision() {
+    let sign = |on: bool| if on { 1.0 } else { -1.0 };
+    let a: Vec<f64> = (0..64).map(|i| sign(i % 2 == 1)).collect();
+    let b: Vec<f64> = (0..64).map(|i| sign(i / 2 % 2 == 1)).collect();
+    let y: Vec<f64> = a.iter().zip(&b).map(|(a, b)| 0.15 * a + 1.25 * b).collect();
+    let groups = [
+        (group("lines", "ab", None), 3.0),
+        (group("line a", "a", Some("lines")), 15.0),
+        (group("line b", "b", Some("lines")), 15.0),
     ];
-
-    let fit = fit_term_collection_with_priors(
-        x.view(),
-        y.view(),
-        weights.view(),
-        offset.view(),
-        &spec,
-        &groups,
-        &[],
-        gaussian_identity_spec(),
-        &fit_options(RhoPrior::Flat),
-    )
-    .expect("nested grouped fit");
-
-    assert_eq!(fit.fit.lambdas.len(), 3);
-    let parent_lambda = fit.fit.lambdas[0];
-    let child_a_lambda = fit.fit.lambdas[1];
-    let child_b_lambda = fit.fit.lambdas[2];
-    assert!(
-        child_a_lambda > parent_lambda && child_b_lambda > parent_lambda,
-        "child levels should carry stronger Gamma-prior precision: child_a={child_a_lambda} child_b={child_b_lambda} parent={parent_lambda}"
-    );
-
-    let unpenalized = array![0.0_f64, 0.15, 1.25];
-    assert!(fit.fit.beta[1].abs() < unpenalized[1].abs());
-    assert!(fit.fit.beta[2].abs() > fit.fit.beta[1].abs() * 3.0);
+    let fit = fit(&dataset(&[("a", &a), ("b", &b), ("y", &y)]), &groups).fit;
+    assert_eq!(fit.lambdas.len(), 3);
+    assert!(fit.lambdas[1].min(fit.lambdas[2]) > fit.lambdas[0], "{}", fit.lambdas);
+    assert!(fit.beta[1].abs() < 0.15, "{} is not shrunk", fit.beta);
+    assert!(fit.beta[2].abs() > 3.0 * fit.beta[1].abs(), "{}", fit.beta);
 }

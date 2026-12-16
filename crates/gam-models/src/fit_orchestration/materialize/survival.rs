@@ -275,42 +275,21 @@ fn refuse_what_the_likelihood_does_not_read(
     Ok(())
 }
 
-/// Refuse a baseline parameter its target does not have, and a time basis chosen
-/// for a fit that builds none.
-fn refuse_unread_baseline_settings(
+/// Refuse a time basis chosen for a fit that builds none.
+fn refuse_unread_time_basis(
     parsed: &ParsedFormula,
     config: &FitConfig,
-    mode: SurvivalLikelihoodMode,
-    baseline: &SurvivalBaselineConfig,
+    weibull: bool,
 ) -> Result<(), WorkflowError> {
-    let refuse = |reason: String| Err(WorkflowError::InvalidConfig { reason });
-    let target = config.baseline_target.trim().to_ascii_lowercase();
-    let weibull = mode == SurvivalLikelihoodMode::Weibull;
-    if weibull && !matches!(target.as_str(), "linear" | "weibull") {
-        return refuse(format!(
-            "survival_likelihood='weibull' has a Weibull baseline, so baseline_target='{target}' would be ignored"
-        ));
-    }
-    for (name, given, read) in [
-        ("baseline_scale", config.baseline_scale, weibull || baseline.scale.is_some()),
-        ("baseline_shape", config.baseline_shape, weibull || baseline.shape.is_some()),
-        ("baseline_rate", config.baseline_rate, baseline.rate.is_some()),
-        ("baseline_makeham", config.baseline_makeham, baseline.makeham.is_some()),
-    ] {
-        if given.is_some() && !read {
-            let target = if weibull { "weibull" } else { target.as_str() };
-            return refuse(format!(
-                "{name} is not a parameter of a '{target}' baseline and would be ignored"
-            ));
-        }
-    }
     let changed = changed_time_basis_settings(config);
     if !changed.is_empty() && (weibull || parsed.timewiggle.is_some()) {
         let fit = if weibull { "survival_likelihood='weibull'" } else { "timewiggle(...)" };
-        return refuse(format!(
-            "{} would be ignored: with {fit} the parametric baseline is the whole time structure and there is no time basis to choose",
-            changed.join(", ")
-        ));
+        return Err(WorkflowError::InvalidConfig {
+            reason: format!(
+                "{} would be ignored: with {fit} the parametric baseline is the whole time structure and there is no time basis to choose",
+                changed.join(", ")
+            ),
+        });
     }
     Ok(())
 }
@@ -508,7 +487,7 @@ impl<'a> SurvivalModel<'a, '_> {
     ) -> Result<(InverseLink, Option<LinkWiggleFormulaSpec>), WorkflowError> {
         let formula_link = self.parsed.linkspec.as_ref();
         let argument = self.config.link.as_deref();
-        let choice = resolve_link_spellings(formula_link, argument, self.config.flexible_link)?;
+        let choice = resolve_link_spellings(formula_link, argument)?;
         if let Some(law) = named_residual_law(self.parsed, self.config).filter(|_| choice.is_some())
         {
             return Err(WorkflowError::InvalidConfig {
@@ -544,8 +523,8 @@ impl<'a> SurvivalModel<'a, '_> {
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
                     "a survival {} link is a single-component mixture, not a link a link \
-                     deviation can flex, so flexible(...) and flexible_link=True are refused \
-                     for it; use the plain {} link",
+                     deviation can flex, so flexible(...) is refused for it; use the plain \
+                     {} link",
                     choice.link.name(),
                     choice.link.name()
                 ),
@@ -572,7 +551,8 @@ impl<'a> SurvivalModel<'a, '_> {
         let thresholdspec = self.terms(&self.parsed.terms, self.col_map, notes)?;
         let log_sigmaspec = match config.noise_formula.as_deref() {
             Some(noise) => {
-                let mut noise = parse_formula(&format!("{} ~ {noise}", self.parsed.response))?;
+                let (_, mut noise) =
+                    parse_matching_auxiliary_formula(noise, &self.parsed.response, "noise_formula")?;
                 apply_secondary_predictor_basis_parsimony(
                     &mut noise.terms,
                     self.data.values.nrows(),
@@ -703,7 +683,6 @@ impl<'a> SurvivalModel<'a, '_> {
         let (base_link, link_choice) = super::marginal_slope::resolve_marginal_slope_link(
             parsed.linkspec.as_ref(),
             config.link.as_deref(),
-            config.flexible_link,
             MODEL,
         )?;
         config.frailty.validate_for_marginal_slope()?;
@@ -948,7 +927,7 @@ pub(crate) fn materialize_survival<'a>(
         config.baseline_makeham,
         &rows.exit,
     )?;
-    refuse_unread_baseline_settings(parsed, config, mode, &baseline)?;
+    refuse_unread_time_basis(parsed, config, mode == SurvivalLikelihoodMode::Weibull)?;
     if baseline.target == SurvivalBaselineTarget::Linear {
         let latent =
             matches!(mode, SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary);
@@ -968,7 +947,6 @@ pub(crate) fn materialize_survival<'a>(
         mode,
         &rows.entry,
         &rows.exit,
-        config.survival_time_anchor,
     )?;
     let model = SurvivalModel {
         parsed,

@@ -352,13 +352,12 @@ fn fit_standard(
 
     // The basis measurement reads the covariates, response and weights the fit
     // consumed. All three are handles, so this copies no data.
-    let frame = request.data.clone();
+    let frame = request.data;
     let y = Arc::clone(&request.y);
     let prior_weights = Arc::clone(&request.weights);
     let canonical_family = drivers::basis_adequacy_canonical_family(
         &request.family,
         request.wiggle.is_some(),
-        request.latent_coord.is_some(),
     );
     let mut fit = match exact {
         Some(fit) => fit,

@@ -31,7 +31,6 @@ fn lone_gaussian_smooth<'r>(
     };
     let eligible = request.family.is_gaussian_identity()
         && request.wiggle.is_none()
-        && request.latent_coord.is_none()
         && request.coefficient_groups.is_empty()
         && request.penalty_block_gamma_priors.is_empty()
         && options.latent_cloglog.is_none()

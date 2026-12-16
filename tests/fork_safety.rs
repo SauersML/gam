@@ -62,15 +62,20 @@ fn fit_bits() -> String {
 }
 
 /// `fit_bits` on its own thread, failing the test if it does not return
-/// within [`HANG_BOUND`].
-fn bounded_fit_bits(what: &str) -> String {
+/// within [`HANG_BOUND`], and the id of that thread.
+fn bounded_fit_bits(what: &str) -> (String, String) {
     let (sender, receiver) = mpsc::channel();
-    let fit = std::thread::spawn(move || drop(sender.send(fit_bits())));
-    let bits = receiver
+    let fit = std::thread::spawn(move || {
+        // A link to `PID/task/TID`.
+        let own = std::fs::read_link("/proc/thread-self").expect("the thread's folder");
+        drop(sender.send((fit_bits(), own)));
+    });
+    let (bits, own) = receiver
         .recv_timeout(HANG_BOUND)
         .unwrap_or_else(|err| panic!("{what}: fit did not finish in {HANG_BOUND:?}: {err}"));
     fit.join().expect("the fit thread returned");
-    bits
+    let tid = own.file_name().expect("a thread id").to_string_lossy().into_owned();
+    (bits, tid)
 }
 
 /// This process's threads, by thread id.
@@ -119,8 +124,10 @@ fn a_forked_child_fits_exactly_like_its_parent() {
         .build_global()
         .expect("nothing in this process built the global pool before");
 
-    let before = thread_names();
-    let parent = bounded_fit_bits("parent");
+    let mut before = thread_names();
+    let (parent, own) = bounded_fit_bits("parent");
+    // A joined thread stays in the list of threads for a moment.
+    before.insert(own, "the test's own thread".to_owned());
     assert_eq!(
         foreign_threads_since(&before),
         Vec::<String>::new(),
