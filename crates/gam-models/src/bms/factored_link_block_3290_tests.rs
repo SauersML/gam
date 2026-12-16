@@ -157,12 +157,14 @@ pub(super) fn empirical_flex_fixture(
 /// The slopes of the comparisons: at the first the row's nodes stay inside the
 /// link deviation's support, at the second the index falls along the score and the
 /// outer nodes lie past both ends of the support.
-pub(super) const SLOPES: [f64; 2] = [0.32, -1.4];
+pub(super) const SLOPES: [f64; 2] = [0.32, -2.2];
 
 /// The production and dense contractions of one fixture row: the third along
 /// `u`, and the ordered fourth along `(u, v)`, with the time each route took.
 struct RowContractions {
     r: usize,
+    /// Whether the index at the grid's first and last node lies past the link's support.
+    ends_past_support: [bool; 2],
     link_width: usize,
     third: [Array2<f64>; 2],
     fourth: [Array2<f64>; 2],
@@ -194,11 +196,6 @@ fn row_contractions(link_internal_knots: usize, slope: f64, repetitions: usize) 
         .expect("link support");
     let index = |z: f64| row_ctx.intercept + slope * z;
     let ends = [grid.nodes[0], grid.nodes[grid.nodes.len() - 1]].map(index);
-    if slope < 0.0 {
-        assert!(ends[0] > right && ends[1] < left, "{ends:?} against {left}..{right}");
-    } else {
-        assert!(ends[0] > left && ends[1] < right, "{ends:?} against {left}..{right}");
-    }
 
     // Two distinct directions through every primary, so the q, slope, score
     // and link blocks all cross in both contractions.
@@ -285,6 +282,7 @@ fn row_contractions(link_internal_knots: usize, slope: f64, repetitions: usize) 
     ];
     RowContractions {
         r,
+        ends_past_support: ends.map(|end| end < left || end > right),
         link_width: w_range.len(),
         third: [third, dense_third],
         fourth: [fourth, dense_fourth],
@@ -320,6 +318,7 @@ fn empirical_row_contractions_match_the_dense_row_program_3290() {
     for (link_internal_knots, slope) in [2usize, 4].into_iter().flat_map(|k| SLOPES.map(|s| (k, s))) {
         let result = row_contractions(link_internal_knots, slope, 1);
         let label = format!("r={} link width={} slope={slope}", result.r, result.link_width);
+        assert_eq!(result.ends_past_support, [slope < 0.0; 2], "{label}");
         assert_matches_dense(
             &format!("{label} third"),
             &result.third[0],

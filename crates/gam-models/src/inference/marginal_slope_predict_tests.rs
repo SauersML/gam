@@ -57,7 +57,7 @@ fn saved_runtime_from_deviation_runtime(
 }
 
 #[test]
-fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_runtime_kernel() {
+fn a_saved_deviation_block_with_an_unknown_kernel_or_a_short_row_is_refused() {
     let seed = array![-1.5, -0.2, 0.6, 1.4];
     let prepared = crate::bms::build_score_warp_deviation_block_from_seed(
         &seed,
@@ -69,36 +69,11 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
     )
     .expect("production score-warp runtime");
     let production_runtime = saved_runtime_from_deviation_runtime(&prepared.runtime);
-    let score_only = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![0.8],
-        beta_slope: array![1.6],
-        beta_score_warp: Some(array![0.7, -0.4]),
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
-        latent_measure: LatentMeasureKind::StandardNormal,
-        baseline_marginal: 0.0,
-        baseline_slope: 0.0,
-        covariance: None,
-        score_warp_runtime: Some(SavedCompiledFlexBlock {
-            kernel: "OldQuadrature".to_string(),
-            ..production_runtime.clone()
-        }),
-        // existing field-init order (link_deviation_runtime is the next).
-        link_deviation_runtime: None,
-        gaussian_frailty_sd: None,
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+    let unknown_kernel = SavedCompiledFlexBlock {
+        kernel: "OldQuadrature".to_string(),
+        ..production_runtime.clone()
     };
-    let err = score_only
-        .score_warp_runtime
-        .as_ref()
-        .unwrap()
-        .design(&array![0.0])
-        .unwrap_err();
+    let err = unknown_kernel.validate_exact_replay_contract().unwrap_err();
     assert!(err.to_string().contains("DenestedCubicTransport"));
 
     let err = crate::bms::build_score_warp_deviation_block_from_seed(
@@ -114,11 +89,13 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
 
     let mut structurally_invalid = production_runtime.clone();
     structurally_invalid.span_c0[0].pop();
-    let err = structurally_invalid.design(&array![0.0]).unwrap_err();
+    let err = structurally_invalid.validate_exact_replay_contract().unwrap_err();
     assert!(err.to_string().contains("c0 row 0 has width"));
 
-    let cubic = production_runtime;
-    assert!(cubic.design(&array![0.0]).is_ok());
+    production_runtime
+        .validate_exact_replay_contract()
+        .expect("the block a fit saves");
+    assert!(production_runtime.design(&array![0.0]).is_ok());
 }
 
 #[test]
