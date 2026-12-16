@@ -1,27 +1,10 @@
 name: Publish to PyPI
 
-# Build wheels per (os, arch) as artifacts, then upload them in one final
-# job using twine. Why split build from upload?
-#
-# The former unpinned `maturin-action@v1` `command: publish` injected `--release` into the
-# maturin invocation, but newer maturin's `publish` subcommand rejects it
-# (it's always release). Every wheel job was failing at that line, but
-# `continue-on-error: true` swallowed the error so only the sdist made it
-# to PyPI — leaving downstream consumers (`uv sync` / `pip install`) to
-# fall back to the source build path. That's the "Building gamfit from sdist"
-# 5× in parallel symptom.
-#
-# `command: build` does NOT trigger the `--release` injection, so the
-# wheels actually get built. We then upload them all via `twine upload`
-# in the `release` job — same pattern the existing sdist path uses, and
-# the standard PyO3 wheel-distribution recipe.
-#
-# `continue-on-error: true` is removed everywhere: real failures need to
-# fail loudly so the wheel slot doesn't silently disappear.
+# Builds and smoke-tests every wheel and the sdist, then uploads them together in
+# the `release` job, the only one that can publish.
 
-# Publication is explicit. The workflow itself is dispatched on main so GitHub's
-# branch-scoped compiler cache remains visible; every job checks out the required
-# immutable source commit instead of compiling the moving workflow ref.
+# Dispatched on main, so the compiler cache of main is visible. Every job checks
+# out the commit to release, not the ref of the workflow.
 on:
   workflow_dispatch:
     inputs:
@@ -30,33 +13,26 @@ on:
         type: string
         required: true
       scope:
-        # Select the exact artifact set for this explicit publication:
-        #   full  — every platform (manylinux + musllinux x86_64/aarch64, macOS, Windows)
-        #   linux — all Linux wheels (manylinux + musllinux, x86_64 + aarch64); skip macOS/Windows
-        #   x86   — manylinux x86_64 ONLY (the biobank target); fastest, no native-ARM wait
-        # Non-built platforms fall back to the sdist on PyPI until a full run.
+        # full: every platform. linux: manylinux and musllinux, both architectures.
+        # x86: manylinux x86_64 only. PyPI serves the sdist for platforms not built.
         description: 'Wheel scope for a manual run'
         type: choice
         options: [full, linux, x86]
         default: full
+      publish:
+        # Off: build and smoke-test the same artifacts from any commit, upload nothing.
+        description: 'Upload to PyPI (off = dry run on any commit)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 env:
-  # Smaller incremental footprint inside CI — incremental caches don't
-  # survive across runs anyway, so disabling them saves disk + a small
-  # amount of metadata bookkeeping at the start of every compile.
   CARGO_INCREMENTAL: "0"
-  # Avoid network-bound metadata fetches on the hot path — we always
-  # have the lockfile in-tree.
   CARGO_NET_RETRY: "10"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  # Sparse index avoids the multi-minute git clone of the full crates.io
-  # index on cold caches.  Identical cargo behavior on warm caches (the
-  # registry is already populated under ~/.cargo).  Does not affect the
-  # rustc invocation, so does not invalidate Swatinem/rust-cache keys.
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   # Measure wrapper use and cache health. A valid cold build seeds the cache;
   # cache history must not determine whether an artifact can be published.
@@ -99,11 +75,10 @@ jobs:
           fi
           echo "Release source is immutable commit $actual."
 
-      # Only the commit that set pyproject.toml's version is that release's
-      # engine. Every other commit derives a development version, and publishing
-      # one under the release string is how different engines came to share one
-      # version (gam#3157).
+      # Only the commit that set the version is that release's engine. Any other commit
+      # builds as a development version (gam#3157).
       - name: Require the source commit to be the release it publishes
+        if: inputs.publish
         run: python3 scripts/gamfit_version.py release
 
       - name: Verify release-cache policy
@@ -137,10 +112,8 @@ jobs:
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
           echo "linux=$(printf 'python%s ' $versions)" >> "$GITHUB_OUTPUT"
 
-      # Resolve metadata once before the matrix fans out. Running without
-      # --locked is deliberate in this ephemeral checkout: Cargo can reveal the
-      # exact resolver-owned delta, then this gate refuses publication if the
-      # checked-in lockfile was not already canonical.
+      # Without --locked on purpose: cargo then shows how the lockfile would change, and
+      # the gate refuses to publish if it would.
       - name: Require resolver-clean Cargo.lock
         shell: bash
         run: |
@@ -161,9 +134,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # manylinux x86_64 (the glibc target the biobank box consumes) plus
-        # native-ARM aarch64 — EXCEPT a manual `scope=x86` run, which builds
-        # x86_64 only (fastest, no native-ARM-runner wait).
+        # Both architectures on native runners, except scope=x86.
         platform: ${{ github.event.inputs.scope == 'x86' && fromJSON('[{"runner":"ubuntu-24.04","target":"x86_64"}]') || fromJSON('[{"runner":"ubuntu-24.04","target":"x86_64"},{"runner":"ubuntu-24.04-arm","target":"aarch64"}]') }}
     steps:
       - uses: actions/checkout@v4
@@ -173,17 +144,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      # One fat-LTO module holds the whole engine, and its peak is near the
+      # runner's 16 GB. The ARM lanes went past it in runs 35963818328 and
+      # 36004162860: rustc was killed with no diagnostic (exit status 2), or the
+      # runner itself went down.
+      - name: Add swap for the fat-LTO link
+        run: |
+          sudo fallocate -l 16G /lto.swap
+          sudo chmod 600 /lto.swap
+          sudo mkswap /lto.swap
+          sudo swapon /lto.swap
+          free -h
+          df -h /
       - name: Build Linux wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
           maturin-version: v1.14.1
-          # Cross-run compilation cache (GitHub Actions cache backend),
-          # configured INSIDE the manylinux container by maturin-action.
-          # CI runners are ephemeral, so without this every wheel recompiles
-          # the whole dependency graph (faer, ndarray, pyo3, …) cold in
-          # release mode — the dominant ~10 min cost. With sccache warm, only
-          # the changed gam crate recompiles on subsequent releases.
+          # maturin-action sets the compiler cache up inside the container.
           sccache: true
           target: ${{ matrix.platform.target }}
           args: >-
@@ -194,10 +172,8 @@ jobs:
             --manifest-path crates/gam-pyffi/Cargo.toml
             -i ${{ needs.gate.outputs.linux_interpreters }}
           manylinux: 2014
-          # #1534: inside the manylinux container the mounted workspace is
-          # owned by a different uid than the build user, so git refuses
-          # build.rs's author-gate `git log` with "detected dubious ownership"
-          # and the build panics. Trust the mounted tree before the build runs.
+          # The container mounts the workspace under another uid, so git refuses the
+          # root build.rs's `git log` unless the tree is marked safe.
           before-script-linux: |
             git config --global --add safe.directory '*'
             source .github/scripts/release-cache.sh
@@ -209,6 +185,7 @@ jobs:
               local status=0
               command maturin "$@" || status=$?
               release_cache_verify || status=1
+              echo "Peak swap of this build: $(cat /sys/fs/cgroup/memory.swap.peak || echo unknown) bytes"
               return "$status"
             }
       - uses: actions/upload-artifact@v4
@@ -227,8 +204,6 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-24.04,     target: x86_64 }
-          # Native ARM host for the musllinux aarch64 build, same
-          # reasoning as the manylinux jobs above.
           - { runner: ubuntu-24.04-arm, target: aarch64 }
     steps:
       - uses: actions/checkout@v4
@@ -238,6 +213,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      # Same fat-LTO peak as the manylinux lanes above.
+      - name: Add swap for the fat-LTO link
+        run: |
+          sudo fallocate -l 16G /lto.swap
+          sudo chmod 600 /lto.swap
+          sudo mkswap /lto.swap
+          sudo swapon /lto.swap
+          free -h
+          df -h /
       - name: Build musllinux wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -253,9 +237,7 @@ jobs:
             --manifest-path crates/gam-pyffi/Cargo.toml
             -i ${{ needs.gate.outputs.linux_interpreters }}
           manylinux: musllinux_1_2
-          # #1534: same dubious-ownership fix as the manylinux job — the
-          # musllinux_1_2 container mounts the workspace under a foreign uid,
-          # blocking build.rs's `git log` author gate.
+          # As in the manylinux job.
           before-script-linux: |
             git config --global --add safe.directory '*'
             source .github/scripts/release-cache.sh
@@ -265,6 +247,7 @@ jobs:
               local status=0
               command maturin "$@" || status=$?
               release_cache_verify || status=1
+              echo "Peak swap of this build: $(cat /sys/fs/cgroup/memory.swap.peak || echo unknown) bytes"
               return "$status"
             }
       - uses: actions/upload-artifact@v4
@@ -283,7 +266,7 @@ jobs:
       matrix:
         platform:
           - { runner: macos-15-intel, target: x86_64 }
-          - { runner: macos-14, target: aarch64 }
+          - { runner: macos-15, target: aarch64 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -467,14 +450,9 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  # A wheel that builds is not a wheel that works (PKG-08). Every built wheel
-  # is installed into an empty virtualenv with only the runtime requirements
-  # its own metadata declares, binaries only, from a directory that holds no
-  # package checkout, and then imported, fitted, predicted, summarised and
-  # saved/loaded. That catches missing package data, undeclared or dev-only
-  # dependencies, and extensions that do not load on their platform, before
-  # anything reaches PyPI. The floor Python lane installs the lowest declared
-  # requirement versions, so the numpy lower bound is tested too.
+  # Installs every built wheel into an empty virtualenv with only the requirements it
+  # declares, away from any checkout, then fits, predicts, saves and loads. The floor
+  # Python lane uses the lowest declared requirement versions.
   smoke:
     name: Smoke ${{ matrix.family }} py${{ matrix.python }} (${{ matrix.resolution }})
     needs: [gate, linux, musllinux, macos, windows]
@@ -543,6 +521,7 @@ jobs:
     if: >-
       ${{
         always() &&
+        inputs.publish &&
         needs.linux.result == 'success' &&
         needs.sdist.result == 'success' &&
         needs.smoke.result == 'success' &&
@@ -592,10 +571,9 @@ jobs:
       # upload time; refuse the whole set here, before any file is uploaded.
       - name: Check distribution metadata
         run: python -m twine check --strict dist/*
-      # twine uploads file by file, so a project that fills up mid-upload is
-      # left with a release missing some of its wheels. Refuse before the
-      # first file instead. A limit PyPI raised on request is invisible to its
-      # API: record it in the repository variable (RELEASING.md).
+      # twine uploads file by file, so running out of project space would leave a release
+      # without some of its wheels. PyPI does not report a raised limit: record it in the
+      # repository variable.
       - name: Refuse an upload that would fill the PyPI project
         shell: bash
         env:
