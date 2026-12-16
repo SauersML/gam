@@ -817,7 +817,8 @@ def fit_conditional_pgs_ctn_for_marginal_slope(
     fit_cmd = [
         str(rust_bin),
         "fit",
-        "--transformation-normal",
+        "--family",
+        "transformation-normal",
         "--out",
         str(ctn_model_path),
         str(ctn_train_input_path),

@@ -71,8 +71,9 @@ def test_shape_constrained_pvalue_is_withheld_with_a_typed_reason(shape: str) ->
     by_name = {row["name"]: row for row in lr}
     assert set(by_name) == {"s(x1)", shaped_name}, lr
     assert by_name["s(x1)"].get("p_value_corrected") is not None, by_name["s(x1)"]
-    assert "p_value_unavailable" not in by_name["s(x1)"], by_name["s(x1)"]
+    assert by_name["s(x1)"]["unavailable_reason"] is None, by_name["s(x1)"]
     withheld = by_name[shaped_name]
-    assert withheld["p_value_unavailable"] == "shape_constrained", withheld
-    assert "shape-constrained" in withheld["explanation"], withheld
-    assert set(withheld) == {"name", "term_idx", "p_value_unavailable", "explanation"}, withheld
+    assert withheld["unavailable_reason"] == "shape_constrained", withheld
+    assert "shape-constrained" in withheld["unavailable_message"], withheld
+    assert withheld["p_value"] is None and withheld["p_value_upper_bound"] is None, withheld
+    assert withheld.keys() == by_name["s(x1)"].keys(), withheld

@@ -4,7 +4,7 @@ SAME warped link at predict time that the fit scored its deviance with.
 For every ordinary GLM family the reported training deviance is computed at the
 model's fitted values, so recomputing the deviance from ``predict`` on the SAME
 training rows reproduces it (the fixed-link control does, ratio ~1.00). With
-``flexible_link=True`` the model reported Deviance ~412 while ``predict`` on the
+``link="flexible(probit)"`` the model reported Deviance ~412 while ``predict`` on the
 same rows gave ~641 (ratio ~1.55): a model cannot both *fit* at deviance 412 and
 *predict* the same rows at deviance 641.
 
@@ -57,7 +57,7 @@ def test_flexible_link_predict_deviance_matches_fit_2141():
         f"predicted {fixed_predicted}"
     )
 
-    flex = gamfit.fit(data, "y ~ s(x)", family="binomial", flexible_link=True)
+    flex = gamfit.fit(data, "y ~ s(x)", family="binomial", link="flexible(probit)")
     flex_reported = flex.deviance
     flex_mu = np.asarray(flex.predict(data), dtype=float)
     assert flex_mu.shape == (n,)

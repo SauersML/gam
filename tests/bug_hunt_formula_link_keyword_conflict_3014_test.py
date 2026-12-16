@@ -1,10 +1,9 @@
 """gam#3014: every link spelling a fit request carries is read.
 
 Before the fix a formula ``link(type=...)`` silently won: a ``link=`` argument
-naming a different link was dropped, and ``flexible_link=True`` was ignored
-whenever the formula named the link. Now ``flexible_link`` flexes the formula's
-link as it flexes a ``link=`` argument, and a ``link=`` that disagrees with the
-formula is refused by name on the standard and location-scale paths alike.
+naming a different link was dropped. Now a ``flexible(...)`` in either place
+flexes the link, and a ``link=`` that disagrees with the formula is refused by
+name on the standard and location-scale paths alike.
 """
 
 import os
@@ -65,20 +64,19 @@ def test_a_matching_link_argument_is_the_same_fit_as_the_formula_alone():
     )
 
 
-def test_flexible_link_flexes_the_link_the_formula_names():
+def test_a_flexible_link_argument_flexes_the_link_the_formula_names():
     data = _binary_frame()
     plain = gamfit.fit(data, "y ~ x + link(type=probit)", family="binomial")
-    flagged = gamfit.fit(
-        data, "y ~ x + link(type=probit)", family="binomial", flexible_link=True
+    argued = gamfit.fit(
+        data, "y ~ x + link(type=probit)", family="binomial", link="flexible(probit)"
     )
     spelled = gamfit.fit(data, "y ~ x + link(type=flexible(probit))", family="binomial")
 
     plain_mean = np.asarray(plain.predict(data), dtype=float)
-    flagged_mean = np.asarray(flagged.predict(data), dtype=float)
-    # Before #3014 the flag was dropped and this was the plain probit fit.
-    assert np.max(np.abs(flagged_mean - plain_mean)) > 1e-3, (
-        "flexible_link=True with link(type=probit) in the formula fit a fixed probit"
+    argued_mean = np.asarray(argued.predict(data), dtype=float)
+    assert np.max(np.abs(argued_mean - plain_mean)) > 1e-3, (
+        "link='flexible(probit)' beside link(type=probit) in the formula fit a fixed probit"
     )
-    np.testing.assert_array_equal(flagged_mean, np.asarray(spelled.predict(data)))
+    np.testing.assert_array_equal(argued_mean, np.asarray(spelled.predict(data)))
     # The bent probit fits the cloglog data better than the fixed one.
-    assert float(flagged.summary().deviance) < float(plain.summary().deviance)
+    assert float(argued.summary().deviance) < float(plain.summary().deviance)

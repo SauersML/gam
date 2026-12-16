@@ -986,6 +986,68 @@ pub(crate) fn weighted_fused_kernel_coalesced_same_span_pair_beats_naive() {
     assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0, exact);
 }
 
+/// Three groups of modes: 20 under a penalty of 1e12, 279 under one of 8, and one that the second
+/// penalty holds at 8e-4 only. The assembled `Σ λ_k S_k` rounds the last one away. The criterion's
+/// `log|S|₊` counts it, so the gradient has to count it as well: it was ½ too high, and a search
+/// could not end where the criterion is flat.
+#[test]
+fn a_mode_lost_in_the_assembled_penalty_stays_in_the_smoothing_gradient() {
+    let p = 300usize;
+    let rho = [12.0 * std::f64::consts::LN_10, 8.0_f64.ln()];
+    let lambdas = rho.map(f64::exp);
+    let direction = Array1::from_shape_fn(p, |i| (1.0 + i as f64).sqrt());
+    let turn = Array2::<f64>::eye(p)
+        - Array2::from_shape_fn((p, p), |(i, j)| {
+            2.0 * direction[i] * direction[j] / direction.dot(&direction)
+        });
+    let first = turn.slice(ndarray::s![..20, ..]).to_owned();
+    let mut second = turn.slice(ndarray::s![20.., ..]).to_owned();
+    second.row_mut(279).mapv_inplace(|v| 1e-2 * v);
+    let assembled = first.t().dot(&first) * lambdas[0] + second.t().dot(&second) * lambdas[1];
+    let lossy = super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(
+        assembled.clone(),
+        None,
+    )
+    .expect("the assembled penalty");
+    assert_eq!(lossy.rank(), p - 1, "the assembled penalty has to lose the weak mode");
+
+    let solution = InnerSolution {
+        log_likelihood: -5.0,
+        hessian_op: Arc::new(
+            DenseSpectralOperator::from_symmetric(&(assembled + Array2::<f64>::eye(p)))
+                .expect("a positive definite Hessian"),
+        ),
+        beta: Array1::zeros(p),
+        penalty_coords: vec![
+            PenaltyCoordinate::from_dense_root(first),
+            PenaltyCoordinate::from_dense_root(second),
+        ],
+        penalty_logdet: PenaltyLogdetDerivs {
+            value: 20.0 * rho[0] + 280.0 * rho[1] + 1e-4_f64.ln(),
+            first: array![20.0, 280.0],
+            second: None,
+        },
+        n_observations: 1000,
+        ..plain_solution()
+    };
+    let gradient = reml_laml_evaluate(&solution, &rho, EvalMode::ValueAndGradient, None)
+        .expect("the criterion")
+        .gradient
+        .expect("its gradient");
+    let share = |penalty: f64| penalty / (penalty + 1.0);
+    let expected = [
+        10.0 * (share(lambdas[0]) - 1.0),
+        0.5 * (279.0 * share(lambdas[1]) + share(1e-4 * lambdas[1]) - 280.0),
+    ];
+    // The assembled Hessian itself moves the second one by a few thousandths.
+    for (found, expected) in gradient.iter().zip(expected) {
+        assert!(
+            (found - expected).abs() < 0.05,
+            "the smoothing gradient is {gradient:?}, not {expected}"
+        );
+    }
+}
+
 // ─── #2354: fused rank-deficient logdet-gradient matches a central difference
 // of the HardPseudo cost across a masked null space ───
 //
