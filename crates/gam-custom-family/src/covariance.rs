@@ -206,80 +206,50 @@ pub(crate) fn exact_newton_joint_gradient_from_eval(
     specs: &[ParameterBlockSpec],
     states: &[ParameterBlockState],
 ) -> Result<Array1<f64>, CustomFamilyError> {
+    let mismatch = |reason: String| CustomFamilyError::DimensionMismatch {
+        reason: format!("joint score: {reason}"),
+    };
     if working_sets.len() != specs.len() || states.len() != specs.len() {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "joint score ownership mismatch: working sets={}, specs={}, states={}",
+        return Err(mismatch(format!(
+            "{} working sets and {} states for {} blocks",
             working_sets.len(),
-            specs.len(),
             states.len(),
-        ) });
+            specs.len(),
+        )));
     }
-    let total: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-    let mut score = Array1::<f64>::zeros(total);
-    let mut offset = 0usize;
-    for (block_idx, ((work, spec), state)) in working_sets
-        .iter()
-        .zip(specs.iter())
-        .zip(states.iter())
-        .enumerate()
-    {
-        let width = spec.design.ncols();
+    let mut score = Vec::with_capacity(specs.iter().map(|spec| spec.design.ncols()).sum());
+    for ((work, spec), state) in working_sets.iter().zip(specs).zip(states) {
+        let design = spec.solver_design();
+        let rows = design.nrows();
         let block_score = match work {
-            BlockWorkingSet::ExactNewton { gradient, .. } => {
-                if gradient.len() != width {
-                    return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "joint score block {block_idx} has gradient length {}, expected {width}",
-                        gradient.len(),
-                    ) });
-                }
-                gradient.clone()
+            BlockWorkingSet::ExactNewton { gradient, .. } => gradient.clone(),
+            BlockWorkingSet::Diagonal { working_response, working_weights }
+                if [working_response.len(), working_weights.len(), state.eta.len()]
+                    == [rows; 3] =>
+            {
+                design.apply_transpose(&(working_weights * &(working_response - &state.eta)))
             }
-            BlockWorkingSet::Diagonal {
-                working_response,
-                working_weights,
-            } => {
-                let design = spec.solver_design();
-                let n = design.nrows();
-                if working_response.len() != n || working_weights.len() != n || state.eta.len() != n
-                {
-                    return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "joint score block {block_idx} has z/w/eta lengths {}/{}/{}, expected {n}",
-                        working_response.len(),
-                        working_weights.len(),
-                        state.eta.len(),
-                    ) });
-                }
-                let weighted_score = Array1::from_iter(
-                    working_weights
-                        .iter()
-                        .zip(working_response.iter())
-                        .zip(state.eta.iter())
-                        .map(|((&weight, &response), &eta)| weight * (response - eta)),
-                );
-                <DesignMatrix as LinearOperator>::apply_transpose(design, &weighted_score)
+            BlockWorkingSet::NaturalDiagonal { score, .. } if score.len() == rows => {
+                design.apply_transpose(score)
             }
-            BlockWorkingSet::NaturalDiagonal {
-                score: natural_score,
-                ..
-            } => {
-                let design = spec.solver_design();
-                if natural_score.len() != design.nrows() || state.eta.len() != design.nrows() {
-                    return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "joint score block {block_idx} has natural-score/eta lengths {}/{}, expected {}",
-                        natural_score.len(),
-                        state.eta.len(),
-                        design.nrows(),
-                    ) });
-                }
-                <DesignMatrix as LinearOperator>::apply_transpose(design, natural_score)
+            _ => {
+                return Err(mismatch(format!(
+                    "a working vector of block `{}` does not have its {rows} rows",
+                    spec.name
+                )));
             }
         };
-        score
-            .slice_mut(ndarray::s![offset..offset + width])
-            .assign(&block_score);
-        offset += width;
+        if block_score.len() != spec.design.ncols() {
+            return Err(mismatch(format!(
+                "block `{}` has {} coefficients and a gradient of {}",
+                spec.name,
+                spec.design.ncols(),
+                block_score.len()
+            )));
+        }
+        score.extend(block_score);
     }
-    Ok(score)
+    Ok(Array1::from_vec(score))
 }
 
 /// The gradient `residual` of the penalized objective at a mode, projected
@@ -733,83 +703,34 @@ pub(crate) fn smoothing_correction_at_mode(
     .map_err(CustomFamilyError::trial_point)
 }
 
-/// The precision's drift along every ρ coordinate `o`,
-/// `D_o = Σ_{slots tied to o} λ_slot S_slot`, in the stacked coefficient frame
-/// (gam#3229), with per-block penalties on their block slice and joint penalties
-/// on the full stacked space. Fixed (untied) slots
-/// carry no coordinate and no drift.
+/// The precision's drift along every ρ coordinate `o`, `D_o = Σ λ_k S_k` over the penalties tied
+/// to it, in the stacked coefficient frame (gam#3229). A fixed penalty is tied to none.
 fn outer_precision_drifts(
     specs: &[ParameterBlockSpec],
     coordinates: &OuterCoordinates<'_>,
     p_total: usize,
 ) -> Result<Vec<Array2<f64>>, CustomFamilyError> {
-    let OuterCoordinates {
-        rho: rho_outer,
-        physical_to_outer,
-        joint_specs,
-        joint_to_outer,
-        ..
-    } = *coordinates;
-    let strength = |outer: usize, context: &str| -> Result<f64, CustomFamilyError> {
-        let value = rho_outer.get(outer).copied().ok_or_else(|| {
-            CustomFamilyError::trial_point(format!(
-                "covariance curvature drift: {context} is tied to outer coordinate {outer} past \
-                 {} coordinate(s)",
-                rho_outer.len()
-            ))
-        })?;
-        gam_problem::checked_exp_log_strength(value).map_err(|error| {
-            CustomFamilyError::trial_point(format!(
-                "covariance curvature drift: {context}: {error}"
-            ))
-        })
-    };
-    let mut drifts = vec![Array2::<f64>::zeros((p_total, p_total)); rho_outer.len()];
-    let mut start = 0usize;
-    let mut slot = 0usize;
+    let strengths =
+        exact_lambdas_from_log_strengths(coordinates.rho, "covariance curvature drift")?;
+    let mut drifts = vec![Array2::<f64>::zeros((p_total, p_total)); strengths.len()];
+    let mut slots = coordinates.physical_to_outer.iter();
+    let mut start = 0;
     for spec in specs {
         let width = spec.design.ncols();
-        for penalty in &spec.penalties {
-            let outer = physical_to_outer.get(slot).copied().flatten();
-            let context = format!("penalty slot {slot}");
-            slot += 1;
-            let Some(outer) = outer else {
+        for (penalty, outer) in spec.penalties.iter().zip(slots.by_ref()) {
+            let Some(outer) = *outer else {
                 continue;
             };
-            let lambda = strength(outer, &context)?;
-            let block = penalty.to_dense();
-            if block.dim() != (width, width) {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "covariance curvature drift: {context} is {:?} for a {width}-column block",
-                    block.dim()
-                )));
-            }
+            let matrix = penalty.to_dense();
+            let columns = joint_penalty_columns(&matrix, p_total, start, width)?;
             drifts[outer]
-                .slice_mut(ndarray::s![start..start + width, start..start + width])
-                .scaled_add(lambda, &block);
+                .slice_mut(s![columns.clone(), columns])
+                .scaled_add(strengths[outer], &matrix);
         }
         start += width;
     }
-    if start != p_total {
-        return Err(CustomFamilyError::trial_point(format!(
-            "covariance curvature drift: the blocks span {start} coefficient(s) of {p_total}"
-        )));
-    }
-    for (joint_index, spec) in joint_specs.iter().enumerate() {
-        let outer = joint_to_outer.get(joint_index).copied().ok_or_else(|| {
-            CustomFamilyError::trial_point(format!(
-                "covariance curvature drift: joint penalty {joint_index} has no outer coordinate"
-            ))
-        })?;
-        let lambda = strength(outer, &format!("joint penalty {joint_index}"))?;
-        if spec.matrix.dim() != (p_total, p_total) {
-            return Err(CustomFamilyError::trial_point(format!(
-                "covariance curvature drift: joint penalty {joint_index} is {:?} in a \
-                 {p_total}-coefficient frame",
-                spec.matrix.dim()
-            )));
-        }
-        drifts[outer].scaled_add(lambda, &spec.matrix);
+    for (spec, &outer) in coordinates.joint_specs.iter().zip(coordinates.joint_to_outer) {
+        drifts[outer].scaled_add(strengths[outer], &spec.matrix);
     }
     Ok(drifts)
 }
@@ -887,19 +808,22 @@ pub fn smoothing_correction(
         || drifts.iter().any(|drift| drift.dim() != (p, p))
         || psi_scores.is_some_and(|scores| scores.nrows() != p)
         || outer_hessian.dim() != (dimension, dimension)
+        || !(outer_gradient.is_empty() || outer_gradient.len() == dimension)
     {
         return Err(format!(
             "smoothing correction: a {:?} covariance, a {:?} precision, {} drift(s) and {:?} \
-             family scores do not fit {p} coefficient(s) and a {:?} outer Hessian",
+             family scores do not fit {p} coefficient(s), a {:?} outer Hessian and {} of its \
+             gradient",
             v_cond.dim(),
             precision.dim(),
             drifts.len(),
             psi_scores.map(Array2::dim),
             outer_hessian.dim(),
+            outer_gradient.len(),
         ));
     }
     let (theta_covariance, active_rank) =
-        match identified_theta_covariance(outer_hessian, outer_gradient, excluded_outer)? {
+        match identified_theta_covariance(outer_hessian, outer_gradient, excluded_outer) {
             Ok(identified) => identified,
             Err(absence) => return Ok(Err(absence)),
         };
@@ -993,85 +917,43 @@ fn identified_theta_covariance(
     outer_hessian: &Array2<f64>,
     outer_gradient: &Array1<f64>,
     excluded_outer: &[usize],
-) -> Result<
-    Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>,
-    String,
-> {
-    let k_outer = outer_hessian.nrows();
-    if outer_hessian.ncols() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer Hessian shape {:?} is not square",
-            outer_hessian.dim()
-        ));
+) -> Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence> {
+    let dimension = outer_hessian.nrows();
+    let included: Vec<usize> =
+        (0..dimension).filter(|index| !excluded_outer.contains(index)).collect();
+    let mut covariance = Array2::<f64>::zeros((dimension, dimension));
+    if included.is_empty() {
+        return Ok((covariance, 0));
     }
-    if !outer_gradient.is_empty() && outer_gradient.len() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer gradient has {} coordinate(s) for {k_outer}",
-            outer_gradient.len()
-        ));
-    }
-    // Interior V_ρ: strict SPD inverse of the non-excluded outer sub-block.
-    let included: Vec<usize> = (0..k_outer)
-        .filter(|o| !excluded_outer.contains(o))
-        .collect();
-    let ki = included.len();
-    let mut covariance = Array2::<f64>::zeros((k_outer, k_outer));
-    if ki == 0 {
-        return Ok(Ok((covariance, 0)));
-    }
-    let mut h_sub = Array2::<f64>::zeros((ki, ki));
-    for (i, &oi) in included.iter().enumerate() {
-        for (j, &oj) in included.iter().enumerate() {
-            h_sub[[i, j]] = outer_hessian[[oi, oj]];
-        }
-    }
-    let g_sub = if outer_gradient.is_empty() {
-        Array1::<f64>::zeros(0)
+    let mut hessian = outer_hessian
+        .select(ndarray::Axis(0), &included)
+        .select(ndarray::Axis(1), &included);
+    let gradient = if outer_gradient.is_empty() {
+        Array1::zeros(0)
     } else {
-        included
-            .iter()
-            .map(|&o| outer_gradient[o])
-            .collect::<Array1<f64>>()
+        outer_gradient.select(ndarray::Axis(0), &included)
     };
-    // The ρ-Hessian's triangles are separate accumulations of the same mixed
-    // partial (Clairaut), so their skew part is assembly error, not rounding:
-    // symmetrize it and forward that measured defect as a `‖δH‖₂` component,
-    // exactly as the standard lane does (#2748), since the inverter takes an
-    // exactly mirrored ρ-Hessian.
-    let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&h_sub);
-    gam_linalg::matrix::symmetrize_in_place(&mut h_sub);
-    let measured_hessian_error = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
+    // The two triangles accumulate the same mixed partial separately, so their difference is an
+    // error of the assembly, and the inverse is told its size (#2748).
+    let assembly_error = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
         "outer rho-Hessian symmetrization defect |(H - H')/2|_2",
-        symmetrization_defect,
+        gam_linalg::matrix::symmetrization_defect_2norm(&hessian),
     )];
-    match gam_solve::estimate::invert_identified_rho_hessian(
-        &h_sub,
+    gam_linalg::matrix::symmetrize_in_place(&mut hessian);
+    let inverted = gam_solve::estimate::invert_identified_rho_hessian(
+        &hessian,
         0,
-        &g_sub,
+        &gradient,
         None,
-        &measured_hessian_error,
-    ) {
-        Ok(inverted) => {
-            for (i, &row) in included.iter().enumerate() {
-                for (j, &column) in included.iter().enumerate() {
-                    covariance[[row, column]] = inverted.inverse[[i, j]];
-                }
-            }
-            Ok(Ok((covariance, inverted.active_rank)))
-        }
-        Err(refusal) => {
-            log::debug!(
-                "[smoothing-correction] branch=unavailable reason=interior-rho-hessian-refused \
-                     rho_dimension={k_outer} railed={}: {refusal}",
-                k_outer - ki,
-            );
-            Ok(Err(
-                gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
-                    refusal,
-                },
-            ))
-        }
+        &assembly_error,
+    )
+    .map_err(|refusal| {
+        gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused { refusal }
+    })?;
+    for ((row, column), &value) in inverted.inverse.indexed_iter() {
+        covariance[[included[row], included[column]]] = value;
     }
+    Ok((covariance, inverted.active_rank))
 }
 
 #[cfg(test)]

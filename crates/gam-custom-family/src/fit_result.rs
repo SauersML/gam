@@ -107,7 +107,6 @@ fn certified_smoothing_correction(
                      published none"
                 .to_string(),
         })?;
-        log::debug!("[smoothing-correction] branch=unavailable reason={reason}");
         return Ok(Err(
             gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared { reason },
         ));
@@ -316,7 +315,7 @@ pub struct BlockwiseFitResultParts {
 /// already-embedded full-width matrix for `Blockwise`/`Kronecker`, so the
 /// materialized dimension decides: a full-width penalty acts on every column, a
 /// local one on its block's columns.
-fn joint_penalty_columns(
+pub(crate) fn joint_penalty_columns(
     s_local: &Array2<f64>,
     p: usize,
     block_col_start: usize,
