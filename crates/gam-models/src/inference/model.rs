@@ -108,7 +108,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
 // under one of those readings and no mixture, so it is a different wire shape at the same
 // field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
+// v42 records where the posterior of a curved-link fit is centred
+// (`FitArtifacts::posterior_center`), which a posterior-mean prediction averages around. A v41
+// document does not say, and its fitted coefficients are not that centre.
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///
@@ -4145,8 +4148,11 @@ impl FittedModel {
     ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
     ///   * Royston–Parmar (curved survival-probability inverse link).
     /// The integral collapses to the plug-in (so the cheaper plug-in path is
-    /// exact and taken instead) only for the linear identity-link Gaussian. Any model carrying a link wiggle or baseline-time wiggle is
-    /// curved regardless of family. This curvature partition mirrors
+    /// exact and taken instead) only for the linear identity-link Gaussian. Any
+    /// model carrying a link wiggle or baseline-time wiggle is curved regardless
+    /// of family, and so is a transformation-normal one: its mean `E[h⁻¹(Z)]` is
+    /// curved in the coefficients of `h`, though its saved likelihood is the
+    /// Gaussian of the latent `Z`. This curvature partition mirrors
     /// `families::family_runtime::posterior_mean`, the compute path that produces the
     /// corrected mean for each of these families.
     ///
@@ -4187,7 +4193,10 @@ impl FittedModel {
                     | InverseLink::LatentCLogLog(_)
             ),
         };
-        curved_family || self.has_link_wiggle() || self.has_baseline_time_wiggle()
+        curved_family
+            || self.has_link_wiggle()
+            || self.has_baseline_time_wiggle()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
     }
 
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
@@ -4467,20 +4476,14 @@ impl FittedModel {
     /// η-variance scale. Terms not yet frozen (no `frozen_quadrature` or
     /// non-`UserProvided` centers) are skipped with a warning. Returns
     /// `Ok(None)` when no measure-jet term contributes, so the request's
-    /// `extrapolation_variance` stays `None`. A model whose predictor cannot add
-    /// the term to its band (any class but `Standard`, or a link wiggle: their
-    /// generic interval drivers refuse it) also returns `Ok(None)`, with a
-    /// warning that its band omits the term.
+    /// `extrapolation_variance` stays `None`.
     ///
     /// `data` must be the RAW (unclipped) prediction matrix in prediction
     /// column order — clipping to the training ranges would freeze the
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
-    /// the design builder). `gam predict` and the Python `predict` call this
-    /// when an interval is requested and hand the result to
-    /// `gam_predict::interval_policy::PredictionRequest`; the fusion in
-    /// `predict_gamwith_uncertainty` adds the array AFTER its multiplicative
-    /// inflations: `Var_total = Var_Vp·inflation + Var_extrap`.
+    /// the design builder). [`FittedModel::extrapolation_variance`] is what predictions read; they
+    /// add it to that of the coefficients: `Var_total = Var_Vp + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -4500,17 +4503,6 @@ impl FittedModel {
                 .iter()
                 .any(|t| matches!(t.basis, SmoothBasisSpec::MeasureJet { .. }))
         {
-            return Ok(None);
-        }
-        // Only `predict_gamwith_uncertainty` adds this term to a band. Every other
-        // predictor goes through the generic interval drivers, which refuse it, so
-        // pricing it here would turn such a model's interval into an error.
-        if self.predict_model_class() != PredictModelClass::Standard || self.has_link_wiggle() {
-            log::debug!(
-                "measure-jet extrapolation variance is fused only by the standard, \
-                 link-wiggle-free predictor; the {:?} model's interval omits it",
-                self.predict_model_class()
-            );
             return Ok(None);
         }
         let fit = self
@@ -5737,7 +5729,11 @@ impl FittedModel {
     /// reconstruct it. Anything else is rejected at save/load time rather than
     /// failing on the first prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        if !self.prediction_uses_posterior_mean() {
+        // A transformation-normal model without a covariance still serves scores and draws; its
+        // prediction refuses by name.
+        if !self.prediction_uses_posterior_mean()
+            || self.predict_model_class() == PredictModelClass::TransformationNormal
+        {
             return Ok(());
         }
         let fit = self
@@ -6444,30 +6440,7 @@ mod tests {
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
             constraint_kkt: None,
-            artifacts: FitArtifacts {
-                pirls: None,
-                null_space_logdet: None,
-                null_space_dim: None,
-                survival_link_wiggle_knots: None,
-                survival_link_wiggle_degree: None,
-                criterion_certificate: None,
-                lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
-                rho_covariance: None,
-                joint_log_lambdas: None,
-                firth_bias_reduction: false,
-                covariance_declined: None,
-                jeffreys_arming_evidence: None,
-                improper_penalty_null_posterior: None,
-                outer_warm_start: None,
-                null_deviance: None,
-                binomial_trial_counts: false,
-                coefficient_mode_selection:
-                    gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                random_effect_tests: Vec::new(),
-                linear_term_tests: Vec::new(),
-            },
+            artifacts: FitArtifacts::default(),
             inner_cycles: 0,
         })
         .expect("test fixture fit must assemble")

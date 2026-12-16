@@ -9,13 +9,15 @@ use crate::estimate::prefit::{
 use gam_linalg::matrix::FactorizedSystem;
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_math::sparse_grid::CompensatedSum;
-use crate::model_types::FaceProbe;
-use gam_problem::OrderedRhoBounds;
+use crate::model_types::{FaceProbe, PosteriorCenter};
+use gam_problem::{EtaFeasibility, OrderedRhoBounds};
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_problem::{NegbinRootDisplacementGap, NegbinThetaRootDisplacement};
 use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+
+mod posterior_center;
 
 /// The η band of a strict SPD solve of `hessian` (#4038): the unpivoted
 /// Cholesky band of [`gam_linalg::roundoff::cholesky_solve_backward_band`],
@@ -4729,6 +4731,30 @@ where
         )
     };
 
+    // Beside the wall of a link's domain a prediction averages over a law that ends there, and a
+    // Firth fit's score has one more term. Both still average around the mode.
+    let curved = pirls_res.likelihood.spec.link_function() != LinkFunction::Identity
+        && pirls_res.likelihood.spec.eta_feasibility() == EtaFeasibility::Unrestricted;
+    let posterior_center = match edf_factor.as_ref() {
+        Some(factor)
+            if opts.compute_inference
+                && curved
+                && !needs_constrained_posterior
+                && !cfg.firth_bias_reduction
+                && !zero_covariance_boundary =>
+        {
+            posterior_center::FitAtMode {
+                state: &reml_state,
+                pirls: &pirls_res,
+                factor,
+                covariance: beta_covariance.as_ref().map(|covariance| covariance.as_array()),
+                covariance_scale: cov_scale,
+            }
+            .posterior_center()
+        }
+        _ => PosteriorCenter::default(),
+    };
+
     let result = ExternalOptimResult {
         beta: reported_beta_orig_internal,
         log_lambdas,
@@ -4775,6 +4801,7 @@ where
             // sampling reconstructs the same posterior (#2245 finding 16).
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
+            posterior_center,
             ..Default::default()
         },
         inference,

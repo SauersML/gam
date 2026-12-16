@@ -243,6 +243,23 @@
   The test of `x` projects the random curves out and so has no p-value here any more, where it had one
   that was far too small; the estimate and its standard error stay.
 
+- **A transformation-normal model predicts the posterior mean, and its observation interval works.**
+  `predict` and `gam predict` returned the mean at the fitted coefficients, without the correction
+  for their uncertainty. `predict(..., interval=0.95, observation_interval=True)`, which the
+  documentation describes, was refused for every such model. Its limits exist at every level: they
+  came from a closed form that has none past a limit where the slope of the transformation is
+  uncertain. They now use the expansion the posterior mean uses, which agrees with it to the order
+  of the Laplace approximation.
+
+- **A group that training never saw is predicted with the variance between groups.** `group(g)`
+  and `s(x, g, bs="re")` gave a new level the effect 0 and counted that as certain. Its interval
+  held only the error of the population part, so more groups made it narrower and worse, and under
+  a curved link the prediction was the value of an average group instead of the average over
+  groups. The effect is now `N(0, σ_b²)` with the fitted variance between groups, the law
+  `extend_with_group` gives a level that is added by hand. Standard models only; docs/formulas.md
+  names the cases that still leave the variance out. The variance that measure-jet terms add away from their data now reaches the
+  mean under a curved link too, not only the interval. A fit with such a term and a shape
+  constraint refused every interval; it now gives one without that variance.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
@@ -391,6 +408,23 @@
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
   Saved multinomial models have to be fitted again.
+
+- **Predictions of rare events add up.** A posterior-mean prediction averaged over a normal centred on
+  the fitted coefficients. Those are the mode of the posterior, and with few events its mean lies
+  elsewhere. In simulated binomial fits with five expected events the predictions added up to 1.57
+  times the true number of events; they now add up to 1.02 times. The average, its band and the draws
+  of `Model.sample` that come from a normal stand on the centre of the posterior, where the gradient
+  of its logarithm has mean zero. `Model.design_matrix` returns it as `posterior_center`. The
+  coefficients, `linear_predictor_plugin` and `mean_plugin` do not change.
+  - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
+    90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
+  - With one or two events the data may say too little for a mean: a linear predictor with a posterior
+    standard deviation above 8 would be known to no better than a factor of 3000 either way. The
+    prediction then refuses and names the events, as in "no posterior mean can be computed from 1
+    event in 50 rows". One such model had predicted 7e37 events. The fit itself and its summary are
+    still available.
+  - Fits under a link whose domain ends at zero, with inequality constraints or with the Firth penalty
+    still average around the fitted coefficients. Saved models have to be fitted again.
 
 - **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
   terminal's preview read a smooth's columns from the start of the design instead of from the start

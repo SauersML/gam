@@ -89,9 +89,9 @@ def _overflows_exactly(
     if not np.all(np.isposinf(pred[bad])):
         return False
     design = model.design_matrix({k: v[bad] for k, v in test.items()})
-    if design.covariance_conditional is None:
+    if design.covariance_conditional is None or design.posterior_center is None:
         return False
-    eta = design.offset + design.matrix @ design.coefficients
+    eta = design.offset + design.matrix @ design.posterior_center
     var = np.einsum(
         "ij,jk,ik->i",
         design.eta_gradient,
