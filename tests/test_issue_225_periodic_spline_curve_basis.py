@@ -83,7 +83,7 @@ def test_circle_topology_smooth_builds_periodic_basis() -> None:
 
 def test_torch_periodic_spline_curve_basis_round_trips() -> None:
     torch = pytest.importorskip("torch")
-    from gamfit.torch import periodic_spline_curve_basis as torch_periodic
+    from gamfit._torch_basis import periodic_spline_curve_basis as torch_periodic
 
     t = torch.linspace(0.0, 1.0, 17, dtype=torch.float64)
     basis, penalty = torch_periodic(t, n_knots=11, degree=3, penalty_order=2)

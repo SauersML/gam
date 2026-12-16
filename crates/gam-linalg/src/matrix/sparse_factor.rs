@@ -15,8 +15,22 @@
 //! ([`DenseDesignOperator::sparse_factor`]); [`SparseFactorDesign`] is the
 //! operator that evaluates it.
 
-use super::*;
+use super::dense_design::DenseDesignMatrix;
+use super::design::DesignMatrix;
+use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, certify_signed_weights};
+use super::operator::{
+    DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
+};
+use super::random_effect::RandomEffectOperator;
+use super::sparse_design::SparseDesignMatrix;
+use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
+use crate::products::compiled_for_fma;
+use faer::sparse::SparseRowMat;
+use gam_runtime::resource::{Governed, MatrixMaterializationError, MemoryGovernor};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// Consecutive columns one stored run covers: the support of a cubic B-spline
 /// row, and one AVX2 register of `f64`.
@@ -207,7 +221,7 @@ impl SparseFactor {
 }
 
 /// `S`, stored as the same number of [`RUN`]-wide column runs in every row.
-struct RunRows {
+pub(crate) struct RunRows {
     n: usize,
     q: usize,
     runs_per_row: usize,
@@ -399,62 +413,58 @@ impl RunRows {
             .map(|&start| start as usize)
             .zip(&self.values[range])
     }
+}
 
-    /// Accumulate the half Gram `U` of `rows`, with `Sᵀ diag(w) S = U + Uᵀ`:
-    /// each pair of distinct runs once, and each run with itself at half
-    /// weight.
-    #[inline(always)]
-    fn gram_rows_body(&self, w: &[f64], rows: Range<usize>, half: &mut [f64]) {
-        let (q, r) = (self.q, self.runs_per_row);
-        let range = rows.start * r..rows.end * r;
-        for ((starts, runs), &wi) in self.starts[range.clone()]
-            .chunks_exact(r)
-            .zip(self.values[range].chunks_exact(r))
-            .zip(&w[rows])
-        {
-            if wi == 0.0 {
-                continue;
-            }
-            for a in 0..r {
-                let first = starts[a] as usize * q;
-                for lane in 0..RUN {
-                    let scaled = wi * runs[a][lane];
-                    let line = &mut half[first + lane * q..first + (lane + 1) * q];
-                    let own = starts[a] as usize;
-                    add_run(&mut line[own..own + RUN], 0.5 * scaled, &runs[a]);
-                    for b in a + 1..r {
-                        let start = starts[b] as usize;
-                        add_run(&mut line[start..start + RUN], scaled, &runs[b]);
-                    }
-                }
-            }
+#[inline(always)]
+fn gram_rows_body(s: &RunRows, w: &[f64], rows: Range<usize>, half: &mut [f64]) {
+    let (q, r) = (s.q, s.runs_per_row);
+    let range = rows.start * r..rows.end * r;
+    for ((starts, runs), &wi) in s.starts[range.clone()]
+        .chunks_exact(r)
+        .zip(s.values[range].chunks_exact(r))
+        .zip(&w[rows])
+    {
+        if wi == 0.0 {
+            continue;
         }
-    }
-
-    /// `out[i] = S[i, :]·M` for the listed rows; `m` is row-major `q × width`.
-    #[inline(always)]
-    fn times_body(&self, rows: Range<usize>, m: &[f64], width: usize, out: &mut [f64]) {
-        for (row, line) in rows.zip(out.chunks_exact_mut(width)) {
-            line.fill(0.0);
-            for (start, run) in self.row(row) {
-                let block = &m[start * width..(start + RUN) * width];
-                let (m0, rest) = block.split_at(width);
-                let (m1, rest) = rest.split_at(width);
-                let (m2, m3) = rest.split_at(width);
-                for ((((out, &a), &b), &c), &d) in
-                    line.iter_mut().zip(m0).zip(m1).zip(m2).zip(m3)
-                {
-                    *out = d.mul_add(
-                        run[3],
-                        c.mul_add(run[2], b.mul_add(run[1], a.mul_add(run[0], *out))),
-                    );
+        for a in 0..r {
+            let first = starts[a] as usize * q;
+            for lane in 0..RUN {
+                let scaled = wi * runs[a][lane];
+                let line = &mut half[first + lane * q..first + (lane + 1) * q];
+                let own = starts[a] as usize;
+                add_run(&mut line[own..own + RUN], 0.5 * scaled, &runs[a]);
+                for b in a + 1..r {
+                    let start = starts[b] as usize;
+                    add_run(&mut line[start..start + RUN], scaled, &runs[b]);
                 }
             }
         }
     }
 }
 
-/// Multiply-adds one row of `runs` runs costs in [`RunRows::gram_rows`].
+#[inline(always)]
+fn times_body(s: &RunRows, rows: Range<usize>, m: &[f64], width: usize, out: &mut [f64]) {
+    for (row, line) in rows.zip(out.chunks_exact_mut(width)) {
+        line.fill(0.0);
+        for (start, run) in s.row(row) {
+            let block = &m[start * width..(start + RUN) * width];
+            let (m0, rest) = block.split_at(width);
+            let (m1, rest) = rest.split_at(width);
+            let (m2, m3) = rest.split_at(width);
+            for ((((out, &a), &b), &c), &d) in
+                line.iter_mut().zip(m0).zip(m1).zip(m2).zip(m3)
+            {
+                *out = d.mul_add(
+                    run[3],
+                    c.mul_add(run[2], b.mul_add(run[1], a.mul_add(run[0], *out))),
+                );
+            }
+        }
+    }
+}
+
+/// Multiply-adds one row of `runs` runs costs in [`gram_rows`].
 fn gram_row_work(runs: usize) -> usize {
     runs * (runs + 1) / 2 * RUN * RUN
 }
@@ -491,33 +501,18 @@ fn add_run(out: &mut [f64], scale: f64, run: &Run) {
     }
 }
 
-/// Compile a row kernel for `fma,avx2` and pick it when the CPU has them, so
-/// the `mul_add`s are packed instructions. The value is the same either way.
-macro_rules! row_kernel {
-    ($name:ident, $wide:ident, $body:ident, ($($arg:ident: $ty:ty),*)) => {
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "fma,avx2")]
-        fn $wide(&self, $($arg: $ty),*) {
-            self.$body($($arg),*)
-        }
-
-        fn $name(&self, $($arg: $ty),*) {
-            #[cfg(target_arch = "x86_64")]
-            if crate::faer_ndarray::fma_avx2_available() {
-                // SAFETY: the probe is for exactly the features the variant enables.
-                return unsafe { self.$wide($($arg),*) };
-            }
-            self.$body($($arg),*)
-        }
-    };
-}
-
-impl RunRows {
-    row_kernel!(gram_rows, gram_rows_wide, gram_rows_body,
-        (w: &[f64], rows: Range<usize>, half: &mut [f64]));
-    row_kernel!(times, times_wide, times_body,
-        (rows: Range<usize>, m: &[f64], width: usize, out: &mut [f64]));
-}
+compiled_for_fma!(
+    /// Accumulate the half Gram `U` of `rows`, with `Sᵀ diag(w) S = U + Uᵀ`:
+    /// each pair of distinct runs once, and each run with itself at half
+    /// weight.
+    gram_rows, gram_rows_fma_avx2 =
+        gram_rows_body(s: &RunRows, w: &[f64], rows: Range<usize>, half: &mut [f64])
+);
+compiled_for_fma!(
+    /// `out[i] = S[i, :]·M` for the listed rows; `m` is row-major `q × width`.
+    times, times_fma_avx2 =
+        times_body(s: &RunRows, rows: Range<usize>, m: &[f64], width: usize, out: &mut [f64])
+);
 
 /// The operator `X = S·T` evaluated through its factors.
 pub struct SparseFactorDesign {
@@ -600,7 +595,7 @@ impl SparseFactorDesign {
                 |product, (chunk, out)| {
                     let start = chunk * chunk_rows;
                     let product = &mut product[..out.len() * width];
-                    self.rows.times(start..start + out.len(), m, width, product);
+                    times(&self.rows, start..start + out.len(), m, width, product);
                     for (out, row) in out.iter_mut().zip(product.chunks_exact(width)) {
                         *out = consume(row);
                     }
@@ -622,7 +617,7 @@ impl SparseFactorDesign {
             n,
             gram_row_work(self.rows.runs_per_row),
             q * q,
-            SPARSE_ROW_PARALLEL_MIN_FLOPS as usize,
+            SPARSE_ROW_PARALLEL_MIN_FLOPS,
         )
         .unwrap_or(n.max(1));
         let half = crate::pairwise_reduce::par_deterministic_block_fold_by_work(
@@ -631,7 +626,7 @@ impl SparseFactorDesign {
             |chunks| {
                 let mut half = vec![0.0; q * q];
                 let rows = chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n);
-                self.rows.gram_rows(w, rows, &mut half);
+                gram_rows(&self.rows, w, rows, &mut half);
                 half
             },
             |mut acc, partial| {
@@ -798,11 +793,11 @@ impl SparseFactorDesign {
         }
         let m = m.as_slice().expect("the factor is row-major");
         match out.as_slice_mut() {
-            Some(out) => self.rows.times(rows, m, width, out),
+            Some(out) => times(&self.rows, rows, m, width, out),
             None => {
                 let mut product = Array2::<f64>::zeros((rows.len(), width));
                 let buffer = product.as_slice_mut().expect("a fresh matrix is row-major");
-                self.rows.times(rows, m, width, buffer);
+                times(&self.rows, rows, m, width, buffer);
                 out.assign(&product);
             }
         }
@@ -823,7 +818,7 @@ impl DesignMatrix {
             return self;
         }
         let factor = match &self {
-            Self::Dense(DenseDesignMatrix::Lazy(lazy)) => lazy.op.sparse_factor(),
+            Self::Dense(DenseDesignMatrix::Lazy(lazy)) => lazy.sparse_factor(),
             Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
                 matrix.factor.as_deref().cloned()
             }
@@ -839,6 +834,11 @@ impl DesignMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::{
+        BlockDesignOperator, CoefficientTransformOperator, ConditionedDesign, DesignBlock,
+        ReparamOperator,
+    };
+    use faer::sparse::{SparseColMat, Triplet};
 
     /// Deterministic values in `(-1, 1)`.
     fn noise(seed: usize) -> f64 {
@@ -917,7 +917,7 @@ mod tests {
         let DesignMatrix::Dense(DenseDesignMatrix::Lazy(lazy)) = &factored else {
             panic!("a factored design is an operator");
         };
-        assert!(lazy.op.sparse_factor().is_some_and(
+        assert!(lazy.sparse_factor().is_some_and(
             |factor| matches!(factor.columns.as_slice(), [FactorColumns::Runs(_)])
         ));
         let x = design.to_dense();

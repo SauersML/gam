@@ -16,13 +16,11 @@ gam-data = { path = "../gam-data" }
 gam-model-api = { path = "../gam-model-api" }
 gam-predict = { path = "../gam-predict" }
 gam-runtime = { path = "../gam-runtime" }
-gam-sae = { path = "../gam-sae" }
 clap = { version = "4.6.1", features = ["derive"] }
 comfy-table = "7.2.2"
 csv = "1.4.0"
 log = "0.4.29"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
-npyz = { version = "0.9.1", features = ["half"] }
 rand = "0.10.1"
 rayon = "1.12.0"
 ryu = "1.0.23"
@@ -46,8 +44,6 @@ tempfile = "3.27.0"
 # No dependency cycle: gam-test-support depends on gam-linalg/models/problem/
 # runtime/terms only -- neither gam-cli nor the root `gam` crate.
 gam-test-support = { path = "../gam-test-support" }
-# The #2946 finite-response composition example reads gam-math's activation, standard-normal draw and probability
-# owners directly.
 gam-math = { path = "../gam-math" }
 
 [lints.rust]

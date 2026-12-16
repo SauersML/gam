@@ -47,8 +47,8 @@ def multinomial(data: dict[str, list[Any]]) -> NDArray[np.float64]:
     return probabilities
 
 
-def atom_shape(coords: NDArray[np.float64]) -> dict[Any, Any]:
-    return gamfit.sae.adjudicate_atom_shape(coords, folds=5, seed=0)
+def ranking(models: list[gamfit.Model]) -> dict[str, Any]:
+    return gamfit.compare_models(models, names=["a", "b"])
 
 
 def compiled_version() -> str:

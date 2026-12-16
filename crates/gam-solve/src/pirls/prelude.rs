@@ -59,10 +59,6 @@ pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, Sha
 pub(crate) use gam_math::special::digamma;
 pub(crate) use statrs::function::gamma::ln_gamma;
 
-pub(crate) use faer::linalg::cholesky::llt::factor::LltParams;
-
-pub(crate) use faer::{Auto, Spec};
-
 pub(crate) use std::collections::BTreeSet;
 
 pub(crate) use std::collections::HashMap;

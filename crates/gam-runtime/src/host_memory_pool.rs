@@ -1069,10 +1069,6 @@ impl HostLease {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> std::io::Result<HostPoolSnapshot> {
-        self.pool.snapshot()
-    }
-
     fn snapshot_text(&self) -> String {
         match self.pool.snapshot() {
             Ok(snapshot) => snapshot.to_string(),
