@@ -309,6 +309,12 @@ mod tests {
                 let edf = |fit: &ExternalOptimResult| fit.inference.as_ref().map(|i| i.edf_total);
                 close(edf(&fit).expect("an EDF"), edf(reference).expect("an EDF"), "EDF");
                 close(fit.deviance / (scale * scale), reference.deviance, "deviance");
+                let criterion = |fit: &ExternalOptimResult| fit.reml_score.expect("a criterion");
+                close(
+                    criterion(&fit) - (n - 1) as f64 * scale.ln(),
+                    criterion(reference),
+                    "criterion",
+                );
                 close(
                     fit.log_likelihood + n as f64 * scale.ln(),
                     reference.log_likelihood,

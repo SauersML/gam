@@ -5,7 +5,7 @@ use super::{EstimationError, InferenceCovarianceMode, UnifiedFitResult};
 use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
-use gam_linalg::matrix::{FactorizedSystem, SymmetricMatrix, symmetrize_in_place};
+use gam_linalg::matrix::{SymmetricMatrix, symmetrize_in_place};
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_problem::gauge::Gauge;
 use ndarray::Array2;

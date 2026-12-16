@@ -584,16 +584,20 @@ impl ProjectedLaw {
                 };
                 let quantile = |probability: f64, start: f64| -> Result<f64, String> {
                     let mut quantile = NodeQuantile::new(probability, start, sd);
-                    loop {
-                        match quantile.value {
-                            Some(value) if value < low + end_resolution => return Ok(low),
-                            Some(value) if value > high - end_resolution => return Ok(high),
-                            Some(value) => return Ok(value),
-                            None => {}
+                    let value = loop {
+                        if let Some(value) = quantile.value {
+                            break value;
                         }
                         let (cdf, density) = histogram.convolved(quantile.point, *residual_sd);
                         quantile.advance(cdf, density)?;
-                    }
+                    };
+                    Ok(if value < low + end_resolution {
+                        low
+                    } else if value > high - end_resolution {
+                        high
+                    } else {
+                        value
+                    })
                 };
                 Ok((quantile(alpha, mean - z * sd)?, quantile(1.0 - alpha, mean + z * sd)?))
             }
@@ -761,7 +765,8 @@ mod tests {
                     intervals(array![center, -0.2, 0.0], array![[1.0, 0.0, 0.0]], level)[0];
                 let tail = 0.5 * (1.0 - level);
                 for (end, wanted) in [(lower, tail), (upper, 1.0 - tail)] {
-                    let (cdf, _) = scalar_truncated_cdf_and_density(center, 1.0, f64::INFINITY, end);
+                    let above = |x: f64| normal_cdf_and_pdf(center - x).0;
+                    let cdf = 1.0 - above(end) / above(0.0);
                     assert!(
                         (cdf - wanted).abs() < 2e-4,
                         "centre {center}, level {level}: the CDF at {end} is {cdf}, not {wanted}"

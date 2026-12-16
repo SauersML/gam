@@ -485,7 +485,7 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
     let (mean, w, _) = face_979();
     let upper = vec![f64::INFINITY; mean.len()];
     let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
-    match rule.tilted().tilt_status {
+    match &rule.tilted().tilt_status {
         TiltStatus::Converged {
             iterations,
             residual,
