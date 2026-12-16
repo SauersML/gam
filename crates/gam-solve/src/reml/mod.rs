@@ -141,7 +141,9 @@ pub(crate) struct IftWarmStartCache {
 #[cfg(test)]
 mod tests {
     use super::atoms::CriterionAtom;
+    use super::reml_outer_engine::HessianFactorization;
     use super::{
+        CriterionRankPredicate,
         DirectionalHyperParam, EvalCacheManager, EvalShared, HyperDesignDerivative,
         HyperPenaltyDerivative, ImplicitDerivLevel, RemlConfig, RemlState,
     };
@@ -1274,7 +1276,7 @@ mod tests {
         );
     }
 
-    fn logit_reset_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Array2<f64>) {
+    pub(crate) fn logit_reset_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Array2<f64>) {
         let y = array![0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
         let x = array![
@@ -2203,6 +2205,61 @@ mod tests {
                  The inner P-IRLS likely converged off the Firth-KKT mode (gam#1821)."
             );
         }
+    }
+
+    /// A Firth fit prices the Jeffreys curvature however strong the penalty is.
+    ///
+    /// `log|H|` of an ill-conditioned `H` is read off a root of `XᵀWX + S_λ`. The root is taken
+    /// when it reproduces `H` to `64·p·ε·λ` and `log|H|` to `16·p·ε·λ·tr(H⁻¹)`, the roundoff of
+    /// the assembled sum. At `λ = e^{31.5}` these are 2.0 and 0.77, while no entry of `H_φ`
+    /// reaches 0.6 and the Jeffreys term is worth 0.56 in `log|H|`: both checks passed and the
+    /// term was lost.
+    ///
+    /// The penalty holds one coefficient alone, so the Schur complement gives `log|H|` in
+    /// arithmetic that the penalty does not touch.
+    #[test]
+    fn a_railed_penalty_does_not_drop_the_jeffreys_curvature() {
+        let x = array![
+            [1.0, -1.0, 0.3],
+            [1.0, -0.7, -0.9],
+            [1.0, -0.4, 0.6],
+            [1.0, -0.1, 0.1],
+            [1.0, 0.2, -0.5],
+            [1.0, 0.5, 0.8],
+            [1.0, 0.8, -0.2],
+            [1.0, 1.1, 0.4]
+        ];
+        let y = array![0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let w = Array1::<f64>::ones(y.len());
+        let s0 = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, true);
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+
+        let (bundle, decision) = state
+            .criterion_rank_decision_at(&array![31.5])
+            .expect("the Firth criterion evaluates at a railed penalty");
+        let decision = decision.expect("a dense criterion publishes its rank decision");
+        let log_det = |h: &Array2<f64>| {
+            let det = h[[0, 0]] * h[[1, 1]] - h[[0, 1]] * h[[1, 0]];
+            let (a, b) = (h[[0, 2]], h[[1, 2]]);
+            let explained = (h[[1, 1]] * a * a - 2.0 * h[[0, 1]] * a * b + h[[0, 0]] * b * b) / det;
+            det.ln() + (h[[2, 2]] - explained).ln()
+        };
+        let exact = log_det(&*decision.hessian);
+        let firth = bundle
+            .firth_dense_operator
+            .as_ref()
+            .expect("a Firth fit carries its Jeffreys operator");
+        let qs = &bundle.pirls_result.reparam_result.qs;
+        let jeffreys = qs.dot(&firth.hphi_at_mode().expect("H_phi at the mode")).dot(&qs.t());
+        let share = (log_det(&(&*decision.hessian + &jeffreys)) - exact).abs();
+        assert!(share > 0.1, "the fixture must feel the Jeffreys term, but it moves log|H| by {share:.3e}");
+        let gap = (decision.operator.logdet() - exact).abs();
+        assert!(
+            gap < 0.1 * share,
+            "log|H| was priced {gap:.3e} away from its value; the Jeffreys term is worth {share:.3e}"
+        );
+        assert_eq!(decision.predicate, CriterionRankPredicate::StructuralRank);
     }
 
     /// Clamped B-spline design matrix by the Cox–de Boor recursion. A point
@@ -5394,94 +5451,6 @@ pub(crate) struct EvalShared {
     /// plain ndarray matvecs (no rayon inside the `OnceLock` closure — the
     /// `get_or_init`+`into_par_iter` deadlock trap does not apply).
     pub(crate) penalty_scores_at_mode: std::sync::OnceLock<Arc<Vec<Array1<f64>>>>,
-    /// Per-evaluation-point cache of the #784 block-local Laplace-to-sampling
-    /// correction. The correction is a deterministic function of ONLY this
-    /// bundle's converged inner state (`pirls_result`, `h_total`), the
-    /// `RemlState`'s fixed `canonical_penalties`, and the bundle's ρ, so its
-    /// value and gradient are identical for the value-only, value+gradient,
-    /// and value+gradient+Hessian assemble calls that share this bundle at a
-    /// single ρ, and are computed once per inner solution (exact hoist — #784,
-    /// #1082). Its ρ-Hessian is a second pass over the quadrature nodes, paid
-    /// only by an evaluation that asks for the Hessian; an entry computed
-    /// without it serves every call that does not.
-    pub(crate) block_local_correction: BlockLocalCorrectionCell,
-}
-
-/// The [`EvalShared::block_local_correction`] slot. Unlike the bundle's
-/// `OnceLock` caches it can be upgraded once, from an entry computed without
-/// the ρ-Hessian to one with it; a clone copies the entry, as a cloned
-/// `OnceLock` does.
-#[derive(Default)]
-pub(crate) struct BlockLocalCorrectionCell(std::sync::Mutex<Option<BlockLocalCorrectionCache>>);
-
-impl BlockLocalCorrectionCell {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<BlockLocalCorrectionCache>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The cached entry for `n_ext`, when it serves an evaluation that does or
-    /// does not (`want_hessian`) ask for the ρ-Hessian.
-    pub(crate) fn get(
-        &self,
-        n_ext: usize,
-        want_hessian: bool,
-    ) -> Option<BlockLocalCorrectionCache> {
-        self.slot()
-            .as_ref()
-            .filter(|entry| entry.n_ext == n_ext && (entry.carries_hessian || !want_hessian))
-            .cloned()
-    }
-
-    /// Store `entry` unless the slot already holds one that serves at least
-    /// as much. Racing writers built from identical inputs, so either is
-    /// correct.
-    pub(crate) fn store(&self, entry: BlockLocalCorrectionCache) {
-        let mut slot = self.slot();
-        let keep = slot.as_ref().is_some_and(|held| {
-            held.n_ext == entry.n_ext && (held.carries_hessian || !entry.carries_hessian)
-        });
-        if !keep {
-            *slot = Some(entry);
-        }
-    }
-}
-
-impl Clone for BlockLocalCorrectionCell {
-    fn clone(&self) -> Self {
-        Self(std::sync::Mutex::new(self.slot().clone()))
-    }
-}
-
-/// One bundle's #784 block-local correction, as
-/// [`EvalShared::block_local_correction`] holds it.
-#[derive(Clone)]
-pub(crate) struct BlockLocalCorrectionCache {
-    /// The external-coordinate count the terms were laid out for. With ψ
-    /// coordinates present the seam declines (the cheap zero), and `n_ext` is
-    /// fixed for a fit, so one entry suffices.
-    pub(crate) n_ext: usize,
-    pub(crate) terms: Arc<outer_eval::TkCorrectionTerms>,
-    /// Whether `terms` was computed for an evaluation that asked for the
-    /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
-    /// `None` because the correction declined or has none on this fit.
-    pub(crate) carries_hessian: bool,
-    /// The #2623 ρ-block audit record for the SAME computation, so a later
-    /// assemble call at this ρ that reads the cache can re-publish it. Without
-    /// that, the audit window — which is cleared at the start of every
-    /// assemble call — would report the second and third calls at an engaged ρ
-    /// as DECLINED, and an FD row asserting engagement would fail on a fit
-    /// where the splice ran. `None` when the splice declined or when the audit
-    /// was disarmed (the production case, which allocates nothing).
-    pub(crate) audit: Option<crate::estimate::outer_eval_capture::QuadratureMarginalAudit>,
-    /// The certified paired-rule error of the quadrature `terms` was integrated
-    /// with, in `V`'s own units, so a later assemble at this ρ that reads the
-    /// cache publishes the same `band_f` term the computing one did (#3004).
-    /// `0.0` when the splice declined. Unlike `audit` this is carried whether or
-    /// not the ρ-block audit is armed: the certificate's band must exist wherever
-    /// the correction does.
-    pub(crate) quadrature_error: f64,
 }
 
 /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, for an inner
@@ -6538,6 +6507,7 @@ pub(crate) struct RemlState<'a> {
     /// without one DECLINES: its own error would then be charged into `band_f`
     /// against a target nothing derived.
     pub(crate) block_correction_value_band: std::sync::Mutex<Option<f64>>,
+    pub(crate) block_corrections: outer_eval::BlockCorrectionStore,
     /// Adaptive IFT step-cap controller, the hypergradient budget controller,
     /// and the two mode-response caches.
     ///

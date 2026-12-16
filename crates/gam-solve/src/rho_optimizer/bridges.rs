@@ -625,28 +625,6 @@ impl CostStallGuard {
         self.verdict(verdict)
     }
 
-    /// Publish the current finite probe as a constrained-stationary point
-    /// ([`opt::StallMonitor::observe_constrained_stationary`]).
-    ///
-    /// ARC can evaluate a bound-pinned separation probe whose raw gradient still
-    /// points out of the feasible box; that point already satisfies the
-    /// constrained KKT condition. `sample.grad_norm` MUST be the bound-PROJECTED
-    /// gradient norm at the probe, so the claim certifies only a probe stationary
-    /// in its feasible subspace (#1426). A probe that resolvably regresses the
-    /// incumbent — the over-smoothing collapse corner of a multi-penalty RKHS
-    /// smooth (#1355) — is folded as an ordinary sample, so the better incumbent
-    /// is kept.
-    pub(crate) fn observe_constrained_stationary(
-        &mut self,
-        sample: StallSample<'_>,
-        predicted_decrease: f64,
-    ) -> CostStallVerdict {
-        let verdict = self
-            .monitor
-            .observe_constrained_stationary(sample, predicted_decrease);
-        self.verdict(verdict)
-    }
-
     /// A finite analytic second-order sample must reach ARC's synchronized
     /// projected-gradient + reduced-Hessian convergence gate. The generic
     /// cost-stall guard may still track the best feasible iterate, but it cannot
@@ -1368,13 +1346,14 @@ impl OuterFirstOrderBridge<'_> {
         if self.cost_stall.is_none() || steps.is_empty() {
             return Ok(());
         }
-        let mut outcome = Ok(());
+        let mut stuck = Ok(false);
         for step in &steps {
             match self.resolve_accepted_iterate(step) {
                 Some(sample) => {
                     self.incumbent = Some(OuterIncumbent::at(&sample));
-                    outcome = self.fold_accepted_iterate(&sample, step.predicted_decrease);
-                    if outcome.is_err() {
+                    let folded = self.fold_accepted_iterate(&sample, step.predicted_decrease);
+                    stuck = folded.map(|now| now || matches!(stuck, Ok(true)));
+                    if stuck.is_err() {
                         break;
                     }
                 }
@@ -1390,7 +1369,14 @@ impl OuterFirstOrderBridge<'_> {
             }
         }
         self.pending_first_order.clear();
-        outcome
+        // Raise the cold-reeval pulse once no step of the batch stopped the search. It
+        // reaches objectives that subscribe to it (today the custom family, through
+        // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is inert on every
+        // other route (`InnerProgressFeedback::force_cold`).
+        if stuck? && let Some(feedback) = self.inner_progress.as_ref() {
+            feedback.force_cold.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Decide WHICH pending first-order evaluation is the iterate `opt`
@@ -1463,14 +1449,15 @@ impl OuterFirstOrderBridge<'_> {
     /// gradient still exceeds the outer gradient tolerance is a flat-valley
     /// floor (`converged = false`), a stationary one is a real optimum
     /// (`converged = true`). Both share the sentinel; the verdict rides on the
-    /// published `CostStallExit.claim`.
+    /// published `CostStallExit.claim`. `Ok(true)` is a stuck stall the search
+    /// continues from.
     fn fold_accepted_iterate(
         &mut self,
         sample: &PendingOuterEval,
         predicted_decrease: f64,
-    ) -> Result<(), ObjectiveEvalError> {
+    ) -> Result<bool, ObjectiveEvalError> {
         let Some(guard) = self.cost_stall.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
             match guard.observe(
                 StallSample {
@@ -1495,14 +1482,8 @@ impl OuterFirstOrderBridge<'_> {
                     // climb out toward the well-penalized optimum. Every inner
                     // solve already runs to its residual tolerance (#3536), so
                     // the remaining inconsistency is warm-start hysteresis on a
-                    // near-flat inner ridge (#2349): raise the cold-reeval pulse.
-                    // It reaches objectives that subscribe to it (today the
-                    // custom family, through
-                    // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is
-                    // inert on every other route (`InnerProgressFeedback::force_cold`).
-                    if let Some(feedback) = self.inner_progress.as_ref() {
-                        feedback.force_cold.store(true, Ordering::Relaxed);
-                    }
+                    // near-flat inner ridge (#2349), and the search goes on with
+                    // cold inner solves.
                     log::debug!(
                         "[OUTER] cost-stall STUCK (NOT a flat valley): an accepted outer step \
                          bought no decrease past the resolution {:.3e} and its linear model \
@@ -1528,6 +1509,7 @@ impl OuterFirstOrderBridge<'_> {
                             COST_STALL_CONVERGED_SENTINEL.to_string(),
                         ));
                     }
+                    return Ok(true);
                 }
                 CostStallVerdict::Converged => {
                     // Report the band the claim was judged by, the certificate's
@@ -1561,7 +1543,7 @@ impl OuterFirstOrderBridge<'_> {
                     return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
                 }
             }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1785,22 +1767,6 @@ impl OuterSecondOrderBridge<'_> {
             evidence,
         } = trial;
         let (cost, hessian_psd, inner_converged) = (*cost, *hessian_psd, *inner_converged);
-        let stall_sample = |grad_norm| StallSample {
-            point: x,
-            value: cost,
-            resolution: *resolution,
-            grad_norm,
-            trusted: inner_converged,
-            curvature_psd: hessian_psd,
-        };
-        let bounds = self.cost_stall_bounds.clone();
-        let separation_bound_stationary = {
-            let Some(guard) = self.cost_stall.as_ref() else {
-                return None;
-            };
-            lower_bound_outward_active_count(x, gradient, bounds.as_ref(), guard.stationarity_band())
-                >= LOWER_BOUND_SEPARATION_ACTIVE_MIN
-        };
         // #1426: `inner_converged` is the inner-PIRLS convergence flag for the
         // solve behind this trial, snapshotted when it was evaluated (see the
         // matching read in the first-order bridge). A non-converged inner solve
@@ -1816,28 +1782,19 @@ impl OuterSecondOrderBridge<'_> {
         let step_resolution = guard.best_resolution() + *resolution;
         guard.stage_sample_curvature(curvature.clone());
         // Rail-relaxed box (#2412) — see the first-order bridge's matching
-        // read. `separation_bound_stationary` above deliberately keeps the raw
-        // box: it counts coordinates pinned at the LOWER bound for the
-        // λ→0 separation fast-path (#1082/#1237), which is a different question
-        // from whether a residual is stationary.
-        let projected_g_norm = rail_projected_gradient_norm(x, gradient, bounds.as_ref());
-        let verdict = if separation_bound_stationary {
-            // #1426: certify the constrained-stationary fast-path with the REAL
-            // bound-projected gradient norm, not a hardcoded 0.0. The projection
-            // (`projected_gradient_norm`) already zeros the out-of-bounds pull on
-            // the railed separation axes, so a genuine λ→0 separation
-            // (#1082/#1237) still presents ‖g_proj‖ ≈ 0 and is certified
-            // converged exactly as before. But a flat-valley OVERFIT that merely
-            // *looks* separated on a couple of railed axes while retaining a large
-            // INTERIOR (feasible-descent) gradient component — the Gamma/log λ→0
-            // ridge of #1426 — keeps that interior mass in ‖g_proj‖, so
-            // the stall monitor honestly returns FlatValleyStall / converged=false
-            // instead of shipping the overfit silently behind a fake zero.
-            guard.observe_constrained_stationary(stall_sample(projected_g_norm), predicted_decrease)
-        } else {
-            guard.observe(stall_sample(projected_g_norm), predicted_decrease)
+        // read.
+        let grad_norm = rail_projected_gradient_norm(x, gradient, self.cost_stall_bounds.as_ref());
+        let sample = StallSample {
+            point: x,
+            value: cost,
+            resolution: *resolution,
+            grad_norm,
+            trusted: inner_converged,
+            curvature_psd: hessian_psd,
         };
+        let verdict = guard.observe(sample, predicted_decrease);
         let stalled = !matches!(verdict, CostStallVerdict::Continue);
+        let stuck = matches!(verdict, CostStallVerdict::StuckKeepDescending { .. });
         match verdict {
             CostStallVerdict::Continue => {}
             CostStallVerdict::StuckKeepDescending {
@@ -1846,15 +1803,6 @@ impl OuterSecondOrderBridge<'_> {
             } => {
                 // #1426: cost flatlined but the projected gradient is far above
                 // tolerance — a stuck stall, not a flat valley. Do not halt ARC.
-                // #2349: raise the cold-reeval pulse (see the BFGS-side arm for
-                // the full rationale). It reaches objectives that subscribe to it (today the
-                // custom family, through `OuterProblem::with_stuck_stall_cold_reeval_signal`),
-                // where a warm-biased ridge point is re-solved from the canonical
-                // anchored mode; every other route leaves it inert
-                // (`InnerProgressFeedback::force_cold`).
-                if let Some(feedback) = self.inner_progress.as_ref() {
-                    feedback.force_cold.store(true, Ordering::Relaxed);
-                }
                 log::debug!(
                     "[OUTER] ARC cost-stall STUCK (NOT a flat valley): an accepted step bought \
                      no decrease past the resolution {:.3e} and its cubic model predicted none, \
@@ -1930,8 +1878,13 @@ impl OuterSecondOrderBridge<'_> {
         // Neither test accepted the point, so continuing needs evidence that
         // continuing buys something. Without it the run stops at its incumbent
         // rather than spending stalls until an iteration count runs out (#2817).
-        if stalled {
-            return self.unprogressing_stall_exit();
+        if stalled && let Some(stop) = self.unprogressing_stall_exit() {
+            return Some(stop);
+        }
+        // #2349: a stuck search goes on with cold inner solves, as on the
+        // first-order route.
+        if stuck && let Some(feedback) = self.inner_progress.as_ref() {
+            feedback.force_cold.store(true, Ordering::Relaxed);
         }
         None
     }
@@ -3141,18 +3094,20 @@ impl OuterOperatorBridge<'_> {
     /// since the previous one (#2817).
     fn act_on_stall(&mut self, verdict: CostStallVerdict) -> Option<ObjectiveEvalError> {
         let guard = self.cost_stall.as_mut()?;
-        match verdict {
+        let stuck = match verdict {
             CostStallVerdict::Continue => return None,
-            CostStallVerdict::StuckKeepDescending { .. } => {
-                if let Some(feedback) = self.inner_progress.as_ref() {
-                    feedback.force_cold.store(true, Ordering::Relaxed);
-                }
-            }
+            CostStallVerdict::StuckKeepDescending { .. } => true,
             CostStallVerdict::Converged | CostStallVerdict::FlatValleyStall { .. } => {
                 guard.defer_finite_second_order_stall();
+                false
             }
-        }
-        let stop = guard.unprogressing_stop()?;
+        };
+        let Some(stop) = guard.unprogressing_stop() else {
+            if stuck && let Some(feedback) = self.inner_progress.as_ref() {
+                feedback.force_cold.store(true, Ordering::Relaxed);
+            }
+            return None;
+        };
         if let Ok(mut slot) = self.unprogressing_stop.lock() {
             *slot = Some(stop);
         }
@@ -3623,47 +3578,6 @@ mod resolvable_curvature_1082_tests;
 #[cfg(test)]
 #[path = "cost_stall_claim_valley_2817_tests.rs"]
 mod cost_stall_claim_valley_2817_tests;
-
-pub(crate) const LOWER_BOUND_SEPARATION_ACTIVE_MIN: usize = 2;
-
-/// Count log-precision axes pinned at their lower box bound while the raw
-/// gradient still points farther out of bounds. On near-separable softmax fits,
-/// those λ→0 axes can keep lowering the raw REML score even though the move is
-/// infeasible; once several such axes are active, repeated ARC trials there are
-/// constrained-stationary separation probes, not useful descent.
-///
-/// Sign convention (mirrors the KKT split in [`projected_gradient_norm`], fixed
-/// in a14b712 for the #1074/#1082 railing class): the optimizer MINIMIZES the
-/// cost and `gradient` is ∂cost/∂ρ, so at an active lower bound the descent step
-/// `-g_i` exits the box exactly when `g_i > 0` — a POSITIVE gradient is the
-/// infeasible outward/separation pull this counts. A NEGATIVE `g_i` is feasible
-/// interior descent (kept by `projected_gradient_norm`'s `g_i.min(0.0)`) and is
-/// NOT outward, so it must NOT be counted; doing so (the prior `< -outward_floor`
-/// inversion) certified railed/under-fit axes that still had real descent as
-/// separation-stationary.
-#[inline]
-pub(crate) fn lower_bound_outward_active_count(
-    x: &Array1<f64>,
-    gradient: &Array1<f64>,
-    bounds: Option<&(Array1<f64>, Array1<f64>)>,
-    stationarity_band: f64,
-) -> usize {
-    let Some((lower, _upper)) = bounds else {
-        return 0;
-    };
-    let tol = 1.0e-10;
-    // An outward pull no larger than the band the certificate judges the point
-    // by is indistinguishable from stationarity, so only a pull above it counts
-    // (#2817: the fixed 1e-3 floor this used to impose had no derivation).
-    let outward_floor = stationarity_band;
-    (0..x.len().min(gradient.len()).min(lower.len()))
-        .filter(|&i| x[i] <= lower[i] + tol && gradient[i] > outward_floor)
-        .count()
-}
-
-#[cfg(test)]
-#[path = "lower_bound_outward_tests.rs"]
-mod lower_bound_outward_tests;
 
 #[inline]
 pub(crate) fn project_to_bounds(

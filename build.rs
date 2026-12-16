@@ -3230,7 +3230,7 @@ fn enforce_tower_seed_matcher_invariants() {
 /// frame per nesting level. A caller's closure called in its body is the inliner's to
 /// place in that frame: gnomon's release build reserved 77,824 to 98,304 bytes per
 /// split frame through `chunked_row_reduction`, and 32,768 bytes per recursion level of
-/// `par_try_block_fold_range`. So in these bodies a closure parameter may be passed on,
+/// `try_block_fold_range`. So in these bodies a closure parameter may be passed on,
 /// never called; the call happens in an owner below.
 const RAYON_SPLIT_LEVEL_RULES: &[(&str, &str, &[&str])] = &[
     (
@@ -3245,23 +3245,13 @@ const RAYON_SPLIT_LEVEL_RULES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "crates/gam-linalg/src/pairwise_reduce.rs",
-        "par_try_block_fold_range",
-        &["base", "combine"],
-    ),
-    (
-        "crates/gam-linalg/src/pairwise_reduce.rs",
-        "par_block_fold_range",
+        "try_block_fold_range",
         &["base", "combine"],
     ),
     (
         "crates/gam-models/src/survival/marginal_slope/row_kernel.rs",
         "chunked_pullback_reduce",
         &["per_row"],
-    ),
-    (
-        "crates/gam-models/src/survival/marginal_slope/information_third.rs",
-        "primary_third_information_all_axes_from",
-        &["directions", "fifth"],
     ),
 ];
 
@@ -3288,7 +3278,7 @@ const RAYON_LEAF_OWNERS: &[(&str, &str)] = &[
     ),
     (
         "crates/gam-models/src/survival/marginal_slope/information_third.rs",
-        "primary_third_row_tensor",
+        "third_information_row_tensor",
     ),
 ];
 
