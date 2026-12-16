@@ -4066,9 +4066,25 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
         )
     };
     let solved = refit(spec.clone()).expect("face fixture wiggle refit");
-    let wiggle = solved.fit.fit.block_states[2].beta.clone();
-    let wiggle_width = wiggle.len();
+    // The published coefficients are the truncated posterior's mean (gam#2921),
+    // which is strictly inside the cone; the face the criterion prices is the
+    // mode's, which the constrained-posterior geometry keeps (gam#3228).
+    let published = &solved.fit.fit.block_states[2].beta;
+    let wiggle_width = published.len();
     let bound = 1.0e-10;
+    assert!(
+        published.iter().all(|&value| value >= -bound),
+        "the published wiggle leaves its nonnegative cone: {published:?}"
+    );
+    let mode = &solved
+        .fit
+        .fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .expect("a refit on a face publishes its constrained posterior")
+        .mode;
+    let wiggle = mode.slice(ndarray::s![mode.len() - wiggle_width..]).to_owned();
     let pinned_at_optimum = wiggle.iter().filter(|value| value.abs() <= bound).count();
     assert!(
         pinned_at_optimum >= 1 && pinned_at_optimum < wiggle_width,
