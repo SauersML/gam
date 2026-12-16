@@ -618,7 +618,7 @@ pub(crate) fn reml_laml_evaluate(
                 Ok(Some(d_beta_h)) => {
                     let trace = match solution.penalty_subspace_trace.as_ref() {
                         Some(kernel) => kernel.trace_projected_logdet(&d_beta_h),
-                        None => hop.trace_hinv_product(&d_beta_h),
+                        None => hop.trace_logdet_gradient(&d_beta_h),
                     };
                     0.5_f64 * trace
                 }
