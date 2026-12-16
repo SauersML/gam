@@ -229,3 +229,40 @@ fn hard_binomial_fits_are_finite_or_refused() {
     eprintln!("fitted: {fitted:?}");
     assert!(!fitted.is_empty(), "nothing was fitted");
 }
+
+/// The smooth of a level with one row, or with all its rows at one `x`, has no function that the
+/// column of the level does not have. What rounding leaves of it was taken for one, and the
+/// model was refused.
+#[test]
+fn a_level_at_a_single_place_has_no_curve() {
+    let mut rng = TestRng::new(3);
+    let truth = |level: usize, x: f64| (level as f64 + 1.0) * (TAU * x).sin();
+    for rows in [1, 10] {
+        let places: Vec<(usize, f64)> = (0..80 + rows)
+            .map(|i| if i < 80 { (i / 40, (i % 40) as f64 / 39.0) } else { (2, 0.3) })
+            .collect();
+        let y: Vec<f64> =
+            places.iter().map(|&(level, x)| truth(level, x) + 0.1 * rng.normal()).collect();
+        let x: Vec<f64> = places.iter().map(|&(_, x)| x).collect();
+        let level = places.iter().map(|(level, _)| format!("level{level}")).collect();
+        let data = table(&[("x", numbers(&x)), ("g", level), ("y", numbers(&y))]);
+        let fit = fit_standard("y ~ g + s(x, by=g)", &data, &config("gaussian"));
+        let points = grid(19);
+        // The curve of the level that `row` has.
+        let curve = |row: usize| {
+            let level = vec![data.values[[row, 1]]; points.len()];
+            eta_at(&fit, 3, &[(0, &points), (1, &level)])
+        };
+        let single = curve(80);
+        let mean = y[80..].iter().sum::<f64>() / rows as f64;
+        for value in &single {
+            assert!((value - single[0]).abs() < 1e-9, "{rows} rows: {single:?} is not flat");
+            assert!((value - mean).abs() < 0.1, "{rows} rows: {value}, but their mean is {mean}");
+        }
+        for level in [0, 1] {
+            let wanted: Vec<f64> = points.iter().map(|&x| truth(level, x)).collect();
+            let error = rmse(&curve(40 * level), &wanted);
+            assert!(error < 0.1, "beside {rows} rows level {level} is off by {error}");
+        }
+    }
+}

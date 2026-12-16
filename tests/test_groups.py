@@ -63,6 +63,25 @@ def test_a_large_balanced_panel_has_its_closed_form_fit(unit):
     assert np.asarray(extended.predict({"site": ["new"]})) == pytest.approx(means.mean(), rel=1e-6)
 
 
+def test_groups_without_an_effect_have_every_kind_of_interval():
+    """Their precision grows without a limit. All these intervals were once refused for it."""
+    y = np.random.default_rng(0).normal(size=(50, 6))
+    names = [f"g{i}" for i in range(6)]
+    data = {"g": np.tile(names, 50), "y": (y - y.mean(axis=0)).ravel()}
+    fit = gamfit.fit(data, "y ~ group(g)", family="gaussian")
+    for options in (
+        {"interval": 0.95},
+        {"interval": 0.95, "observation_interval": True},
+        {"interval": "conformal", "calibration": data, "conformal_level": 0.9},
+    ):
+        table = fit.predict({"g": names}, return_type="dict", **options)
+        lower, mean, upper = (
+            np.asarray(table["posterior_mean" + end]) for end in ("_lower", "", "_upper")
+        )
+        assert np.all((lower < mean) & (mean < upper)), options
+    assert fit.diagnose(data) is not None
+
+
 def test_a_new_level_has_its_prior_mean_and_changes_nothing_else(model, tmp_path):
     first = _add(_add(model, "delta", mean=0.3), "epsilon", mean=-0.4, variance=3.14)
     second = _add(_add(model, "epsilon", mean=-0.4, variance=3.14), "delta", mean=0.3)

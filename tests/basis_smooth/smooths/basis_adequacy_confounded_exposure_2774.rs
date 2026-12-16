@@ -1,10 +1,10 @@
 //! A certified fit can have too few basis functions for its data, and then it says so (#2774).
 
-use crate::common::{config, dataset};
+use crate::common::{config, dataset, fit_standard};
 use gam::test_support::rng::TestRng;
 use gam::{FitResult, StandardFitResult, fit_from_formula_with_notes};
 use gam_math::special::logistic;
-use std::f64::consts::SQRT_2;
+use std::f64::consts::{PI, SQRT_2};
 
 /// The fit of an outcome with a rate of about 10 % that depends on some of 16 covariates, and
 /// whether it came with a warning. The exposure goes with the covariates and has no effect of
@@ -65,4 +65,26 @@ fn a_basis_that_holds_the_truth_gives_no_warning_2774() {
     assert_eq!(row.provenance.label(), "radial_enrichment");
     assert!(row.p_value.is_some_and(|p| p > 1e-3), "the p-value is {:?}", row.p_value);
     assert!(!warned);
+}
+
+/// Fifteen waves are too many for each of these bases. They are tested against four times as many
+/// functions, but the degrees of freedom of the test once fell from 8 to 3 on the way from 10 to
+/// 16, and the largest basis was called adequate.
+#[test]
+fn a_larger_basis_is_tested_with_more_degrees_of_freedom() {
+    let mut rng = TestRng::new(101);
+    let x: Vec<f64> = (0..4000).map(|_| rng.unit()).collect();
+    let y: Vec<f64> = x.iter().map(|x| (30.0 * PI * x).sin() + 0.1 * rng.normal()).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let mut before = 0;
+    for k in [10, 12, 14, 16] {
+        let fit = fit_standard(&format!("y ~ s(x, k={k})"), &data, &config("gaussian"));
+        let row = &fit.basis_adequacy[0];
+        let (freedom, p) = (row.enrichment_rank.expect("the degrees of freedom"), row.p_value);
+        eprintln!("k = {k}: {freedom} of {}, p = {p:?}", row.enrichment_dim);
+        assert_eq!(row.provenance.label(), "radial_enrichment");
+        assert!(freedom >= before.max(row.basis_dim), "k = {k}: {freedom} after {before}");
+        assert!(p.is_some_and(|p| p < 1e-3), "k = {k}: the p-value is {p:?}");
+        before = freedom;
+    }
 }

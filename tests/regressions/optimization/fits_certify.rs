@@ -2,9 +2,14 @@
 //! certified optimum, so most cases ask for no more than a fit.
 
 use crate::common::covariance::assert_corrected;
-use crate::common::{config, dataset, fit_standard, grid, numbers, table};
+use crate::common::{
+    config, dataset, fit_standard, grid, numbers, prediction_input, saved, table,
+};
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
+use gam::predict::FittedModelPredictExt;
+use gam::test_support::reference::rmse;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult, load_csvwith_inferred_schema};
 use gam_math::special::logistic;
 use ndarray::Array1;
@@ -350,5 +355,66 @@ fn well_posed_models_take_few_steps_1082() {
         assert!(outer <= 50 && inner < 60, "`{formula}`: {outer} outer, {inner} inner steps");
         // The variance of an estimated chance is about 0.25 * 15 / 2000.
         assert!(error < 0.004, "`{formula}`: mean squared error {error}");
+    }
+}
+
+/// Three levels with the same curve. At the end of the search the criterion is computed in two
+/// ways. They differed where the penalties are huge, and half of such samples were refused.
+#[test]
+fn deviations_that_are_not_there_certify() {
+    for seed in 0..12 {
+        let mut rng = TestRng::new(seed);
+        let x: Vec<f64> = (0..120).map(|_| rng.unit()).collect();
+        let g = (0..120).map(|_| format!("g{}", rng.next_u64() % 3)).collect();
+        let truth: Vec<f64> = x.iter().map(|x| (6.0 * x).sin()).collect();
+        let y: Vec<f64> = truth.iter().map(|truth| truth + 0.3 * rng.normal()).collect();
+        let data = table(&[("x", numbers(&x)), ("g", g), ("y", numbers(&y))]);
+        let fit = certifies("y ~ s(x) + s(x, g, bs=fs)", &data, "gaussian");
+        let error = rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), &truth);
+        assert!(error < 0.2, "seed {seed}: the error is {error}");
+    }
+}
+
+/// `n` uniform points in the plane.
+fn plane(rng: &mut TestRng, n: usize) -> [Vec<f64>; 2] {
+    [(); 2].map(|()| (0..n).map(|_| rng.unit()).collect())
+}
+
+/// With two penalties the gradient for this bias correction once lacked a part, and a third of
+/// such samples were refused. Without the correction all of them were fitted.
+#[test]
+fn two_smooths_with_a_bias_correction_certify() {
+    let firth = FitConfig { firth: true, ..config("binomial") };
+    for seed in 0..12 {
+        let mut rng = TestRng::new(seed);
+        let [x, z] = plane(&mut rng, 120);
+        let odds = |(x, z): (&f64, &f64)| 2.0 * (5.0 * x).sin() + 1.2 * (4.0 * z).cos();
+        let chance: Vec<f64> = x.iter().zip(&z).map(odds).map(logistic).collect();
+        let y: Vec<f64> = chance.iter().map(|&chance| f64::from(rng.unit() < chance)).collect();
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let fit = fit_standard("y ~ s(x, k=8) + s(z, k=8)", &data, &firth);
+        let fitted = fit.design.design.dot(&fit.fit.beta).mapv(logistic);
+        let error = rmse(&fitted.to_vec(), &chance);
+        assert!(error < 0.2, "seed {seed}: the error is {error}");
+    }
+}
+
+/// Some of these fits once held two versions of their covariance, and such a model refused every
+/// use.
+#[test]
+fn every_gamma_model_predicts() {
+    for seed in 0..20 {
+        let mut rng = TestRng::new(seed);
+        let [x, z] = plane(&mut rng, 150);
+        let mean = |x: f64, z: f64| (0.5 + 1.5 * (TAU * x).sin() + (3.0 * z).cos()).exp();
+        let y: Vec<f64> =
+            x.iter().zip(&z).map(|(&x, &z)| rng.gamma(2.0, mean(x, z) / 2.0)).collect();
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let model = saved("y ~ s(x) + s(z)", &data, &config("gamma"));
+        let predictor = model.predictor().unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+        let predicted = predictor.predict_plugin_response(&prediction_input(&model, &data));
+        let predicted = predicted.unwrap_or_else(|error| panic!("seed {seed}: {error}")).mean;
+        let positive = predicted.iter().all(|mean| mean.is_finite() && *mean > 0.0);
+        assert!(positive, "seed {seed}: {predicted}");
     }
 }

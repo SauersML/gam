@@ -120,6 +120,20 @@ def test_a_transformation_score_enters_a_marginal_slope_model(
     assert abs(score.mean()) < 0.3 and 0.7 < score.std() < 1.3
     assert np.corrcoef(score, z)[0, 1] > max(0.95, np.corrcoef(study["raw"], z)[0, 1])
 
+    # A prediction is the mean of the raw score for an ancestry. It once was the score of the raw
+    # value in the table, which had to be there (#1612).
+    ancestry = {name: study[name] for name in ("pc1", "pc2")}
+    means = []
+    for columns in (ancestry, study, {**study, "raw": study["raw"] + 1.0}):
+        raw = write(tmp_path / "raw.csv", **columns)
+        gam(gam_program, "predict", transform, raw, "--out", tmp_path / "mean.csv")
+        means.append(read(tmp_path / "mean.csv", "mean"))
+    np.testing.assert_allclose(means[1:], [means[0], means[0]], rtol=0.0, atol=1e-9)
+    truth = 0.3 * study["pc1"] - 0.2 * study["pc2"]
+    assert np.corrcoef(means[0], truth)[0, 1] > 0.7 and np.abs(means[0] - truth).mean() < 0.3
+    gam(gam_program, "transformation-score", transform, raw, "--out", scored)
+    assert np.all(read(scored, "score") > score)
+
     table = write(tmp_path / "study.csv", **study, **lives(rng, score, 0.4 * score))
     wiggle = " + linkwiggle(internal_knots=4)"
     survival = "Surv(entry, exit, event) ~ " + surface + " + timewiggle(internal_knots=4)"

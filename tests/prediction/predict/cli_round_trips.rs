@@ -210,3 +210,29 @@ fn diagnose_runs_on_the_training_data() {
         assert!(printed.contains(wanted), "{formula}: no `{wanted}` in\n{printed}");
     }
 }
+
+/// The bands are written if they are asked for. A model with a curved link once always had them.
+#[test]
+fn only_the_option_adds_the_columns_of_the_bands() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let [train, model, out] =
+        ["train.csv", "model.json", "out.csv"].map(|name| dir.path().join(name));
+    let mut rng = TestRng::new(1);
+    let x: Vec<f64> = (0..400).map(|_| rng.unit()).collect();
+    let rate = |x: f64| (0.3 + (2.0 * PI * x).sin()).exp();
+    let y: Vec<f64> = x.iter().map(|&x| rng.poisson(rate(x)) as f64).collect();
+    write_csv(&train, &[("x", &x), ("y", &y)]);
+    let means = "linear_predictor_plugin,mean_plugin,posterior_mean";
+    let bands = "linear_predictor_standard_error,posterior_mean_standard_error,\
+                 posterior_mean_lower,posterior_mean_upper";
+    let cases: [(&[&str], String); 2] =
+        [(&[], means.to_string()), (&["--uncertainty"], format!("{means},{bands}"))];
+    for family in ["gaussian", "poisson-log"] {
+        cli_fit(&train, "y ~ s(x)", &["--family", family], &model);
+        for (options, columns) in &cases {
+            cli_predict(&model, &train, options, &out);
+            let table = std::fs::read_to_string(&out).expect("the predictions");
+            assert_eq!(table.lines().next(), Some(columns.as_str()), "{family} {options:?}");
+        }
+    }
+}

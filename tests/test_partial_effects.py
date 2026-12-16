@@ -125,6 +125,22 @@ def test_a_smooth_by_a_number_gives_its_coefficient_function(gaussian):
     _assert_effect(effect, *_block(gaussian, term, {"x": effect.x, "z": np.ones(21)}))
 
 
+@pytest.mark.parametrize("levels", [("a", "b"), ("a:by=h[c", "b")])
+def test_a_smooth_by_a_level_is_shown_at_that_level(levels):
+    """It was once shown at the level of the first row, where most of them are zero. Then the
+    level was read out of the name of the term (#2076)."""
+    x, g = np.tile(np.linspace(-2.0, 2.0, 60), 2), np.repeat(levels, 60)
+    noise = np.random.default_rng(0).normal(0.0, 0.05, 120)
+    data = {"x": x, "g": g, "y": np.repeat([1.0, -1.0], 60) * np.sin(2.0 * x) + noise}
+    fit = gamfit.fit(data, "y ~ g + s(x, by=g, k=6)")
+    for level in levels:
+        term = f"s(x, by=g, k=6):by=g[{level}]"
+        effect = fit.partial_dependence(term, n_points=25)
+        assert effect.held == {"g": level}
+        assert np.max(np.abs(effect.fit)) > 0.5
+        _assert_effect(effect, *_block(fit, term, {"x": effect.x, "g": [level] * 25}))
+
+
 def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):
     """The number was once moved to the ends of its training range, here 0.5 and 2."""
     z = np.array([-0.5, 0.0, 1.0, 3.0, 4.0])

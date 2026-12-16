@@ -74,7 +74,7 @@ there is new resolution to test against; the reference d.f. must reflect that
 width instead of collapsing as it grows.
 
 Related: the same truncation costs the test its power at the rungs where it does
-still report (``bug_hunt_basis_adequacy_reference_df_collapses_as_the_enrichment_widens_test.py``).
+still report (the Rust test ``a_larger_basis_is_tested_with_more_degrees_of_freedom``).
 """
 
 from __future__ import annotations

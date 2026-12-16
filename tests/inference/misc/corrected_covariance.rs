@@ -82,6 +82,30 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
     }
 }
 
+/// All groups have the same mean, so their precision grows without a limit. No interval could be
+/// had from such a fit. What the unknown precision adds to the error of a group is small.
+#[test]
+fn groups_without_an_effect_have_a_corrected_covariance() {
+    let mut rng = TestRng::new(6);
+    let mut y: Vec<f64> = (0..300).map(|_| rng.normal()).collect();
+    for group in 0..6 {
+        let mean = y.iter().skip(group).step_by(6).sum::<f64>() / 50.0;
+        y.iter_mut().skip(group).step_by(6).for_each(|y| *y -= mean);
+    }
+    let group = (0..300).map(|i| format!("g{}", i % 6)).collect();
+    let data = table(&[("g", group), ("y", numbers(&y))]);
+    let fit = fit_standard("y ~ group(g)", &data, &config("gaussian")).fit;
+    assert_corrected(&fit);
+    let [conditional, corrected] = [fit.beta_covariance(), fit.beta_covariance_corrected()]
+        .map(|matrix| matrix.expect("checked above"));
+    for i in 1..7 {
+        let error = |v: &Array2<f64>| (v[[0, 0]] + 2.0 * v[[0, i]] + v[[i, i]]).sqrt();
+        let ratio = error(corrected) / error(conditional);
+        eprintln!("group {i}: {} times {ratio}", error(conditional));
+        assert!((1.0 - 1e-9..1.1).contains(&ratio), "group {i}: the error is {ratio} times");
+    }
+}
+
 /// The response is exact, so the smoothing parameter goes to its bound. A parameter that is not
 /// free has no error to pass on (#2490).
 #[test]
