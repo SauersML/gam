@@ -85,3 +85,17 @@ def test_the_report_shows_a_bad_fit_that_the_median_hides(tmp_path: Path) -> Non
     path.write_text("".join(json.dumps(host | fit | {"seed": i, "error": e}) + "\n" for i, e in enumerate((0.02, 0.07, 0.021))))
     text = subprocess.run([*RUN, "--report", str(path)], capture_output=True, text=True, check=True).stdout
     assert "| 4 smooths | 100,000 | **0.021** (0.070) |" in text
+
+
+def test_the_truth_of_a_small_sample_has_the_sample_share_of_events(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).parent))
+    import numpy as np
+    from models import HARD
+    from simulate import make
+
+    model = next(m for m in HARD.values() if m.rows == 9)
+    risk = []
+    for seed in range(100):
+        make(model, model.rows, seed, tmp_path)
+        risk.append(np.fromfile(tmp_path / "truth.bin").mean())
+    assert abs(np.mean(risk) - 4 / 9) < 0.03, np.mean(risk)

@@ -224,7 +224,9 @@ def make(model: Model, rows: int, seed: int, out: Path) -> None:
         }[model.family]().astype(float)
     if small:
         pick = few(rng, y, rows)
-        x, mean, y = x[:, pick], mean[pick], y[pick]
+        # Choosing the number of events shifts everyone's log odds by the same amount.
+        shift = np.log(y[pick].mean() / (1 - y[pick].mean())) - np.log(y.mean() / (1 - y.mean()))
+        x, mean, y = x[:, pick], 1 / (1 + np.exp(-eta[pick] - shift)), y[pick]
     if model.rows and model.covariates > 1:
         x = (x - x[:, ::2].mean(1, keepdims=True)) / x[:, ::2].std(1, keepdims=True)
     # Every other row trains. Column-major doubles: numpy and R both read them without a parser.
