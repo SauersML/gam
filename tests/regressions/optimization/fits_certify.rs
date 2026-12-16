@@ -4,7 +4,7 @@
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
-use gam::{StandardFitResult, load_csvwith_inferred_schema};
+use gam::{FitConfig, StandardFitResult, load_csvwith_inferred_schema};
 use gam_math::special::logistic;
 use ndarray::Array1;
 use rand::rngs::StdRng;
@@ -141,6 +141,69 @@ fn two_smooths_without_a_signal_certify_with_a_corrected_covariance() {
     }
     let covariance = fit.fit.beta_covariance_corrected().expect("a corrected covariance");
     assert!(covariance.iter().all(|value| value.is_finite()));
+}
+
+/// 800 pairs of trials. The 60 levels of `a`, many of them with few rows, and the 8 of `b` have
+/// no effect.
+fn pairs_of_trials(seed: u64) -> EncodedDataset {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let normal = Normal::new(0.0, 1.0).expect("normal");
+    let mut numeric = [const { Vec::new() }; 5];
+    let mut groups = [const { Vec::new() }; 3];
+    for _ in 0..800 {
+        let x = [(); 3].map(|()| normal.sample(&mut rng));
+        let t = rng.random::<f64>();
+        let a = (60.0 * rng.random::<f64>().powi(3)) as usize;
+        let [b, c] = [8, 5].map(|levels| rng.random_range(0..levels));
+        let wave = [0.3, -0.2, 0.1, 0.0, -0.15][c] * (PI * t).cos();
+        let level = [0.25, -0.3, 0.1, -0.1, 0.35][c];
+        let line = 0.2 + 0.35 * x[0] - 0.25 * x[1] + 0.2 * x[2];
+        let chance = logistic(line + 0.8 * (TAU * t).sin() + wave + level);
+        let successes = (0..2).filter(|_| rng.random::<f64>() < chance).count();
+        let row = [x[0], x[1], x[2], t, 0.5 * successes as f64];
+        for (column, value) in numeric.iter_mut().zip(row) {
+            column.push(value);
+        }
+        for (column, level) in groups.iter_mut().zip([a, b, c]) {
+            column.push(format!("level{level}"));
+        }
+    }
+    let [x1, x2, x3, t, y] = numeric.map(|column| numbers(&column));
+    let [a, b, c] = groups;
+    let trials = numbers(&[2.0; 800]);
+    table(&[
+        ("x1", x1),
+        ("x2", x2),
+        ("x3", x3),
+        ("t", t),
+        ("y", y),
+        ("trials", trials),
+        ("a", a),
+        ("b", b),
+        ("c", c),
+    ])
+}
+
+/// The penalties of two groups grow without a limit. The criterion still falls a little along
+/// them, which was taken for negative curvature, and the search used all of its 200 steps
+/// (#2412).
+#[test]
+fn groups_without_an_effect_certify_2412() {
+    let formula = "y ~ x1 + x2 + x3 + group(a) + group(b) + group(c) + s(t, k=6) \
+                   + s(t, c, bs=fs, k=4)";
+    let weighted = FitConfig { weight_column: Some("trials".to_string()), ..config("binomial") };
+    let mut without_limit = 0;
+    for seed in 0..3 {
+        let fit = fit_standard(formula, &pairs_of_trials(seed), &weighted).fit;
+        let evidence = fit.convergence_evidence();
+        let certificate = evidence.outer_certificate().expect("a certificate");
+        let (steps, railed) = (fit.outer_iterations, &certificate.lambdas_railed);
+        eprintln!("seed {seed}: {steps} steps, penalties without a limit: {railed:?}");
+        assert!(steps < 100, "seed {seed}: {steps} steps");
+        assert_ne!(certificate.hessian_psd(), Some(false), "seed {seed}: {railed:?}");
+        without_limit += railed.len();
+    }
+    assert!(without_limit > 0, "no penalty grew without a limit");
 }
 
 /// `n` uniform points and `respond` at each, which draws after all points are drawn.

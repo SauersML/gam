@@ -1,6 +1,11 @@
 //! Inverse links far from zero, their averages over a normal linear predictor, and the links
 //! that have parameters.
 
+use super::estimated_dispersion::{information, inverse_gaussian, line};
+use crate::common::config;
+use faer::Side;
+use gam::FitConfig;
+use gam::faer_ndarray::FaerCholesky;
 use gam::families::inverse_link::apply_inverse_link_vec;
 use gam::families::survival::lognormal_kernel::latent_cloglog_jet5;
 use gam::inference::quadrature::{
@@ -11,6 +16,7 @@ use gam::mixture_link::{
     state_from_beta_logisticspec, state_from_sasspec, state_fromspec,
 };
 use gam::pirls::update_glmvectors_by_family;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{
     GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent,
     LinkFunction, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
@@ -85,6 +91,38 @@ fn working_values_are_finite_for_extreme_predictors() {
         assert!(working.iter().all(|z| z.is_finite()), "{working}");
         let pull = (&y - &mu) * (&working - &eta);
         assert!(pull.iter().all(|&pull| pull >= -1e-12), "{working} from {eta}");
+    }
+}
+
+/// A step of Fisher scoring from the fitted line goes nowhere, so the line has the largest
+/// likelihood. The mean is `η⁻ᵃ`, and the variance is proportional to its power `p`.
+#[test]
+fn a_line_with_a_reciprocal_link_has_the_largest_likelihood() {
+    type Response = fn(&mut TestRng, f64) -> f64;
+    let gaussian: Response = |rng, mean| mean + 0.1 * rng.normal();
+    let gamma: Response = |rng, mean| rng.gamma(5.0, mean / 5.0);
+    let wald: Response = |rng, mean| inverse_gaussian(rng, mean, 0.2);
+    for (family, link, a, p, respond) in [
+        ("gaussian", "inverse", 1.0, 0, gaussian),
+        ("gamma", "inverse", 1.0, 2, gamma),
+        ("inverse-gaussian", "inverse-squared", 0.5, 3, wald),
+    ] {
+        let mut rng = TestRng::new(2026);
+        let x: Vec<f64> = (0..800).map(|_| rng.unit()).collect();
+        let y: Vec<f64> =
+            x.iter().map(|x| respond(&mut rng, (1.0 + 0.8 * x).powf(-a))).collect();
+        let given = FitConfig { link: Some(link.to_string()), ..config(family) };
+        let (fit, [basis, _]) = line(&x, &y, &given);
+        let eta = basis.dot(&fit.fit.beta);
+        let mean = eta.mapv(|eta| eta.powf(-a));
+        let slope = eta.mapv(|eta| -a * eta.powf(-a - 1.0));
+        let pull = &slope / &mean.mapv(|mean| mean.powi(p));
+        let score = basis.t().dot(&((Array1::from(y) - &mean) * &pull));
+        let factor = information(&basis, pull * &slope).cholesky(Side::Lower);
+        let step = factor.expect("a positive definite matrix").solvevec(&score);
+        for (step, beta) in step.iter().zip(&fit.fit.beta) {
+            assert!(step.abs() <= 1e-6 * beta.abs(), "{family}: {beta} is off by {step:e}");
+        }
     }
 }
 

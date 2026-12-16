@@ -1448,9 +1448,7 @@ fn nb_dispersion_working_set_stays_bounded_above_optimum_1606() {
 // point (`fit_custom_family_fixed_log_lambdas`, which runs `inner_blockwise_fit`
 // and returns `Err` when the inner solve fails to converge — the same
 // non-convergence the profile-objective evaluator escalates), and must converge
-// and predict finite, strictly positive per-row means. The Python repro
-// (`bug_hunt_nb_location_scale_inner_solve_abort_test`) cannot run under the
-// build.rs author-guard deadlock, so this Rust-level fit stands in for it.
+// and predict finite, strictly positive per-row means.
 #[test]
 fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     use super::super::dispersion_family::{DispersionFamilyKind, DispersionGlmLocationScaleFamily};

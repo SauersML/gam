@@ -14,7 +14,7 @@ use gam::types::{
     StandardLink,
 };
 use gam::{FitConfig, StandardFitResult, fit_from_formula};
-use gam_math::probability::regularized_incomplete_gamma_pair;
+use gam_math::probability::{inverse_gaussian_cdf, regularized_incomplete_gamma_pair};
 use gam_math::special::{digamma, logistic, trigamma};
 use gam_predict::{
     InferenceCovarianceMode, IntervalReference, PredictUncertaintyOptions,
@@ -35,7 +35,11 @@ fn rows(rng: &mut TestRng) -> (Vec<f64>, Array1<f64>) {
 
 /// A line without a penalty, which makes the covariance of the coefficients the inverse of the
 /// information. Also its basis at the rows and at a few new points.
-fn line(x: &[f64], y: &[f64], config: &FitConfig) -> (StandardFitResult, [Array2<f64>; 2]) {
+pub(super) fn line(
+    x: &[f64],
+    y: &[f64],
+    config: &FitConfig,
+) -> (StandardFitResult, [Array2<f64>; 2]) {
     let data = dataset(&[("x", x), ("y", y)]);
     let fit = fit_standard("y ~ linear(x, double_penalty=false)", &data, config);
     let bases = [x, &[-0.9, -0.5, -0.1, 0.0, 0.3, 0.7, 1.0]].map(|x: &[f64]| {
@@ -47,7 +51,7 @@ fn line(x: &[f64], y: &[f64], config: &FitConfig) -> (StandardFitResult, [Array2
 }
 
 /// `Σ wᵢ xᵢ xᵢᵀ` over the rows of `x`.
-fn information(x: &Array2<f64>, weights: Array1<f64>) -> Array2<f64> {
+pub(super) fn information(x: &Array2<f64>, weights: Array1<f64>) -> Array2<f64> {
     (x * &weights.insert_axis(Axis(1))).t().dot(x)
 }
 
@@ -212,6 +216,40 @@ fn a_gamma_fit_estimates_its_dispersion_and_uses_it() {
         Some(&|y: f64, mean: f64, variance: f64| {
             let total = estimate * (mean * mean + variance) + variance;
             regularized_incomplete_gamma_pair(mean * mean / total, y * mean / total).0
+        }),
+    );
+}
+
+/// A response with the variance `phi * mean³` (Michael, Schucany and Haas 1976).
+pub(super) fn inverse_gaussian(rng: &mut TestRng, mean: f64, phi: f64) -> f64 {
+    let half = 0.5 * phi * mean * rng.normal().powi(2);
+    // One of two roots whose product is the square of the mean.
+    let small = mean / (1.0 + half + (half * (half + 2.0)).sqrt());
+    if rng.unit() * (mean + small) <= mean { small } else { mean * mean / small }
+}
+
+#[test]
+fn an_inverse_gaussian_fit_estimates_its_dispersion_and_uses_it() {
+    let mut rng = TestRng::new(1976);
+    let (x, means) = rows(&mut rng);
+    let y: Vec<f64> = means.iter().map(|mean| inverse_gaussian(&mut rng, *mean, 0.3)).collect();
+    let log = FitConfig { link: Some("log".to_string()), ..config("inverse-gaussian") };
+    let (fit, [train, at]) = line(&x, &y, &log);
+    let estimate = fit.fit.likelihood_scale.fixed_phi().expect("a dispersion");
+    // The deviation of the estimate is 2 % of it.
+    assert!((estimate / 0.3 - 1.0).abs() < 0.09, "{estimate} is not 0.3");
+    let fitted = train.dot(&fit.fit.beta).mapv(f64::exp);
+    let expected = fitted.mapv(f64::recip);
+    let observed = (2.0 * Array1::from(y) - &fitted) / (&fitted * &fitted);
+    let informations = [expected, observed].map(|w| information(&train, w / estimate));
+    assert_errors_and_intervals(
+        "inverse Gaussian",
+        &fit,
+        &at,
+        informations,
+        Some(&|y: f64, mean: f64, variance: f64| {
+            let total = estimate * (mean + variance / mean).powi(3) + variance;
+            inverse_gaussian_cdf(y, mean, mean.powi(3) / total)
         }),
     );
 }
