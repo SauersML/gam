@@ -1,0 +1,72 @@
+"""A predicted survival surface is the fitted law at any time that is asked for.
+
+``predict`` evaluates the law on a grid and ``survival_at`` reads the grid. The grid once ended at
+the time in the predicted row: later times had survival 0 (#896), and a row with a very late time
+made the grid coarse (#1717). At time 0 the baseline has no logarithm: prediction once failed there
+(#1024), or somebody had already failed (#1161).
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+pytest: Any = importlib.import_module("pytest")
+pytest.importorskip("gamfit._rust")
+
+import gamfit
+
+SHAPE = 1.3
+
+
+def sample(rng: np.random.Generator, x: NDArray[np.float64], slope: float) -> NDArray[np.float64]:
+    """Weibull times with the scale exp(0.5 + slope x)."""
+    return np.exp(0.5 + slope * x) * rng.weibull(SHAPE, x.size)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"survival_likelihood": "transformation"},
+        {"survival_likelihood": "weibull"},
+        {"survival_likelihood": "location-scale"},
+        {"family": "royston-parmar"},
+    ],
+    ids=lambda options: next(iter(options.values())),
+)
+def test_a_surface_does_not_depend_on_the_time_in_the_row(options: dict[str, str]) -> None:
+    rng = np.random.default_rng(896)
+    x = rng.uniform(0.0, 1.0, 1000)
+    failure, censoring = sample(rng, x, 1.0), rng.exponential(6.0, x.size)
+    data = {"time": np.minimum(failure, censoring), "event": 1.0 * (failure <= censoring), "x": x}
+    model = gamfit.fit(data, "Surv(time, event) ~ x", **options)
+
+    asked = np.array([0.2, 0.8])
+    times = np.array([0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0])
+    early, late = (
+        model.predict({"time": [end, end], "event": [1.0, 1.0], "x": asked}) for end in (0.1, 120.0)
+    )
+    survival = np.asarray(early.survival_at(times))
+    np.testing.assert_allclose(survival, late.survival_at(times), rtol=0, atol=1e-3)
+    truth = np.exp(-((times / np.exp(0.5 + asked[:, None])) ** SHAPE))
+    np.testing.assert_allclose(survival, truth, rtol=0, atol=0.1)
+    assert np.all(np.diff(survival, axis=1) < 0.0)
+    assert np.all(survival[:, 0] == 1.0)
+    assert np.all(np.asarray(early.cumulative_hazard_at([0.0])) == 0.0)
+
+
+def test_nobody_has_failed_at_time_zero_from_any_cause() -> None:
+    rng = np.random.default_rng(1161)
+    x = rng.uniform(0.0, 1.0, 600)
+    times = np.stack([rng.exponential(12.0, x.size), sample(rng, x, 1.0), sample(rng, x, -1.0)])
+    data = {"time": times.min(axis=0), "event": 1.0 * times.argmin(axis=0), "x": x}
+    model = gamfit.fit(data, "Surv(time, event) ~ x", survival_likelihood="weibull")
+    result = model.predict({"time": [5.0, 5.0], "event": [1.0, 1.0], "x": [0.2, 0.8]})
+    assert isinstance(result, gamfit.results.CompetingRisksPrediction)
+    assert np.asarray(result.times)[0] == 0.0
+    assert np.all(np.asarray(result.overall_survival)[:, 0] == 1.0)
+    for name in ("cif", "hazard", "cumulative_hazard"):
+        assert np.all(np.asarray(getattr(result, name))[:, 0] == 0.0), name

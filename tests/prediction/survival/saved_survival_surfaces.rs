@@ -190,6 +190,11 @@ fn royston_parmar_with_a_linear_term() {
     check("Surv(t0, t1, event) ~ x", &[], &RISING, TIMES);
 }
 
+#[test]
+fn royston_parmar_with_a_smooth() {
+    check("Surv(t0, t1, event) ~ s(x)", &[], &RISING, TIMES);
+}
+
 /// Everyone enters at one time, below every knot of the baseline.
 #[test]
 fn royston_parmar_with_a_smooth_and_one_delayed_entry() {
