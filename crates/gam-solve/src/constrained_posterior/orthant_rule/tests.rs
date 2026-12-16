@@ -508,6 +508,30 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
     );
 }
 
+/// Twelve normals so close to parallel that given the others each keeps down to 1e-4 of its
+/// deviation. Newton's method on the walls themselves ends far from the saddle point there and
+/// leaves the rule untilted, with half as many nodes that count.
+#[test]
+fn a_face_of_nearly_parallel_normals_reaches_its_saddle_point() {
+    let w = Array2::from_shape_fn((12, 12), |(i, j)| {
+        let distance = i.abs_diff(j) as f64 / 5.0;
+        (-0.5 * distance * distance).exp() + if i == j { 1e-9 } else { 0.0 }
+    });
+    let mean = Array1::from_shape_fn(12, |i| 5.0 * (0.9 * i as f64).cos());
+    let walls = ceilings(&[f64::INFINITY; 12]);
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
+    assert!(
+        matches!(rule.nodes.tilt_status, TiltStatus::Converged { .. }),
+        "the face must be tilted: {}",
+        rule.nodes.tilt_status
+    );
+    let mut untilted = OrthantRule::new(&mean, &walls, &w).expect("rule");
+    untilted.nodes.tilt.fill(0.0);
+    let (plain, _) = weight_efficiency(&untilted, 1 << 14);
+    let (tilted, _) = weight_efficiency(&rule, 1 << 14);
+    assert!(tilted > 1.5 * plain, "efficiency {plain:.3} untilted, {tilted:.3} tilted");
+}
+
 /// A two-sided coordinate is tilted like any other.
 #[test]
 fn a_box_face_is_tilted() {
