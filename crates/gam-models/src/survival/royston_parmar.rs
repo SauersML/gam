@@ -2,7 +2,7 @@ use crate::survival::{
     PenaltyBlocks, SurvivalBaselineOffsets, SurvivalMonotonicityPenalty, SurvivalSpec,
     SurvivalTimeCovarInputs, WorkingModelSurvival,
 };
-use ndarray::{Array2, ArrayView1, ArrayView2};
+use ndarray::{Array2, ArrayView1};
 use std::sync::Arc;
 
 /// Per-row inputs for a Royston–Parmar survival model whose log-cumulative-hazard
