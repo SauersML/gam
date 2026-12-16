@@ -166,10 +166,10 @@ impl ResolvedFamilyStrategy {
             (
                 _,
                 InverseLink::Standard(_) | InverseLink::Sas(_) | InverseLink::BetaLogistic(_),
-            ) => self.quadrature_meanvariance(quadctx, eta, se_eta),
+            ) => self.quadrature_meanvariance(eta, se_eta),
             (_, InverseLink::LatentCLogLog(_) | InverseLink::Mixture(_)) => {
                 let mean = self.posterior_mean(quadctx, eta, se_eta)?;
-                let (_, variance) = self.quadrature_meanvariance(quadctx, eta, se_eta)?;
+                let (_, variance) = self.quadrature_meanvariance(eta, se_eta)?;
                 Ok((mean, variance))
             }
         }
@@ -181,12 +181,7 @@ impl ResolvedFamilyStrategy {
     /// Both are moments of the departure `p(η) − p(eta)`. `E[p²] − E[p]²` is smaller
     /// than its terms by about `(p′·se_eta/p)²`, so at a small `se_eta` no digit of
     /// it is left. A node the link refuses makes the variance NaN, not zero.
-    fn quadrature_meanvariance(
-        &self,
-        quadctx: &QuadratureContext,
-        eta: f64,
-        se_eta: f64,
-    ) -> Result<(f64, f64), EstimationError> {
+    fn quadrature_meanvariance(&self, eta: f64, se_eta: f64) -> Result<(f64, f64), EstimationError> {
         let centre = self.inverse_link(eta)?;
         let (shift, square) = normal_expectation_1d_adaptive_pair(eta, se_eta, |x| {
             let departure = self.inverse_link(x).unwrap_or(f64::NAN) - centre;
