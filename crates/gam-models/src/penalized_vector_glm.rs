@@ -27,9 +27,6 @@ use gam_solve::pirls::dense_block_xtwx;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, s};
 use opt::{BacktrackConfig, backtracking_line_search};
 
-/// How often the line search halves a step that does not lower the objective.
-const MAX_BACKTRACKS: usize = 8;
-
 /// The class metric of a penalty `Σ_c λ_c·γ_cᵀSγ_c` on the centered class functions
 /// `γ_c = β_c − β̄` of all `K = M + 1` classes, where the reference has `β_c ≡ 0` (#2344):
 ///
@@ -321,11 +318,7 @@ pub fn fit_penalized_vector_glm<L: VectorLikelihood>(
         let band = rounding(current.objective());
         let ceiling = current.objective() + band;
         let accepted = backtracking_line_search::<_, EstimationError>(
-            BacktrackConfig {
-                contraction: 0.5,
-                max_steps: MAX_BACKTRACKS + 1,
-                ..BacktrackConfig::default()
-            },
+            BacktrackConfig::default(),
             |alpha| {
                 let candidate = evaluate(&current.beta + &(&step * alpha))?;
                 Ok(Some((candidate.objective(), candidate)))
