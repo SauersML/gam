@@ -1,5 +1,0 @@
-mod quality_vs_lme4_mgcv_random_intercept_by_smooth;
-mod quality_vs_mgcv_factor_smooth_fs;
-mod quality_vs_mgcv_factor_smooth_sz;
-mod quality_vs_scam_convex_smooth;
-mod quality_vs_scam_monotone_increasing_smooth;

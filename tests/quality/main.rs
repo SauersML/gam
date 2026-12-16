@@ -4,9 +4,7 @@
 
 mod calibration;
 mod engine;
-mod factors;
 mod families;
 mod manifolds;
 mod misc;
-mod smooths;
 mod survival;
