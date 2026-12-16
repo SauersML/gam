@@ -667,9 +667,10 @@ fn affine_continuation(
 /// The weighted Gram `X_rᵀ W X_r` of each range's columns `r`. A sparse design
 /// is read column by column: a range whose columns share no row gets only its
 /// diagonal `Σ w x²`, any other range the exact products of its column pairs.
-/// A dense or lazy design is streamed in the library's byte-balanced row chunks
-/// (`byte_balanced_row_chunk`), so no `p × p` matrix is formed, and a range
-/// Gram that comes out exactly diagonal is kept as its diagonal.
+/// A dense or lazy design is read in the library's byte-balanced row chunks
+/// (`byte_balanced_row_chunk`), several at once, so no `p × p` matrix is formed.
+/// The chunks' Grams are added in a fixed tree, whatever the number of threads,
+/// and a range Gram that comes out exactly diagonal is kept as its diagonal.
 fn range_grams(
     weights: ArrayView1<'_, f64>,
     design: &DesignMatrix,
