@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **The published standard error of a mean is its posterior standard deviation in every model.**
+  Bernoulli marginal-slope, binomial location-scale and dispersion location-scale models (gamma,
+  negative binomial, beta and Tweedie) published the slope `|dμ/dη|·SE(η)`, which vanishes where the
+  inverse link saturates, so their standard errors of the mean change. The band stays the image of
+  the quantiles of `η`; it is not `mean ± z·SE`, and cannot leave the range of the mean.
+  - A fit under inequality constraints reads its band from the truncated posterior in every class,
+    and a band that cannot add the variance of an extrapolating term refuses it.
+  - Rust: `predict_gam_posterior` and `with_posterior` with a `BandRequest` return one
+    `PosteriorPrediction`. They replace `predict_gamwith_uncertainty`, `resolve_prediction_request`,
+    `PredictableModel` and their option and result structs.
+
 - **`gam predict` and `Model.predict` are one function** (`gam_predict::predict_table`), so they
   return the same columns in the same order. It predicts in parallel row chunks, and its memory beyond
   the table and the answer does not grow with the number of rows. What changes:
