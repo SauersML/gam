@@ -15,7 +15,7 @@
 //!    third and contracted fourth are central differences of its value,
 //!    gradient, Hessian and Hessian.
 
-use super::flex_jet::FlexRowPoint;
+use super::flex_jet::row_expansion::FlexRowPoint;
 use super::*;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
 use crate::test_support::skewed_grid;

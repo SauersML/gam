@@ -22,10 +22,9 @@ use crate::survival::marginal_slope::timewiggle_geometry::{
 };
 use gam_math::nested_dual::{Dual2, JetField};
 
-mod row_expansion;
+pub(crate) mod row_expansion;
 mod taylor;
 
-pub(crate) use row_expansion::FlexRowPoint;
 pub(crate) use taylor::{FlexRowDerivatives, SharedTaylorLayout};
 
 /// Motion of every family-owned scalar entering one FLEX row along one outer
@@ -2223,6 +2222,7 @@ mod moment_engine_tests {
     use super::*;
     use crate::cubic_cell_kernel::DenestedCubicCell;
     use crate::marginal_slope_shared::eval_coeff4_at;
+    use super::row_expansion::FlexRowPoint;
     use super::taylor::{Taylor, TaylorLayout};
 
     impl Jet2 {

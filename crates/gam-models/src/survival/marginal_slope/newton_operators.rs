@@ -221,6 +221,7 @@ impl SurvivalMarginalSlopeFamily {
         options: &BlockwiseFitOptions,
     ) -> Result<Arc<dyn HyperOperator>, String> {
         let slices = block_slices(self, block_states);
+        let primary = flex_primary_slices(self);
         let p_t = slices.time.len();
         let p_m = slices.marginal.len();
         let p_g = slices.slope.len();

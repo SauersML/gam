@@ -5,7 +5,7 @@
 // test scope in-file makes that a claim the compiler enforces.
 #![cfg(test)]
 
-use super::timepoint_exact::flex_jet::FlexRowPoint;
+use super::timepoint_exact::flex_jet::row_expansion::FlexRowPoint;
 use super::*;
 use crate::custom_family::{CustomFamily, ExactOuterDerivativeOrder};
 use approx::assert_relative_eq;
