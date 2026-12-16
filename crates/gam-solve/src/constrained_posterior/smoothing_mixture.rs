@@ -22,10 +22,18 @@
 //! The expansion is the second-order Taylor polynomial of `E_θ[g(θ)]` for
 //! `g = V + (m − m̄)(m − m̄)ᵀ`, and a node rule that integrates every polynomial of
 //! degree three in `δ = θ − θ̂` exactly against `N(0, V_θ)` reproduces it to the
-//! same order. The symmetric rule does, with no tuning constant: with
-//! `V_θ = Σ_m σ_m v_m v_mᵀ` over its `r` resolved directions, the `2r` nodes
-//! `δ = ±√(r σ_m) v_m` at weight `1/(2r)` have mean zero, second moment
-//! `(1/2r)·2·Σ_m r σ_m v_m v_mᵀ = V_θ`, and vanishing odd moments. Each node is
+//! same order. A two-level rule does, with no tuning constant: with `h_i` the
+//! `N` rows of a Sylvester matrix of signs, cut to one column for each of the
+//! `r ≤ N` coordinates of `θ` that vary, the `2N` nodes `δ = ±V_θ^{1/2} h_i` at
+//! equal weight have mean zero, second moment `V_θ^{1/2}(Σ_i h_i h_iᵀ/N)V_θ^{1/2}
+//! = V_θ` since the columns are orthogonal, and vanishing odd moments.
+//!
+//! Every coordinate moves by its own standard deviation at every node, however
+//! many there are. A rule that moves one direction at a time has to move it by
+//! `√r` of them, where the polynomial no longer stands for the law: with ten
+//! smooths it understated the corrected standard error of each by a quarter. And
+//! `V_θ^{1/2}` is block diagonal where `V_θ` is, so a smooth's corrected law does
+//! not change with the smooths that are independent of it. Each node is
 //! one truncated law, whose moments the cubature already serves for any number
 //! of retained rows. So the mixture over the nodes IS the smoothing-corrected
 //! posterior, at every `q`, and it is one object: the fit publishes its
@@ -59,7 +67,7 @@
 //! The mixture is persisted as what rebuilds it, not as its node covariances:
 //! the ambient centre `ĉ`, the scale `φ`, the drifts in root form
 //! `D_k = R_kᵀR_k` (`rank_k × p` each, the shape the penalty roots already
-//! have), and the `2r` node offsets. A node's precision is
+//! have), and the `2N` node offsets. A node's precision is
 //! `M̂ + Σ_k expm1(δ_k) R_kᵀR_k` against the fit's own penalized Hessian `M̂`, so
 //! a dense route factors it directly and a factorized route factors it with the
 //! machinery that already factors `M̂`; both describe one law. Beside those it
@@ -68,8 +76,8 @@
 //! the same node truncations ([`SmoothingMixture::node_truncations`]) in its own
 //! published frame.
 //!
-//! The cost is the node count: `2r` factorizations of a `p × p` precision, with
-//! `r ≤ K` the resolved directions of `V_θ`, and on a factorized route `2r`
+//! The cost is the node count: `2N < 4r` factorizations of a `p × p` precision,
+//! `r` the coordinates of `θ` that vary, and on a factorized route as many
 //! passes of the inverse-diagonal solve the conditional standard errors already
 //! take. Each build logs `r` and the node count.
 
@@ -327,7 +335,7 @@ impl SmoothingMixture {
         let mut theta_covariance = rho_covariance.to_owned();
         gam_linalg::matrix::symmetrize_in_place(&mut theta_covariance);
         let mut offsets = Vec::new();
-        let mut resolved_rank = 0usize;
+        let mut varying = Vec::new();
         if k > 0 {
             let (eigenvalues, eigenvectors) = theta_covariance
                 .eigh(Side::Lower)
@@ -341,22 +349,31 @@ impl SmoothingMixture {
                 ));
             }
             let resolved: Vec<usize> = (0..k).filter(|&index| eigenvalues[index] > band).collect();
-            resolved_rank = resolved.len();
-            let rank = resolved_rank as f64;
-            for &index in &resolved {
-                let step = eigenvectors
-                    .column(index)
-                    .mapv(|value| value * (rank * eigenvalues[index]).sqrt());
-                offsets.push(step.clone());
-                offsets.push(step.mapv(|value| -value));
+            let root = Array2::from_shape_fn((k, k), |(a, b)| {
+                resolved
+                    .iter()
+                    .map(|&m| eigenvectors[[a, m]] * eigenvalues[m].sqrt() * eigenvectors[[b, m]])
+                    .sum::<f64>()
+            });
+            varying = (0..k).filter(|&j| theta_covariance[[j, j]] > band).collect();
+            let rows = if varying.is_empty() { 0 } else { varying.len().next_power_of_two() };
+            for row in 0..rows {
+                let mut offset = Array1::<f64>::zeros(k);
+                for (column, &j) in varying.iter().enumerate() {
+                    let sign = if (row & column).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+                    offset.scaled_add(sign, &root.column(j));
+                }
+                offsets.push(-&offset);
+                offsets.push(offset);
             }
         }
         if offsets.is_empty() {
             offsets.push(Array1::zeros(k));
         }
         log::debug!(
-            "[smoothing-mixture] theta_dimension={k} resolved_directions={resolved_rank} nodes={} \
+            "[smoothing-mixture] theta_dimension={k} varying={} nodes={} \
              (gam#3229): one node-precision factorization per node",
+            varying.len(),
             offsets.len()
         );
 
@@ -1211,6 +1228,44 @@ mod tests {
             "no entry of the curvature term clears the bar, so the interior pin cannot tell the \
              mixture from J V Jt alone"
         );
+    }
+
+    /// Smooths that share neither data nor `θ` variance with the first leave its
+    /// corrected law alone, however many there are.
+    #[test]
+    fn an_independent_smooth_leaves_the_others_corrected_law_alone() {
+        let corrected = |smooths: usize| {
+            let unit = |j: usize| {
+                Array2::from_shape_fn((smooths, smooths), |at| f64::from(u8::from(at == (j, j))))
+            };
+            let mixture = dense_mixture(
+                &(2.0 * Array2::<f64>::eye(smooths)),
+                &Array1::from_shape_fn(smooths, |j| 0.5 + j as f64),
+                &(0..smooths).map(unit).collect::<Vec<_>>(),
+                // The first two variances are tied, so the eigenvectors of `V_θ`
+                // may mix them.
+                &Array2::from_diag(&Array1::from_shape_fn(smooths, |j| 1.0 + (j / 2) as f64)),
+                &LinearInequalityConstraints::new(
+                    Array2::from_shape_fn((1, smooths), |(_, j)| f64::from(u8::from(j == 0))),
+                    array![0.0],
+                )
+                .expect("one nonnegativity row"),
+            );
+            let covariance = mixture.covariance().expect("a dense route forms the covariance");
+            (mixture.mean()[0], covariance[[0, 0]], mixture.node_count())
+        };
+        let (mean, variance, nodes) = corrected(1);
+        assert_eq!(nodes, 2);
+        for (smooths, nodes) in [(2, 4), (3, 8), (10, 32)] {
+            let (others_mean, others_variance, count) = corrected(smooths);
+            assert_eq!(count, nodes);
+            let band = accumulation_band(16 * count, 1.0);
+            assert!((others_mean - mean).abs() <= band, "{smooths} smooths: {others_mean} {mean}");
+            assert!(
+                (others_variance - variance).abs() <= band,
+                "{smooths} smooths: {others_variance} {variance}"
+            );
+        }
     }
 
     /// With no resolved θ direction the mixture is the one law at the mode: the
