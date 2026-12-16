@@ -14,7 +14,7 @@ use super::row_kernel::{
 use super::*;
 use crate::custom_family::{BlockwiseFitOptions, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-use gam_model_api::families::custom_family::IndependentOuterSearch;
+use gam_problem::custom_family::IndependentOuterSearch;
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
 use std::sync::{Arc, Mutex};

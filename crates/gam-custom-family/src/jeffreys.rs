@@ -149,33 +149,23 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
 /// at zero there, for a family whose Jeffreys information is that Hessian. Another information
 /// (gam#1020) has another spectrum.
 ///
-/// Products with `H` bound its extreme eigenvalues first, so a well-conditioned fit on a
-/// matrix-free source forms nothing dense. Where the bounds decide nothing, `H` is formed and
-/// its own spectrum decides (#1389). `false` proves nothing, and the term is then formed.
+/// `false` proves nothing, and the term is then formed.
 pub(crate) fn jeffreys_term_skippable_for_source(
     source: &JointHessianSource,
     total_p: usize,
 ) -> Result<bool, CustomFamilyError> {
-    // `gam-solve` states the pre-check over rendered errors (gam#2689).
-    let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-        match source {
-            JointHessianSource::Dense(matrix) => Ok(matrix.dot(v)),
-            JointHessianSource::Operator(operator) => {
-                operator.apply(v).map_err(|error| error.to_string())
-            }
-        }
-    };
-    // A formation the dense budget or a non-finite entry refuses decides nothing.
+    // `gam-solve` states the pre-check over rendered errors (gam#2689). A formation that the dense
+    // budget or a non-finite entry refuses decides nothing.
     let dense = || -> Result<Option<Array2<f64>>, String> {
         crate::joint_newton::materialize_joint_hessian_source(
             source,
             total_p,
-            "Jeffreys exact conditioning pre-check",
+            "Jeffreys conditioning pre-check",
         )
         .map(Some)
         .map_err(|error| error.to_string())
     };
-    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(hv, total_p, dense)
+    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(total_p, dense)
         .map_err(CustomFamilyError::trial_point)
 }
 

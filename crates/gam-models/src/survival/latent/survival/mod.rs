@@ -85,7 +85,7 @@ pub enum LatentSurvivalError {
     UnsupportedConfiguration { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     LatentSurvivalError {
         InvalidFrailty,
         InvalidDataset,

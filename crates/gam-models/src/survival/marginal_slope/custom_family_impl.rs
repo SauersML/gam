@@ -4,7 +4,7 @@
 //! constraints, and post-update feasibility).
 
 use super::*;
-use gam_model_api::families::custom_family::CoefficientModeRefusal;
+use gam_problem::custom_family::CoefficientModeRefusal;
 use gam_problem::ConstraintSet;
 
 /// [`SurvivalMarginalSlopeFamily`]'s contracted trace Hessian prepared at ONE coefficient
