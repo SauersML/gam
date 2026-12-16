@@ -1,26 +1,9 @@
-use ndarray::{Array1, ArrayView1};
+use ndarray::ArrayView1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SigmaJet1 {
     pub sigma: f64,
     pub d1: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SigmaJet3 {
-    pub sigma: f64,
-    pub d1: f64,
-    pub d2: f64,
-    pub d3: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SigmaJet4 {
-    pub sigma: f64,
-    pub d1: f64,
-    pub d2: f64,
-    pub d3: f64,
-    pub d4: f64,
 }
 
 /// Exact exponential link on the native `f64` range.
@@ -133,62 +116,6 @@ pub fn exp_sigma_eta_for_sigma_scalar(sigma: f64) -> f64 {
         "exp sigma inverse link: sigma must be positive (got sigma={sigma})"
     );
     sigma.ln()
-}
-
-#[inline]
-pub(crate) fn exp_sigma_jet3_scalar(eta: f64) -> SigmaJet3 {
-    let jet = exp_sigma_jet4_scalar(eta);
-    SigmaJet3 {
-        sigma: jet.sigma,
-        d1: jet.d1,
-        d2: jet.d2,
-        d3: jet.d3,
-    }
-}
-
-pub fn exp_sigma_derivs_up_to_third(
-    eta: ArrayView1<'_, f64>,
-) -> (Array1<f64>, Array1<f64>, Array1<f64>, Array1<f64>) {
-    let n = eta.len();
-    let mut sigma = Array1::<f64>::uninit(n);
-    let mut d1 = Array1::<f64>::uninit(n);
-    let mut d2 = Array1::<f64>::uninit(n);
-    let mut d3 = Array1::<f64>::uninit(n);
-    for i in 0..n {
-        let jet = exp_sigma_jet3_scalar(eta[i]);
-        sigma[i].write(jet.sigma);
-        d1[i].write(jet.d1);
-        d2[i].write(jet.d2);
-        d3[i].write(jet.d3);
-    }
-    // SAFETY: every slot in each length-`n` output is written exactly once by
-    // the loop over `0..n` before `assume_init`.
-    unsafe {
-        (
-            sigma.assume_init(),
-            d1.assume_init(),
-            d2.assume_init(),
-            d3.assume_init(),
-        )
-    }
-}
-
-#[inline]
-pub(crate) fn exp_sigma_jet4_scalar(eta: f64) -> SigmaJet4 {
-    let sigma = safe_exp(eta);
-    SigmaJet4 {
-        sigma,
-        d1: sigma,
-        d2: sigma,
-        d3: sigma,
-        d4: sigma,
-    }
-}
-
-#[inline]
-pub fn exp_sigma_derivs_up_to_fourth_scalar(eta: f64) -> (f64, f64, f64, f64, f64) {
-    let jet = exp_sigma_jet4_scalar(eta);
-    (jet.sigma, jet.d1, jet.d2, jet.d3, jet.d4)
 }
 
 /// The location-scale noise link is σ = b + exp(η), with the lower bound `b`
@@ -417,18 +344,6 @@ mod tests {
         assert_eq!(safe_exp(f64::MIN), 0.0);
         assert!((safe_exp(1.0) - 1.0_f64.exp()).abs() < 1e-15);
         assert!((safe_exp(-5.0) - (-5.0_f64).exp()).abs() < 1e-15);
-    }
-
-    #[test]
-    fn exp_sigma_derivatives_match_exact_exp_in_far_tails() {
-        for &eta in &[709.0, -745.0] {
-            let (sigma, d1, d2, d3, d4) = exp_sigma_derivs_up_to_fourth_scalar(eta);
-            assert_eq!(sigma, eta.exp());
-            assert_eq!(d1, sigma);
-            assert_eq!(d2, sigma);
-            assert_eq!(d3, sigma);
-            assert_eq!(d4, sigma);
-        }
     }
 
     #[test]
