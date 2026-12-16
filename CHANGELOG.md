@@ -21,6 +21,9 @@
   now come from the same evaluator. **Refit any such model saved by an earlier version**: its
   coefficients are stored in the rotated order, and nothing in the saved file says so. Models whose
   cyclic design was built in memory are not affected.
+- **The second penalty of a thin-plate smooth reports its strength in the right units.** Its
+  scale left out the factor it had been divided by before the smooth was centered. A single fit
+  does not change; a strength shared by several fits does.
 - **One-dimensional splines are defined the same way at and beyond the ends of their knots.** The
   last row of an open knot vector whose end knot is repeated was all zeros and is now the limit from
   the inside. Derivatives at an end are the one-sided derivative there, not the value at a

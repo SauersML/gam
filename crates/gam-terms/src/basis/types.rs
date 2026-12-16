@@ -1785,6 +1785,10 @@ pub enum PenaltySource {
         penalized_margins: Vec<usize>,
     },
     TensorGlobalRidge,
+    /// The jet energy of a measure-jet smooth at one scale of its band.
+    MeasureJetScale {
+        level: usize,
+    },
     Other(String),
 }
 

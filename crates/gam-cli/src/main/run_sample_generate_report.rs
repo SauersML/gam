@@ -637,14 +637,9 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                             else {
                                 break;
                             };
-                            let gam::basis::PenaltySource::Other(label) = &info.penalty.source
+                            let gam::basis::PenaltySource::MeasureJetScale { level } =
+                                info.penalty.source
                             else {
-                                continue;
-                            };
-                            let Some(level_txt) = label.strip_prefix("measure_jet_scale_") else {
-                                continue;
-                            };
-                            let Ok(level) = level_txt.parse::<usize>() else {
                                 continue;
                             };
                             let Some(&c_raw) = raw_penalty_normalization_scales.get(level) else {

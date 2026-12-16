@@ -2180,6 +2180,42 @@ pub(crate) fn rebuild_metric_consistent_ridge(
     )?))
 }
 
+/// Give each null-space ridge of a smooth the null space of all its curvature.
+///
+/// A restriction `Zᵀ R Z` of the ridge is not the ridge of the restricted smooth: the chart `Z`
+/// drops directions and does not preserve norms, so it would also charge directions that the
+/// curvature charges (#1266, #1476). The curvature is the sum over the smooth's `Primary`
+/// penalties in their own units: `bs="sz"` has one for every level. A smooth without any, such as
+/// a Wahba sphere on two centers, is null everywhere, and its ridge is right as it stands. Where
+/// the curvature leaves nothing free the ridge becomes zero, which
+/// [`filter_penalty_candidates`] drops.
+pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
+    let is_ridge = |candidate: &PenaltyCandidate| {
+        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
+    };
+    if !candidates.iter().any(is_ridge) {
+        return Ok(());
+    }
+    let physical = |candidate: &PenaltyCandidate| {
+        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
+    };
+    let curvature = candidates
+        .iter()
+        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
+        .map(physical)
+        .collect::<Result<Vec<_>, _>>()?;
+    if curvature.is_empty() {
+        return Ok(());
+    }
+    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
+    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
+        let ridge = rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?
+            .unwrap_or_else(|| ConstructiveQuadratic::zero(curvature.nrows()));
+        *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
+    }
+    Ok(())
+}
+
 /// Auto-shrink a requested B-spline configuration to the largest feasible
 /// `(num_internal_knots, degree)` that the available data can support.
 ///

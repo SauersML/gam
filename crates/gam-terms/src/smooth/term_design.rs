@@ -3048,12 +3048,8 @@ fn frozen_global_orthogonality(termspec: &SmoothTermSpec) -> Option<&Array2<f64>
 /// The collection build and the outer search's rebuild of a single term both come here, so a
 /// rebuilt term is in its collection's gauge.
 ///
-/// The restriction of a null-space ridge is not the ridge of the restricted null space: the
-/// gauge `Z` drops directions and does not preserve norms, so `Zᵀ R Z` would also charge
-/// directions the curvature penalties charge (#1266, #1476). Each ridge is therefore rebuilt
-/// on the null space of the restricted curvature, which is the sum over the term's `Primary`
-/// penalties: `bs="sz"` has one for every level. A term with none, such as a Wahba sphere on
-/// two centers, is null everywhere, and its restricted ridge is right as it stands.
+/// Each null-space ridge is rebuilt on the null space of the restricted curvature
+/// ([`crate::basis::rebuild_null_ridges`]).
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
     coefficient_gauge: Option<&gam_problem::Gauge>,
@@ -3082,35 +3078,8 @@ fn penalty_candidates_under_collection_gauge(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let is_ridge = |candidate: &PenaltyCandidate| {
-        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-    };
-    if coefficient_gauge.is_none() || !candidates.iter().any(is_ridge) {
-        return Ok(candidates);
-    }
-    let physical = |candidate: &PenaltyCandidate| {
-        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
-    };
-    let curvature = candidates
-        .iter()
-        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
-        .map(physical)
-        .collect::<Result<Vec<_>, _>>()?;
-    if curvature.is_empty() {
-        return Ok(candidates);
-    }
-    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
-    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
-        let ridge =
-            crate::basis::rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?;
-        // Curvature of full rank leaves nothing to shrink, and the filter drops a zero.
-        (candidate.matrix, candidate.normalization_scale) = match ridge {
-            Some(ridge) => {
-                let (_, scale) = normalize_penalty_in_constrained_space(ridge.dense())?;
-                (ridge.scaled(1.0 / scale, "normalized null-space ridge")?, scale)
-            }
-            None => (ConstructiveQuadratic::zero(curvature.nrows()), 1.0),
-        };
+    if coefficient_gauge.is_some() {
+        crate::basis::rebuild_null_ridges(&mut candidates)?;
     }
     Ok(candidates)
 }
