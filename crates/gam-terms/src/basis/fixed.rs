@@ -1,0 +1,375 @@
+//! A basis with its knots or centers in place, outside a fit.
+//!
+//! A row of a design depends on its own point alone, so the design, its derivatives and the
+//! penalty describe one function whatever points they are asked at.
+
+use super::*;
+use gam_linalg::matrix::dense_rowwise_kronecker;
+
+pub enum FixedBasis {
+    BSpline {
+        knots: Array1<f64>,
+        degree: usize,
+        penalty_order: usize,
+    },
+    /// Splines on a circle, with evenly spaced knots.
+    ClosedBSpline {
+        /// Where the circle starts and ends.
+        domain: (f64, f64),
+        functions: usize,
+        degree: usize,
+        penalty_order: usize,
+    },
+    /// The products of one function of each axis; the function of the last axis varies fastest.
+    Tensor(Vec<FixedBasis>),
+    Duchon(FixedDuchonBasis),
+    /// One kernel function per center.
+    Matern {
+        centers: Array2<f64>,
+        nu: MaternNu,
+        length_scale: f64,
+    },
+    /// Functions of a latitude and a longitude. The centers of `spec` are given ones.
+    Sphere {
+        spec: SphericalSplineBasisSpec,
+        functions: usize,
+    },
+}
+
+impl FixedBasis {
+    pub fn bspline(
+        knots: Array1<f64>,
+        degree: usize,
+        penalty_order: usize,
+    ) -> Result<Self, BasisError> {
+        validate_knots_for_degree(knots.view(), degree)?;
+        Ok(Self::BSpline {
+            knots,
+            degree,
+            penalty_order,
+        })
+    }
+
+    pub fn closed_bspline(
+        domain: (f64, f64),
+        functions: usize,
+        degree: usize,
+        penalty_order: usize,
+    ) -> Result<Self, BasisError> {
+        let (start, end) = domain;
+        if !(start.is_finite() && end.is_finite() && start < end) {
+            crate::bail_invalid_basis!(
+                "a closed spline needs a positive period, got the circle from {start} to {end}"
+            );
+        }
+        if functions <= degree {
+            crate::bail_invalid_basis!(
+                "a closed spline of degree {degree} needs at least {} knots, got {functions}",
+                degree + 1
+            );
+        }
+        Ok(Self::ClosedBSpline {
+            domain,
+            functions,
+            degree,
+            penalty_order,
+        })
+    }
+
+    pub fn matern(
+        centers: Array2<f64>,
+        nu: MaternNu,
+        length_scale: f64,
+    ) -> Result<Self, BasisError> {
+        if !(length_scale.is_finite() && length_scale > 0.0) {
+            crate::bail_invalid_basis!("length_scale must be a positive number, got {length_scale}");
+        }
+        if centers.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_basis!("the centers must be finite numbers");
+        }
+        Ok(Self::Matern {
+            centers,
+            nu,
+            length_scale,
+        })
+    }
+
+    pub fn sphere(spec: SphericalSplineBasisSpec) -> Result<Self, BasisError> {
+        // The width of given centers or of a given degree does not depend on the points.
+        let functions = spherical_spline_basis_width(&spec, 0)?;
+        Ok(Self::Sphere { spec, functions })
+    }
+
+    /// How many coordinates a point has.
+    pub fn dim(&self) -> usize {
+        match self {
+            Self::BSpline { .. } | Self::ClosedBSpline { .. } => 1,
+            Self::Tensor(margins) => margins.len(),
+            Self::Duchon(basis) => basis.dim(),
+            Self::Matern { centers, .. } => centers.ncols(),
+            Self::Sphere { .. } => 2,
+        }
+    }
+
+    /// How many columns the design has.
+    pub fn columns(&self) -> usize {
+        match self {
+            Self::BSpline { knots, degree, .. } => knots.len() - degree - 1,
+            Self::ClosedBSpline { functions, .. } | Self::Sphere { functions, .. } => *functions,
+            Self::Tensor(margins) => margins.iter().map(Self::columns).product(),
+            Self::Duchon(basis) => basis.columns(),
+            Self::Matern { centers, .. } => centers.nrows(),
+        }
+    }
+
+    /// The matrix `S` for which `βᵀSβ` is the roughness of the function with the coefficients `β`.
+    pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
+        match self {
+            Self::BSpline {
+                knots,
+                degree,
+                penalty_order,
+            } => bspline_derivative_penalty_matrix(knots.view(), *degree, *penalty_order),
+            Self::ClosedBSpline {
+                domain,
+                functions,
+                degree,
+                penalty_order,
+            } => cyclic_bspline_derivative_penalty_matrix(
+                *degree,
+                *functions,
+                domain.1 - domain.0,
+                *penalty_order,
+            ),
+            Self::Tensor(_) => crate::bail_invalid_basis!(
+                "a tensor product has one penalty for each axis; take the penalty of a margin"
+            ),
+            Self::Duchon(basis) => basis.penalty(),
+            Self::Matern { centers, .. } => {
+                Ok(self.partials(centers.view(), 0)?.index_axis_move(Axis(2), 0))
+            }
+            Self::Sphere { spec, .. } => {
+                let anywhere = Array2::<f64>::zeros((1, 2));
+                let built = build_spherical_spline_basis(anywhere.view(), spec)?;
+                let roughness = built
+                    .active_penalties
+                    .into_iter()
+                    .find(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
+                    .ok_or_else(|| {
+                        BasisError::InvalidInput("this sphere basis has no roughness".to_string())
+                    })?;
+                Ok(roughness.matrix * roughness.info.normalization_scale)
+            }
+        }
+    }
+
+    /// The partial derivatives of one `order` (0, 1 or 2) at the rows of `points`,
+    /// `(rows, columns, dim^order)`. The base-`dim` digits of the last index are the axes.
+    pub fn partials(
+        &self,
+        points: ArrayView2<'_, f64>,
+        order: usize,
+    ) -> Result<Array3<f64>, BasisError> {
+        if points.ncols() != self.dim() {
+            crate::bail_dim_basis!(
+                "this basis takes {} coordinates, got {}",
+                self.dim(),
+                points.ncols()
+            );
+        }
+        if order > 2 {
+            crate::bail_invalid_basis!("a basis has derivatives up to the second, not {order}");
+        }
+        match self {
+            Self::BSpline { knots, degree, .. } => {
+                let options = match order {
+                    0 => BasisOptions::value(),
+                    1 => BasisOptions::first_derivative(),
+                    _ => BasisOptions::second_derivative(),
+                };
+                let source = KnotSource::Provided(knots.view());
+                let (design, _) = create_basis::<Dense>(points.column(0), source, *degree, options)?;
+                Ok(std::sync::Arc::unwrap_or_clone(design).insert_axis(Axis(2)))
+            }
+            Self::ClosedBSpline {
+                domain,
+                functions,
+                degree,
+                ..
+            } => {
+                if order == 0 {
+                    let design = periodic_bspline_basis_dense_via_spec(
+                        points.column(0),
+                        *domain,
+                        *degree,
+                        *functions,
+                    )?;
+                    return Ok(design.insert_axis(Axis(2)));
+                }
+                periodic_bspline_derivative_nd(points, *domain, *degree, *functions, order)
+            }
+            Self::Tensor(margins) => {
+                let dim = margins.len();
+                let mut parts = Vec::with_capacity(dim);
+                for (axis, margin) in margins.iter().enumerate() {
+                    let point = points.slice(s![.., axis..axis + 1]);
+                    let orders = (0..=order).map(|order| {
+                        Ok(margin.partials(point, order)?.index_axis_move(Axis(2), 0))
+                    });
+                    parts.push(orders.collect::<Result<Vec<_>, BasisError>>()?);
+                }
+                let count = dim.pow(order as u32);
+                let mut out = Array3::zeros((points.nrows(), self.columns(), count));
+                for (index, mut partial) in out.axis_iter_mut(Axis(2)).enumerate() {
+                    let mut orders = vec![0; dim];
+                    for place in 0..order {
+                        orders[index / dim.pow(place as u32) % dim] += 1;
+                    }
+                    let mut product = Array2::<f64>::ones((points.nrows(), 1));
+                    for (part, &order) in parts.iter().zip(&orders) {
+                        product = dense_rowwise_kronecker(product.view(), part[order].view());
+                    }
+                    partial.assign(&product);
+                }
+                Ok(out)
+            }
+            Self::Duchon(basis) => basis.partials(points, order),
+            Self::Matern {
+                centers,
+                nu,
+                length_scale,
+            } => {
+                let centers = centers.view();
+                match order {
+                    0 => Ok(matern_design_nd(points, centers, *length_scale, *nu, None)?
+                        .insert_axis(Axis(2))),
+                    1 => matern_input_location_jet_nd(points, centers, *length_scale, *nu, None),
+                    _ => flatten_axes(matern_input_location_hessian_nd(
+                        points,
+                        centers,
+                        *length_scale,
+                        *nu,
+                        None,
+                    )?),
+                }
+            }
+            Self::Sphere { spec, .. } => match order {
+                0 => Ok(build_spherical_spline_basis(points, spec)?
+                    .design
+                    .to_dense()
+                    .insert_axis(Axis(2))),
+                1 => spherical_spline_design_jet(points, spec),
+                _ => flatten_axes(spherical_spline_design_hessian(points, spec)?),
+            },
+        }
+    }
+}
+
+/// Second derivatives with their two axes written as one.
+fn flatten_axes(hessian: Array4<f64>) -> Result<Array3<f64>, BasisError> {
+    let (rows, columns, dim, _) = hessian.dim();
+    hessian
+        .into_shape_with_order((rows, columns, dim * dim))
+        .map_err(|error| BasisError::DimensionMismatch(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scattered(rows: usize, dim: usize, phase: f64) -> Array2<f64> {
+        Array2::from_shape_fn((rows, dim), |(i, a)| {
+            0.5 + 0.4 * (((i * dim + a + 1) as f64) * 2.317 + phase).sin()
+        })
+    }
+
+    fn sphere(degree: Option<usize>) -> FixedBasis {
+        FixedBasis::sphere(SphericalSplineBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(scattered(7, 2, 0.6) * 2.0 - 1.0),
+            penalty_order: 3,
+            double_penalty: false,
+            radians: true,
+            method: match degree {
+                Some(_) => SphereMethod::Harmonic,
+                None => SphereMethod::Wahba,
+            },
+            max_degree: degree,
+            wahba_kernel: SphereWahbaKernel::Sobolev,
+            identifiability: SphericalSplineIdentifiability::CenterSumToZero,
+            adaptive_degree: false,
+        })
+        .expect("a sphere basis")
+    }
+
+    fn bases() -> Vec<FixedBasis> {
+        let open = |degree: usize| {
+            let mut knots = vec![0.0; degree + 1];
+            knots.extend([0.3, 0.6]);
+            knots.extend(vec![1.0; degree + 1]);
+            FixedBasis::bspline(Array1::from(knots), degree, 2).expect("an open spline")
+        };
+        let closed =
+            || FixedBasis::closed_bspline((-0.1, 1.4), 6, 3, 2).expect("a closed spline");
+        let duchon = FixedDuchonBasis::new(scattered(9, 2, 0.0).view(), 2, &[None, None], None, None);
+        vec![
+            open(3),
+            closed(),
+            FixedBasis::Tensor(vec![open(3), closed(), open(2)]),
+            FixedBasis::Duchon(duchon.expect("a Duchon spline")),
+            FixedBasis::matern(scattered(6, 2, 0.2), MaternNu::FiveHalves, 0.8)
+                .expect("a Matérn basis"),
+            sphere(None),
+            sphere(Some(3)),
+        ]
+    }
+
+    #[test]
+    fn each_order_is_the_central_difference_of_the_one_below() {
+        for (index, basis) in bases().iter().enumerate() {
+            let dim = basis.dim();
+            let points = scattered(5, dim, 1.0);
+            let h = 1e-5;
+            for order in 1..=2 {
+                let exact = basis.partials(points.view(), order).expect("the derivatives");
+                let below = dim.pow(order as u32 - 1);
+                assert_eq!(exact.dim(), (5, basis.columns(), below * dim));
+                for axis in 0..dim {
+                    let shifted = |sign: f64| {
+                        let mut points = points.clone();
+                        points.column_mut(axis).mapv_inplace(|value| value + sign * h);
+                        basis.partials(points.view(), order - 1).expect("shifted values")
+                    };
+                    let difference = (shifted(1.0) - shifted(-1.0)) / (2.0 * h);
+                    for ((row, column, partial), &difference) in difference.indexed_iter() {
+                        let exact = exact[[row, column, partial * dim + axis]];
+                        assert!(
+                            (exact - difference).abs() < 1e-5 * (1.0 + exact.abs()),
+                            "basis {index}, order {order}, axis {axis}, row {row}, column {column}: \
+                             {exact}, difference {difference}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_penalty_is_symmetric_and_no_function_has_a_negative_roughness() {
+        for (index, basis) in bases().iter().enumerate() {
+            if matches!(basis, FixedBasis::Tensor(_)) {
+                assert!(basis.penalty().is_err());
+                continue;
+            }
+            let penalty = basis.penalty().expect("the penalty");
+            assert_eq!(penalty.dim(), (basis.columns(), basis.columns()));
+            let size = penalty.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+            assert!((&penalty - &penalty.t()).iter().all(|gap| gap.abs() < 1e-10 * size));
+            for phase in 0..4 {
+                let beta =
+                    Array1::from_shape_fn(basis.columns(), |j| (1.3 * j as f64 + phase as f64).cos());
+                let roughness = beta.dot(&penalty.dot(&beta));
+                assert!(roughness > -1e-10 * size, "basis {index}: {roughness}");
+            }
+        }
+    }
+}

@@ -249,7 +249,11 @@ impl FixedDuchonBasis {
 
     /// All partial derivatives of one `order`, `(rows, columns, d^order)`: the axes of a partial
     /// are the base-`d` digits of its index.
-    fn partials(&self, t: ArrayView2<'_, f64>, order: usize) -> Result<Array3<f64>, BasisError> {
+    pub(crate) fn partials(
+        &self,
+        t: ArrayView2<'_, f64>,
+        order: usize,
+    ) -> Result<Array3<f64>, BasisError> {
         let dim = self.closed.len();
         if t.ncols() != dim {
             crate::bail_dim_basis!(
@@ -499,7 +503,10 @@ mod tests {
             let second = basis
                 .hessian(points.view())
                 .expect("the second derivatives");
-            let bend = second.slice(s![.., .., 0, 0]).dot(&beta);
+            let bend = second
+                .index_axis(Axis(3), 0)
+                .index_axis_move(Axis(2), 0)
+                .dot(&beta);
             let integral = bend
                 .iter()
                 .enumerate()

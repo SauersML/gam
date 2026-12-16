@@ -47,6 +47,9 @@ pub(crate) const DEFAULT_BSPLINE_DEGREE: usize = 3;
 /// convention.
 pub(crate) const DEFAULT_PENALTY_ORDER: usize = 2;
 
+/// The smoothness of a Matérn smooth without a `nu=`.
+pub(crate) const DEFAULT_MATERN_NU: MaternNu = MaternNu::FiveHalves;
+
 /// Admissible `lmax=` for the truncated Wahba sphere kernels, matching the
 /// documented range on [`SphereWahbaKernel::SobolevTruncated`]. The lower end
 /// keeps at least a few degrees of resolution; the upper end is the bound the
@@ -2865,6 +2868,46 @@ pub(crate) fn build_smooth_basis(
         });
     }
 
+    // Given centers fix the number of centers, so the builder below takes the term as one with
+    // that count and the centers then replace the ones it would have placed.
+    if let Some(centers) = options.get("centers").filter(|raw| strip_list_wrapper(raw).is_some()) {
+        let centers = parse_number_rows("centers", centers)?;
+        if centers.ncols() != cols.len() {
+            return Err(TermBuilderError::invalid_option(format!(
+                "centers= has {} coordinates per center, but the smooth of {} has {}",
+                centers.ncols(),
+                vars.join(", "),
+                cols.len()
+            ))
+            .to_string());
+        }
+        let mut counted = options.clone();
+        counted.insert("centers".to_string(), centers.nrows().to_string());
+        let mut basis = build_smooth_basis(kind, vars, cols, &counted, ds, inference_notes)?;
+        let strategy = match &mut basis {
+            SmoothBasisSpec::ThinPlate { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::ConstantCurvature { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::MeasureJet { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Matern { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Duchon { spec, .. } => match &mut spec.center_strategy {
+                CenterStrategy::DuchonSpectral { knots, .. } => knots.as_mut(),
+                strategy => strategy,
+            },
+            SmoothBasisSpec::Sphere { spec, .. } if matches!(spec.method, SphereMethod::Wahba) => {
+                &mut spec.center_strategy
+            }
+            _ => {
+                return Err(TermBuilderError::invalid_option(format!(
+                    "the smooth of {} has no centers to give",
+                    vars.join(", ")
+                ))
+                .to_string());
+            }
+        };
+        *strategy = CenterStrategy::UserProvided(centers);
+        return Ok(basis);
+    }
+
     let smooth_double_penalty = option_bool(options, "double_penalty")?.unwrap_or(true);
     let type_opt = resolve_smooth_type_name(kind, cols.len(), options);
 
@@ -3865,7 +3908,10 @@ pub(crate) fn build_smooth_basis(
             } else {
                 auto_spatial_center_strategy(centers, cols.len())
             };
-            let nu = parse_matern_nu(options.get("nu").map(String::as_str).unwrap_or("5/2"))?;
+            let nu = match options.get("nu") {
+                Some(raw) => parse_matern_nu(raw)?,
+                None => DEFAULT_MATERN_NU,
+            };
             // The exponential (ν = 1/2) Matérn kernel has a singular Laplacian
             // at zero in d ≥ 2, so the operator-collocation penalty machinery
             // hits a non-invertible matrix during fit. Surface the cause
@@ -6336,6 +6382,32 @@ fn strip_list_wrapper(raw: &str) -> Option<&str> {
         })
 }
 
+/// `[[a, b], [c, d]]`, one list per row, as a matrix.
+fn parse_number_rows(key: &str, raw: &str) -> Result<Array2<f64>, String> {
+    let shape_error = || {
+        TermBuilderError::invalid_option(format!(
+            "{key}= must be a list with one list of numbers per row, such as [[0, 1], [2, 3]]"
+        ))
+        .to_string()
+    };
+    let rows = split_top_level_commas(strip_list_wrapper(raw).ok_or_else(shape_error)?)
+        .into_iter()
+        .map(|row| {
+            let row = split_top_level_commas(strip_list_wrapper(row).ok_or_else(shape_error)?);
+            row.into_iter().map(parse_numeric_expr).collect()
+        })
+        .collect::<Result<Vec<Vec<f64>>, String>>()?;
+    let columns = rows.first().map_or(0, Vec::len);
+    if columns == 0 || rows.iter().any(|row| row.len() != columns) {
+        return Err(shape_error());
+    }
+    let matrix = Array2::from_shape_fn((rows.len(), columns), |(i, j)| rows[i][j]);
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return Err(shape_error());
+    }
+    Ok(matrix)
+}
+
 /// Split on the commas of `raw` that are not nested inside brackets or
 /// parentheses, so `[0, 1], none` splits into `[0, 1]` and `none`.
 fn split_top_level_commas(raw: &str) -> Vec<&str> {
@@ -6571,7 +6643,7 @@ pub(crate) fn parse_periodic_domain_1d(
     Ok((start, end - start))
 }
 
-fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
+pub(crate) fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
     let trimmed = raw.trim();
     let lowered = trimmed.to_ascii_lowercase();
     // Exact spellings of the half-integer smoothnesses that have closed-form
