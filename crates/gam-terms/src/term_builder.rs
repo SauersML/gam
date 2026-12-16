@@ -2562,18 +2562,12 @@ pub(crate) fn build_smooth_basis(
             } else {
                 auto_spatial_center_strategy(centers, cols.len())
             };
-            // `include_intercept` appends a constant column to a KERNEL basis
-            // that has no polynomial null space of its own — which is exactly
-            // what the Matérn basis is, and exactly what the thin-plate basis is
-            // not: a TPS ships its polynomial null space (constant and linear)
-            // by construction, sized by
-            // `thin_plate_polynomial_basis_dimension`. An appended constant
-            // would therefore be exactly collinear with a column already in the
-            // span. The option was whitelisted here anyway and read by nothing,
-            // so it was accepted and silently discarded (#2781's family).
+            // Whitelisted so that the refusal can say why; matern() takes it.
             if options.contains_key("include_intercept") {
                 return Err(TermBuilderError::unsupported_feature(
-                    "thinplate() does not support include_intercept: the thin-plate basis already                      spans its polynomial null space (the constant and linear terms), so an                      appended constant column would be exactly collinear with it. matern() takes                      the option because its kernel basis carries no polynomial null space.",
+                    "thinplate() does not take include_intercept: a thin-plate basis already \
+                     contains the constant and linear functions, so another constant column \
+                     would repeat one of them",
                 )
                 .to_string());
             }

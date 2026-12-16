@@ -1090,7 +1090,7 @@ impl AnalyticPenalty for ParametricRowPrecisionPriorPenalty {
         let log_slope_upper = (LOG_STRENGTH_MAX - log_dist2).min(LOG_STRENGTH_MAX);
         if !(log_slope_lower < log_slope_upper) {
             return Err(format!(
-                "parametric row-precision auxiliary rows reach a squared distance of                  exp({log_dist2}), which leaves its slope coordinate no strength interval"
+                "parametric row-precision auxiliary rows reach a squared distance of exp({log_dist2}), which leaves its slope coordinate no strength interval"
             ));
         }
         let slope_lower = gam_math::special::softplus_inverse(
@@ -1135,7 +1135,7 @@ impl AnalyticPenalty for ParametricRowPrecisionPriorPenalty {
             let (mu_lower, mu_upper) = (column_max - reach, column_min + reach);
             if !(mu_lower < mu_upper) {
                 return Err(format!(
-                    "parametric row-precision auxiliary axis {a} spans more than the                      representable squared distance, leaving its mean coordinate no interval"
+                    "parametric row-precision auxiliary axis {a} spans more than the representable squared distance, leaving its mean coordinate no interval"
                 ));
             }
             for k in 0..self.mu.nrows() {

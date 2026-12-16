@@ -335,7 +335,7 @@ impl IsometryPenalty {
     #[must_use = "invalid learnable-weight requests must be handled"]
     pub fn with_learnable_weight(self) -> Result<Self, String> {
         Err(format!(
-            "isometry cannot own a learnable strength: ∂P/∂ρ_iso = P ≥ 0 at every target,              and the prior mass that would make the optimum interior is an integral over              the pullback metric JᵀWJ rather than over the latent coordinates this value              is a function of. Selecting μ_iso against the unnormalized energy sends it to              the lower face, removing the gauge fix the penalty exists for while the fit              still certifies (p_out = {}, scalar_weight = {})",
+            "isometry cannot own a learnable strength: ∂P/∂ρ_iso = P ≥ 0 at every target, and the prior mass that would make the optimum interior is an integral over the pullback metric JᵀWJ rather than over the latent coordinates this value is a function of. Selecting μ_iso against the unnormalized energy sends it to the lower face, removing the gauge fix the penalty exists for while the fit still certifies (p_out = {}, scalar_weight = {})",
             self.p_out, self.scalar_weight
         ))
     }

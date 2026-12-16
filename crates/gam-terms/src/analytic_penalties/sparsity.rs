@@ -201,7 +201,7 @@ impl SoftmaxAssignmentSparsityPenalty {
     #[must_use = "invalid learnable-weight requests must be handled"]
     pub fn with_learnable_weight(self) -> Result<Self, String> {
         Err(format!(
-            "softmax assignment sparsity cannot own a learnable strength: its energy              H(a) ∈ [0, ln K] is bounded and the (N, K) logit chart it scores is              shift-invariant, so ∫exp(−λ·ΣH) dℓ diverges for every λ and the prior is              improper. Selecting λ here against the unnormalized              energy sends it to a box face, silently switching the entropy gate off              (k_atoms = {}, weight = {})",
+            "softmax assignment sparsity cannot own a learnable strength: its energy H(a) ∈ [0, ln K] is bounded and the (N, K) logit chart it scores is shift-invariant, so ∫exp(−λ·ΣH) dℓ diverges for every λ and the prior is improper. Selecting λ here against the unnormalized energy sends it to a box face, silently switching the entropy gate off (k_atoms = {}, weight = {})",
             self.k_atoms, self.weight
         ))
     }
@@ -1316,7 +1316,7 @@ impl SmoothThresholdPenalty {
     #[must_use = "invalid learnable-threshold requests must be handled"]
     pub fn with_learnable_thresholds(self) -> Result<Self, String> {
         Err(format!(
-            "smooth-threshold cannot own learnable thresholds: its energy              w·Σ τ·σ((x−τ)/ε) ∈ (0, w·n·τ) is bounded, so ∫exp(−E(x; τ)) dx diverges and              the prior has no normalizer. The energy's infimum over τ is at τ → 0 for              every target, so an outer search selecting log τ against it can only reach              that face and switch the gate off with no warning              (latent_dim = {}, weight = {})",
+            "smooth-threshold cannot own learnable thresholds: its energy w·Σ τ·σ((x−τ)/ε) ∈ (0, w·n·τ) is bounded, so ∫exp(−E(x; τ)) dx diverges and the prior has no normalizer. The energy's infimum over τ is at τ → 0 for every target, so an outer search selecting log τ against it can only reach that face and switch the gate off with no warning (latent_dim = {}, weight = {})",
             self.latent_dim, self.weight
         ))
     }
