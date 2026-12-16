@@ -899,7 +899,8 @@ pub(crate) struct MovingLawCandidates {
     resolution: estimated_latent_law::LocalLawResolution,
 }
 
-fn location_at(
+/// `(m(a), √v(a))` of `calibration` at `row`.
+pub(crate) fn location_at(
     calibration: &LatentZConditionalCalibration,
     conditioning: ArrayView2<'_, f64>,
     row: usize,
