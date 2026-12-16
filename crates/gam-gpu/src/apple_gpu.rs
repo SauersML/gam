@@ -232,9 +232,10 @@ pub const fn metal_compiled() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// The Metal counterpart of [`crate::decide_under`]: the same stage order
-/// (capability and build, then size, then the device). The device is probed only
-/// when the answer still depends on it.
+/// The Metal counterpart of [`crate::decide`]: the same stage order
+/// (capability and build, then size, then the device) and the same policy
+/// semantics, consulting the Metal runtime. The CPU is never probed for, and
+/// the device is probed only when the answer still depends on it.
 pub fn decide_metal_under_policy(
     policy: GpuPolicy,
     kernel: MetalKernel,
@@ -318,18 +319,6 @@ impl MetalDecision {
         }
         Ok(())
     }
-}
-
-/// The refusal `gpu=required` gets on macOS for a float64 kernel: the Apple
-/// GPU cannot run float64 arithmetic, so no float64 kernel ever reaches it.
-#[must_use]
-pub fn float64_kernel_refusal(kernel: GpuKernel) -> String {
-    format!(
-        "gpu=required requested float64 kernel '{}', and the Apple GPU (Metal) has no \
-         float64 arithmetic; this kernel runs only on CUDA or the CPU. Use gpu=\"auto\" or \
-         gpu=\"off\"",
-        kernel.as_str()
-    )
 }
 
 #[cfg(test)]
@@ -420,8 +409,6 @@ mod tests {
                 assert!(refusal.is_ok());
             }
         }
-        let text = float64_kernel_refusal(GpuKernel::DenseXtWX);
-        assert!(text.contains("dense-xtwx") && text.contains("float64"), "{text}");
     }
 
     /// Off never selects the device, whatever the workload.

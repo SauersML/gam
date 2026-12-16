@@ -36,9 +36,7 @@
 //! tridiagonal eigendecomposition is the workspace primitive
 //! [`gam_linalg::lanczos::symmetric_lanczos_eigenpairs`]; this module is the
 //! Hutchinson outer loop (Rademacher probes, averaging, standard error) on top
-//! of it. The clamped log-quadrature is computed here (rather than via
-//! [`gam_linalg::lanczos::symmetric_lanczos_log_quadrature`], which errors on a
-//! non-positive Ritz value) so a round-off-negative Ritz value floors to a tiny
+//! of it. The log-quadrature is clamped, so a round-off-negative Ritz value floors to a tiny
 //! positive number instead of failing the whole evidence solve.
 //!
 //! ## Determinism

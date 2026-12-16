@@ -1223,7 +1223,9 @@ impl PsiDesignMap {
         }
     }
 
-    /// Borrow this map as a `CustomFamilyPsiLinearMapRef`.
+    /// Borrow this map as a `CustomFamilyPsiLinearMapRef`, handling every
+    /// variant. This is the zero-allocation replacement for the pattern
+    /// `first_psi_linear_map(action.as_ref(), dense.as_ref(), n, p)`.
     pub fn as_linear_map_ref(&self) -> CustomFamilyPsiLinearMapRef<'_> {
         match self {
             Self::Zero { nrows, ncols } => CustomFamilyPsiLinearMapRef::Zero {
@@ -1310,6 +1312,24 @@ pub fn weighted_crossprod_psi_maps(
         out += &fast_atb(&xl, &xr);
     }
     Ok(out)
+}
+
+pub fn first_psi_linear_map<'a>(
+    action: Option<&'a CustomFamilyPsiDesignAction>,
+    dense: Option<&'a Array2<f64>>,
+    nrows: usize,
+    ncols: usize,
+) -> CustomFamilyPsiLinearMapRef<'a> {
+    if let Some(action) = action {
+        CustomFamilyPsiLinearMapRef::First(action)
+    } else if let Some(dense) = dense
+        && dense.nrows() == nrows
+        && dense.ncols() == ncols
+    {
+        CustomFamilyPsiLinearMapRef::Dense(dense)
+    } else {
+        CustomFamilyPsiLinearMapRef::Zero { nrows, ncols }
+    }
 }
 
 pub fn second_psi_linear_map<'a>(

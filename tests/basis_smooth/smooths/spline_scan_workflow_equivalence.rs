@@ -13,9 +13,9 @@
 //! 3. Detection negatives: ineligible shapes fall through to the dense path.
 
 use csv::StringRecord;
+use gam::families::fit_orchestration::spline_scan_fast_path;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::families::fit_orchestration::spline_scan_fast_path;
 use gam::{
     FitConfig, FitRequest, FitResult, StandardFitResult, encode_recordswith_inferred_schema,
     fit_from_formula, fit_model, init_parallelism, materialize,

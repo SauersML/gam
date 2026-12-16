@@ -62,7 +62,7 @@ fn aniso_matern_recovers_signal_axis() {
                 spec: MaternBasisSpec {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
                     periodic: None,
-                    length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
+                    length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
                     double_penalty: true,

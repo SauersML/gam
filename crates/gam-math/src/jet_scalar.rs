@@ -78,6 +78,36 @@ pub trait SymmetricQuadraticCoefficients {
     /// One symmetric coefficient `A[row, column]`.
     fn coefficient(&self, row: usize, column: usize) -> f64;
 
+    /// Visit the operator's input-space upper triangle without materializing a
+    /// dense matrix. The default probes one basis direction at a time through
+    /// [`Self::multiply`], preserving matrix-free operators. Representations
+    /// with direct structure should override this hook so a packed curvature
+    /// lowering is O(K), O(K²), or O(K²R) as appropriate instead of performing
+    /// K full operator applications.
+    ///
+    /// `direction` and `projected` are caller-owned scratch of exact length
+    /// [`Self::dimension`]. Every `(row, column)` with `row <= column` is
+    /// visited exactly once, including structural zeros.
+    fn visit_upper_triangle(
+        &self,
+        direction: &mut [f64],
+        projected: &mut [f64],
+        mut visit: impl FnMut(usize, usize, f64),
+    ) {
+        let dimension = self.dimension();
+        assert_eq!(direction.len(), dimension);
+        assert_eq!(projected.len(), dimension);
+        direction.fill(0.0);
+        for column in 0..dimension {
+            direction[column] = 1.0;
+            self.multiply(direction, projected);
+            direction[column] = 0.0;
+            for row in 0..=column {
+                visit(row, column, projected[row]);
+            }
+        }
+    }
+
     /// Evaluate the primal quadratic form without materializing the input as a
     /// separate `f64` vector. Structured operators should override this to
     /// preserve their representation's natural complexity (for example O(KR)
@@ -2926,6 +2956,54 @@ impl<'arena> DynamicTwoSeedBatch<'arena> {
         });
         Self {
             base: DynamicOrder2::variable(x, axis, dimension, &workspace.arena),
+            eps,
+            del,
+            eps_del,
+        }
+    }
+
+    /// Seed one primary that moves by `gradient[a]` along the `a`-th free axis,
+    /// across every direction-pair lane (gam#2922).
+    ///
+    /// [`Self::seed_direction_pairs`] takes the free axes to be the primaries
+    /// themselves. Here they are directions `d_1..d_m` of the primary space, with
+    /// `gradient[a]` this primary's component of `d_a`. Each lane's
+    /// [`Self::contracted_fourth`] is then the fourth contraction projected onto
+    /// those directions, `T4[u, v, d_a, d_b]`, carried at `m²` order-two
+    /// coefficients per node instead of one per pair of primaries.
+    #[inline(always)]
+    #[must_use]
+    pub fn seed_direction_pairs_along(
+        x: f64,
+        gradient: &[f64],
+        workspace: &'arena DynamicJetBatchWorkspace,
+        mut direction_pair_at: impl FnMut(usize) -> (f64, f64),
+    ) -> Self {
+        let dimension = gradient.len();
+        let directions = workspace
+            .arena
+            .alloc_slice_fill_with(workspace.lanes, |lane| direction_pair_at(lane));
+        let eps = workspace
+            .arena
+            .alloc_slice_fill_with(workspace.lanes, |lane| {
+                DynamicOrder2::constant(directions[lane].0, dimension, &workspace.arena)
+            });
+        let del = workspace
+            .arena
+            .alloc_slice_fill_with(workspace.lanes, |lane| {
+                DynamicOrder2::constant(directions[lane].1, dimension, &workspace.arena)
+            });
+        let eps_del = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
+            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
+        });
+        Self {
+            base: DynamicOrder2::from_channel_functions(
+                x,
+                dimension,
+                &workspace.arena,
+                |axis| gradient[axis],
+                |_, _| 0.0,
+            ),
             eps,
             del,
             eps_del,

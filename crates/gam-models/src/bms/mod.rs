@@ -1831,7 +1831,7 @@ impl LatentZNormalization {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatentZRankIntCalibration {
     /// Sorted unique positive-mass z values seen during training, ascending.
-    /// Knot table for `apply_at_predict`. Zero-weight
+    /// Knot table for `apply_to_training` / `apply_at_predict`. Zero-weight
     /// knots carry no probability mass and are not stored.
     pub sorted_z: Vec<f64>,
     /// Weighted mid-distribution rank `(W_before + w_knot/2) / W_total` at
@@ -1964,6 +1964,25 @@ impl LatentZRankIntCalibration {
             post_mean,
             post_sd,
         })
+    }
+
+    /// Apply the calibration to the full training z vector, returning the
+    /// calibrated sample. Equivalent to mapping each row's z through
+    /// [`Self::apply_at_predict`], but vectorised.
+    pub fn apply_to_training(&self, z: &Array1<f64>) -> Result<Array1<f64>, String> {
+        if self.sorted_z.is_empty() {
+            return Err("rank-INT calibration has no knots".to_string());
+        }
+        let mut out = Array1::<f64>::zeros(z.len());
+        for (idx, &zi) in z.iter().enumerate() {
+            if !zi.is_finite() {
+                return Err(format!(
+                    "rank-INT calibration apply: z[{idx}] = {zi} not finite"
+                ));
+            }
+            out[idx] = self.apply_at_predict(zi);
+        }
+        Ok(out)
     }
 
     /// Apply the calibration to a single z at predict time.
@@ -4588,6 +4607,8 @@ mod flex_verify_932_tests;
 mod flex_measure_932_tests;
 #[cfg(test)]
 mod third_trace_2998_tests;
+#[cfg(test)]
+mod thread_count_sums_tests;
 #[cfg(test)]
 mod factored_link_block_3290_tests;
 // gam#2768 unit gates on the shared latent-measure decision and the conditional
