@@ -7778,41 +7778,28 @@ fn survival_integration_small_dataset_converges() {
 }
 
 #[test]
-fn survival_timewiggle_with_parametric_baseline_skips_base_basis_requirement() {
+fn a_transformation_fit_request_with_timewiggle_is_refused() {
     let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
     let csv_path = dir.path().join("small_surv_timewiggle.csv");
     let out_path = dir.path().join("timewiggle.model.json");
     std::fs::write(
         &csv_path,
-        "entry,exit,event\n\
-             10,15,1\n\
-             20,35,0\n\
-             40,60,1\n\
-             80,100,0\n\
-             120,150,1\n\
-             160,220,1\n",
+        "entry,exit,event\n10,15,1\n20,35,0\n40,60,1\n80,100,0\n120,150,1\n160,220,1\n",
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    run_fit_request_document(
+    let err = run_fit_request_document(
         csv_path,
         out_path.clone(),
         r#"{"schema":"gam.fit-request","schema_version":1,
             "formula":"Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
-            "config":{"survival_likelihood":"transformation","baseline_target":"gompertz-makeham",
-                      "time_degree":2,"time_num_internal_knots":4}}"#,
+            "config":{"survival_likelihood":"transformation","baseline_target":"gompertz-makeham"}}"#,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "survival timewiggle fit should succeed", e
-        )
-    });
-
-    let saved = SavedModel::load_from_path(&out_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted survival model", e));
-    assert_eq!(saved.survival_time_basis.as_deref(), Some("none"));
-    assert!(saved.baseline_timewiggle_knots.is_some());
-    assert!(saved.beta_baseline_timewiggle.is_some());
+    .expect_err("the transformation fit has no time wiggle");
+    assert!(
+        err.contains("timewiggle(...) is not defined for survival_likelihood='transformation'"),
+        "{err}"
+    );
+    assert!(!out_path.exists(), "a refused fit must not leave a model behind");
 }
 
 #[test]
