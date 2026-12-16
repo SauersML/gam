@@ -28,6 +28,12 @@
   so a large one no longer flattens the smooth beside it. A steep trend does count, inside `s(x)` or
   as a linear term, which has a penalty by default, so very small detail beside it can be lost.
 
+- **Known problem: `te(x, z)` without a given size can stay too coarse, or take minutes.** The basis
+  now grows until it fits. On eight generated surfaces with 3,000 rows five fits were right in 2 to
+  26 seconds, two stayed at their first size and were wrong, with the warning "Refit with a larger
+  basis", and one had not ended after four minutes. A given size avoids both: `te(x, z, k=15)` was
+  right in about 5 seconds on six of seven of these surfaces and refused the seventh.
+
 - **There is no wheel for free-threaded Python any more.** Each free-threaded version needed a
   wheel of its own on every platform, which doubled what a release takes up on PyPI. `pip` builds
   gamfit from the source distribution there, which needs a Rust toolchain. Ordinary Python 3.10
